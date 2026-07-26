@@ -1,4 +1,4 @@
-use deadsync_notefield::{CameraWrapBench, CueScanBench, XmodTimingBench};
+use deadsync_notefield::{CameraWrapBench, CueScanBench, VisibleRangeBench, XmodTimingBench};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -154,6 +154,26 @@ fn main() {
         },
         |frame| {
             let output = camera_wrap.new_frame(frame);
+            Output {
+                checksum: output.checksum,
+                samples: output.samples,
+            }
+        },
+    );
+
+    let visible_range = VisibleRangeBench::default();
+    run_pair(
+        "visible-range note-count bound",
+        "8192 chart-density entries, regular and cue ranges",
+        |frame| {
+            let output = visible_range.old_frame(frame);
+            Output {
+                checksum: output.checksum,
+                samples: output.samples,
+            }
+        },
+        |frame| {
+            let output = visible_range.new_frame(frame);
             Output {
                 checksum: output.checksum,
                 samples: output.samples,
