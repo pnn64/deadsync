@@ -1,4 +1,7 @@
-use deadsync_theme_simply_love::screens::gameplay::bench_song_lua_proxy_capture_cycles;
+use deadsync_theme_simply_love::screens::gameplay::{
+    bench_song_lua_proxy_capture_cycles, bench_song_lua_proxy_capture_cycles_legacy,
+    bench_song_lua_proxy_capture_cycles_screen_reuse,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +15,7 @@ const CYCLES: usize = 20_000;
 struct CountingAlloc {
     allocs: AtomicU64,
     reallocs: AtomicU64,
+    deallocs: AtomicU64,
     bytes: AtomicU64,
 }
 
@@ -20,6 +24,7 @@ impl CountingAlloc {
         Self {
             allocs: AtomicU64::new(0),
             reallocs: AtomicU64::new(0),
+            deallocs: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
         }
     }
@@ -28,6 +33,7 @@ impl CountingAlloc {
         AllocSnapshot {
             allocs: self.allocs.load(Ordering::Relaxed),
             reallocs: self.reallocs.load(Ordering::Relaxed),
+            deallocs: self.deallocs.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
         }
     }
@@ -48,6 +54,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        self.deallocs.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the caller supplies the live allocation and original layout.
         unsafe { System.dealloc(ptr, layout) };
     }
@@ -70,6 +77,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 struct AllocSnapshot {
     allocs: u64,
     reallocs: u64,
+    deallocs: u64,
     bytes: u64,
 }
 
@@ -78,6 +86,7 @@ impl AllocSnapshot {
         Self {
             allocs: self.allocs - before.allocs,
             reallocs: self.reallocs - before.reallocs,
+            deallocs: self.deallocs - before.deallocs,
             bytes: self.bytes - before.bytes,
         }
     }
@@ -85,35 +94,74 @@ impl AllocSnapshot {
 
 struct BenchResult {
     elapsed: Duration,
+    cycles: u64,
     alloc: AllocSnapshot,
     checksum: usize,
 }
 
 fn main() {
     for players in [1, 2] {
-        let expected = bench_song_lua_proxy_capture_cycles(players, 1);
-        let result = measure(players);
-        assert_eq!(result.checksum, expected.wrapping_mul(CYCLES));
+        let old = measure(bench_song_lua_proxy_capture_cycles_legacy, players);
+        let screen = measure(bench_song_lua_proxy_capture_cycles_screen_reuse, players);
+        let new = measure(bench_song_lua_proxy_capture_cycles, players);
+        assert_eq!(old.checksum, screen.checksum);
+        assert_eq!(old.checksum, new.checksum);
         println!("Song-Lua proxy capture: {players} player(s), {CYCLES} frames");
+        print_result("old", &old);
+        print_result("screen reuse", &screen);
+        print_result("new", &new);
         println!(
-            "{:>10.2} us/frame  alloc/realloc={}/{} bytes={} checksum={}",
-            result.elapsed.as_secs_f64() * 1.0e6 / CYCLES as f64,
-            result.alloc.allocs,
-            result.alloc.reallocs,
-            result.alloc.bytes,
-            result.checksum,
+            "  screen speedup={:.2}x alloc reduction={:.2}% | full speedup={:.2}x alloc reduction={:.2}%\n",
+            old.elapsed.as_secs_f64() / screen.elapsed.as_secs_f64(),
+            percent_reduction(old.alloc.allocs, screen.alloc.allocs),
+            old.elapsed.as_secs_f64() / new.elapsed.as_secs_f64(),
+            percent_reduction(old.alloc.allocs, new.alloc.allocs),
         );
     }
 }
 
-fn measure(players: usize) -> BenchResult {
-    black_box(bench_song_lua_proxy_capture_cycles(players, 32));
+fn measure(run: fn(usize, usize) -> usize, players: usize) -> BenchResult {
+    black_box(run(players, 32));
     let before = ALLOC.snapshot();
     let started = Instant::now();
-    let checksum = black_box(bench_song_lua_proxy_capture_cycles(players, CYCLES));
+    let before_cycles = read_cycles();
+    let checksum = black_box(run(players, CYCLES));
     BenchResult {
         elapsed: started.elapsed(),
+        cycles: read_cycles().saturating_sub(before_cycles),
         alloc: ALLOC.snapshot().delta(before),
         checksum,
     }
+}
+
+fn print_result(label: &str, result: &BenchResult) {
+    println!(
+        "  {label:<3} {:>8.2} us/frame {:>10.0} frames/s {:>9.0} cycles/frame  alloc/realloc/dealloc={:.2}/{:.2}/{:.2} per frame  bytes={:.0}/frame",
+        result.elapsed.as_secs_f64() * 1.0e6 / CYCLES as f64,
+        CYCLES as f64 / result.elapsed.as_secs_f64(),
+        result.cycles as f64 / CYCLES as f64,
+        result.alloc.allocs as f64 / CYCLES as f64,
+        result.alloc.reallocs as f64 / CYCLES as f64,
+        result.alloc.deallocs as f64 / CYCLES as f64,
+        result.alloc.bytes as f64 / CYCLES as f64,
+    );
+}
+
+fn percent_reduction(old: u64, new: u64) -> f64 {
+    if old == 0 {
+        0.0
+    } else {
+        old.saturating_sub(new) as f64 * 100.0 / old as f64
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn read_cycles() -> u64 {
+    // SAFETY: `_rdtsc` only reads the processor timestamp counter.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn read_cycles() -> u64 {
+    0
 }
