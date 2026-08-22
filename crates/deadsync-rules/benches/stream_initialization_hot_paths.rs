@@ -259,17 +259,17 @@ fn note_data() -> Vec<u8> {
     data
 }
 
-fn stream_measures() -> Vec<usize> {
+fn stream_measures() -> Vec<u8> {
     (0..STREAM_MEASURES)
         .map(|idx| match idx % 11 {
-            0..=2 => 32 + idx % 5,
-            4..=5 | 8 => 20 + idx % 7,
-            _ => idx % 12,
+            0..=2 => (32 + idx % 5) as u8,
+            4..=5 | 8 => (20 + idx % 7) as u8,
+            _ => (idx % 12) as u8,
         })
         .collect()
 }
 
-fn dense_measures() -> Vec<usize> {
+fn dense_measures() -> Vec<u8> {
     vec![32; STREAM_MEASURES]
 }
 
