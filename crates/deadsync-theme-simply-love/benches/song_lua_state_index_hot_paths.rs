@@ -1,5 +1,5 @@
 use deadsync_theme_simply_love::screens::gameplay::{
-    SongLuaCaptureStateBenchmark, SongLuaUpdateSourceBenchmark,
+    SongLuaAftSpriteIndexBenchmark, SongLuaCaptureStateBenchmark, SongLuaUpdateSourceBenchmark,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
@@ -208,5 +208,14 @@ fn main() {
         100_000,
         || old_capture.reference_frame(),
         || new_capture.current_frame(),
+    );
+
+    let mut old_sprites = SongLuaAftSpriteIndexBenchmark::new(513, 8);
+    let mut new_sprites = SongLuaAftSpriteIndexBenchmark::new(513, 8);
+    run(
+        "AFT sprite traversal (8 of 513 actors)",
+        2_000_000,
+        || old_sprites.reference_frame(),
+        || new_sprites.current_frame(),
     );
 }
