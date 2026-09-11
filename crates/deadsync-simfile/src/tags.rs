@@ -103,27 +103,13 @@ fn starts_with_ci(slice: &[u8], tag: &[u8]) -> bool {
 }
 
 #[inline(always)]
-const fn find_byte(slice: &[u8], needle: u8) -> Option<usize> {
-    let mut i = 0usize;
-    while i < slice.len() {
-        if slice[i] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+fn find_byte(slice: &[u8], needle: u8) -> Option<usize> {
+    memchr::memchr(needle, slice)
 }
 
 #[inline(always)]
-const fn find_either_byte(slice: &[u8], a: u8, b: u8) -> Option<usize> {
-    let mut i = 0usize;
-    while i < slice.len() {
-        if slice[i] == a || slice[i] == b {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+fn find_either_byte(slice: &[u8], a: u8, b: u8) -> Option<usize> {
+    memchr::memchr2(a, b, slice)
 }
 
 #[inline(always)]
