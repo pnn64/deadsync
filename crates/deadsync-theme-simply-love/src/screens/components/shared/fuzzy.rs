@@ -60,32 +60,47 @@ pub fn fold_diacritics(text: &str) -> Cow<'_, str> {
     if text.is_ascii() {
         return Cow::Borrowed(text);
     }
+    let mut chars = text.char_indices();
+    let Some((offset, replacement)) = chars.find_map(|(offset, ch)| {
+        let folded = fold_diacritic(ch);
+        (folded != Some(ch)).then_some((offset, folded))
+    }) else {
+        return Cow::Borrowed(text);
+    };
+    // Delay ownership until the first changed scalar. The preceding UTF-8
+    // bytes can be copied unchanged, and folding never increases byte length.
     let mut out = String::with_capacity(text.len());
-    let mut changed = false;
-    for ch in text.chars() {
-        if COMBINING_MARKS.contains(&ch) {
-            changed = true;
-            continue;
-        }
-        let mut base = None;
-        decompose_canonical(ch, |d| {
-            if base.is_none() {
-                base = Some(d);
-            }
-        });
-        match base {
-            Some(b) if b.is_ascii() && b != ch => {
-                changed = true;
-                out.push(b);
-            }
-            _ => out.push(ch),
+    out.push_str(&text[..offset]);
+    if let Some(ch) = replacement {
+        out.push(ch);
+    }
+    for ch in chars.as_str().chars() {
+        if let Some(ch) = fold_diacritic(ch) {
+            out.push(ch);
         }
     }
-    if changed {
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(text)
+    Cow::Owned(out)
+}
+
+/// One scalar of the case-preserving fold, shared by title and query paths.
+#[inline]
+fn fold_diacritic(ch: char) -> Option<char> {
+    if ch.is_ascii() {
+        return Some(ch);
     }
+    if COMBINING_MARKS.contains(&ch) {
+        return None;
+    }
+    let mut base = None;
+    decompose_canonical(ch, |decomposed| {
+        if base.is_none() {
+            base = Some(decomposed);
+        }
+    });
+    Some(match base {
+        Some(base) if base.is_ascii() => base,
+        _ => ch,
+    })
 }
 
 /// A query folded once per keystroke, with short character sequences inline.
@@ -124,8 +139,9 @@ impl Query {
 /// Prepare a query once per keystroke for reuse across the whole catalog.
 #[must_use]
 pub fn prepare_query(query: &str) -> Query {
-    let chars: SmallVec<[char; QUERY_STACK_CAPACITY]> = fold_diacritics(query)
+    let chars: SmallVec<[char; QUERY_STACK_CAPACITY]> = query
         .chars()
+        .filter_map(fold_diacritic)
         .filter(|c| !c.is_whitespace())
         .map(fold)
         .collect();
@@ -143,8 +159,9 @@ pub fn prepare_query(query: &str) -> Query {
 /// Diacritics are folded here so the query meets candidates on the same footing;
 /// candidates are folded once at index build.
 pub fn query_chars(query: &str) -> Vec<char> {
-    fold_diacritics(query)
+    query
         .chars()
+        .filter_map(fold_diacritic)
         .filter(|c| !c.is_whitespace())
         .map(fold)
         .collect()
@@ -305,19 +322,7 @@ pub fn subsequence_score(query: &[char], candidate: &str) -> Option<i32> {
 /// `None` for a combining mark, which folds away entirely.
 #[inline]
 fn fold_search(c: char) -> Option<char> {
-    if COMBINING_MARKS.contains(&c) {
-        return None;
-    }
-    let mut base = None;
-    decompose_canonical(c, |d| {
-        if base.is_none() {
-            base = Some(d);
-        }
-    });
-    Some(fold(match base {
-        Some(b) if b.is_ascii() => b,
-        _ => c,
-    }))
+    fold_diacritic(c).map(fold)
 }
 
 /// Case- and diacritic-insensitive prefix test returning candidate chars
@@ -365,7 +370,12 @@ fn typo_score_parts(query: &[char], query_ascii: bool, candidate: &str) -> Optio
     let threshold = (qlen / 3).max(1);
 
     let mut best_distance: Option<usize> = None;
-    for word in std::iter::once(candidate).chain(candidate.split_whitespace()) {
+    // A one-word label is already the whole-candidate comparison. Repeating
+    // that exact edit-distance problem cannot improve the best distance.
+    let words = candidate
+        .split_whitespace()
+        .filter(|word| word.len() != candidate.len());
+    for word in std::iter::once(candidate).chain(words) {
         let distance = if query_ascii && word.is_ascii() {
             let bytes = word.as_bytes();
             if bytes.len().abs_diff(qlen) > threshold {
@@ -379,11 +389,14 @@ fn typo_score_parts(query: &[char], query_ascii: bool, candidate: &str) -> Optio
             // inline buffer so Unicode typo matching has the same semantics as
             // the old temporary `String` without touching the heap for normal
             // search lengths.
-            let word_folded: SmallVec<[char; EDIT_DISTANCE_STACK_CAPACITY]> =
-                word.chars().map(fold).collect();
-            if word_folded.len().abs_diff(qlen) > threshold {
+            // Case folding keeps one scalar per input here. Count before
+            // materializing: long unrelated Unicode titles should never spill
+            // the inline buffer just to fail the length guard.
+            if word.chars().count().abs_diff(qlen) > threshold {
                 continue;
             }
+            let word_folded: SmallVec<[char; EDIT_DISTANCE_STACK_CAPACITY]> =
+                word.chars().map(fold).collect();
             bounded_levenshtein_by(qlen, word_folded.len(), threshold, |qi, wi| {
                 query[qi] == word_folded[wi]
             })
