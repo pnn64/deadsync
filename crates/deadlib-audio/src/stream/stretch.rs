@@ -615,6 +615,10 @@ fn find_closest_match(buffer: &[f32], correlate: &[f32]) -> usize {
         let frames = &buffer[i..i + correlate.len()];
         let score = correlation_score(frames, correlate, best_score);
         if score < best_score {
+            // Absolute differences cannot beat zero; keep the first exact match.
+            if score == 0.0 {
+                return i;
+            }
             best_score = score;
             best_offset = i;
         }
@@ -663,22 +667,37 @@ fn find_closest_match_stereo(
     if left_exact && right_exact {
         return (0, 0);
     }
+    // Dual-mono material needs only one search. Check after the perfect-first
+    // exit so silence stays cheap, and reject differing first scores before
+    // comparing the samples. Floating equality safely leaves NaNs on the
+    // independent-channel path; signed-zero differences have the same L1 score.
+    if left_first == right_first && left_buffer == right_buffer && left_correlate == right_correlate
+    {
+        let offset = find_closest_match(left_buffer, left_correlate);
+        return (offset, offset);
+    }
     for offset in 1..=distance {
         let (left_score, right_score) = correlation_score_stereo(
             &left_buffer[offset..offset + left_correlate.len()],
             left_correlate,
             &right_buffer[offset..offset + right_correlate.len()],
             right_correlate,
-            if left_exact { 0.0 } else { left_best_score },
-            if right_exact { 0.0 } else { right_best_score },
+            left_best_score,
+            right_best_score,
         );
-        if !left_exact && left_score < left_best_score {
+        if left_score < left_best_score {
             left_best_score = left_score;
             left_best_offset = offset;
+            if left_score == 0.0 && right_best_score == 0.0 {
+                return (left_best_offset, right_best_offset);
+            }
         }
-        if !right_exact && right_score < right_best_score {
+        if right_score < right_best_score {
             right_best_score = right_score;
             right_best_offset = offset;
+            if right_score == 0.0 && left_best_score == 0.0 {
+                return (left_best_offset, right_best_offset);
+            }
         }
     }
     (left_best_offset, right_best_offset)
@@ -762,6 +781,10 @@ fn correlation_score(frames: &[f32], correlate: &[f32], best_score: f32) -> f32 
     }
     score
 }
+
+#[cfg(test)]
+#[path = "../../tests/perf/sola_work.rs"]
+mod sola_work;
 
 #[cfg(test)]
 mod tests {
