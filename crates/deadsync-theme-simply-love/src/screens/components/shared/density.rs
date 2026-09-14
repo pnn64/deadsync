@@ -71,17 +71,47 @@ fn build_hist_cols(
     desaturation: Option<f32>,
     alpha: f32,
 ) -> (Vec<HistCol>, [f32; 4]) {
+    let mut cols = Vec::new();
+    let bottom_color = build_hist_cols_into(
+        &mut cols,
+        measure_nps,
+        peak_nps,
+        measure_seconds,
+        first_second,
+        last_second,
+        width,
+        height,
+        desaturation,
+        alpha,
+    );
+    (cols, bottom_color)
+}
+
+#[inline]
+fn build_hist_cols_into(
+    cols: &mut Vec<HistCol>,
+    measure_nps: &[f64],
+    peak_nps: f64,
+    measure_seconds: &[f32],
+    first_second: f32,
+    last_second: f32,
+    width: f32,
+    height: f32,
+    desaturation: Option<f32>,
+    alpha: f32,
+) -> [f32; 4] {
+    cols.clear();
     let (blue, purple) = sl_hist_colors(desaturation, alpha);
     let denom_t = last_second - first_second;
     if width <= 0.0 || height <= 0.0 || !denom_t.is_finite() || denom_t <= 0.0 {
-        return (Vec::new(), blue);
+        return blue;
     }
     let peak = (peak_nps as f32).max(0.000_001);
     if measure_nps.len() <= 1 || !peak.is_finite() {
-        return (Vec::new(), blue);
+        return blue;
     }
 
-    let mut cols: Vec<HistCol> = Vec::with_capacity(measure_nps.len().saturating_add(1));
+    cols.reserve_exact(measure_nps.len().saturating_add(1));
     let mut first_step_has_occurred = false;
     // The first sampled column must have positive density, so a NaN key
     // cannot hit before a height has been computed.
@@ -138,7 +168,83 @@ fn build_hist_cols(
         });
     }
 
-    (cols, blue)
+    blue
+}
+
+/// Caller-owned column storage for assembling several histograms into one mesh.
+///
+/// Each append replaces the columns while retaining capacity for the largest
+/// source seen. Course graph construction owns this scratch locally and drops
+/// it when the combined mesh is complete; no chart data or cache is shared.
+#[derive(Debug, Default)]
+pub struct DensityHistScratch {
+    cols: Vec<HistCol>,
+}
+
+impl DensityHistScratch {
+    /// Append a full histogram translated by `x`, preserving existing vertices.
+    /// Invalid or empty histograms append nothing. Both column and destination
+    /// buffers reuse capacity; growing either buffer may allocate.
+    pub fn append_mesh(
+        &mut self,
+        out: &mut Vec<MeshVertex>,
+        measure_nps: &[f64],
+        peak_nps: f64,
+        measure_seconds: &[f32],
+        first_second: f32,
+        last_second: f32,
+        scaled_width: f32,
+        height: f32,
+        x: f32,
+        desaturation: Option<f32>,
+        alpha: f32,
+    ) {
+        let scaled_width = scaled_width.max(0.0);
+        let height = height.max(0.0);
+        if measure_nps.len() <= 1 || scaled_width <= 0.0 || height <= 0.0 {
+            self.cols.clear();
+            return;
+        }
+        let bottom_color = build_hist_cols_into(
+            &mut self.cols,
+            measure_nps,
+            peak_nps,
+            measure_seconds,
+            first_second,
+            last_second,
+            scaled_width,
+            height,
+            desaturation,
+            alpha,
+        );
+        if self.cols.len() < 2 {
+            return;
+        }
+        let view = HistView {
+            cols: &self.cols,
+            bottom_color,
+            height,
+            scaled_width,
+        };
+        let Some(window) = view.visible_window(0.0, scaled_width) else {
+            return;
+        };
+        out.reserve((window.point_count - 1) * 6);
+        let mut prev = None;
+        view.visit_window_points(window, |point| {
+            if let Some(last) = prev {
+                let mut segment =
+                    hist_segment_vertices(last, point, window.left, height, bottom_color);
+                // Keep the original subtraction followed by translation, and
+                // apply it before writing directly to the destination buffer.
+                for vertex in &mut segment {
+                    vertex.pos[0] += x;
+                }
+                out.extend_from_slice(&segment);
+            }
+            prev = Some(point);
+        });
+    }
 }
 
 #[must_use]
