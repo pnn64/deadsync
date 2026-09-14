@@ -23,6 +23,7 @@ pub enum ScatterPlotScale {
 }
 
 const HIST_BIN_MS: f32 = 1.0;
+const SCATTER_EXACT_CAPACITY_MIN_POINTS: usize = 4096;
 
 #[inline(always)]
 fn hard_ex_display_window_ms(worst_window_ms: f32) -> f32 {
@@ -194,24 +195,26 @@ fn hist_bin_abs_ms(bin: i32) -> f32 {
 fn push_quad(out: &mut Vec<MeshVertex>, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
     let x1 = x + w;
     let y1 = y + h;
-    out.push(MeshVertex { pos: [x, y], color });
-    out.push(MeshVertex {
-        pos: [x1, y],
-        color,
-    });
-    out.push(MeshVertex {
-        pos: [x1, y1],
-        color,
-    });
-    out.push(MeshVertex { pos: [x, y], color });
-    out.push(MeshVertex {
-        pos: [x1, y1],
-        color,
-    });
-    out.push(MeshVertex {
-        pos: [x, y1],
-        color,
-    });
+    out.extend_from_slice(&[
+        MeshVertex { pos: [x, y], color },
+        MeshVertex {
+            pos: [x1, y],
+            color,
+        },
+        MeshVertex {
+            pos: [x1, y1],
+            color,
+        },
+        MeshVertex { pos: [x, y], color },
+        MeshVertex {
+            pos: [x1, y1],
+            color,
+        },
+        MeshVertex {
+            pos: [x, y1],
+            color,
+        },
+    ]);
 }
 
 #[must_use]
@@ -258,15 +261,15 @@ pub fn build_scatter_background_mesh_with_palette(
 
     // (outer_ms, color) ordered innermost to outermost. The inner edge of
     // each band is the outer edge of the previous band (0 for the first).
-    let bands: Vec<(f32, [f32; 4])> = match scale {
-        ScatterPlotScale::Itg => vec![
+    let bands: &[(f32, [f32; 4])] = match scale {
+        ScatterPlotScale::Itg => &[
             (timing_windows_ms[0], palette.color(Role::FantasticBlue)),
             (timing_windows_ms[1], palette.color(Role::Excellent)),
             (timing_windows_ms[2], palette.color(Role::Great)),
             (timing_windows_ms[3], palette.color(Role::Decent)),
             (timing_windows_ms[4], palette.color(Role::WayOff)),
         ],
-        ScatterPlotScale::Ex => vec![
+        ScatterPlotScale::Ex => &[
             (w0, palette.color(Role::FantasticBlue)),
             (timing_windows_ms[0], palette.color(Role::FantasticWhite)),
             (timing_windows_ms[1], palette.color(Role::Excellent)),
@@ -274,7 +277,7 @@ pub fn build_scatter_background_mesh_with_palette(
             (timing_windows_ms[3], palette.color(Role::Decent)),
             (timing_windows_ms[4], palette.color(Role::WayOff)),
         ],
-        ScatterPlotScale::HardEx => vec![
+        ScatterPlotScale::HardEx => &[
             (w010, color::HARD_EX_SCORE_RGBA),
             (w0, palette.color(Role::FantasticBlue)),
             (timing_windows_ms[0], palette.color(Role::FantasticWhite)),
@@ -294,7 +297,7 @@ pub fn build_scatter_background_mesh_with_palette(
     let mut out: Vec<MeshVertex> = Vec::with_capacity(bands.len() * 12);
     let half = h * 0.5;
     let mut inner_ms: f32 = 0.0;
-    for &(outer_ms, c) in &bands {
+    for &(outer_ms, c) in bands {
         let outer = outer_ms.min(worst);
         if outer <= inner_ms {
             continue;
@@ -373,7 +376,27 @@ pub fn build_scatter_mesh_with_palette(
     const POINT_H: f32 = 1.5;
     const MISS_W: f32 = 1.0;
 
-    let mut out: Vec<MeshVertex> = Vec::with_capacity(scatter.len().saturating_mul(6));
+    // Discard a rejected prefix before allocating. NaN offsets remain visible,
+    // matching the drawing pass; an entirely rejected plot needs no storage.
+    let Some(first_visible) = scatter
+        .iter()
+        .position(|sp| !sp.offset_ms.is_some_and(|off| off.abs() > worst))
+    else {
+        return Vec::new();
+    };
+    let scatter = &scatter[first_visible..];
+    // Count long plots exactly to avoid reserving a full chart for a narrow
+    // display window. Small plots avoid a second scan and retain a bounded
+    // upper estimate of less than 4,096 points (576 KiB of vertices).
+    let visible_count = if scatter.len() < SCATTER_EXACT_CAPACITY_MIN_POINTS {
+        scatter.len()
+    } else {
+        scatter
+            .iter()
+            .filter(|sp| !sp.offset_ms.is_some_and(|off| off.abs() > worst))
+            .count()
+    };
+    let mut out: Vec<MeshVertex> = Vec::with_capacity(visible_count.saturating_mul(6));
 
     for sp in scatter {
         if let Some(off_ms) = sp.offset_ms
@@ -455,30 +478,32 @@ fn push_hist_segment(
     bottom_y: f32,
     color: [f32; 4],
 ) {
-    out.push(MeshVertex {
-        pos: [ax, bottom_y],
-        color,
-    });
-    out.push(MeshVertex {
-        pos: [ax, atop],
-        color,
-    });
-    out.push(MeshVertex {
-        pos: [bx, bottom_y],
-        color,
-    });
-    out.push(MeshVertex {
-        pos: [ax, atop],
-        color,
-    });
-    out.push(MeshVertex {
-        pos: [bx, btop],
-        color,
-    });
-    out.push(MeshVertex {
-        pos: [bx, bottom_y],
-        color,
-    });
+    out.extend_from_slice(&[
+        MeshVertex {
+            pos: [ax, bottom_y],
+            color,
+        },
+        MeshVertex {
+            pos: [ax, atop],
+            color,
+        },
+        MeshVertex {
+            pos: [bx, bottom_y],
+            color,
+        },
+        MeshVertex {
+            pos: [ax, atop],
+            color,
+        },
+        MeshVertex {
+            pos: [bx, btop],
+            color,
+        },
+        MeshVertex {
+            pos: [bx, bottom_y],
+            color,
+        },
+    ]);
 }
 
 #[must_use]
