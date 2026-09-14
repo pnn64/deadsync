@@ -421,13 +421,25 @@ fn typo_score_parts(query: &[char], query_ascii: bool, candidate: &str) -> Optio
 /// `limit`, while the inline row removes the allocation performed by
 /// `strsim::levenshtein` for each candidate word.
 fn bounded_levenshtein_by(
-    a_len: usize,
-    b_len: usize,
+    mut a_len: usize,
+    mut b_len: usize,
     limit: usize,
     mut equal: impl FnMut(usize, usize) -> bool,
 ) -> Option<usize> {
     if a_len.abs_diff(b_len) > limit {
         return None;
+    }
+    // Equal ends do not contribute to Levenshtein distance. Trimming them
+    // also keeps a long, nearly matching title's working row inline.
+    let mut offset = 0;
+    while offset < a_len.min(b_len) && equal(offset, offset) {
+        offset += 1;
+    }
+    a_len -= offset;
+    b_len -= offset;
+    while a_len > 0 && b_len > 0 && equal(offset + a_len - 1, offset + b_len - 1) {
+        a_len -= 1;
+        b_len -= 1;
     }
     if a_len == 0 {
         return (b_len <= limit).then_some(b_len);
@@ -455,14 +467,21 @@ fn bounded_levenshtein_by(
         } else {
             row[start - 1] = sentinel;
         }
+        let mut row_min = sentinel;
         for j in start..=end {
             let above = row[j];
             let value = (above + 1)
                 .min(row[j - 1] + 1)
-                .min(diagonal + usize::from(!equal(i - 1, j - 1)))
+                .min(diagonal + usize::from(!equal(offset + i - 1, offset + j - 1)))
                 .min(sentinel);
             diagonal = above;
             row[j] = value;
+            row_min = row_min.min(value);
+        }
+        // Every path to the final cell crosses this band. Future edits cannot
+        // rescue a row whose cheapest path already exceeds the allowed cost.
+        if row_min > limit {
+            return None;
         }
         if end < b_len {
             row[end + 1] = sentinel;
@@ -478,6 +497,34 @@ mod tests {
 
     const SPEED_ALIASES: &[&str] = &["speed", "cmod", "mmod", "xmod"];
     const NOTESKIN_ALIASES: &[&str] = &["arrows", "skin", "notes"];
+
+    #[test]
+    fn bounded_distance_matches_full_distance_at_every_short_word_threshold() {
+        let mut words = vec![String::new()];
+        for len in 1..=5 {
+            for bits in 0..1usize << len {
+                words.push(
+                    (0..len)
+                        .map(|i| if bits & (1 << i) == 0 { 'a' } else { 'b' })
+                        .collect(),
+                );
+            }
+        }
+        for a in &words {
+            for b in &words {
+                let distance = strsim::levenshtein(a, b);
+                for limit in 0..=6 {
+                    assert_eq!(
+                        bounded_levenshtein_by(a.len(), b.len(), limit, |i, j| {
+                            a.as_bytes()[i] == b.as_bytes()[j]
+                        }),
+                        (distance <= limit).then_some(distance),
+                        "{a:?} / {b:?}, limit {limit}",
+                    );
+                }
+            }
+        }
+    }
 
     fn score(query: &str, label: &str) -> Option<i32> {
         subsequence_score(&query_chars(query), label)
