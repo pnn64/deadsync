@@ -181,6 +181,11 @@ pub fn write_resampler_output(
     let produced_frames = produced_frames
         .min(out[0].len())
         .min(out.iter().map(Vec::len).min().unwrap_or(0));
+    if out_ch == 1 {
+        // Mono uses the first channel; the shortest input still limits output.
+        write_mono_output(&out[0][..produced_frames], out_tmp);
+        return produced_frames;
+    }
     let produced_samples = produced_frames.saturating_mul(out_ch);
     resize_output(out_tmp, produced_samples);
     for frame in 0..produced_frames {
@@ -191,6 +196,14 @@ pub fn write_resampler_output(
         }
     }
     produced_frames
+}
+
+// Keep the vector append loop separate from the existing stereo conversion
+// loops so its buffer-growth machinery does not enlarge their function body.
+#[inline(never)]
+fn write_mono_output(input: &[f32], output: &mut Vec<i16>) {
+    output.clear();
+    output.extend(input.iter().copied().map(sample_to_i16));
 }
 
 #[inline]
@@ -328,8 +341,13 @@ pub fn apply_fade_envelope(
     if start_volume > 0.9999 && end_volume > 0.9999 {
         return;
     }
+    if start_volume == 0.0 && end_volume == 0.0 {
+        // Preserve any trailing samples that do not form a complete frame.
+        samples[..frames * channels].fill(0);
+        return;
+    }
     let frames_f = frames as f32;
-    for frame in 0..frames {
+    for (frame, samples) in samples.chunks_exact_mut(channels).enumerate() {
         let t = frame as f32 / frames_f;
         let volume = (end_volume - start_volume)
             .mul_add(t, start_volume)
@@ -337,10 +355,9 @@ pub fn apply_fade_envelope(
         if (volume - 1.0).abs() < 0.0001 {
             continue;
         }
-        for channel in 0..channels {
-            let index = frame * channels + channel;
-            let scaled = f32::from(samples[index]) * volume;
-            samples[index] = scaled.round().clamp(-32768.0, 32767.0) as i16;
+        for sample in samples {
+            let scaled = f32::from(*sample) * volume;
+            *sample = scaled.round() as i16;
         }
     }
 }
