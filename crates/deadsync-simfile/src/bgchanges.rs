@@ -105,11 +105,54 @@ fn bgchange_field_range(changes: &str, start: usize, end: usize) -> Cow<'_, str>
 }
 
 fn match_bgchange_entry_end(changes: &str, start: usize, entries: &[String]) -> Option<usize> {
+    if entries.is_empty() {
+        return None;
+    }
+    let input = &changes.as_bytes()[start..];
+    // Probe a bounded prefix once per filename field, not once per directory
+    // entry. Newline-heavy legacy tags keep their original matching loop.
+    let probe_len = input.len().min(64);
+    if input[..probe_len].contains(&b'\n') {
+        return match_bgchange_entries_with_newlines(changes, start, entries);
+    }
+    entries.iter().find_map(|entry| {
+        let expected = entry.as_bytes();
+        let prefix = input.get(..expected.len())?;
+        // Most directory entries differ immediately. Reject them before the
+        // longer slice comparison; the probe ruled out leading LF/CRLF.
+        if let (Some(actual), Some(expected)) = (input.first(), expected.first())
+            && !actual.eq_ignore_ascii_case(expected)
+        {
+            return None;
+        }
+        if (expected.len() <= probe_len || !prefix[probe_len..].contains(&b'\n'))
+            && !matches!(
+                input.get(expected.len()..),
+                Some([b'\n', ..] | [b'\r', b'\n', ..])
+            )
+        {
+            return (matches!(input.get(expected.len()), None | Some(b'=') | Some(b','))
+                && prefix.eq_ignore_ascii_case(expected))
+            .then_some(start + expected.len());
+        }
+        match_bgchange_entry_end_one(changes, start, entry)
+    })
+}
+
+// Keep the legacy scan in its own loop so the ordinary-name fast path does not
+// increase its register pressure or prevent inlining the per-entry matcher.
+#[inline(never)]
+fn match_bgchange_entries_with_newlines(
+    changes: &str,
+    start: usize,
+    entries: &[String],
+) -> Option<usize> {
     entries
         .iter()
         .find_map(|entry| match_bgchange_entry_end_one(changes, start, entry))
 }
 
+#[inline(always)]
 fn match_bgchange_entry_end_one(changes: &str, start: usize, entry: &str) -> Option<usize> {
     let input = changes.as_bytes();
     let mut input_index = start;
