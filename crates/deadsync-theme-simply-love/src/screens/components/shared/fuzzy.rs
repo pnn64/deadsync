@@ -2,12 +2,12 @@
 //! aliases, so this is shared by the setting search and the song search.
 //!
 //! Subsequence scoring (fzf-style) first; an edit-distance fallback via
-//! `strsim` runs only when that finds nothing, so typos like `prespective`
+//! bounded dynamic programming runs only when that finds nothing, so typos like `prespective`
 //! still resolve without costing anything on normal queries.
 //!
 //! Everything is sized for a catalog-per-keystroke budget: the query is folded
-//! once, scoring allocates nothing, and the fallback skips candidates whose
-//! length already puts them out of range.
+//! once, subsequence scoring allocates nothing, and the fallback stays inline
+//! for ordinary interactive queries and skips words that cannot improve its score.
 //!
 //! Scores are an ordering within a single query, not a stable scale.
 
@@ -194,7 +194,12 @@ pub fn best_match_score(query: &Query, label: &str, aliases: &[&str]) -> Option<
 #[inline]
 fn subsequence_score_prepared(query: &Query, candidate: &str) -> Option<i32> {
     if query.ascii && candidate.is_ascii() {
-        subsequence_score_ascii(&query.chars, candidate.as_bytes())
+        // Dispatch here so short labels do not pay for an extra scorer call.
+        if candidate.len() <= 32 {
+            subsequence_score_ascii_scalar(&query.chars, candidate.as_bytes())
+        } else {
+            subsequence_score_ascii(&query.chars, candidate.as_bytes())
+        }
     } else {
         subsequence_score(&query.chars, candidate)
     }
@@ -205,6 +210,81 @@ fn subsequence_score_prepared(query: &Query, candidate: &str) -> Option<i32> {
 /// preserves the generic scorer's ordering without UTF-8 decoding or Unicode
 /// classification in the inner loop.
 fn subsequence_score_ascii(query: &[char], candidate: &[u8]) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+
+    // Prefix matches need only contiguous and boundary bonuses. Keep their
+    // common loop separate from the position tracking needed for gaps.
+    let mut score = PREFIX_BONUS;
+    let mut matched = 0;
+    let mut previous = b' ';
+    for (&ch, &wanted) in candidate.iter().zip(query) {
+        if char::from(ch.to_ascii_lowercase()) != wanted {
+            break;
+        }
+        if matched != 0 {
+            score += CONTIGUOUS_BONUS;
+        }
+        if !previous.is_ascii_alphanumeric()
+            || (previous.is_ascii_lowercase() && ch.is_ascii_uppercase())
+        {
+            score += BOUNDARY_BONUS;
+        }
+        previous = ch;
+        matched += 1;
+    }
+    if matched == query.len() {
+        return Some(score - (candidate.len() as i32) / 8);
+    }
+    subsequence_score_ascii_tail(query, candidate, matched, score)
+}
+
+fn subsequence_score_ascii_tail(
+    query: &[char],
+    candidate: &[u8],
+    matched: usize,
+    prefix_score: i32,
+) -> Option<i32> {
+    let mut score = if matched == 0 { 0 } else { prefix_score };
+    let mut next = matched;
+    for (index, &wanted) in query.iter().enumerate().skip(matched) {
+        // The prepared-query ASCII guard makes this narrowing exact.
+        let lower = wanted as u8;
+        let pos = if candidate.get(next)?.to_ascii_lowercase() == lower {
+            next
+        } else {
+            let rest = &candidate[next + 1..];
+            let offset = if rest.len() < 32 {
+                rest.iter()
+                    .position(|ch| ch.to_ascii_lowercase() == lower)?
+            } else {
+                memchr::memchr2(lower, lower.to_ascii_uppercase(), rest)?
+            };
+            next + 1 + offset
+        };
+        if index == 0 {
+            // A failed prefix cannot start at zero. Its offset still affects
+            // the score even when byte search skips the preceding text.
+            score -= pos as i32;
+        } else if pos == next {
+            score += CONTIGUOUS_BONUS;
+        } else {
+            score -= ((pos - next) as i32).min(GAP_PENALTY_MAX);
+        }
+        let ch = candidate[pos];
+        if pos == 0
+            || !candidate[pos - 1].is_ascii_alphanumeric()
+            || (candidate[pos - 1].is_ascii_lowercase() && ch.is_ascii_uppercase())
+        {
+            score += BOUNDARY_BONUS;
+        }
+        next = pos + 1;
+    }
+    Some(score - (candidate.len() as i32) / 8)
+}
+
+fn subsequence_score_ascii_scalar(query: &[char], candidate: &[u8]) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
@@ -276,9 +356,11 @@ pub fn subsequence_score(query: &[char], candidate: &str) -> Option<i32> {
     let mut prev_char: Option<char> = None;
     let mut cand_len = 0usize;
 
-    for (pos, ch) in candidate.chars().enumerate() {
-        cand_len = pos + 1;
-        if qi < query.len() && fold(ch) == query[qi] {
+    let mut chars = candidate.chars();
+    while let Some(ch) = chars.next() {
+        let pos = cand_len;
+        cand_len += 1;
+        if fold(ch) == query[qi] {
             if first_match.is_none() {
                 first_match = Some(pos);
             }
@@ -298,6 +380,13 @@ pub fn subsequence_score(query: &[char], candidate: &str) -> Option<i32> {
             }
             prev_match = Some(pos);
             qi += 1;
+            if qi == query.len() {
+                // Only the total scalar count affects the unmatched suffix.
+                // Chars::count counts UTF-8 boundaries without decoding each
+                // remaining scalar through the scoring loop.
+                cand_len += chars.count();
+                break;
+            }
         }
         prev_char = Some(ch);
     }
@@ -376,12 +465,15 @@ fn typo_score_parts(query: &[char], query_ascii: bool, candidate: &str) -> Optio
         .split_whitespace()
         .filter(|word| word.len() != candidate.len());
     for word in std::iter::once(candidate).chain(words) {
+        // Equal or worse distances cannot change the score. Once a close word
+        // exists, spend only the edit budget required to improve it.
+        let limit = best_distance.map_or(threshold, |best| best - 1);
         let distance = if query_ascii && word.is_ascii() {
             let bytes = word.as_bytes();
-            if bytes.len().abs_diff(qlen) > threshold {
+            if bytes.len().abs_diff(qlen) > limit {
                 continue;
             }
-            bounded_levenshtein_by(qlen, bytes.len(), threshold, |qi, wi| {
+            bounded_levenshtein_by(qlen, bytes.len(), limit, |qi, wi| {
                 query[qi] == char::from(bytes[wi].to_ascii_lowercase())
             })
         } else {
@@ -392,20 +484,23 @@ fn typo_score_parts(query: &[char], query_ascii: bool, candidate: &str) -> Optio
             // Case folding keeps one scalar per input here. Count before
             // materializing: long unrelated Unicode titles should never spill
             // the inline buffer just to fail the length guard.
-            if word.chars().count().abs_diff(qlen) > threshold {
+            if word.chars().count().abs_diff(qlen) > limit {
                 continue;
             }
             let word_folded: SmallVec<[char; EDIT_DISTANCE_STACK_CAPACITY]> =
                 word.chars().map(fold).collect();
-            bounded_levenshtein_by(qlen, word_folded.len(), threshold, |qi, wi| {
+            bounded_levenshtein_by(qlen, word_folded.len(), limit, |qi, wi| {
                 query[qi] == word_folded[wi]
             })
         };
         let Some(distance) = distance else {
             continue;
         };
-        best_distance = Some(best_distance.map_or(distance, |b| b.min(distance)));
-        if best_distance == Some(0) {
+        best_distance = Some(distance);
+        // This fallback is called only after the whole-label subsequence
+        // failed. An exact word would have been a subsequence too, so one edit
+        // is already the best possible fallback result.
+        if distance <= 1 {
             break;
         }
     }
