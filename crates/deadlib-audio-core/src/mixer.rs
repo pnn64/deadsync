@@ -194,6 +194,14 @@ fn mix_sfx_samples(src: &[i16], dst: &mut [f32], gain: f32) {
         }
         return;
     }
+    if gain == 0.0 {
+        // A zero product needs no normalization or fused multiply-add. Still
+        // add its sign to preserve signed-zero output and NaN propagation.
+        for (dst, &src) in dst.iter_mut().zip(src) {
+            *dst += f32::from(src) * gain;
+        }
+        return;
+    }
     for (dst, &src) in dst.iter_mut().zip(src) {
         *dst = i16_to_f32(src).mul_add(gain, *dst);
     }
