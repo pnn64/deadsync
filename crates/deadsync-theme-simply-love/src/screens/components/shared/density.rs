@@ -49,6 +49,17 @@ pub struct DensityHistCache {
     scaled_width: f32,
 }
 
+// Mesh construction only reads columns. One-shot callers can borrow their
+// temporary columns; long-lived caches keep their shared ownership unchanged.
+#[derive(Clone, Copy)]
+struct HistView<'a> {
+    cols: &'a [HistCol],
+    bottom_color: [f32; 4],
+    height: f32,
+    scaled_width: f32,
+}
+
+#[inline]
 fn build_hist_cols(
     measure_nps: &[f64],
     peak_nps: f64,
@@ -72,6 +83,10 @@ fn build_hist_cols(
 
     let mut cols: Vec<HistCol> = Vec::with_capacity(measure_nps.len().saturating_add(1));
     let mut first_step_has_occurred = false;
+    // The first sampled column must have positive density, so a NaN key
+    // cannot hit before a height has been computed.
+    let mut previous_nps_bits = f32::NAN.to_bits();
+    let mut previous_bar_h = f32::NAN;
 
     for (i, &nps_f64) in measure_nps.iter().enumerate() {
         let nps = nps_f64 as f32;
@@ -86,11 +101,14 @@ fn build_hist_cols(
             continue;
         };
         let x = ((t - first_second) / denom_t) * width;
-        let bar_h = ((nps / peak) * height).round();
+        // Repeated density values share their rounded height. Compare bits so
+        // signed zero and nonfinite input keep the same arithmetic inputs.
+        if previous_nps_bits != nps.to_bits() {
+            previous_bar_h = ((nps / peak) * height).round();
+            previous_nps_bits = nps.to_bits();
+        }
+        let bar_h = previous_bar_h;
         let top_y = height - bar_h;
-        let frac = (bar_h / height).abs();
-        let top_color = lerp_color(frac, blue, purple);
-
         if cols.len() >= 2 {
             let a = cols[cols.len() - 1];
             let b = cols[cols.len() - 2];
@@ -101,6 +119,10 @@ fn build_hist_cols(
             }
         }
 
+        // A collapsed plateau keeps the preceding column's color. Compute a
+        // new color only for columns that will actually be stored.
+        let frac = (bar_h / height).abs();
+        let top_color = lerp_color(frac, blue, purple);
         cols.push(HistCol {
             x,
             top_y,
@@ -131,6 +153,9 @@ pub fn build_density_histogram_cache(
     desaturation: Option<f32>,
     alpha: f32,
 ) -> Option<DensityHistCache> {
+    if measure_nps.len() <= 1 {
+        return None;
+    }
     let scaled_width = scaled_width.max(0.0);
     let height = height.max(0.0);
     if scaled_width <= 0.0 || height <= 0.0 {
@@ -178,50 +203,21 @@ fn push_hist_segment(
     bottom_y: f32,
     bottom_color: [f32; 4],
 ) {
-    let ax = a.x - left;
-    let bx = b.x - left;
-
-    out.push(MeshVertex {
-        pos: [ax, bottom_y],
-        color: bottom_color,
-    });
-    out.push(MeshVertex {
-        pos: [ax, a.top_y],
-        color: a.top_color,
-    });
-    out.push(MeshVertex {
-        pos: [bx, bottom_y],
-        color: bottom_color,
-    });
-
-    out.push(MeshVertex {
-        pos: [ax, a.top_y],
-        color: a.top_color,
-    });
-    out.push(MeshVertex {
-        pos: [bx, b.top_y],
-        color: b.top_color,
-    });
-    out.push(MeshVertex {
-        pos: [bx, bottom_y],
-        color: bottom_color,
-    });
+    out.extend_from_slice(&hist_segment_vertices(a, b, left, bottom_y, bottom_color));
 }
 
 #[inline(always)]
-fn write_hist_segment(
-    dst: &mut [MeshVertex],
-    written: usize,
+fn hist_segment_vertices(
     a: HistCol,
     b: HistCol,
     left: f32,
     bottom_y: f32,
     bottom_color: [f32; 4],
-) -> usize {
+) -> [MeshVertex; 6] {
     let ax = a.x - left;
     let bx = b.x - left;
 
-    let verts = [
+    [
         MeshVertex {
             pos: [ax, bottom_y],
             color: bottom_color,
@@ -246,12 +242,41 @@ fn write_hist_segment(
             pos: [bx, bottom_y],
             color: bottom_color,
         },
-    ];
+    ]
+}
+
+#[inline(always)]
+fn write_hist_segment(
+    dst: &mut [MeshVertex],
+    written: usize,
+    a: HistCol,
+    b: HistCol,
+    left: f32,
+    bottom_y: f32,
+    bottom_color: [f32; 4],
+) -> usize {
+    let verts = hist_segment_vertices(a, b, left, bottom_y, bottom_color);
     dst[written..written + verts.len()].copy_from_slice(&verts);
     written + verts.len()
 }
 
 impl DensityHistCache {
+    fn view(&self) -> HistView<'_> {
+        HistView {
+            cols: &self.cols,
+            bottom_color: self.bottom_color,
+            height: self.height,
+            scaled_width: self.scaled_width,
+        }
+    }
+
+    #[must_use]
+    pub fn mesh(&self, offset: f32, visible_width: f32) -> Vec<MeshVertex> {
+        self.view().mesh(offset, visible_width)
+    }
+}
+
+impl HistView<'_> {
     fn visible_window(&self, offset: f32, visible_width: f32) -> Option<HistWindow> {
         let visible_width = visible_width.max(0.0);
         if visible_width <= 0.0 || self.scaled_width <= 0.0 || self.height <= 0.0 {
@@ -387,6 +412,7 @@ pub fn update_density_hist_mesh(
         *mesh = None;
         return;
     };
+    let cache = cache.view();
     let Some(window) = cache.visible_window(offset, visible_width) else {
         *mesh = None;
         return;
@@ -420,6 +446,7 @@ pub fn update_density_hist_mesh_reusable(
         *mesh = None;
         return;
     };
+    let cache = cache.view();
     let Some(window) = cache.visible_window(offset, visible_width) else {
         *mesh = None;
         return;
@@ -435,8 +462,32 @@ pub fn update_density_hist_mesh_reusable(
 
     let vertices = Arc::get_mut(mesh.as_mut().expect("mesh initialized above"))
         .expect("mesh has no other owners");
-    vertices.resize(len, MeshVertex::default());
-    let written = cache.fill_mesh_vertices(vertices, window);
+    if vertices.len() >= len {
+        let written = cache.fill_mesh_vertices(vertices, window);
+        vertices.truncate(written);
+        debug_assert_eq!(written, len);
+        return;
+    }
+    vertices.clear();
+    vertices.reserve(len);
+    let mut prev = None;
+    let mut written = 0;
+    // Rebuild growing meshes in the retained allocation without zero-filling
+    // vertices that would immediately be overwritten.
+    cache.visit_window_points(window, |point| {
+        if let Some(last) = prev {
+            push_hist_segment(
+                vertices,
+                last,
+                point,
+                window.left,
+                cache.height,
+                cache.bottom_color,
+            );
+            written += 6;
+        }
+        prev = Some(point);
+    });
     debug_assert_eq!(written, len);
 }
 
@@ -454,6 +505,9 @@ pub fn build_density_histogram_mesh(
     desaturation: Option<f32>,
     alpha: f32,
 ) -> Vec<MeshVertex> {
+    if measure_nps.len() <= 1 {
+        return Vec::new();
+    }
     let scaled_width = scaled_width.max(0.0);
     let height = height.max(0.0);
     let visible_width = visible_width.max(0.0);
@@ -461,7 +515,7 @@ pub fn build_density_histogram_mesh(
         return Vec::new();
     }
 
-    let Some(cache) = build_density_histogram_cache(
+    let (cols, bottom_color) = build_hist_cols(
         measure_nps,
         peak_nps,
         measure_seconds,
@@ -471,10 +525,20 @@ pub fn build_density_histogram_mesh(
         height,
         desaturation,
         alpha,
-    ) else {
+    );
+    if cols.len() < 2 {
         return Vec::new();
-    };
-    cache.mesh(offset, visible_width)
+    }
+    // Release capacity discarded by plateau compression before allocating the
+    // mesh, while avoiding the cache's additional Arc allocation and copy.
+    let cols = cols.into_boxed_slice();
+    HistView {
+        cols: &cols,
+        bottom_color,
+        height,
+        scaled_width,
+    }
+    .mesh(offset, visible_width)
 }
 
 #[cfg(test)]
