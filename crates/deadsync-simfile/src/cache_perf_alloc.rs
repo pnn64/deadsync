@@ -1,4 +1,4 @@
-//! Scoped allocation checks for production hot-path regression tests.
+// Thread-local allocation accounting for the cache benchmarks.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -10,14 +10,17 @@ pub struct Churn {
     pub frees: usize,
     pub allocated_bytes: usize,
     pub freed_bytes: usize,
-    pub peak_added_bytes: usize,
+    pub peak_bytes: usize,
 }
 
 thread_local! {
     static COUNTS: Cell<Option<Churn>> = const { Cell::new(None) };
 }
 
-pub struct CountedSystem;
+struct CountedSystem;
+
+#[global_allocator]
+static ALLOCATOR: CountedSystem = CountedSystem;
 
 fn record(update: impl FnOnce(&mut Churn)) {
     // TLS may be unavailable during thread teardown. Counting itself never
@@ -25,8 +28,8 @@ fn record(update: impl FnOnce(&mut Churn)) {
     let _ = COUNTS.try_with(|counts| {
         if let Some(mut current) = counts.get() {
             update(&mut current);
-            current.peak_added_bytes = current
-                .peak_added_bytes
+            current.peak_bytes = current
+                .peak_bytes
                 .max(current.allocated_bytes.saturating_sub(current.freed_bytes));
             counts.set(Some(current));
         }
@@ -92,6 +95,16 @@ impl Drop for Tracking {
     }
 }
 
+#[allow(dead_code)] // This shared helper is optional in allocation-measurement suites.
+pub fn assert_no_churn(work: impl FnOnce()) {
+    let (_, counts) = measure(work);
+    assert_eq!(
+        counts,
+        Churn::default(),
+        "hot path allocated or freed memory"
+    );
+}
+
 pub fn measure<T>(work: impl FnOnce() -> T) -> (T, Churn) {
     let tracking = Tracking::start();
     let result = work();
@@ -99,6 +112,3 @@ pub fn measure<T>(work: impl FnOnce() -> T) -> (T, Churn) {
     drop(tracking);
     (result, counts)
 }
-
-#[global_allocator]
-static ALLOCATOR: CountedSystem = CountedSystem;
