@@ -1,4 +1,4 @@
-//! Scoped allocation checks for production hot-path regression tests.
+// Thread-local allocation accounting for the metadata benchmarks.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -10,14 +10,14 @@ pub struct Churn {
     pub frees: usize,
     pub allocated_bytes: usize,
     pub freed_bytes: usize,
-    pub peak_added_bytes: usize,
+    pub peak_bytes: usize,
 }
 
 thread_local! {
     static COUNTS: Cell<Option<Churn>> = const { Cell::new(None) };
 }
 
-pub struct CountedSystem;
+struct CountedSystem;
 
 #[global_allocator]
 static ALLOCATOR: CountedSystem = CountedSystem;
@@ -28,8 +28,8 @@ fn record(update: impl FnOnce(&mut Churn)) {
     let _ = COUNTS.try_with(|counts| {
         if let Some(mut current) = counts.get() {
             update(&mut current);
-            current.peak_added_bytes = current
-                .peak_added_bytes
+            current.peak_bytes = current
+                .peak_bytes
                 .max(current.allocated_bytes.saturating_sub(current.freed_bytes));
             counts.set(Some(current));
         }
@@ -95,19 +95,97 @@ impl Drop for Tracking {
     }
 }
 
-pub fn assert_no_churn(work: impl FnOnce()) {
-    let (_, counts) = measure(work);
-    assert_eq!(
-        counts,
-        Churn::default(),
-        "hot path allocated or freed memory"
-    );
-}
-
 pub fn measure<T>(work: impl FnOnce() -> T) -> (T, Churn) {
     let tracking = Tracking::start();
     let result = work();
     let counts = COUNTS.get().expect("tracking is active");
     drop(tracking);
     (result, counts)
+}
+
+use std::time::Instant;
+
+/// Alternate original and current implementations, then report paired medians.
+pub fn compare(
+    label: &str,
+    iterations: usize,
+    mut original: impl FnMut(),
+    mut current: impl FnMut(),
+) {
+    let mut elapsed = [Vec::with_capacity(9), Vec::with_capacity(9)];
+    let mut counts = [iterations; 2];
+    for sample in 0..10 {
+        for variant in [sample % 2, 1 - sample % 2] {
+            let count = counts[variant];
+            let nanos = if variant == 0 {
+                batch(count, &mut original)
+            } else {
+                batch(count, &mut current)
+            };
+            if sample == 0 {
+                // Give fast paths roughly two milliseconds per measured batch.
+                // Bound iteration counts even for an unusually fast warmup.
+                let batches = 2_000_000_u128.div_ceil(nanos).clamp(1, 1000) as usize;
+                counts[variant] = count.saturating_mul(batches).min(1_000_000);
+            } else {
+                elapsed[variant].push(nanos as f64 / count as f64);
+            }
+        }
+    }
+    for samples in &mut elapsed {
+        samples.sort_by(f64::total_cmp);
+    }
+    let original = elapsed[0][4];
+    let current = elapsed[1][4];
+    println!(
+        "{label}: original {original:.2} ns/op, current {current:.2} ns/op, {:.2}x throughput",
+        original / current
+    );
+}
+
+fn batch(count: usize, work: &mut impl FnMut()) -> u128 {
+    let start = Instant::now();
+    for _ in 0..count {
+        work();
+    }
+    start.elapsed().as_nanos().max(1)
+}
+
+/// Prepare owned inputs outside timing; consume inputs and outputs inside it.
+pub fn compare_owned<T: Clone>(
+    label: &str,
+    iterations: usize,
+    input: &T,
+    mut original: impl FnMut(T),
+    mut current: impl FnMut(T),
+) {
+    let mut elapsed = [Vec::with_capacity(9), Vec::with_capacity(9)];
+    for sample in 0..10 {
+        for variant in [sample % 2, 1 - sample % 2] {
+            let inputs = vec![input.clone(); iterations];
+            let start = Instant::now();
+            if variant == 0 {
+                for input in inputs {
+                    original(input);
+                }
+            } else {
+                for input in inputs {
+                    current(input);
+                }
+            }
+            let nanos = start.elapsed().as_nanos() as f64 / iterations as f64;
+            if sample > 0 {
+                elapsed[variant].push(nanos);
+            }
+        }
+    }
+    for samples in &mut elapsed {
+        samples.sort_by(f64::total_cmp);
+    }
+    println!(
+        "{label}: original {:.2} ns/op, current {:.2} ns/op, {:.3}x throughput",
+        elapsed[0][4],
+        elapsed[1][4],
+        elapsed[0][4] / elapsed[1][4]
+    );
 }
