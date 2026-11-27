@@ -1,75 +1,54 @@
 //! An endpoint exposing only IAudioClient models Windows 7 capability discovery.
 use super::*;
 
-#[implement(Audio::IAudioClient)]
 struct LegacyClient {
-    inner: Audio::IAudioClient,
+    inner: Com<IAudioClient>,
 }
 
-impl Audio::IAudioClient_Impl for LegacyClient_Impl {
-    fn Initialize(
-        &self,
-        mode: Audio::AUDCLNT_SHAREMODE,
-        flags: u32,
-        duration: i64,
-        period: i64,
-        format: *const Audio::WAVEFORMATEX,
-        session: *const GUID,
-    ) -> Result<()> {
-        // SAFETY: this forwards the production caller's live format/session
-        // pointers to the mock without retaining them.
-        unsafe {
-            self.inner
-                .Initialize(mode, flags, duration, period, format, Some(session))
-        }
-    }
-    fn GetBufferSize(&self) -> Result<u32> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetDevicePeriod(&self, _: *mut i64, _: *mut i64) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetStreamLatency(&self) -> Result<i64> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetCurrentPadding(&self) -> Result<u32> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn IsFormatSupported(
-        &self,
-        _: Audio::AUDCLNT_SHAREMODE,
-        _: *const Audio::WAVEFORMATEX,
-        _: *mut *mut Audio::WAVEFORMATEX,
-    ) -> HRESULT {
-        Foundation::E_NOTIMPL
-    }
-    fn GetMixFormat(&self) -> Result<*mut Audio::WAVEFORMATEX> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn Start(&self) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn Stop(&self) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn Reset(&self) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn SetEventHandle(&self, _: Foundation::HANDLE) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetService(&self, _: *const GUID, _: *mut *mut c_void) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
+static LEGACY_CLIENT: IAudioClientVtbl = IAudioClientVtbl {
+    base: mock::unknown::<LegacyClient>(),
+    Initialize: legacy_initialize,
+    GetBufferSize: not_implemented!(*mut u32),
+    GetStreamLatency: not_implemented!(*mut i64),
+    GetCurrentPadding: not_implemented!(*mut u32),
+    IsFormatSupported: not_implemented!(i32, *const WaveFormatEx, *mut *mut WaveFormatEx),
+    GetMixFormat: not_implemented!(*mut *mut WaveFormatEx),
+    GetDevicePeriod: not_implemented!(*mut i64, *mut i64),
+    Start: not_implemented!(),
+    Stop: not_implemented!(),
+    Reset: 0,
+    SetEventHandle: not_implemented!(*mut c_void),
+    GetService: not_implemented!(*const Guid, *mut *mut c_void),
+};
+
+static LEGACY_CLIENT_IIDS: [Guid; 1] = [IAudioClient::IID];
+
+unsafe extern "system" fn legacy_initialize(
+    this: *mut c_void,
+    mode: i32,
+    flags: u32,
+    duration: i64,
+    period: i64,
+    format: *const WaveFormatEx,
+    session: *const Guid,
+) -> HResult {
+    // SAFETY: this forwards the production caller's live format/session
+    // pointers to the mock without retaining them.
+    unsafe {
+        let inner = &mock::state::<LegacyClient>(this).inner;
+        (inner.vtbl().Initialize)(inner.as_raw(), mode, flags, duration, period, format, session)
     }
 }
 
 #[test]
 fn missing_modern_interface_uses_original_win7_initialization() {
     let calls = Calls::default();
-    let client: Audio::IAudioClient = LegacyClient {
+    let legacy = LegacyClient {
         inner: mock(&calls, None),
-    }
-    .into();
+    };
+    // SAFETY: `LEGACY_CLIENT` is an IAudioClient vtable for `LegacyClient`.
+    let client: Com<IAudioClient> =
+        unsafe { mock::object(legacy, &LEGACY_CLIENT, &LEGACY_CLIENT_IIDS) };
     let opened = initialize_shared_client(client, &float_format(2, 48_000), || {
         panic!("Windows 7 must reuse the uninitialized legacy client")
     })
@@ -78,8 +57,8 @@ fn missing_modern_interface_uses_original_win7_initialization() {
     assert_eq!(
         *calls.borrow(),
         [Call::Legacy(
-            Audio::AUDCLNT_SHAREMODE_SHARED.0,
-            Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            com::AUDCLNT_SHAREMODE_SHARED,
+            com::AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
             0,
             0
         )]

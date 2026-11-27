@@ -5,10 +5,11 @@ use deadlib_audio_core::{
     OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver, note_output_underrun,
     publish_output_timing, publish_output_timing_quality, report_audio_render_callback,
 };
-use deadlib_platform::host_time::now_nanos;
-use libloading::Library;
-use log::{info, warn};
-use std::ffi::{c_char, c_int, c_uint, c_void};
+use deadlib_audio_core::diag::Level;
+use deadlib_audio_core::{info, log_enabled, warn};
+use deadlib_os::dylib::Library;
+use deadlib_os::host_time::now_nanos;
+use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use std::ptr;
 use std::slice;
 use std::sync::OnceLock;
@@ -19,9 +20,9 @@ const JACK_PROBE_CLIENT_NAME: &[u8] = b"audio_output_probe\0";
 const JACK_LEFT_PORT_NAME: &[u8] = b"out_l\0";
 const JACK_RIGHT_PORT_NAME: &[u8] = b"out_r\0";
 const JACK_NO_START_SERVER: c_int = 1;
-const JACK_PORT_IS_INPUT: libc::c_ulong = 1;
-const JACK_PORT_IS_OUTPUT: libc::c_ulong = 2;
-const JACK_PORT_IS_PHYSICAL: libc::c_ulong = 4;
+const JACK_PORT_IS_INPUT: c_ulong = 1;
+const JACK_PORT_IS_OUTPUT: c_ulong = 2;
+const JACK_PORT_IS_PHYSICAL: c_ulong = 4;
 /// `JackPlaybackLatency` in `jack_latency_callback_mode_t`.
 const JACK_PLAYBACK_LATENCY: c_int = 1;
 type JackNFrames = c_uint;
@@ -77,7 +78,7 @@ type JackGetPortsFn = unsafe extern "C" fn(
     client: *mut JackClientRaw,
     port_name_pattern: *const c_char,
     type_name_pattern: *const c_char,
-    flags: libc::c_ulong,
+    flags: c_ulong,
 ) -> *mut *const c_char;
 // SAFETY: Same FFI contract as above; the client and port-name pointers must all be valid JACK
 // objects / NUL-terminated strings.
@@ -92,8 +93,8 @@ type JackPortRegisterFn = unsafe extern "C" fn(
     client: *mut JackClientRaw,
     port_name: *const c_char,
     port_type: *const c_char,
-    flags: libc::c_ulong,
-    buffer_size: libc::c_ulong,
+    flags: c_ulong,
+    buffer_size: c_ulong,
 ) -> *mut JackPortRaw;
 // SAFETY: Same FFI contract as above; the client and port handles must come from JACK.
 type JackPortUnregisterFn =
@@ -223,31 +224,14 @@ fn load_jack_api() -> Result<JackApi, String> {
 }
 
 fn load_library(names: &[&str]) -> Result<Library, String> {
-    let mut last_err = None;
-    for name in names {
-        // SAFETY: loading a shared object is the intended `libloading` API here;
-        // we keep the returned handle alive for the full lifetime of any symbols
-        // resolved from it.
-        match unsafe { Library::new(*name) } {
-            Ok(lib) => return Ok(lib),
-            Err(err) => last_err = Some(format!("{name}: {err}")),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| "no candidate library names were provided".to_string()))
+    Library::open(names)
 }
 
 // SAFETY: The caller must choose `T` to match the actual symbol signature exported by `lib`.
 unsafe fn load_symbol<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
     // SAFETY: the caller chooses `T` to match the actual symbol signature, and
     // `lib` remains alive after the copied function pointer is returned.
-    unsafe { lib.get::<T>(name) }
-        .map(|sym| *sym)
-        .map_err(|err| {
-            format!(
-                "{}: {err}",
-                String::from_utf8_lossy(name).trim_end_matches('\0')
-            )
-        })
+    unsafe { lib.function::<T>(name) }
 }
 
 pub struct JackOutputPrep {
@@ -398,7 +382,7 @@ impl JackCallbackState {
                 zero_port(self.api, self.port_l, nframes);
                 zero_port(self.api, self.port_r, nframes);
             }
-            note_output_underrun(now_nanos(), log::log_enabled!(log::Level::Trace));
+            note_output_underrun(now_nanos(), log_enabled!(Level::Trace));
             return;
         }
         let latency_frames = self.playback_latency_frames();
@@ -413,7 +397,7 @@ impl JackCallbackState {
             },
             self.sfx_receiver.try_iter(),
         );
-        report_audio_render_callback(result, log::log_enabled!(log::Level::Trace), now_nanos);
+        report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
         // SAFETY: JACK owns the port buffers for exactly this callback invocation,
         // and `port_buffer` returns slices over those frame-local buffers.
         let left = unsafe { port_buffer(self.api, self.port_l, nframes) };

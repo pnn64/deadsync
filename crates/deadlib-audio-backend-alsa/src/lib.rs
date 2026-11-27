@@ -2,23 +2,22 @@
 
 #[cfg(test)]
 mod perf_tests;
+mod sys;
 
-use alsa::pcm::{Access, Format, HwParams, PCM, State, SwParams, TstampType};
-use alsa::{Ctl, Direction, ValueOr};
+use deadlib_audio_core::diag::Level;
 use deadlib_audio_core::{
     AudioOutputMode, CallbackClockSource, CallbackInfo, OutputBackendReady, OutputBufferMut,
-    OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver,
+    OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver, info, log_enabled,
     note_output_clock_fallback, note_output_underrun, publish_output_timing,
-    publish_output_timing_quality, report_audio_render_callback,
+    publish_output_timing_quality, report_audio_render_callback, warn,
 };
-use deadlib_platform::host_time::now_nanos;
-use libc::timespec;
-use log::{info, warn};
+use deadlib_os::host_time::now_nanos;
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::{self, JoinHandle};
+use sys::{Ctl, HwParams, Pcm, SwParams, TstampType, UFrames};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlsaAccessMode {
@@ -124,43 +123,47 @@ fn device_pcm_name(card: u32, device: u32, buffer: &mut [u8; 34]) -> &CStr {
 }
 
 pub fn enumerate_output_devices() -> Vec<AlsaOutputDevice> {
+    let cards = match sys::cards() {
+        Ok(cards) => cards,
+        Err(err) => {
+            warn!("Cannot list ALSA playback devices: {err}");
+            return Vec::new();
+        }
+    };
     let default_address = default_hw_pcm_address();
     let mut devices = Vec::new();
-    for card in alsa::card::Iter::new().filter_map(Result::ok) {
-        let card_index = card.get_index() as u32;
+    for card_index in cards {
         let mut control_name = [0; 14];
-        let Ok(ctl) = Ctl::open(control_pcm_name(card_index, &mut control_name), false) else {
+        let Ok(ctl) = Ctl::open(control_pcm_name(card_index, &mut control_name)) else {
             continue;
         };
         let card_info = ctl.card_info().ok();
         let fallback_card_name;
-        let card_name = match card_info.as_ref().and_then(|info| info.get_name().ok()) {
+        let card_name = match card_info.as_ref().and_then(sys::CardInfo::name) {
             Some(name) => name,
             None => {
-                fallback_card_name = card
-                    .get_name()
-                    .unwrap_or_else(|_| format!("Card {card_index}"));
+                fallback_card_name =
+                    sys::card_name(card_index).unwrap_or_else(|| format!("Card {card_index}"));
                 &fallback_card_name
             }
         };
-        for device_index in alsa::ctl::DeviceIter::new(&ctl) {
-            let Ok(playback_info) = ctl.pcm_info(device_index as u32, 0, Direction::Playback)
-            else {
+        for device_index in ctl.pcm_devices() {
+            let Ok(playback_info) = ctl.playback_info(device_index) else {
                 continue;
             };
             let mut pcm_name = [0; 34];
-            let pcm_id = device_pcm_name(card_index, device_index as u32, &mut pcm_name);
-            let name = match playback_info.get_name() {
-                Ok(device_name) => {
+            let pcm_id = device_pcm_name(card_index, device_index, &mut pcm_name);
+            let name = match playback_info.name() {
+                Some(device_name) => {
                     let mut name = String::with_capacity(card_name.len() + 2 + device_name.len());
                     name.push_str(card_name);
                     name.push_str(", ");
                     name.push_str(device_name);
                     name
                 }
-                Err(_) => format!("{card_name}, Device {device_index}"),
+                None => format!("{card_name}, Device {device_index}"),
             };
-            let is_default = default_address == Some((card_index, device_index as u32));
+            let is_default = default_address == Some((card_index, device_index));
             devices.push(build_output_device(pcm_id, name, is_default));
         }
     }
@@ -203,15 +206,14 @@ fn build_output_device(pcm_id: &CStr, name: String, is_default: bool) -> AlsaOut
     }
 }
 
-type DeviceProbeError = (&'static str, Option<alsa::Error>);
+type DeviceProbeError = (&'static str, Option<sys::Error>);
 
 fn probe_output_device(pcm_id: &CStr) -> Result<(Vec<u32>, u32, usize), DeviceProbeError> {
-    let pcm = PCM::open(pcm_id, Direction::Playback, false)
-        .map_err(|e| ("failed to open ALSA PCM", Some(e)))?;
+    let pcm = Pcm::open(pcm_id).map_err(|e| ("failed to open ALSA PCM", Some(e)))?;
     let hw = HwParams::any(&pcm).map_err(|e| ("failed to create ALSA hw params for", Some(e)))?;
-    hw.test_access(Access::RWInterleaved)
+    hw.test_access(sys::ACCESS_RW_INTERLEAVED)
         .map_err(|e| ("missing RW interleaved access for", Some(e)))?;
-    hw.test_format(Format::s16())
+    hw.test_format(sys::FORMAT_S16)
         .map_err(|e| ("missing signed 16-bit format for", Some(e)))?;
     let channels = preferred_channels(&hw).ok_or((
         "failed to determine a usable channel count for ALSA PCM",
@@ -437,12 +439,6 @@ fn render_thread_inner(
         prep.buffer_frames,
         prep.mode,
     )?;
-    let io = pcm.io_i16().map_err(|e| {
-        format!(
-            "failed to create ALSA i16 IO for '{}': {e}",
-            prep.device_name
-        )
-    })?;
     let period_ns = frames_to_nanos(actual.sample_rate_hz, actual.period_frames);
     let buffer_ns = frames_to_nanos(actual.sample_rate_hz, actual.buffer_frames);
     info!(
@@ -481,10 +477,9 @@ fn render_thread_inner(
             },
             sfx_receiver.try_iter(),
         );
-        report_audio_render_callback(result, log::log_enabled!(log::Level::Trace), now_nanos);
+        report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
         write_period(
             &pcm,
-            &io,
             &mix,
             actual.channels,
             stop_flag,
@@ -510,7 +505,7 @@ fn render_thread_inner(
             timing_after.estimated_output_delay_ns,
         );
     }
-    let _ = pcm.drop();
+    let _ = pcm.stop();
     Ok(())
 }
 
@@ -545,15 +540,15 @@ fn selected_pcm_id(
 }
 
 fn resolved_hw_pcm_address(pcm_id: &CStr) -> Option<(u32, u32)> {
-    let pcm = PCM::open(pcm_id, Direction::Playback, false).ok()?;
+    let pcm = Pcm::open(pcm_id).ok()?;
     let info = pcm.info().ok()?;
-    let card = info.get_card();
-    (card >= 0).then(|| (card as u32, info.get_device()))
+    let card = info.card();
+    (card >= 0).then(|| (card as u32, info.device()))
 }
 
 #[inline(always)]
-fn open_pcm(pcm_id: &CStr) -> Result<PCM, String> {
-    PCM::open(pcm_id, Direction::Playback, false).map_err(|e| {
+fn open_pcm(pcm_id: &CStr) -> Result<Pcm, String> {
+    Pcm::open(pcm_id).map_err(|e| {
         format!(
             "failed to open ALSA PCM '{}': {e}",
             pcm_id.to_string_lossy()
@@ -562,7 +557,7 @@ fn open_pcm(pcm_id: &CStr) -> Result<PCM, String> {
 }
 
 fn configure_probe(
-    pcm: &PCM,
+    pcm: &Pcm,
     sample_rate_hz: u32,
     channels: usize,
     mode: AlsaAccessMode,
@@ -578,7 +573,7 @@ fn configure_probe(
 }
 
 fn configure_run(
-    pcm: &PCM,
+    pcm: &Pcm,
     sample_rate_hz: u32,
     channels: usize,
     period_frames: u32,
@@ -596,7 +591,7 @@ fn configure_run(
 }
 
 fn configure_pcm(
-    pcm: &PCM,
+    pcm: &Pcm,
     sample_rate_hz: u32,
     channels: usize,
     mode: AlsaAccessMode,
@@ -604,9 +599,9 @@ fn configure_pcm(
     buffer_frames: Option<u32>,
 ) -> Result<AlsaParams, String> {
     let hw = HwParams::any(pcm).map_err(|e| format!("ALSA hw params query failed: {e}"))?;
-    hw.set_access(Access::RWInterleaved)
+    hw.set_access(sys::ACCESS_RW_INTERLEAVED)
         .map_err(|e| format!("ALSA interleaved access failed: {e}"))?;
-    hw.set_format(Format::s16())
+    hw.set_format(sys::FORMAT_S16)
         .map_err(|e| format!("ALSA S16 format setup failed: {e}"))?;
     hw.set_rate_resample(matches!(mode, AlsaAccessMode::Shared))
         .map_err(|e| format!("ALSA rate-resample setup failed: {e}"))?;
@@ -614,21 +609,23 @@ fn configure_pcm(
         .map_err(|e| format!("ALSA channel setup failed: {e}"))?;
     let actual_rate_hz = match mode {
         AlsaAccessMode::Shared => hw
-            .set_rate_near(sample_rate_hz.max(1), ValueOr::Nearest)
+            .set_rate_near(sample_rate_hz.max(1))
             .map_err(|e| format!("ALSA sample-rate setup failed: {e}"))?,
         AlsaAccessMode::Exclusive => {
-            hw.set_rate(sample_rate_hz.max(1), ValueOr::Nearest)
+            hw.set_rate(sample_rate_hz.max(1))
                 .map_err(|e| format!("ALSA exclusive sample-rate setup failed: {e}"))?;
             sample_rate_hz.max(1)
         }
     };
-    let target_period = period_frames.max(64) as alsa::pcm::Frames;
+    let target_period = UFrames::from(period_frames.max(64));
     let actual_period = hw
-        .set_period_size_near(target_period, ValueOr::Nearest)
+        .set_period_size_near(target_period)
         .map_err(|e| format!("ALSA period setup failed: {e}"))?;
-    let target_buffer = buffer_frames
-        .unwrap_or_else(|| (actual_period as u32).saturating_mul(2))
-        .max(actual_period as u32) as alsa::pcm::Frames;
+    let target_buffer = UFrames::from(
+        buffer_frames
+            .unwrap_or_else(|| (actual_period as u32).saturating_mul(2))
+            .max(actual_period as u32),
+    );
     let _actual_buffer = hw
         .set_buffer_size_near(target_buffer)
         .map_err(|e| format!("ALSA buffer setup failed: {e}"))?;
@@ -663,15 +660,15 @@ fn configure_pcm(
 
 fn apply_sw_params(
     sw: &SwParams<'_>,
-    pcm: &PCM,
+    pcm: &Pcm,
     period_frames: u32,
     buffer_frames: u32,
 ) -> Result<AlsaHostClock, String> {
-    sw.set_start_threshold(period_frames.max(1) as alsa::pcm::Frames)
+    sw.set_start_threshold(UFrames::from(period_frames.max(1)))
         .map_err(|e| format!("ALSA start-threshold setup failed: {e}"))?;
-    sw.set_avail_min(period_frames.max(1) as alsa::pcm::Frames)
+    sw.set_avail_min(UFrames::from(period_frames.max(1)))
         .map_err(|e| format!("ALSA avail-min setup failed: {e}"))?;
-    sw.set_stop_threshold(buffer_frames.max(period_frames) as alsa::pcm::Frames)
+    sw.set_stop_threshold(UFrames::from(buffer_frames.max(period_frames)))
         .map_err(|e| format!("ALSA stop-threshold setup failed: {e}"))?;
     sw.set_tstamp_mode(true)
         .map_err(|e| format!("ALSA timestamp-mode setup failed: {e}"))?;
@@ -686,8 +683,7 @@ fn apply_sw_params(
 }
 
 fn write_period(
-    pcm: &PCM,
-    io: &alsa::pcm::IO<'_, i16>,
+    pcm: &Pcm,
     mix: &[i16],
     channels: usize,
     stop_flag: &AtomicBool,
@@ -700,21 +696,21 @@ fn write_period(
             return Ok(());
         }
         let start = written_frames * channels;
-        match io.writei(&mix[start..]) {
+        match pcm.writei(&mix[start..], channels) {
             Ok(0) => {
-                let _ = pcm.wait(Some(100));
+                let _ = pcm.wait(100);
             }
             Ok(frames) => {
                 written_frames = written_frames.saturating_add(frames);
             }
             Err(err) => {
-                note_output_underrun(now_nanos(), log::log_enabled!(log::Level::Trace));
-                pcm.try_recover(err, true).map_err(|recover_err| {
+                note_output_underrun(now_nanos(), log_enabled!(Level::Trace));
+                pcm.recover(err).map_err(|recover_err| {
                     format!(
                         "ALSA write failed for '{device_name}' and could not recover: {recover_err}"
                     )
                 })?;
-                if pcm.state() == State::Prepared {
+                if pcm.state() == sys::STATE_PREPARED {
                     let _ = pcm.start();
                 }
             }
@@ -739,7 +735,7 @@ struct ClockSample {
 
 #[inline(always)]
 fn playback_status_timing(
-    pcm: &PCM,
+    pcm: &Pcm,
     sample_rate_hz: u32,
     host_clock: AlsaHostClock,
     clock_health: &mut AlsaClockHealth,
@@ -749,15 +745,14 @@ fn playback_status_timing(
     let Some(status) = pcm.status().ok() else {
         return fallback_timing(delay_frames_fallback, delay_ns_fallback, clock_health);
     };
-    let delay_frames = status.get_delay().max(0) as u32;
+    let delay_frames = status.delay.max(0) as u32;
     let delay_ns = frames_to_nanos(sample_rate_hz, delay_frames);
     let Some(sample) = sample_host_clock(host_clock) else {
         return fallback_timing(delay_frames, delay_ns, clock_health);
     };
-    let status_timestamp = status.get_htstamp();
     let Some(status_clock_nanos) = timespec_nanos(
-        i128::from(status_timestamp.tv_sec),
-        i128::from(status_timestamp.tv_nsec),
+        i128::from(status.htstamp.tv_sec),
+        i128::from(status.htstamp.tv_nsec),
     ) else {
         return fallback_timing(delay_frames, delay_ns, clock_health);
     };
@@ -801,7 +796,7 @@ fn fallback_timing(
     delay_ns: u64,
     clock_health: &mut AlsaClockHealth,
 ) -> PlaybackStatusTiming {
-    note_output_clock_fallback(now_nanos(), log::log_enabled!(log::Level::Trace));
+    note_output_clock_fallback(now_nanos(), log_enabled!(Level::Trace));
     clock_health.note_fallback();
     PlaybackStatusTiming {
         playback_host_nanos: now_nanos().saturating_add(delay_ns),
@@ -817,7 +812,7 @@ const fn worst_quality(a: OutputTimingQuality, b: OutputTimingQuality) -> Output
 }
 
 #[inline(always)]
-fn current_delay_frames_fallback(pcm: &PCM) -> u32 {
+fn current_delay_frames_fallback(pcm: &Pcm) -> u32 {
     pcm.delay().map(|delay| delay.max(0) as u32).unwrap_or(0)
 }
 
@@ -831,21 +826,11 @@ fn sample_host_clock(host_clock: AlsaHostClock) -> Option<ClockSample> {
 
 #[inline(always)]
 fn current_clock_nanos(host_clock: AlsaHostClock) -> Option<u64> {
-    let clock_id = match host_clock {
-        AlsaHostClock::Monotonic => libc::CLOCK_MONOTONIC,
-        AlsaHostClock::MonotonicRaw => libc::CLOCK_MONOTONIC_RAW,
-    };
-    let mut ts = timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `clock_gettime` writes into the provided stack `timespec`, and
-    // `clock_id` is chosen from the valid ALSA host-clock constants above.
-    let rc = unsafe { libc::clock_gettime(clock_id, &mut ts) };
-    if rc != 0 {
-        return None;
-    }
-    timespec_nanos(i128::from(ts.tv_sec), i128::from(ts.tv_nsec))
+    let time = sys::clock_time(match host_clock {
+        AlsaHostClock::Monotonic => sys::CLOCK_MONOTONIC,
+        AlsaHostClock::MonotonicRaw => sys::CLOCK_MONOTONIC_RAW,
+    })?;
+    timespec_nanos(i128::from(time.tv_sec), i128::from(time.tv_nsec))
 }
 
 #[inline(always)]

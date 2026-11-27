@@ -257,6 +257,12 @@ theme to describe an input or store a setting:
   FreeBSD OSS add their reported latency to the callback time.
   `deadlib-audio` owns backend discovery, startup, fallback, and sampling the
   callback's host clock. `deadsync-audio-stream` maps that line to song position.
+- The audio backends depend only on `deadlib-audio-core`, `deadlib-os`, and
+  `deadlib-spsc`; the core's queues come from `deadlib-spsc`. Each backend
+  declares the system calls it makes. `deadlib-os` loads ALSA, PipeWire,
+  PulseAudio, and JACK at run time (`dylib::library_api!`), and provides the
+  host clock, Windows error text, and MMCSS thread scheduling. Messages go
+  through `deadlib_audio_core::diag`, which `deadlib-audio` forwards to `log`.
 - Song and course scans receive additional song roots from the shell. Scan,
   reload, and stage callers supply the cache preferences, pack exclusions,
   and timing offsets needed for each operation. The shell supplies the music

@@ -75,8 +75,11 @@ Windows backend requires Windows 10 or later.
 ### Linux build dependencies (Ubuntu/Debian)
 ```bash
 sudo apt update
-sudo apt install --no-install-recommends build-essential clang cmake pkg-config libclang-dev libdbus-1-dev libudev-dev libasound2-dev libpipewire-0.3-dev libvulkan-dev libgl1-mesa-dev libshaderc-dev
+sudo apt install --no-install-recommends build-essential clang cmake pkg-config libclang-dev libdbus-1-dev libudev-dev libvulkan-dev libgl1-mesa-dev libshaderc-dev
 ```
+
+The audio backends need no development packages: ALSA, PipeWire, PulseAudio
+and JACK are loaded at run time, and a missing one only disables its backend.
 
 ### macOS build dependencies (Homebrew)
 

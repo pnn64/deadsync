@@ -2,28 +2,27 @@
 
 //! Event-driven WASAPI output with Windows 10 low-period shared streams and Windows 7 fallback.
 
+mod com;
 mod init;
 
+use com::{
+    Com, ComApartment, Event, IAudioClient, IAudioClock, IAudioRenderClient, IMMDevice,
+    IMMDeviceEnumerator, WaveFormatEx, WaveFormatExtensible,
+};
+use deadlib_audio_core::diag::Level;
 use deadlib_audio_core::{
     AudioOutputMode, CallbackClockSource, CallbackInfo, OutputBackendReady, OutputBufferMut,
-    OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver, publish_output_timing,
-    report_audio_render_callback,
+    OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver, debug, error, info,
+    log_enabled, publish_output_timing, report_audio_render_callback, warn,
 };
-use deadlib_platform::{
-    host_time::now_nanos,
-    windows_rt::{ThreadRole, boost_current_thread},
+use deadlib_os::host_time::now_nanos;
+use deadlib_os::win32::{
+    HResult, MmcssPriority, MmcssTask, THREAD_PRIORITY_HIGHEST, set_current_thread_priority,
 };
-use log::{debug, error, info, warn};
-use std::ffi::c_void;
 use std::slice;
+use std::sync::Arc;
 use std::sync::mpsc::{SendError, Sender, channel};
 use std::thread::{self, JoinHandle};
-use windows::Win32::Devices::FunctionDiscovery;
-use windows::Win32::Foundation::{self, CloseHandle, HANDLE, WAIT_FAILED};
-use windows::Win32::Media::{Audio, KernelStreaming, Multimedia};
-use windows::Win32::System::Com::StructuredStorage;
-use windows::Win32::System::{Com, Threading, Variant};
-use windows::core::{PCWSTR, PWSTR};
 
 const DEVICE_HEALTH_CHECK_MS: u32 = 1_000;
 const DEVICE_RECOVERY_RETRY_MS: u32 = 1_000;
@@ -143,47 +142,24 @@ impl WasapiOutputPrep {
 
 pub struct WasapiOutputStream {
     thread: Option<JoinHandle<()>>,
-    stop_event: HANDLE,
+    stop_event: Arc<Event>,
 }
 
-struct WasapiEvent(HANDLE);
-
-impl Drop for WasapiEvent {
-    fn drop(&mut self) {
-        // SAFETY: this guard exclusively owns the event handle and closes it
-        // exactly once when the surrounding WASAPI session ends.
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-struct StartedAudioClient<'a>(&'a Audio::IAudioClient);
+struct StartedAudioClient<'a>(&'a Com<IAudioClient>);
 
 impl Drop for StartedAudioClient<'_> {
     fn drop(&mut self) {
-        // SAFETY: the guard is only constructed after `IAudioClient::Start`
-        // succeeds and cannot outlive the client it borrows.
-        unsafe {
-            let _ = self.0.Stop();
-        }
+        // The guard exists only after `Start` succeeded.
+        let _ = self.0.stop();
     }
 }
 
 impl Drop for WasapiOutputStream {
     fn drop(&mut self) {
-        // SAFETY: `stop_event` is a live event handle owned by this stream until
-        // drop. Signaling it is the shutdown path for the render thread.
-        unsafe {
-            let _ = Threading::SetEvent(self.stop_event);
-        }
+        // Signaling the event is the render thread's shutdown path.
+        self.stop_event.set();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
-        }
-        // SAFETY: `stop_event` is still owned by this stream and is closed exactly
-        // once here after the render thread has exited.
-        unsafe {
-            let _ = CloseHandle(self.stop_event);
         }
     }
 }
@@ -198,39 +174,23 @@ pub struct WasapiOutputDevice {
 }
 
 pub fn enumerate_output_devices() -> Result<Vec<WasapiOutputDevice>, String> {
-    let _com = ComGuard::new()?;
+    let _com = com_apartment()?;
     let enumerator = create_device_enumerator()?;
-    // SAFETY: COM is initialized for this thread, `enumerator` is a live COM
-    // object, and the returned endpoint/device interfaces are owned values.
-    let default_device_id = unsafe {
-        enumerator
-            .GetDefaultAudioEndpoint(Audio::eRender, Audio::eConsole)
-            .ok()
-            .and_then(|device| device_id_string(&device).ok())
-    };
-    // SAFETY: COM is initialized for this thread and `enumerator` is a live COM
-    // object. The collection object owns the returned endpoint list.
-    let collection = unsafe {
-        enumerator
-            .EnumAudioEndpoints(Audio::eRender, Audio::DEVICE_STATE_ACTIVE)
-            .map_err(|e| format!("failed to enumerate WASAPI output devices: {e}"))?
-    };
-    // SAFETY: `collection` is a live COM object returned above, and the out value
-    // is managed internally by the windows crate.
-    let count = unsafe {
-        collection
-            .GetCount()
-            .map_err(|e| format!("failed to query WASAPI output device count: {e}"))?
-    };
+    let default_device_id = enumerator
+        .default_render_endpoint()
+        .ok()
+        .and_then(|device| device_id_string(&device).ok());
+    let collection = enumerator
+        .active_render_endpoints()
+        .map_err(|e| format!("failed to enumerate WASAPI output devices: {e}"))?;
+    let count = collection
+        .count()
+        .map_err(|e| format!("failed to query WASAPI output device count: {e}"))?;
     let mut devices = Vec::with_capacity(count as usize);
     for index in 0..count {
-        // SAFETY: `index` is within `0..count`, and `collection` remains live for
-        // the duration of the call.
-        let device = unsafe {
-            collection
-                .Item(index)
-                .map_err(|e| format!("failed to open WASAPI output device {index}: {e}"))?
-        };
+        let device = collection
+            .item(index)
+            .map_err(|e| format!("failed to open WASAPI output device {index}: {e}"))?;
         let id = device_id_string(&device)?;
         let name = device_friendly_name(&device).unwrap_or_else(|err| {
             warn!("failed to query WASAPI device name for '{id}': {err}");
@@ -263,7 +223,7 @@ pub fn prepare(
     requested_rate_hz: Option<u32>,
     mode: WasapiAccessMode,
 ) -> Result<WasapiOutputPrep, String> {
-    let _com = ComGuard::new()?;
+    let _com = com_apartment()?;
     let device = open_output_device(device_id.as_deref())?;
     let audio_client = build_audio_client(&device)?;
     let mut chosen_format = get_mix_format_bytes(&audio_client)?;
@@ -313,32 +273,15 @@ pub fn start(
     render: RenderState,
     sfx_receiver: SfxReceiver,
 ) -> Result<WasapiOutputStream, String> {
-    // SAFETY: creating an unnamed auto-reset event requires no borrowed Rust
-    // memory; the returned handle is owned by the caller and closed on all exit
-    // paths below.
-    let stop_event = unsafe { Threading::CreateEventW(None, false, false, PCWSTR::null()) }
-        .map_err(|e| format!("failed to create WASAPI stop event: {e}"))?;
+    let stop_event = Arc::new(
+        Event::new(false, false).map_err(|e| format!("failed to create WASAPI stop event: {e}"))?,
+    );
     let (ready_tx, ready_rx) = channel::<Result<(), String>>();
-    let stop_event_thread = stop_event.0 as isize;
+    let thread_stop_event = Arc::clone(&stop_event);
     let thread = thread::Builder::new()
         .name("wasapi_out".to_string())
-        .spawn(move || {
-            render_thread(
-                prep,
-                render,
-                sfx_receiver,
-                HANDLE(stop_event_thread as *mut _),
-                ready_tx,
-            );
-        })
-        .map_err(|e| {
-            // SAFETY: thread spawn failed, so ownership of `stop_event` never left
-            // this function and it must be closed here.
-            unsafe {
-                let _ = CloseHandle(stop_event);
-            }
-            format!("failed to spawn WASAPI render thread: {e}")
-        })?;
+        .spawn(move || render_thread(prep, render, sfx_receiver, &thread_stop_event, ready_tx))
+        .map_err(|e| format!("failed to spawn WASAPI render thread: {e}"))?;
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(WasapiOutputStream {
             thread: Some(thread),
@@ -346,21 +289,44 @@ pub fn start(
         }),
         Ok(Err(err)) => {
             let _ = thread.join();
-            // SAFETY: startup failed, so this function still owns `stop_event` and
-            // closes it before returning the error.
-            unsafe {
-                let _ = CloseHandle(stop_event);
-            }
             Err(err)
         }
         Err(_) => {
             let _ = thread.join();
-            // SAFETY: the render thread exited before taking over steady-state
-            // ownership, so this function closes the event handle on the error path.
-            unsafe {
-                let _ = CloseHandle(stop_event);
-            }
             Err("WASAPI render thread exited during startup".to_string())
+        }
+    }
+}
+
+/// Puts the render thread in the MMCSS "Pro Audio" class at critical
+/// priority, or at the highest normal priority when MMCSS is unavailable.
+fn boost_render_thread() -> Option<MmcssTask> {
+    match MmcssTask::join("Pro Audio") {
+        Ok(task) => {
+            match task.set_priority(MmcssPriority::Critical) {
+                Ok(()) => debug!(
+                    "Applied MMCSS thread policy for audio_render (task='Pro Audio', task_index={})",
+                    task.index()
+                ),
+                Err(err) => warn!(
+                    "Failed to set MMCSS priority for audio_render (task 'Pro Audio'): {err}"
+                ),
+            }
+            Some(task)
+        }
+        Err(err) => {
+            warn!(
+                "Failed to enter MMCSS for audio_render (task 'Pro Audio'): {err}. Falling back to THREAD_PRIORITY_HIGHEST."
+            );
+            match set_current_thread_priority(THREAD_PRIORITY_HIGHEST) {
+                Ok(()) => debug!(
+                    "Applied Windows fallback thread priority for audio_render: THREAD_PRIORITY_HIGHEST"
+                ),
+                Err(err) => warn!(
+                    "Failed to set Windows thread priority for audio_render to THREAD_PRIORITY_HIGHEST: {err}"
+                ),
+            }
+            None
         }
     }
 }
@@ -369,10 +335,10 @@ fn render_thread(
     prep: WasapiOutputPrep,
     mut render: RenderState,
     mut sfx_receiver: SfxReceiver,
-    stop_event: HANDLE,
+    stop_event: &Event,
     ready_tx: Sender<Result<(), String>>,
 ) {
-    let _thread_policy = boost_current_thread(ThreadRole::AudioRender);
+    let _thread_policy = boost_render_thread();
     let mut startup_reported = false;
     let mut recovering = false;
     loop {
@@ -407,17 +373,12 @@ fn render_thread(
                 }
                 // A timed wait doubles as an interruptible recovery backoff, so
                 // dropping the output stream never has to wait for a sleep.
-                // SAFETY: `stop_event` remains owned by `WasapiOutputStream`
-                // until this render thread has been joined.
-                let wait =
-                    unsafe { Threading::WaitForSingleObject(stop_event, DEVICE_RECOVERY_RETRY_MS) };
-                if wait == Foundation::WAIT_OBJECT_0 {
+                let wait = stop_event.wait(DEVICE_RECOVERY_RETRY_MS);
+                if wait == com::WAIT_OBJECT_0 {
                     return;
                 }
-                if wait == WAIT_FAILED {
-                    // SAFETY: `GetLastError` reads this thread's error state.
-                    let wait_err = unsafe { Foundation::GetLastError() };
-                    error!("WASAPI recovery wait failed: {wait_err:?}");
+                if wait == com::WAIT_FAILED {
+                    error!("WASAPI recovery wait failed: {}", HResult::last_error());
                     return;
                 }
             }
@@ -429,50 +390,31 @@ fn render_thread_inner(
     prep: &WasapiOutputPrep,
     render: &mut RenderState,
     sfx_receiver: &mut SfxReceiver,
-    stop_event: HANDLE,
+    stop_event: &Event,
     ready_tx: &Sender<Result<(), String>>,
     startup_reported: &mut bool,
     recovering: &mut bool,
 ) -> Result<(), String> {
-    let _com = ComGuard::new()?;
+    let _com = com_apartment()?;
     let device = open_output_device(prep.device_id.as_deref())?;
-    // SAFETY: creating an unnamed auto-reset event requires no borrowed Rust
-    // memory; the returned handle is owned within this function and closed on all
-    // exit paths below.
-    let event = WasapiEvent(
-        unsafe { Threading::CreateEventW(None, false, false, PCWSTR::null()) }
-            .map_err(|e| format!("failed to create WASAPI event handle: {e}"))?,
-    );
-    // The client must be released before its callback event is closed.
+    // Declared before the client: the client must be released before its
+    // callback event is closed.
+    let event =
+        Event::new(false, false).map_err(|e| format!("failed to create WASAPI event handle: {e}"))?;
     let initialized = init::initialize_client(&device, prep)?;
     let audio_client = initialized.client;
-    // SAFETY: `event` is a live event handle created above, and `audio_client` is
-    // a live initialized WASAPI client that accepts an event callback handle.
-    unsafe {
-        audio_client
-            .SetEventHandle(event.0)
-            .map_err(|e| format!("failed to set WASAPI event handle: {e}"))?;
-    }
-    // SAFETY: `audio_client` is initialized and alive, so requesting its render
-    // service yields a live COM interface owned by this function.
-    let render_client = unsafe {
-        audio_client
-            .GetService::<Audio::IAudioRenderClient>()
-            .map_err(|e| format!("failed to acquire WASAPI render client: {e}"))?
-    };
-    // SAFETY: `audio_client` is initialized and alive, so requesting its clock
-    // service yields a live COM interface owned by this function.
-    let audio_clock = unsafe {
-        audio_client
-            .GetService::<Audio::IAudioClock>()
-            .map_err(|e| format!("failed to acquire WASAPI audio clock: {e}"))?
-    };
-    // SAFETY: `audio_clock` is the live clock service of the initialized client.
-    let clock_frequency = unsafe {
-        audio_clock
-            .GetFrequency()
-            .map_err(|e| format!("failed to query WASAPI clock frequency: {e}"))?
-    };
+    audio_client
+        .set_event_handle(&event)
+        .map_err(|e| format!("failed to set WASAPI event handle: {e}"))?;
+    let render_client = audio_client
+        .service::<IAudioRenderClient>()
+        .map_err(|e| format!("failed to acquire WASAPI render client: {e}"))?;
+    let audio_clock = audio_client
+        .service::<IAudioClock>()
+        .map_err(|e| format!("failed to acquire WASAPI audio clock: {e}"))?;
+    let clock_frequency = audio_clock
+        .frequency()
+        .map_err(|e| format!("failed to query WASAPI clock frequency: {e}"))?;
     // This client's latency differs from any earlier stream's.
     render.restart_device_clock();
     let stream_latency_ns = match query_stream_latency_ns(&audio_client) {
@@ -485,13 +427,9 @@ fn render_thread_inner(
             0
         }
     };
-    // SAFETY: `audio_client` is initialized and alive, and `GetBufferSize` only
-    // writes to caller-managed stack locals through the windows bindings.
-    let max_frames_in_buffer = unsafe {
-        audio_client
-            .GetBufferSize()
-            .map_err(|e| format!("failed to query WASAPI buffer size: {e}"))?
-    };
+    let max_frames_in_buffer = audio_client
+        .buffer_size()
+        .map_err(|e| format!("failed to query WASAPI buffer size: {e}"))?;
     let device_period_ns = if prep.mode == WasapiAccessMode::Exclusive {
         // The driver can round the requested exclusive period to whole frames.
         prep.frame_time.convert(max_frames_in_buffer)
@@ -539,13 +477,9 @@ fn render_thread_inner(
         max_frames_in_buffer,
         estimated_output_delay_ns(playback_delay_ns, device_period_ns, stream_latency_ns),
     );
-    // SAFETY: `audio_client` is fully initialized and primed with one buffer fill
-    // above, so starting the stream is valid here.
-    unsafe {
-        audio_client
-            .Start()
-            .map_err(|e| format!("failed to start WASAPI output: {e}"))?;
-    }
+    audio_client
+        .start()
+        .map_err(|e| format!("failed to start WASAPI output: {e}"))?;
     let _started_client = StartedAudioClient(&audio_client);
     if !*startup_reported {
         if ready_tx.send(Ok(())).is_err() {
@@ -560,23 +494,18 @@ fn render_thread_inner(
         *recovering = false;
     }
 
-    let handles = [stop_event, event.0];
     loop {
-        // SAFETY: both handles in `handles` are valid event handles that remain
-        // alive for the duration of this wait call.
-        let wait = unsafe {
-            Threading::WaitForMultipleObjectsEx(&handles, false, DEVICE_HEALTH_CHECK_MS, false)
-        };
-        if wait == WAIT_FAILED {
-            // SAFETY: `GetLastError` reads the thread-local Windows error state and
-            // takes no borrowed Rust memory.
-            let err = unsafe { Foundation::GetLastError() };
-            return Err(format!("WaitForMultipleObjectsEx failed: {err:?}"));
+        let wait = com::wait_any([stop_event, &event], DEVICE_HEALTH_CHECK_MS);
+        if wait == com::WAIT_FAILED {
+            return Err(format!(
+                "WaitForMultipleObjectsEx failed: {}",
+                HResult::last_error()
+            ));
         }
-        if wait == Foundation::WAIT_OBJECT_0 {
+        if wait == com::WAIT_OBJECT_0 {
             return Ok(());
         }
-        if wait == Foundation::WAIT_TIMEOUT {
+        if wait == com::WAIT_TIMEOUT {
             // Probe liveness without treating a timeout as a buffer-ready event.
             // In particular, exclusive streams may only submit complete packets
             // after the driver signals that a buffer is available.
@@ -585,8 +514,8 @@ fn render_thread_inner(
         }
         let (frames_available, padding) = match prep.mode {
             WasapiAccessMode::Shared => {
-                // SAFETY: the initialized client remains alive and started.
-                let padding = unsafe { audio_client.GetCurrentPadding() }
+                let padding = audio_client
+                    .current_padding()
                     .map_err(|e| format!("failed to query WASAPI padding: {e}"))?;
                 (max_frames_in_buffer.saturating_sub(padding), padding)
             }
@@ -636,20 +565,14 @@ struct DevicePosition {
 /// report. Frames written after it are heard that much later; padding alone
 /// would miss the engine and device stages after the client buffer.
 fn device_position(
-    audio_clock: &Audio::IAudioClock,
+    audio_clock: &Com<IAudioClock>,
     clock_frequency: u64,
     sample_rate_hz: u32,
     frames_written: u64,
 ) -> Result<DevicePosition, String> {
-    let mut position = 0u64;
-    let mut qpc_position = 0u64;
-    // SAFETY: `audio_clock` is a live WASAPI clock interface, and both out
-    // pointers reference writable stack locals for the duration of the call.
-    unsafe {
-        audio_clock
-            .GetPosition(&mut position, Some(&mut qpc_position))
-            .map_err(|e| format!("failed to query WASAPI audio clock position: {e}"))?;
-    }
+    let (position, qpc_position) = audio_clock
+        .position()
+        .map_err(|e| format!("failed to query WASAPI audio clock position: {e}"))?;
     let played_ns = u128::from(position) * 1_000_000_000 / u128::from(clock_frequency.max(1));
     let written_ns =
         u128::from(frames_written) * 1_000_000_000 / u128::from(sample_rate_hz.max(1));
@@ -664,7 +587,7 @@ fn device_position(
 }
 
 fn write_frames(
-    render_client: &Audio::IAudioRenderClient,
+    render_client: &Com<IAudioRenderClient>,
     render: &mut RenderState,
     sfx_receiver: &mut SfxReceiver,
     prep: &WasapiOutputPrep,
@@ -674,36 +597,34 @@ fn write_frames(
     if frames_available == 0 {
         return Ok(());
     }
-    // SAFETY: `render_client` owns the buffer returned by `GetBuffer` for exactly
-    // `frames_available` frames. We reinterpret that memory according to the
-    // negotiated sample format and release the same frame count before returning.
-    unsafe {
-        let buffer = render_client
-            .GetBuffer(frames_available)
-            .map_err(|e| format!("failed to get WASAPI output buffer: {e}"))?;
-        let samples = samples_for_frames(frames_available, prep.samples_per_frame);
-        let out = match prep.sample_format {
+    let buffer = render_client
+        .buffer(frames_available)
+        .map_err(|e| format!("failed to get WASAPI output buffer: {e}"))?;
+    let samples = samples_for_frames(frames_available, prep.samples_per_frame);
+    // SAFETY: WASAPI lends `frames_available` frames of the negotiated format
+    // at `buffer` until the matching `ReleaseBuffer` below.
+    let out = unsafe {
+        match prep.sample_format {
             WasapiSampleFormat::I16 => {
-                OutputBufferMut::I16(slice::from_raw_parts_mut(buffer as *mut i16, samples))
+                OutputBufferMut::I16(slice::from_raw_parts_mut(buffer.cast::<i16>(), samples))
             }
             WasapiSampleFormat::F32 => {
-                OutputBufferMut::F32(slice::from_raw_parts_mut(buffer as *mut f32, samples))
+                OutputBufferMut::F32(slice::from_raw_parts_mut(buffer.cast::<f32>(), samples))
             }
-        };
-        let result = render.render(
-            out,
-            CallbackInfo {
-                anchor_nanos,
-                clock: CallbackClockSource::Qpc,
-            },
-            sfx_receiver.try_iter(),
-        );
-        report_audio_render_callback(result, log::log_enabled!(log::Level::Trace), now_nanos);
-        render_client
-            .ReleaseBuffer(frames_available, 0)
-            .map_err(|e| format!("failed to release WASAPI output buffer: {e}"))?;
-    }
-    Ok(())
+        }
+    };
+    let result = render.render(
+        out,
+        CallbackInfo {
+            anchor_nanos,
+            clock: CallbackClockSource::Qpc,
+        },
+        sfx_receiver.try_iter(),
+    );
+    report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
+    render_client
+        .release_buffer(frames_available, 0)
+        .map_err(|e| format!("failed to release WASAPI output buffer: {e}"))
 }
 
 #[inline(always)]
@@ -717,15 +638,11 @@ fn reference_time_to_nanos(hns: i64) -> u64 {
 }
 
 #[inline(always)]
-fn query_stream_latency_ns(audio_client: &Audio::IAudioClient) -> Result<u64, String> {
-    // SAFETY: `audio_client` is a live initialized WASAPI client, and
-    // `GetStreamLatency` returns a plain scalar value through the windows bindings.
-    unsafe {
-        audio_client
-            .GetStreamLatency()
-            .map(reference_time_to_nanos)
-            .map_err(|e| format!("GetStreamLatency failed: {e}"))
-    }
+fn query_stream_latency_ns(audio_client: &Com<IAudioClient>) -> Result<u64, String> {
+    audio_client
+        .stream_latency()
+        .map(reference_time_to_nanos)
+        .map_err(|e| format!("GetStreamLatency failed: {e}"))
 }
 
 #[inline(always)]
@@ -743,17 +660,10 @@ fn estimated_output_delay_ns(
 }
 
 #[inline(always)]
-fn query_device_periods_hns(audio_client: &Audio::IAudioClient) -> Result<(i64, i64), String> {
-    let mut default_period = 0i64;
-    let mut min_period = 0i64;
-    // SAFETY: `audio_client` is a live COM interface, and both out pointers refer
-    // to writable stack locals for the duration of the call.
-    unsafe {
-        audio_client
-            .GetDevicePeriod(Some(&mut default_period), Some(&mut min_period))
-            .map_err(|e| format!("GetDevicePeriod failed: {e}"))?;
-    }
-    Ok((default_period, min_period))
+fn query_device_periods_hns(audio_client: &Com<IAudioClient>) -> Result<(i64, i64), String> {
+    audio_client
+        .device_period()
+        .map_err(|e| format!("GetDevicePeriod failed: {e}"))
 }
 
 #[inline(always)]
@@ -767,187 +677,94 @@ fn selected_device_period_hns(mode: WasapiAccessMode, default_hns: i64, min_hns:
     }
 }
 
-struct ComGuard;
-
-impl ComGuard {
-    fn new() -> Result<Self, String> {
-        // SAFETY: this thread owns its COM initialization state. We initialize it
-        // once for multithreaded use and balance it with `CoUninitialize` in Drop.
-        unsafe {
-            Com::CoInitializeEx(None, Com::COINIT_MULTITHREADED)
-                .ok()
-                .map_err(|e| format!("failed to initialize COM for WASAPI: {e}"))?;
-        }
-        Ok(Self)
-    }
+fn com_apartment() -> Result<ComApartment, String> {
+    ComApartment::enter().map_err(|e| format!("failed to initialize COM for WASAPI: {e}"))
 }
 
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        // SAFETY: this balances the successful `CoInitializeEx` call in `new()`
-        // for the same thread.
-        unsafe {
-            Com::CoUninitialize();
-        }
-    }
-}
-
-fn create_device_enumerator() -> Result<Audio::IMMDeviceEnumerator, String> {
-    // SAFETY: COM is initialized on this thread, and `CoCreateInstance` returns a
-    // COM interface object whose lifetime is managed by the windows crate.
-    unsafe {
-        Com::CoCreateInstance::<_, Audio::IMMDeviceEnumerator>(
-            &Audio::MMDeviceEnumerator,
-            None,
-            Com::CLSCTX_ALL,
-        )
+fn create_device_enumerator() -> Result<Com<IMMDeviceEnumerator>, String> {
+    Com::<IMMDeviceEnumerator>::create()
         .map_err(|e| format!("failed to create WASAPI device enumerator: {e}"))
+}
+
+fn open_output_device(device_id: Option<&str>) -> Result<Com<IMMDevice>, String> {
+    let enumerator = create_device_enumerator()?;
+    match device_id {
+        Some(device_id) => enumerator
+            .device(&wide_null(device_id))
+            .map_err(|e| format!("failed to open WASAPI output device '{device_id}': {e}")),
+        None => enumerator
+            .default_render_endpoint()
+            .map_err(|e| format!("failed to open default WASAPI output device: {e}")),
     }
 }
 
-fn open_output_device(device_id: Option<&str>) -> Result<Audio::IMMDevice, String> {
-    // SAFETY: COM is initialized on this thread. Any UTF-16 buffer we build for
-    // `device_id` stays alive for the duration of the call.
-    unsafe {
-        let enumerator = create_device_enumerator()?;
-        match device_id {
-            Some(device_id) => {
-                let wide = wide_null(device_id);
-                enumerator
-                    .GetDevice(PCWSTR(wide.as_ptr()))
-                    .map_err(|e| format!("failed to open WASAPI output device '{device_id}': {e}"))
-            }
-            None => enumerator
-                .GetDefaultAudioEndpoint(Audio::eRender, Audio::eConsole)
-                .map_err(|e| format!("failed to open default WASAPI output device: {e}")),
-        }
-    }
+fn device_id_string(device: &Com<IMMDevice>) -> Result<String, String> {
+    device
+        .id()
+        .map_err(|e| format!("failed to query WASAPI device id: {e}"))?
+        .decode()
+        .map_err(|e| format!("failed to decode WASAPI device id: {e}"))
 }
 
-fn device_id_string(device: &Audio::IMMDevice) -> Result<String, String> {
-    // SAFETY: `device` is a live COM object. `GetId` returns CoTaskMem-allocated
-    // memory that we free exactly once with `CoTaskMemFree` after converting it.
-    unsafe {
-        let id = device
-            .GetId()
-            .map_err(|e| format!("failed to query WASAPI device id: {e}"))?;
-        let text = pwstr_to_string(id);
-        free_com_task_mem(id.0.cast());
-        text.map_err(|e| format!("failed to decode WASAPI device id: {e}"))
-    }
+fn device_friendly_name(device: &Com<IMMDevice>) -> Result<String, String> {
+    device
+        .property_store()
+        .map_err(|e| format!("OpenPropertyStore failed: {e}"))?
+        .friendly_name()
+        .map_err(|e| format!("GetValue(PKEY_Device_FriendlyName) failed: {e}"))?
+        .ok_or_else(|| "device friendly name was not a UTF-16 string".to_string())
 }
 
-fn device_friendly_name(device: &Audio::IMMDevice) -> Result<String, String> {
-    // SAFETY: `device` and the property store it returns are live COM objects.
-    // `PropVariantClear` is called exactly once to release any owned variant
-    // storage before returning.
-    unsafe {
-        let store = device
-            .OpenPropertyStore(Com::STGM_READ)
-            .map_err(|e| format!("OpenPropertyStore failed: {e}"))?;
-        let mut value = store
-            .GetValue(&FunctionDiscovery::PKEY_Device_FriendlyName)
-            .map_err(|e| format!("GetValue(PKEY_Device_FriendlyName) failed: {e}"))?;
-        let name = propvariant_lpwstr(&value)
-            .ok_or_else(|| "device friendly name was not a UTF-16 string".to_string());
-        let _ = StructuredStorage::PropVariantClear(&mut value);
-        name
-    }
-}
-
-fn device_mix_format(device: &Audio::IMMDevice) -> Result<(u32, usize), String> {
+fn device_mix_format(device: &Com<IMMDevice>) -> Result<(u32, usize), String> {
     let audio_client = build_audio_client(device)?;
-    // SAFETY: GetMixFormat returns a live COM-task allocation containing a
-    // WAVEFORMATEX. Copy only the two scalars needed here, then free it once.
-    unsafe {
-        let mix = audio_client
-            .GetMixFormat()
-            .map_err(|e| format!("failed to query WASAPI mix format: {e}"))?;
-        let result = (
-            (*mix).nSamplesPerSec.max(1),
-            (*mix).nChannels.max(1) as usize,
-        );
-        free_com_task_mem(mix.cast());
-        Ok(result)
-    }
+    // Copy only the two scalars needed here; the allocation is freed on drop.
+    let mix = audio_client
+        .mix_format()
+        .map_err(|e| format!("failed to query WASAPI mix format: {e}"))?
+        .wave();
+    Ok((
+        mix.nSamplesPerSec.max(1),
+        mix.nChannels.max(1) as usize,
+    ))
 }
 
-fn build_audio_client(device: &Audio::IMMDevice) -> Result<Audio::IAudioClient, String> {
-    // SAFETY: `device` is a live WASAPI endpoint COM object, and activation
-    // returns an owned `IAudioClient` interface.
-    unsafe {
-        device
-            .Activate::<Audio::IAudioClient>(Com::CLSCTX_ALL, None)
-            .map_err(|e| format!("failed to activate WASAPI audio client: {e}"))
-    }
+fn build_audio_client(device: &Com<IMMDevice>) -> Result<Com<IAudioClient>, String> {
+    device
+        .activate::<IAudioClient>()
+        .map_err(|e| format!("failed to activate WASAPI audio client: {e}"))
 }
 
-fn initialize_shared(audio_client: &Audio::IAudioClient, format: &[u8]) -> Result<(), String> {
-    // SAFETY: `audio_client` is a live COM interface, and `format` points to a
-    // valid `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE` byte buffer owned by the caller.
-    unsafe {
-        audio_client
-            .Initialize(
-                Audio::AUDCLNT_SHAREMODE_SHARED,
-                Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                0,
-                0,
-                waveformat(format),
-                None,
-            )
-            .map_err(|e| format!("failed to initialize WASAPI shared stream: {e}"))
-    }
+fn initialize_shared(audio_client: &Com<IAudioClient>, format: &[u8]) -> Result<(), String> {
+    audio_client
+        .initialize(
+            com::AUDCLNT_SHAREMODE_SHARED,
+            com::AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            0,
+            0,
+            format,
+        )
+        .map_err(|e| format!("failed to initialize WASAPI shared stream: {e}"))
 }
 
-fn get_mix_format_bytes(audio_client: &Audio::IAudioClient) -> Result<Vec<u8>, String> {
-    // SAFETY: `audio_client` is a live COM interface. `GetMixFormat` returns a
-    // CoTaskMem-allocated waveform structure that we copy into a Rust `Vec<u8>`
-    // and then free exactly once with `CoTaskMemFree`.
-    unsafe {
-        let mix = audio_client
-            .GetMixFormat()
-            .map_err(|e| format!("failed to query WASAPI mix format: {e}"))?;
-        let len = size_of::<Audio::WAVEFORMATEX>() + usize::from((*mix).cbSize);
-        let bytes = slice::from_raw_parts(mix as *const u8, len).to_vec();
-        free_com_task_mem(mix.cast());
-        Ok(bytes)
-    }
-}
-
-#[cfg_attr(
-    target_arch = "x86",
-    link(
-        name = "ole32.dll",
-        kind = "raw-dylib",
-        modifiers = "+verbatim",
-        import_name_type = "undecorated"
-    )
-)]
-#[cfg_attr(
-    not(target_arch = "x86"),
-    link(name = "ole32.dll", kind = "raw-dylib", modifiers = "+verbatim")
-)]
-unsafe extern "system" {
-    // `windows` also declares this symbol from combase.dll. A normal ole32
-    // library link can resolve to that import, so bind the DLL explicitly to
-    // keep CoTaskMemFree available on Windows 7.
-    #[link_name = "CoTaskMemFree"]
-    fn free_com_task_mem(ptr: *const c_void);
+fn get_mix_format_bytes(audio_client: &Com<IAudioClient>) -> Result<Vec<u8>, String> {
+    audio_client
+        .mix_format()
+        .map(|mix| mix.to_vec())
+        .map_err(|e| format!("failed to query WASAPI mix format: {e}"))
 }
 
 #[inline(always)]
-const fn waveformat(bytes: &[u8]) -> &Audio::WAVEFORMATEX {
-    // SAFETY: all callers pass byte buffers originating from WASAPI waveform
-    // structures, so the prefix is a valid `WAVEFORMATEX` for the lifetime of the
-    // slice borrow.
-    unsafe { &*(bytes.as_ptr() as *const Audio::WAVEFORMATEX) }
+const fn waveformat(bytes: &[u8]) -> &WaveFormatEx {
+    assert!(bytes.len() >= size_of::<WaveFormatEx>());
+    // SAFETY: the buffer holds at least one packed (byte-aligned) WAVEFORMATEX.
+    unsafe { &*(bytes.as_ptr() as *const WaveFormatEx) }
 }
 
 #[inline(always)]
-fn waveformat_mut(bytes: &mut [u8]) -> &mut Audio::WAVEFORMATEX {
-    // SAFETY: all callers pass mutable byte buffers containing a writable WASAPI
-    // waveform structure, so the prefix may be viewed as `WAVEFORMATEX`.
-    unsafe { &mut *(bytes.as_mut_ptr() as *mut Audio::WAVEFORMATEX) }
+fn waveformat_mut(bytes: &mut [u8]) -> &mut WaveFormatEx {
+    assert!(bytes.len() >= size_of::<WaveFormatEx>());
+    // SAFETY: as in `waveformat`, through an exclusive borrow.
+    unsafe { &mut *(bytes.as_mut_ptr() as *mut WaveFormatEx) }
 }
 
 fn set_waveformat_sample_rate(bytes: &mut [u8], rate_hz: u32) {
@@ -958,32 +775,24 @@ fn set_waveformat_sample_rate(bytes: &mut [u8], rate_hz: u32) {
 
 fn sample_format_from_waveformat(bytes: &[u8]) -> Option<WasapiSampleFormat> {
     // WAVEFORMATEX is packed: its tag starts at byte 0 and sample bits at byte 14.
-    let wave = bytes.get(..size_of::<Audio::WAVEFORMATEX>())?;
-    let tag = u32::from(u16::from_le_bytes([wave[0], wave[1]]));
+    let wave = bytes.get(..size_of::<WaveFormatEx>())?;
+    let tag = u16::from_le_bytes([wave[0], wave[1]]);
     let bits = u16::from_le_bytes([wave[14], wave[15]]);
     let (format, expected) = match (tag, bits) {
-        (Audio::WAVE_FORMAT_PCM, 16) => return Some(WasapiSampleFormat::I16),
-        (Multimedia::WAVE_FORMAT_IEEE_FLOAT, 32) => return Some(WasapiSampleFormat::F32),
-        (KernelStreaming::WAVE_FORMAT_EXTENSIBLE, 16) => (
-            WasapiSampleFormat::I16,
-            KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM,
-        ),
-        (KernelStreaming::WAVE_FORMAT_EXTENSIBLE, 32) => (
-            WasapiSampleFormat::F32,
-            Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
-        ),
+        (com::WAVE_FORMAT_PCM, 16) => return Some(WasapiSampleFormat::I16),
+        (com::WAVE_FORMAT_IEEE_FLOAT, 32) => return Some(WasapiSampleFormat::F32),
+        (com::WAVE_FORMAT_EXTENSIBLE, 16) => {
+            (WasapiSampleFormat::I16, com::KSDATAFORMAT_SUBTYPE_PCM)
+        }
+        (com::WAVE_FORMAT_EXTENSIBLE, 32) => {
+            (WasapiSampleFormat::F32, com::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)
+        }
         _ => return None,
     };
     let sub = bytes
-        .get(std::mem::offset_of!(Audio::WAVEFORMATEXTENSIBLE, SubFormat)..)?
+        .get(std::mem::offset_of!(WaveFormatExtensible, SubFormat)..)?
         .first_chunk::<16>()?;
-    let sub = windows::core::GUID::from_values(
-        u32::from_le_bytes([sub[0], sub[1], sub[2], sub[3]]),
-        u16::from_le_bytes([sub[4], sub[5]]),
-        u16::from_le_bytes([sub[6], sub[7]]),
-        sub[8..].try_into().ok()?,
-    );
-    (sub == expected).then_some(format)
+    (com::Guid::from_bytes(sub) == expected).then_some(format)
 }
 
 fn wide_null(s: &str) -> Vec<u16> {
@@ -998,29 +807,9 @@ fn wide_null(s: &str) -> Vec<u16> {
     wide
 }
 
-fn pwstr_to_string(value: PWSTR) -> Result<String, std::string::FromUtf16Error> {
-    // SAFETY: callers only pass live Windows-owned UTF-16 strings and the windows
-    // crate performs the length scan/conversion before the backing allocation is
-    // freed by the caller.
-    unsafe { value.to_string() }
-}
-
-fn propvariant_lpwstr(value: &StructuredStorage::PROPVARIANT) -> Option<String> {
-    // SAFETY: `value` is a live `PROPVARIANT` owned by the caller. We inspect its
-    // tagged union only after checking `vt`, and convert the contained pointer only
-    // when it is non-null.
-    unsafe {
-        let inner = &value.Anonymous.Anonymous;
-        if inner.vt != Variant::VT_LPWSTR {
-            return None;
-        }
-        let text = inner.Anonymous.pwszVal;
-        if text.is_null() {
-            return None;
-        }
-        text.to_string().ok()
-    }
-}
+#[cfg(test)]
+#[path = "../tests/mock/mod.rs"]
+mod mock;
 
 #[cfg(test)]
 #[path = "../tests/native/mod.rs"]

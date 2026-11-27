@@ -6,9 +6,10 @@ use deadlib_audio_core::{
     note_output_clock_fallback, note_output_underrun, publish_output_timing,
     publish_output_timing_quality, report_audio_render_callback,
 };
-use deadlib_platform::host_time::now_nanos;
-use libc::{c_int, c_ulong};
-use log::info;
+use deadlib_audio_core::diag::Level;
+use deadlib_audio_core::{info, log_enabled};
+use deadlib_os::host_time::now_nanos;
+use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File, OpenOptions};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, RawFd};
@@ -18,6 +19,26 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread::{self, JoinHandle};
 
 const FREEBSD_PCM_FALLBACK_BUFFER_FRAMES: u32 = 1024;
+
+/// The FreeBSD C library calls this backend makes.
+mod sys {
+    use std::ffi::{c_char, c_int, c_ulong, c_void};
+
+    pub const EINTR: i32 = 4;
+    pub const EAGAIN: i32 = 35;
+
+    unsafe extern "C" {
+        pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        pub fn write(fd: c_int, buf: *const c_void, nbytes: usize) -> isize;
+        pub fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+}
 
 const IOCPARM_MASK: u64 = 0x1fff;
 const IOC_VOID: u64 = 0x2000_0000;
@@ -146,8 +167,8 @@ fn default_unit() -> Option<u32> {
     // SAFETY: `sysctlbyname` reads the kernel default-unit sysctl into writable
     // stack locals, and the sysctl name is a static NUL-terminated byte string.
     let rc = unsafe {
-        libc::sysctlbyname(
-            b"hw.snd.default_unit\0".as_ptr().cast(),
+        sys::sysctlbyname(
+            c"hw.snd.default_unit".as_ptr(),
             (&mut unit as *mut c_int).cast(),
             &mut len,
             std::ptr::null_mut(),
@@ -316,7 +337,7 @@ fn render_thread_inner(
             },
             sfx_receiver.try_iter(),
         );
-        report_audio_render_callback(result, log::log_enabled!(log::Level::Trace), now_nanos);
+        report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
         write_all(file.as_raw_fd(), &mix, stop_flag, &prep.device_name)?;
         let timing_after = playback_timing(
             file.as_raw_fd(),
@@ -445,7 +466,7 @@ fn write_all(
         // to initialized sample data that remains alive for the duration of the
         // write call.
         let rc = unsafe {
-            libc::write(
+            sys::write(
                 fd,
                 bytes[written..].as_ptr().cast(),
                 bytes.len().saturating_sub(written),
@@ -457,11 +478,11 @@ fn write_all(
         }
         let err = std::io::Error::last_os_error();
         match err.raw_os_error() {
-            Some(libc::EINTR) | Some(libc::EAGAIN) => {
+            Some(sys::EINTR) | Some(sys::EAGAIN) => {
                 thread::yield_now();
             }
             _ => {
-                note_output_underrun(now_nanos(), log::log_enabled!(log::Level::Trace));
+                note_output_underrun(now_nanos(), log_enabled!(Level::Trace));
                 return Err(format!(
                     "FreeBSD PCM write failed for '{device_name}': {err}"
                 ));
@@ -495,7 +516,7 @@ fn playback_timing(
     let timing_quality = if delay_frames.is_some() || queued_frames_from_space != 0 {
         OutputTimingQuality::Degraded
     } else {
-        note_output_clock_fallback(now_nanos(), log::log_enabled!(log::Level::Trace));
+        note_output_clock_fallback(now_nanos(), log_enabled!(Level::Trace));
         OutputTimingQuality::Fallback
     };
     PlaybackTiming {
@@ -548,7 +569,7 @@ fn reset_dsp(fd: RawFd) -> Result<(), String> {
 fn ioctl_none(fd: RawFd, req: c_ulong) -> Result<(), std::io::Error> {
     // SAFETY: `fd` is a live PCM device descriptor and `req` is an ioctl that
     // takes no extra pointer argument.
-    let rc = unsafe { libc::ioctl(fd, req) };
+    let rc = unsafe { sys::ioctl(fd, req) };
     if rc == 0 {
         Ok(())
     } else {
@@ -560,7 +581,7 @@ fn ioctl_none(fd: RawFd, req: c_ulong) -> Result<(), std::io::Error> {
 fn ioctl_mut<T>(fd: RawFd, req: c_ulong, value: &mut T) -> Result<(), std::io::Error> {
     // SAFETY: `fd` is a live PCM device descriptor and `value` points to writable
     // storage of the exact type expected by the ioctl request.
-    let rc = unsafe { libc::ioctl(fd, req, value) };
+    let rc = unsafe { sys::ioctl(fd, req, value) };
     if rc == 0 {
         Ok(())
     } else {

@@ -2,6 +2,7 @@
 #![deny(unsafe_code)]
 
 pub mod device_clock;
+pub mod diag;
 pub mod mixer;
 pub mod output;
 pub mod position;

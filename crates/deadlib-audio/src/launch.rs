@@ -239,6 +239,7 @@ impl OpenedOutput {
 }
 
 pub fn prepare_output(cfg: &InitConfig, controls: Arc<MixControls>) -> OutputPlan {
+    crate::install_log_sink();
     let (probes, launch) = build_audio_launch(cfg);
     OutputPlan {
         devices: probes.into_iter().map(|probe| probe.info).collect(),
@@ -249,6 +250,7 @@ pub fn prepare_output(cfg: &InitConfig, controls: Arc<MixControls>) -> OutputPla
 
 #[cfg(target_os = "linux")]
 pub fn available_linux_backends() -> Vec<LinuxAudioBackend> {
+    crate::install_log_sink();
     available_linux_backends_for(
         linux_pipewire::is_available(),
         linux_pulse::is_available(),

@@ -6,9 +6,10 @@ use deadlib_audio_core::{
     note_output_clock_fallback, publish_output_timing, publish_output_timing_quality,
     report_audio_render_callback,
 };
-use deadlib_platform::host_time::now_nanos;
-use libloading::Library;
-use log::{info, warn};
+use deadlib_audio_core::diag::Level;
+use deadlib_audio_core::{info, log_enabled, warn};
+use deadlib_os::dylib::Library;
+use deadlib_os::host_time::now_nanos;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
@@ -122,31 +123,14 @@ fn load_pulse_api() -> Result<PulseApi, String> {
 }
 
 fn load_library(names: &[&str]) -> Result<Library, String> {
-    let mut last_err = None;
-    for name in names {
-        // SAFETY: loading a shared object is the intended `libloading` API here;
-        // we keep the returned handle alive for the full lifetime of any symbols
-        // resolved from it.
-        match unsafe { Library::new(*name) } {
-            Ok(lib) => return Ok(lib),
-            Err(err) => last_err = Some(format!("{name}: {err}")),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| "no candidate library names were provided".to_string()))
+    Library::open(names)
 }
 
 // SAFETY: The caller must choose `T` to match the actual symbol signature exported by `lib`.
 unsafe fn load_symbol<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
     // SAFETY: the caller chooses `T` to match the actual symbol signature, and
     // `lib` remains alive after the copied function pointer is returned.
-    unsafe { lib.get::<T>(name) }
-        .map(|sym| *sym)
-        .map_err(|err| {
-            format!(
-                "{}: {err}",
-                String::from_utf8_lossy(name).trim_end_matches('\0')
-            )
-        })
+    unsafe { lib.function::<T>(name) }
 }
 
 pub struct PulseOutputPrep {
@@ -408,7 +392,7 @@ fn render_thread_inner(
             },
             sfx_receiver.try_iter(),
         );
-        report_audio_render_callback(result, log::log_enabled!(log::Level::Trace), now_nanos);
+        report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
         stream.write_i16(&mix)?;
         let timing_after = playback_timing(&stream, prep.sample_rate_hz, &mut clock_health);
         publish_output_timing_quality(worst_quality(
@@ -437,7 +421,7 @@ fn playback_timing(
 ) -> PulseTiming {
     let now = now_nanos();
     let Ok(latency_ns) = stream.latency_nanos() else {
-        note_output_clock_fallback(now_nanos(), log::log_enabled!(log::Level::Trace));
+        note_output_clock_fallback(now_nanos(), log_enabled!(Level::Trace));
         if !clock_health.warned_fallback {
             warn!("PulseAudio latency query failed; falling back to host-time anchors.");
             clock_health.warned_fallback = true;

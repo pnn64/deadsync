@@ -6,13 +6,7 @@ license = "GPL-3.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 deadlib-audio-core = { path = "../deadlib-audio-core" }
-deadlib-platform = { path = "../deadlib-platform" }
-libloading = "0.9.1"
-log = "0.4.35"
-
-[build-dependencies]
-cc = "1.11.2"
-pkg-config = "0.3.34"
+deadlib-os = { path = "../deadlib-os" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

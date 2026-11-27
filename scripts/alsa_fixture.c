@@ -1,5 +1,13 @@
 // Deterministic virtual device inventory for ALSA performance/regression tests.
 // Open real libasound null PCMs; enumeration rate lists and queued delays are fixtures.
+//
+// The backend loads libasound at run time, and its test builds load this shim
+// in its place when ALSA_FIXTURE_LIBRARY names it. The shim must link libasound
+// so the wrapped calls reach the real library:
+//   cc -shared -fPIC -o /tmp/alsa_fixture.so scripts/alsa_fixture.c \
+//      -Wl,--no-as-needed -lasound -ldl
+//   ALSA_FIXTURE_LIBRARY=/tmp/alsa_fixture.so ALSA_FIXTURE_LAYOUT=default \
+//      cargo test -p deadlib-audio-backend-alsa -- --ignored fixture_enumeration
 #define _GNU_SOURCE
 #include <alsa/asoundlib.h>
 #include <dlfcn.h>

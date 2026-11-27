@@ -1,36 +1,25 @@
 #![cfg(target_os = "macos")]
 
-use coreaudio::audio_unit::audio_format::LinearPcmFlags;
-use coreaudio::audio_unit::macos_helpers::{
-    audio_unit_from_device_id, get_audio_device_ids_for_scope, get_available_sample_rates,
-    get_default_device_id, get_device_id_from_name, get_device_name,
-};
-use coreaudio::audio_unit::render_callback::{self, data};
-use coreaudio::audio_unit::{AudioUnit, Element, SampleFormat, Scope, StreamFormat};
+mod sys;
+
+use deadlib_audio_core::diag::Level;
 use deadlib_audio_core::{
     AudioOutputMode, CallbackClockSource, CallbackInfo, OutputBackendReady, OutputBufferMut,
-    OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver,
+    OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver, info, log_enabled,
     note_output_clock_fallback, publish_output_timing, publish_output_timing_quality,
-    report_audio_render_callback,
+    report_audio_render_callback, warn,
 };
-use deadlib_platform::host_time::now_nanos;
-use log::{info, warn};
-use mach2::mach_time::{mach_absolute_time, mach_timebase_info, mach_timebase_info_data_t};
-use objc2_core_audio::{
-    AudioDeviceID, AudioObjectAddPropertyListener, AudioObjectGetPropertyData,
-    AudioObjectPropertyAddress, AudioObjectRemovePropertyListener, AudioStreamID,
-    kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyDeviceUID,
-    kAudioDevicePropertyLatency, kAudioDevicePropertyNominalSampleRate,
-    kAudioDevicePropertySafetyOffset, kAudioDevicePropertyStreams, kAudioHardwareNoError,
-    kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
-    kAudioStreamPropertyLatency,
-};
-use objc2_core_foundation::{CFRetained, CFString};
+use deadlib_os::host_time::now_nanos;
+use std::ffi::c_void;
 use std::mem::size_of;
-use std::ptr::{NonNull, null};
+use std::ptr;
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use sys::{
+    AudioBufferList, AudioDeviceID, AudioObjectPropertyAddress, AudioStreamBasicDescription,
+    AudioTimeStamp, AudioUnit, AudioValueRange, OSStatus, status_text,
+};
 
 pub struct CoreAudioOutputPrep {
     audio_unit: AudioUnit,
@@ -101,8 +90,8 @@ const COMMON_SAMPLE_RATES_HZ: [u32; 11] = [
 ];
 
 pub fn enumerate_output_devices() -> Vec<CoreAudioOutputDevice> {
-    let default_device_id = get_default_device_id(false);
-    let Ok(device_ids) = get_audio_device_ids_for_scope(Scope::Output) else {
+    let default_device_id = sys::default_output_device();
+    let Ok(device_ids) = sys::output_devices() else {
         warn!("failed to enumerate CoreAudio output devices at startup");
         return Vec::new();
     };
@@ -115,8 +104,8 @@ pub fn enumerate_output_devices() -> Vec<CoreAudioOutputDevice> {
                 continue;
             }
         };
-        let name =
-            get_device_name(device_id).unwrap_or_else(|_| format!("CoreAudio Device {device_id}"));
+        let name = sys::device_name(device_id)
+            .unwrap_or_else(|| format!("CoreAudio Device {device_id}"));
         let (sample_rates_hz, default_rate_hz, channels) = match probe_output_device(device_id) {
             Ok(probed) => probed,
             Err(err) => {
@@ -133,10 +122,10 @@ pub fn enumerate_output_devices() -> Vec<CoreAudioOutputDevice> {
             is_default: default_device_id == Some(device_id),
         });
     }
-    if !devices.iter().any(|device| device.is_default) {
-        if let Some(device) = devices.first_mut() {
-            device.is_default = true;
-        }
+    if !devices.iter().any(|device| device.is_default)
+        && let Some(device) = devices.first_mut()
+    {
+        device.is_default = true;
     }
     devices
 }
@@ -151,27 +140,28 @@ struct CoreAudioHostClock {
 
 impl CoreAudioHostClock {
     fn calibrate() -> Result<Self, String> {
-        let mut info = mach_timebase_info_data_t { numer: 0, denom: 0 };
-        // SAFETY: `mach_timebase_info` writes into the provided stack local and
-        // does not retain the pointer after returning.
-        let status = unsafe { mach_timebase_info(&mut info) };
-        if status != 0 || info.denom == 0 {
-            return Err(format!(
-                "failed to query mach timebase info (status={status}, denom={}).",
-                info.denom
-            ));
-        }
+        let (numer, denom) = match sys::mach_timebase() {
+            Ok((numer, denom)) if denom != 0 => (numer, denom),
+            Ok((_, denom)) => {
+                return Err(format!(
+                    "failed to query mach timebase info (status=0, denom={denom})."
+                ));
+            }
+            Err(status) => {
+                return Err(format!(
+                    "failed to query mach timebase info (status={status}, denom=0)."
+                ));
+            }
+        };
         let host_before = now_nanos();
-        // SAFETY: `mach_absolute_time` reads the current monotonic host clock and
-        // takes no pointers or borrowed Rust data.
-        let mach_now = unsafe { mach_absolute_time() };
+        let mach_now = sys::mach_now();
         let host_after = now_nanos();
         let host_mid =
             host_before / 2 + host_after / 2 + ((host_before & 1) + (host_after & 1)) / 2;
-        let mach_nanos = scale_mach_time(mach_now, info.numer, info.denom);
+        let mach_nanos = scale_mach_time(mach_now, numer, denom);
         Ok(Self {
-            numer: info.numer,
-            denom: info.denom,
+            numer,
+            denom,
             offset_nanos: mach_nanos.abs_diff(host_mid),
             mach_ahead: mach_nanos >= host_mid,
         })
@@ -180,7 +170,7 @@ impl CoreAudioHostClock {
     #[inline(always)]
     fn callback_nanos(self, mach_time: u64) -> (u64, OutputTimingQuality) {
         if mach_time == 0 {
-            note_output_clock_fallback(now_nanos(), log::log_enabled!(log::Level::Trace));
+            note_output_clock_fallback(now_nanos(), log_enabled!(Level::Trace));
             return (now_nanos(), OutputTimingQuality::Fallback);
         }
         let mach_nanos = scale_mach_time(mach_time, self.numer, self.denom);
@@ -206,12 +196,16 @@ pub fn prepare(
     channels: usize,
 ) -> Result<CoreAudioOutputPrep, String> {
     let device_id = select_device_id(device_uid.as_deref(), &device_name)?;
-    let resolved_name = get_device_name(device_id).unwrap_or(device_name);
+    let resolved_name = sys::device_name(device_id).unwrap_or(device_name);
     let sample_rate_hz = requested_rate_hz
         .filter(|rate| *rate > 0)
         .map_or_else(|| device_nominal_sample_rate_hz(device_id), Ok)?;
-    let mut audio_unit = audio_unit_from_device_id(device_id, false)
-        .map_err(|e| format!("failed to create CoreAudio HAL output unit: {e}"))?;
+    let mut audio_unit = AudioUnit::for_output_device(device_id).map_err(|status| {
+        format!(
+            "failed to create CoreAudio HAL output unit: {}",
+            status_text(status)
+        )
+    })?;
     let actual = configure_output_unit(&mut audio_unit, sample_rate_hz, channels)?;
     let latency = try_output_latency(device_id).unwrap_or_else(|| {
         warn!("failed to query CoreAudio output latency; assuming zero");
@@ -232,63 +226,118 @@ pub fn prepare(
     })
 }
 
+/// What the render callback owns. It runs only on CoreAudio's I/O thread.
+struct CallbackState {
+    render: RenderState,
+    sfx_receiver: SfxReceiver,
+    host_clock: CoreAudioHostClock,
+    downstream_latency_ns: Arc<AtomicU64>,
+    sample_rate_hz: u32,
+    buffer_frames: u32,
+    buffer_ns: u64,
+}
+
+impl CallbackState {
+    fn render_period(&mut self, output: &mut [f32], host_time: u64, frames: u32) {
+        let downstream_latency_ns = self.downstream_latency_ns.load(Ordering::Acquire);
+        let (callback_nanos, quality) = self.host_clock.callback_nanos(host_time);
+        let anchor_nanos = callback_nanos.saturating_add(downstream_latency_ns);
+        let result = self.render.render(
+            OutputBufferMut::F32(output),
+            CallbackInfo {
+                anchor_nanos,
+                clock: CallbackClockSource::Instant,
+            },
+            self.sfx_receiver.try_iter(),
+        );
+        report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
+        let sample_rate_hz = self.sample_rate_hz;
+        let period_frames = frames.max(1);
+        let buffered_frames = self.buffer_frames.max(period_frames);
+        let latency_frames = buffered_frames
+            .saturating_add(nanos_to_frames(sample_rate_hz, downstream_latency_ns));
+        let period_ns = if period_frames == self.buffer_frames {
+            self.buffer_ns
+        } else {
+            frames_to_nanos(sample_rate_hz, period_frames)
+        };
+        let latency_ns = self
+            .buffer_ns
+            .max(period_ns)
+            .saturating_add(downstream_latency_ns);
+        publish_output_timing(
+            sample_rate_hz,
+            period_ns,
+            latency_ns,
+            buffered_frames,
+            0,
+            latency_frames,
+            latency_ns,
+        );
+        publish_output_timing_quality(quality);
+    }
+}
+
+unsafe extern "C" fn render_callback(
+    ref_con: *mut c_void,
+    _action_flags: *mut u32,
+    time_stamp: *const AudioTimeStamp,
+    _bus: u32,
+    frames: u32,
+    data: *mut AudioBufferList,
+) -> OSStatus {
+    // SAFETY: the unit passes the `CallbackState` installed in `start`, which
+    // only this I/O thread touches, plus this cycle's time stamp and one
+    // interleaved buffer (the format `configure_output_unit` verified).
+    unsafe {
+        let state = &mut *ref_con.cast::<CallbackState>();
+        let buffer = (*data).mBuffers[0];
+        let samples = (frames as usize * buffer.mNumberChannels as usize)
+            .min(buffer.mDataByteSize as usize / size_of::<f32>());
+        let output: &mut [f32] = if buffer.mData.is_null() {
+            &mut []
+        } else {
+            slice::from_raw_parts_mut(buffer.mData.cast::<f32>(), samples)
+        };
+        state.render_period(output, (*time_stamp).mHostTime, frames);
+    }
+    sys::kAudioHardwareNoError
+}
+
 pub fn start(
     mut prep: CoreAudioOutputPrep,
-    mut render: RenderState,
-    mut sfx_receiver: SfxReceiver,
+    render: RenderState,
+    sfx_receiver: SfxReceiver,
 ) -> Result<CoreAudioOutputStream, String> {
     let host_clock = CoreAudioHostClock::calibrate()?;
     let sample_rate_hz = prep.sample_rate_hz;
     let buffer_frames = prep.buffer_frames.max(1);
     let buffer_ns = frames_to_nanos(sample_rate_hz, buffer_frames);
     let downstream_latency_ns = Arc::new(AtomicU64::new(prep.latency.nanos));
+    let state = Box::new(CallbackState {
+        render,
+        sfx_receiver,
+        host_clock,
+        downstream_latency_ns: Arc::clone(&downstream_latency_ns),
+        sample_rate_hz,
+        buffer_frames,
+        buffer_ns,
+    });
+    // SAFETY: `render_callback` reads its reference constant as a `CallbackState`.
+    unsafe { prep.audio_unit.set_render_callback(render_callback, state) }.map_err(|status| {
+        format!(
+            "failed to set CoreAudio render callback: {}",
+            status_text(status)
+        )
+    })?;
 
-    type Args = render_callback::Args<data::Interleaved<f32>>;
-    let callback_downstream_latency_ns = Arc::clone(&downstream_latency_ns);
-    prep.audio_unit
-        .set_render_callback(move |args: Args| {
-            let downstream_latency_ns = callback_downstream_latency_ns.load(Ordering::Acquire);
-            let (callback_nanos, quality) = host_clock.callback_nanos(args.time_stamp.mHostTime);
-            let anchor_nanos = callback_nanos.saturating_add(downstream_latency_ns);
-            let result = render.render(
-                OutputBufferMut::F32(args.data.buffer),
-                CallbackInfo {
-                    anchor_nanos,
-                    clock: CallbackClockSource::Instant,
-                },
-                sfx_receiver.try_iter(),
-            );
-            report_audio_render_callback(result, log::log_enabled!(log::Level::Trace), now_nanos);
-            let period_frames = args.num_frames.max(1) as u32;
-            let buffered_frames = buffer_frames.max(period_frames);
-            let latency_frames = buffered_frames
-                .saturating_add(nanos_to_frames(sample_rate_hz, downstream_latency_ns));
-            let period_ns = if period_frames == buffer_frames {
-                buffer_ns
-            } else {
-                frames_to_nanos(sample_rate_hz, period_frames)
-            };
-            let latency_ns = buffer_ns
-                .max(period_ns)
-                .saturating_add(downstream_latency_ns);
-            publish_output_timing(
-                sample_rate_hz,
-                period_ns,
-                latency_ns,
-                buffered_frames,
-                0,
-                latency_frames,
-                latency_ns,
-            );
-            publish_output_timing_quality(quality);
-            Ok(())
-        })
-        .map_err(|e| format!("failed to set CoreAudio render callback: {e}"))?;
-
-    prep.audio_unit
-        .start()
-        .map_err(|e| format!("failed to start CoreAudio output unit: {e}"))?;
-    let follows_default_output = get_default_device_id(false) == Some(prep.device_id);
+    prep.audio_unit.start().map_err(|status| {
+        format!(
+            "failed to start CoreAudio output unit: {}",
+            status_text(status)
+        )
+    })?;
+    let follows_default_output = sys::default_output_device() == Some(prep.device_id);
     let listener = follows_default_output.then(|| {
         let mut listener = Box::new(OutputChangeListener {
             device_id: AtomicU32::new(prep.device_id),
@@ -339,57 +388,45 @@ pub fn start(
 }
 
 impl OutputChangeListener {
-    fn property_address() -> AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress {
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain,
-        }
-    }
-
     fn register(&mut self) -> bool {
-        let address = Self::property_address();
-        // SAFETY: `self` is boxed before registration and remains at that
+        // SAFETY: `self` is boxed before registration and stays at that
         // address until `unregister` confirms removal (or leaks it).
         unsafe {
-            AudioObjectAddPropertyListener(
-                kAudioObjectSystemObject as u32,
-                NonNull::from(&address),
-                Some(output_change_listener),
-                std::ptr::from_mut(self).cast(),
-            ) == kAudioHardwareNoError
+            sys::add_system_listener(
+                sys::kAudioHardwarePropertyDefaultOutputDevice,
+                output_change_listener,
+                ptr::from_mut(self).cast(),
+            )
         }
+        .is_ok()
     }
 
     fn unregister(self: Box<Self>) {
-        let address = Self::property_address();
         let listener = Box::into_raw(self);
-        // SAFETY: this uses the same object, callback, and stable client-data
-        // pointer passed during registration.
-        let status = unsafe {
-            AudioObjectRemovePropertyListener(
-                kAudioObjectSystemObject as u32,
-                NonNull::from(&address),
-                Some(output_change_listener),
+        // SAFETY: the same selector, callback and client-data pointer as at
+        // registration.
+        let removed = unsafe {
+            sys::remove_system_listener(
+                sys::kAudioHardwarePropertyDefaultOutputDevice,
+                output_change_listener,
                 listener.cast(),
             )
         };
-        if status == kAudioHardwareNoError {
+        match removed {
             // SAFETY: CoreAudio confirmed removal, so it no longer holds the
             // pointer and the box can be reclaimed exactly once.
-            drop(unsafe { Box::from_raw(listener) });
-        } else {
+            Ok(()) => drop(unsafe { Box::from_raw(listener) }),
             // CoreAudio may still invoke the listener, so the state must
             // outlive this stream; leaking it is the only safe option.
-            warn!(
+            Err(status) => warn!(
                 "failed to remove CoreAudio default-output listener (status={status}); leaking listener state"
-            );
+            ),
         }
     }
 
     fn refresh(&self) {
         let previous_device_id = self.device_id.load(Ordering::Acquire);
-        let device_id = get_default_device_id(false).unwrap_or(previous_device_id);
+        let device_id = sys::default_output_device().unwrap_or(previous_device_id);
         let Some(current) = try_output_latency(device_id) else {
             return;
         };
@@ -401,7 +438,7 @@ impl OutputChangeListener {
             return;
         }
         let event = (device_id != previous_device_id)
-            .then(|| get_device_name(device_id).ok())
+            .then(|| sys::device_name(device_id))
             .flatten();
         let event = std::fmt::from_fn(|f| match event.as_deref() {
             Some(name) => write!(
@@ -420,29 +457,29 @@ impl OutputChangeListener {
     }
 }
 
-unsafe extern "C-unwind" fn output_change_listener(
+unsafe extern "C" fn output_change_listener(
     _object_id: u32,
     _address_count: u32,
-    _addresses: NonNull<AudioObjectPropertyAddress>,
-    context: *mut std::ffi::c_void,
-) -> i32 {
+    _addresses: *const AudioObjectPropertyAddress,
+    context: *mut c_void,
+) -> OSStatus {
     // SAFETY: CoreAudio returns the stable boxed pointer supplied by
     // `OutputChangeListener::register` and only calls it while registered.
     let listener = unsafe { &*context.cast::<OutputChangeListener>() };
     listener.refresh();
-    kAudioHardwareNoError
+    sys::kAudioHardwareNoError
 }
 
 fn try_output_latency(device_id: AudioDeviceID) -> Option<OutputLatency> {
     let frames = u32_property(
         device_id,
-        kAudioDevicePropertyLatency,
-        kAudioObjectPropertyScopeOutput,
+        sys::kAudioDevicePropertyLatency,
+        sys::kAudioObjectPropertyScopeOutput,
     )?
     .saturating_add(u32_property(
         device_id,
-        kAudioDevicePropertySafetyOffset,
-        kAudioObjectPropertyScopeOutput,
+        sys::kAudioDevicePropertySafetyOffset,
+        sys::kAudioObjectPropertyScopeOutput,
     )?)
     .saturating_add(output_stream_latency_frames(device_id).unwrap_or(0));
     let rate_hz = device_nominal_sample_rate_hz(device_id).ok()?;
@@ -454,59 +491,22 @@ fn try_output_latency(device_id: AudioDeviceID) -> Option<OutputLatency> {
 }
 
 fn output_stream_latency_frames(device_id: AudioDeviceID) -> Option<u32> {
-    let property_address = AudioObjectPropertyAddress {
-        mSelector: kAudioDevicePropertyStreams,
-        mScope: kAudioObjectPropertyScopeOutput,
-        mElement: kAudioObjectPropertyElementMain,
-    };
-    let mut stream_id: AudioStreamID = 0;
-    let mut data_size = size_of::<AudioStreamID>() as u32;
-    // SAFETY: the property address is fully initialized and `data_size` caps
-    // the write to one `AudioStreamID`; CoreAudio truncates the stream list to
-    // the caller's buffer, so only the first stream is copied out.
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            device_id,
-            NonNull::from(&property_address),
-            0,
-            null(),
-            NonNull::from(&mut data_size),
-            NonNull::from(&mut stream_id).cast(),
-        )
-    };
-    if status != kAudioHardwareNoError || (data_size as usize) < size_of::<AudioStreamID>() {
-        return None;
-    }
+    // CoreAudio truncates the stream list to the one ID asked for.
+    let stream_id = u32_property(
+        device_id,
+        sys::kAudioDevicePropertyStreams,
+        sys::kAudioObjectPropertyScopeOutput,
+    )?;
     // Streams are scopeless objects; their properties use the global scope.
     u32_property(
         stream_id,
-        kAudioStreamPropertyLatency,
-        kAudioObjectPropertyScopeGlobal,
+        sys::kAudioStreamPropertyLatency,
+        sys::kAudioObjectPropertyScopeGlobal,
     )
 }
 
 fn u32_property(object_id: u32, selector: u32, scope: u32) -> Option<u32> {
-    let property_address = AudioObjectPropertyAddress {
-        mSelector: selector,
-        mScope: scope,
-        mElement: kAudioObjectPropertyElementMain,
-    };
-    let mut value = 0u32;
-    let mut data_size = size_of::<u32>() as u32;
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            object_id,
-            NonNull::from(&property_address),
-            0,
-            null(),
-            NonNull::from(&mut data_size),
-            NonNull::from(&mut value).cast(),
-        )
-    };
-    if status != kAudioHardwareNoError {
-        return None;
-    }
-    Some(value)
+    sys::property(object_id, selector, scope).ok()
 }
 
 fn nanos_to_ms(nanos: u64) -> f64 {
@@ -517,52 +517,37 @@ fn select_device_id(device_uid: Option<&str>, device_name: &str) -> Result<Audio
     if let Some(uid) = device_uid {
         return device_id_from_uid(uid);
     }
-    if let Some(device_id) = get_device_id_from_name(device_name, false) {
+    if let Some(device_id) = sys::output_device_named(device_name) {
         return Ok(device_id);
     }
-    get_default_device_id(false).ok_or_else(|| "no default CoreAudio output device".to_string())
+    sys::default_output_device().ok_or_else(|| "no default CoreAudio output device".to_string())
 }
 
 fn probe_output_device(device_id: AudioDeviceID) -> Result<(Vec<u32>, u32, usize), String> {
     let default_rate_hz = device_nominal_sample_rate_hz(device_id)?;
-    let audio_unit = audio_unit_from_device_id(device_id, false)
-        .map_err(|e| format!("failed to create HAL output unit: {e}"))?;
-    let actual = audio_unit
-        .output_stream_format()
-        .map_err(|e| format!("failed to query output stream format: {e}"))?;
+    let audio_unit = AudioUnit::for_output_device(device_id).map_err(|status| {
+        format!("failed to create HAL output unit: {}", status_text(status))
+    })?;
+    let actual = audio_unit.stream_format().map_err(|status| {
+        format!(
+            "failed to query output stream format: {}",
+            status_text(status)
+        )
+    })?;
     Ok((
         supported_sample_rates_hz(device_id, default_rate_hz),
         default_rate_hz,
-        actual.channels.max(1) as usize,
+        actual.mChannelsPerFrame.max(1) as usize,
     ))
 }
 
 fn device_nominal_sample_rate_hz(device_id: AudioDeviceID) -> Result<u32, String> {
-    let property_address = AudioObjectPropertyAddress {
-        mSelector: kAudioDevicePropertyNominalSampleRate,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
-    };
-    let mut sample_rate_hz = 0f64;
-    let mut data_size = size_of::<f64>() as u32;
-    // SAFETY: the property address is fully initialized, `data_size` matches
-    // the output buffer, and CoreAudio writes the sample rate into the stack
-    // local `sample_rate_hz` without retaining the pointer.
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            device_id,
-            NonNull::from(&property_address),
-            0,
-            null(),
-            NonNull::from(&mut data_size),
-            NonNull::from(&mut sample_rate_hz).cast(),
-        )
-    };
-    if status != kAudioHardwareNoError {
-        return Err(format!(
-            "failed to query CoreAudio nominal sample rate (status={status})"
-        ));
-    }
+    let sample_rate_hz: f64 = sys::property(
+        device_id,
+        sys::kAudioDevicePropertyNominalSampleRate,
+        sys::kAudioObjectPropertyScopeGlobal,
+    )
+    .map_err(|status| format!("failed to query CoreAudio nominal sample rate (status={status})"))?;
     if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
         return Err(format!(
             "CoreAudio nominal sample rate was invalid ({sample_rate_hz})."
@@ -572,10 +557,17 @@ fn device_nominal_sample_rate_hz(device_id: AudioDeviceID) -> Result<u32, String
 }
 
 fn supported_sample_rates_hz(device_id: AudioDeviceID, default_rate_hz: u32) -> Vec<u32> {
-    let ranges = match get_available_sample_rates(device_id) {
+    let ranges: Vec<AudioValueRange> = match sys::property_list(
+        device_id,
+        sys::kAudioDevicePropertyAvailableNominalSampleRates,
+        sys::kAudioObjectPropertyScopeGlobal,
+    ) {
         Ok(ranges) => ranges,
-        Err(err) => {
-            warn!("failed to query CoreAudio sample rates for device {device_id}: {err}");
+        Err(status) => {
+            warn!(
+                "failed to query CoreAudio sample rates for device {device_id}: {}",
+                status_text(status)
+            );
             Vec::new()
         }
     };
@@ -628,46 +620,84 @@ fn push_sample_rate_hz(sample_rates_hz: &mut Vec<u32>, sample_rate_hz: f64) {
     sample_rates_hz.push(sample_rate_hz.round().clamp(1.0, u32::MAX as f64) as u32);
 }
 
+/// Packed, interleaved 32-bit float linear PCM: what the render callback writes.
+fn interleaved_f32(sample_rate_hz: u32, channels: u32) -> AudioStreamBasicDescription {
+    let bytes_per_frame = size_of::<f32>() as u32 * channels;
+    AudioStreamBasicDescription {
+        mSampleRate: f64::from(sample_rate_hz),
+        mFormatID: sys::kAudioFormatLinearPCM,
+        mFormatFlags: sys::kAudioFormatFlagIsFloat | sys::kAudioFormatFlagIsPacked,
+        mBytesPerPacket: bytes_per_frame,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: bytes_per_frame,
+        mChannelsPerFrame: channels,
+        mBitsPerChannel: 32,
+        mReserved: 0,
+    }
+}
+
+fn is_interleaved_f32(format: &AudioStreamBasicDescription) -> bool {
+    let kinds = sys::kAudioFormatFlagIsFloat
+        | sys::kAudioFormatFlagIsPacked
+        | sys::kAudioFormatFlagIsSignedInteger
+        | sys::kAudioFormatFlagIsNonInterleaved;
+    format.mFormatID == sys::kAudioFormatLinearPCM
+        && format.mFormatFlags & kinds == sys::kAudioFormatFlagIsFloat | sys::kAudioFormatFlagIsPacked
+        && format.mBitsPerChannel == 32
+}
+
 fn configure_output_unit(
     audio_unit: &mut AudioUnit,
     sample_rate_hz: u32,
     channels: usize,
 ) -> Result<ConfiguredUnit, String> {
-    let stream_format = StreamFormat {
-        sample_rate: f64::from(sample_rate_hz.max(1)),
-        sample_format: SampleFormat::F32,
-        flags: LinearPcmFlags::IS_FLOAT | LinearPcmFlags::IS_PACKED,
-        channels: channels.max(1) as u32,
-    };
-    audio_unit
-        .set_stream_format(stream_format, Scope::Input, Element::Output)
-        .map_err(|e| format!("failed to configure CoreAudio stream format: {e}"))?;
-    let actual = audio_unit
-        .output_stream_format()
-        .map_err(|e| format!("failed to query CoreAudio stream format: {e}"))?;
-    if actual.sample_format != SampleFormat::F32 {
+    let format = interleaved_f32(sample_rate_hz.max(1), channels.max(1) as u32);
+    audio_unit.set_stream_format(&format).map_err(|status| {
+        format!(
+            "failed to configure CoreAudio stream format: {}",
+            status_text(status)
+        )
+    })?;
+    let actual = audio_unit.stream_format().map_err(|status| {
+        format!(
+            "failed to query CoreAudio stream format: {}",
+            status_text(status)
+        )
+    })?;
+    if !is_interleaved_f32(&actual) {
         return Err(format!(
-            "CoreAudio stream format mismatch: expected f32 callback data, got {:?}.",
-            actual.sample_format
+            "CoreAudio stream format mismatch: expected interleaved f32 callback data, got format {} with flags {:#x} and {} bits.",
+            status_text(actual.mFormatID as i32),
+            actual.mFormatFlags,
+            actual.mBitsPerChannel
         ));
     }
     let buffer_frames: u32 = audio_unit
-        .get_property(
-            kAudioDevicePropertyBufferFrameSize,
-            Scope::Global,
-            Element::Output,
+        .property(
+            sys::kAudioDevicePropertyBufferFrameSize,
+            sys::kAudioUnitScope_Global,
+            sys::kOutputElement,
         )
-        .map_err(|e| format!("failed to query CoreAudio buffer frame size: {e}"))?;
+        .map_err(|status| {
+            format!(
+                "failed to query CoreAudio buffer frame size: {}",
+                status_text(status)
+            )
+        })?;
     Ok(ConfiguredUnit {
-        sample_rate_hz: actual.sample_rate.max(1.0).round() as u32,
-        channels: actual.channels.max(1) as usize,
+        sample_rate_hz: actual.mSampleRate.max(1.0).round() as u32,
+        channels: actual.mChannelsPerFrame.max(1) as usize,
         buffer_frames: buffer_frames.max(1),
     })
 }
 
 fn device_id_from_uid(uid: &str) -> Result<AudioDeviceID, String> {
-    let devices = get_audio_device_ids_for_scope(Scope::Output)
-        .map_err(|e| format!("failed to enumerate CoreAudio output devices: {e}"))?;
+    let devices = sys::output_devices().map_err(|status| {
+        format!(
+            "failed to enumerate CoreAudio output devices: {}",
+            status_text(status)
+        )
+    })?;
     for device_id in devices {
         if device_uid(device_id)?.as_str() == uid {
             return Ok(device_id);
@@ -677,37 +707,12 @@ fn device_id_from_uid(uid: &str) -> Result<AudioDeviceID, String> {
 }
 
 fn device_uid(device_id: AudioDeviceID) -> Result<String, String> {
-    let property_address = AudioObjectPropertyAddress {
-        mSelector: kAudioDevicePropertyDeviceUID,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
-    };
-    let mut uid: *mut CFString = std::ptr::null_mut();
-    let mut data_size = size_of::<*mut CFString>() as u32;
-    // SAFETY: the property address is fully initialized, `data_size` points to
-    // writable stack storage sized for a `CFString` pointer, and `uid` points to
-    // writable stack storage receiving the retained CoreFoundation object.
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            device_id,
-            NonNull::from(&property_address),
-            0,
-            null(),
-            NonNull::from(&mut data_size),
-            NonNull::from(&mut uid).cast(),
-        )
-    };
-    if status != kAudioHardwareNoError {
-        return Err(format!(
-            "failed to query CoreAudio device UID (status={status})"
-        ));
-    }
-    let uid = NonNull::new(uid).ok_or_else(|| "CoreAudio device UID was null".to_string())?;
-    // SAFETY: on success CoreAudio returns an owned `CFStringRef` in `uid`, so
-    // transferring it into `CFRetained` gives Rust responsibility for releasing
-    // that reference.
-    let uid = unsafe { CFRetained::<CFString>::from_raw(uid) };
-    Ok(uid.to_string())
+    sys::string_property(
+        device_id,
+        sys::kAudioDevicePropertyDeviceUID,
+        sys::kAudioObjectPropertyScopeGlobal,
+    )
+    .map_err(|status| format!("failed to query CoreAudio device UID (status={status})"))
 }
 
 #[inline(always)]
@@ -746,7 +751,9 @@ fn nanos_to_frames(sample_rate_hz: u32, nanos: u64) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{frames_to_nanos, nanos_to_frames, scale_mach_time};
+    use super::{
+        frames_to_nanos, interleaved_f32, is_interleaved_f32, nanos_to_frames, scale_mach_time,
+    };
 
     #[test]
     #[should_panic]
@@ -765,5 +772,20 @@ mod tests {
         let airpods_latency_ns = frames_to_nanos(48_000, 7_680);
         assert_eq!(airpods_latency_ns, 160_000_000);
         assert_eq!(nanos_to_frames(44_100, airpods_latency_ns), 7_056);
+    }
+
+    #[test]
+    fn stream_format_describes_interleaved_float_frames() {
+        let format = interleaved_f32(48_000, 2);
+        assert_eq!(
+            (format.mBytesPerFrame, format.mBytesPerPacket, format.mFormatFlags),
+            (8, 8, 9)
+        );
+        assert!(is_interleaved_f32(&format));
+        let planar = super::AudioStreamBasicDescription {
+            mFormatFlags: format.mFormatFlags | super::sys::kAudioFormatFlagIsNonInterleaved,
+            ..format
+        };
+        assert!(!is_interleaved_f32(&planar));
     }
 }

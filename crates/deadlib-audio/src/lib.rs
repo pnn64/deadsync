@@ -18,3 +18,35 @@ pub fn callback_clock_snapshot_now() -> (std::time::Instant, u64, CallbackClockS
         CallbackClockSource::Qpc => deadlib_platform::windows_rt::current_qpc_nanos(),
     })
 }
+
+/// Routes the dependency-free audio crates' diagnostics to the `log` facade,
+/// keeping each message's module target. Later calls change nothing.
+pub fn install_log_sink() {
+    deadlib_audio_core::diag::install_log_sink(deadlib_audio_core::diag::LogSink {
+        enabled: log_sink_enabled,
+        write: log_sink_write,
+    });
+}
+
+const fn log_level(level: deadlib_audio_core::diag::Level) -> log::Level {
+    use deadlib_audio_core::diag::Level;
+    match level {
+        Level::Error => log::Level::Error,
+        Level::Warn => log::Level::Warn,
+        Level::Info => log::Level::Info,
+        Level::Debug => log::Level::Debug,
+        Level::Trace => log::Level::Trace,
+    }
+}
+
+fn log_sink_enabled(level: deadlib_audio_core::diag::Level, target: &str) -> bool {
+    log::log_enabled!(target: target, log_level(level))
+}
+
+fn log_sink_write(
+    level: deadlib_audio_core::diag::Level,
+    target: &str,
+    message: std::fmt::Arguments<'_>,
+) {
+    log::log!(target: target, log_level(level), "{message}");
+}

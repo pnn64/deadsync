@@ -57,6 +57,8 @@ members = [
     "crates/deadlib-image/jpeg",
     "crates/deadlib-image/bmp",
     "crates/deadlib-lua",
+    "crates/deadlib-os",
+    "crates/deadlib-spsc",
     "crates/deadlib-platform",
     "crates/deadlib-present",
     "crates/deadsync-profile",

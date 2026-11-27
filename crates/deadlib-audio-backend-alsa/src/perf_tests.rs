@@ -1,6 +1,10 @@
 //! ALSA formatting and capability regressions.
 use super::*;
 
+const EIO: i32 = 5;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+
 #[test]
 fn pcm_name_buffers_match_decimal_formatting() {
     let mut control = [0xff; 14];
@@ -28,7 +32,7 @@ fn pcm_name_buffers_match_decimal_formatting() {
 }
 
 #[test]
-fn nul_pcm_ids_preserve_library_panic_payloads() {
+fn nul_pcm_ids_panic_like_cstring_conversion() {
     let panic_message = |action: &dyn Fn()| {
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).unwrap_err();
         payload
@@ -52,7 +56,7 @@ fn nul_pcm_ids_preserve_library_panic_payloads() {
         ("bad\0alias", AlsaAccessMode::Exclusive, "bad\0alias"),
     ] {
         let expected = panic_message(&|| {
-            let _ = PCM::new(normalized, Direction::Playback, false);
+            CString::new(normalized).unwrap();
         });
         let actual = panic_message(&|| {
             let _ = prepare(Some(input.to_owned()), "fixture".into(), 48_000, 2, mode);
@@ -67,7 +71,6 @@ fn missing_pcm_preserves_open_error_text() {
         "deadlib_missing_pcm_benchmark_fixture",
         "deadlib_missing_音楽",
     ] {
-        let expected = PCM::new(name, Direction::Playback, false).unwrap_err();
         let actual = prepare(
             Some(name.to_owned()),
             "fixture".into(),
@@ -79,7 +82,9 @@ fn missing_pcm_preserves_open_error_text() {
         .unwrap();
         assert_eq!(
             actual,
-            format!("failed to open ALSA PCM '{name}': {expected}")
+            format!(
+                "failed to open ALSA PCM '{name}': snd_pcm_open failed: No such file or directory (os error 2)"
+            )
         );
     }
 }
@@ -314,30 +319,26 @@ fn fixture_enumeration_preserves_devices() {
 #[test]
 #[ignore = "requires the deterministic ALSA probe-failure fixture"]
 fn fixture_probe_warnings_preserve_messages() {
-    struct Capture;
     static MESSAGES: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
-    static LOGGER: Capture = Capture;
-    impl log::Log for Capture {
-        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.level() <= log::Level::Warn
-        }
-        fn log(&self, record: &log::Record<'_>) {
-            if self.enabled(record.metadata()) {
-                let closed =
-                    std::fs::read_to_string(std::env::var_os("ALSA_FIXTURE_CLOSE_LOG").unwrap())
-                        .unwrap()
-                        .lines()
-                        .count();
-                MESSAGES
-                    .lock()
-                    .unwrap()
-                    .push((record.args().to_string(), closed));
-            }
-        }
-        fn flush(&self) {}
+    fn enabled(level: Level, _target: &str) -> bool {
+        level <= Level::Warn
     }
-    log::set_logger(&LOGGER).unwrap();
-    log::set_max_level(log::LevelFilter::Warn);
+    fn write(level: Level, _target: &str, message: std::fmt::Arguments<'_>) {
+        if enabled(level, "") {
+            let closed =
+                std::fs::read_to_string(std::env::var_os("ALSA_FIXTURE_CLOSE_LOG").unwrap())
+                    .unwrap()
+                    .lines()
+                    .count();
+            MESSAGES
+                .lock()
+                .unwrap()
+                .push((message.to_string(), closed));
+        }
+    }
+    assert!(deadlib_audio_core::diag::install_log_sink(
+        deadlib_audio_core::diag::LogSink { enabled, write }
+    ));
     std::fs::write(std::env::var_os("ALSA_FIXTURE_CLOSE_LOG").unwrap(), "").unwrap();
     let devices = enumerate_output_devices();
     assert_eq!(devices.len(), 8);
@@ -347,22 +348,26 @@ fn fixture_probe_warnings_preserve_messages() {
     for (index, (device, (message, closed))) in devices.iter().zip(messages.iter()).enumerate() {
         assert_eq!(*closed, if phase == "open" { 1 } else { index + 2 });
         let id = format!("hw:CARD={},DEV={}", index / 4, index % 4);
+        let call = |function, errno: i32| sys::Error::Call {
+            function,
+            code: -errno,
+        };
         let error = match phase.as_str() {
             "open" => format!(
                 "failed to open ALSA PCM '{id}': {}",
-                alsa::Error::new("snd_pcm_open", libc::ENODEV)
+                call("snd_pcm_open", ENODEV)
             ),
             "hw" => format!(
                 "failed to create ALSA hw params for '{id}': {}",
-                alsa::Error::new("snd_pcm_hw_params_any", libc::EIO)
+                call("snd_pcm_hw_params_any", EIO)
             ),
             "access" => format!(
                 "missing RW interleaved access for '{id}': {}",
-                alsa::Error::new("snd_pcm_hw_params_test_access", libc::EINVAL)
+                call("snd_pcm_hw_params_test_access", EINVAL)
             ),
             "format" => format!(
                 "missing signed 16-bit format for '{id}': {}",
-                alsa::Error::new("snd_pcm_hw_params_test_format", libc::EINVAL)
+                call("snd_pcm_hw_params_test_format", EINVAL)
             ),
             "channels" => format!("failed to determine a usable channel count for ALSA PCM '{id}'"),
             "rates" => format!("failed to determine a usable sample rate for ALSA PCM '{id}'"),
@@ -381,32 +386,6 @@ fn fixture_probe_warnings_preserve_messages() {
         assert_eq!(device.channels, 2);
         assert_eq!(device.is_default, index == 5);
     }
-}
-
-struct FingerprintLogger;
-static LOG_FINGERPRINT: AtomicU64 = AtomicU64::new(0);
-impl log::Log for FingerprintLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Warn
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            struct Writer(u64);
-            impl std::fmt::Write for Writer {
-                fn write_str(&mut self, text: &str) -> std::fmt::Result {
-                    for byte in text.bytes() {
-                        self.0 = self.0.wrapping_mul(31).wrapping_add(u64::from(byte));
-                    }
-                    Ok(())
-                }
-            }
-            use std::fmt::Write;
-            let mut writer = Writer(0);
-            writer.write_fmt(*record.args()).unwrap();
-            LOG_FINGERPRINT.store(writer.0, Ordering::Relaxed);
-        }
-    }
-    fn flush(&self) {}
 }
 
 #[test]
