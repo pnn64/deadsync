@@ -211,9 +211,3 @@ pub fn boost_current_thread(role: ThreadRole) -> ThreadPolicyGuard {
         }
     }
 }
-
-#[inline(always)]
-#[must_use]
-pub fn current_host_nanos() -> u64 {
-    current_qpc_nanos().unwrap_or(0)
-}

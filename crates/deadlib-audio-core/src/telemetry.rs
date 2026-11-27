@@ -533,8 +533,6 @@ pub enum OutputTelemetryClock {
     HostTime = 2,
     #[cfg(all(unix, not(target_os = "macos")))]
     Monotonic = 2,
-    #[cfg(all(unix, not(target_os = "macos")))]
-    MonotonicRaw = 3,
     #[cfg(windows)]
     DeviceQpc = 4,
 }
@@ -549,8 +547,6 @@ impl OutputTelemetryClock {
             2 => Self::HostTime,
             #[cfg(all(unix, not(target_os = "macos")))]
             2 => Self::Monotonic,
-            #[cfg(all(unix, not(target_os = "macos")))]
-            3 => Self::MonotonicRaw,
             #[cfg(windows)]
             4 => Self::DeviceQpc,
             _ => Self::Unknown,
@@ -567,8 +563,6 @@ impl OutputTelemetryClock {
             Self::HostTime => "host_time",
             #[cfg(all(unix, not(target_os = "macos")))]
             Self::Monotonic => "monotonic",
-            #[cfg(all(unix, not(target_os = "macos")))]
-            Self::MonotonicRaw => "monotonic_raw",
             #[cfg(windows)]
             Self::DeviceQpc => "device+qpc",
         }

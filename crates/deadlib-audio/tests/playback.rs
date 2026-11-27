@@ -1,6 +1,6 @@
 use deadlib_audio::stream::{Cut, MusicDecodeContext, OutputFormat, spawn_music_decoder_thread};
 use deadlib_audio_core::{
-    CallbackClockSource, CallbackInfo, MixControls, MusicMapSeg, OutputBufferMut, RenderState,
+    CallbackInfo, MixControls, MusicMapSeg, OutputBufferMut, RenderState,
     activate_music_track, music_map_generation, music_transport, reset_music_stream_clock_state,
     reset_music_target_gain,
 };
@@ -67,7 +67,6 @@ fn decode(wav: &Wav, cut: Cut, rate: f32, hz: u32) -> (Vec<i16>, Vec<MusicMapSeg
         OutputBufferMut::I16(&mut output),
         CallbackInfo {
             anchor_nanos: 1_000_000_000,
-            clock: CallbackClockSource::Instant,
         },
         std::iter::empty(),
     );
@@ -230,7 +229,6 @@ fn live_and_looped_playback() {
                 OutputBufferMut::I16(&mut output),
                 CallbackInfo {
                     anchor_nanos: 1_000_000_000 + start * 1_000_000_000 / 48_000,
-                    clock: CallbackClockSource::Instant,
                 },
                 std::iter::empty(),
             );
@@ -296,7 +294,6 @@ fn live_and_looped_playback() {
         OutputBufferMut::I16(&mut output),
         CallbackInfo {
             anchor_nanos: 2_000_000_000,
-            clock: CallbackClockSource::Instant,
         },
         std::iter::empty(),
     );

@@ -6,18 +6,18 @@ mod sys;
 
 use deadlib_audio_core::diag::Level;
 use deadlib_audio_core::{
-    AudioOutputMode, CallbackClockSource, CallbackInfo, OutputBackendReady, OutputBufferMut,
+    AudioOutputMode, CallbackInfo, OutputBackendReady, OutputBufferMut,
     OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver, info, log_enabled,
     note_output_clock_fallback, note_output_underrun, publish_output_timing,
     publish_output_timing_quality, report_audio_render_callback, warn,
 };
-use deadlib_os::host_time::now_nanos;
+use deadlib_os::host_time::{now_nanos, timespec_nanos};
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::{self, JoinHandle};
-use sys::{Ctl, HwParams, Pcm, SwParams, TstampType, UFrames};
+use sys::{Ctl, HwParams, Pcm, SwParams, UFrames};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlsaAccessMode {
@@ -42,7 +42,6 @@ pub struct AlsaOutputPrep {
     channels: usize,
     period_frames: u32,
     buffer_frames: u32,
-    host_clock: AlsaHostClock,
     mode: AlsaAccessMode,
 }
 
@@ -58,7 +57,7 @@ impl AlsaOutputPrep {
                 AlsaAccessMode::Exclusive => AudioOutputMode::Exclusive,
             },
             fallback_from_native: false,
-            timing_clock: self.host_clock.telemetry_clock(),
+            timing_clock: OutputTelemetryClock::Monotonic,
             timing_quality: OutputTimingQuality::Trusted,
         }
     }
@@ -306,7 +305,6 @@ pub fn prepare(
         channels: actual.channels,
         period_frames: actual.period_frames,
         buffer_frames: actual.buffer_frames,
-        host_clock: actual.host_clock,
         mode,
     })
 }
@@ -344,23 +342,6 @@ struct AlsaParams {
     channels: usize,
     period_frames: u32,
     buffer_frames: u32,
-    host_clock: AlsaHostClock,
-}
-
-#[derive(Clone, Copy)]
-enum AlsaHostClock {
-    Monotonic,
-    MonotonicRaw,
-}
-
-impl AlsaHostClock {
-    #[inline(always)]
-    const fn telemetry_clock(self) -> OutputTelemetryClock {
-        match self {
-            Self::Monotonic => OutputTelemetryClock::Monotonic,
-            Self::MonotonicRaw => OutputTelemetryClock::MonotonicRaw,
-        }
-    }
 }
 
 const ALSA_STATUS_FUTURE_TOLERANCE_NS: u64 = 5_000_000;
@@ -442,10 +423,9 @@ fn render_thread_inner(
     let period_ns = frames_to_nanos(actual.sample_rate_hz, actual.period_frames);
     let buffer_ns = frames_to_nanos(actual.sample_rate_hz, actual.buffer_frames);
     info!(
-        "ALSA '{}' using {} output with {} timing.",
+        "ALSA '{}' using {} output.",
         prep.device_name,
-        prep.mode.backend_name(),
-        actual.host_clock.telemetry_clock()
+        prep.mode.backend_name()
     );
     publish_output_timing(
         actual.sample_rate_hz,
@@ -463,17 +443,11 @@ fn render_thread_inner(
     let mut mix = vec![0i16; actual.period_frames as usize * actual.channels];
     let mut clock_health = AlsaClockHealth::new();
     while !stop_flag.load(Ordering::Relaxed) {
-        let timing_before = playback_status_timing(
-            &pcm,
-            actual.sample_rate_hz,
-            actual.host_clock,
-            &mut clock_health,
-        );
+        let timing_before = playback_status_timing(&pcm, actual.sample_rate_hz, &mut clock_health);
         let result = render.render(
             OutputBufferMut::I16(&mut mix),
             CallbackInfo {
                 anchor_nanos: timing_before.playback_host_nanos,
-                clock: CallbackClockSource::Instant,
             },
             sfx_receiver.try_iter(),
         );
@@ -485,12 +459,7 @@ fn render_thread_inner(
             stop_flag,
             &prep.device_name,
         )?;
-        let timing_after = playback_status_timing(
-            &pcm,
-            actual.sample_rate_hz,
-            actual.host_clock,
-            &mut clock_health,
-        );
+        let timing_after = playback_status_timing(&pcm, actual.sample_rate_hz, &mut clock_health);
         publish_output_timing_quality(worst_quality(
             timing_before.timing_quality,
             timing_after.timing_quality,
@@ -645,7 +614,7 @@ fn configure_pcm(
         .get_period_size()
         .map_err(|e| format!("ALSA period size query failed: {e}"))?
         .max(1) as u32;
-    let host_clock = apply_sw_params(&sw, pcm, period_frames, buffer_frames)?;
+    apply_sw_params(&sw, pcm, period_frames, buffer_frames)?;
     Ok(AlsaParams {
         sample_rate_hz: hw_current
             .get_rate()
@@ -654,7 +623,6 @@ fn configure_pcm(
         channels: hw_current.get_channels().unwrap_or(channels as u32).max(1) as usize,
         period_frames,
         buffer_frames,
-        host_clock,
     })
 }
 
@@ -663,7 +631,7 @@ fn apply_sw_params(
     pcm: &Pcm,
     period_frames: u32,
     buffer_frames: u32,
-) -> Result<AlsaHostClock, String> {
+) -> Result<(), String> {
     sw.set_start_threshold(UFrames::from(period_frames.max(1)))
         .map_err(|e| format!("ALSA start-threshold setup failed: {e}"))?;
     sw.set_avail_min(UFrames::from(period_frames.max(1)))
@@ -672,14 +640,10 @@ fn apply_sw_params(
         .map_err(|e| format!("ALSA stop-threshold setup failed: {e}"))?;
     sw.set_tstamp_mode(true)
         .map_err(|e| format!("ALSA timestamp-mode setup failed: {e}"))?;
-    if sw.set_tstamp_type(TstampType::MonotonicRaw).is_ok() && pcm.sw_params(sw).is_ok() {
-        return Ok(AlsaHostClock::MonotonicRaw);
-    }
-    sw.set_tstamp_type(TstampType::Monotonic)
+    sw.set_tstamp_monotonic()
         .map_err(|e| format!("ALSA monotonic timestamp setup failed: {e}"))?;
     pcm.sw_params(sw)
-        .map_err(|e| format!("ALSA sw params apply failed: {e}"))?;
-    Ok(AlsaHostClock::Monotonic)
+        .map_err(|e| format!("ALSA sw params apply failed: {e}"))
 }
 
 fn write_period(
@@ -727,17 +691,13 @@ struct PlaybackStatusTiming {
     timing_quality: OutputTimingQuality,
 }
 
-#[derive(Clone, Copy)]
-struct ClockSample {
-    host_nanos: u64,
-    clock_nanos: u64,
-}
-
+/// When the next written frame plays, from the status report's
+/// `CLOCK_MONOTONIC` stamp plus its delay. The stamp is host time as is; the
+/// checks catch plugins that ignore the requested clock.
 #[inline(always)]
 fn playback_status_timing(
     pcm: &Pcm,
     sample_rate_hz: u32,
-    host_clock: AlsaHostClock,
     clock_health: &mut AlsaClockHealth,
 ) -> PlaybackStatusTiming {
     let delay_frames_fallback = current_delay_frames_fallback(pcm);
@@ -747,22 +707,14 @@ fn playback_status_timing(
     };
     let delay_frames = status.delay.max(0) as u32;
     let delay_ns = frames_to_nanos(sample_rate_hz, delay_frames);
-    let Some(sample) = sample_host_clock(host_clock) else {
+    let Some(status_host_nanos) = timespec_nanos(status.htstamp.tv_sec, status.htstamp.tv_nsec)
+    else {
         return fallback_timing(delay_frames, delay_ns, clock_health);
     };
-    let Some(status_clock_nanos) = timespec_nanos(
-        i128::from(status.htstamp.tv_sec),
-        i128::from(status.htstamp.tv_nsec),
-    ) else {
-        return fallback_timing(delay_frames, delay_ns, clock_health);
-    };
-    let status_host_nanos = host_nanos_from_clock(status_clock_nanos, sample);
+    let now = now_nanos();
     let playback_host_nanos = status_host_nanos.saturating_add(delay_ns);
-    if status_host_nanos
-        > sample
-            .host_nanos
-            .saturating_add(ALSA_STATUS_FUTURE_TOLERANCE_NS)
-        || sample.host_nanos.saturating_sub(status_host_nanos) > ALSA_STATUS_STALE_TOLERANCE_NS
+    if status_host_nanos > now.saturating_add(ALSA_STATUS_FUTURE_TOLERANCE_NS)
+        || now.saturating_sub(status_host_nanos) > ALSA_STATUS_STALE_TOLERANCE_NS
         || (clock_health.last_status_host_nanos != 0
             && status_host_nanos.saturating_add(ALSA_STATUS_REGRESSION_TOLERANCE_NS)
                 < clock_health.last_status_host_nanos)
@@ -772,9 +724,9 @@ fn playback_status_timing(
     {
         if clock_health.should_warn_on_failure() {
             warn!(
-                "ALSA timestamp sanity check failed: status={} sample={} delay={}ns last_status={} last_playback={}; falling back to host-time anchor.",
+                "ALSA timestamp sanity check failed: status={} now={} delay={}ns last_status={} last_playback={}; falling back to host-time anchor.",
                 status_host_nanos,
-                sample.host_nanos,
+                now,
                 delay_ns,
                 clock_health.last_status_host_nanos,
                 clock_health.last_playback_host_nanos
@@ -814,43 +766,6 @@ const fn worst_quality(a: OutputTimingQuality, b: OutputTimingQuality) -> Output
 #[inline(always)]
 fn current_delay_frames_fallback(pcm: &Pcm) -> u32 {
     pcm.delay().map(|delay| delay.max(0) as u32).unwrap_or(0)
-}
-
-#[inline(always)]
-fn sample_host_clock(host_clock: AlsaHostClock) -> Option<ClockSample> {
-    Some(ClockSample {
-        host_nanos: now_nanos(),
-        clock_nanos: current_clock_nanos(host_clock)?,
-    })
-}
-
-#[inline(always)]
-fn current_clock_nanos(host_clock: AlsaHostClock) -> Option<u64> {
-    let time = sys::clock_time(match host_clock {
-        AlsaHostClock::Monotonic => sys::CLOCK_MONOTONIC,
-        AlsaHostClock::MonotonicRaw => sys::CLOCK_MONOTONIC_RAW,
-    })?;
-    timespec_nanos(i128::from(time.tv_sec), i128::from(time.tv_nsec))
-}
-
-#[inline(always)]
-fn timespec_nanos(tv_sec: i128, tv_nsec: i128) -> Option<u64> {
-    let tv_sec = u64::try_from(tv_sec).ok()?;
-    let tv_nsec = u64::try_from(tv_nsec).ok()?;
-    Some(tv_sec.saturating_mul(1_000_000_000) + tv_nsec)
-}
-
-#[inline(always)]
-fn host_nanos_from_clock(target_nanos: u64, sample: ClockSample) -> u64 {
-    if target_nanos >= sample.clock_nanos {
-        sample
-            .host_nanos
-            .saturating_add(target_nanos.saturating_sub(sample.clock_nanos))
-    } else {
-        sample
-            .host_nanos
-            .saturating_sub(sample.clock_nanos.saturating_sub(target_nanos))
-    }
 }
 
 #[inline(always)]
@@ -912,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn period_and_clock_math_remain_stable() {
+    fn period_math_remains_stable() {
         assert_eq!(suggested_period_frames(8_000), 128);
         assert_eq!(suggested_period_frames(48_000), 240);
         assert_eq!(suggested_period_frames(192_000), 960);
@@ -920,16 +835,6 @@ mod tests {
         assert_eq!(frames_to_nanos(48_000, 480), 10_000_000);
         assert_eq!(frames_to_nanos(44_100, 441), 10_000_000);
         assert_eq!(frames_to_nanos(0, 480), 0);
-        assert_eq!(timespec_nanos(2, 3), Some(2_000_000_003));
-        assert_eq!(timespec_nanos(-1, 0), None);
-        assert_eq!(timespec_nanos(0, -1), None);
-
-        let sample = ClockSample {
-            host_nanos: 5_000,
-            clock_nanos: 2_000,
-        };
-        assert_eq!(host_nanos_from_clock(2_750, sample), 5_750);
-        assert_eq!(host_nanos_from_clock(1_250, sample), 4_250);
     }
 
     #[test]

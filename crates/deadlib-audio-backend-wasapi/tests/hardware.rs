@@ -46,9 +46,9 @@ fn shared_and_exclusive_render_and_release_endpoint() {
         // Require progress throughout playback; mere Start success misses the
         // partial-exclusive-packet failure that used to occur on the first event.
         for _ in 0..5 {
-            let before = load_device_clock_now(|_, _| None).3;
+            let before = load_device_clock_now(|| 0).1;
             thread::sleep(Duration::from_millis(100));
-            let after = load_device_clock_now(|_, _| None).3;
+            let after = load_device_clock_now(|| 0).1;
             assert!(
                 after.total_frames > before.total_frames,
                 "render stalled in {mode:?}"
@@ -85,11 +85,11 @@ fn shared_clock_line_is_stable_between_callbacks() {
     let (stream, sample_rate_hz) = start_default(WasapiAccessMode::Shared);
     // Let the fit settle past its nominal-rate warm-up.
     thread::sleep(Duration::from_secs(2));
-    let mut previous = load_device_clock_now(|_, _| None).3.line.expect("device clock line");
+    let mut previous = load_device_clock_now(|| 0).1.line.expect("device clock line");
     let mut steps_us = Vec::new();
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until {
-        let line = load_device_clock_now(|_, _| None).3.line.expect("device clock line");
+        let line = load_device_clock_now(|| 0).1.line.expect("device clock line");
         if line != previous {
             // Evaluate both lines at the newer line's anchor time.
             let step_frames = previous.frame_at(line.nanos) - line.frame as f64;

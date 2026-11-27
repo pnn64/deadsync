@@ -1079,7 +1079,7 @@ fn prewarm_gameplay_text_layout_cache(
 
 #[inline(always)]
 fn arrow_effect_time_seconds(at: Instant) -> f64 {
-    deadlib_platform::host_time::instant_nanos(at) as f64 / 1_000_000_000.0
+    deadlib_platform::uptime::since_start(at).as_secs_f64()
 }
 
 fn app_path_view(path: PathBuf) -> AppPathView {

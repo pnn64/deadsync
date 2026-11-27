@@ -4,12 +4,12 @@ mod sys;
 
 use deadlib_audio_core::diag::Level;
 use deadlib_audio_core::{
-    AudioOutputMode, CallbackClockSource, CallbackInfo, OutputBackendReady, OutputBufferMut,
+    AudioOutputMode, CallbackInfo, OutputBackendReady, OutputBufferMut,
     OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver, info, log_enabled,
     note_output_clock_fallback, publish_output_timing, publish_output_timing_quality,
     report_audio_render_callback, warn,
 };
-use deadlib_os::host_time::now_nanos;
+use deadlib_os::host_time::{mach_ticks_to_nanos, now_nanos};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
@@ -130,57 +130,15 @@ pub fn enumerate_output_devices() -> Vec<CoreAudioOutputDevice> {
     devices
 }
 
-#[derive(Clone, Copy)]
-struct CoreAudioHostClock {
-    numer: u32,
-    denom: u32,
-    offset_nanos: u64,
-    mach_ahead: bool,
-}
-
-impl CoreAudioHostClock {
-    fn calibrate() -> Result<Self, String> {
-        let (numer, denom) = match sys::mach_timebase() {
-            Ok((numer, denom)) if denom != 0 => (numer, denom),
-            Ok((_, denom)) => {
-                return Err(format!(
-                    "failed to query mach timebase info (status=0, denom={denom})."
-                ));
-            }
-            Err(status) => {
-                return Err(format!(
-                    "failed to query mach timebase info (status={status}, denom=0)."
-                ));
-            }
-        };
-        let host_before = now_nanos();
-        let mach_now = sys::mach_now();
-        let host_after = now_nanos();
-        let host_mid =
-            host_before / 2 + host_after / 2 + ((host_before & 1) + (host_after & 1)) / 2;
-        let mach_nanos = scale_mach_time(mach_now, numer, denom);
-        Ok(Self {
-            numer,
-            denom,
-            offset_nanos: mach_nanos.abs_diff(host_mid),
-            mach_ahead: mach_nanos >= host_mid,
-        })
+/// Host nanoseconds of a callback's `mHostTime`. The host clock is mach time,
+/// so this is the timebase scaling alone; a missing time falls back to now.
+#[inline(always)]
+fn callback_nanos(mach_time: u64) -> (u64, OutputTimingQuality) {
+    if mach_time == 0 {
+        note_output_clock_fallback(now_nanos(), log_enabled!(Level::Trace));
+        return (now_nanos(), OutputTimingQuality::Fallback);
     }
-
-    #[inline(always)]
-    fn callback_nanos(self, mach_time: u64) -> (u64, OutputTimingQuality) {
-        if mach_time == 0 {
-            note_output_clock_fallback(now_nanos(), log_enabled!(Level::Trace));
-            return (now_nanos(), OutputTimingQuality::Fallback);
-        }
-        let mach_nanos = scale_mach_time(mach_time, self.numer, self.denom);
-        let host_nanos = if self.mach_ahead {
-            mach_nanos.saturating_sub(self.offset_nanos)
-        } else {
-            mach_nanos.saturating_add(self.offset_nanos)
-        };
-        (host_nanos, OutputTimingQuality::Trusted)
-    }
+    (mach_ticks_to_nanos(mach_time), OutputTimingQuality::Trusted)
 }
 
 struct ConfiguredUnit {
@@ -230,7 +188,6 @@ pub fn prepare(
 struct CallbackState {
     render: RenderState,
     sfx_receiver: SfxReceiver,
-    host_clock: CoreAudioHostClock,
     downstream_latency_ns: Arc<AtomicU64>,
     sample_rate_hz: u32,
     buffer_frames: u32,
@@ -240,13 +197,12 @@ struct CallbackState {
 impl CallbackState {
     fn render_period(&mut self, output: &mut [f32], host_time: u64, frames: u32) {
         let downstream_latency_ns = self.downstream_latency_ns.load(Ordering::Acquire);
-        let (callback_nanos, quality) = self.host_clock.callback_nanos(host_time);
+        let (callback_nanos, quality) = callback_nanos(host_time);
         let anchor_nanos = callback_nanos.saturating_add(downstream_latency_ns);
         let result = self.render.render(
             OutputBufferMut::F32(output),
             CallbackInfo {
                 anchor_nanos,
-                clock: CallbackClockSource::Instant,
             },
             self.sfx_receiver.try_iter(),
         );
@@ -309,7 +265,6 @@ pub fn start(
     render: RenderState,
     sfx_receiver: SfxReceiver,
 ) -> Result<CoreAudioOutputStream, String> {
-    let host_clock = CoreAudioHostClock::calibrate()?;
     let sample_rate_hz = prep.sample_rate_hz;
     let buffer_frames = prep.buffer_frames.max(1);
     let buffer_ns = frames_to_nanos(sample_rate_hz, buffer_frames);
@@ -317,7 +272,6 @@ pub fn start(
     let state = Box::new(CallbackState {
         render,
         sfx_receiver,
-        host_clock,
         downstream_latency_ns: Arc::clone(&downstream_latency_ns),
         sample_rate_hz,
         buffer_frames,
@@ -716,23 +670,6 @@ fn device_uid(device_id: AudioDeviceID) -> Result<String, String> {
 }
 
 #[inline(always)]
-fn scale_mach_time(mach_time: u64, numer: u32, denom: u32) -> u64 {
-    // Constant small timebase divisors avoid hardware division.
-    if denom == 1 {
-        return mach_time.saturating_mul(u64::from(numer));
-    }
-    if let Some(nanos) = mach_time.checked_mul(u64::from(numer)) {
-        return if denom == 3 {
-            nanos / 3
-        } else {
-            nanos / u64::from(denom)
-        };
-    }
-    ((u128::from(mach_time) * u128::from(numer)) / u128::from(denom)).min(u128::from(u64::MAX))
-        as u64
-}
-
-#[inline(always)]
 fn frames_to_nanos(sample_rate_hz: u32, frames: u32) -> u64 {
     if sample_rate_hz == 0 {
         return 0;
@@ -751,21 +688,7 @@ fn nanos_to_frames(sample_rate_hz: u32, nanos: u64) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        frames_to_nanos, interleaved_f32, is_interleaved_f32, nanos_to_frames, scale_mach_time,
-    };
-
-    #[test]
-    #[should_panic]
-    fn zero_timebase_denominator_panics() {
-        scale_mach_time(1, 1, 0);
-    }
-
-    #[test]
-    #[should_panic]
-    fn zero_timebase_numerator_and_denominator_panics() {
-        scale_mach_time(1, 0, 0);
-    }
+    use super::{frames_to_nanos, interleaved_f32, is_interleaved_f32, nanos_to_frames};
 
     #[test]
     fn device_latency_keeps_its_own_sample_rate() {

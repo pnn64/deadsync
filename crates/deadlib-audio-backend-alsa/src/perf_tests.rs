@@ -123,53 +123,6 @@ fn prepared_null_preserves_ready_and_reopen_shape() {
 }
 
 #[test]
-fn clock_mapping_matches_wide_integer_reference() {
-    let values = [
-        0,
-        1,
-        999_999,
-        1_000_000,
-        5_000_000,
-        50_000_000,
-        u64::MAX / 2,
-        u64::MAX - 1,
-        u64::MAX,
-    ];
-    for host in values {
-        for clock in values {
-            for target in values {
-                check_clock_mapping(host, clock, target);
-            }
-        }
-    }
-    let mut state = 0x8c1f_74ea_623b_d905_u64;
-    for _ in 0..100_000 {
-        let mut next = || {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            state
-        };
-        check_clock_mapping(next(), next(), next());
-    }
-}
-
-fn check_clock_mapping(host: u64, clock: u64, target: u64) {
-    let expected = (i128::from(host) + i128::from(target) - i128::from(clock))
-        .clamp(0, i128::from(u64::MAX)) as u64;
-    assert_eq!(
-        host_nanos_from_clock(
-            target,
-            ClockSample {
-                host_nanos: host,
-                clock_nanos: clock
-            }
-        ),
-        expected
-    );
-}
-
-#[test]
 fn frame_conversion_matches_integer_division() {
     for rate in [
         0,
@@ -392,20 +345,14 @@ fn fixture_probe_warnings_preserve_messages() {
 #[ignore = "requires the deterministic ALSA timing fixture"]
 fn fixture_timing_preserves_delay_and_fallback() {
     let pcm = open_pcm(c"null").unwrap();
-    let actual = configure_pcm(&pcm, 48_000, 2, AlsaAccessMode::Shared, 240, Some(480)).unwrap();
-    let expected_clock = if std::env::var_os("ALSA_FIXTURE_MONOTONIC").is_some() {
-        OutputTelemetryClock::Monotonic
-    } else {
-        OutputTelemetryClock::MonotonicRaw
-    };
-    assert_eq!(actual.host_clock.telemetry_clock(), expected_clock);
+    configure_pcm(&pcm, 48_000, 2, AlsaAccessMode::Shared, 240, Some(480)).unwrap();
     let delay: i64 = std::env::var("ALSA_FIXTURE_DELAY")
         .unwrap()
         .parse()
         .unwrap();
     let frames = delay.max(0) as u32;
     let mut health = AlsaClockHealth::new();
-    let timing = playback_status_timing(&pcm, 48_000, actual.host_clock, &mut health);
+    let timing = playback_status_timing(&pcm, 48_000, &mut health);
     assert_eq!(timing.delay_frames, frames);
     assert_eq!(
         timing.estimated_output_delay_ns,
@@ -434,7 +381,7 @@ fn fixture_timing_preserves_delay_and_fallback() {
 #[ignore = "requires the deterministic ALSA timing fixture"]
 fn fixture_clock_health_extremes_preserve_quality() {
     let pcm = open_pcm(c"null").unwrap();
-    let actual = configure_pcm(&pcm, 48_000, 2, AlsaAccessMode::Shared, 240, Some(480)).unwrap();
+    configure_pcm(&pcm, 48_000, 2, AlsaAccessMode::Shared, 240, Some(480)).unwrap();
     for last_status in [0, 1, u64::MAX] {
         for last_playback in [0, 1, u64::MAX] {
             let mut health = AlsaClockHealth {
@@ -442,7 +389,7 @@ fn fixture_clock_health_extremes_preserve_quality() {
                 last_playback_host_nanos: last_playback,
                 degraded_samples_remaining: 0,
             };
-            let timing = playback_status_timing(&pcm, 48_000, actual.host_clock, &mut health);
+            let timing = playback_status_timing(&pcm, 48_000, &mut health);
             if last_status == u64::MAX || last_playback == u64::MAX {
                 assert_eq!(timing.timing_quality, OutputTimingQuality::Fallback);
                 assert_eq!(health.last_status_host_nanos, last_status);

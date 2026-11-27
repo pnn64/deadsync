@@ -474,11 +474,8 @@ pub fn process_input_edges<Profile, OverlayActor, CapturedActor, StateDelta>(
         let mut event_time_source = "precomputed";
         let mut resolved_from_song_clock = false;
         if song_time_ns_invalid(edge.event_music_time_ns) {
-            edge.event_music_time_ns = music_time_ns_from_song_clock(
-                song_clock,
-                edge.captured_at,
-                edge.captured_host_nanos,
-            );
+            edge.event_music_time_ns =
+                music_time_ns_from_song_clock(song_clock, edge.captured_host_nanos);
             event_time_source = "song_clock";
             resolved_from_song_clock = true;
         }

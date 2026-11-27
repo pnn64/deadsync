@@ -1,7 +1,7 @@
 //! Lead-in submission through the actual worker and music-block transport.
 use super::super::*;
 use deadlib_audio_core::{
-    AudioRenderHandle, AudioStreamHandle, CallbackClockSource, CallbackInfo, MixControls,
+    AudioRenderHandle, AudioStreamHandle, CallbackInfo, MixControls,
     MusicMapSeg, OutputBufferMut, RenderState, activate_music_track, music_map_generation,
     music_transport, reset_music_stream_clock_state, reset_music_target_gain,
 };
@@ -58,7 +58,6 @@ impl Fixture {
             OutputBufferMut::I16(&mut output),
             CallbackInfo {
                 anchor_nanos: 1_000_000_000,
-                clock: CallbackClockSource::Instant,
             },
             std::iter::empty(),
         );

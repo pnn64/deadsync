@@ -9,14 +9,10 @@ pub use launch::{InitConfig, OutputPlan, prepare_output};
 
 pub mod stream;
 
-/// Sample the host clock used by the active audio callback with its fitted device clock.
+/// The fitted device clock and the host time it is read at.
 #[must_use]
-pub fn callback_clock_snapshot_now() -> (std::time::Instant, u64, CallbackClockSource, DeviceClockSnapshot) {
-    load_device_clock_now(|valid_at, source| match source {
-        CallbackClockSource::Instant => Some(deadlib_platform::host_time::instant_nanos(valid_at)),
-        #[cfg(windows)]
-        CallbackClockSource::Qpc => deadlib_platform::windows_rt::current_qpc_nanos(),
-    })
+pub fn callback_clock_snapshot_now() -> (u64, DeviceClockSnapshot) {
+    load_device_clock_now(deadlib_platform::host_time::now_nanos)
 }
 
 /// Routes the dependency-free audio crates' diagnostics to the `log` facade,

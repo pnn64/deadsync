@@ -1,4 +1,6 @@
 //! The host clock lives in `deadlib-os`, so dependency-free crates such as the
-//! audio backends read the same clock and epoch.
+//! audio backends read the same clock.
 
-pub use deadlib_os::host_time::{init, instant_nanos, now_nanos};
+#[cfg(target_os = "macos")]
+pub use deadlib_os::host_time::mach_ticks_to_nanos;
+pub use deadlib_os::host_time::{now_nanos, timespec_nanos, timeval_nanos};

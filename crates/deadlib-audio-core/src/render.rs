@@ -1,6 +1,6 @@
 use crate::ring::{AudioRenderHandle, MusicBlock};
 use crate::{
-    ActiveSfx, CallbackClockSource, DeviceClockFit, MAX_ACTIVE_SFX, MixControls, MusicMapSeg,
+    ActiveSfx, DeviceClockFit, MAX_ACTIVE_SFX, MixControls, MusicMapSeg,
     QueuedSfx, i16_to_f32, mark_music_track_started, mix_active_sfx, music_gain_snap_generation,
     music_map_generation, music_target_gain, music_total_frames, music_track_active_relaxed,
     music_track_has_started, music_track_start_frame, note_timing_diag_callback_gap,
@@ -16,9 +16,9 @@ pub struct RenderReport {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallbackInfo {
-    /// Host time at which the first frame of this buffer is heard; zero if unknown.
+    /// Host nanoseconds at which the first frame of this buffer is heard;
+    /// zero if unknown.
     pub anchor_nanos: u64,
-    pub clock: CallbackClockSource,
 }
 
 pub enum OutputBufferMut<'a> {
@@ -215,11 +215,7 @@ impl RenderState {
     }
 
     #[inline(always)]
-    fn begin_callback_nanos(
-        &mut self,
-        anchor_nanos: u64,
-        source: CallbackClockSource,
-    ) -> (u64, u64) {
+    fn begin_callback_nanos(&mut self, anchor_nanos: u64) -> (u64, u64) {
         self.stale_blocks_left = self.transport.capacity_blocks();
         let track_active = music_track_active_relaxed();
         self.refresh_music_generation(!track_active);
@@ -227,10 +223,9 @@ impl RenderState {
             let _ = self.recycle_active();
         }
         let total_before = music_total_frames();
-        let callback_gap_ns =
-            note_timing_diag_callback_gap(anchor_nanos, source).unwrap_or_default();
-        if let Some(line) = self.device_clock.observe(total_before, anchor_nanos, source) {
-            publish_device_clock(line, source, self.device_clock.anchor_jitter_ns());
+        let callback_gap_ns = note_timing_diag_callback_gap(anchor_nanos).unwrap_or_default();
+        if let Some(line) = self.device_clock.observe(total_before, anchor_nanos) {
+            publish_device_clock(line, self.device_clock.anchor_jitter_ns());
         }
         (total_before, callback_gap_ns)
     }
@@ -589,7 +584,7 @@ impl RenderState {
         I: IntoIterator<Item = QueuedSfx>,
     {
         let (total_before, callback_gap_ns) =
-            self.begin_callback_nanos(callback.anchor_nanos, callback.clock);
+            self.begin_callback_nanos(callback.anchor_nanos);
         let (emitted_samples, popped_samples) = match output {
             OutputBufferMut::I16(out) => {
                 let len = out.len();
@@ -620,7 +615,7 @@ mod tests {
         AudioRenderHandle, MusicBlockTiming, MusicBlockWriter, PlayedMapReader, music_transport,
     };
     use crate::{
-        CallbackClockSource, MixBus, MixControls, QueuedSfx, activate_music_track,
+        MixBus, MixControls, QueuedSfx, activate_music_track,
         bump_music_map_generation, i16_to_f32, music_map_generation, music_track_start_frame,
         reset_music_target_gain, set_music_target_gain, snap_music_gain_generation,
         stop_music_track,
@@ -1015,7 +1010,7 @@ mod tests {
 
         bump_music_map_generation();
         stop_music_track();
-        let (total_before, _) = render.begin_callback_nanos(0, CallbackClockSource::Instant);
+        let (total_before, _) = render.begin_callback_nanos(0);
         let (popped, _) = render.mix_f32_buffer(total_before, CHANNELS);
 
         assert_eq!(popped, 0);

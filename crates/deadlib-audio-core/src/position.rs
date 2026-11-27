@@ -1,7 +1,6 @@
 use crate::MusicMapSeg;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const MUSIC_POS_MAP_BACKLOG_FRAMES: i64 = 80_000;
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
@@ -56,30 +55,8 @@ pub struct MusicStreamClockSnapshot {
     pub music_nanos: i64,
     pub music_seconds_per_second: f32,
     pub has_music_mapping: bool,
-    pub valid_at: Instant,
-    // Host/QPC clock for `valid_at` when the backend publishes one; 0 means
-    // the snapshot only has a local `Instant` anchor.
+    /// The host time the snapshot describes, in host nanoseconds.
     pub valid_at_host_nanos: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum CallbackClockSource {
-    Instant = 1,
-    #[cfg(windows)]
-    Qpc = 2,
-}
-
-impl CallbackClockSource {
-    #[inline(always)]
-    #[must_use]
-    pub const fn from_bits(bits: u8) -> Self {
-        match bits {
-            #[cfg(windows)]
-            2 => Self::Qpc,
-            _ => Self::Instant,
-        }
-    }
 }
 
 // Global playback position tracking for the current music stream.
@@ -106,7 +83,6 @@ static MUSIC_TARGET_GAIN_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static MUSIC_GAIN_SNAP_GEN: AtomicU64 = AtomicU64::new(0);
 static MUSIC_MAP_GEN: AtomicU64 = AtomicU64::new(1);
 
-static AUDIO_TIMING_DIAG_LAST_SOURCE: AtomicU8 = AtomicU8::new(0);
 static AUDIO_TIMING_DIAG_LAST_NANOS: AtomicU64 = AtomicU64::new(0);
 static AUDIO_TIMING_DIAG_LAST_GAP_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -255,21 +231,11 @@ pub fn timing_diag_last_callback_gap_ns() -> u64 {
 }
 
 #[inline(always)]
-pub fn note_timing_diag_callback_gap(
-    anchor_nanos: u64,
-    source: CallbackClockSource,
-) -> Option<u64> {
+pub fn note_timing_diag_callback_gap(anchor_nanos: u64) -> Option<u64> {
     if anchor_nanos == 0 {
         return None;
     }
-    let source_id = source as u8;
-    let prev_source = AUDIO_TIMING_DIAG_LAST_SOURCE.swap(source_id, Ordering::Relaxed);
-    let prev_nanos = if prev_source == source_id {
-        AUDIO_TIMING_DIAG_LAST_NANOS.swap(anchor_nanos, Ordering::Relaxed)
-    } else {
-        AUDIO_TIMING_DIAG_LAST_NANOS.store(anchor_nanos, Ordering::Relaxed);
-        0
-    };
+    let prev_nanos = AUDIO_TIMING_DIAG_LAST_NANOS.swap(anchor_nanos, Ordering::Relaxed);
     if prev_nanos == 0 || anchor_nanos < prev_nanos {
         return None;
     }

@@ -565,7 +565,6 @@ pub(crate) fn snapshot(
             music_nanos: stream_clock.music_nanos,
             music_seconds_per_second: stream_clock.music_seconds_per_second,
             has_music_mapping: stream_clock.has_music_mapping,
-            valid_at: stream_clock.valid_at,
             valid_at_host_nanos: stream_clock.valid_at_host_nanos,
         },
         assist_sfx_generation: deadsync_audio_stream::assist_sfx_generation(),

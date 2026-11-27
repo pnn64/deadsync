@@ -46,7 +46,7 @@ fn output_clock_line_is_stable() {
     // Let the fit fill its 16 s anchor window.
     thread::sleep(Duration::from_secs(17));
     let mut previous = callback_clock_snapshot_now()
-        .3
+        .1
         .line
         .expect("device clock line");
     let mut steps_us = Vec::new();
@@ -54,7 +54,7 @@ fn output_clock_line_is_stable() {
     let mut jitter_us = Vec::new();
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until {
-        let (_, at_nanos, _, clock) = callback_clock_snapshot_now();
+        let (at_nanos, clock) = callback_clock_snapshot_now();
         let line = clock.line.expect("device clock line");
         // Rendered but not yet heard: the output delay that anchors include.
         ahead_ms.push((clock.total_frames as f64 - line.frame_at(at_nanos)) * 1e3 / rate);

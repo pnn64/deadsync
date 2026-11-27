@@ -15,9 +15,8 @@
 //! Until enough anchors exist to measure the device's own rate, the fit uses the
 //! nominal sample rate and only averages the offset.
 
-use crate::{CallbackClockSource, music_total_frames};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
-use std::time::Instant;
+use crate::music_total_frames;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 /// Anchors older than this leave the fit. Long enough to average noisy
 /// backends; device clocks drift far too slowly for it to lag.
@@ -46,7 +45,7 @@ const JITTER_SMOOTHING: f64 = 64.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeviceClockLine {
     pub frame: u64,
-    /// Host nanoseconds in the clock named by the callback's [`CallbackClockSource`].
+    /// Host nanoseconds at which `frame` is heard.
     pub nanos: u64,
     pub frames_per_ns: f64,
 }
@@ -134,7 +133,6 @@ pub struct DeviceClockFit {
     origin: (u64, u64),
     sums: AnchorSums,
     newest: (u64, u64),
-    source: Option<CallbackClockSource>,
     line: Option<DeviceClockLine>,
     misses: u32,
     /// Smoothed squared distance of accepted anchors from the previous line.
@@ -152,7 +150,6 @@ impl DeviceClockFit {
             origin: (0, 0),
             sums: AnchorSums::default(),
             newest: (0, 0),
-            source: None,
             line: None,
             misses: 0,
             jitter_sq_ns: 0.0,
@@ -164,7 +161,6 @@ impl DeviceClockFit {
         self.head = 0;
         self.len = 0;
         self.sums = AnchorSums::default();
-        self.source = None;
         self.line = None;
         self.misses = 0;
         self.jitter_sq_ns = 0.0;
@@ -186,19 +182,11 @@ impl DeviceClockFit {
 
     /// Adds the anchor for `frame` and returns the refitted line, or `None`
     /// when the anchor was not used (zero, or an isolated miss).
-    pub fn observe(
-        &mut self,
-        frame: u64,
-        anchor_nanos: u64,
-        source: CallbackClockSource,
-    ) -> Option<DeviceClockLine> {
+    pub fn observe(&mut self, frame: u64, anchor_nanos: u64) -> Option<DeviceClockLine> {
         if anchor_nanos == 0 {
             return None;
         }
-        if self.source != Some(source) {
-            self.restart();
-            self.source = Some(source);
-        } else if let Some(line) = self.line {
+        if let Some(line) = self.line {
             let miss_ns = line.miss_ns(frame, anchor_nanos);
             if miss_ns.abs() > self.miss_limit_ns() {
                 self.misses += 1;
@@ -206,7 +194,6 @@ impl DeviceClockFit {
                     return None;
                 }
                 self.restart();
-                self.source = Some(source);
             } else {
                 self.misses = 0;
                 self.jitter_sq_ns +=
@@ -303,7 +290,6 @@ impl DeviceClockFit {
 /// Single-writer seqlock holding the published line.
 pub struct DeviceClockCell {
     seq: AtomicU64,
-    source: AtomicU8,
     frame: AtomicU64,
     /// Zero until the first line is published.
     nanos: AtomicU64,
@@ -322,7 +308,6 @@ impl DeviceClockCell {
     pub const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            source: AtomicU8::new(CallbackClockSource::Instant as u8),
             frame: AtomicU64::new(0),
             nanos: AtomicU64::new(0),
             frames_per_ns_bits: AtomicU64::new(0),
@@ -330,15 +315,9 @@ impl DeviceClockCell {
         }
     }
 
-    pub fn publish(
-        &self,
-        line: DeviceClockLine,
-        source: CallbackClockSource,
-        anchor_jitter_ns: f64,
-    ) {
+    pub fn publish(&self, line: DeviceClockLine, anchor_jitter_ns: f64) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         fence(Ordering::Release);
-        self.source.store(source as u8, Ordering::Relaxed);
         self.frame.store(line.frame, Ordering::Relaxed);
         self.nanos.store(line.nanos.max(1), Ordering::Relaxed);
         self.frames_per_ns_bits
@@ -348,16 +327,15 @@ impl DeviceClockCell {
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
-    /// The source, the line if one has been published, and the anchor jitter.
+    /// The line if one has been published, and the anchor jitter.
     #[must_use]
-    pub fn load(&self) -> (CallbackClockSource, Option<DeviceClockLine>, f64) {
+    pub fn load(&self) -> (Option<DeviceClockLine>, f64) {
         loop {
             let seq = self.seq.load(Ordering::Acquire);
             if seq & 1 != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let source = CallbackClockSource::from_bits(self.source.load(Ordering::Relaxed));
             let nanos = self.nanos.load(Ordering::Relaxed);
             let line = DeviceClockLine {
                 frame: self.frame.load(Ordering::Relaxed),
@@ -368,7 +346,7 @@ impl DeviceClockCell {
                 f64::from_bits(self.anchor_jitter_ns_bits.load(Ordering::Relaxed));
             fence(Ordering::Acquire);
             if self.seq.load(Ordering::Relaxed) == seq {
-                return (source, (nanos != 0).then_some(line), anchor_jitter_ns);
+                return ((nanos != 0).then_some(line), anchor_jitter_ns);
             }
         }
     }
@@ -378,34 +356,21 @@ static DEVICE_CLOCK: DeviceClockCell = DeviceClockCell::new();
 
 /// Publishes the line fitted by the active render callback.
 #[inline(always)]
-pub fn publish_device_clock(
-    line: DeviceClockLine,
-    source: CallbackClockSource,
-    anchor_jitter_ns: f64,
-) {
-    DEVICE_CLOCK.publish(line, source, anchor_jitter_ns);
+pub fn publish_device_clock(line: DeviceClockLine, anchor_jitter_ns: f64) {
+    DEVICE_CLOCK.publish(line, anchor_jitter_ns);
 }
 
-/// Reads the published device clock and samples the host clock it uses.
-///
-/// `host_nanos_now` reads the host clock named by the source; when it cannot,
-/// the line's own time is used.
-pub fn load_device_clock_now<F>(
-    mut host_nanos_now: F,
-) -> (Instant, u64, CallbackClockSource, DeviceClockSnapshot)
-where
-    F: FnMut(Instant, CallbackClockSource) -> Option<u64>,
-{
-    let (source, line, anchor_jitter_ns) = DEVICE_CLOCK.load();
-    let valid_at = Instant::now();
-    let at_nanos =
-        host_nanos_now(valid_at, source).unwrap_or_else(|| line.map_or(0, |line| line.nanos));
+/// Reads the published device clock, then the host time from `host_nanos_now`
+/// (normally the host clock's `now_nanos`).
+pub fn load_device_clock_now(host_nanos_now: impl FnOnce() -> u64) -> (u64, DeviceClockSnapshot) {
+    let (line, anchor_jitter_ns) = DEVICE_CLOCK.load();
+    let at_nanos = host_nanos_now();
     let snapshot = DeviceClockSnapshot {
         line,
         total_frames: music_total_frames(),
         anchor_jitter_ns,
     };
-    (valid_at, at_nanos, source, snapshot)
+    (at_nanos, snapshot)
 }
 
 #[cfg(test)]
@@ -414,13 +379,11 @@ mod tests {
         DeviceClockCell, DeviceClockFit, DeviceClockLine, DeviceClockSnapshot, FIT_CAPACITY,
         FIT_SPAN_NS, MIN_SLOPE_ANCHORS, RESTART_MISSES,
     };
-    use crate::CallbackClockSource;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const RATE: u32 = 48_000;
     const PERIOD: u64 = 128;
     const ORIGIN_NS: u64 = 5_000_000_000_000;
-    const SOURCE: CallbackClockSource = CallbackClockSource::Instant;
     /// Callbacks after which a fit has a measured rate and a settled offset.
     const SETTLED: u64 = 512;
 
@@ -449,7 +412,7 @@ mod tests {
         for k in 0..2_000 {
             let frame = k * PERIOD;
             let line = fit
-                .observe(frame, true_nanos(frame, 0.0).round() as u64, SOURCE)
+                .observe(frame, true_nanos(frame, 0.0).round() as u64)
                 .unwrap();
             for ahead in [0, PERIOD / 2, PERIOD * 3] {
                 let error = line_error_ns(line, frame + ahead, 0.0, 0.0);
@@ -465,7 +428,7 @@ mod tests {
             let mut line = None;
             for k in 0..SETTLED * 2 {
                 let frame = k * PERIOD;
-                line = fit.observe(frame, true_nanos(frame, ppm).round() as u64, SOURCE);
+                line = fit.observe(frame, true_nanos(frame, ppm).round() as u64);
             }
             let line = line.unwrap();
             let fitted_ppm = (line.frames_per_ns * 1e9 / f64::from(RATE) - 1.0) * 1e6;
@@ -494,7 +457,7 @@ mod tests {
         for k in 0..6_000u64 {
             let frame = k * PERIOD;
             let anchor = true_nanos(frame, 80.0).round() as u64 + jitter(&mut state, 1_000_000);
-            let line = fit.observe(frame, anchor, SOURCE).unwrap();
+            let line = fit.observe(frame, anchor).unwrap();
             if k >= SETTLED {
                 errors.push(line_error_ns(line, frame, 80.0, 500_000.0));
             }
@@ -519,7 +482,7 @@ mod tests {
                 for _ in 0..6_000 {
                     let anchor =
                         true_nanos(frame, 80.0).round() as u64 + jitter(&mut state, 1_000_000);
-                    line = fit.observe(frame, anchor, SOURCE).or(line);
+                    line = fit.observe(frame, anchor).or(line);
                     frame += PERIOD;
                 }
                 line_error_ns(line.unwrap(), frame - PERIOD, 80.0, 500_000.0)
@@ -546,7 +509,7 @@ mod tests {
         let mut line = None;
         let mut frame = 0;
         while frame < switch_frame + 18 * u64::from(RATE) {
-            line = fit.observe(frame, nanos_at(frame).round() as u64, SOURCE);
+            line = fit.observe(frame, nanos_at(frame).round() as u64);
             frame += PERIOD;
         }
         let line = line.unwrap();
@@ -567,7 +530,7 @@ mod tests {
         for k in 0..9_000u64 {
             let frame = k * PERIOD + k % 7;
             let anchor = true_nanos(frame, -35.0).round() as u64 + jitter(&mut state, 400_000);
-            let line = fit.observe(frame, anchor, SOURCE).unwrap();
+            let line = fit.observe(frame, anchor).unwrap();
             if k % 1_000 != 999 {
                 continue;
             }
@@ -605,7 +568,7 @@ mod tests {
         for k in 0..8_000u64 {
             let frame = k * PERIOD;
             let anchor = true_nanos(frame, 12.0).round() as u64 + jitter(&mut state, 200_000);
-            fit.observe(frame, anchor, SOURCE);
+            fit.observe(frame, anchor);
         }
         let before = fit.fit();
         let origin = fit.origin;
@@ -624,7 +587,7 @@ mod tests {
         for k in 0..(MIN_SLOPE_ANCHORS as u64 - 1) {
             let frame = k * PERIOD;
             let anchor = true_nanos(frame, 0.0).round() as u64 + jitter(&mut state, 1_000_000);
-            let line = fit.observe(frame, anchor, SOURCE).unwrap();
+            let line = fit.observe(frame, anchor).unwrap();
             assert_eq!(line.frames_per_ns, f64::from(RATE) / 1e9);
         }
     }
@@ -634,14 +597,14 @@ mod tests {
         let mut fit = DeviceClockFit::new(RATE);
         for k in 0..200 {
             let frame = k * PERIOD;
-            fit.observe(frame, true_nanos(frame, 0.0).round() as u64, SOURCE);
+            fit.observe(frame, true_nanos(frame, 0.0).round() as u64);
         }
         let before = fit.line().unwrap();
         for k in 200..400 {
             let frame = k * PERIOD;
             let spike = if k % 50 == 0 { 3_000_000 } else { 0 };
             let observed =
-                fit.observe(frame, true_nanos(frame, 0.0).round() as u64 + spike, SOURCE);
+                fit.observe(frame, true_nanos(frame, 0.0).round() as u64 + spike);
             assert_eq!(observed.is_none(), spike != 0, "callback {k}");
         }
         let after = fit.line().unwrap();
@@ -655,14 +618,13 @@ mod tests {
         let mut fit = DeviceClockFit::new(RATE);
         for k in 0..600 {
             let frame = k * PERIOD;
-            fit.observe(frame, true_nanos(frame, 0.0).round() as u64, SOURCE);
+            fit.observe(frame, true_nanos(frame, 0.0).round() as u64);
         }
         for k in 600..610u64 {
             let frame = k * PERIOD;
             let observed = fit.observe(
                 frame,
                 true_nanos(frame, 0.0).round() as u64 + 20_000_000,
-                SOURCE,
             );
             let accepted = k - 600 >= u64::from(RESTART_MISSES) - 1;
             assert_eq!(observed.is_some(), accepted, "callback {k}");
@@ -673,24 +635,16 @@ mod tests {
     }
 
     #[test]
-    fn zero_anchors_and_clock_changes() {
+    fn zero_anchors_are_ignored() {
         let mut fit = DeviceClockFit::new(RATE);
-        assert_eq!(fit.observe(0, 0, SOURCE), None);
+        assert_eq!(fit.observe(0, 0), None);
         assert_eq!(fit.line(), None);
         for k in 0..100 {
             let frame = k * PERIOD;
-            fit.observe(frame, true_nanos(frame, 0.0).round() as u64, SOURCE);
+            fit.observe(frame, true_nanos(frame, 0.0).round() as u64);
         }
-        assert_eq!(fit.observe(100 * PERIOD, 0, SOURCE), None);
+        assert_eq!(fit.observe(100 * PERIOD, 0), None);
         assert!(fit.line().is_some());
-        #[cfg(windows)]
-        {
-            // Another host clock starts a new fit rather than mixing domains.
-            let line = fit
-                .observe(101 * PERIOD, 7, CallbackClockSource::Qpc)
-                .unwrap();
-            assert_eq!((line.frame, line.nanos), (101 * PERIOD, 7));
-        }
         fit.restart();
         assert_eq!(fit.line(), None);
     }
@@ -726,7 +680,7 @@ mod tests {
         let mut fit = DeviceClockFit::new(RATE);
         for k in 0..2_000u64 {
             let frame = k * PERIOD;
-            fit.observe(frame, true_nanos(frame, 0.0).round() as u64, SOURCE);
+            fit.observe(frame, true_nanos(frame, 0.0).round() as u64);
         }
         assert!(
             fit.anchor_jitter_ns() < 1.0,
@@ -739,7 +693,7 @@ mod tests {
         for k in 0..4_000u64 {
             let frame = k * PERIOD;
             let anchor = true_nanos(frame, 0.0).round() as u64 + jitter(&mut state, 1_000_000);
-            fit.observe(frame, anchor, SOURCE);
+            fit.observe(frame, anchor);
         }
         let jitter_us = fit.anchor_jitter_ns() / 1_000.0;
         assert!((230.0..350.0).contains(&jitter_us), "{jitter_us} us");
@@ -750,7 +704,7 @@ mod tests {
     #[test]
     fn readers_never_see_a_torn_line() {
         let cell = DeviceClockCell::new();
-        assert_eq!(cell.load().1, None);
+        assert_eq!(cell.load().0, None);
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -761,20 +715,19 @@ mod tests {
                             nanos: k * 1_000,
                             frames_per_ns: k as f64,
                         },
-                        SOURCE,
                         k as f64 * 0.5,
                     );
                 }
                 done.store(true, Ordering::Release);
             });
             while !done.load(Ordering::Acquire) {
-                if let (_, Some(line), jitter) = cell.load() {
+                if let (Some(line), jitter) = cell.load() {
                     assert_eq!(line.nanos, line.frame * 1_000);
                     assert_eq!(line.frames_per_ns, line.frame as f64);
                     assert_eq!(jitter, line.frame as f64 * 0.5);
                 }
             }
         });
-        assert_eq!(cell.load().1.unwrap().frame, 199_999);
+        assert_eq!(cell.load().0.unwrap().frame, 199_999);
     }
 }

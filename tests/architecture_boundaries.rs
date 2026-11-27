@@ -12321,7 +12321,7 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
     let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
         .expect("shell app should be readable");
     assert!(shell.contains("fn arrow_effect_time_seconds(at: Instant) -> f64"));
-    assert!(shell.contains("host_time::instant_nanos(at)"));
+    assert!(shell.contains("uptime::since_start(at)"));
 }
 
 #[test]

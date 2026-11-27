@@ -4,7 +4,7 @@ mod sys;
 
 use deadlib_audio_core::diag::Level;
 use deadlib_audio_core::{
-    AudioOutputMode, CallbackClockSource, CallbackInfo, OutputBackendReady, OutputBufferMut,
+    AudioOutputMode, CallbackInfo, OutputBackendReady, OutputBufferMut,
     OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver, info, log_enabled,
     note_output_underrun, publish_output_timing, publish_output_timing_quality,
     report_audio_render_callback, warn,
@@ -142,7 +142,7 @@ impl CallbackState {
         data: &mut [u8],
         sample_rate_hz: u32,
         channels: usize,
-        heard_in_ns: Option<i64>,
+        heard_at_nanos: Option<u64>,
     ) -> usize {
         let sample_rate_hz = sample_rate_hz.max(1);
         let channels = channels.max(1);
@@ -164,13 +164,10 @@ impl CallbackState {
         let output =
             unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), samples) };
         let now = now_nanos();
-        let anchor_nanos = heard_in_ns.map_or(now, |delay| now.saturating_add_signed(delay));
+        let anchor_nanos = heard_at_nanos.unwrap_or(now);
         let result = self.render.render(
             OutputBufferMut::F32(output),
-            CallbackInfo {
-                anchor_nanos,
-                clock: CallbackClockSource::Instant,
-            },
+            CallbackInfo { anchor_nanos },
             self.sfx_receiver.try_iter(),
         );
         report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
@@ -182,7 +179,7 @@ impl CallbackState {
             frames as u32,
             0,
             frames as u32,
-            heard_in_ns.map_or(period_ns, |delay| delay.max(0).unsigned_abs()),
+            heard_at_nanos.map_or(period_ns, |heard_at| heard_at.saturating_sub(now)),
         );
         publish_output_timing_quality(OutputTimingQuality::Trusted);
         bytes
@@ -262,7 +259,7 @@ unsafe fn fill_buffer(shared: &Shared, stream: *mut PwStream, buffer: *mut PwBuf
             capacity = requested as u32;
         }
     }
-    let heard_in_ns = heard_in_ns(shared, stream);
+    let heard_at_nanos = heard_at_nanos(shared, stream);
     // SAFETY: PipeWire maps `maxsize` writable bytes at `data.data` for this
     // cycle, and `capacity <= maxsize`.
     let bytes = unsafe { std::slice::from_raw_parts_mut(data.data.cast::<u8>(), capacity as usize) };
@@ -272,7 +269,7 @@ unsafe fn fill_buffer(shared: &Shared, stream: *mut PwStream, buffer: *mut PwBuf
         bytes,
         shared.sample_rate_hz,
         shared.channels as usize,
-        heard_in_ns,
+        heard_at_nanos,
     );
     // SAFETY: checked non-null above; the chunk belongs to this lent buffer.
     let chunk = unsafe { &mut *data.chunk };
@@ -281,11 +278,11 @@ unsafe fn fill_buffer(shared: &Shared, stream: *mut PwStream, buffer: *mut PwBuf
     chunk.size = written.min(data.maxsize as usize) as u32;
 }
 
-/// Nanoseconds from now until the next frame this stream writes is heard, when
-/// PipeWire reports it. The report's `now` is the start of the graph cycle;
-/// `delay` and `buffered` count ticks to the device, and `queued` counts bytes
-/// this stream has already queued.
-fn heard_in_ns(shared: &Shared, stream: *mut PwStream) -> Option<i64> {
+/// The host time at which the next frame this stream writes is heard, when
+/// PipeWire reports it. The report's `now` is the start of the graph cycle in
+/// `CLOCK_MONOTONIC`, the host clock; `delay` and `buffered` count ticks to the
+/// device, and `queued` counts bytes this stream has already queued.
+fn heard_at_nanos(shared: &Shared, stream: *mut PwStream) -> Option<u64> {
     const NANOS_PER_SECOND: i128 = 1_000_000_000;
     let get_time = shared.api.pw_stream_get_time_n?;
     let mut time = PwTime::default();
@@ -294,14 +291,13 @@ fn heard_in_ns(shared: &Shared, stream: *mut PwStream) -> Option<i64> {
     if result < 0 || time.now <= 0 || time.rate.num == 0 || time.rate.denom == 0 {
         return None;
     }
-    let now = sys::monotonic_nanos()?;
     let ticks = i128::from(time.delay) + i128::from(time.buffered);
     let frame_bytes = u64::from(shared.channels) * mem::size_of::<f32>() as u64;
     let queued_frames = i128::from(time.queued / frame_bytes);
     let heard_at = i128::from(time.now)
         + ticks * i128::from(time.rate.num) * NANOS_PER_SECOND / i128::from(time.rate.denom)
         + queued_frames * NANOS_PER_SECOND / i128::from(shared.sample_rate_hz);
-    i64::try_from(heard_at - i128::from(now)).ok()
+    u64::try_from(heard_at).ok()
 }
 
 pub fn prepare(

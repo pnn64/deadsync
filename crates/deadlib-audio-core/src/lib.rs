@@ -24,7 +24,7 @@ pub use output::{
     AudioOutputMode, LinuxAudioBackend, OutputBackendReady, OutputDeviceInfo, OutputTimingSnapshot,
 };
 pub use position::{
-    CallbackClockSource, MUSIC_POS_MAP_BACKLOG_FRAMES, MusicStreamClockSnapshot, PlaybackPosMap,
+    MUSIC_POS_MAP_BACKLOG_FRAMES, MusicStreamClockSnapshot, PlaybackPosMap,
     activate_music_track, active_music_track_id, bump_music_map_generation,
     clear_music_stream_clock_seed, fallback_music_position, mark_music_track_started,
     music_clock_seed_enabled, music_gain_snap_generation, music_map_generation,

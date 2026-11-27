@@ -2,7 +2,7 @@
 //! the C layouts it shares.
 
 use deadlib_os::dylib::Library;
-use std::ffi::{c_char, c_int, c_long, c_uint, c_void};
+use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -198,31 +198,6 @@ pub struct PwTime {
     pub queued_buffers: u32,
     pub avail_buffers: u32,
     pub size: u64,
-}
-
-const CLOCK_MONOTONIC: c_int = 1;
-
-#[repr(C)]
-struct Timespec {
-    tv_sec: c_long,
-    tv_nsec: c_long,
-}
-
-unsafe extern "C" {
-    fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
-}
-
-/// `CLOCK_MONOTONIC` in nanoseconds, the clock of [`PwTime::now`].
-pub fn monotonic_nanos() -> Option<i64> {
-    let mut time = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `clock_gettime` writes one `timespec` into `time`.
-    if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut time) } != 0 {
-        return None;
-    }
-    i64::try_from(i128::from(time.tv_sec) * 1_000_000_000 + i128::from(time.tv_nsec)).ok()
 }
 
 const SPA_TYPE_ID: u32 = 3;

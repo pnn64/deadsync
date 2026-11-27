@@ -1210,7 +1210,6 @@ mod runtime_regression_tests {
                 music_nanos,
                 music_seconds_per_second: 0.0,
                 has_music_mapping: true,
-                valid_at: Instant::now(),
                 valid_at_host_nanos: 1,
                 ..Default::default()
             },
@@ -3087,7 +3086,7 @@ mod runtime_regression_tests {
                 music_nanos: start,
                 music_seconds_per_second: 0.0,
                 has_music_mapping: true,
-                valid_at: Instant::now(), valid_at_host_nanos: 1,
+                valid_at_host_nanos: 1,
                 ..Default::default()
             },
             ..Default::default()
@@ -3150,7 +3149,6 @@ mod runtime_regression_tests {
                     music_nanos,
                     music_seconds_per_second: 0.0,
                     has_music_mapping: true,
-                    valid_at: Instant::now(),
                     valid_at_host_nanos: music_nanos as u64,
                     ..Default::default()
                 },
@@ -3222,7 +3220,6 @@ mod runtime_regression_tests {
                 music_nanos: music,
                 music_seconds_per_second: 0.0,
                 has_music_mapping: true,
-                valid_at: Instant::now(),
                 valid_at_host_nanos: 1,
                 ..Default::default()
             },
@@ -3318,7 +3315,6 @@ mod runtime_regression_tests {
                         music_nanos: start + 10_000_000,
                         music_seconds_per_second: 0.0,
                         has_music_mapping: true,
-                        valid_at: Instant::now(),
                         valid_at_host_nanos: 1,
                         ..Default::default()
                     },
@@ -3559,12 +3555,10 @@ mod runtime_regression_tests {
             .edges
             .push(test_input_edge_at(Lane::Left, true, event_time_ns));
 
-        let now = std::time::Instant::now();
         let clock = SongClockSnapshot {
             song_time_ns: event_time_ns,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: now,
             valid_at_host_nanos: 0,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
@@ -3589,16 +3583,15 @@ mod runtime_regression_tests {
     fn live_input_resolves_invalid_edge_time_from_song_clock() {
         let mut state = regression_state();
         let event_time_ns = song_time_ns_from_seconds(12.345);
-        let edge = test_input_edge_at(Lane::Left, true, INVALID_SONG_TIME_NS);
-        let captured_at = edge.captured_at;
+        let mut edge = test_input_edge_at(Lane::Left, true, INVALID_SONG_TIME_NS);
+        edge.captured_host_nanos = 7_000_000_000;
         state.pending_input.edges.push(edge);
 
         let clock = SongClockSnapshot {
             song_time_ns: event_time_ns,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: captured_at,
-            valid_at_host_nanos: 0,
+            valid_at_host_nanos: 7_000_000_000,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
         };
@@ -3612,22 +3605,19 @@ mod runtime_regression_tests {
     }
 
     #[test]
-    fn live_input_uses_windows_host_clock_for_note_judgment() {
+    fn live_input_uses_host_clock_for_note_judgment() {
         let mut state = regression_state();
         let event_time_ns = state.chart_runtime.note_time_cache_ns[0];
         let event_host_nanos = 90_000_000_000;
         let clock_delay_ns = 4_000_000;
         let mut edge = test_input_edge_at(Lane::Left, true, INVALID_SONG_TIME_NS);
         edge.captured_host_nanos = event_host_nanos;
-        let captured_at = edge.captured_at;
         state.pending_input.edges.push(edge);
 
         let clock = SongClockSnapshot {
             song_time_ns: event_time_ns.saturating_add(clock_delay_ns),
             seconds_per_second: 1.0,
             mapped_audio: true,
-            // Model the unrelated epochs exposed by Windows `Instant` and QPC clocks.
-            valid_at: captured_at + std::time::Duration::from_secs(10),
             valid_at_host_nanos: event_host_nanos + clock_delay_ns as u64,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
@@ -3662,7 +3652,6 @@ mod runtime_regression_tests {
             song_time_ns: release_time_ns,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: std::time::Instant::now(),
             valid_at_host_nanos: 0,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
@@ -3691,12 +3680,10 @@ mod runtime_regression_tests {
             .edges
             .push(test_input_edge_at(Lane::Left, true, event_time_ns));
 
-        let now = std::time::Instant::now();
         let clock = SongClockSnapshot {
             song_time_ns: event_time_ns,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: now,
             valid_at_host_nanos: 0,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
@@ -4581,14 +4568,12 @@ mod runtime_regression_tests {
 
     fn autosync_judgment_at_source_time(state: &mut State, source_time_ns: SongTimeNs) -> Judgment {
         let rate = state.music_rate();
-        let now = Instant::now();
         let clock = current_song_clock_snapshot(
             GameplayAudioSnapshot {
                 stream_clock: GameplayStreamClockSnapshot {
                     music_nanos: source_time_ns,
                     music_seconds_per_second: rate,
                     has_music_mapping: true,
-                    valid_at: now,
                     valid_at_host_nanos: 1,
                     ..GameplayStreamClockSnapshot::default()
                 },
@@ -4597,7 +4582,7 @@ mod runtime_regression_tests {
             rate,
             0.0,
         );
-        let event_time_ns = song_clock_music_time_ns(clock, now, 1);
+        let event_time_ns = song_clock_music_time_ns(clock, 1);
         let hit = state
             .note_hit_eval(0, state.chart_runtime.note_time_cache_ns[0], event_time_ns)
             .expect("autosync probe stays within the judgment window");
@@ -6505,7 +6490,6 @@ mod runtime_regression_tests {
             song_time_ns: time_ns,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: std::time::Instant::now(),
             valid_at_host_nanos: 0,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,

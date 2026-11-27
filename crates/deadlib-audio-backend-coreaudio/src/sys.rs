@@ -140,12 +140,6 @@ pub type PropertyListener = unsafe extern "C" fn(
     client_data: *mut c_void,
 ) -> OSStatus;
 
-#[repr(C)]
-struct MachTimebaseInfo {
-    numer: u32,
-    denom: u32,
-}
-
 #[link(name = "CoreAudio", kind = "framework")]
 unsafe extern "C" {
     fn AudioObjectGetPropertyDataSize(
@@ -218,11 +212,6 @@ unsafe extern "C" {
         encoding: u32,
     ) -> u8;
     fn CFRelease(object: *const c_void);
-}
-
-unsafe extern "C" {
-    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
-    fn mach_absolute_time() -> u64;
 }
 
 /// Ok for `noErr`.
@@ -428,19 +417,6 @@ pub fn output_device_named(name: &str) -> Option<AudioDeviceID> {
     devices.into_iter().find(|&device| {
         device_name(device).as_deref() == Some(name) && has_output_channels(device)
     })
-}
-
-/// `mach_timebase_info` as `(numer, denom)`.
-pub fn mach_timebase() -> Result<(u32, u32), i32> {
-    let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
-    // SAFETY: `info` is writable.
-    let status = unsafe { mach_timebase_info(&mut info) };
-    if status == 0 { Ok((info.numer, info.denom)) } else { Err(status) }
-}
-
-pub fn mach_now() -> u64 {
-    // SAFETY: reads the host clock.
-    unsafe { mach_absolute_time() }
 }
 
 /// Registers `listener` for changes of a system-object property.

@@ -27,7 +27,6 @@ fn push(stream: &mut AudioStreamHandle, input: &[i16], generation: u64) -> usize
 fn callback(anchor: u64) -> CallbackInfo {
     CallbackInfo {
         anchor_nanos: anchor,
-        clock: CallbackClockSource::Instant,
     }
 }
 

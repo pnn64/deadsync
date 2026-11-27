@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use deadlib_audio_core::{
-    AudioOutputMode, CallbackClockSource, CallbackInfo, OutputBackendReady, OutputBufferMut,
+    AudioOutputMode, CallbackInfo, OutputBackendReady, OutputBufferMut,
     OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver, note_output_underrun,
     publish_output_timing, publish_output_timing_quality, report_audio_render_callback,
 };
@@ -393,7 +393,6 @@ impl JackCallbackState {
             OutputBufferMut::F32(&mut self.interleaved[..samples]),
             CallbackInfo {
                 anchor_nanos,
-                clock: CallbackClockSource::Instant,
             },
             self.sfx_receiver.try_iter(),
         );

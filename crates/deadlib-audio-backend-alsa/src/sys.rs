@@ -24,18 +24,10 @@ pub const FORMAT_S16: c_int = 3;
 pub const STATE_PREPARED: c_uint = 2;
 const TSTAMP_NONE: c_uint = 0;
 const TSTAMP_ENABLE: c_uint = 1;
+/// `SND_PCM_TSTAMP_TYPE_MONOTONIC`: stamps in `CLOCK_MONOTONIC`, the host clock.
+const TSTAMP_TYPE_MONOTONIC: c_uint = 1;
 /// The "nearest" rounding direction for the `*_near` setters.
 const DIRECTION_NEAREST: c_int = 0;
-
-/// Host clocks ALSA can stamp status reports with.
-#[derive(Clone, Copy)]
-pub enum TstampType {
-    Monotonic = 1,
-    MonotonicRaw = 2,
-}
-
-pub const CLOCK_MONOTONIC: c_int = 1;
-pub const CLOCK_MONOTONIC_RAW: c_int = 4;
 
 /// `struct timespec`; `time_t` is a C `long` on Linux.
 #[repr(C)]
@@ -46,15 +38,7 @@ pub struct Timespec {
 }
 
 unsafe extern "C" {
-    fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
     fn free(pointer: *mut c_void);
-}
-
-/// The current time of a host clock.
-pub fn clock_time(clock: c_int) -> Option<Timespec> {
-    let mut time = Timespec::default();
-    // SAFETY: `clock_gettime` writes one `timespec` into `time`.
-    (unsafe { clock_gettime(clock, &mut time) } == 0).then_some(time)
 }
 
 macro_rules! opaque {
@@ -366,7 +350,7 @@ impl Drop for PcmInfo {
 pub struct Status {
     /// Frames queued ahead of the speaker.
     pub delay: SFrames,
-    /// When the report was taken, on the configured timestamp clock.
+    /// When the report was taken, in `CLOCK_MONOTONIC`.
     pub htstamp: Timespec,
 }
 
@@ -666,9 +650,10 @@ impl SwParams<'_> {
         check!(api, snd_pcm_sw_params_set_tstamp_mode(pcm, self.raw, mode)).map(drop)
     }
 
-    pub fn set_tstamp_type(&self, clock: TstampType) -> Result<(), Error> {
+    /// Stamps status reports with `CLOCK_MONOTONIC`, the host clock.
+    pub fn set_tstamp_monotonic(&self) -> Result<(), Error> {
         let (api, pcm) = (self.pcm.api, self.pcm.raw);
-        let clock = clock as c_uint;
+        let clock = TSTAMP_TYPE_MONOTONIC;
         check!(api, snd_pcm_sw_params_set_tstamp_type(pcm, self.raw, clock)).map(drop)
     }
 }

@@ -1241,7 +1241,6 @@ dependencies = [
  "hidparser",
  "libc",
  "log",
- "mach2 0.7.0",
  "rustc-hash 2.1.3",
  "smallvec",
  "windows",
@@ -1378,7 +1377,6 @@ dependencies = [
  "image",
  "log",
  "shaderc",
- "windows",
  "winit",
 ]
 
@@ -2927,7 +2925,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "617ee6cf8e3f66f3b4ea67a4058564628cde41901316e19f559e14c7c72c5e7b"
 dependencies = [
  "core-foundation-sys",
- "mach2 0.4.3",
+ "mach2",
 ]
 
 [[package]]
@@ -3227,12 +3225,6 @@ checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "mach2"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0d28e293f2b8c9d2b2d1c0193bd3c1cbdc0d2cf396888dc01162f7cf9d6c3f3"
 
 [[package]]
 name = "malloc_buf"
@@ -4865,7 +4857,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "io-kit-sys",
- "mach2 0.4.3",
+ "mach2",
  "nix 0.26.4",
  "scopeguard",
  "unescaper",

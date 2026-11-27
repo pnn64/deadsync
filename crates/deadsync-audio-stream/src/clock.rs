@@ -1,11 +1,10 @@
 use crate::MusicClock;
 use deadlib_audio::callback_clock_snapshot_now;
 use deadlib_audio_core::{
-    CallbackClockSource, DeviceClockSnapshot, MusicStreamClockSnapshot, music_nanos_from_seconds,
+    DeviceClockSnapshot, MusicStreamClockSnapshot, music_nanos_from_seconds,
     music_track_has_started, music_track_start_frame, seeded_music_position,
 };
 use log::debug;
-use std::time::Instant;
 
 #[inline(always)]
 #[must_use]
@@ -18,9 +17,7 @@ fn music_stream_clock_snapshot_at_nanos(
     clock: &MusicClock,
     sample_rate: u32,
     start: u64,
-    valid_at: Instant,
     at_nanos: u64,
-    source: CallbackClockSource,
     device: DeviceClockSnapshot,
 ) -> MusicStreamClockSnapshot {
     if device.line.is_none() && timing_diag_enabled() {
@@ -44,22 +41,15 @@ fn music_stream_clock_snapshot_at_nanos(
         music_nanos: music_nanos_from_seconds(music_seconds),
         music_seconds_per_second,
         has_music_mapping,
-        valid_at,
-        valid_at_host_nanos: match source {
-            #[cfg(windows)]
-            CallbackClockSource::Qpc => at_nanos,
-            #[cfg(windows)]
-            CallbackClockSource::Instant => 0,
-            #[cfg(not(windows))]
-            CallbackClockSource::Instant => at_nanos,
-        },
+        valid_at_host_nanos: at_nanos,
     }
 }
 
 impl MusicClock {
-    /// Returns the current stream position and the `Instant` it is valid for.
+    /// Returns the current stream position and the host time it is valid for.
     pub fn snapshot(&mut self) -> MusicStreamClockSnapshot {
         let sample_rate = self.sample_rate();
+        let (at_nanos, device) = callback_clock_snapshot_now();
         if !music_track_has_started() {
             if let Some((music_seconds, slope)) = seeded_music_position(0.0) {
                 return MusicStreamClockSnapshot {
@@ -67,8 +57,7 @@ impl MusicClock {
                     music_nanos: music_nanos_from_seconds(music_seconds),
                     music_seconds_per_second: slope,
                     has_music_mapping: true,
-                    valid_at: Instant::now(),
-                    valid_at_host_nanos: 0,
+                    valid_at_host_nanos: at_nanos,
                 };
             }
             return MusicStreamClockSnapshot {
@@ -76,21 +65,11 @@ impl MusicClock {
                 music_nanos: 0,
                 music_seconds_per_second: 1.0,
                 has_music_mapping: false,
-                valid_at: Instant::now(),
-                valid_at_host_nanos: 0,
+                valid_at_host_nanos: at_nanos,
             };
         }
         let start = music_track_start_frame();
-        let (valid_at, at_nanos, source, device) = callback_clock_snapshot_now();
-        music_stream_clock_snapshot_at_nanos(
-            self,
-            sample_rate,
-            start,
-            valid_at,
-            at_nanos,
-            source,
-            device,
-        )
+        music_stream_clock_snapshot_at_nanos(self, sample_rate, start, at_nanos, device)
     }
 }
 
@@ -116,9 +95,7 @@ mod tests {
             clock,
             SAMPLE_RATE,
             start,
-            Instant::now(),
             ANCHOR_NANOS + elapsed_nanos % 1_000_000_000,
-            CallbackClockSource::Instant,
             DeviceClockSnapshot {
                 line: Some(DeviceClockLine {
                     frame,
@@ -155,7 +132,8 @@ mod tests {
                 assert_eq!(seeded.music_nanos, origin_nanos, "seed origin={origin}");
                 assert_eq!(seeded.music_seconds_per_second, rate);
                 assert!(seeded.has_music_mapping);
-                assert_eq!(seeded.valid_at_host_nanos, 0);
+                // Every snapshot carries the host time it was read at.
+                assert_ne!(seeded.valid_at_host_nanos, 0);
 
                 // An empty played map must preserve both the cut origin and
                 // fractional stream time, even after hours of elapsed playback.
@@ -192,7 +170,6 @@ mod tests {
                     OutputBufferMut::F32(&mut [0.0; 512]),
                     CallbackInfo {
                         anchor_nanos: ANCHOR_NANOS,
-                        clock: CallbackClockSource::Instant,
                     },
                     [],
                 );

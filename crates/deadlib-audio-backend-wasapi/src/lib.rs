@@ -11,7 +11,7 @@ use com::{
 };
 use deadlib_audio_core::diag::Level;
 use deadlib_audio_core::{
-    AudioOutputMode, CallbackClockSource, CallbackInfo, OutputBackendReady, OutputBufferMut,
+    AudioOutputMode, CallbackInfo, OutputBackendReady, OutputBufferMut,
     OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver, debug, error, info,
     log_enabled, publish_output_timing, report_audio_render_callback, warn,
 };
@@ -617,7 +617,6 @@ fn write_frames(
         out,
         CallbackInfo {
             anchor_nanos,
-            clock: CallbackClockSource::Qpc,
         },
         sfx_receiver.try_iter(),
     );

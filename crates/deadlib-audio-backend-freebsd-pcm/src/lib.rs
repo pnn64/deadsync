@@ -1,7 +1,7 @@
 #![cfg(target_os = "freebsd")]
 
 use deadlib_audio_core::{
-    AudioOutputMode, CallbackClockSource, CallbackInfo, OutputBackendReady, OutputBufferMut,
+    AudioOutputMode, CallbackInfo, OutputBackendReady, OutputBufferMut,
     OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver,
     note_output_clock_fallback, note_output_underrun, publish_output_timing,
     publish_output_timing_quality, report_audio_render_callback,
@@ -333,7 +333,6 @@ fn render_thread_inner(
             OutputBufferMut::I16(&mut mix),
             CallbackInfo {
                 anchor_nanos: timing_before.playback_host_nanos,
-                clock: CallbackClockSource::Instant,
             },
             sfx_receiver.try_iter(),
         );

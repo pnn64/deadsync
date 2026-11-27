@@ -919,16 +919,9 @@ fn init(
     })
 }
 
-#[cfg(target_os = "windows")]
 #[inline(always)]
 fn current_host_nanos() -> u64 {
-    deadlib_platform::windows_rt::current_host_nanos()
-}
-
-#[cfg(not(target_os = "windows"))]
-#[inline(always)]
-const fn current_host_nanos() -> u64 {
-    0
+    deadlib_platform::host_time::now_nanos()
 }
 
 #[cfg(target_os = "windows")]
@@ -940,7 +933,7 @@ const fn host_clock_trace() -> ClockDomainTrace {
 #[cfg(not(target_os = "windows"))]
 #[inline(always)]
 const fn host_clock_trace() -> ClockDomainTrace {
-    ClockDomainTrace::Unknown
+    ClockDomainTrace::Monotonic
 }
 
 #[inline(always)]

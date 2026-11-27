@@ -1468,7 +1468,6 @@ mod tests {
             |_, _| 0,
             |_, _| false,
             || 42,
-            |_| 0,
             |_| None,
             crate::backend::InputThreadPolicy::none,
         )
