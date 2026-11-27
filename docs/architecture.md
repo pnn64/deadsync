@@ -249,8 +249,14 @@ theme to describe an input or store a setting:
   Config and playback share the mixer volume percentages defined in
   `deadsync-core`.
 - `deadlib-audio-core` defines the saved Linux backend and output mode choices.
+  Each backend reports when the first frame of every buffer is heard;
+  `deadlib-audio-core::device_clock` fits one line through those anchors.
+  WASAPI reads `IAudioClock::GetPosition`, CoreAudio the HAL timestamp plus
+  device latency, ALSA the status timestamp plus delay, PipeWire
+  `pw_stream_get_time_n`, and JACK its cycle times plus port latency. Pulse and
+  FreeBSD OSS add their reported latency to the callback time.
   `deadlib-audio` owns backend discovery, startup, fallback, and sampling the
-  callback's host clock. `deadsync-audio-stream` maps that timing to song position.
+  callback's host clock. `deadsync-audio-stream` maps that line to song position.
 - Song and course scans receive additional song roots from the shell. Scan,
   reload, and stage callers supply the cache preferences, pack exclusions,
   and timing offsets needed for each operation. The shell supplies the music

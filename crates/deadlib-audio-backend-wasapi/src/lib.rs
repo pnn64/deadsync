@@ -467,6 +467,14 @@ fn render_thread_inner(
             .GetService::<Audio::IAudioClock>()
             .map_err(|e| format!("failed to acquire WASAPI audio clock: {e}"))?
     };
+    // SAFETY: `audio_clock` is the live clock service of the initialized client.
+    let clock_frequency = unsafe {
+        audio_clock
+            .GetFrequency()
+            .map_err(|e| format!("failed to query WASAPI clock frequency: {e}"))?
+    };
+    // This client's latency differs from any earlier stream's.
+    render.restart_device_clock();
     let stream_latency_ns = match query_stream_latency_ns(&audio_client) {
         Ok(latency_ns) => latency_ns,
         Err(err) => {
@@ -512,15 +520,16 @@ fn render_thread_inner(
     );
 
     let playback_delay_ns = prep.frame_time.convert(max_frames_in_buffer);
+    // The stream has not started, so the prefill has no known playback time.
     write_frames(
-        &audio_clock,
         &render_client,
         render,
         sfx_receiver,
         prep,
         max_frames_in_buffer,
-        playback_delay_ns,
+        0,
     )?;
+    let mut frames_written = u64::from(max_frames_in_buffer);
     publish_output_timing(
         prep.sample_rate_hz,
         device_period_ns,
@@ -571,7 +580,7 @@ fn render_thread_inner(
             // Probe liveness without treating a timeout as a buffer-ready event.
             // In particular, exclusive streams may only submit complete packets
             // after the driver signals that a buffer is available.
-            playback_anchor_nanos_after_delay(&audio_clock, 0)?;
+            device_position(&audio_clock, clock_frequency, prep.sample_rate_hz, frames_written)?;
             continue;
         }
         let (frames_available, padding) = match prep.mode {
@@ -586,7 +595,10 @@ fn render_thread_inner(
             // not describe packet availability in this mode.
             WasapiAccessMode::Exclusive => (max_frames_in_buffer, max_frames_in_buffer),
         };
-        let playback_delay_ns = prep.frame_time.convert(padding);
+        // Query the clock before acquiring the packet so a clock failure cannot
+        // leave a successful GetBuffer without its matching ReleaseBuffer.
+        let position =
+            device_position(&audio_clock, clock_frequency, prep.sample_rate_hz, frames_written)?;
         publish_output_timing(
             prep.sample_rate_hz,
             device_period_ns,
@@ -594,38 +606,74 @@ fn render_thread_inner(
             max_frames_in_buffer,
             padding,
             padding,
-            estimated_output_delay_ns(playback_delay_ns, device_period_ns, stream_latency_ns),
+            position.queued_ns,
         );
         if frames_available == 0 {
             continue;
         }
         write_frames(
-            &audio_clock,
             &render_client,
             render,
             sfx_receiver,
             prep,
             frames_available,
-            playback_delay_ns,
+            position.anchor_nanos,
         )?;
+        frames_written += u64::from(frames_available);
     }
 }
 
-fn write_frames(
+/// Where the stream is, from the device's own position report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DevicePosition {
+    /// QPC nanoseconds at which the next written frame is heard.
+    anchor_nanos: u64,
+    /// Written frames the device has not played yet, as time.
+    queued_ns: u64,
+}
+
+/// `GetPosition` reports the frame being presented and the QPC time of that
+/// report. Frames written after it are heard that much later; padding alone
+/// would miss the engine and device stages after the client buffer.
+fn device_position(
     audio_clock: &Audio::IAudioClock,
+    clock_frequency: u64,
+    sample_rate_hz: u32,
+    frames_written: u64,
+) -> Result<DevicePosition, String> {
+    let mut position = 0u64;
+    let mut qpc_position = 0u64;
+    // SAFETY: `audio_clock` is a live WASAPI clock interface, and both out
+    // pointers reference writable stack locals for the duration of the call.
+    unsafe {
+        audio_clock
+            .GetPosition(&mut position, Some(&mut qpc_position))
+            .map_err(|e| format!("failed to query WASAPI audio clock position: {e}"))?;
+    }
+    let played_ns = u128::from(position) * 1_000_000_000 / u128::from(clock_frequency.max(1));
+    let written_ns =
+        u128::from(frames_written) * 1_000_000_000 / u128::from(sample_rate_hz.max(1));
+    let queued_ns = written_ns.saturating_sub(played_ns);
+    // A position past the written frames means the queue ran dry; the next
+    // frame then starts no earlier than the report.
+    let anchor_nanos = (u128::from(qpc_position) * 100 + queued_ns).min(u128::from(u64::MAX - 1));
+    Ok(DevicePosition {
+        anchor_nanos: anchor_nanos as u64,
+        queued_ns: queued_ns.min(u128::from(u64::MAX)) as u64,
+    })
+}
+
+fn write_frames(
     render_client: &Audio::IAudioRenderClient,
     render: &mut RenderState,
     sfx_receiver: &mut SfxReceiver,
     prep: &WasapiOutputPrep,
     frames_available: u32,
-    playback_delay_ns: u64,
+    anchor_nanos: u64,
 ) -> Result<(), String> {
     if frames_available == 0 {
         return Ok(());
     }
-    // Query the clock before acquiring the packet so a clock failure cannot
-    // leave a successful GetBuffer without its matching ReleaseBuffer.
-    let anchor_nanos = playback_anchor_nanos_after_delay(audio_clock, playback_delay_ns)?;
     // SAFETY: `render_client` owns the buffer returned by `GetBuffer` for exactly
     // `frames_available` frames. We reinterpret that memory according to the
     // negotiated sample format and release the same frame count before returning.
@@ -656,26 +704,6 @@ fn write_frames(
             .map_err(|e| format!("failed to release WASAPI output buffer: {e}"))?;
     }
     Ok(())
-}
-
-#[inline(always)]
-fn playback_anchor_nanos_after_delay(
-    audio_clock: &Audio::IAudioClock,
-    playback_delay_ns: u64,
-) -> Result<u64, String> {
-    let mut _position = 0u64;
-    let mut qpc_position = 0u64;
-    // SAFETY: `audio_clock` is a live WASAPI clock interface, and both out
-    // pointers reference writable stack locals for the duration of the call.
-    unsafe {
-        audio_clock
-            .GetPosition(&mut _position, Some(&mut qpc_position))
-            .map_err(|e| format!("failed to query WASAPI audio clock position: {e}"))?;
-    }
-    Ok(qpc_position
-        .saturating_mul(100)
-        .saturating_add(playback_delay_ns)
-        .min(u64::MAX - 1))
 }
 
 #[inline(always)]

@@ -289,20 +289,25 @@ fn reciprocal_setup_matches_wide_precision() {
 }
 
 
+/// Reports a fixed device position (in clock units) and its QPC time (100 ns).
 #[implement(Audio::IAudioClock)]
-struct FixedClock(u64);
+struct FixedClock {
+    frequency: u64,
+    position: u64,
+    qpc: u64,
+}
 
 impl Audio::IAudioClock_Impl for FixedClock_Impl {
     fn GetFrequency(&self) -> Result<u64> {
-        Ok(10_000_000)
+        Ok(self.frequency)
     }
     fn GetPosition(&self, position: *mut u64, qpc: *mut u64) -> Result<()> {
         // SAFETY: the production caller supplies writable out parameters. The
         // optional QPC pointer is checked, as required by the COM signature.
         unsafe {
-            *position = 0;
+            *position = self.position;
             if !qpc.is_null() {
-                *qpc = self.0;
+                *qpc = self.qpc;
             }
         }
         Ok(())
@@ -312,24 +317,51 @@ impl Audio::IAudioClock_Impl for FixedClock_Impl {
     }
 }
 
+fn position_of(frequency: u64, position: u64, qpc: u64, written: u64) -> DevicePosition {
+    let clock: Audio::IAudioClock = FixedClock {
+        frequency,
+        position,
+        qpc,
+    }
+    .into();
+    device_position(&clock, frequency, 48_000, written).unwrap()
+}
+
 #[test]
-fn playback_anchor_matches_wide_arithmetic_at_saturation_boundaries() {
-    for qpc in [
-        0,
-        1,
-        u64::MAX / 100 - 1,
-        u64::MAX / 100,
-        u64::MAX / 100 + 1,
-        u64::MAX,
-    ] {
-        let clock: Audio::IAudioClock = FixedClock(qpc).into();
-        for delay in [0, 1, 99, 100, u64::MAX - 1, u64::MAX] {
-            let expected =
-                (u128::from(qpc) * 100 + u128::from(delay)).min(u128::from(u64::MAX - 1)) as u64;
-            assert_eq!(
-                playback_anchor_nanos_after_delay(&clock, delay).unwrap(),
-                expected
-            );
+fn device_position_adds_unplayed_frames_to_the_report_time() {
+    // Nothing written or played: the next frame starts at the report.
+    assert_eq!(
+        position_of(384_000, 0, 7, 0),
+        DevicePosition { anchor_nanos: 700, queued_ns: 0 }
+    );
+    // Byte-rate clock (8 units per stereo f32 frame): 480 of 960 frames played.
+    assert_eq!(
+        position_of(384_000, 8 * 480, 1_000_000, 960),
+        DevicePosition { anchor_nanos: 110_000_000, queued_ns: 10_000_000 }
+    );
+    // 100 ns clock: 1 s played, 1.1 s written.
+    assert_eq!(
+        position_of(10_000_000, 10_000_000, 0, 52_800),
+        DevicePosition { anchor_nanos: 100_000_000, queued_ns: 100_000_000 }
+    );
+    // Sub-frame positions keep their nanoseconds.
+    assert_eq!(position_of(384_000, 8 * 480 + 4, 0, 960).queued_ns, 9_989_584);
+}
+
+#[test]
+fn device_position_handles_drained_queues_and_saturation() {
+    // Played past the written frames (the queue ran dry): no negative delay.
+    assert_eq!(
+        position_of(48_000, 2_000, 5, 1_000),
+        DevicePosition { anchor_nanos: 500, queued_ns: 0 }
+    );
+    for qpc in [u64::MAX / 100 - 1, u64::MAX / 100, u64::MAX / 100 + 1, u64::MAX] {
+        for written in [0, 48_000, u64::MAX] {
+            let position = position_of(48_000, 0, qpc, written);
+            let queued = u128::from(written) * 1_000_000_000 / 48_000;
+            let expected = (u128::from(qpc) * 100 + queued).min(u128::from(u64::MAX - 1)) as u64;
+            assert_eq!(position.anchor_nanos, expected, "qpc {qpc}, written {written}");
+            assert_eq!(position.queued_ns, queued.min(u128::from(u64::MAX)) as u64);
         }
     }
 }
@@ -370,7 +402,6 @@ struct RenderFixture {
     prep: WasapiOutputPrep,
     render: RenderState,
     receiver: SfxReceiver,
-    clock: Audio::IAudioClock,
     renderer: Audio::IAudioRenderClient,
     packet: Rc<Packet>,
     _stream: deadlib_audio_core::AudioStreamHandle,
@@ -405,7 +436,6 @@ impl RenderFixture {
             },
             render,
             receiver,
-            clock: FixedClock(123_456_789_012).into(),
             renderer,
             packet,
             _stream: stream,
@@ -415,13 +445,12 @@ impl RenderFixture {
 
     fn write(&mut self, frames: u32) {
         write_frames(
-            &self.clock,
             &self.renderer,
             &mut self.render,
             &mut self.receiver,
             &self.prep,
             frames,
-            2_666_666,
+            12_345_678_901_200,
         )
         .unwrap();
     }

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
@@ -38,13 +39,17 @@ struct ds_pipewire_api {
     uintptr_t pw_stream_connect;
     uintptr_t pw_stream_dequeue_buffer;
     uintptr_t pw_stream_queue_buffer;
+    /* Optional (PipeWire 0.3.50+); zero when the library lacks it. */
+    uintptr_t pw_stream_get_time_n;
 };
 
 #define DS_PW(api, name) ((__typeof__(&name))(uintptr_t)((api)->name))
 
+/* `heard_in_ns` is the time from now until the buffer's first frame is heard,
+ * or INT64_MIN when PipeWire cannot report it. */
 typedef uint32_t (*ds_render_callback)(void *data, uint8_t *buffer,
                                       uint32_t capacity, uint32_t rate,
-                                      uint32_t channels);
+                                      uint32_t channels, int64_t heard_in_ns);
 typedef void (*ds_error_callback)(void *data, const char *error);
 
 struct ds_pipewire_stream {
@@ -109,6 +114,36 @@ static void ds_state_changed(void *data, enum pw_stream_state old,
     DS_PW(output->api, pw_thread_loop_signal)(output->loop, false);
 }
 
+/*
+ * Nanoseconds from now until the next frame this stream writes is heard.
+ * `now` is the start of the graph cycle; `delay` and `buffered` count graph
+ * ticks to the device, and `queued` counts bytes already queued by this stream.
+ */
+static int64_t ds_heard_in_ns(const struct ds_pipewire_stream *output)
+{
+#if PW_CHECK_VERSION(0, 3, 50)
+    if (output->api->pw_stream_get_time_n == 0)
+        return INT64_MIN;
+    struct pw_time time;
+    memset(&time, 0, sizeof(time));
+    if (DS_PW(output->api, pw_stream_get_time_n)(output->stream, &time, sizeof(time)) < 0 ||
+        time.now <= 0 || time.rate.num == 0 || time.rate.denom == 0)
+        return INT64_MIN;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return INT64_MIN;
+    int64_t ticks = time.delay + (int64_t)time.buffered;
+    int64_t queued_frames = (int64_t)(time.queued / (output->channels * sizeof(float)));
+    int64_t heard_at = time.now +
+        ticks * (int64_t)time.rate.num * SPA_NSEC_PER_SEC / (int64_t)time.rate.denom +
+        queued_frames * SPA_NSEC_PER_SEC / (int64_t)output->rate;
+    return heard_at - ((int64_t)now.tv_sec * SPA_NSEC_PER_SEC + now.tv_nsec);
+#else
+    (void)output;
+    return INT64_MIN;
+#endif
+}
+
 static void ds_process(void *data)
 {
     struct ds_pipewire_stream *output = data;
@@ -120,9 +155,17 @@ static void ds_process(void *data)
     if (spa_buffer != NULL && spa_buffer->n_datas > 0) {
         struct spa_data *spa_data = &spa_buffer->datas[0];
         if (spa_data->data != NULL && spa_data->chunk != NULL) {
+            uint32_t capacity = spa_data->maxsize;
+#if PW_CHECK_VERSION(0, 3, 49)
+            /* Fill only this cycle's request. A full buffer queues ahead of the
+             * device and delays every later frame by the surplus. */
+            uint64_t stride = (uint64_t)output->channels * sizeof(float);
+            if (buffer->requested > 0 && buffer->requested * stride < capacity)
+                capacity = (uint32_t)(buffer->requested * stride);
+#endif
             uint32_t written = output->render(
-                output->callback_data, spa_data->data, spa_data->maxsize,
-                output->rate, output->channels);
+                output->callback_data, spa_data->data, capacity,
+                output->rate, output->channels, ds_heard_in_ns(output));
             if (written > spa_data->maxsize)
                 written = spa_data->maxsize;
             spa_data->chunk->offset = 0;

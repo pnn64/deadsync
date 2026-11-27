@@ -1,10 +1,10 @@
 use crate::ring::{AudioRenderHandle, MusicBlock};
 use crate::{
-    ActiveSfx, CallbackClockSource, MAX_ACTIVE_SFX, MixControls, MusicMapSeg, QueuedSfx,
-    i16_to_f32, mark_music_track_started, mix_active_sfx, music_gain_snap_generation,
+    ActiveSfx, CallbackClockSource, DeviceClockFit, MAX_ACTIVE_SFX, MixControls, MusicMapSeg,
+    QueuedSfx, i16_to_f32, mark_music_track_started, mix_active_sfx, music_gain_snap_generation,
     music_map_generation, music_target_gain, music_total_frames, music_track_active_relaxed,
     music_track_has_started, music_track_start_frame, note_timing_diag_callback_gap,
-    publish_callback_window_end, publish_callback_window_start_nanos, push_queued_sfx,
+    publish_device_clock, publish_rendered_frames, push_queued_sfx,
 };
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ pub struct RenderReport {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallbackInfo {
+    /// Host time at which the first frame of this buffer is heard; zero if unknown.
     pub anchor_nanos: u64,
     pub clock: CallbackClockSource,
 }
@@ -45,6 +46,8 @@ pub struct RenderState {
     /// Gain snap generation last observed; when it changes, the mixer snaps
     /// `music_gain_current` straight to the target instead of ramping.
     music_gain_snap_seen: u64,
+    /// Line through the callback anchors that every clock reader evaluates.
+    device_clock: DeviceClockFit,
 }
 
 /// Number of device frames over which the music gain ramps when the target
@@ -186,6 +189,7 @@ impl RenderState {
         device_channels: usize,
     ) -> Self {
         let capacity_blocks = transport.capacity_blocks();
+        let device_clock = DeviceClockFit::new(transport.sample_rate_hz());
         Self {
             transport,
             controls,
@@ -200,7 +204,14 @@ impl RenderState {
             stale_blocks_left: capacity_blocks,
             music_gain_current: music_target_gain(),
             music_gain_snap_seen: music_gain_snap_generation(),
+            device_clock,
         }
+    }
+
+    /// Discards the clock fit when the backend opens a new device stream.
+    /// Earlier anchors describe another stream's latency.
+    pub fn restart_device_clock(&mut self) {
+        self.device_clock.restart();
     }
 
     #[inline(always)]
@@ -218,7 +229,9 @@ impl RenderState {
         let total_before = music_total_frames();
         let callback_gap_ns =
             note_timing_diag_callback_gap(anchor_nanos, source).unwrap_or_default();
-        publish_callback_window_start_nanos(total_before, anchor_nanos, source);
+        if let Some(line) = self.device_clock.observe(total_before, anchor_nanos, source) {
+            publish_device_clock(line, source, self.device_clock.anchor_jitter_ns());
+        }
         (total_before, callback_gap_ns)
     }
 
@@ -561,7 +574,7 @@ impl RenderState {
             && music_track_has_started()
             && popped_samples < frames * self.device_channels;
         if frames > 0 {
-            publish_callback_window_end(total_before, frames as u64);
+            publish_rendered_frames(total_before + frames as u64);
         }
         output_underrun
     }

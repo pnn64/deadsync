@@ -22,8 +22,18 @@ const JACK_NO_START_SERVER: c_int = 1;
 const JACK_PORT_IS_INPUT: libc::c_ulong = 1;
 const JACK_PORT_IS_OUTPUT: libc::c_ulong = 2;
 const JACK_PORT_IS_PHYSICAL: libc::c_ulong = 4;
+/// `JackPlaybackLatency` in `jack_latency_callback_mode_t`.
+const JACK_PLAYBACK_LATENCY: c_int = 1;
 type JackNFrames = c_uint;
 type JackStatus = c_int;
+/// Microseconds on JACK's monotonic clock.
+type JackTime = u64;
+
+#[repr(C)]
+struct JackLatencyRange {
+    min: JackNFrames,
+    max: JackNFrames,
+}
 
 #[repr(C)]
 struct JackClientRaw {
@@ -96,6 +106,20 @@ type JackPortGetBufferFn =
     unsafe extern "C" fn(port: *mut JackPortRaw, nframes: JackNFrames) -> *mut c_void;
 // SAFETY: Same FFI contract as above; the pointer must be one JACK allocated and expects freed.
 type JackFreeFn = unsafe extern "C" fn(ptr: *mut c_void);
+// SAFETY: Same FFI contract as above; called from the process callback of the live client,
+// with writable out pointers.
+type JackGetCycleTimesFn = unsafe extern "C" fn(
+    client: *const JackClientRaw,
+    current_frames: *mut JackNFrames,
+    current_usecs: *mut JackTime,
+    next_usecs: *mut JackTime,
+    period_usecs: *mut f32,
+) -> c_int;
+// SAFETY: Same FFI contract as above; reads JACK's clock without arguments.
+type JackGetTimeFn = unsafe extern "C" fn() -> JackTime;
+// SAFETY: Same FFI contract as above; the port must come from JACK and `range` must be writable.
+type JackPortGetLatencyRangeFn =
+    unsafe extern "C" fn(port: *mut JackPortRaw, mode: c_int, range: *mut JackLatencyRange);
 
 struct JackApi {
     _lib: Library,
@@ -113,6 +137,10 @@ struct JackApi {
     jack_port_name: JackPortNameFn,
     jack_port_get_buffer: JackPortGetBufferFn,
     jack_free: JackFreeFn,
+    /// Device timing; very old servers lack it and keep host-time anchors.
+    jack_get_cycle_times: Option<JackGetCycleTimesFn>,
+    jack_get_time: Option<JackGetTimeFn>,
+    jack_port_get_latency_range: Option<JackPortGetLatencyRangeFn>,
 }
 
 static JACK_API: OnceLock<Result<JackApi, String>> = OnceLock::new();
@@ -181,6 +209,15 @@ fn load_jack_api() -> Result<JackApi, String> {
         jack_port_get_buffer: unsafe { load_symbol(&lib, b"jack_port_get_buffer\0")? },
         // SAFETY: same lifetime reasoning as above for the symbol resolution.
         jack_free: unsafe { load_symbol(&lib, b"jack_free\0")? },
+        // SAFETY: same lifetime reasoning as above; these symbols are optional.
+        jack_get_cycle_times: unsafe { load_symbol(&lib, b"jack_get_cycle_times\0") }.ok(),
+        // SAFETY: same lifetime reasoning as above; these symbols are optional.
+        jack_get_time: unsafe { load_symbol(&lib, b"jack_get_time\0") }.ok(),
+        // SAFETY: same lifetime reasoning as above; these symbols are optional.
+        jack_port_get_latency_range: unsafe {
+            load_symbol(&lib, b"jack_port_get_latency_range\0")
+        }
+        .ok(),
         _lib: lib,
     })
 }
@@ -294,16 +331,61 @@ impl Drop for JackClient {
 
 struct JackCallbackState {
     api: &'static JackApi,
+    client: *mut JackClientRaw,
     render: RenderState,
     sfx_receiver: SfxReceiver,
     port_l: *mut JackPortRaw,
     port_r: *mut JackPortRaw,
     sample_rate_hz: u32,
+    /// Playback latency assumed when the server cannot report it.
     latency_frames: u32,
     interleaved: Vec<f32>,
 }
 
 impl JackCallbackState {
+    /// Frames from the start of this cycle until our output is heard.
+    #[inline(always)]
+    fn playback_latency_frames(&self) -> u32 {
+        let Some(latency_range) = self.api.jack_port_get_latency_range else {
+            return self.latency_frames;
+        };
+        let mut range = JackLatencyRange { min: 0, max: 0 };
+        // SAFETY: `port_l` is this client's registered port, valid during the
+        // process callback, and `range` is a writable local.
+        unsafe { latency_range(self.port_l, JACK_PLAYBACK_LATENCY, &mut range) };
+        range.max
+    }
+
+    /// Nanoseconds from now until the first frame of this cycle is heard: the
+    /// cycle start reported by JACK plus our port's playback latency.
+    #[inline(always)]
+    fn heard_in_ns(&self, nframes: u32, latency_frames: u32) -> Option<i64> {
+        let cycle_times = self.api.jack_get_cycle_times?;
+        let jack_now = self.api.jack_get_time?;
+        let (mut frames, mut current_us, mut next_us, mut period_us) = (0, 0, 0, 0.0);
+        // SAFETY: called from this client's process callback; all out pointers are
+        // writable locals.
+        let status = unsafe {
+            cycle_times(
+                self.client,
+                &mut frames,
+                &mut current_us,
+                &mut next_us,
+                &mut period_us,
+            )
+        };
+        if status != 0 || next_us <= current_us || nframes == 0 {
+            return None;
+        }
+        // The cycle span is JACK's filtered measure of the device rate.
+        let us_per_frame = (next_us - current_us) as f64 / f64::from(nframes);
+        // SAFETY: reads JACK's clock, the domain of the cycle times above.
+        let now_us = unsafe { jack_now() };
+        let heard_in_us =
+            f64::from(latency_frames).mul_add(us_per_frame, current_us as f64 - now_us as f64);
+        Some((heard_in_us * 1_000.0).round() as i64)
+    }
+
     #[inline(always)]
     fn process(&mut self, nframes: u32) {
         let frames = nframes as usize;
@@ -319,7 +401,10 @@ impl JackCallbackState {
             note_output_underrun(now_nanos(), log::log_enabled!(log::Level::Trace));
             return;
         }
-        let anchor_nanos = now_nanos();
+        let latency_frames = self.playback_latency_frames();
+        let heard_in_ns = self.heard_in_ns(nframes, latency_frames);
+        let now = now_nanos();
+        let anchor_nanos = heard_in_ns.map_or(now, |delay| now.saturating_add_signed(delay));
         let result = self.render.render(
             OutputBufferMut::F32(&mut self.interleaved[..samples]),
             CallbackInfo {
@@ -339,15 +424,15 @@ impl JackCallbackState {
             right[i] = self.interleaved[i * 2 + 1];
         }
         let period_ns = frames_to_nanos(self.sample_rate_hz, nframes);
-        let latency_ns = frames_to_nanos(self.sample_rate_hz, self.latency_frames);
+        let latency_ns = frames_to_nanos(self.sample_rate_hz, latency_frames);
         publish_output_timing(
             self.sample_rate_hz,
             period_ns,
             latency_ns,
-            self.latency_frames.max(nframes),
+            latency_frames.max(nframes),
             0,
-            self.latency_frames,
-            latency_ns,
+            latency_frames,
+            heard_in_ns.map_or(latency_ns, |delay| delay.max(0).unsigned_abs()),
         );
         publish_output_timing_quality(OutputTimingQuality::Trusted);
     }
@@ -458,6 +543,7 @@ pub fn start(
     } = prep;
     let callback_state = Box::new(JackCallbackState {
         api: client.api,
+        client: client.raw,
         render,
         sfx_receiver,
         port_l: client.port_l,

@@ -1,10 +1,8 @@
 use crate::MusicClock;
 use deadlib_audio::callback_clock_snapshot_now;
 use deadlib_audio_core::{
-    CallbackClockSource, CallbackClockWindow, MusicStreamClockSnapshot,
-    fallback_stream_position_frames, music_nanos_from_seconds, music_track_has_started,
-    music_track_start_frame, seeded_music_position,
-    stream_position_frames_from_window as audio_stream_position_frames_from_window,
+    CallbackClockSource, DeviceClockSnapshot, MusicStreamClockSnapshot, music_nanos_from_seconds,
+    music_track_has_started, music_track_start_frame, seeded_music_position,
 };
 use log::debug;
 use std::time::Instant;
@@ -16,36 +14,6 @@ pub fn timing_diag_enabled() -> bool {
 }
 
 #[inline(always)]
-fn stream_position_frames_from_window(
-    sample_rate: u32,
-    start_frame: u64,
-    at_nanos: u64,
-    window: CallbackClockWindow,
-) -> f64 {
-    if let Some(frames) =
-        audio_stream_position_frames_from_window(sample_rate, start_frame, at_nanos, window)
-    {
-        return frames;
-    }
-    if timing_diag_enabled() {
-        debug!(
-            "AUDIO_DIAG stream_pos_fallback sample_rate_hz={} at_nanos={} last_nanos={} last_base_frames={} last_callback_frames={} prev_nanos={} prev_base_frames={} prev_callback_frames={} total_frames={} start_frame={}",
-            sample_rate,
-            at_nanos,
-            window.last_nanos,
-            window.last_base_frames,
-            window.last_callback_frames,
-            window.prev_nanos,
-            window.prev_base_frames,
-            window.prev_callback_frames,
-            window.total_frames,
-            start_frame,
-        );
-    }
-    fallback_stream_position_frames(start_frame, window)
-}
-
-#[inline(always)]
 fn music_stream_clock_snapshot_at_nanos(
     clock: &MusicClock,
     sample_rate: u32,
@@ -53,9 +21,15 @@ fn music_stream_clock_snapshot_at_nanos(
     valid_at: Instant,
     at_nanos: u64,
     source: CallbackClockSource,
-    window: CallbackClockWindow,
+    device: DeviceClockSnapshot,
 ) -> MusicStreamClockSnapshot {
-    let stream_frames = stream_position_frames_from_window(sample_rate, start, at_nanos, window);
+    if device.line.is_none() && timing_diag_enabled() {
+        debug!(
+            "AUDIO_DIAG stream_pos_unfitted at_nanos={at_nanos} total_frames={} start_frame={start}",
+            device.total_frames,
+        );
+    }
+    let stream_frames = device.track_frames_at(start, at_nanos);
     let stream_seconds = stream_frames / f64::from(sample_rate);
     let (music_seconds, music_seconds_per_second, has_music_mapping) =
         match clock.lookup(stream_frames) {
@@ -107,7 +81,7 @@ impl MusicClock {
             };
         }
         let start = music_track_start_frame();
-        let (valid_at, at_nanos, source, window) = callback_clock_snapshot_now();
+        let (valid_at, at_nanos, source, device) = callback_clock_snapshot_now();
         music_stream_clock_snapshot_at_nanos(
             self,
             sample_rate,
@@ -115,7 +89,7 @@ impl MusicClock {
             valid_at,
             at_nanos,
             source,
-            window,
+            device,
         )
     }
 }
@@ -125,7 +99,7 @@ mod tests {
     use super::*;
     use crate::music_map::clear_music_pos_map;
     use deadlib_audio_core::{
-        CallbackInfo, MixControls, MusicBlockTiming, OutputBufferMut, RenderState,
+        CallbackInfo, DeviceClockLine, MixControls, MusicBlockTiming, OutputBufferMut, RenderState,
         activate_music_track, clear_music_stream_clock_seed, music_map_generation, music_transport,
         reset_music_stream_clock_state, seed_music_stream_clock,
     };
@@ -137,6 +111,7 @@ mod tests {
     fn snapshot_at(clock: &MusicClock, elapsed_nanos: u64) -> MusicStreamClockSnapshot {
         let start = music_track_start_frame();
         let whole_seconds = elapsed_nanos / 1_000_000_000;
+        let frame = start + whole_seconds * u64::from(SAMPLE_RATE);
         music_stream_clock_snapshot_at_nanos(
             clock,
             SAMPLE_RATE,
@@ -144,11 +119,14 @@ mod tests {
             Instant::now(),
             ANCHOR_NANOS + elapsed_nanos % 1_000_000_000,
             CallbackClockSource::Instant,
-            CallbackClockWindow {
-                last_nanos: ANCHOR_NANOS + 1,
-                last_base_frames: start + whole_seconds * u64::from(SAMPLE_RATE),
-                last_callback_frames: 256,
-                ..Default::default()
+            DeviceClockSnapshot {
+                line: Some(DeviceClockLine {
+                    frame,
+                    nanos: ANCHOR_NANOS,
+                    frames_per_ns: f64::from(SAMPLE_RATE) / 1e9,
+                }),
+                total_frames: frame + 256,
+                anchor_jitter_ns: 0.0,
             },
         )
     }

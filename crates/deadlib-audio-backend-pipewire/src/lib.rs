@@ -45,6 +45,8 @@ struct PipeWireApiRaw {
     pw_stream_connect: usize,
     pw_stream_dequeue_buffer: usize,
     pw_stream_queue_buffer: usize,
+    /// Zero when the library predates PipeWire 0.3.50.
+    pw_stream_get_time_n: usize,
 }
 
 struct PipeWireApi {
@@ -54,12 +56,15 @@ struct PipeWireApi {
 
 enum PipeWireStreamRaw {}
 
+/// `heard_in_ns` is the time from now until the buffer's first frame is heard,
+/// or `i64::MIN` when PipeWire cannot report it.
 type RenderCallback = unsafe extern "C" fn(
     data: *mut c_void,
     buffer: *mut u8,
     capacity: u32,
     sample_rate_hz: u32,
     channels: u32,
+    heard_in_ns: i64,
 ) -> u32;
 type ErrorCallback = unsafe extern "C" fn(data: *mut c_void, error: *const c_char);
 
@@ -132,6 +137,8 @@ fn load_pipewire_api() -> Result<PipeWireApi, String> {
         pw_stream_connect: unsafe { load_symbol(&library, b"pw_stream_connect\0")? },
         pw_stream_dequeue_buffer: unsafe { load_symbol(&library, b"pw_stream_dequeue_buffer\0")? },
         pw_stream_queue_buffer: unsafe { load_symbol(&library, b"pw_stream_queue_buffer\0")? },
+        pw_stream_get_time_n: unsafe { load_symbol(&library, b"pw_stream_get_time_n\0") }
+            .unwrap_or(0),
     };
     let api = PipeWireApi {
         raw,
@@ -212,7 +219,13 @@ struct CallbackState {
 }
 
 impl CallbackState {
-    fn render_into(&mut self, data: &mut [u8], sample_rate_hz: u32, channels: usize) -> usize {
+    fn render_into(
+        &mut self,
+        data: &mut [u8],
+        sample_rate_hz: u32,
+        channels: usize,
+        heard_in_ns: i64,
+    ) -> usize {
         let sample_rate_hz = sample_rate_hz.max(1);
         let channels = channels.max(1);
         let stride = channels.saturating_mul(mem::size_of::<f32>());
@@ -232,7 +245,9 @@ impl CallbackState {
         // buffer for the duration of the process callback.
         let output =
             unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), samples) };
-        let anchor_nanos = now_nanos();
+        let heard_in_ns = (heard_in_ns != i64::MIN).then_some(heard_in_ns);
+        let now = now_nanos();
+        let anchor_nanos = heard_in_ns.map_or(now, |delay| now.saturating_add_signed(delay));
         let result = self.render.render(
             OutputBufferMut::F32(output),
             CallbackInfo {
@@ -250,7 +265,7 @@ impl CallbackState {
             frames as u32,
             0,
             frames as u32,
-            period_ns,
+            heard_in_ns.map_or(period_ns, |delay| delay.max(0).unsigned_abs()),
         );
         publish_output_timing_quality(OutputTimingQuality::Trusted);
         bytes
@@ -263,6 +278,7 @@ unsafe extern "C" fn render_callback(
     capacity: u32,
     sample_rate_hz: u32,
     channels: u32,
+    heard_in_ns: i64,
 ) -> u32 {
     if data.is_null() || buffer.is_null() {
         return 0;
@@ -274,7 +290,7 @@ unsafe extern "C" fn render_callback(
     // bytes for this process callback.
     let output = unsafe { std::slice::from_raw_parts_mut(buffer, capacity as usize) };
     state
-        .render_into(output, sample_rate_hz, channels as usize)
+        .render_into(output, sample_rate_hz, channels as usize, heard_in_ns)
         .min(u32::MAX as usize) as u32
 }
 

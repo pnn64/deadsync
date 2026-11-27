@@ -161,12 +161,19 @@ pub struct AudioRenderHandle {
     published_generation: Arc<AtomicU64>,
     render_drained_generation: Arc<AtomicU64>,
     capacity_blocks: usize,
+    sample_rate_hz: u32,
 }
 
 impl AudioRenderHandle {
     #[inline(always)]
     pub(crate) const fn capacity_blocks(&self) -> usize {
         self.capacity_blocks
+    }
+
+    /// Nominal device rate the transport was sized for.
+    #[inline(always)]
+    pub(crate) const fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
     }
 
     #[inline(always)]
@@ -274,6 +281,7 @@ pub fn music_transport(
             published_generation,
             render_drained_generation,
             capacity_blocks: block_count,
+            sample_rate_hz: sample_rate_hz.max(1),
         },
     )
 }

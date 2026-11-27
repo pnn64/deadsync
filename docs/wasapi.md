@@ -52,6 +52,28 @@ application loses focus; automatic focus-based release is not implemented here.
 These are separate scheduling/lifecycle considerations, not features supplied by
 `IAudioClient3` initialization itself. The cited guides describe those recommendations.
 
+## Playback clock
+
+Each buffer event reads `IAudioClock::GetPosition`, which returns the frame the
+device is presenting and the QPC time of that report. Frames written after it
+are heard that much later, so the first frame of the new buffer is heard at
+`qpc + (frames written - position) / rate`. This includes the engine and device
+stages after the client buffer, which padding alone misses: about 5 ms with the
+128-frame shared period and 20 ms on the legacy 10 ms path on the test machine.
+The prefill written before `Start` has no playback time yet and reports none.
+The reported output delay is the same measured queue.
+
+`deadlib-audio-core::device_clock` fits one line through the last 16 s of these
+anchors, and every clock reader evaluates that line. Replaying 20 s of recorded
+events through it gave a song-clock error of 0.6 µs RMS and 1.4 µs maximum
+against the device's position line. The per-callback interpolation it replaced
+measured 241 µs RMS with spikes to 6 ms, and its constant offset differed
+between runs.
+
+`cargo test -p deadlib-audio --test output_clock -- --ignored --nocapture` plays
+silence on the default output of any platform and reports the anchor jitter,
+the estimated clock error, and the measured output delay.
+
 ## Diagnostics and verification
 
 Startup/recovery logs identify the actual initialization API, sample rate, buffer
@@ -85,6 +107,8 @@ On Windows 11 build 26100 with the available 48 kHz endpoint, native tests obser
 a 128-frame (2.667 ms) modern shared period and a 128-frame exclusive buffer. The
 forced legacy shared test reported a 480-frame (10 ms) default period. Sustained
 shared/exclusive/shared playback, advancing clocks, and prompt shutdown passed.
+`shared_clock_line_is_stable_between_callbacks` saw 1,875 refits in 5 s; the line
+moved 0.07 µs RMS (0.21 µs maximum) between callbacks.
 These results cover this endpoint, not every Windows driver or end-to-end latency.
 
 The Windows 7 x64 target can be checked with the same standard-library build used
