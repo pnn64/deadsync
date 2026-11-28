@@ -927,6 +927,68 @@ pub fn load_and_resample_wav_sfx(
     })
 }
 
+// Decode directly into the final shared allocation when the bounded length hint
+// is exact. Incorrect hints retain every sample through the collection fallback.
+fn collect_same_format_sfx(
+    output_capacity: usize,
+    mut read_packet: impl FnMut(&mut Vec<i16>) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>,
+) -> Result<Arc<[i16]>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut packet = Vec::new();
+    if output_capacity == 0 {
+        let mut samples = Vec::new();
+        while read_packet(&mut packet)? {
+            samples.extend_from_slice(&packet);
+        }
+        return Ok(Arc::from(samples));
+    }
+
+    let mut samples = Arc::<[i16]>::new_uninit_slice(output_capacity);
+    let destination = Arc::get_mut(&mut samples).expect("new sample allocation is uniquely owned");
+    let mut written = 0;
+    while read_packet(&mut packet)? {
+        if packet.len() > destination.len() - written {
+            let mut fallback = Vec::with_capacity(written.saturating_add(packet.len()));
+            // SAFETY: only this prefix has been initialized by the copies below.
+            // MaybeUninit<i16> has the same layout and alignment as i16, and the
+            // Arc stays alive until the prefix has been copied into the Vec.
+            let prefix =
+                unsafe { std::slice::from_raw_parts(destination.as_ptr().cast::<i16>(), written) };
+            fallback.extend_from_slice(prefix);
+            drop(samples);
+            fallback.extend_from_slice(&packet);
+            while read_packet(&mut packet)? {
+                fallback.extend_from_slice(&packet);
+            }
+            return Ok(Arc::from(fallback));
+        }
+        // SAFETY: the remaining-length check proves this entire destination
+        // range is writable. The separately owned packet cannot overlap it.
+        // No uninitialized element is exposed as an i16 before it is written.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                packet.as_ptr(),
+                destination.as_mut_ptr().add(written).cast::<i16>(),
+                packet.len(),
+            );
+        }
+        written += packet.len();
+    }
+    if written == output_capacity {
+        // SAFETY: every element was initialized, and EOF was observed after
+        // filling the allocation, so later packets or errors are not skipped.
+        return Ok(unsafe { samples.assume_init() });
+    }
+    // SAFETY: the same initialized-prefix invariant applies after a short EOF.
+    // The uninitialized suffix is excluded, and the Arc owns the source until
+    // Arc::from has copied that prefix into an exactly sized final allocation.
+    let prefix = unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<i16>(), written) };
+    Ok(Arc::from(prefix))
+}
+
+#[cfg(test)]
+#[path = "stream/sfx_collect_tests.rs"]
+mod sfx_collect_tests;
+
 fn resample_sfx(
     in_ch: usize,
     in_hz: u32,
@@ -939,15 +1001,14 @@ fn resample_sfx(
     let output_capacity = sfx_output_capacity(frames_total_hint, in_hz, output);
 
     if in_hz == out_hz {
+        if in_ch == out_ch {
+            return collect_same_format_sfx(output_capacity, read_packet);
+        }
         let mut pkt_buf = Vec::new();
         let mut decoded_data = Vec::with_capacity(output_capacity);
         while read_packet(&mut pkt_buf)? {
             if !pkt_buf.is_empty() {
-                if in_ch == out_ch {
-                    decoded_data.extend_from_slice(&pkt_buf);
-                } else {
-                    append_channel_mapped_i16(&pkt_buf, in_ch, out_ch, &mut decoded_data);
-                }
+                append_channel_mapped_i16(&pkt_buf, in_ch, out_ch, &mut decoded_data);
             }
         }
         return Ok(Arc::from(decoded_data));
