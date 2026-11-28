@@ -485,11 +485,84 @@ impl Scanner {
                     end += 1;
                 }
                 Some(b'[') if input.get(end + 1) != Some(&b'[') => end += 1,
-                // Carriage returns require normalization. Nested [[ is
-                // diagnosed by the resumable scanner.
+                Some(b'\r') => {
+                    return self.closed_short_bracket(input, first, end, equals, end_line, out);
+                }
+                // Longer normalized strings and nested [[ use the resumable scanner.
                 _ => return Ok(false),
             }
         }
+    }
+
+    /// A short complete literal can normalize its newlines in inline storage.
+    /// An unfinished or oversized literal restarts through the resumable scanner.
+    #[inline(never)]
+    fn closed_short_bracket(
+        &mut self,
+        input: &[u8],
+        first: usize,
+        mut position: usize,
+        equals: usize,
+        mut end_line: u32,
+        out: &mut Token,
+    ) -> Result<bool, Error> {
+        use crate::memory::text::Text;
+        if crate::memory::compilation::active() {
+            return Ok(false);
+        }
+        let mut bytes = [0; Text::INLINE_CAPACITY];
+        let prefix = &input[first..position];
+        let mut len = prefix.len();
+        let Some(initial) = bytes.get_mut(..len) else {
+            return Ok(false);
+        };
+        initial.copy_from_slice(prefix);
+        // The complete scanner has already counted the LF in an LFCR pair.
+        if prefix.last() == Some(&b'\n') {
+            position += 1;
+        }
+        while let Some(&byte) = input.get(position) {
+            if byte == b']' {
+                let delimiter = &input[position + 1..];
+                if delimiter.get(equals) == Some(&b']')
+                    && delimiter[..equals].iter().all(|&b| b == b'=')
+                {
+                    let text = Lexeme::Owned(Text::new(&bytes[..len])?);
+                    *out = Token {
+                        kind: Kind::String,
+                        line: self.line,
+                        end_line,
+                        text,
+                        ..empty(self.line)
+                    };
+                    self.pos = position + 2 + equals;
+                    self.line = end_line;
+                    return Ok(true);
+                }
+            }
+            let Some(output) = bytes.get_mut(len) else {
+                return Ok(false);
+            };
+            position += 1;
+            if equals == 0 && byte == b'[' && input.get(position) == Some(&b'[') {
+                return Ok(false);
+            }
+            if matches!(byte, b'\r' | b'\n') {
+                let Some(line) = end_line.checked_add(1) else {
+                    return Ok(false);
+                };
+                end_line = line;
+                let other = if byte == b'\n' { b'\r' } else { b'\n' };
+                if input.get(position) == Some(&other) {
+                    position += 1;
+                }
+                *output = b'\n';
+            } else {
+                *output = byte;
+            }
+            len += 1;
+        }
+        Ok(false)
     }
 
     /// Scan one common token before the next possible reader boundary.
@@ -1460,6 +1533,12 @@ fn closed_long_strings_preserve_tokens_and_borrow_unchanged_bytes() {
         (b"[[a[b]]", true),
         (b"[==[a\n\rchange]==]", false),
         (b"[==[a\r\nchange]==]", false),
+        (b"[==[x]=\r\nz]==]", false),
+        (b"[==[\r\nx\n\rz]==]", false),
+        (b"[==[x\r\n\rz]==]", false),
+        (b"[[x\r[[nested]]", false),
+        (b"[[x\r]] next", false),
+        (b"[[x\r", false),
         (b"[[a[[nested]]", false),
         (b"[=[unfinished", false),
         (b"[=wrong", false),

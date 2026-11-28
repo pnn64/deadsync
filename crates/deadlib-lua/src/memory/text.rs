@@ -20,6 +20,8 @@ impl Default for Text {
     }
 }
 impl Text {
+    pub(crate) const INLINE_CAPACITY: usize = INLINE;
+
     pub(crate) fn new(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() <= INLINE {
             let mut value = [0; INLINE];
