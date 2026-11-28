@@ -54,7 +54,13 @@ pub fn vblank_grid() -> Option<VblankGrid> {
 
 /// Phase estimates a [`VblankTracker`] keeps: estimate `n` moves `1/2^n` of
 /// the way to each stamp.
-#[cfg(any(windows, target_os = "linux", target_os = "freebsd", test))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    test
+))]
 const PHASE_ESTIMATES: usize = 7;
 
 /// Follows a display's vblank grid from the OS's stamps of some of its
@@ -77,7 +83,13 @@ const PHASE_ESTIMATES: usize = 7;
 /// Stamps a thread takes on waking for each vblank can only be late, by its
 /// wake-up time. For those the tracker also follows where the earliest
 /// stamps fall from the best estimate, and moves the phase there.
-#[cfg(any(windows, target_os = "linux", target_os = "freebsd", test))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    test
+))]
 #[derive(Clone, Copy, Debug)]
 struct VblankTracker {
     /// The run's first stamp.
@@ -99,7 +111,13 @@ struct VblankTracker {
     early_ns: Option<i64>,
 }
 
-#[cfg(any(windows, target_os = "linux", target_os = "freebsd", test))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    test
+))]
 impl VblankTracker {
     /// Stamps the misses are averaged over.
     const MISS_MEMORY: u64 = 256;
@@ -275,14 +293,26 @@ impl VblankTracker {
 
 /// The time `refreshes` take at a period of `span_ns / per` nanoseconds, to
 /// the nearest nanosecond.
-#[cfg(any(windows, target_os = "linux", target_os = "freebsd", test))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    test
+))]
 fn span(refreshes: u64, (span_ns, per): (u64, u64)) -> u64 {
     let time = div_round(u128::from(refreshes) * u128::from(span_ns), u128::from(per));
     u64::try_from(time).unwrap_or(u64::MAX)
 }
 
 /// `numerator / denominator` to the nearest integer.
-#[cfg(any(windows, target_os = "linux", target_os = "freebsd", test))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    test
+))]
 const fn div_round(numerator: u128, denominator: u128) -> u128 {
     (numerator + denominator / 2) / denominator
 }
@@ -630,7 +660,203 @@ mod platform {
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod glx;
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+/// The display driver's vblank stamps from a framebuffer's shared memory,
+/// on Intel Macs: an exact vblank count and the time of the vblank
+/// interrupt that last updated it.
+///
+/// CVDisplayLink, the usual macOS display timer, cannot stand in. On a
+/// MacBook Air with Intel HD 5000, its vblank stamps came from a software
+/// timer: 0.2-0.4 ms of jitter, 0.13 ms of drift either way over seconds,
+/// and half a refresh before the times Metal reported frames shown. The
+/// framebuffer's stamps fell 6-59 us before those times. There they update
+/// only every 301 vblanks, and the tracker carries the grid in between.
+///
+/// Apple silicon has no IOFramebuffer, so those Macs get no grid here.
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::{VblankGrid, VblankTracker};
+    use crate::host_time::mach_ticks_to_nanos;
+    use std::ffi::{c_char, c_void};
+    use std::sync::Mutex;
+
+    type MachPort = u32;
+    type KernReturn = i32;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingServices(
+            main_port: MachPort,
+            matching: *mut c_void,
+            existing: *mut MachPort,
+        ) -> KernReturn;
+        fn IOIteratorNext(iterator: MachPort) -> MachPort;
+        fn IOObjectRelease(object: MachPort) -> KernReturn;
+        fn IOServiceOpen(
+            service: MachPort,
+            owning_task: MachPort,
+            kind: u32,
+            connect: *mut MachPort,
+        ) -> KernReturn;
+        fn IOServiceClose(connect: MachPort) -> KernReturn;
+        fn IOConnectMapMemory64(
+            connect: MachPort,
+            memory_type: u32,
+            into_task: MachPort,
+            address: *mut u64,
+            size: *mut u64,
+            options: u32,
+        ) -> KernReturn;
+    }
+
+    unsafe extern "C" {
+        static mach_task_self_: MachPort;
+    }
+
+    /// `kIOFBSharedConnectType`: read-only access to the shared memory.
+    const SHARED_CONNECT: u32 = 1;
+    /// `kIOFBCursorMemory`: the `StdFBShmem_t` slice.
+    const CURSOR_MEMORY: u32 = 100;
+    const MAP_ANYWHERE: u32 = 1;
+    /// `StdFBShmem_t` offsets, the same in its version 2 and 3 layouts.
+    const VBL_TIME: usize = 64;
+    const VBL_DELTA: usize = 72;
+    const VBL_COUNT: usize = 80;
+
+    /// A framebuffer's mapped `StdFBShmem_t`, kept for the process's life.
+    struct Framebuffer {
+        shmem: *const u8,
+        vblanks: Option<VblankTracker>,
+    }
+
+    // SAFETY: the mapping is memory the kernel writes and this process only
+    // reads; any thread may read it.
+    unsafe impl Send for Framebuffer {}
+
+    impl Framebuffer {
+        /// The first framebuffer whose shared memory counts vblanks.
+        fn open() -> Option<Self> {
+            // SAFETY: the class name is NUL-terminated.
+            let matching = unsafe { IOServiceMatching(c"IOFramebuffer".as_ptr()) };
+            let mut iterator = 0;
+            // SAFETY: the matching dictionary is consumed; a null main port
+            // is the default one.
+            if matching.is_null()
+                || unsafe { IOServiceGetMatchingServices(0, matching, &mut iterator) } != 0
+            {
+                return None;
+            }
+            let mut found = None;
+            loop {
+                // SAFETY: `iterator` came from IOServiceGetMatchingServices.
+                let service = unsafe { IOIteratorNext(iterator) };
+                if service == 0 {
+                    break;
+                }
+                if found.is_none() {
+                    // SAFETY: `service` is a live IOFramebuffer.
+                    found = unsafe { Self::map(service) };
+                }
+                // SAFETY: each service from the iterator is released once.
+                unsafe { IOObjectRelease(service) };
+            }
+            // SAFETY: as above.
+            unsafe { IOObjectRelease(iterator) };
+            found
+        }
+
+        /// Maps `service`'s shared memory if it counts vblanks.
+        ///
+        /// # Safety
+        ///
+        /// `service` must be a live IOFramebuffer service.
+        unsafe fn map(service: MachPort) -> Option<Self> {
+            // SAFETY: the task's own port, set before `main` and never written.
+            let task = unsafe { mach_task_self_ };
+            let mut connect = 0;
+            // SAFETY: the caller vouches for `service`.
+            if unsafe { IOServiceOpen(service, task, SHARED_CONNECT, &mut connect) } != 0 {
+                return None;
+            }
+            let (mut address, mut size) = (0, 0);
+            // SAFETY: `connect` is open; the kernel picks the address.
+            let mapped = unsafe {
+                IOConnectMapMemory64(
+                    connect,
+                    CURSOR_MEMORY,
+                    task,
+                    &mut address,
+                    &mut size,
+                    MAP_ANYWHERE,
+                )
+            } == 0;
+            let framebuffer = Self {
+                shmem: address as *const u8,
+                vblanks: None,
+            };
+            // Only the framebuffer driving a display counts vblanks.
+            if mapped && size >= (VBL_COUNT + 8) as u64 && framebuffer.read(VBL_COUNT) != 0 {
+                return Some(framebuffer);
+            }
+            // SAFETY: `connect` is open and unused from here; closing it
+            // releases its mapping.
+            unsafe { IOServiceClose(connect) };
+            None
+        }
+
+        /// A 64-bit field of the shared memory.
+        fn read(&self, offset: usize) -> u64 {
+            // SAFETY: the mapping holds the whole `StdFBShmem_t`, whose
+            // 64-bit fields are 8-byte aligned in page-aligned memory.
+            unsafe { std::ptr::read_volatile(self.shmem.add(offset).cast::<u64>()) }
+        }
+
+        /// The latest stamped vblank's count, its host time, and the
+        /// driver's refresh period, read whole.
+        fn latest(&self) -> Option<(u64, u64, u64)> {
+            for _ in 0..4 {
+                let count = self.read(VBL_COUNT);
+                let (time, delta) = (self.read(VBL_TIME), self.read(VBL_DELTA));
+                if self.read(VBL_COUNT) == count {
+                    return (count != 0 && time != 0)
+                        .then(|| (count, mach_ticks_to_nanos(time), mach_ticks_to_nanos(delta)));
+                }
+            }
+            None
+        }
+
+        fn grid(&mut self) -> Option<VblankGrid> {
+            let (count, at_ns, period_ns) = self.latest()?;
+            // The tracker follows the count's low 32 bits, which wrap.
+            let count = count as u32;
+            match &mut self.vblanks {
+                Some(vblanks) => vblanks.observe(at_ns, Some(count), period_ns),
+                None => self.vblanks = Some(VblankTracker::new(at_ns, Some(count))),
+            }
+            self.vblanks
+                .as_ref()?
+                .grid(crate::host_time::now_nanos(), period_ns)
+        }
+    }
+
+    /// `None` until a framebuffer has been tried; then the mapped one, if any.
+    static FRAMEBUFFER: Mutex<Option<Option<Framebuffer>>> = Mutex::new(None);
+
+    pub(super) fn vblank_grid() -> Option<VblankGrid> {
+        let mut framebuffer = FRAMEBUFFER.lock().ok()?;
+        framebuffer
+            .get_or_insert_with(Framebuffer::open)
+            .as_mut()?
+            .grid()
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos"
+)))]
 mod platform {
     use super::VblankGrid;
 
@@ -997,6 +1223,30 @@ mod tests {
             at(95)
         );
         assert!(at(5).abs() < 3.0 && at(50) < 15.0, "{lateness:?}");
+    }
+
+    /// On an Intel Mac. Prints a grid snapshot every 5 ms for 40 s, to score
+    /// against Metal's presented times from a probe running alongside:
+    /// `cargo test -p deadlib-platform framebuffer_ -- --ignored --nocapture`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs an Intel Mac's display"]
+    fn framebuffer_grid_snapshots() {
+        let end = crate::host_time::now_nanos() + 40_000_000_000;
+        let mut grids = 0;
+        while crate::host_time::now_nanos() < end {
+            if let Some(grid) = super::vblank_grid() {
+                let now = crate::host_time::now_nanos();
+                println!("grid {now} {} {}", grid.vblank_ns, grid.period_ns);
+                assert!(
+                    (1_000_000..50_000_000).contains(&grid.period_ns),
+                    "{grid:?}"
+                );
+                grids += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(grids > 0, "no framebuffer counts vblanks");
     }
 
     #[cfg(windows)]
