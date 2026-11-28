@@ -73,6 +73,10 @@ const PHASE_ESTIMATES: usize = 7;
 /// stamps, and uses the best. Replayed, that matched the best fixed choice
 /// on both: 0.25 us median from DXGI's displayed times on Windows, and the
 /// kernel stamps' own scatter on Linux.
+///
+/// Stamps a thread takes on waking for each vblank can only be late, by its
+/// wake-up time. For those the tracker also follows where the earliest
+/// stamps fall from the best estimate, and moves the phase there.
 #[cfg(any(windows, target_os = "linux", target_os = "freebsd", test))]
 #[derive(Clone, Copy, Debug)]
 struct VblankTracker {
@@ -90,12 +94,18 @@ struct VblankTracker {
     phases_ns: [u64; PHASE_ESTIMATES],
     /// Each estimate's recent mean squared miss, in ns².
     misses: [u64; PHASE_ESTIMATES],
+    /// For stamps taken on waking: the 5th percentile of the best estimate's
+    /// misses, where the earliest stamps fall from it.
+    early_ns: Option<i64>,
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "freebsd", test))]
 impl VblankTracker {
     /// Stamps the misses are averaged over.
     const MISS_MEMORY: u64 = 256;
+    /// How far `early_ns` moves when a stamp lands below it; it moves a
+    /// nineteenth of that up otherwise, so one stamp in twenty lands below.
+    const EARLY_STEP_NS: i64 = 380;
     /// Stamps in a row that must disagree with the measured period before
     /// a new run starts. A stray stamp, such as a thread woken late, is set
     /// aside; a new refresh rate keeps disagreeing.
@@ -112,12 +122,25 @@ impl VblankTracker {
             disagreements: 0,
             phases_ns: [at_ns; PHASE_ESTIMATES],
             misses: [0; PHASE_ESTIMATES],
+            early_ns: None,
         }
     }
 
-    /// Starts a new run at `at_ns`.
+    /// A tracker for stamps taken on waking for each vblank.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+    const fn after_waking(at_ns: u64, count: Option<u32>) -> Self {
+        Self {
+            early_ns: Some(0),
+            ..Self::new(at_ns, count)
+        }
+    }
+
+    /// Starts a new run at `at_ns`, keeping how stamps err.
     const fn restart(&mut self, at_ns: u64, count: Option<u32>) {
-        *self = Self::new(at_ns, count);
+        *self = Self {
+            early_ns: self.early_ns,
+            ..Self::new(at_ns, count)
+        };
     }
 
     /// The estimate that has missed the least lately; ties go to the one
@@ -134,7 +157,7 @@ impl VblankTracker {
 
     /// The latest stamped vblank's time.
     fn phase_ns(&self) -> u64 {
-        self.phases_ns[self.best()]
+        self.phases_ns[self.best()].saturating_add_signed(self.early_ns.unwrap_or(0))
     }
 
     /// Takes the stamp of vblank `count`, where the OS counts them. Without
@@ -180,14 +203,26 @@ impl VblankTracker {
         match self.ratio(0) {
             Some(ratio) => {
                 let step = span(elapsed, ratio);
+                let best = self.best();
+                let mut best_miss = 0;
                 for (shift, (phase_ns, misses)) in
                     self.phases_ns.iter_mut().zip(&mut self.misses).enumerate()
                 {
                     let expected = *phase_ns + step;
                     let miss = at_ns as i64 - expected as i64;
+                    if shift == best {
+                        best_miss = miss;
+                    }
                     *phase_ns = expected.saturating_add_signed(miss / (1 << shift));
                     let squared = miss.unsigned_abs().saturating_mul(miss.unsigned_abs());
                     *misses = *misses - *misses / Self::MISS_MEMORY + squared / Self::MISS_MEMORY;
+                }
+                if let Some(early_ns) = &mut self.early_ns {
+                    *early_ns += if best_miss < *early_ns {
+                        -Self::EARLY_STEP_NS
+                    } else {
+                        Self::EARLY_STEP_NS / 19
+                    };
                 }
             }
             None => self.phases_ns = [at_ns; PHASE_ESTIMATES],
@@ -486,6 +521,7 @@ mod platform {
 /// The kernel's DRM vblank counter and timestamps, which the display driver
 /// stamps in `CLOCK_MONOTONIC`, the host clock. This works under X11 and
 /// Wayland alike, for any user with access to the display's card device.
+/// Without one, an X11 session falls back to GLX's video sync.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod platform {
     use super::{VblankGrid, VblankTracker};
@@ -584,10 +620,15 @@ mod platform {
     static PIPE: Mutex<Option<Option<Pipe>>> = Mutex::new(None);
 
     pub(super) fn vblank_grid() -> Option<VblankGrid> {
-        let mut pipe = PIPE.lock().ok()?;
-        pipe.get_or_insert_with(Pipe::open).as_mut()?.grid()
+        if let Some(pipe) = PIPE.lock().ok()?.get_or_insert_with(Pipe::open) {
+            return pipe.grid();
+        }
+        super::glx::vblank_grid()
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod glx;
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
 mod platform {
@@ -794,6 +835,38 @@ mod tests {
     }
 
     #[test]
+    fn stamps_taken_on_waking_place_the_grid_at_the_earliest_ones() {
+        // Woken threads stamp 5-35 us after the vblank, mostly 5-12 us.
+        const LATE_US: [u64; 10] = [5, 8, 13, 6, 35, 7, 10, 9, 17, 11];
+        let period = 13_328_892;
+        let line = |n: u64| 1_000_000_000 + n * period;
+        let late = |n: u64| line(n) + LATE_US[(n % 10) as usize] * 1_000;
+        let mut woken = VblankTracker::after_waking(late(0), Some(0));
+        let mut plain = VblankTracker::new(late(0), Some(0));
+        for n in 1..=3_000 {
+            woken.observe(late(n), Some(n as u32), 0);
+            plain.observe(late(n), Some(n as u32), 0);
+        }
+        let target = line(3_002);
+        let earliest = target + 5_000;
+        let at = |vblanks: VblankTracker| {
+            let grid = vblanks.grid(target - 1_000_000, 0).unwrap();
+            grid.next_vblank(target - 1_000_000)
+        };
+        assert!(
+            at(woken).abs_diff(earliest) < 2_000,
+            "{} for {earliest}",
+            at(woken)
+        );
+        // Averaging alone sits at the mean lateness, 12 us.
+        assert!(
+            at(plain).abs_diff(earliest) > 4_000,
+            "{} for {earliest}",
+            at(plain)
+        );
+    }
+
+    #[test]
     fn uncounted_stamps_are_counted_from_the_time_between() {
         // DWM rounds its period to the 100 ns tick and stamps in whole ticks,
         // sometimes skipping a refresh and sometimes going still for seconds.
@@ -884,6 +957,46 @@ mod tests {
                 period_ns: 4_000_000
             })
         );
+    }
+
+    /// On an X11 desktop whose vblanks only GLX offers, such as FreeBSD with
+    /// NVIDIA's legacy driver:
+    /// `cargo test -p deadlib-platform glx_ -- --ignored --nocapture`
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    #[ignore = "needs an X11 display with GLX_SGI_video_sync"]
+    fn glx_grid_sits_at_the_earliest_of_its_own_wakes() {
+        use super::glx::{tracker, vblank_grid};
+        // Start the waiting thread and let its tracker run in. A second
+        // waiter would be no yardstick: the driver wakes waiters in turn.
+        let settle = crate::host_time::now_nanos() + 5_000_000_000;
+        while crate::host_time::now_nanos() < settle {
+            let _ = vblank_grid();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Score each new stamp against the grid of the stamps before it.
+        let mut before = tracker().expect("an X11 display with GLX_SGI_video_sync");
+        let mut lateness = Vec::new();
+        while lateness.len() < 900 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let after = tracker().expect("vblanks");
+            if after.last_ns == before.last_ns {
+                continue;
+            }
+            let grid = before.grid(after.last_ns, 0).expect("a grid");
+            let vblank = grid.next_vblank(after.last_ns - grid.period_ns / 2);
+            lateness.push(after.last_ns as i64 - vblank as i64);
+            before = after;
+        }
+        lateness.sort_unstable();
+        let at = |part: usize| lateness[lateness.len() * part / 100] as f64 / 1e3;
+        println!(
+            "wakes after the grid's vblank, us: p5 {:.2}, p50 {:.2}, p95 {:.2}",
+            at(5),
+            at(50),
+            at(95)
+        );
+        assert!(at(5).abs() < 3.0 && at(50) < 15.0, "{lateness:?}");
     }
 
     #[cfg(windows)]
