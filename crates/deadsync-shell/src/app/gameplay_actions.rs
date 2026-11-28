@@ -30,6 +30,7 @@ impl App {
         let mut effects = gameplay_runtime::update(
             gameplay,
             delta_time,
+            self.state.shell.frame_time,
             self.state.play_input_policy.smx_input,
             &mut self.audio,
             &self.gameplay_sfx,

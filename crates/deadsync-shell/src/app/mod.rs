@@ -1416,6 +1416,7 @@ impl ScreensState {
     fn step_idle(
         &mut self,
         delta_time: f32,
+        frame_time: deadsync_gameplay::GameplayFrameTime,
         now: Instant,
         session: &SessionState,
         premium_seconds_left: Option<u32>,
@@ -1444,6 +1445,7 @@ impl ScreensState {
                     crate::gameplay_runtime::update_practice(
                         ps,
                         delta_time,
+                        frame_time,
                         audio,
                         gameplay_sfx,
                         music_clock,
@@ -4647,6 +4649,7 @@ impl App {
         debug_assert!(self.theme_effect_scratch.is_empty());
         self.state.screens.step_idle(
             dt,
+            self.state.shell.frame_time,
             now,
             &self.state.session,
             premium_seconds_left,
@@ -4756,6 +4759,16 @@ impl App {
         let total_elapsed = redraw_started
             .duration_since(self.state.shell.start_time)
             .as_secs_f32();
+        // Everything this frame draws is for the moment it reaches the screen.
+        let shell = &mut self.state.shell;
+        shell.frame_update_host_nanos = deadlib_platform::host_time::now_nanos();
+        shell.frame_vblanks = deadlib_platform::present_clock::vblank_grid();
+        shell.frame_time = deadsync_gameplay::GameplayFrameTime {
+            present_host_nanos: shell
+                .present_clock
+                .predict(shell.frame_update_host_nanos, shell.frame_vblanks),
+            uptime_seconds: deadlib_platform::uptime::since_start(redraw_started).as_secs_f64(),
+        };
 
         // Tab acceleration scales non-gameplay screen dt. Gameplay, Practice,
         // and gameplay steps under evaluation transitions stay on wall-clock
@@ -5449,6 +5462,12 @@ impl App {
                 apply_present_back_pressure,
             ) {
                 Ok(stats) => {
+                    let shell = &mut self.state.shell;
+                    shell.present_clock.observe(
+                        shell.frame_update_host_nanos,
+                        deadlib_platform::host_time::now_nanos(),
+                        shell.frame_vblanks,
+                    );
                     draw_stats = stats;
                     self.state.shell.current_frame_vpf = stats.vertices;
                     self.state.shell.last_present_stats = stats.present_stats;

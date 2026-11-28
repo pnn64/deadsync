@@ -3,6 +3,7 @@ use crate::{
     ShellInteractionState, StutterDiagRecorder, TransitionState,
 };
 use deadlib_platform::frame_pacing::{FrameIntervalState, FrameLoopMode, FrameLoopState};
+use deadlib_platform::present_clock::{PresentClock, VblankGrid};
 use deadlib_present::space::Metrics;
 use deadlib_render_core::{DrawStats, PresentModePolicy, PresentStats};
 use deadsync_assets::screenshot::ScreenshotRuntimeState;
@@ -10,6 +11,7 @@ use deadsync_config::app_config::{Config, DisplayMode};
 use deadsync_config::frame_pacing::{
     OverlayMode, StutterSampleRing, seconds_to_us_u32, stutter_severity,
 };
+use deadsync_gameplay::GameplayFrameTime;
 use deadsync_profile::PlayerSide;
 use deadsync_theme::Screen as Screen;
 use std::time::{Duration, Instant};
@@ -33,6 +35,14 @@ pub struct ShellState {
     pub last_fps: f32,
     pub last_vpf: u32,
     pub last_present_stats: PresentStats,
+    /// Predicts when each frame reaches the screen.
+    pub present_clock: PresentClock,
+    /// Host time at which this frame's update began.
+    pub frame_update_host_nanos: u64,
+    /// The vblank grid read at this frame's update.
+    pub frame_vblanks: Option<VblankGrid>,
+    /// This frame's times for gameplay: its present time and the uptime.
+    pub frame_time: GameplayFrameTime,
     pub current_frame_vpf: u32,
     pub overlay_mode: OverlayMode,
     pub stutter_samples: StutterSampleRing,
@@ -73,6 +83,10 @@ impl ShellState {
             last_fps: 0.0,
             last_vpf: 0,
             last_present_stats: PresentStats::default(),
+            present_clock: PresentClock::new(),
+            frame_update_host_nanos: 0,
+            frame_vblanks: None,
+            frame_time: GameplayFrameTime::default(),
             current_frame_vpf: 0,
             overlay_mode: OverlayMode::from_code(overlay_mode),
             stutter_samples: StutterSampleRing::new(),

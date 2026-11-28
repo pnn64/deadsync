@@ -4823,7 +4823,7 @@ return Def.ActorFrame{
                         );
                         let destination = (0..20).find_map(|_| {
                             gameplay_runtime::update(
-                                &mut host, 0.125, false, &mut audio, &sounds, &mut clock,
+                                &mut host, 0.125, GameplayFrameTime::at(deadlib_platform::host_time::now_nanos()), false, &mut audio, &sounds, &mut clock,
                                 &mut score_cursor, &mut telemetry,
                             ).into_iter().find_map(|effect| match effect {
                                 GameplayFrameEffect::Session(SongLuaGameplayEffect::Navigate(screen)) => Some(screen),
@@ -4890,7 +4890,7 @@ return Def.ActorFrame{
                         }
                         assert!(practice.session.is_playing());
                         gameplay_runtime::update_practice(
-                            &mut practice, 0.016, &mut audio, &sounds, &mut clock, &mut score_cursor, &mut effects,
+                            &mut practice, 0.016, GameplayFrameTime::at(deadlib_platform::host_time::now_nanos()), &mut audio, &sounds, &mut clock, &mut score_cursor, &mut effects,
                         );
                         assert!(practice.session.is_playing());
                         for action in [

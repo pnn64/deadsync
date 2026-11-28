@@ -574,16 +574,6 @@ pub(crate) fn snapshot(
     }
 }
 
-/// This frame's times. Until frames carry a predicted present time, a frame
-/// counts as on screen when it is updated.
-pub(crate) fn frame_time() -> GameplayFrameTime {
-    GameplayFrameTime {
-        present_host_nanos: deadlib_platform::host_time::now_nanos(),
-        uptime_seconds: deadlib_platform::uptime::since_start(std::time::Instant::now())
-            .as_secs_f64(),
-    }
-}
-
 pub(crate) fn drain_core(
     state: &mut deadsync_song_lua::playback::GameplayCoreState<
         deadsync_profile_gameplay::GameplayProfile,
@@ -689,6 +679,7 @@ pub(crate) type GameplayFrameEffects = SmallVec<[GameplayFrameEffect; MAX_UPDATE
 pub(crate) fn update<P>(
     state: &mut GameplayHost<GameplayLobbySession, P>,
     delta_time: f32,
+    frame_time: GameplayFrameTime,
     smx_input: bool,
     audio: &mut deadsync_audio_stream::AudioControl,
     sounds: &crate::gameplay_prewarm::GameplaySfx,
@@ -724,7 +715,7 @@ where
     stage.update(
         delta_time,
         snapshot(music_clock),
-        frame_time(),
+        frame_time,
         crate::navigation::song_lua_presentation_screen,
         |effect| effects.push(GameplayFrameEffect::Session(effect)),
         |game, delta| presentation.update_gameplay_visuals(game, delta),
@@ -800,6 +791,7 @@ pub(crate) fn handle_input<P: GameplayLivePresentation<GameplayCoreState>>(
 pub(crate) fn update_practice<P, Q>(
     state: &mut PracticeHost<GameplayHost<GameplayLobbySession, P>, Q>,
     delta_time: f32,
+    frame_time: GameplayFrameTime,
     audio: &mut deadsync_audio_stream::AudioControl,
     sounds: &crate::gameplay_prewarm::GameplaySfx,
     music_clock: &mut deadsync_audio_stream::MusicClock,
@@ -816,7 +808,7 @@ pub(crate) fn update_practice<P, Q>(
         &mut state.gameplay.stage.gameplay,
         delta_time,
         audio_snapshot,
-        frame_time(),
+        frame_time,
         deadlib_audio::stream::snap_music_start_sec,
         |game, event| feedback.emit(game, event),
     );

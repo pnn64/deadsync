@@ -93,7 +93,7 @@ impl App {
             stage.stage.update(
                 delta_time,
                 audio,
-                gameplay_runtime::frame_time(),
+                self.state.shell.frame_time,
                 crate::navigation::song_lua_presentation_screen,
                 |effect| {
                     complete |= matches!(

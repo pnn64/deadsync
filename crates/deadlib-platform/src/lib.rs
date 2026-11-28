@@ -14,6 +14,7 @@ pub mod logging;
 pub mod network;
 pub mod open_path;
 pub mod power;
+pub mod present_clock;
 pub mod runtime_dir;
 pub mod uptime;
 pub mod window_focus;
