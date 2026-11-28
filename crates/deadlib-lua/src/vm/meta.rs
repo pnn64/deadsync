@@ -397,12 +397,19 @@ impl Vm {
         result: usize,
     ) -> Result<(), Error> {
         if let (Value::String(left), Value::String(right)) = (left, right) {
-            let size = self
-                .string_bytes(left)
-                .unwrap_or_default()
-                .len()
-                .checked_add(self.string_bytes(right).unwrap_or_default().len())
+            let left_bytes = self.string_bytes(left).unwrap_or_default();
+            let right_bytes = self.string_bytes(right).unwrap_or_default();
+            let left_len = left_bytes.len();
+            let size = left_len
+                .checked_add(right_bytes.len())
                 .ok_or_else(|| self.memory_failure())?;
+            if size <= 24 && self.registers.memory().uses_global_allocator() {
+                let mut joined = [0; 24];
+                joined[..left_len].copy_from_slice(left_bytes);
+                joined[left_len..size].copy_from_slice(right_bytes);
+                self.registers[result] = self.try_intern(&joined[..size])?;
+                return Ok(());
+            }
             let mut bytes = self.try_take_buffer(size)?;
             bytes.extend_from_slice(self.string_bytes(left).unwrap_or_default());
             bytes.extend_from_slice(self.string_bytes(right).unwrap_or_default());
