@@ -163,9 +163,15 @@ fn thumbnail_span(index: u32, ratio: f32, source: u32) -> (u32, u32, f32) {
 
 fn sum_region(image: &RgbaImage, x: std::ops::Range<u32>, y: std::ops::Range<u32>) -> [u64; 4] {
     let mut sum = [0; 4];
+    let bytes = image.as_raw();
+    let row_stride = image.width() as usize * 4;
+    let first = x.start as usize * 4;
+    let last = x.end as usize * 4;
     for row in y {
-        for column in x.clone() {
-            for (total, value) in sum.iter_mut().zip(image.get_pixel(column, row).0) {
+        let start = row as usize * row_stride;
+        let (pixels, _) = bytes[start + first..start + last].as_chunks::<4>();
+        for &pixel in pixels {
+            for (total, value) in sum.iter_mut().zip(pixel) {
                 *total += u64::from(value);
             }
         }
@@ -231,5 +237,12 @@ mod tests {
         assert_eq!(resized.get_pixel(0, 2), Rgba([200, 25, 150, 255]));
         assert_eq!(resized.get_pixel(2, 2), Rgba([255, 35, 200, 255]));
         assert_eq!(resized.get_pixel(1, 1), Rgba([139, 20, 125, 255]));
+    }
+
+    #[test]
+    fn thumbnail_region_uses_actual_image_row_stride() {
+        let source = RgbaImage::from_fn(5, 4, |x, y| Rgba([(10 * y + x) as u8, 1, 2, 255]));
+        let resized = thumbnail_region(&source, 3, 4, 1, 1);
+        assert_eq!(resized.get_pixel(0, 0), Rgba([16, 1, 2, 255]));
     }
 }
