@@ -17,10 +17,7 @@ fn cursor_bpm_matches_original_for_every_hint_and_row_boundary() {
         let bpms: Arc<[BpmPoint]> = beats
             .iter()
             .enumerate()
-            .map(|(i, &beat)| BpmPoint {
-                beat,
-                bpm: 100.0 + i as f32,
-            })
+            .map(|(i, &beat)| BpmPoint::new(beat, 100.0 + i as f32))
             .collect();
         let timing = TimingData {
             bpms_strictly_sorted: bpms.windows(2).all(|pair| pair[0].beat < pair[1].beat),

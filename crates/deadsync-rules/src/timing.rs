@@ -39,6 +39,62 @@ fn timing_ns_add_seconds(time_ns: TimingNs, delta_seconds: f32) -> TimingNs {
     time_ns.saturating_add(timing_ns_from_seconds(delta_seconds))
 }
 
+/// Nanoseconds rounded to the nearest, saturating. NaN gives zero, as the
+/// float cast does.
+#[inline(always)]
+fn timing_ns_round(nanos: f64) -> TimingNs {
+    nanos.round().clamp((i64::MIN + 1) as f64, i64::MAX as f64) as TimingNs
+}
+
+/// `lhs - rhs` in nanoseconds, without overflowing.
+#[inline(always)]
+fn timing_ns_delta(lhs: TimingNs, rhs: TimingNs) -> f64 {
+    let magnitude = lhs.abs_diff(rhs) as f64;
+    if lhs < rhs { -magnitude } else { magnitude }
+}
+
+/// The value a simfile wrote. Charts write BPMs, stops, delays and offsets
+/// as short decimals, and the parser keeps the nearest f32. The shortest
+/// decimal that rounds to that f32 is the chart's own text, so the judgment
+/// timeline recovers it and does its arithmetic in f64. Against f32, whose
+/// error reaches 14 us by the end of a song at a BPM such as 174.999, this
+/// keeps every note within a nanosecond of the time the chart defines.
+fn authored_f64(value: f32) -> f64 {
+    use std::io::Write;
+    if !value.is_finite() {
+        return f64::from(value);
+    }
+    let mut text = [0_u8; 64];
+    let mut cursor = &mut text[..];
+    if write!(cursor, "{value}").is_err() {
+        return f64::from(value);
+    }
+    let unused = cursor.len();
+    let len = text.len() - unused;
+    std::str::from_utf8(&text[..len])
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_else(|| f64::from(value))
+}
+
+/// Seconds a chart wrote, in nanoseconds.
+#[inline(always)]
+fn authored_ns(seconds: f32) -> TimingNs {
+    timing_ns_round(authored_f64(seconds) * 1.0e9)
+}
+
+/// Nanoseconds per note row at a BPM a chart wrote.
+#[inline(always)]
+fn ns_per_row(bpm: f32) -> f64 {
+    60.0e9 / (f64::from(ROWS_PER_BEAT) * authored_f64(bpm))
+}
+
+/// The time `rows` take at `ns_per_row`, rounded once.
+#[inline(always)]
+fn rows_ns(rows: f64, ns_per_row: f64) -> TimingNs {
+    timing_ns_round(rows * ns_per_row)
+}
+
 // ------------------ Unified Timing Windows (Gameplay + Visuals) ------------------
 // All base windows are in seconds.
 pub const TIMING_WINDOW_ADD_S: f32 = 0.0015; // +1.5ms padding applied by ITG/SM
@@ -371,6 +427,9 @@ pub struct TimingData {
     // Reads never allocate, miss, evict, prune, or require synchronization.
     stops: Arc<[StopSegment]>,
     delays: Arc<[DelaySegment]>,
+    // Stop and delay durations as the chart wrote them, for judgment timing.
+    stop_ns: Arc<[TimingNs]>,
+    delay_ns: Arc<[TimingNs]>,
     warps: Arc<[WarpSegment]>,
     speeds: Arc<[SpeedSegment]>,
     scrolls: Arc<[ScrollSegment]>,
@@ -399,6 +458,8 @@ impl Default for TimingData {
             bpms: Arc::default(),
             stops: Arc::default(),
             delays: Arc::default(),
+            stop_ns: Arc::default(),
+            delay_ns: Arc::default(),
             warps: Arc::default(),
             speeds: Arc::default(),
             scrolls: Arc::default(),
@@ -420,10 +481,22 @@ impl Default for TimingData {
     }
 }
 
-#[derive(Debug, Clone, Default, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct BpmPoint {
     beat: f32,
     bpm: f32,
+    /// The judgment timeline's rate, from the BPM the chart wrote.
+    ns_per_row: f64,
+}
+
+impl BpmPoint {
+    fn new(beat: f32, bpm: f32) -> Self {
+        Self {
+            beat,
+            bpm,
+            ns_per_row: ns_per_row(bpm),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -660,7 +733,7 @@ fn bpm_points(bpms: &[(f32, f32)]) -> (Arc<[BpmPoint]>, f32) {
             if bpm.is_finite() && bpm > max_bpm {
                 max_bpm = bpm;
             }
-            BpmPoint { beat, bpm }
+            BpmPoint::new(beat, bpm)
         })
         .collect();
     if !bpms.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
@@ -712,9 +785,15 @@ impl TimingData {
         let scrolls = sorted_timing_table(&segments.scrolls, |segment| segment.beat);
         let fakes = sorted_timing_table(&segments.fakes, |segment| segment.beat);
 
+        // Judgment timing starts from the offsets the chart wrote. The float
+        // clocks keep ITGmania's f32 sum.
+        let song_offset_ns = timing_ns_round(
+            (authored_f64(song_offset_sec) + authored_f64(segments.beat0_offset_adjust)) * 1.0e9,
+        );
         let song_offset_sec = song_offset_sec + segments.beat0_offset_adjust;
-        let song_offset_ns = timing_ns_from_seconds(song_offset_sec);
         let global_offset_ns = timing_ns_from_seconds(global_offset_sec);
+        let stop_ns = stops.iter().map(|stop| authored_ns(stop.duration)).collect();
+        let delay_ns = delays.iter().map(|delay| authored_ns(delay.duration)).collect();
 
         let (bpms, max_bpm) = bpm_points(&segments.bpms);
         // Seed conversions at beat zero before timing events. A row-zero
@@ -739,6 +818,8 @@ impl TimingData {
             bpms,
             stops,
             delays,
+            stop_ns,
+            delay_ns,
             warps,
             speeds,
             scrolls,
@@ -1311,9 +1392,17 @@ impl TimingData {
 
     #[must_use]
     pub fn get_bpm_for_beat(&self, target_beat: f32) -> f32 {
+        self.bpm_point_for_beat(target_beat).bpm
+    }
+
+    fn bpm_point_for_beat(&self, target_beat: f32) -> BpmPoint {
         match self.bpms.as_ref() {
-            [] => 60.0,
-            [point] => point.bpm,
+            [] => BpmPoint {
+                beat: 0.0,
+                bpm: 60.0,
+                ns_per_row: 60.0e9 / (f64::from(ROWS_PER_BEAT) * 60.0),
+            },
+            [point] => *point,
             points => {
                 let index = match points.binary_search_by(|point| {
                     point
@@ -1324,7 +1413,7 @@ impl TimingData {
                     Ok(i) => i,
                     Err(i) => i.saturating_sub(1),
                 };
-                points[index].bpm
+                points[index]
             }
         }
     }
@@ -1333,9 +1422,9 @@ impl TimingData {
     // Quantization can put a fractional event on the other side of last_row;
     // verify the interval, and retain binary search for duplicates/NaN tables.
     #[inline]
-    fn bpm_at_start(&self, start: &GetBeatStarts) -> f32 {
+    fn bpm_point_at_start(&self, start: &GetBeatStarts) -> BpmPoint {
         if self.bpms.len() <= 1 {
-            return self.first_bpm();
+            return self.bpm_point_for_beat(0.0);
         }
         let beat = note_row_to_beat(start.last_row);
         if self.bpms_strictly_sorted {
@@ -1344,10 +1433,15 @@ impl TimingData {
                 && point.beat <= beat
                 && self.bpms.get(index + 1).is_none_or(|next| beat < next.beat)
             {
-                return point.bpm;
+                return *point;
             }
         }
-        self.get_bpm_for_beat(beat)
+        self.bpm_point_for_beat(beat)
+    }
+
+    #[inline]
+    fn bpm_at_start(&self, start: &GetBeatStarts) -> f32 {
+        self.bpm_point_at_start(start).bpm
     }
 
     #[inline(always)]
@@ -1631,8 +1725,7 @@ impl TimingData {
         let delays = &self.delays;
 
         let mut curr_segment = start.bpm_idx + start.warp_idx + start.stop_idx + start.delay_idx;
-        let mut bpm = self.bpm_at_start(start);
-        let mut bps = bpm / 60.0;
+        let mut point = self.bpm_point_at_start(start);
         while curr_segment < max_segment {
             let mut event_row = i32::MAX;
             let mut event_type = TimingEvent::NotFound;
@@ -1653,7 +1746,7 @@ impl TimingData {
             let time_to_next_event_ns = if start.is_warping {
                 0
             } else {
-                timing_ns_from_seconds(note_row_to_beat(event_row - start.last_row) / bps)
+                rows_ns(f64::from(event_row) - f64::from(start.last_row), point.ns_per_row)
             };
             let next_event_time_ns = start.last_time_ns.saturating_add(time_to_next_event_ns);
             if args.elapsed_time_ns < next_event_time_ns {
@@ -1664,8 +1757,7 @@ impl TimingData {
             match event_type {
                 TimingEvent::WarpDest => start.is_warping = false,
                 TimingEvent::Bpm => {
-                    bpm = bpms[start.bpm_idx].bpm;
-                    bps = bpm / 60.0;
+                    point = bpms[start.bpm_idx];
                     start.bpm_idx += 1;
                     curr_segment += 1;
                 }
@@ -1673,11 +1765,11 @@ impl TimingData {
                     let delay = delays[start.delay_idx];
                     let delay_end_ns = start
                         .last_time_ns
-                        .saturating_add(timing_ns_from_seconds(delay.duration));
+                        .saturating_add(self.delay_ns[start.delay_idx]);
                     if args.elapsed_time_ns < delay_end_ns {
                         args.delay_out = true;
                         args.beat = delay.beat;
-                        args.bpm_out = bpm;
+                        args.bpm_out = point.bpm;
                         start.last_row = event_row;
                         return;
                     }
@@ -1693,11 +1785,11 @@ impl TimingData {
                     let stop = stops[start.stop_idx];
                     let stop_end_ns = start
                         .last_time_ns
-                        .saturating_add(timing_ns_from_seconds(stop.duration));
+                        .saturating_add(self.stop_ns[start.stop_idx]);
                     if args.elapsed_time_ns < stop_end_ns {
                         args.freeze_out = true;
                         args.beat = stop.beat;
-                        args.bpm_out = bpm;
+                        args.bpm_out = point.bpm;
                         start.last_row = event_row;
                         return;
                     }
@@ -1724,9 +1816,9 @@ impl TimingData {
         if args.elapsed_time_ns == INVALID_TIMING_NS {
             args.elapsed_time_ns = start.last_time_ns;
         }
-        let delta_seconds = timing_ns_delta_seconds(args.elapsed_time_ns, start.last_time_ns);
-        args.beat = delta_seconds.mul_add(bps, note_row_to_beat(start.last_row));
-        args.bpm_out = bpm;
+        let rows = timing_ns_delta(args.elapsed_time_ns, start.last_time_ns) / point.ns_per_row;
+        args.beat = ((f64::from(start.last_row) + rows) / f64::from(ROWS_PER_BEAT)) as f32;
+        args.bpm_out = point.bpm;
     }
 
     fn get_elapsed_time_internal_mut(
@@ -1742,7 +1834,7 @@ impl TimingData {
         let delays = &self.delays;
 
         let mut curr_segment = start.bpm_idx + start.warp_idx + start.stop_idx + start.delay_idx;
-        let mut bps = self.bpm_at_start(start) / 60.0;
+        let mut ns_per_row = self.bpm_point_at_start(start).ns_per_row;
         let find_marker = beat < f32::MAX;
         let marker_beat = if continuous && beat.is_finite() {
             (beat * ROWS_PER_BEAT as f32).ceil() / ROWS_PER_BEAT as f32
@@ -1774,14 +1866,15 @@ impl TimingData {
                 let delta = if start.is_warping {
                     0
                 } else {
-                    timing_ns_from_seconds((beat - note_row_to_beat(start.last_row)) / bps)
+                    let rows = f64::from(beat) * f64::from(ROWS_PER_BEAT) - f64::from(start.last_row);
+                    rows_ns(rows, ns_per_row)
                 };
                 return start.last_time_ns.saturating_add(delta);
             }
             let time_to_next_event_ns = if start.is_warping {
                 0
             } else {
-                timing_ns_from_seconds(note_row_to_beat(event_row - start.last_row) / bps)
+                rows_ns(f64::from(event_row) - f64::from(start.last_row), ns_per_row)
             };
             if event_type == TimingEvent::Marker {
                 return start.last_time_ns.saturating_add(time_to_next_event_ns);
@@ -1791,21 +1884,18 @@ impl TimingData {
             match event_type {
                 TimingEvent::WarpDest => start.is_warping = false,
                 TimingEvent::Bpm => {
-                    bps = bpms[start.bpm_idx].bpm / 60.0;
+                    ns_per_row = bpms[start.bpm_idx].ns_per_row;
                     start.bpm_idx += 1;
                     curr_segment += 1;
                 }
                 TimingEvent::Stop | TimingEvent::StopDelay => {
-                    start.last_time_ns = start
-                        .last_time_ns
-                        .saturating_add(timing_ns_from_seconds(stops[start.stop_idx].duration));
+                    start.last_time_ns = start.last_time_ns.saturating_add(self.stop_ns[start.stop_idx]);
                     start.stop_idx += 1;
                     curr_segment += 1;
                 }
                 TimingEvent::Delay => {
-                    start.last_time_ns = start
-                        .last_time_ns
-                        .saturating_add(timing_ns_from_seconds(delays[start.delay_idx].duration));
+                    start.last_time_ns =
+                        start.last_time_ns.saturating_add(self.delay_ns[start.delay_idx]);
                     start.delay_idx += 1;
                     curr_segment += 1;
                 }
@@ -4881,6 +4971,82 @@ mod tests {
                 assert_eq!(original.get_time_for_beat_ns(beat),separate.get_time_for_beat_ns(beat));
                 assert_eq!(original.get_time_for_beat_exact(beat).to_bits(),separate.get_time_for_beat_exact(beat).to_bits());
             }
+        }
+    }
+    #[test]
+    fn authored_values_recover_the_decimals_charts_write() {
+        for (stored, written) in [
+            (136.364_f32, 136.364_f64),
+            (174.999, 174.999),
+            (0.235, 0.235),
+            (-0.009, -0.009),
+            (150.5, 150.5),
+            (1.0e-7, 1.0e-7),
+        ] {
+            assert_eq!(authored_f64(stored), written);
+        }
+        assert!(authored_f64(f32::NAN).is_nan());
+        assert_eq!(authored_f64(f32::NEG_INFINITY), f64::NEG_INFINITY);
+        // The recovered value always rounds back to the stored f32, so it never
+        // moves a value further than the parser's own rounding.
+        for stored in [
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            0.1,
+            1.0 / 3.0,
+            123_456.79,
+            0.0,
+            -0.0,
+        ] {
+            assert_eq!((authored_f64(stored) as f32).to_bits(), stored.to_bits(), "{stored}");
+        }
+    }
+
+    /// Note times follow the chart's own decimals to the nanosecond: its BPMs,
+    /// stops, delays and offset, not their nearest f32, through fractional
+    /// rows and hundreds of seconds. Time back to beat lands on the same row.
+    #[test]
+    fn note_times_follow_the_charts_decimals_to_the_nanosecond() {
+        let timing = TimingData::from_segments(
+            0.009,
+            0.0,
+            &TimingSegments {
+                bpms: vec![(0.0, 174.999), (64.0, 136.364)],
+                stops: vec![StopSegment {
+                    beat: 32.0,
+                    duration: 0.235,
+                }],
+                delays: vec![DelaySegment {
+                    beat: 96.0,
+                    duration: 0.117,
+                }],
+                ..TimingSegments::default()
+            },
+            &[],
+        );
+        // 60 s / (48 rows * BPM), with the BPM in thousandths as the chart wrote it.
+        let fast = 1.25e12 / 174_999.0;
+        let slow = 1.25e12 / 136_364.0;
+        let origin = timing.get_time_for_beat_ns(0.0);
+        assert_eq!(origin, 9_000_000);
+        for (beat, chart_ns) in [
+            (31.75, 1524.0 * fast),
+            // A note on a stop's row comes before the stop.
+            (32.0, 1536.0 * fast),
+            (32.0 + 1.0 / 3.0, 1552.0 * fast + 235.0e6),
+            (64.0, 3072.0 * fast + 235.0e6),
+            // A delay comes before a note on its row.
+            (96.0, 3072.0 * fast + 235.0e6 + 1536.0 * slow + 117.0e6),
+            (1000.0, 3072.0 * fast + 235.0e6 + 44_928.0 * slow + 117.0e6),
+        ] {
+            let time_ns = timing.get_time_for_beat_ns(beat);
+            let error_ns = (time_ns - origin) as f64 - chart_ns;
+            assert!(error_ns.abs() <= 2.0, "beat {beat}: {error_ns:.1} ns from the chart");
+            let row_beat = note_row_to_beat(beat_to_note_row(beat));
+            assert_eq!(timing.get_beat_for_time_ns(time_ns).to_bits(), row_beat.to_bits());
         }
     }
 }
