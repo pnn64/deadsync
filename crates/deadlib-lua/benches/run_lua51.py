@@ -100,14 +100,18 @@ def run_sample(
 def profiled_build(
     root: Path, source: Path, directory: Path, suffix: str, command: list[str],
     environment: dict[str, str], timeout: float, allocations: bool = False,
-    profile: Path | None = None,
+    profile: Path | None = None, explicit_target: bool = False,
 ) -> tuple[Path, list[str], dict]:
     rustc = environment.get("RUSTC", "rustc")
     version = subprocess.check_output([rustc, "-vV"], cwd=root, text=True)
     host = next(line.removeprefix("host: ") for line in version.splitlines() if line.startswith("host: "))
+    use_target_flag = profile is None or explicit_target
     def build(flag: str, target: Path) -> tuple[Path, list[str]]:
         env = environment.copy()
-        args = command + ["--target", host, "--target-dir", str(target)]
+        args = command.copy()
+        if use_target_flag:
+            args += ["--target", host]
+        args += ["--target-dir", str(target)]
         separator = "\x1f"
         if "CARGO_ENCODED_RUSTFLAGS" in env:
             flags = env["CARGO_ENCODED_RUSTFLAGS"]
@@ -118,7 +122,8 @@ def profiled_build(
             # Cargo joins the target tuple's flags with matching cfg flags.
             args += ["--config", f"target.{host}.rustflags={json.dumps([flag])}"]
         subprocess.run(args, cwd=root, env=env, check=True)
-        return target / host / f"release/examples/official_suite{suffix}", args
+        build_dir = target / host if use_target_flag else target
+        return build_dir / f"release/examples/official_suite{suffix}", args
 
     merged = directory / "merged.profdata"
     if profile is None:
@@ -153,7 +158,8 @@ def profiled_build(
         metadata = dict(input_profile=str(profile))
 
     binary, build_command = build(f"-Cprofile-use={merged}", directory / "optimized")
-    metadata.update(rustc=version.strip(), profile=str(merged), profile_sha256=sha256(merged))
+    metadata.update(rustc=version.strip(), profile=str(merged), profile_sha256=sha256(merged),
+                    explicit_target=host if use_target_flag else None)
     return binary, build_command, metadata
 
 
@@ -169,6 +175,8 @@ def main() -> None:
                              help="Train on the portable suite and short generated chunks with constructs.lua held out")
     pgo_options.add_argument("--pgo-profile", type=Path,
                              help="Build with an existing merged LLVM profile")
+    parser.add_argument("--pgo-profile-explicit-target", action="store_true",
+                        help="Use an explicit Cargo host target when applying a saved profile")
     parser.add_argument("--allocations", action="store_true",
                         help="Count allocator requests in a separate build without cycle timings")
     args = parser.parse_args()
@@ -176,6 +184,8 @@ def main() -> None:
         parser.error("samples and timeout must be positive; CPU must be nonnegative")
     if args.pgo_profile is not None and not args.pgo_profile.is_file():
         parser.error(f"profile file does not exist: {args.pgo_profile}")
+    if args.pgo_profile_explicit_target and args.pgo_profile is None:
+        parser.error("--pgo-profile-explicit-target requires --pgo-profile")
 
     bench = Path(__file__).resolve().parent
     root = bench.parents[2]
@@ -212,7 +222,8 @@ def main() -> None:
     if args.pgo or args.pgo_profile is not None:
         built, command, pgo = profiled_build(root, source, directory, suffix, command,
                                             environment, args.timeout, args.allocations,
-                                            args.pgo_profile.resolve() if args.pgo_profile is not None else None)
+                                            args.pgo_profile.resolve() if args.pgo_profile is not None else None,
+                                            args.pgo_profile_explicit_target)
     else:
         subprocess.run(command, cwd=root, check=True)
         built = target / f"release/examples/official_suite{suffix}"

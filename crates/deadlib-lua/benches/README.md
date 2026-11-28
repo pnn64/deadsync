@@ -54,8 +54,8 @@ training set, compiler version and profile checksum. The two builds and profile
 artifacts are stored with the other ignored benchmark output.
 [Rust profile-guided optimization](https://doc.rust-lang.org/rustc/profile-guided-optimization.html)
 
-To evaluate a profile trained on application workloads, build with the merged
-profile using the Rust toolchain that generated it:
+To evaluate a profile trained on application workloads, use the merged profile
+and the Rust toolchain that generated it.
 
 ```sh
 python crates/deadlib-lua/benches/run_lua51.py --pgo-profile path/to/merged.profdata --samples 9
@@ -64,6 +64,9 @@ python crates/deadlib-lua/benches/run_lua51.py --pgo-profile path/to/merged.prof
 The runner copies the profile into the benchmark directory and records its
 checksum. Every selected fixture runs only during measurement. Add
 `--allocations` to measure allocator requests with the same profile.
+If the profile came from a build with an explicit Cargo host target, including
+this runner's `--pgo` training mode, also pass `--pgo-profile-explicit-target`.
+Rust uses different function identifiers for native and explicit-target builds.
 
 The bootstrap uses the upstream `_U` flag for portable tests, disables the
 optional internal C test module `T`, seeds the RNG, and selects the C locale.
