@@ -1,5 +1,5 @@
 use crate::decode::allocate_components;
-use crate::transform::fdct;
+use crate::transform::{fdct_reciprocals, fdct_with_reciprocals};
 use crate::{
     CmykPolarity, CodingOptions, CoefficientImage, ColorSpace, ComponentSpec, Error, FrameHeader,
     Limits, MetadataOptions, MetadataSegment, Process, Result, encode_coefficients_with_metadata,
@@ -260,6 +260,7 @@ pub fn quantize(
     for (i, c) in components.iter_mut().enumerate() {
         c.quantization = tables[c.spec.quantization_table as usize];
         c.successive_approximation.fill(0);
+        let reciprocals = fdct_reciprocals(&c.quantization);
         for by in 0..c.blocks_high {
             for bx in 0..c.blocks_wide {
                 let mut block = [0u16; 64];
@@ -286,7 +287,7 @@ pub fn quantize(
                     }
                 }
                 c.blocks[by * c.blocks_wide + bx] =
-                    fdct(&block, &c.quantization, options.precision);
+                    fdct_with_reciprocals(&block, &c.quantization, &reciprocals, options.precision);
             }
         }
     }
