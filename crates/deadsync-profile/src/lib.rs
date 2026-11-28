@@ -53,6 +53,9 @@ use profile_ini::ProfileIni;
 #[cfg(test)]
 mod perf_tests;
 
+#[cfg(test)]
+mod ini_borrowed_tests;
+
 pub const PLAYER_SLOTS: usize = 2;
 pub const SESSION_JOINED_MASK_P1: u8 = 1 << 0;
 pub const SESSION_JOINED_MASK_P2: u8 = 1 << 1;
@@ -644,11 +647,49 @@ pub fn runtime_apply_loaded_profile_data_for_side(
     arrowcloud_get: impl FnMut(&str, &str) -> Option<String>,
     avatar_path: Option<PathBuf>,
 ) {
+    runtime_apply_loaded_profile_data_for_side_values(
+        side,
+        default_profile,
+        today,
+        profile_ini_loaded,
+        profile_section_has_any,
+        profile_get,
+        stats,
+        favorites,
+        favorited_packs,
+        favorited_series,
+        groovestats_ini_loaded,
+        groovestats_get,
+        arrowcloud_ini_loaded,
+        arrowcloud_get,
+        avatar_path,
+    );
+}
+
+fn runtime_apply_loaded_profile_data_for_side_values<S>(
+    side: PlayerSide,
+    default_profile: &Profile,
+    today: &str,
+    profile_ini_loaded: bool,
+    profile_section_has_any: impl FnMut(&str) -> bool,
+    profile_get: impl FnMut(&str, &str) -> Option<S>,
+    stats: ProfileStats,
+    favorites: HashSet<String>,
+    favorited_packs: HashSet<String>,
+    favorited_series: HashSet<String>,
+    groovestats_ini_loaded: bool,
+    groovestats_get: impl FnMut(&str, &str) -> Option<String>,
+    arrowcloud_ini_loaded: bool,
+    arrowcloud_get: impl FnMut(&str, &str) -> Option<String>,
+    avatar_path: Option<PathBuf>,
+) where
+    S: Deref<Target = str> + Into<String>,
+{
     let play_style = runtime_session_play_style();
     let mut profiles = runtime_lock_profiles();
     let profile = &mut profiles[player_side_index(side)];
     let previous_max_heart_rate = profile.max_heart_rate;
-    apply_loaded_profile_data(
+    apply_loaded_profile_data_values(
         profile,
         default_profile,
         play_style,
@@ -715,7 +756,7 @@ pub fn runtime_load_profile_data_for_side(
         avatar_path,
     } = load_profile_sidecars_dir(profile_dir, default_profile);
 
-    runtime_apply_loaded_profile_data_for_side(
+    runtime_apply_loaded_profile_data_for_side_values(
         side,
         default_profile,
         today,
@@ -725,7 +766,11 @@ pub fn runtime_load_profile_data_for_side(
                 .as_ref()
                 .is_some_and(|ini| ini.section_has_any(section))
         },
-        |section, key| profile_ini.as_ref().and_then(|ini| ini.get(section, key)),
+        |section, key| {
+            profile_ini
+                .as_ref()
+                .and_then(|ini| ini.get_borrowed(section, key))
+        },
         stats,
         favorites,
         favorited_packs,
@@ -3282,8 +3327,44 @@ pub fn apply_loaded_profile_data(
     play_style: PlayStyle,
     today: &str,
     profile_ini_loaded: bool,
+    profile_section_has_any: impl FnMut(&str) -> bool,
+    profile_get: impl FnMut(&str, &str) -> Option<String>,
+    stats: ProfileStats,
+    favorites: HashSet<String>,
+    favorited_packs: HashSet<String>,
+    favorited_series: HashSet<String>,
+    groovestats_ini_loaded: bool,
+    groovestats_get: impl FnMut(&str, &str) -> Option<String>,
+    arrowcloud_ini_loaded: bool,
+    arrowcloud_get: impl FnMut(&str, &str) -> Option<String>,
+) {
+    apply_loaded_profile_data_values(
+        profile,
+        default_profile,
+        play_style,
+        today,
+        profile_ini_loaded,
+        profile_section_has_any,
+        profile_get,
+        stats,
+        favorites,
+        favorited_packs,
+        favorited_series,
+        groovestats_ini_loaded,
+        groovestats_get,
+        arrowcloud_ini_loaded,
+        arrowcloud_get,
+    );
+}
+
+fn apply_loaded_profile_data_values<S>(
+    profile: &mut Profile,
+    default_profile: &Profile,
+    play_style: PlayStyle,
+    today: &str,
+    profile_ini_loaded: bool,
     mut profile_section_has_any: impl FnMut(&str) -> bool,
-    mut profile_get: impl FnMut(&str, &str) -> Option<String>,
+    mut profile_get: impl FnMut(&str, &str) -> Option<S>,
     stats: ProfileStats,
     favorites: HashSet<String>,
     favorited_packs: HashSet<String>,
@@ -3292,9 +3373,12 @@ pub fn apply_loaded_profile_data(
     mut groovestats_get: impl FnMut(&str, &str) -> Option<String>,
     arrowcloud_ini_loaded: bool,
     mut arrowcloud_get: impl FnMut(&str, &str) -> Option<String>,
-) {
+) where
+    S: Deref<Target = str> + Into<String>,
+{
     if profile_ini_loaded {
         profile.display_name = profile_get("userprofile", "DisplayName")
+            .map(Into::into)
             .unwrap_or_else(|| default_profile.display_name.clone());
         profile.player_initials = profile_get("userprofile", "PlayerInitials")
             .map(|initials| sanitize_player_initials(&initials))
@@ -3314,7 +3398,7 @@ pub fn apply_loaded_profile_data(
             .unwrap_or(default_profile.max_heart_rate);
 
         let mut load_player_options = |section: &str, default: &PlayerOptionsData| {
-            load_player_options_section(
+            load_player_options_section_values(
                 profile_section_has_any(section),
                 |key| profile_get(section, key),
                 default,
@@ -3345,7 +3429,7 @@ pub fn apply_loaded_profile_data(
         let mut load_last_played = |section: &str, default: &LastPlayed| {
             load_last_played_section(
                 profile_section_has_any(section),
-                |key| profile_get(section, key),
+                |key| profile_get(section, key).map(Into::into),
                 default,
             )
         };
@@ -3360,7 +3444,7 @@ pub fn apply_loaded_profile_data(
 
         let mut load_last_played_course = |section: &str| {
             load_last_played_course_section(profile_section_has_any(section), |key| {
-                profile_get(section, key)
+                profile_get(section, key).map(Into::into)
             })
         };
         profile.last_played_course_singles = load_last_played_course("LastPlayedCourseSingles")
@@ -3383,12 +3467,12 @@ pub fn apply_loaded_profile_data(
             .and_then(|s| s.parse::<u8>().ok())
             .map_or(default_profile.ignore_step_count_calories, |v| v != 0);
 
-        let saved_day = profile_get("Stats", "CaloriesBurnedDate").unwrap_or_default();
+        let saved_day = profile_get("Stats", "CaloriesBurnedDate");
         let saved_cals = profile_get("Stats", "CaloriesBurnedToday")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(default_profile.calories_burned_today);
-        if saved_day.trim() == today {
+        if saved_day.as_deref().unwrap_or_default().trim() == today {
             profile.calories_burned_day = today.to_string();
             profile.calories_burned_today = saved_cals;
         } else {
@@ -7848,21 +7932,21 @@ pub fn machine_player_defaults_from_ini(
     base_common: &PlayerOptionsData,
 ) -> MachinePlayerDefaults {
     let ini = ProfileIni::parse(content);
-    let common = load_player_options_section(
+    let common = load_player_options_section_values(
         ini.section_has_any(COMMON_PLAYER_OPTIONS_SECTION),
-        |key| ini.get(COMMON_PLAYER_OPTIONS_SECTION, key),
+        |key| ini.get_borrowed(COMMON_PLAYER_OPTIONS_SECTION, key),
         base_common,
     )
     .unwrap_or_else(|| base_common.clone());
-    let guest = load_player_options_section(
+    let guest = load_player_options_section_values(
         ini.section_has_any(GUEST_PLAYER_OPTIONS_SECTION),
-        |key| ini.get(GUEST_PLAYER_OPTIONS_SECTION, key),
+        |key| ini.get_borrowed(GUEST_PLAYER_OPTIONS_SECTION, key),
         &common,
     )
     .unwrap_or_else(|| common.clone());
-    let new_profile = load_player_options_section(
+    let new_profile = load_player_options_section_values(
         ini.section_has_any(NEW_PROFILE_PLAYER_OPTIONS_SECTION),
-        |key| ini.get(NEW_PROFILE_PLAYER_OPTIONS_SECTION, key),
+        |key| ini.get_borrowed(NEW_PROFILE_PLAYER_OPTIONS_SECTION, key),
         &common,
     )
     .unwrap_or_else(|| common.clone());
@@ -7959,18 +8043,27 @@ pub fn upsert_ini_section_value(
 }
 
 #[inline(always)]
-fn load_u8_bool<F>(get: &mut F, key: &str, default: bool) -> bool
+fn load_u8_bool<F, S>(get: &mut F, key: &str, default: bool) -> bool
 where
-    F: FnMut(&str) -> Option<String>,
+    F: FnMut(&str) -> Option<S>,
+    S: Deref<Target = str>,
 {
     get(key)
         .and_then(|s| s.parse::<u8>().ok())
         .map_or(default, |v| v != 0)
 }
 
-pub fn load_visual_player_options<F>(options: &mut PlayerOptionsData, mut get: F)
+pub fn load_visual_player_options<F>(options: &mut PlayerOptionsData, get: F)
 where
     F: FnMut(&str) -> Option<String>,
+{
+    load_visual_player_options_values(options, get);
+}
+
+fn load_visual_player_options_values<F, S>(options: &mut PlayerOptionsData, mut get: F)
+where
+    F: FnMut(&str) -> Option<S>,
+    S: Deref<Target = str>,
 {
     options.background_filter = get("BackgroundFilter")
         .and_then(|s| BackgroundFilter::from_str(&s).ok())
@@ -8073,9 +8166,17 @@ where
         .unwrap_or(options.global_offset_shift_ms);
 }
 
-pub fn load_timing_feedback_options<F>(options: &mut PlayerOptionsData, mut get: F)
+pub fn load_timing_feedback_options<F>(options: &mut PlayerOptionsData, get: F)
 where
     F: FnMut(&str) -> Option<String>,
+{
+    load_timing_feedback_options_values(options, get);
+}
+
+fn load_timing_feedback_options_values<F, S>(options: &mut PlayerOptionsData, mut get: F)
+where
+    F: FnMut(&str) -> Option<S>,
+    S: Deref<Target = str>,
 {
     options.show_fa_plus_window =
         load_u8_bool(&mut get, "ShowFaPlusWindow", options.show_fa_plus_window);
@@ -8192,9 +8293,17 @@ where
     }
 }
 
-pub fn load_error_bar_options<F>(options: &mut PlayerOptionsData, mut get: F)
+pub fn load_error_bar_options<F>(options: &mut PlayerOptionsData, get: F)
 where
     F: FnMut(&str) -> Option<String>,
+{
+    load_error_bar_options_values(options, get);
+}
+
+fn load_error_bar_options_values<F, S>(options: &mut PlayerOptionsData, mut get: F)
+where
+    F: FnMut(&str) -> Option<S>,
+    S: Deref<Target = str>,
 {
     options.error_bar = get("ErrorBar")
         .and_then(|s| ErrorBarStyle::from_str(&s).ok())
@@ -8316,20 +8425,34 @@ where
 
 pub fn load_player_options_section<F>(
     has_any: bool,
-    mut get: F,
+    get: F,
     default: &PlayerOptionsData,
 ) -> Option<PlayerOptionsData>
 where
     F: FnMut(&str) -> Option<String>,
+{
+    load_player_options_section_values(has_any, get, default)
+}
+
+// Parsed INI values already borrow the file text. Keep scalar lookups borrowed;
+// Into<String> still moves retained strings supplied by the public owned API.
+fn load_player_options_section_values<F, S>(
+    has_any: bool,
+    mut get: F,
+    default: &PlayerOptionsData,
+) -> Option<PlayerOptionsData>
+where
+    F: FnMut(&str) -> Option<S>,
+    S: Deref<Target = str> + Into<String>,
 {
     if !has_any {
         return None;
     }
 
     let mut options = default.clone();
-    load_visual_player_options(&mut options, &mut get);
-    load_timing_feedback_options(&mut options, &mut get);
-    load_error_bar_options(&mut options, &mut get);
+    load_visual_player_options_values(&mut options, &mut get);
+    load_timing_feedback_options_values(&mut options, &mut get);
+    load_error_bar_options_values(&mut options, &mut get);
     if let Some(step_statistics) =
         get("StepStatistics").and_then(|s| StepStatisticsMask::from_str(&s).ok())
     {
@@ -8473,10 +8596,10 @@ where
         options.smx_pad_input_display,
     );
     if let Some(pack) = get("SmxBgPack") {
-        options.smx_bg_pack = (!pack.is_empty()).then_some(pack);
+        options.smx_bg_pack = (!pack.is_empty()).then_some(pack.into());
     }
     if let Some(pack) = get("SmxJudgePack") {
-        options.smx_judge_pack = (!pack.is_empty()).then_some(pack);
+        options.smx_judge_pack = (!pack.is_empty()).then_some(pack.into());
     }
     options.mini_indicator = get("MiniIndicator")
         .and_then(|s| MiniIndicator::from_str(&s).ok())

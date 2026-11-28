@@ -13,10 +13,14 @@ impl<'a> ProfileIni<'a> {
     }
 
     pub(super) fn get(&self, section: &str, key: &str) -> Option<String> {
+        self.get_borrowed(section, key).map(str::to_owned)
+    }
+
+    pub(super) fn get_borrowed(&self, section: &str, key: &str) -> Option<&'a str> {
         self.sections
             .get(section)
             .and_then(|properties| properties.get(key))
-            .map(|value| (*value).to_owned())
+            .copied()
     }
 
     pub(super) fn section_has_any(&self, section: &str) -> bool {
