@@ -100,15 +100,11 @@ def run_sample(
 def profiled_build(
     root: Path, source: Path, directory: Path, suffix: str, command: list[str],
     environment: dict[str, str], timeout: float, allocations: bool = False,
+    profile: Path | None = None,
 ) -> tuple[Path, list[str], dict]:
     rustc = environment.get("RUSTC", "rustc")
     version = subprocess.check_output([rustc, "-vV"], cwd=root, text=True)
     host = next(line.removeprefix("host: ") for line in version.splitlines() if line.startswith("host: "))
-    libdir = subprocess.check_output([rustc, "--print", "target-libdir"], cwd=root, text=True)
-    profdata = Path(libdir.strip()).parent / "bin" / f"llvm-profdata{suffix}"
-    if not profdata.is_file():
-        raise SystemExit("llvm-profdata is missing from this Rust toolchain. Install llvm-tools-preview.")
-
     def build(flag: str, target: Path) -> tuple[Path, list[str]]:
         env = environment.copy()
         args = command + ["--target", host, "--target-dir", str(target)]
@@ -124,32 +120,41 @@ def profiled_build(
         subprocess.run(args, cwd=root, env=env, check=True)
         return target / host / f"release/examples/official_suite{suffix}", args
 
-    raw = directory / "profiles"
-    raw.mkdir()
-    instrumented, instrument_command = build(f"-Cprofile-generate={raw}", directory / "generate")
-    training_env = dict(environment, LLVM_PROFILE_FILE=str(raw / "fixture-%p-%m.profraw"))
-    training_files = [*PGO_TRAINING, PGO_DYNAMIC]
-    jobs = [(name, trial) for trial in range(PGO_ITERATIONS) for name in training_files]
-    random.Random(51051).shuffle(jobs)
-    for name, trial in jobs:
-        training_source = source.parent / "pgo" if name == PGO_DYNAMIC else source
-        row = run_sample(instrumented, training_source, directory / "training", name, trial,
-                         training_env, timeout, allocations=allocations)
-        if row["status"] != "pass":
-            raise SystemExit(f"PGO training failed on {name} (sample {trial})\n{row['stderr']}")
-        if name == PGO_DYNAMIC and row["stdout"].splitlines() != ["compiled 8192 independent chunks"]:
-            raise SystemExit(f"PGO training produced unexpected output on {name} (sample {trial})")
-    profiles = sorted(raw.glob("fixture-*.profraw"))
-    if len(profiles) != len(jobs):
-        raise SystemExit(f"PGO expected {len(jobs)} fixture profiles, found {len(profiles)}")
     merged = directory / "merged.profdata"
-    subprocess.run([str(profdata), "merge", "-o", str(merged), *map(str, profiles)],
-                   cwd=root, check=True)
+    if profile is None:
+        libdir = subprocess.check_output([rustc, "--print", "target-libdir"], cwd=root, text=True)
+        profdata = Path(libdir.strip()).parent / "bin" / f"llvm-profdata{suffix}"
+        if not profdata.is_file():
+            raise SystemExit("llvm-profdata is missing from this Rust toolchain. Install llvm-tools-preview.")
+        raw = directory / "profiles"
+        raw.mkdir()
+        instrumented, instrument_command = build(f"-Cprofile-generate={raw}", directory / "generate")
+        training_env = dict(environment, LLVM_PROFILE_FILE=str(raw / "fixture-%p-%m.profraw"))
+        training_files = [*PGO_TRAINING, PGO_DYNAMIC]
+        jobs = [(name, trial) for trial in range(PGO_ITERATIONS) for name in training_files]
+        random.Random(51051).shuffle(jobs)
+        for name, trial in jobs:
+            training_source = source.parent / "pgo" if name == PGO_DYNAMIC else source
+            row = run_sample(instrumented, training_source, directory / "training", name, trial,
+                             training_env, timeout, allocations=allocations)
+            if row["status"] != "pass":
+                raise SystemExit(f"PGO training failed on {name} (sample {trial})\n{row['stderr']}")
+            if name == PGO_DYNAMIC and row["stdout"].splitlines() != ["compiled 8192 independent chunks"]:
+                raise SystemExit(f"PGO training produced unexpected output on {name} (sample {trial})")
+        profiles = sorted(raw.glob("fixture-*.profraw"))
+        if len(profiles) != len(jobs):
+            raise SystemExit(f"PGO expected {len(jobs)} fixture profiles, found {len(profiles)}")
+        subprocess.run([str(profdata), "merge", "-o", str(merged), *map(str, profiles)],
+                       cwd=root, check=True)
+        metadata = dict(training_files=training_files, training_samples=PGO_ITERATIONS,
+                        instrument_command=instrument_command)
+    else:
+        shutil.copyfile(profile, merged)
+        metadata = dict(input_profile=str(profile))
+
     binary, build_command = build(f"-Cprofile-use={merged}", directory / "optimized")
-    return binary, build_command, dict(
-        training_files=training_files, training_samples=PGO_ITERATIONS, rustc=version.strip(),
-        instrument_command=instrument_command, profile=str(merged), profile_sha256=sha256(merged),
-    )
+    metadata.update(rustc=version.strip(), profile=str(merged), profile_sha256=sha256(merged))
+    return binary, build_command, metadata
 
 
 def main() -> None:
@@ -159,13 +164,18 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--cpu", type=int, help="Pin benchmark children to one logical processor")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--pgo", action="store_true",
-                        help="Train on the portable suite and short generated chunks with constructs.lua held out")
+    pgo_options = parser.add_mutually_exclusive_group()
+    pgo_options.add_argument("--pgo", action="store_true",
+                             help="Train on the portable suite and short generated chunks with constructs.lua held out")
+    pgo_options.add_argument("--pgo-profile", type=Path,
+                             help="Build with an existing merged LLVM profile")
     parser.add_argument("--allocations", action="store_true",
                         help="Count allocator requests in a separate build without cycle timings")
     args = parser.parse_args()
     if args.samples < 1 or args.timeout <= 0 or (args.cpu is not None and args.cpu < 0):
         parser.error("samples and timeout must be positive; CPU must be nonnegative")
+    if args.pgo_profile is not None and not args.pgo_profile.is_file():
+        parser.error(f"profile file does not exist: {args.pgo_profile}")
 
     bench = Path(__file__).resolve().parent
     root = bench.parents[2]
@@ -199,9 +209,10 @@ def main() -> None:
     environment = {k: v for k, v in os.environ.items()
                    if not k.upper().startswith(("LUA_", "LUAJIT_", "LUNA_", "COMPARISON_SETUP"))}
     pgo = None
-    if args.pgo:
+    if args.pgo or args.pgo_profile is not None:
         built, command, pgo = profiled_build(root, source, directory, suffix, command,
-                                            environment, args.timeout, args.allocations)
+                                            environment, args.timeout, args.allocations,
+                                            args.pgo_profile.resolve() if args.pgo_profile is not None else None)
     else:
         subprocess.run(command, cwd=root, check=True)
         built = target / f"release/examples/official_suite{suffix}"
