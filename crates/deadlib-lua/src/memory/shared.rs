@@ -224,3 +224,79 @@ impl<T: ?Sized + Send + Sync + 'static, const SUFFIX: bool> Drop for Shared<T, S
         drop(allocation);
     }
 }
+
+/// A shared owner for its original, sized value. The address is recovered
+/// from the allocation header instead of occupying a second pointer.
+pub(crate) struct SharedOriginal<T: Send + Sync + 'static> {
+    header: NonNull<Header>,
+    marker: std::marker::PhantomData<Shared<T>>,
+}
+
+// SAFETY: this owns a Shared reference to an original Send and Sync value.
+unsafe impl<T: Send + Sync + 'static> Send for SharedOriginal<T> {}
+unsafe impl<T: Send + Sync + 'static> Sync for SharedOriginal<T> {}
+
+impl<T: Send + Sync + 'static> SharedOriginal<T> {
+    pub(crate) fn try_new_in(value: T, memory: Memory) -> Result<Self, Error> {
+        let shared = std::mem::ManuallyDrop::new(Shared::try_new_in(value, memory)?);
+        Ok(Self {
+            header: shared.header,
+            marker: std::marker::PhantomData,
+        })
+    }
+
+    fn pointer(&self) -> NonNull<T> {
+        // SAFETY: this reference owns the header and its original T. Neither
+        // can move while any SharedOriginal handle is alive.
+        unsafe {
+            let offset = self.header.as_ref().offset;
+            self.header.cast::<u8>().add(offset).cast()
+        }
+    }
+
+    fn borrowed_shared(&self) -> std::mem::ManuallyDrop<Shared<T>> {
+        std::mem::ManuallyDrop::new(Shared {
+            header: self.header,
+            value: self.pointer(),
+        })
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.borrowed_shared().heap_bytes()
+    }
+
+    pub(crate) fn is_sole_owner(&self) -> bool {
+        self.borrowed_shared().is_sole_owner()
+    }
+}
+
+impl<T: Send + Sync + 'static> Clone for SharedOriginal<T> {
+    fn clone(&self) -> Self {
+        let shared = std::mem::ManuallyDrop::new(Shared::clone(&self.borrowed_shared()));
+        Self {
+            header: shared.header,
+            marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<T: Send + Sync + 'static> Deref for SharedOriginal<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: this reference owns a count on the initialized T.
+        unsafe { self.pointer().as_ref() }
+    }
+}
+
+impl<T: Send + Sync + 'static> Drop for SharedOriginal<T> {
+    fn drop(&mut self) {
+        drop(std::mem::ManuallyDrop::into_inner(self.borrowed_shared()));
+    }
+}
+
+impl<T: Send + Sync + 'static> std::fmt::Debug for SharedOriginal<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.borrowed_shared(), formatter)
+    }
+}
