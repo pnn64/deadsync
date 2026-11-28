@@ -5,7 +5,13 @@ pub type PerfFlag = ([u8; 4], u8, u8);
 
 fn perf_flag_value((bytes, len, offset): &PerfFlag) -> u64 {
     let mut bits = Bits::new(&bytes[..usize::from(*len)]);
-    bits.position = usize::from(*offset);
+    if *len == 0 {
+        // Preserve the recorded cursor even for an exhausted input. Older
+        // readers cannot skip beyond EOF, and a new reader has zero lookahead.
+        bits.position = usize::from(*offset);
+    } else {
+        bits.skip(*offset).unwrap();
+    }
     let status = match bits.flag() {
         Ok(false) => 0,
         Ok(true) => 1,
