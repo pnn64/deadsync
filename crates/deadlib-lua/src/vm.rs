@@ -44,6 +44,7 @@ mod userdata;
 use crate::arena::{Arena, index as slot_index};
 use crate::memory::{
     Buffer, Memory, Shared,
+    capture_pool::{CapturePool, Captures},
     short_strings::{ShortString, ShortStrings},
 };
 pub use gc::{GcOperation, HeapStats, Root};
@@ -530,7 +531,7 @@ impl LoadedProgram {
 struct Closure {
     program: usize,
     prototype: usize,
-    upvalues: Buffer<u32>,
+    upvalues: Captures,
     env: TableId,
 }
 
@@ -684,6 +685,7 @@ pub struct Vm {
     registers: Buffer<Value>,
     programs: Arena<LoadedProgram>,
     functions: Arena<Closure>,
+    capture_pool: CapturePool,
     // Heap payload of tables, userdata, closures, and program objects.
     object_payload_bytes: usize,
     upvalues: Arena<Cell>,
@@ -826,6 +828,7 @@ impl Vm {
             registers: Buffer::new_in(memory.clone()),
             programs: Arena::new_in(memory.clone()),
             functions: Arena::identified_in(memory.clone()),
+            capture_pool: CapturePool::new(memory.clone()),
             object_payload_bytes: 0,
             upvalues: Arena::new_in(memory.clone()),
             open_upvalues: Buffer::new_in(memory.clone()),
@@ -1616,20 +1619,27 @@ impl Vm {
     }
 
     fn insert_closure(&mut self, closure: Closure) -> FunctionId {
-        let bytes = closure.upvalues.len() * size_of::<u32>();
-        self.functions
-            .note_alloc(closure.upvalues.capacity() * size_of::<u32>());
+        let bytes = closure.upvalues.heap_bytes();
+        self.functions.note_alloc(bytes);
         let id = FunctionId(self.functions.insert(closure));
         self.object_payload_bytes += bytes;
         id
     }
 
-    fn entry_upvalues(&mut self, program: &Program) -> Result<Buffer<u32>, Error> {
+    #[inline(never)]
+    fn take_captures(&mut self, count: usize) -> Result<Captures, Error> {
+        let before = self.capture_pool.heap_bytes();
+        let captures = self.capture_pool.take(count);
+        self.functions
+            .note_alloc(self.capture_pool.heap_bytes() - before);
+        captures.map_err(|_| self.memory_failure())
+    }
+
+    fn entry_upvalues(&mut self, program: &Program) -> Result<Captures, Error> {
         let count = program.data.prototypes[program.data.entry as usize]
             .upvalues
             .len();
-        let mut upvalues = Buffer::new_in(self.functions.memory().clone());
-        upvalues.try_reserve_exact(count)?;
+        let mut upvalues = self.take_captures(count)?;
         self.upvalues.try_reserve(count)?;
         self.reserve_gc_new_values(count + 1)?;
         for _ in 0..count {
@@ -2605,10 +2615,7 @@ impl Vm {
                         let len = self.programs[program_index].data.prototypes[target]
                             .upvalues
                             .len();
-                        let mut upvalues = Buffer::new_in(self.functions.memory().clone());
-                        upvalues
-                            .try_reserve_exact(len)
-                            .map_err(|_| self.memory_failure())?;
+                        let mut upvalues = self.take_captures(len)?;
                         self.functions
                             .try_reserve(1)
                             .map_err(|_| self.memory_failure())?;

@@ -811,7 +811,7 @@ impl Vm {
             + self.substitutions.capacity() * std::mem::size_of::<strings::Substitution>()
             + jobs_bytes(&self.substitutions)
             + self.sorts.capacity() * std::mem::size_of::<tables::Sort>();
-        control += loads::storage_bytes(&self.loads);
+        control += loads::storage_bytes(&self.loads) + self.capture_pool.heap_bytes();
         control += self.tracebacks.capacity() * std::mem::size_of::<traces::Traceback>();
         control += self.native_bodies.capacity() * std::mem::size_of::<host::Body>();
         control += self.api_calls.capacity() * std::mem::size_of::<host::ApiCall>();
@@ -2162,7 +2162,7 @@ impl Vm {
                     let bytes = &mut self.object_payload_bytes;
                     self.functions
                         .sweep_with(&mut cursor, budget, |functions, index| {
-                            *bytes -= functions[index].upvalues.len() * size_of::<u32>();
+                            *bytes -= functions[index].upvalues.heap_bytes();
                         })
                 }
                 2 => self.upvalues.sweep_some(&mut cursor, budget),
@@ -2243,6 +2243,7 @@ impl Vm {
             return;
         }
         self.strings.rebuild();
+        self.capture_pool.sweep();
         self.patterns
             .retain(|(id, _), _| self.strings.bytes.contains(id.0));
         for (envs, marked) in self.builtin_envs.chunks_mut(64).zip(self.gc.natives) {

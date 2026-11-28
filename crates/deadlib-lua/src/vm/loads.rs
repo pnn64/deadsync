@@ -264,7 +264,7 @@ impl Vm {
             let function = self.insert_closure(Closure {
                 program,
                 prototype,
-                upvalues: Buffer::new_in(self.functions.memory().clone()),
+                upvalues: Captures::empty(),
                 env: self.globals,
             });
             self.gc_new_value(Value::Function(function));
