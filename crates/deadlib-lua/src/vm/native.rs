@@ -1330,33 +1330,48 @@ impl std::fmt::Write for NumberText {
     }
 }
 
-fn short_decimal(n: f64) -> Option<(u64, usize)> {
+/// Round numbers in the fixed-notation range to fourteen decimal digits.
+fn rounded_fixed_decimal(n: f64) -> Option<(u64, usize)> {
     let magnitude = n.abs();
-    if magnitude < 0.0001 {
+    const LIMIT: u64 = 100_000_000_000_000;
+    if !(0.0001..LIMIT as f64).contains(&magnitude) {
         return None;
     }
-    // Below 1e14 the product's rounding error is smaller than half a unit
-    // at fourteen significant digits. An integral product therefore identifies
-    // the same short decimal as the general conversion, including 0.29-like
-    // inputs that require trimming an extra trailing zero after multiplication.
-    for (factor, width) in [
-        (10u64, 1usize),
-        (100, 2),
-        (1000, 3),
-        (10000, 4),
-        (100000, 5),
-        (1000000, 6),
-    ] {
-        let value = magnitude * factor as f64;
-        if value >= 100_000_000_000_000.0 {
-            break;
+    const DECADES: [f64; 19] = [
+        1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+        1e13, 1e14,
+    ];
+    const POWERS_OF_FIVE: [u64; 18] = {
+        let mut powers = [1; 18];
+        let mut i = 1;
+        while i < powers.len() {
+            powers[i] = 5 * powers[i - 1];
+            i += 1;
         }
-        let integer = value as u64;
-        if value == integer as f64 {
-            return Some((integer, width));
-        }
+        powers
+    };
+    let bits = magnitude.to_bits();
+    let binary_exponent = (bits >> 52) as i32 - 1023;
+    // 1233/4096 approximates log10(2). Over this exponent range the
+    // estimate is exact for powers of two; one comparison handles the
+    // rest of the binade.
+    let estimate = (binary_exponent * 1233) >> 12;
+    let decimal_exponent = estimate + i32::from(magnitude >= DECADES[(estimate + 5) as usize]);
+    let places = (13 - decimal_exponent) as usize;
+
+    // Multiply the binary significand by 10^places without floating-point
+    // error. Its power of two becomes a right shift, leaving the exact bits
+    // needed for rounding. Halfway results round to an even integer.
+    let significand = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    let scaled = u128::from(significand) * u128::from(POWERS_OF_FIVE[places]);
+    let shift = 52 - binary_exponent - places as i32;
+    let parity = (scaled >> shift) & 1;
+    let adjustment = ((1u128 << (shift - 1)) - 1) + parity;
+    let rounded = ((scaled + adjustment) >> shift) as u64;
+    if places == 0 && rounded == LIMIT {
+        return None;
     }
-    None
+    Some((rounded, places))
 }
 
 pub(super) fn number_text(n: f64) -> NumberText {
@@ -1379,8 +1394,8 @@ pub(super) fn number_text(n: f64) -> NumberText {
     } else if let Some(text) = NumberText::short_integer(n) {
         // Integers with at most fourteen digits need no decimal rounding.
         return text;
-    } else if let Some((scaled, width)) = short_decimal(n) {
-        output.fractional(scaled, width, n.is_sign_negative());
+    } else if let Some((rounded, places)) = rounded_fixed_decimal(n) {
+        output.fractional(rounded, places, n.is_sign_negative());
     } else {
         let mut scientific = NumberText::new();
         write!(scientific, "{n:.13e}").unwrap();
