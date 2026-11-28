@@ -402,6 +402,57 @@ pub(crate) fn resample(
         cmyk_polarity,
     } = transform;
     let maximum = (1i64 << precision) - 1;
+    let sample = |sx: usize, sy: usize| {
+        let index = (sy.min(input.height as usize - 1) * input.width as usize
+            + sx.min(input.width as usize - 1))
+            * channels;
+        let read = |channel: usize| {
+            let value = match input.samples {
+                SampleData::U8(v) => u32::from(v[index + channel]),
+                SampleData::U16(v) => u32::from(v[index + channel]),
+            };
+            // Equal precision makes the rounded scale exactly the original
+            // sample; avoid a division for every channel of every footprint.
+            if input.precision == precision {
+                return i64::from(value);
+            }
+            let source_max = (1u32 << input.precision) - 1;
+            ((value * ((1u32 << precision) - 1) + source_max / 2) / source_max) as i64
+        };
+        let to_ycc = (input.color_space == ColorSpace::Rgb && space == ColorSpace::YCbCr)
+            || (input.color_space == ColorSpace::Cmyk
+                && space == ColorSpace::Ycck
+                && component < 3);
+        let value = if to_ycc {
+            let mut rgb = [read(0), read(1), read(2)];
+            // YCCK applies the same matrix to conventional CMY values;
+            // the complemented K component passes through separately.
+            if input.color_space == ColorSpace::Cmyk && cmyk_polarity == CmykPolarity::AdobeInverted
+            {
+                rgb = rgb.map(|v| maximum - v);
+            }
+            let [r, g, b] = rgb;
+            let center = 1i64 << (precision - 1);
+            let value = match component {
+                0 => (19595 * r + 38470 * g + 7471 * b + 32768) >> 16,
+                1 => ((-11059 * r - 21709 * g + 32768 * b + 32768) >> 16) + center,
+                _ => ((32768 * r - 27439 * g - 5329 * b + 32768) >> 16) + center,
+            };
+            value.clamp(0, (1 << precision) - 1)
+        } else if input.color_space == ColorSpace::Cmyk
+            && cmyk_polarity == CmykPolarity::Conventional
+        {
+            maximum - read(component)
+        } else {
+            read(component)
+        };
+        value as u32
+    };
+    // A full-resolution component has exactly one source pixel per footprint;
+    // its overlap weight cancels the area, including factors greater than one.
+    if h == max_h && v == max_v {
+        return sample(x, y) as u16;
+    }
     // Integrate the rectangular source footprint using integer overlap weights.
     // This also handles legal fractional sampling ratios such as H=3 and H=2.
     let (left, right, top, bottom) = (x * max_h, (x + 1) * max_h, y * max_v, (y + 1) * max_v);
@@ -410,51 +461,7 @@ pub(crate) fn resample(
         let wy = bottom.min((sy + 1) * v) - top.max(sy * v);
         for sx in left / h..right.div_ceil(h) {
             let wx = right.min((sx + 1) * h) - left.max(sx * h);
-            let index = (sy.min(input.height as usize - 1) * input.width as usize
-                + sx.min(input.width as usize - 1))
-                * channels;
-            let read = |channel: usize| {
-                let value = match input.samples {
-                    SampleData::U8(v) => u32::from(v[index + channel]),
-                    SampleData::U16(v) => u32::from(v[index + channel]),
-                };
-                // Equal precision makes the rounded scale exactly the original
-                // sample; avoid a division for every channel of every footprint.
-                if input.precision == precision {
-                    return i64::from(value);
-                }
-                let source_max = (1u32 << input.precision) - 1;
-                ((value * ((1u32 << precision) - 1) + source_max / 2) / source_max) as i64
-            };
-            let to_ycc = (input.color_space == ColorSpace::Rgb && space == ColorSpace::YCbCr)
-                || (input.color_space == ColorSpace::Cmyk
-                    && space == ColorSpace::Ycck
-                    && component < 3);
-            let value = if to_ycc {
-                let mut rgb = [read(0), read(1), read(2)];
-                // YCCK applies the same matrix to conventional CMY values;
-                // the complemented K component passes through separately.
-                if input.color_space == ColorSpace::Cmyk
-                    && cmyk_polarity == CmykPolarity::AdobeInverted
-                {
-                    rgb = rgb.map(|v| maximum - v);
-                }
-                let [r, g, b] = rgb;
-                let center = 1i64 << (precision - 1);
-                let value = match component {
-                    0 => (19595 * r + 38470 * g + 7471 * b + 32768) >> 16,
-                    1 => ((-11059 * r - 21709 * g + 32768 * b + 32768) >> 16) + center,
-                    _ => ((32768 * r - 27439 * g - 5329 * b + 32768) >> 16) + center,
-                };
-                value.clamp(0, (1 << precision) - 1)
-            } else if input.color_space == ColorSpace::Cmyk
-                && cmyk_polarity == CmykPolarity::Conventional
-            {
-                maximum - read(component)
-            } else {
-                read(component)
-            };
-            total += value as u32 * (wx * wy) as u32;
+            total += sample(sx, sy) * (wx * wy) as u32;
         }
     }
     let area = (max_h * max_v) as u32;
@@ -464,6 +471,99 @@ pub(crate) fn resample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_resolution_matches_replicated_footprints_and_edges() {
+        for source_precision in [1, 8, 12, 16] {
+            let maximum = (1u32 << source_precision) - 1;
+            for (source_space, space, channels) in [
+                (ColorSpace::Grayscale, ColorSpace::Grayscale, 1),
+                (ColorSpace::Rgb, ColorSpace::Rgb, 3),
+                (ColorSpace::Rgb, ColorSpace::YCbCr, 3),
+                (ColorSpace::YCbCr, ColorSpace::YCbCr, 3),
+                (ColorSpace::Cmyk, ColorSpace::Cmyk, 4),
+                (ColorSpace::Cmyk, ColorSpace::Ycck, 4),
+                (ColorSpace::Ycck, ColorSpace::Ycck, 4),
+            ] {
+                let samples: Vec<u16> = (0..3 * 2 * channels)
+                    .map(|i| match i % 5 {
+                        0 => 0,
+                        1 => maximum as u16,
+                        _ => ((i as u32 * 73 + 17) & maximum) as u16,
+                    })
+                    .collect();
+                for (dx, dy) in [(2, 1), (1, 2), (2, 2)] {
+                    let mut repeated = Vec::new();
+                    for y in 0..2 * dy {
+                        for x in 0..3 * dx {
+                            let index = (y / dy * 3 + x / dx) * channels;
+                            repeated.extend_from_slice(&samples[index..index + channels]);
+                        }
+                    }
+                    let narrow: Vec<u8> = samples.iter().map(|&v| v as u8).collect();
+                    let repeated_narrow: Vec<u8> = repeated.iter().map(|&v| v as u8).collect();
+                    for use_u8 in [false, true] {
+                        if use_u8 && source_precision > 8 {
+                            continue;
+                        }
+                        let input = EncodeInput {
+                            width: 3,
+                            height: 2,
+                            precision: source_precision,
+                            color_space: source_space,
+                            samples: if use_u8 {
+                                SampleData::U8(&narrow)
+                            } else {
+                                SampleData::U16(&samples)
+                            },
+                        };
+                        let expanded = EncodeInput {
+                            width: (3 * dx) as u16,
+                            height: (2 * dy) as u16,
+                            samples: if use_u8 {
+                                SampleData::U8(&repeated_narrow)
+                            } else {
+                                SampleData::U16(&repeated)
+                            },
+                            ..input
+                        };
+                        // Pyramid raster sampling also uses precisions 2..16.
+                        for precision in 2..=16 {
+                            for cmyk_polarity in
+                                [CmykPolarity::AdobeInverted, CmykPolarity::Conventional]
+                            {
+                                let transform = ColorTransform {
+                                    precision,
+                                    space,
+                                    cmyk_polarity,
+                                };
+                                for component in 0..channels {
+                                    for (x, y) in [(0, 0), (1, 0), (2, 1), (4, 0), (1, 3), (5, 3)] {
+                                        // Each general-path footprint contains
+                                        // copies of exactly one source pixel.
+                                        let expected = resample(
+                                            &expanded, transform, component, x, y, channels, 1, 1,
+                                            dx, dy,
+                                        );
+                                        for (h, v) in [(1, 1), (2, 2), (3, 1), (4, 4)] {
+                                            assert_eq!(
+                                                resample(
+                                                    &input, transform, component, x, y, channels,
+                                                    h, v, h, v
+                                                ),
+                                                expected
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn fractional_area_footprints_and_edge_replication() {
         let input = EncodeInput {
