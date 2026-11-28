@@ -35,6 +35,9 @@ pub use platform::{current_qpc_nanos, qpc_ticks_to_nanos};
 #[cfg(target_os = "macos")]
 pub use platform::mach_ticks_to_nanos;
 
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use platform::CLOCK_ID;
+
 #[cfg(windows)]
 mod platform {
     use std::sync::LazyLock;
@@ -149,10 +152,14 @@ mod platform {
 mod platform {
     use std::ffi::{c_int, c_long};
 
+    /// The host clock's `clockid_t`, `CLOCK_MONOTONIC`, for interfaces that
+    /// name the clock their times are in.
     #[cfg(target_os = "linux")]
-    const CLOCK_MONOTONIC: c_int = 1;
+    pub const CLOCK_ID: c_int = 1;
+    /// The host clock's `clockid_t`, `CLOCK_MONOTONIC`, for interfaces that
+    /// name the clock their times are in.
     #[cfg(not(target_os = "linux"))]
-    const CLOCK_MONOTONIC: c_int = 4;
+    pub const CLOCK_ID: c_int = 4;
 
     /// `struct timespec`; both fields are a C `long` on these targets.
     #[repr(C)]
@@ -173,7 +180,7 @@ mod platform {
         };
         // SAFETY: `clock_gettime` writes one `timespec` into `time`; the
         // monotonic clock always exists.
-        unsafe { clock_gettime(CLOCK_MONOTONIC, &mut time) };
+        unsafe { clock_gettime(CLOCK_ID, &mut time) };
         super::timespec_nanos(time.tv_sec, time.tv_nsec).unwrap_or(0)
     }
 }

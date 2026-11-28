@@ -41,6 +41,9 @@ url = "2.5.8"
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 raw-window-handle = "0.6.2"
 smithay-client-toolkit = { version = "0.21.1", default-features = false }
+# libwayland's own backend, loaded at run time as winit loads it, so that
+# winit's display connection can be shared.
+wayland-backend = { version = "0.3.17", default-features = false, features = ["client_system", "dlopen"] }
 xcb = { version = "1.7.1", features = ["dpms", "randr", "screensaver"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

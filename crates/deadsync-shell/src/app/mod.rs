@@ -1703,6 +1703,8 @@ pub struct App {
     practice_gameplay_presentation: GameplayPresentationMount,
     screenshots_dir: PathBuf,
     input: logical_input::keymap::InputState,
+    /// The OS's reports of when frames drawn to `window` reached the screen.
+    present_reports: deadlib_platform::present_clock::PresentReports,
     window: Option<Arc<Window>>,
     backend: Option<renderer_backend::Backend>,
     backend_type: BackendType,
@@ -4761,8 +4763,10 @@ impl App {
             .as_secs_f32();
         // Everything this frame draws is for the moment it reaches the screen.
         let shell = &mut self.state.shell;
+        self.present_reports.deliver(&mut shell.present_clock);
         shell.frame_update_host_nanos = deadlib_platform::host_time::now_nanos();
-        shell.frame_vblanks = deadlib_platform::present_clock::vblank_grid();
+        shell.frame_vblanks = deadlib_platform::present_clock::vblank_grid()
+            .or_else(|| self.present_reports.vblank_grid());
         shell.frame_time = deadsync_gameplay::GameplayFrameTime {
             present_host_nanos: shell
                 .present_clock
@@ -5455,6 +5459,8 @@ impl App {
             if self.state.shell.screenshot.pending() {
                 backend.request_screenshot();
             }
+            self.present_reports
+                .request(self.state.shell.frame_update_host_nanos);
             let draw_started = Instant::now();
             match backend.draw(
                 &screen,
@@ -5463,7 +5469,7 @@ impl App {
             ) {
                 Ok(stats) => {
                     let shell = &mut self.state.shell;
-                    shell.present_clock.observe(
+                    shell.present_clock.observe_returned(
                         shell.frame_update_host_nanos,
                         deadlib_platform::host_time::now_nanos(),
                         shell.frame_vblanks,
@@ -5707,6 +5713,7 @@ impl App {
             input: logical_input::with_keymap(|km| {
                 logical_input::keymap::InputState::new(km, config.input_debounce_seconds)
             }),
+            present_reports: deadlib_platform::present_clock::PresentReports::none(),
             window: None,
             backend: None,
             backend_type,

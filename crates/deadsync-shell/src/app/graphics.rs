@@ -328,6 +328,7 @@ impl App {
         self.apply_window_focus_change(focused_now, Instant::now(), Some(&window));
         self.request_redraw(&window, "init_graphics");
 
+        self.present_reports = deadlib_platform::present_clock::PresentReports::new(&window);
         self.window = Some(window);
         self.backend = Some(backend);
         info!("Starting event loop...");
@@ -366,6 +367,8 @@ impl App {
         );
         let begin = renderer_switch_begin_plan(&plan);
         if begin.clear_window {
+            // The reports hold the window.
+            self.present_reports = deadlib_platform::present_clock::PresentReports::none();
             self.window = None;
         }
         if begin.clear_focus {
