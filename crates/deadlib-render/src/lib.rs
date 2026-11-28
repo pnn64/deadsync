@@ -230,6 +230,26 @@ impl Backend {
         }
     }
 
+    /// Asks for a report on when the next frame presented, updated at
+    /// `update_ns`, reaches the screen. Only the Metal renderer gives one.
+    pub fn report_next_present(&mut self, update_ns: u64) {
+        #[cfg(target_os = "macos")]
+        if let BackendImpl::Metal(state) = &mut self.0 {
+            metal::report_next_present(state, update_ns);
+        }
+        let _ = update_ns;
+    }
+
+    /// Moves the reports that have arrived into `shown`: the update and
+    /// presented host times of each frame shown.
+    pub fn take_shown(&mut self, shown: &mut Vec<(u64, u64)>) {
+        #[cfg(target_os = "macos")]
+        if let BackendImpl::Metal(state) = &mut self.0 {
+            metal::take_shown(state, shown);
+        }
+        let _ = shown;
+    }
+
     pub fn request_screenshot(&mut self) {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]

@@ -329,6 +329,8 @@ impl App {
         self.request_redraw(&window, "init_graphics");
 
         self.present_reports = deadlib_platform::present_clock::PresentReports::new(&window);
+        // A new renderer or window takes its own time to reach the screen.
+        self.state.shell.present_clock = deadlib_platform::present_clock::PresentClock::new();
         self.window = Some(window);
         self.backend = Some(backend);
         info!("Starting event loop...");

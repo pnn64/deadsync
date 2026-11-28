@@ -1705,6 +1705,8 @@ pub struct App {
     input: logical_input::keymap::InputState,
     /// The OS's reports of when frames drawn to `window` reached the screen.
     present_reports: deadlib_platform::present_clock::PresentReports,
+    /// The renderer's reports of frames shown: update and shown host times.
+    shown_frames: Vec<(u64, u64)>,
     window: Option<Arc<Window>>,
     backend: Option<renderer_backend::Backend>,
     backend_type: BackendType,
@@ -4763,10 +4765,23 @@ impl App {
             .as_secs_f32();
         // Everything this frame draws is for the moment it reaches the screen.
         let shell = &mut self.state.shell;
-        self.present_reports.deliver(&mut shell.present_clock);
         shell.frame_update_host_nanos = deadlib_platform::host_time::now_nanos();
         shell.frame_vblanks = deadlib_platform::present_clock::vblank_grid()
             .or_else(|| self.present_reports.vblank_grid());
+        self.present_reports.deliver(&mut shell.present_clock);
+        if let Some(backend) = &mut self.backend {
+            backend.take_shown(&mut self.shown_frames);
+            for (update_ns, shown_ns) in self.shown_frames.drain(..) {
+                // Without vsync, Metal reports when a frame went to the
+                // display, partway through a refresh; it reaches the top of
+                // the screen at the next vblank.
+                let shown_ns = match shell.frame_vblanks {
+                    Some(grid) if !shell.vsync_enabled => grid.next_vblank(shown_ns),
+                    _ => shown_ns,
+                };
+                shell.present_clock.observe_shown(update_ns, shown_ns);
+            }
+        }
         shell.frame_time = deadsync_gameplay::GameplayFrameTime {
             present_host_nanos: shell
                 .present_clock
@@ -5461,6 +5476,7 @@ impl App {
             }
             self.present_reports
                 .request(self.state.shell.frame_update_host_nanos);
+            backend.report_next_present(self.state.shell.frame_update_host_nanos);
             let draw_started = Instant::now();
             match backend.draw(
                 &screen,
@@ -5714,6 +5730,7 @@ impl App {
                 logical_input::keymap::InputState::new(km, config.input_debounce_seconds)
             }),
             present_reports: deadlib_platform::present_clock::PresentReports::none(),
+            shown_frames: Vec::new(),
             window: None,
             backend: None,
             backend_type,

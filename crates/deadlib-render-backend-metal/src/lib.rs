@@ -23,7 +23,12 @@ use objc::{
     runtime::{Object, YES},
     sel, sel_impl,
 };
-use std::{error::Error, mem, ptr, sync::Arc, time::Instant};
+use std::{
+    error::Error,
+    mem, ptr,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use winit::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::Window,
@@ -252,6 +257,11 @@ pub struct State {
     present_mode_policy: PresentModePolicy,
     screenshot_requested: bool,
     captured_frame: Option<RgbaImage>,
+    /// The update time of the next frame to report on once it is shown.
+    report_update_ns: Option<u64>,
+    /// Update and presented host times of frames shown, filled by Metal's
+    /// presented handlers on their own thread.
+    shown: Arc<Mutex<Vec<(u64, u64)>>>,
 }
 
 pub fn init(
@@ -387,6 +397,8 @@ pub fn init(
         present_mode_policy,
         screenshot_requested: false,
         captured_frame: None,
+        report_update_ns: None,
+        shown: Arc::new(Mutex::new(Vec::new())),
     })
 }
 
@@ -547,6 +559,42 @@ pub const fn texture_is_yuv420(texture: &Texture) -> bool {
 #[inline(always)]
 pub fn request_screenshot(state: &mut State) {
     state.screenshot_requested = true;
+}
+
+/// Asks Metal to report when the next frame presented, updated at
+/// `update_ns`, reaches the screen.
+pub const fn report_next_present(state: &mut State, update_ns: u64) {
+    state.report_update_ns = Some(update_ns);
+}
+
+/// Moves the reports that have arrived into `shown`: the update and
+/// presented host times of each frame shown.
+pub fn take_shown(state: &mut State, shown: &mut Vec<(u64, u64)>) {
+    if let Ok(mut reports) = state.shown.lock() {
+        shown.append(&mut reports);
+    }
+}
+
+/// Has `drawable` report its presented time, in host nanoseconds, with the
+/// frame's update time. Metal leaves presentedTime zero for a drawable that
+/// was never shown.
+fn report_presented(
+    drawable: &MetalDrawableRef,
+    update_ns: u64,
+    shown: &Arc<Mutex<Vec<(u64, u64)>>>,
+) {
+    let shown = Arc::clone(shown);
+    let handler = block::ConcreteBlock::new(move |drawable: &DrawableRef| {
+        // presentedTime is in seconds of the host clock, mach_absolute_time.
+        let seconds = drawable.presented_time();
+        if seconds > 0.0
+            && let Ok(mut shown) = shown.lock()
+        {
+            shown.push((update_ns, (seconds * 1e9).round() as u64));
+        }
+    })
+    .copy();
+    drawable.add_presented_handler(&handler);
 }
 
 pub fn capture_frame(state: &mut State) -> Result<RgbaImage, Box<dyn Error>> {
@@ -940,6 +988,9 @@ fn draw_inner(
     stats.backend_record_us = elapsed_us(record_started);
 
     let present_started = Instant::now();
+    if let Some(update_ns) = state.report_update_ns.take() {
+        report_presented(drawable, update_ns, &state.shown);
+    }
     command.present_drawable(drawable);
     stats.present_us = elapsed_us(present_started);
     let submit_started = Instant::now();

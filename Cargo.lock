@@ -1339,6 +1339,7 @@ dependencies = [
 name = "deadlib-render-backend-metal"
 version = "0.1.0"
 dependencies = [
+ "block",
  "bytemuck",
  "core-graphics-types 0.2.0",
  "deadlib-platform",
