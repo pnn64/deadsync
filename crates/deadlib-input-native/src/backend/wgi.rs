@@ -48,6 +48,14 @@ const RAW_AXIS_BASE: u32 = 0x2000;
 const WGI_TIMESTAMP_FUTURE_TOLERANCE_NS: u64 = 500_000;
 const WGI_TIMESTAMP_STALE_TOLERANCE_NS: u64 = 250_000_000;
 const WGI_TIMESTAMP_KIND_SWITCH_TOLERANCE_NS: u64 = 250_000;
+// After a stalled poll, another unit can fit one new reading better. The unit
+// changes only when the same one fits this many new readings in a row.
+const WGI_TIMESTAMP_KIND_SWITCH_READINGS: u8 = 3;
+// The poll runs every millisecond. When this many new readings in a row are
+// polled more than the margin after the learned offset places them, the
+// reading clock has stepped or drifted, and the offset is learned again.
+const WGI_OFFSET_RELEARN_MARGIN_NS: i64 = 4_000_000;
+const WGI_OFFSET_RELEARN_READINGS: u8 = 8;
 
 const BTN_MAP: [(GamepadButtons, u32); 10] = [
     (GamepadButtons::Menu, CODE_BTN_MENU),
@@ -95,7 +103,16 @@ const READING_CLOCK_KINDS: [ReadingClockKind; 4] = [
 #[derive(Clone, Copy, Default)]
 struct ReadingClock {
     kind: ReadingClockKind,
-    offset_ns: i64,
+    /// Another unit that fit the latest new readings better, and how many.
+    challenger: ReadingClockKind,
+    challenger_readings: u8,
+    /// Host time minus reading time. A poll is never earlier than the reading
+    /// it returns, so the smallest difference seen is the truest.
+    offset_ns: Option<i64>,
+    /// New readings in a row polled later than the re-learn margin allows,
+    /// and the smallest of their differences.
+    late_readings: u8,
+    late_offset_ns: i64,
     last_raw: u64,
     last_poll_host_nanos: u64,
 }
@@ -180,26 +197,67 @@ impl ReadingClock {
         let host_delta = poll_host_nanos - self.last_poll_host_nanos;
         let Some((best_kind, best_error)) = Self::pick_kind(self.last_raw, raw, host_delta, host)
         else {
+            self.challenger_readings = 0;
             return;
         };
         if self.kind == best_kind {
+            self.challenger_readings = 0;
             return;
         }
         if self.kind == ReadingClockKind::Unknown {
-            self.kind = best_kind;
-            self.offset_ns = 0;
+            self.switch_kind(best_kind);
             return;
         }
-        let Some(current_error) =
-            Self::delta_error(self.kind, self.last_raw, raw, host_delta, host)
-        else {
-            self.kind = best_kind;
-            self.offset_ns = 0;
+        let beaten = Self::delta_error(self.kind, self.last_raw, raw, host_delta, host)
+            .is_none_or(|current_error| {
+                best_error.saturating_add(WGI_TIMESTAMP_KIND_SWITCH_TOLERANCE_NS) < current_error
+            });
+        if !beaten {
+            self.challenger_readings = 0;
+            return;
+        }
+        if self.challenger != best_kind {
+            self.challenger = best_kind;
+            self.challenger_readings = 0;
+        }
+        self.challenger_readings += 1;
+        if self.challenger_readings == WGI_TIMESTAMP_KIND_SWITCH_READINGS {
+            self.switch_kind(best_kind);
+        }
+    }
+
+    #[inline(always)]
+    const fn switch_kind(&mut self, kind: ReadingClockKind) {
+        self.kind = kind;
+        self.challenger_readings = 0;
+        self.offset_ns = None;
+        self.late_readings = 0;
+    }
+
+    /// Learns from the first poll of a new reading. The offset is the smallest
+    /// difference seen, unless readings keep arriving late.
+    #[inline(always)]
+    fn learn_offset(&mut self, sample_ns: i64) {
+        let Some(offset_ns) = self.offset_ns else {
+            self.offset_ns = Some(sample_ns);
             return;
         };
-        if best_error.saturating_add(WGI_TIMESTAMP_KIND_SWITCH_TOLERANCE_NS) < current_error {
-            self.kind = best_kind;
-            self.offset_ns = 0;
+        if sample_ns <= offset_ns.saturating_add(WGI_OFFSET_RELEARN_MARGIN_NS) {
+            self.offset_ns = Some(offset_ns.min(sample_ns));
+            self.late_readings = 0;
+            return;
+        }
+        // A stalled poll is late once. Late again and again, the reading clock
+        // has moved.
+        self.late_offset_ns = if self.late_readings == 0 {
+            sample_ns
+        } else {
+            self.late_offset_ns.min(sample_ns)
+        };
+        self.late_readings += 1;
+        if self.late_readings == WGI_OFFSET_RELEARN_READINGS {
+            self.offset_ns = Some(self.late_offset_ns);
+            self.late_readings = 0;
         }
     }
 
@@ -213,16 +271,11 @@ impl ReadingClock {
         }
         let reading_ns = self.kind.to_nanos(raw, host)?;
         let offset_sample = offset_between(poll_host_nanos, reading_ns)?;
-        let advanced = raw != self.last_raw;
-        if advanced || self.offset_ns == 0 {
-            self.offset_ns = if self.offset_ns == 0 {
-                offset_sample
-            } else {
-                // A weighted average of two i64 offsets remains within i64.
-                ((i128::from(self.offset_ns) * 7 + i128::from(offset_sample)) / 8) as i64
-            };
+        // Later polls of the same reading only add their own delay.
+        if raw != self.last_raw || self.offset_ns.is_none() {
+            self.learn_offset(offset_sample);
         }
-        let mapped = apply_offset(reading_ns, self.offset_ns);
+        let mapped = apply_offset(reading_ns, self.offset_ns?);
         if mapped > poll_host_nanos.saturating_add(WGI_TIMESTAMP_FUTURE_TOLERANCE_NS) {
             return None;
         }
@@ -1031,46 +1084,84 @@ mod reading_clock_tests {
         ] {
             let mut clock = ReadingClock {
                 kind: ReadingClockKind::Microseconds,
-                offset_ns: 123,
+                offset_ns: Some(123),
                 last_raw,
                 last_poll_host_nanos,
+                ..ReadingClock::default()
             };
             clock.update_kind(raw, poll_host_nanos, host);
             assert_eq!(clock.kind, ReadingClockKind::Microseconds);
-            assert_eq!(clock.offset_ns, 123);
+            assert_eq!(clock.offset_ns, Some(123));
         }
     }
 
+    /// A 1 ms poll returns each reading up to a millisecond after it happened,
+    /// or later when the poll stalls. Mapped with the smallest delay seen,
+    /// every reading lands at its own time plus that delay, which reaches zero
+    /// once a reading falls on a poll.
     #[test]
-    fn offset_average_preserves_extremes_and_truncates_toward_zero() {
+    fn readings_map_with_the_smallest_poll_delay() {
+        const POLL_NS: u64 = 1_000_000;
         let host = test_host();
-        for (previous, sample, expected) in [
-            (i64::MIN, i64::MIN, i64::MIN),
-            (i64::MAX, i64::MAX, i64::MAX),
-            (i64::MIN, i64::MAX, -6_917_529_027_641_081_856),
-            (i64::MAX, i64::MIN, 6_917_529_027_641_081_855),
-            (-8, 1, -6),
-            (8, -1, 6),
-            (-1, 8, 0),
-            (1, -8, 0),
-        ] {
-            let (raw, poll_host_nanos) = if sample < 0 {
-                (1 + sample.unsigned_abs(), 1)
-            } else {
-                (1, 1 + sample as u64)
-            };
-            let mut clock = ReadingClock {
-                kind: ReadingClockKind::Nanoseconds,
-                offset_ns: previous,
-                last_raw: 0,
-                last_poll_host_nanos: 0,
-            };
-            // An unseeded clock keeps the selected unit while updating its offset.
-            let _ = clock.host_nanos(raw, poll_host_nanos, host);
-            assert_eq!(
-                clock.offset_ns, expected,
-                "previous={previous}, sample={sample}"
-            );
+        let host_ns = |reading_us: u64| reading_us * 1000 + 1_200_000;
+        let base_us = 50_000_000_u64;
+        let mut clock = ReadingClock::default();
+        clock.seed(base_us, host_ns(base_us));
+        let mut smallest_delay = u64::MAX;
+        for k in 1..=60_u64 {
+            // Readings 7.37 ms apart fall at every phase of the poll.
+            let reading_us = base_us + k * 7_370;
+            let event_ns = host_ns(reading_us);
+            let mut poll_ns = event_ns.next_multiple_of(POLL_NS);
+            if k % 9 == 0 {
+                poll_ns += 5 * POLL_NS;
+            }
+            smallest_delay = smallest_delay.min(poll_ns - event_ns);
+            let mapped = clock.sample_host_nanos(reading_us, poll_ns, host);
+            assert_eq!(clock.kind, ReadingClockKind::Microseconds, "reading {k}");
+            assert_eq!(mapped, event_ns + smallest_delay, "reading {k}");
+        }
+        assert_eq!(smallest_delay, 0);
+    }
+
+    #[test]
+    fn unit_changes_only_when_three_new_readings_agree() {
+        use ReadingClockKind::{Microseconds, QpcTicks};
+        let host = test_host();
+        let host_ns = |reading_us: u64| reading_us * 1000 + 1_200_000;
+        let base_us = 50_000_000_u64;
+        let mut clock = ReadingClock::default();
+        // The first reading was polled 5 ms late, so the second, 7.37 ms on,
+        // arrives 2.37 ms after it and fits 100 ns units best.
+        clock.seed(base_us, host_ns(base_us) + 5_000_000);
+        let mut kinds = Vec::new();
+        for k in 1..=5_u64 {
+            let reading_us = base_us + k * 7_370;
+            let _ = clock.sample_host_nanos(reading_us, host_ns(reading_us), host);
+            kinds.push(clock.kind);
+        }
+        assert_eq!(kinds, [QpcTicks, QpcTicks, QpcTicks, Microseconds, Microseconds]);
+    }
+
+    #[test]
+    fn offset_relearns_when_readings_keep_arriving_late() {
+        const POLL_DELAY_NS: u64 = 300_000;
+        const STEP_NS: u64 = 30_000_000;
+        let host = test_host();
+        let base_us = 50_000_000_u64;
+        let base_host_ns = base_us * 1000 + 1_200_000;
+        let mut clock = ReadingClock::default();
+        clock.seed(base_us, base_host_ns);
+        for k in 1..=40_u64 {
+            // From the 20th reading on, the reading clock is 30 ms behind.
+            let step_ns = if k >= 20 { STEP_NS } else { 0 };
+            let event_ns = base_host_ns + k * 10_000_000 + step_ns;
+            let mapped =
+                clock.sample_host_nanos(base_us + k * 10_000, event_ns + POLL_DELAY_NS, host);
+            // Seven late readings still map with the old offset; the eighth
+            // learns the new one.
+            let early_ns = if (20..27).contains(&k) { STEP_NS } else { 0 };
+            assert_eq!(mapped, event_ns + POLL_DELAY_NS - early_ns, "reading {k}");
         }
     }
 
