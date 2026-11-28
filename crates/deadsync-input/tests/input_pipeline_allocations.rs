@@ -1,4 +1,5 @@
 use deadlib_platform::input::{KeyCode, PadCode, PadDir, PadEvent, PadId, RawKeyboardEvent};
+use deadsync_input::debounce::INPUT_ARRIVAL_SLACK;
 use deadsync_input::keymap::InputState;
 use deadsync_input::{GamepadCodeBinding, InputBinding, Keymap, PAD_ID_COUNT_CAP, VirtualAction};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -263,7 +264,7 @@ fn configured_input_pipeline_is_allocation_free() {
         .for_each(|_| {});
     input.map_pad(&pad_press, || timestamp).for_each(|_| {});
     input.map_pad(&pad_release, || timestamp).for_each(|_| {});
-    let now = timestamp + std::time::Duration::from_millis(210);
+    let now = timestamp + std::time::Duration::from_millis(210) + INPUT_ARRIVAL_SLACK;
     let before = ALLOC.begin();
     let mut flushed = false;
     while let Some(events) = input.next_due_between_snapshots(now) {

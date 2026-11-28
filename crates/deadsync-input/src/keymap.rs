@@ -1017,6 +1017,7 @@ fn input_events(edge: DebouncedEdge) -> impl Iterator<Item = InputEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::debounce::INPUT_ARRIVAL_SLACK;
 
     fn report_age_test_key(
         input: &mut InputState,
@@ -1067,7 +1068,7 @@ mod tests {
 
         input.begin_input_snapshot();
         let due = start + Duration::from_millis(20);
-        let events: Vec<_> = input.next_due(due).unwrap().collect();
+        let events: Vec<_> = input.next_due(due + INPUT_ARRIVAL_SLACK).unwrap().collect();
         assert_eq!(events.iter().map(|event| event.action).collect::<Vec<_>>(), [
             VirtualAction::p1_left,
             VirtualAction::p1_menu_left,
@@ -1075,11 +1076,11 @@ mod tests {
         assert!(events.iter().all(|event| !event.pressed && event.timestamp == release));
         assert_eq!(input.input_age_by_action(due)[VirtualAction::p1_left.ix()], 0.019);
         assert_eq!(input.pressed_action_mask(), 0);
-        assert!(input.next_due(due).is_none());
+        assert!(input.next_due(due + INPUT_ARRIVAL_SLACK).is_none());
 
         input.begin_input_snapshot();
         let cleanup = start + Duration::from_millis(41);
-        assert!(input.next_due(cleanup).is_none());
+        assert!(input.next_due(cleanup + INPUT_ARRIVAL_SLACK).is_none());
         assert!(!input.has_pending());
         assert_eq!(input.input_age_by_action(cleanup)[VirtualAction::p1_left.ix()], 0.04);
         assert_eq!(input.pressed_action_mask(), 0);
@@ -1131,7 +1132,7 @@ mod tests {
         report_age_test_key(&mut input, KeyCode::ArrowLeft, false, release, release);
         input.begin_input_snapshot();
         let cleanup = start + Duration::from_millis(51);
-        assert!(input.next_due(cleanup).is_none());
+        assert!(input.next_due(cleanup + INPUT_ARRIVAL_SLACK).is_none());
         assert_eq!(input.input_age_by_action(cleanup)[VirtualAction::p1_left.ix()], 0.021);
 
         input.map_pad(&PadEvent::Dir {
@@ -1156,13 +1157,14 @@ mod tests {
             let release = start + Duration::from_millis(30);
             report_age_test_key(&mut input, KeyCode::ArrowLeft, false, release, release);
             input.begin_input_snapshot();
-            assert!(input.next_due(start + Duration::from_millis(40)).is_none());
+            assert!(input.next_due(start + Duration::from_millis(40) + INPUT_ARRIVAL_SLACK).is_none());
 
-            assert!(input.next_due_between_snapshots(start + Duration::from_millis(51)).is_none());
-            assert!(input.next_due_between_snapshots(start + Duration::from_millis(52)).is_none());
+            let slack = INPUT_ARRIVAL_SLACK;
+            assert!(input.next_due_between_snapshots(start + Duration::from_millis(51) + slack).is_none());
+            assert!(input.next_due_between_snapshots(start + Duration::from_millis(52) + slack).is_none());
             input.begin_input_snapshot();
             let next_frame = start + Duration::from_millis(60);
-            assert!(input.next_due(next_frame).is_none());
+            assert!(input.next_due(next_frame + INPUT_ARRIVAL_SLACK).is_none());
             assert_eq!(input.input_age_by_action(next_frame)[VirtualAction::p1_left.ix()], 0.03);
 
             if clear_with_raw_input {
@@ -1211,7 +1213,7 @@ mod tests {
         report_age_test_key(&mut input, KeyCode::ArrowLeft, false, release, release);
         let boundary = start + Duration::from_millis(50);
         input.begin_input_snapshot();
-        assert!(input.next_due(boundary).is_none());
+        assert!(input.next_due(boundary + INPUT_ARRIVAL_SLACK).is_none());
         assert_eq!(input.input_age_by_action(boundary)[VirtualAction::p1_left.ix()], 0.02);
         input.begin_input_snapshot();
         assert_eq!(input.input_age_by_action(boundary + Duration::from_millis(1))[VirtualAction::p1_left.ix()], 0.021);
@@ -1232,7 +1234,7 @@ mod tests {
         input.begin_input_snapshot();
         // The existing due schedule is only revisited at its old deadline.
         let flush = start + Duration::from_millis(20);
-        let events: Vec<_> = input.next_due(flush).unwrap().collect();
+        let events: Vec<_> = input.next_due(flush + INPUT_ARRIVAL_SLACK).unwrap().collect();
         assert_eq!(events.iter().map(|event| event.action).collect::<Vec<_>>(), [
             VirtualAction::p1_left,
             VirtualAction::p1_menu_left,

@@ -387,6 +387,12 @@ pub struct DebounceEdges {
     pub second: Option<DebouncedEdge>,
 }
 
+/// The longest an input can take to reach the main thread after its
+/// timestamp: a backend thread waking and the hop across. A decision about a
+/// moment waits this long past it, so no input from before that moment is
+/// still on its way, and the same presses always give the same result.
+pub const INPUT_ARRIVAL_SLACK: Duration = Duration::from_millis(10);
+
 #[derive(Clone, Copy, Debug)]
 pub struct DebounceWindows {
     window: Duration,
@@ -440,11 +446,23 @@ const fn debounced_edge(
     }
 }
 
+/// The moment a pending edge reports: once it has happened and a window has
+/// passed since the last report, whichever comes later. It depends only on
+/// event times, never on when a thread got to the edge.
+#[inline(always)]
+fn debounce_report_time(state: DebounceState, windows: DebounceWindows) -> Option<Instant> {
+    let allowed_at = state.last_report_time.checked_add(windows.window)?;
+    Some(allowed_at.max(state.last_raw_change_time))
+}
+
+/// Reports the pending edge if it reports by `decide_at`, an event time;
+/// `emitted_at` is when this thread did so, for diagnostics.
 #[inline(always)]
 fn debounce_emit_if_due(
     state: &mut DebounceState,
     input_slot: u32,
-    now: Instant,
+    decide_at: Instant,
+    emitted_at: Instant,
     windows: DebounceWindows,
 ) -> Option<DebouncedEdge> {
     // ITGmania parity: the debounce gate compares against the last reported edge,
@@ -452,15 +470,18 @@ fn debounce_emit_if_due(
     if state.held_raw == state.held_reported {
         return None;
     }
-    if now.duration_since(state.last_report_time) < windows.window {
+    let report_time = debounce_report_time(*state, windows)?;
+    if decide_at < report_time {
         return None;
     }
-    state.last_report_time = now;
+    state.last_report_time = report_time;
     state.held_reported = state.held_raw;
     state.last_reported_change_time = state.last_raw_change_time;
-    Some(debounced_edge(*state, input_slot, state.held_reported, now))
+    Some(debounced_edge(*state, input_slot, state.held_reported, emitted_at))
 }
 
+/// Stores a raw edge stamped `timestamp` and received at `now`. Every
+/// decision is made at `timestamp`; a slot's edges arrive in time order.
 #[inline(always)]
 fn debounce_step(
     state: &mut DebounceState,
@@ -473,10 +494,10 @@ fn debounce_step(
     input_slot: u32,
     windows: DebounceWindows,
 ) -> DebounceEdges {
-    // ITGmania InputFilter parity: flush any now-due delayed edge before storing
+    // ITGmania InputFilter parity: flush any due delayed edge before storing
     // the new raw state, so a delayed release can still report just ahead of a
     // later repress instead of being silently lost.
-    let first = debounce_emit_if_due(state, input_slot, now, windows);
+    let first = debounce_emit_if_due(state, input_slot, timestamp, now, windows);
     let second = if state.held_raw != pressed {
         state.action_mask = action_mask;
         state.source = source;
@@ -484,7 +505,7 @@ fn debounce_step(
         state.last_raw_change_time = timestamp;
         state.last_raw_change_host_nanos = timestamp_host_nanos;
         state.last_raw_store_time = now;
-        debounce_emit_if_due(state, input_slot, now, windows)
+        debounce_emit_if_due(state, input_slot, timestamp, now, windows)
     } else {
         // The first check already handled this unchanged raw state.
         None
@@ -576,10 +597,13 @@ fn debounce_due_at(state: DebounceState, windows: DebounceWindows) -> Option<Ins
     state.last_report_time.checked_add(windows.window)
 }
 
+/// Settles a slot whose deadline has passed by `settled`, the time by which
+/// every input has arrived; `now` dates the emitted edge.
 #[inline(always)]
 fn resolve_due_slot(
     slot_state: &mut SlotState,
     input_slot: u32,
+    settled: Instant,
     now: Instant,
     windows: DebounceWindows,
 ) -> (Option<DebouncedEdge>, bool, Option<Instant>) {
@@ -589,7 +613,7 @@ fn resolve_due_slot(
     if state.held_raw && state.held_reported {
         return (None, false, None);
     }
-    if now.duration_since(state.last_report_time) < windows.window {
+    if settled.duration_since(state.last_report_time) < windows.window {
         return (
             None,
             false,
@@ -602,13 +626,16 @@ fn resolve_due_slot(
             timestamp: state.last_reported_change_time,
             // Native cleanup uses `>` rather than `>=`. At equality the
             // released map entry survives until the next input update as well.
-            pending_update: now.duration_since(state.last_report_time) == windows.window,
+            pending_update: settled.duration_since(state.last_report_time) == windows.window,
         });
         slot_state.state = None;
         return (None, true, None);
     }
 
-    state.last_report_time = now;
+    let Some(report_time) = debounce_report_time(state, windows) else {
+        return (None, false, None);
+    };
+    state.last_report_time = report_time;
     state.held_reported = state.held_raw;
     state.last_reported_change_time = state.last_raw_change_time;
     let edge = debounced_edge(state, input_slot, state.held_reported, now);
@@ -624,7 +651,7 @@ fn resolve_due_slot(
     let new_due_at = if state.held_raw {
         None
     } else {
-        now.checked_add(windows.prune_window())
+        report_time.checked_add(windows.prune_window())
     };
     slot_state.state = Some(state);
     (Some(edge), false, new_due_at)
@@ -688,10 +715,12 @@ pub fn debounce_input_edge_in_store_mut(
         return DebounceEdges::default();
     }
     let now = now();
+    // Decisions are made at the edge's own timestamp; `now`, its receipt,
+    // only dates diagnostics.
     if states.slots[slot].state.is_some_and(|state| {
         state.held_raw == pressed
             && state.held_reported != pressed
-            && now.duration_since(state.last_report_time) < windows.window
+            && debounce_report_time(state, windows).is_none_or(|report| timestamp < report)
     }) {
         return DebounceEdges::default();
     }
@@ -716,7 +745,9 @@ pub fn debounce_input_edge_in_store_mut(
             last_reported_change_time: timestamp,
             last_raw_change_host_nanos: timestamp_host_nanos,
             last_raw_store_time: now,
-            last_report_time: now.checked_sub(windows.prune_window()).unwrap_or(now),
+            last_report_time: timestamp
+                .checked_sub(windows.prune_window())
+                .unwrap_or(timestamp),
         });
         let edges = debounce_step(
             state,
@@ -729,7 +760,7 @@ pub fn debounce_input_edge_in_store_mut(
             input_slot,
             windows,
         );
-        let prune = should_prune_debounce_state(*state, now, windows);
+        let prune = should_prune_debounce_state(*state, timestamp, windows);
         let new_due_at = if prune {
             if !was_empty || edges.first.is_some() || edges.second.is_some() {
                 slot_state.retired_input = Some(RetiredInputTime {
@@ -816,12 +847,17 @@ fn next_due_edge_for_snapshot(
     windows: DebounceWindows,
     between_snapshots: bool,
 ) -> Option<DebouncedEdge> {
-    while let Some((next_slot, old_due_at)) = states.next_due_slot(now) {
+    // A raw edge from before a deadline may still be on its way, and could
+    // change what the deadline reports; settle only what every input has
+    // reached.
+    let settled = now.checked_sub(INPUT_ARRIVAL_SLACK)?;
+    while let Some((next_slot, old_due_at)) = states.next_due_slot(settled) {
         let had_retired_input = states.slots[next_slot].retired_input.is_some();
         let (edge, remove, new_due_at, after_state) = {
             let slot_state = &mut states.slots[next_slot];
             let input_slot = next_slot.min(u32::MAX as usize) as u32;
-            let (edge, remove, new_due_at) = resolve_due_slot(slot_state, input_slot, now, windows);
+            let (edge, remove, new_due_at) =
+                resolve_due_slot(slot_state, input_slot, settled, now, windows);
             (edge, remove, new_due_at, slot_state.state)
         };
 
@@ -1009,6 +1045,7 @@ mod tests {
                 &mut state,
                 TEST_SLOT,
                 t0 + Duration::from_millis(21),
+                t0 + Duration::from_millis(21),
                 windows,
             ),
             TEST_MASK,
@@ -1077,6 +1114,7 @@ mod tests {
                 &mut state,
                 TEST_SLOT,
                 t0 + Duration::from_millis(25),
+                t0 + Duration::from_millis(25),
                 windows,
             ),
             None
@@ -1132,67 +1170,138 @@ mod tests {
     }
 
     #[test]
-    fn pending_duplicate_preserves_state_until_current_window_is_due() {
-        let long_window = Duration::from_millis(200);
+    fn pending_duplicate_preserves_state_until_its_window_is_due() {
+        let window = Duration::from_millis(200);
+        let windows = DebounceWindows::uniform(window);
         let timestamp = Instant::now();
         let mut store = DebounceStore::new();
         store.prepare_slots(1);
+        let feed = |store: &mut DebounceStore, pressed, at: Duration, host, received: Duration| {
+            debounce_input_edge_in_store_mut(
+                store,
+                0,
+                TEST_MASK,
+                InputSource::Keyboard,
+                pressed,
+                timestamp + at,
+                host,
+                windows,
+                || timestamp + received,
+            )
+        };
+        assert!(feed(&mut store, true, Duration::ZERO, 100, Duration::ZERO).second.is_some());
+        let release = feed(&mut store, false, Duration::ZERO, 101, Duration::ZERO);
+        assert!(release.first.is_none() && release.second.is_none());
 
-        let press = debounce_input_edge_in_store_mut(
-            &mut store,
-            0,
-            TEST_MASK,
-            InputSource::Keyboard,
-            true,
-            timestamp,
-            100,
-            DebounceWindows::uniform(long_window),
-            || timestamp,
-        );
-        assert!(press.second.is_some());
-        let release = debounce_input_edge_in_store_mut(
-            &mut store,
-            0,
-            TEST_MASK,
-            InputSource::Keyboard,
-            false,
-            timestamp,
-            101,
-            DebounceWindows::uniform(long_window),
-            || timestamp,
-        );
-        assert!(release.first.is_none());
-        assert!(release.second.is_none());
-        let before = store.slots[0];
+        // A repeated value stamped inside the window changes nothing, however
+        // late it arrives.
+        let late = feed(&mut store, false, Duration::from_millis(150), 999, Duration::from_secs(1));
+        assert!(late.first.is_none() && late.second.is_none());
+        let pending = store.slots[0].state.expect("pending release");
+        assert_eq!(pending.last_raw_change_host_nanos, 101);
+        assert!(pending.held_reported);
 
-        let duplicate = debounce_input_edge_in_store_mut(
-            &mut store,
-            0,
-            TEST_MASK,
-            InputSource::Keyboard,
-            false,
-            timestamp + Duration::from_secs(1),
-            999,
-            DebounceWindows::uniform(long_window),
-            || timestamp,
-        );
-        assert!(duplicate.first.is_none());
-        assert!(duplicate.second.is_none());
-        assert_eq!(store.slots[0], before);
+        // One stamped once the window has passed reports the pending release.
+        let due = feed(&mut store, false, window, 1_000, window + Duration::from_millis(1));
+        let edge = due.first.expect("due release");
+        assert!(!edge.pressed);
+        assert_eq!(edge.timestamp, timestamp);
+        assert!(due.second.is_none());
+    }
 
-        let shortened = debounce_input_edge_in_store_mut(
-            &mut store,
-            0,
-            TEST_MASK,
-            InputSource::Keyboard,
-            false,
-            timestamp + Duration::from_secs(2),
-            1_000,
-            DebounceWindows::uniform(Duration::from_millis(10)),
-            || timestamp + Duration::from_millis(20),
+    #[test]
+    fn reported_edges_depend_only_on_event_times() {
+        // Taps with chatter, and a release only the timer reports. Each event
+        // is received late by its own delay, up to the arrival slack, and the
+        // timer runs at different rates.
+        const RAW: [(bool, u64); 12] = [
+            (true, 0),
+            (false, 3),
+            (true, 9),
+            (false, 40),
+            (true, 52),
+            (false, 55),
+            (true, 90),
+            (false, 105),
+            (true, 108),
+            (false, 130),
+            (true, 150),
+            (false, 155),
+        ];
+        let windows = DebounceWindows::uniform(Duration::from_millis(20));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let run = |delays: [u64; 12], flush_every: u64| {
+            let mut store = DebounceStore::new();
+            store.prepare_slots(1);
+            let mut edges = Vec::new();
+            let mut clock = 0;
+            let mut flush_until = |store: &mut DebounceStore, until: u64, edges: &mut Vec<_>| {
+                while clock + flush_every <= until {
+                    clock += flush_every;
+                    while let Some(edge) = next_due_edge(store, at(clock), windows) {
+                        edges.push((edge.pressed, edge.timestamp));
+                    }
+                }
+            };
+            let mut last_received = 0;
+            for ((pressed, stamp), delay) in RAW.into_iter().zip(delays) {
+                let received = stamp + delay;
+                assert!(received >= last_received, "one input's events arrive in order");
+                last_received = received;
+                flush_until(&mut store, received, &mut edges);
+                let step = debounce_input_edge_in_store_mut(
+                    &mut store,
+                    0,
+                    TEST_MASK,
+                    InputSource::Gamepad,
+                    pressed,
+                    at(stamp),
+                    stamp,
+                    windows,
+                    || at(received),
+                );
+                edges.extend(
+                    step.first
+                        .into_iter()
+                        .chain(step.second)
+                        .map(|edge| (edge.pressed, edge.timestamp)),
+                );
+            }
+            flush_until(&mut store, 300, &mut edges);
+            edges
+        };
+        let reference = run([0; 12], 1);
+        assert_eq!(
+            reference,
+            [
+                (true, at(0)),
+                (false, at(40)),
+                (true, at(90)),
+                (false, at(130)),
+                (true, at(150)),
+                (false, at(155)),
+            ]
         );
-        assert!(shortened.first.is_some_and(|edge| !edge.pressed));
-        assert!(shortened.second.is_none());
+        // In the first jittered run the release stamped 105 ms, inside the
+        // window after the press at 90 ms, arrives at 115 ms, after it.
+        let jittered = [
+            [9, 6, 0, 10, 0, 7, 0, 10, 7, 10, 0, 5],
+            [0, 10, 4, 0, 10, 8, 3, 0, 10, 0, 10, 6],
+        ];
+        for (delays, flush_every) in [
+            ([0; 12], 7),
+            (jittered[0], 1),
+            (jittered[0], 5),
+            (jittered[1], 16),
+            ([10; 12], 3),
+        ] {
+            assert_eq!(
+                run(delays, flush_every),
+                reference,
+                "delays {delays:?} ms, flushed every {flush_every} ms"
+            );
+        }
     }
 
     #[test]
@@ -1259,6 +1368,7 @@ mod tests {
             debounce_emit_if_due(
                 &mut state,
                 TEST_SLOT,
+                t0 + Duration::from_millis(50),
                 t0 + Duration::from_millis(50),
                 windows,
             ),
@@ -1346,7 +1456,7 @@ mod tests {
         let mut emitted = Vec::new();
         assert!(emit_due_debounce_edges_from(
             &states,
-            due0,
+            due0 + INPUT_ARRIVAL_SLACK,
             windows,
             |edge| emitted.push(edge)
         ));
@@ -1358,7 +1468,7 @@ mod tests {
         emitted.clear();
         assert!(emit_due_debounce_edges_from(
             &states,
-            due1,
+            due1 + INPUT_ARRIVAL_SLACK,
             windows,
             |edge| emitted.push(edge)
         ));
@@ -1370,7 +1480,7 @@ mod tests {
         emitted.clear();
         assert!(!emit_due_debounce_edges_from(
             &states,
-            due0 + window,
+            due0 + window + INPUT_ARRIVAL_SLACK,
             windows,
             |edge| emitted.push(edge)
         ));
@@ -1380,7 +1490,7 @@ mod tests {
         emitted.clear();
         assert!(!emit_due_debounce_edges_from(
             &states,
-            due1 + window,
+            due1 + window + INPUT_ARRIVAL_SLACK,
             windows,
             |edge| emitted.push(edge)
         ));
@@ -1416,24 +1526,25 @@ mod tests {
                 // A settings change postpones the existing deadlines without
                 // emitting edges or adding duplicate scheduled slots.
                 assert_eq!(
-                    next_due_edge(&mut store, t0 + initial_window, windows),
+                    next_due_edge(&mut store, t0 + initial_window + INPUT_ARRIVAL_SLACK, windows),
                     None
                 );
                 assert_eq!(store.due_slots.len(), 3);
             }
             let due = t0 + window;
+            let settled = due + INPUT_ARRIVAL_SLACK;
             for slot in [2, 5, 7] {
-                let edge = next_due_edge(&mut store, due, windows).expect("due release");
+                let edge = next_due_edge(&mut store, settled, windows).expect("due release");
                 assert_eq!(edge.input_slot, slot);
                 assert!(!edge.pressed);
                 assert_eq!(edge.timestamp, raw_release);
                 assert_eq!(edge.timestamp_host_nanos, 123);
                 assert_eq!(edge.stored_at, raw_release);
-                assert_eq!(edge.emitted_at, due);
+                assert_eq!(edge.emitted_at, settled);
                 assert_eq!(store.due_slots.len(), 3, "releases await cleanup");
             }
-            assert_eq!(next_due_edge(&mut store, due, windows), None);
-            assert_eq!(next_due_edge(&mut store, due + window, windows), None);
+            assert_eq!(next_due_edge(&mut store, settled, windows), None);
+            assert_eq!(next_due_edge(&mut store, settled + window, windows), None);
             assert!(store.due_slots.is_empty());
             assert_eq!(store.active_len, 0);
         }

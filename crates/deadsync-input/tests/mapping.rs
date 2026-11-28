@@ -1,5 +1,6 @@
 use deadlib_platform::input::{KeyCode, PadCode, PadDir, PadEvent, PadId, RawKeyboardEvent};
 use deadsync_core::input::InputSource;
+use deadsync_input::debounce::INPUT_ARRIVAL_SLACK;
 use deadsync_input::keymap::InputState;
 use deadsync_input::{
     GamepadCodeBinding, InputBinding, InputEvent, Keymap, VirtualAction,
@@ -27,7 +28,7 @@ fn held_state_tracks_releases_while_a_replacement_screen_loads() {
     let release = start + Duration::from_millis(1);
     assert_eq!(input.map_key(input.key_event(raw(false, release)), || release).count(), 0);
     assert!(input.is_down(&press), "pending debounce is still held");
-    let due = start + Duration::from_millis(8);
+    let due = start + Duration::from_millis(8) + INPUT_ARRIVAL_SLACK;
     let events = input.next_due(due).unwrap().collect::<Vec<_>>();
     assert!(!events[0].pressed);
     assert!(!input.is_down(&press), "release survives the absence of a screen recipient");
@@ -690,7 +691,7 @@ fn combined_debounce_drain_flushes_due_keyboard_and_pad_releases() {
         .for_each(|event| immediate.push(event));
     assert!(immediate.is_empty(), "both releases should be delayed");
 
-    let now = timestamp + Duration::from_millis(3);
+    let now = timestamp + Duration::from_millis(3) + INPUT_ARRIVAL_SLACK;
     let mut delayed = Vec::new();
     while let Some(events) = input.next_due(now) {
         delayed.extend(events);
@@ -760,7 +761,7 @@ fn raw_system_controls_bypass_repeat_and_debounce() {
     assert_eq!(released.system_mask, system_mask);
     assert_eq!(input.map_key(released, || timestamp).count(), 0);
     let due: Vec<_> = input
-        .next_due(timestamp + Duration::from_millis(20))
+        .next_due(timestamp + Duration::from_millis(20) + INPUT_ARRIVAL_SLACK)
         .expect("delayed release")
         .collect();
     assert_eq!(
@@ -789,7 +790,7 @@ fn delayed_edges_preserve_raw_and_receipt_timestamps_at_boundary() {
     );
     let mut input = InputState::new(&km, 0.02);
     let raw_time = Instant::now();
-    let receipt = raw_time + Duration::from_micros(100_000);
+    let receipt = raw_time + Duration::from_micros(5_000);
     let press = RawKeyboardEvent {
         code: KeyCode::ArrowLeft,
         pressed: true,
@@ -813,7 +814,9 @@ fn delayed_edges_preserve_raw_and_receipt_timestamps_at_boundary() {
         input.map_key(input.key_event(release), || stored).count(),
         0
     );
-    let due = receipt + Duration::from_micros(20_000);
+    // The window runs from the press's own time, and the flush waits out
+    // the arrival slack.
+    let due = raw_time + Duration::from_micros(20_000) + INPUT_ARRIVAL_SLACK;
     assert!(input.next_due(due - Duration::from_nanos(1)).is_none());
     let events: Vec<_> = input
         .next_due(due)
@@ -850,7 +853,7 @@ fn consumed_keys_and_independent_streams_do_not_change_debounce_state() {
     let _consumed = first.key_event(raw);
     assert!(
         first
-            .next_due(timestamp + Duration::from_millis(20))
+            .next_due(timestamp + Duration::from_millis(20) + INPUT_ARRIVAL_SLACK)
             .is_none()
     );
     assert_eq!(first.map_key(first.key_event(raw), || timestamp).count(), 1);
@@ -928,7 +931,7 @@ fn rebind_replaces_system_actions_and_discards_pending_edges() {
     input.set_keymap(&replacement);
     assert!(
         input
-            .next_due(timestamp + Duration::from_millis(20))
+            .next_due(timestamp + Duration::from_millis(20) + INPUT_ARRIVAL_SLACK)
             .is_none()
     );
     let key = input.key_event(raw);
