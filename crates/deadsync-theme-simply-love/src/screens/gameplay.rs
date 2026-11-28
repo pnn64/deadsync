@@ -51,7 +51,7 @@ use deadsync_gameplay::{
     AUTOSYNC_OFFSET_SAMPLE_COUNT, AutosyncMode, CourseDisplayCarry, CourseDisplayTiming,
     CourseDisplayTotals, CourseLifeConfig, ExitTransitionKind,
     FantasticWindowOptions, GameplayAction, GameplayAudioSnapshot, GameplayConfig,
-    GameplaySession, GameplayViewport, HoldToExitKey, LeadInTiming, RECEPTOR_Y_OFFSET_FROM_CENTER,
+    GameplayFrameTime, GameplaySession, GameplayViewport, HoldToExitKey, LeadInTiming, RECEPTOR_Y_OFFSET_FROM_CENTER,
     RECEPTOR_Y_OFFSET_FROM_CENTER_REVERSE, ReplayInputEdge, ReplayOffsetSnapshot,
     autosync_mode_status_line, blue_fantastic_window_ms,
     exit_transition_alpha, scroll_receptor_y,
@@ -1899,9 +1899,9 @@ pub(crate) fn song_lua_transition_screen(
 /// Runtime audio commands remain queued until the shell executes them.
 pub fn update(
     state: &mut State, delta_time: f32, audio_snapshot: GameplayAudioSnapshot,
-    fallback_host_nanos: impl FnOnce() -> u64, effects: &mut Vec<ThemeEffect>,
+    frame_time: GameplayFrameTime, effects: &mut Vec<ThemeEffect>,
 ) {
-    update_with_input(state, delta_time, audio_snapshot, fallback_host_nanos, effects, |_| {});
+    update_with_input(state, delta_time, audio_snapshot, frame_time, effects, |_| {});
 }
 
 /// Deliver frame-owned input after Update and before authored Draw, matching
@@ -1910,7 +1910,7 @@ pub fn update_with_input(
     state: &mut State,
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
-    fallback_host_nanos: impl FnOnce() -> u64,
+    frame_time: GameplayFrameTime,
     effects: &mut Vec<ThemeEffect>,
     after_update_input: impl FnOnce(&mut State),
 ) {
@@ -1918,7 +1918,7 @@ pub fn update_with_input(
         &mut GameplayEffects(state),
         delta_time,
         audio_snapshot,
-        fallback_host_nanos,
+        frame_time,
         effects,
         |host| after_update_input(host.0),
     );

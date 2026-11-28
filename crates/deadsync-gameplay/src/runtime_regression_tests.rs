@@ -1215,7 +1215,7 @@ mod runtime_regression_tests {
             },
             ..Default::default()
         };
-        state.update_gameplay_frame(delta, snapshot, "unused", || 1);
+        state.update_gameplay_frame(delta, snapshot, "unused", GameplayFrameTime::at(1));
     }
 
     fn set_regression_mine(
@@ -3096,19 +3096,19 @@ mod runtime_regression_tests {
         state.set_gameplay_paused(true);
         assert_eq!(state.drain_audio_commands().collect::<Vec<_>>(), vec![GameplayAudioCommand::PauseMusic(true)]);
         let mut prepared = false;
-        state.update_gameplay_frame_with_pre_player(0.5, snapshot, "unused", || 1, |_| prepared = true);
+        state.update_gameplay_frame_with_pre_player(0.5, snapshot, "unused", GameplayFrameTime::at(1), |_| prepared = true);
         assert!(prepared, "paused frames still prepare live actors");
         assert_eq!(state.boundary.total_elapsed_in_screen, 1.5);
         assert!(state.chart_runtime.notes[0].result.is_none(), "paused autoplay cannot judge");
         state.set_gameplay_paused(false);
-        state.update_gameplay_frame(0.0, snapshot, "unused", || 1);
+        state.update_gameplay_frame(0.0, snapshot, "unused", GameplayFrameTime::at(1));
         assert!(state.chart_runtime.notes[0].result.is_some());
         let life = state.active_hold(0).unwrap().life;
         state.set_gameplay_paused(true);
-        state.update_gameplay_frame(0.6, snapshot, "unused", || 1);
+        state.update_gameplay_frame(0.6, snapshot, "unused", GameplayFrameTime::at(1));
         assert_eq!(state.active_hold(0).unwrap().life, life);
         state.set_gameplay_paused(false);
-        state.update_gameplay_frame(0.01, snapshot, "unused", || 1);
+        state.update_gameplay_frame(0.01, snapshot, "unused", GameplayFrameTime::at(1));
         assert!(state.active_hold(0).unwrap().life < life, "normal frame decay resumes");
         state.set_gameplay_paused(true);
         state.clock.song_position.current_music_time_ns = state.music_end_time_ns() + 1_000_000_000;
@@ -3154,7 +3154,7 @@ mod runtime_regression_tests {
                 },
                 ..Default::default()
             };
-            state.update_gameplay_frame(0.1, snapshot, "unused", || 1);
+            state.update_gameplay_frame(0.1, snapshot, "unused", GameplayFrameTime::at(music_nanos as u64));
             assert_eq!(state.current_music_time_ns(), music_nanos);
             assert_eq!(state.mods.attacks.visual[0].move_x_cols[0], expected_x);
             assert_eq!(state.mods.attacks.visual[0].move_y_cols[0], Some(0.5));
@@ -3227,8 +3227,8 @@ mod runtime_regression_tests {
         };
         let screen_start = state.boundary.total_elapsed_in_screen;
         state.set_player_option_clock_deltas([0.25, 0.5]);
-        state.update_gameplay_frame(0.125, snapshot, "unused", || 1);
-        control.update_gameplay_frame(0.125, snapshot, "unused", || 1);
+        state.update_gameplay_frame(0.125, snapshot, "unused", GameplayFrameTime::at(1));
+        control.update_gameplay_frame(0.125, snapshot, "unused", GameplayFrameTime::at(1));
         assert_gameplay_clocks_match(&state, &control);
         assert_eq!(state.mods.attacks.appearance[0].sudden_offset, -0.75);
         assert_eq!(state.mods.attacks.appearance[1].sudden_offset, -0.5);
@@ -3242,8 +3242,8 @@ mod runtime_regression_tests {
 
         // A captured timer is one-shot. The following ordinary update uses its
         // screen delta independently for both players, even if audio is still.
-        state.update_gameplay_frame(0.125, snapshot, "unused", || 1);
-        control.update_gameplay_frame(0.125, snapshot, "unused", || 1);
+        state.update_gameplay_frame(0.125, snapshot, "unused", GameplayFrameTime::at(1));
+        control.update_gameplay_frame(0.125, snapshot, "unused", GameplayFrameTime::at(1));
         assert_gameplay_clocks_match(&state, &control);
         assert_eq!(state.mods.attacks.appearance[0].sudden_offset, -0.625);
         assert_eq!(state.mods.attacks.appearance[1].sudden_offset, -0.375);
@@ -3251,8 +3251,8 @@ mod runtime_regression_tests {
         assert_eq!(state.mods.expand_seconds, [0.25; MAX_PLAYERS]);
 
         state.set_player_option_clock_deltas([0.0, 0.0]);
-        state.update_gameplay_frame(0.125, snapshot, "unused", || 1);
-        control.update_gameplay_frame(0.125, snapshot, "unused", || 1);
+        state.update_gameplay_frame(0.125, snapshot, "unused", GameplayFrameTime::at(1));
+        control.update_gameplay_frame(0.125, snapshot, "unused", GameplayFrameTime::at(1));
         assert_gameplay_clocks_match(&state, &control);
         assert_eq!(state.mods.attacks.appearance[0].sudden_offset, -0.625);
         assert_eq!(state.mods.attacks.appearance[1].sudden_offset, -0.375);
@@ -3320,7 +3320,7 @@ mod runtime_regression_tests {
                     },
                     ..Default::default()
                 };
-                state.update_gameplay_frame(0.02, snapshot, "unused", || 1);
+                state.update_gameplay_frame(0.02, snapshot, "unused", GameplayFrameTime::at(1));
                 assert_eq!(
                     state.chart_runtime.notes[0].result.as_ref().unwrap().grade,
                     JudgeGrade::Fantastic,
@@ -3340,12 +3340,12 @@ mod runtime_regression_tests {
                 );
 
                 state.set_gameplay_paused(true);
-                state.update_gameplay_frame(0.25, snapshot, "unused", || 1);
+                state.update_gameplay_frame(0.25, snapshot, "unused", GameplayFrameTime::at(1));
                 assert_eq!(state.active_hold(0).unwrap().life, life);
                 assert!(state.active_hold_for_render(0).is_none());
 
                 state.set_gameplay_paused(false);
-                state.update_gameplay_frame(0.01, snapshot, "unused", || 1);
+                state.update_gameplay_frame(0.01, snapshot, "unused", GameplayFrameTime::at(1));
                 assert_eq!(state.active_hold_for_render(0).unwrap().note_index, 0);
                 assert_eq!(
                     hold_head_render_flags(state.active_hold_for_render(0), 1.02, 1.0),

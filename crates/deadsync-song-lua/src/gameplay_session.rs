@@ -15,9 +15,9 @@ use deadlib_present::actors::{ActorResourceArena, SpriteSource};
 use deadlib_present::texture::TextureContext;
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_gameplay::{
-    GameplayAction, GameplayAudioSnapshot, GameplayExit, GameplayInputPlayerSide,
-    GameplayProfileData, GameplayRuntimeState, handle_core_input, update_core,
-    update_core_with_pre_player,
+    GameplayAction, GameplayAudioSnapshot, GameplayExit, GameplayFrameTime,
+    GameplayInputPlayerSide, GameplayProfileData, GameplayRuntimeState, handle_core_input,
+    update_core, update_core_with_pre_player,
 };
 use deadsync_input::{
     CallbackInputState, HeldCallbackInputs, InputEvent, PhysicalInput, VirtualAction,
@@ -319,7 +319,7 @@ where
         &mut self,
         delta_time: f32,
         audio_snapshot: GameplayAudioSnapshot,
-        fallback_host_nanos: impl FnOnce() -> u64,
+        frame_time: GameplayFrameTime,
         resolve_presentation: impl FnOnce(&str) -> Result<S, String>,
         emit: impl FnMut(SongLuaGameplayEffect<S>),
         update_visuals: impl FnOnce(&GameplayRuntimeState<P, O, C, D>, f32),
@@ -329,7 +329,7 @@ where
             |stage| (&mut stage.gameplay, &mut stage.song_lua),
             delta_time,
             audio_snapshot,
-            fallback_host_nanos,
+            frame_time,
             |name| match name.unwrap_or_default() {
                 "" | "ScreenEvaluationStage" => Ok(SongLuaGameplayEffect::Action(
                     GameplayAction::NavigateNoFade(GameplayExit::Complete),
@@ -981,7 +981,7 @@ pub fn update<H: SongLuaGameplayHost>(
     host: &mut H,
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
-    fallback_host_nanos: impl FnOnce() -> u64,
+    frame_time: GameplayFrameTime,
     effects: &mut Vec<H::Effect>,
     after_update_input: impl FnOnce(&mut H),
 ) where
@@ -991,7 +991,7 @@ pub fn update<H: SongLuaGameplayHost>(
         host,
         delta_time,
         audio_snapshot,
-        fallback_host_nanos,
+        frame_time,
         H::next_screen_effect,
         |effect| {
             effects.push(match effect {
@@ -1010,7 +1010,7 @@ pub fn update_with_effects<H: SongLuaGameplayHost, S>(
     host: &mut H,
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
-    fallback_host_nanos: impl FnOnce() -> u64,
+    frame_time: GameplayFrameTime,
     resolve_screen: impl FnOnce(Option<&str>) -> Result<S, String>,
     emit: impl FnMut(SongLuaGameplayEffect<S>),
     after_update_input: impl FnOnce(&mut H),
@@ -1022,7 +1022,7 @@ pub fn update_with_effects<H: SongLuaGameplayHost, S>(
         H::gameplay_parts,
         delta_time,
         audio_snapshot,
-        fallback_host_nanos,
+        frame_time,
         |name| resolve_screen(name).map(SongLuaGameplayEffect::Navigate),
         emit,
         H::update_gameplay_visuals,
@@ -1040,7 +1040,7 @@ fn drive_frame<H, P: GameplayProfileData, O, C, D, S>(
     ),
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
-    fallback_host_nanos: impl FnOnce() -> u64,
+    frame_time: GameplayFrameTime,
     next_screen_effect: impl FnOnce(Option<&str>) -> Result<SongLuaGameplayEffect<S>, String>,
     mut emit: impl FnMut(SongLuaGameplayEffect<S>),
     update_visuals: impl FnOnce(&mut H, f32),
@@ -1059,19 +1059,14 @@ fn drive_frame<H, P: GameplayProfileData, O, C, D, S>(
         {
             session.output.errors.push(error.to_string());
         }
-        let host_nanos = audio_snapshot.stream_clock.valid_at_host_nanos;
-        let uptime_seconds = if session.scene.is_some() && host_nanos != 0 {
-            Some(host_nanos as f64 / 1_000_000_000.0)
-        } else {
-            None
-        };
+        let uptime_seconds = session.scene.is_some().then_some(frame_time.uptime_seconds);
         let action = if let Some(scene) = &mut session.scene {
             let errors = &mut session.output.errors;
             update_core_with_pre_player(
                 game,
                 delta_time,
                 audio_snapshot,
-                fallback_host_nanos,
+                frame_time,
                 |game| {
                     let mut frame = SongLuaLiveFrame::from_gameplay(game, delta_time);
                     frame.uptime_seconds = uptime_seconds;
@@ -1085,7 +1080,7 @@ fn drive_frame<H, P: GameplayProfileData, O, C, D, S>(
                 },
             )
         } else {
-            update_core(game, delta_time, audio_snapshot, fallback_host_nanos)
+            update_core(game, delta_time, audio_snapshot, frame_time)
         };
         if session.scene.is_none()
             && matches!(

@@ -612,7 +612,7 @@ mod looping_rooms {
                         stream_clock: deadsync_gameplay::GameplayStreamClockSnapshot {
                             music_nanos: music, has_music_mapping: true, valid_at_host_nanos: host, ..Default::default()
                         }, ..Default::default()
-                    }, || host, &mut Vec::new());
+                    }, GameplayFrameTime::at(host), &mut Vec::new());
                     state.set_current_music_time_ns(music);
                     let Some(expected) = frames.get(&update.sequence) else { continue; };
                     assert_eq!(update.seconds, update.visible_seconds);

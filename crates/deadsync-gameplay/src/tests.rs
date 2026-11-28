@@ -7277,184 +7277,103 @@ mod tests {
 
     #[test]
     fn display_clock_snaps_on_first_update() {
-        let mut clock = FrameStableDisplayClock::new(song_time_ns_from_seconds(10.0));
+        let mut clock = DisplayClock::new(song_time_ns_from_seconds(10.0));
         let mut events = Vec::new();
+        let target = song_time_ns_from_seconds(20.0);
 
-        let display_time = song_time_ns_to_seconds(frame_stable_display_clock_step(
-            &mut clock,
-            song_time_ns_from_seconds(20.0),
-            1.0 / 60.0,
-            1.0,
-            true,
-            |event| events.push(event.kind),
-        ));
+        let shown = clock.step(target, 1.0, true, |event| events.push(event.kind));
 
-        assert_near(display_time, 20.0);
+        assert_eq!(shown, target);
         assert!(events.is_empty());
         assert_near(clock.health().error_seconds, 0.0);
         assert!(!clock.health().catching_up);
     }
 
     #[test]
-    fn display_clock_advances_smoothly_toward_target() {
-        let mut clock = FrameStableDisplayClock::new(song_time_ns_from_seconds(100.0));
-        let mut events = Vec::new();
-
-        let display_time = song_time_ns_to_seconds(frame_stable_display_clock_step(
-            &mut clock,
-            song_time_ns_from_seconds(100.05),
-            1.0 / 60.0,
-            1.0,
-            false,
-            |event| events.push(event.kind),
-        ));
-
-        assert!(display_time > 100.0);
-        assert!(display_time < 100.05);
-        assert!(events.contains(&DisplayClockDiagEventKind::TargetJump));
-        assert!(clock.health().catching_up);
+    fn display_clock_shows_the_present_time_exactly() {
+        let mut clock = DisplayClock::new(song_time_ns_from_seconds(100.0));
+        for target in [100_016_666_667, 100_033_333_333, 100_050_000_000] {
+            let mut events = Vec::new();
+            assert_eq!(clock.step(target, 1.0, false, |event| events.push(event.kind)), target);
+            assert!(events.is_empty());
+            assert!(!clock.health().catching_up);
+        }
     }
 
     #[test]
-    fn display_clock_resets_when_far_from_target() {
-        let mut clock = FrameStableDisplayClock::new(song_time_ns_from_seconds(100.0));
+    fn display_clock_holds_through_a_small_step_back() {
+        let start = song_time_ns_from_seconds(100.0);
+        let mut clock = DisplayClock::new(start);
         let mut events = Vec::new();
 
-        let display_time = song_time_ns_to_seconds(frame_stable_display_clock_step(
-            &mut clock,
-            song_time_ns_from_seconds(101.0),
-            1.0 / 60.0,
-            1.0,
-            false,
-            |event| events.push(event.kind),
-        ));
+        let shown = clock.step(start - 8_000_000, 1.0, false, |event| events.push(event.kind));
+        assert_eq!(shown, start);
+        assert_eq!(events, vec![DisplayClockDiagEventKind::HoldStart]);
+        assert!(clock.health().catching_up);
+        assert_near(clock.health().error_seconds, -0.008);
 
-        assert_near(display_time, 101.0);
-        assert_eq!(events, vec![DisplayClockDiagEventKind::ResetJump]);
-        assert_near(clock.health().error_seconds, 0.0);
+        // Still behind: the picture keeps holding, with no second event.
+        let shown = clock.step(start - 1, 1.0, false, |event| events.push(event.kind));
+        assert_eq!(shown, start);
+        assert_eq!(events.len(), 1);
+
+        // Past the shown time again: the clock is shown as is.
+        let ahead = start + 4_000_000;
+        assert_eq!(clock.step(ahead, 1.0, false, |event| events.push(event.kind)), ahead);
         assert!(!clock.health().catching_up);
     }
 
     #[test]
-    fn display_clock_delta_change_matches_a_fresh_clock() {
-        let start = song_time_ns_from_seconds(100.0);
-        let target = song_time_ns_from_seconds(100.02);
-        let mut warmed = FrameStableDisplayClock::new(start);
-        frame_stable_display_clock_step(
-            &mut warmed,
-            song_time_ns_from_seconds(100.01),
-            1.0 / 60.0,
-            1.0,
-            false,
-            |_| {},
-        );
-        warmed.reset(start);
+    fn display_clock_jumps_when_far_from_the_clock() {
+        for target_seconds in [101.0, 99.0] {
+            let mut clock = DisplayClock::new(song_time_ns_from_seconds(100.0));
+            let mut events = Vec::new();
+            let target = song_time_ns_from_seconds(target_seconds);
 
-        let mut warmed_events = Vec::new();
-        let warmed_time = frame_stable_display_clock_step(
-            &mut warmed,
-            target,
-            1.0 / 120.0,
-            1.0,
-            false,
-            |event| warmed_events.push(event.kind),
-        );
-        let mut fresh = FrameStableDisplayClock::new(start);
-        let mut fresh_events = Vec::new();
-        let fresh_time =
-            frame_stable_display_clock_step(&mut fresh, target, 1.0 / 120.0, 1.0, false, |event| {
-                fresh_events.push(event.kind)
-            });
+            let shown = clock.step(target, 1.0, false, |event| events.push(event.kind));
 
-        assert_eq!(warmed_time, fresh_time);
-        assert_eq!(warmed_events, fresh_events);
-        assert!(warmed_time > start && warmed_time < target);
+            assert_eq!(shown, target);
+            assert_eq!(events, vec![DisplayClockDiagEventKind::ResetJump]);
+            assert!(!clock.health().catching_up);
+        }
     }
 
     #[test]
-    fn display_clock_rate_change_recomputes_reset_window() {
+    fn display_clock_reset_window_scales_with_music_rate() {
+        // The window is 100 ms of real time: 150 ms of song time is a jump at
+        // 1x but only a hold at 2x.
         let start = song_time_ns_from_seconds(100.0);
-        let target = song_time_ns_from_seconds(100.15);
-        let mut clock = FrameStableDisplayClock::new(start);
-        frame_stable_display_clock_step(
-            &mut clock,
-            song_time_ns_from_seconds(100.01),
-            1.0 / 60.0,
-            1.0,
-            false,
-            |_| {},
-        );
-        clock.reset(start);
-
+        let target = start - 150_000_000;
         let mut events = Vec::new();
-        let display_time =
-            frame_stable_display_clock_step(&mut clock, target, 1.0 / 60.0, 2.0, false, |event| {
-                events.push(event.kind)
-            });
 
-        assert_ne!(display_time, target);
-        assert!(!events.contains(&DisplayClockDiagEventKind::ResetJump));
-        assert!(display_time > start && display_time < target);
-    }
+        let mut clock = DisplayClock::new(start);
+        assert_eq!(clock.step(target, 2.0, false, |event| events.push(event.kind)), start);
+        assert_eq!(events, vec![DisplayClockDiagEventKind::HoldStart]);
 
-    #[test]
-    fn display_clock_rate_change_recomputes_step_thresholds() {
-        let start = song_time_ns_from_seconds(100.0);
-        let target = song_time_ns_from_seconds(100.05);
-        let mut clock = FrameStableDisplayClock::new(start);
-        frame_stable_display_clock_step(
-            &mut clock,
-            song_time_ns_from_seconds(100.01),
-            1.0 / 60.0,
-            1.0,
-            false,
-            |_| {},
-        );
-        clock.reset(start);
-
-        let mut events = Vec::new();
-        frame_stable_display_clock_step(&mut clock, target, 1.0 / 60.0, 2.0, false, |event| {
-            events.push(event.kind)
-        });
-
-        assert!(!events.contains(&DisplayClockDiagEventKind::TargetJump));
+        events.clear();
+        let mut clock = DisplayClock::new(start);
+        assert_eq!(clock.step(target, 1.0, false, |event| events.push(event.kind)), target);
+        assert_eq!(events, vec![DisplayClockDiagEventKind::ResetJump]);
     }
 
     #[test]
     fn gameplay_display_clock_state_steps_and_records_diag_events() {
-        let mut state = GameplayDisplayClockState::new(song_time_ns_from_seconds(100.0));
+        let start = song_time_ns_from_seconds(100.0);
+        let mut state = GameplayDisplayClockState::new(start);
 
-        let display_time = song_time_ns_to_seconds(state.step(
-            500,
-            song_time_ns_from_seconds(100.05),
-            1.0 / 60.0,
-            1.0,
-            false,
-            true,
-        ));
-
-        assert!(display_time > 100.0);
-        assert!(display_time < 100.05);
+        assert_eq!(state.step(500, start - 5_000_000, 1.0, false, true), start);
         assert!(state.health().catching_up);
         assert!(state.diag_trigger_seq() > 0);
 
         let mut recent = Vec::new();
         state.collect_diag_events(500, 1, &mut recent);
-        assert!(
-            recent
-                .iter()
-                .any(|event| event.kind == DisplayClockDiagEventKind::TargetJump)
-        );
+        assert!(recent.iter().any(|event| {
+            event.kind == DisplayClockDiagEventKind::HoldStart && event.at_host_nanos == 500
+        }));
 
         let previous_seq = state.diag_trigger_seq();
-        state.step(
-            600,
-            song_time_ns_from_seconds(100.1),
-            1.0 / 60.0,
-            1.0,
-            false,
-            false,
-        );
+        let far = song_time_ns_from_seconds(101.0);
+        assert_eq!(state.step(600, far, 1.0, false, false), far);
         assert_eq!(state.diag_trigger_seq(), previous_seq);
     }
 
@@ -7483,7 +7402,7 @@ mod tests {
     #[test]
     fn display_clock_diag_ring_collects_recent_events() {
         let step = DisplayClockStepEvent {
-            kind: DisplayClockDiagEventKind::TargetJump,
+            kind: DisplayClockDiagEventKind::HoldStart,
             target_time_sec: 2.0,
             previous_time_sec: 1.0,
             current_time_sec: 1.5,
@@ -7496,7 +7415,7 @@ mod tests {
         ring.push(DisplayClockDiagEvent::from_step_event(
             200,
             DisplayClockStepEvent {
-                kind: DisplayClockDiagEventKind::ClampStep,
+                kind: DisplayClockDiagEventKind::ResetJump,
                 ..step
             },
         ));
@@ -7506,14 +7425,14 @@ mod tests {
 
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].at_host_nanos, 200);
-        assert_eq!(recent[0].kind, DisplayClockDiagEventKind::ClampStep);
+        assert_eq!(recent[0].kind, DisplayClockDiagEventKind::ResetJump);
         assert!(ring.last_trigger_seq() > 0);
     }
 
     #[test]
     fn display_clock_diag_ring_keeps_bounded_recent_order() {
         let step = DisplayClockStepEvent {
-            kind: DisplayClockDiagEventKind::TargetJump,
+            kind: DisplayClockDiagEventKind::HoldStart,
             target_time_sec: 0.0,
             previous_time_sec: 0.0,
             current_time_sec: 0.0,
@@ -15489,63 +15408,6 @@ mod tests {
 
         assert!(state.set_rate(-2.0));
         assert_eq!(state.rate(), 1.0);
-    }
-
-    #[test]
-    fn note_scroll_clock_selects_raw_or_frame_stable_time() {
-        let raw_time_ns = song_time_ns_from_seconds(10.0);
-        let frame_stable_time_ns = raw_time_ns.saturating_add(4_000_000);
-
-        assert_eq!(
-            note_scroll_music_time_ns(
-                GameplayNoteScrollClock::RawAudio,
-                raw_time_ns,
-                frame_stable_time_ns,
-            ),
-            raw_time_ns
-        );
-        assert_eq!(
-            note_scroll_music_time_ns(
-                GameplayNoteScrollClock::FrameStable,
-                raw_time_ns,
-                frame_stable_time_ns,
-            ),
-            frame_stable_time_ns
-        );
-    }
-
-    #[test]
-    fn frame_stable_note_scroll_advances_through_plateau_without_snapback() {
-        let raw_time_ns = song_time_ns_from_seconds(10.0);
-        let mut clock = FrameStableDisplayClock::new(raw_time_ns);
-        let first =
-            frame_stable_display_clock_step(&mut clock, raw_time_ns, 0.004, 1.0, true, |_| {});
-        let plateau_one =
-            frame_stable_display_clock_step(&mut clock, raw_time_ns, 0.004, 1.0, false, |_| {});
-        let plateau_two =
-            frame_stable_display_clock_step(&mut clock, raw_time_ns, 0.004, 1.0, false, |_| {});
-        let resumed_raw_time_ns = raw_time_ns.saturating_add(4_000_000);
-        let after_resume = frame_stable_display_clock_step(
-            &mut clock,
-            resumed_raw_time_ns,
-            0.004,
-            1.0,
-            false,
-            |_| {},
-        );
-
-        assert_eq!(first, raw_time_ns);
-        assert!(plateau_one > first);
-        assert!(plateau_two >= plateau_one);
-        assert!(after_resume >= plateau_two);
-        assert_eq!(
-            note_scroll_music_time_ns(
-                GameplayNoteScrollClock::FrameStable,
-                resumed_raw_time_ns,
-                after_resume,
-            ),
-            after_resume
-        );
     }
 
     #[test]

@@ -145,7 +145,6 @@ include!("profile_session.rs");
 include!("input_slots.rs");
 include!("autosync.rs");
 include!("display_clock.rs");
-include!("scroll_clock.rs");
 include!("controls.rs");
 include!("stage_life.rs");
 include!("stage_score.rs");

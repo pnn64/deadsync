@@ -93,7 +93,7 @@ impl App {
             stage.stage.update(
                 delta_time,
                 audio,
-                deadlib_platform::host_time::now_nanos,
+                gameplay_runtime::frame_time(),
                 crate::navigation::song_lua_presentation_screen,
                 |effect| {
                     complete |= matches!(

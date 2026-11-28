@@ -280,7 +280,6 @@ pub struct GameplayConfig {
     pub pad_stick_seconds: f32,
     /// InputFilter release retention when reconstructing replay input snapshots.
     pub input_debounce_seconds: f32,
-    pub note_scroll_clock: GameplayNoteScrollClock,
     pub machine_pack_ini_offsets: bool,
     pub machine_default_sync_pref: SyncPref,
     pub machine_allow_per_player_global_offsets: bool,
@@ -419,7 +418,6 @@ impl Default for GameplayConfig {
             visual_delay_seconds: 0.0,
             pad_stick_seconds: 0.0,
             input_debounce_seconds: 0.02,
-            note_scroll_clock: GameplayNoteScrollClock::RawAudio,
             machine_pack_ini_offsets: false,
             machine_default_sync_pref: SyncPref::Null,
             machine_allow_per_player_global_offsets: false,
@@ -823,6 +821,29 @@ impl Default for GameplayStreamClockSnapshot {
     }
 }
 
+/// The host's times for one frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GameplayFrameTime {
+    /// Host time (`deadlib_platform::host_time`) at which this frame reaches
+    /// the screen. Visuals show the song clock read at this time.
+    pub present_host_nanos: u64,
+    /// Seconds since the process started, which song Lua reads as
+    /// `GetTimeSinceStart`.
+    pub uptime_seconds: f64,
+}
+
+impl GameplayFrameTime {
+    /// A frame on screen at `present_host_nanos`, with no process uptime.
+    #[inline(always)]
+    #[must_use]
+    pub const fn at(present_host_nanos: u64) -> Self {
+        Self {
+            present_host_nanos,
+            uptime_seconds: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GameplayAudioSnapshot {
     pub stream_clock: GameplayStreamClockSnapshot,
@@ -900,14 +921,21 @@ pub fn current_song_clock_snapshot(
     }
 }
 
+/// Song nanoseconds from the snapshot's host time to `at_host_nanos`, at the
+/// snapshot's rate.
+#[inline(always)]
+#[must_use]
+pub fn song_clock_delta_ns(snapshot: SongClockSnapshot, at_host_nanos: u64) -> i128 {
+    let dt_nanos = i128::from(at_host_nanos) - i128::from(snapshot.valid_at_host_nanos);
+    scaled_song_delta_ns(dt_nanos, snapshot.seconds_per_second)
+}
+
 /// Song time at a host time, extrapolated from the snapshot at its rate.
 #[inline(always)]
 #[must_use]
 pub fn song_clock_music_time_ns(snapshot: SongClockSnapshot, at_host_nanos: u64) -> SongTimeNs {
-    let dt_nanos = i128::from(at_host_nanos) - i128::from(snapshot.valid_at_host_nanos);
     clamp_song_time_ns(
-        i128::from(snapshot.song_time_ns)
-            + scaled_song_delta_ns(dt_nanos, snapshot.seconds_per_second),
+        i128::from(snapshot.song_time_ns) + song_clock_delta_ns(snapshot, at_host_nanos),
     )
 }
 

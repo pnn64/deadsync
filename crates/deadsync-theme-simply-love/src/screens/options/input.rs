@@ -864,9 +864,6 @@ pub(super) fn apply_submenu_choice_delta(
             SubRowId::CenteredP1Notefield => {
                 crate::SimplyLoveGameplayConfigRequest::CenterPlayerOneNotefield(new_index == 1)
             }
-            SubRowId::NoteScrollClock => crate::SimplyLoveGameplayConfigRequest::NoteScrollClock(
-                config::audio::NoteScrollClock::from_choice(new_index),
-            ),
             SubRowId::SongLuaMode => crate::SimplyLoveGameplayConfigRequest::SongLuaMode(
                 config::options::SongLuaMode::from_choice(new_index),
             ),

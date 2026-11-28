@@ -159,6 +159,16 @@ impl SongLuaGameplayHost for Host {
 }
 
 const LATE_NOTES: &str = "0000\n0000\n0000\n0000\n,\n1000\n0000\n0000\n1000";
+
+/// A frame on screen at `host_nanos`. Song Lua once read its uptime from host
+/// time, so these frames keep that uptime.
+fn host_frame(host_nanos: u64) -> game::GameplayFrameTime {
+    game::GameplayFrameTime {
+        present_host_nanos: host_nanos,
+        uptime_seconds: host_nanos as f64 / 1e9,
+    }
+}
+
 const HOST_ORIGIN: i64 = 10_000_000_000;
 
 impl Host {
@@ -257,7 +267,7 @@ impl Host {
             self,
             delta,
             snapshot,
-            || host_nanos,
+            host_frame(host_nanos),
             &mut effects,
             after_input,
         );
@@ -443,7 +453,7 @@ return Def.ActorFrame {
     stage.update(
         0.01,
         game::GameplayAudioSnapshot::default(),
-        || HOST_ORIGIN as u64,
+        host_frame(HOST_ORIGIN as u64),
         |_| -> Result<(), String> { panic!("core cancellation must use the game action") },
         |effect| effects.push(effect),
         |_, _| visual_updates += 1,
@@ -483,7 +493,7 @@ fn direct_stage_resolves_gameplay_exits_and_checks_presentation_before_end() {
         stage.update(
             0.125,
             game::GameplayAudioSnapshot::default(),
-            || HOST_ORIGIN as u64,
+            host_frame(HOST_ORIGIN as u64),
             |name| match name {
                 "ScreenUnknown" => Err(format!("unsupported gameplay destination: {name}")),
                 "ScreenExtra" => Ok("extra"),

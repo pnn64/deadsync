@@ -1,6 +1,5 @@
 use crate::app_config::{Config, DisplayMode};
 use crate::app_update as config_update;
-use crate::audio::NoteScrollClock;
 use crate::coin::CoinMode;
 use crate::null_or_die::GraphOrigin;
 use crate::options::SongLuaMode;
@@ -105,7 +104,6 @@ update_config_fn!(pub fn update_high_dpi(enabled: bool) => set_high_dpi);
 update_config_fn!(pub fn update_hide_mouse_cursor(enabled: bool) => set_hide_mouse_cursor);
 update_config_fn!(pub fn update_global_offset(offset: f32) => set_global_offset_seconds);
 update_config_fn!(pub fn update_visual_delay_seconds(delay: f32) => set_visual_delay_seconds);
-update_config_fn!(pub fn update_note_scroll_clock(clock: NoteScrollClock) => set_note_scroll_clock);
 update_config_fn!(pub fn update_song_lua_mode(mode: SongLuaMode) => set_song_lua_mode);
 update_config_fn!(pub fn update_vsync(enabled: bool) => set_vsync);
 update_config_fn!(pub fn update_max_fps(max_fps: u16) => set_max_fps);

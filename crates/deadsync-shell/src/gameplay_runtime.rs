@@ -7,7 +7,7 @@ use deadsync_chart::ChartData;
 use deadsync_config as config;
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_gameplay::{
-    GameplayAction, GameplayAudioCommand, GameplayAudioSnapshot, GameplayMiniIndicatorData, GameplayMusicCut,
+    GameplayAction, GameplayAudioCommand, GameplayAudioSnapshot, GameplayFrameTime, GameplayMiniIndicatorData, GameplayMusicCut,
     GameplayInputPlayerSide, GameplayInputPlayStyle, GameplaySession, GameplaySessionCommand,
     GameplayStreamClockSnapshot, gameplay_runtime_charts,
 };
@@ -574,6 +574,16 @@ pub(crate) fn snapshot(
     }
 }
 
+/// This frame's times. Until frames carry a predicted present time, a frame
+/// counts as on screen when it is updated.
+pub(crate) fn frame_time() -> GameplayFrameTime {
+    GameplayFrameTime {
+        present_host_nanos: deadlib_platform::host_time::now_nanos(),
+        uptime_seconds: deadlib_platform::uptime::since_start(std::time::Instant::now())
+            .as_secs_f64(),
+    }
+}
+
 pub(crate) fn drain_core(
     state: &mut deadsync_song_lua::playback::GameplayCoreState<
         deadsync_profile_gameplay::GameplayProfile,
@@ -714,7 +724,7 @@ where
     stage.update(
         delta_time,
         snapshot(music_clock),
-        deadlib_platform::host_time::now_nanos,
+        frame_time(),
         crate::navigation::song_lua_presentation_screen,
         |effect| effects.push(GameplayFrameEffect::Session(effect)),
         |game, delta| presentation.update_gameplay_visuals(game, delta),
@@ -806,7 +816,7 @@ pub(crate) fn update_practice<P, Q>(
         &mut state.gameplay.stage.gameplay,
         delta_time,
         audio_snapshot,
-        deadlib_platform::host_time::now_nanos,
+        frame_time(),
         deadlib_audio::stream::snap_music_start_sec,
         |game, event| feedback.emit(game, event),
     );

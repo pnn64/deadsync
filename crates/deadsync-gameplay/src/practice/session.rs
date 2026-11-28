@@ -3,7 +3,7 @@ use crate::practice::editor::{
     PracticeEditor, PracticeEditorCommand, PracticeEditorConfig, PracticeEditorFeedback,
     PracticeEditorRequest, PracticeEditorSnapshot, PracticeEditorSound, PracticePlayRange,
 };
-use crate::{GameplayAudioSnapshot, GameplayProfileData, GameplayRuntimeState};
+use crate::{GameplayAudioSnapshot, GameplayFrameTime, GameplayProfileData, GameplayRuntimeState};
 use deadsync_input::{InputEvent, practice::PracticeKeyEvent};
 
 const DISPLAY_BEAT_EPSILON: f32 = 0.000_1;
@@ -184,7 +184,7 @@ impl PracticeSession {
         game: &mut Game<P, O, C, D>,
         delta_time: f32,
         audio_snapshot: GameplayAudioSnapshot,
-        fallback_host_nanos: impl FnOnce() -> u64,
+        frame_time: GameplayFrameTime,
         snap_music_start: MusicStartSnap,
         feedback: impl FnMut(&Game<P, O, C, D>, PracticeEditorFeedback),
     ) -> PracticePlaybackUpdate {
@@ -203,7 +203,7 @@ impl PracticeSession {
             game,
             delta_time,
             audio_snapshot,
-            fallback_host_nanos,
+            frame_time,
             snap_music_start,
             || self.editor.clear_navigation_holds(),
         )

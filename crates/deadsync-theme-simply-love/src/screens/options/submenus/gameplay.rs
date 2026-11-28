@@ -33,15 +33,6 @@ pub(in crate::screens::options) const GAMEPLAY_OPTIONS_ROWS: &[SubRow] = &[
         inline: true,
     },
     SubRow {
-        id: SubRowId::NoteScrollClock,
-        label: lookup_key("OptionsGameplay", "NoteScrollClock"),
-        choices: &[
-            localized_choice("OptionsGameplay", "NoteScrollClockRawAudio"),
-            localized_choice("OptionsGameplay", "NoteScrollClockFrameStable"),
-        ],
-        inline: true,
-    },
-    SubRow {
         id: SubRowId::SongLuaMode,
         label: lookup_key("OptionsGameplay", "SongLua"),
         choices: &[
@@ -137,14 +128,6 @@ pub(in crate::screens::options) const GAMEPLAY_OPTIONS_ITEMS: &[Item] = &[
         help: &[HelpEntry::Paragraph(lookup_key(
             "OptionsGameplayHelp",
             "CenteredP1NotefieldHelp",
-        ))],
-    },
-    Item {
-        id: ItemId::GpNoteScrollClock,
-        name: lookup_key("OptionsGameplay", "NoteScrollClock"),
-        help: &[HelpEntry::Paragraph(lookup_key(
-            "OptionsGameplayHelp",
-            "NoteScrollClockHelp",
         ))],
     },
     Item {

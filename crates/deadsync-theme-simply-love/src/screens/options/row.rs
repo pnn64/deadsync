@@ -139,7 +139,6 @@ pub enum SubRowId {
     // Gameplay Options
     BgBrightness,
     CenteredP1Notefield,
-    NoteScrollClock,
     SongLuaMode,
     AnimatedBanners,
     ZmodRatingBox,

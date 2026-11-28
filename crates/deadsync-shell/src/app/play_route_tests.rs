@@ -3,7 +3,7 @@ use super::*;
 use crate::gameplay_regression_tests::tests::{actor_tree_has_text, fixture_assets};
 use deadsync_config::theme::ThemeFlag;
 use deadsync_core::input::InputSource;
-use deadsync_gameplay::{GameplayAudioSnapshot, GameplayStreamClockSnapshot};
+use deadsync_gameplay::{GameplayAudioSnapshot, GameplayFrameTime, GameplayStreamClockSnapshot};
 use deadsync_input::VirtualAction;
 use deadsync_theme::views::GameplayLivePresentation;
 use std::process::Command as ProcessCommand;
@@ -754,7 +754,7 @@ fn complete_stage(app: &mut App, event_loop: &ActiveEventLoop) {
                 },
                 ..Default::default()
             },
-            || host,
+            GameplayFrameTime::at(host),
             crate::navigation::song_lua_presentation_screen,
             |effect| {
                 if let deadsync_song_lua::gameplay_session::SongLuaGameplayEffect::Action(action) = effect {

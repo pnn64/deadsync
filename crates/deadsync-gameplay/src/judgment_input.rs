@@ -727,26 +727,21 @@ pub fn update_core<Profile, OverlayActor, CapturedActor, StateDelta>(
     state: &mut GameplayRuntimeState<Profile, OverlayActor, CapturedActor, StateDelta>,
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
-    fallback_host_nanos: impl FnOnce() -> u64,
+    frame_time: GameplayFrameTime,
 ) -> GameplayAction
 where
     Profile: GameplayProfileData,
 {
-    state.update_gameplay_frame(
-        delta_time,
-        audio_snapshot,
-        ASSIST_TICK_SFX_PATH,
-        fallback_host_nanos,
-    )
+    state.update_gameplay_frame(delta_time, audio_snapshot, ASSIST_TICK_SFX_PATH, frame_time)
 }
 
 pub fn update_core_with_pre_player<Profile, OverlayActor, CapturedActor, StateDelta>(
     state: &mut GameplayRuntimeState<Profile, OverlayActor, CapturedActor, StateDelta>,
     delta_time: f32, audio_snapshot: GameplayAudioSnapshot,
-    fallback_host_nanos: impl FnOnce() -> u64,
+    frame_time: GameplayFrameTime,
     before_players: impl FnOnce(&mut GameplayRuntimeState<Profile, OverlayActor, CapturedActor, StateDelta>),
 ) -> GameplayAction where Profile: GameplayProfileData {
-    state.update_gameplay_frame_with_pre_player(delta_time, audio_snapshot, ASSIST_TICK_SFX_PATH, fallback_host_nanos, before_players)
+    state.update_gameplay_frame_with_pre_player(delta_time, audio_snapshot, ASSIST_TICK_SFX_PATH, frame_time, before_players)
 }
 
 #[inline(always)]

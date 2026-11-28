@@ -26,8 +26,7 @@ where
     pub fn advance_frame_clock(
         &mut self,
         audio_snapshot: GameplayAudioSnapshot,
-        delta_time: f32,
-        fallback_host_nanos: impl FnOnce() -> u64,
+        frame_time: GameplayFrameTime,
     ) -> GameplayFrameClockUpdate {
         self.clock.audio_clock.set_audio_snapshot(audio_snapshot);
 
@@ -64,23 +63,18 @@ where
         let music_time_sec = song_time_ns_to_seconds(music_time_ns);
         self.clock.song_position.current_music_time_ns = music_time_ns;
 
-        let frame_host_nanos = if song_clock.valid_at_host_nanos != 0 {
-            song_clock.valid_at_host_nanos
-        } else {
-            fallback_host_nanos()
-        };
-        let display_music_time_ns = frame_stable_display_music_time_ns(
-            &mut self.clock.display_clock,
-            frame_host_nanos,
-            music_time_ns,
-            delta_time,
+        // The frame shows the song as it sounds when the frame reaches the
+        // screen: the clock carried from its snapshot to the present time.
+        let present_music_time_ns = clamp_song_time_ns(
+            i128::from(music_time_ns)
+                + song_clock_delta_ns(song_clock, frame_time.present_host_nanos),
+        );
+        let display_music_time_ns = self.clock.display_clock.step(
+            frame_time.present_host_nanos,
+            present_music_time_ns,
             song_clock.seconds_per_second,
             first_update,
-        );
-        let visual_scroll_music_time_ns = note_scroll_music_time_ns(
-            self.setup.config.note_scroll_clock,
-            music_time_ns,
-            display_music_time_ns,
+            log::log_enabled!(log::Level::Trace),
         );
         self.clock.song_position.current_music_time_display =
             song_time_ns_to_seconds(display_music_time_ns);
@@ -91,7 +85,7 @@ where
             music_time_ns,
             music_time_sec,
             display_music_time_ns,
-            visual_scroll_music_time_ns,
+            visual_scroll_music_time_ns: display_music_time_ns,
         }
     }
 
@@ -99,10 +93,10 @@ where
         &mut self,
         audio_snapshot: GameplayAudioSnapshot,
         delta_time: f32,
-        fallback_host_nanos: impl FnOnce() -> u64,
+        frame_time: GameplayFrameTime,
     ) -> GameplayFrameBeginUpdate {
         self.clear_expired_exit_abort_text();
-        let clock = self.advance_frame_clock(audio_snapshot, delta_time, fallback_host_nanos);
+        let clock = self.advance_frame_clock(audio_snapshot, frame_time);
         let hold_to_exit_completed = self.complete_hold_to_exit_if_ready(clock.music_time_ns);
         if !hold_to_exit_completed {
             self.boundary.total_elapsed_in_screen += delta_time;
@@ -199,15 +193,15 @@ where
         delta_time: f32,
         audio_snapshot: GameplayAudioSnapshot,
         assist_sfx_path: &'static str,
-        fallback_host_nanos: impl FnOnce() -> u64,
+        frame_time: GameplayFrameTime,
     ) -> GameplayAction {
-        self.update_gameplay_frame_with_pre_player(delta_time, audio_snapshot, assist_sfx_path, fallback_host_nanos, |_| {})
+        self.update_gameplay_frame_with_pre_player(delta_time, audio_snapshot, assist_sfx_path, frame_time, |_| {})
     }
 
     /// Run screen-owned preparation after sampling audio, before Player logic.
     pub fn update_gameplay_frame_with_pre_player(
         &mut self, delta_time: f32, audio_snapshot: GameplayAudioSnapshot,
-        assist_sfx_path: &'static str, fallback_host_nanos: impl FnOnce() -> u64,
+        assist_sfx_path: &'static str, frame_time: GameplayFrameTime,
         before_players: impl FnOnce(&mut Self),
     ) -> GameplayAction {
         if let Some(action) = self.update_exit_transition(delta_time) {
@@ -224,8 +218,7 @@ where
         };
         let mut phase_timings = GameplayUpdatePhaseTimings::default();
 
-        let frame_begin =
-            self.begin_gameplay_frame(audio_snapshot, delta_time, fallback_host_nanos);
+        let frame_begin = self.begin_gameplay_frame(audio_snapshot, delta_time, frame_time);
         let frame_clock = frame_begin.clock;
         let song_clock = frame_clock.song_clock;
         let previous_music_time_ns = frame_clock.previous_music_time_ns;
@@ -3481,14 +3474,9 @@ where
         self.reset_time_to_beat_caches();
         self.clock.song_position.current_music_time_ns = music_time_ns;
         let display_time_ns = self.clock.display_clock.reset(music_time_ns);
-        let visual_scroll_time_ns = note_scroll_music_time_ns(
-            self.setup.config.note_scroll_clock,
-            music_time_ns,
-            display_time_ns,
-        );
         self.clock.song_position.current_music_time_display =
             song_time_ns_to_seconds(display_time_ns);
-        self.update_song_position_from_time(music_time_ns, display_time_ns, visual_scroll_time_ns);
+        self.update_song_position_from_time(music_time_ns, display_time_ns, display_time_ns);
     }
 
     pub fn update_song_position_from_time(

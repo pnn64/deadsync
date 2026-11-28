@@ -403,7 +403,7 @@ mod tests {
         let display = [DisplayClockDiagEvent::from_step_event(
             now - 3_000_000,
             DisplayClockStepEvent {
-                kind: DisplayClockDiagEventKind::ClampStep,
+                kind: DisplayClockDiagEventKind::HoldStart,
                 target_time_sec: 1.0,
                 previous_time_sec: 0.98,
                 current_time_sec: 0.99,
@@ -445,7 +445,7 @@ mod tests {
         assert!(lines[1].contains("age_ms=2.000"));
         assert!(lines[1].contains("dt_ms=24.000 expected_ms=8.000 x3.00"));
         assert!(lines[1].contains("display=[err_ms:-1.500 catch:1]"));
-        assert!(lines[2].contains("kind=clamp_step"));
+        assert!(lines[2].contains("kind=hold_start"));
         assert!(lines[2].contains("target_ms=1000.000"));
         assert!(lines[3].contains("kind=callback_gap value_ms=5.000 rate=48000"));
         assert!(lines[3].contains("period_ms=1.000 out_ms=4.000 qual=trusted"));

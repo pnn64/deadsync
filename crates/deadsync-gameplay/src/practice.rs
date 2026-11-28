@@ -20,8 +20,8 @@ pub struct PracticeHost<G, P> {
 }
 
 use crate::{
-    GameplayAction, GameplayAudioCommand, GameplayAudioSnapshot, GameplayProfileData,
-    GameplayRuntimeState, handle_core_input, update_core,
+    GameplayAction, GameplayAudioCommand, GameplayAudioSnapshot, GameplayFrameTime,
+    GameplayProfileData, GameplayRuntimeState, handle_core_input, update_core,
 };
 use deadsync_input::{InputEvent, VirtualAction};
 use std::path::Path;
@@ -136,14 +136,14 @@ impl PracticePlayback {
         game: &mut GameplayRuntimeState<P, O, C, D>,
         delta_time: f32,
         audio_snapshot: GameplayAudioSnapshot,
-        fallback_host_nanos: impl FnOnce() -> u64,
+        frame_time: GameplayFrameTime,
         snap_music_start: MusicStartSnap,
         before_restart: impl FnOnce(),
     ) -> PracticePlaybackUpdate {
         let Some(range) = self.range else {
             return PracticePlaybackUpdate::Editing;
         };
-        let action = update_core(game, delta_time, audio_snapshot, fallback_host_nanos);
+        let action = update_core(game, delta_time, audio_snapshot, frame_time);
         let current_time = game.current_music_time_seconds();
         let stop_time = game.music_time_for_beat(range.stop_beat);
         if current_time >= stop_time + LOOP_AFTER_SECONDS || !matches!(action, GameplayAction::None)

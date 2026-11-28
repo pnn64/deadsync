@@ -241,20 +241,6 @@ pub const fn gameplay_fail_type_from_config(
 }
 
 #[must_use]
-pub const fn gameplay_note_scroll_clock_from_config(
-    clock: deadsync_config::audio::NoteScrollClock,
-) -> deadsync_gameplay::GameplayNoteScrollClock {
-    match clock {
-        deadsync_config::audio::NoteScrollClock::RawAudio => {
-            deadsync_gameplay::GameplayNoteScrollClock::RawAudio
-        }
-        deadsync_config::audio::NoteScrollClock::FrameStable => {
-            deadsync_gameplay::GameplayNoteScrollClock::FrameStable
-        }
-    }
-}
-
-#[must_use]
 pub const fn gameplay_config_from_config(
     cfg: &deadsync_config::app_config::Config,
 ) -> deadsync_gameplay::GameplayConfig {
@@ -265,7 +251,6 @@ pub const fn gameplay_config_from_config(
         pad_stick_seconds: cfg.pad_stick_seconds,
         input_debounce_seconds: cfg.input_debounce_seconds,
         visual_delay_seconds: cfg.visual_delay_seconds,
-        note_scroll_clock: gameplay_note_scroll_clock_from_config(cfg.note_scroll_clock),
         machine_pack_ini_offsets: cfg.machine_pack_ini_offsets,
         machine_default_sync_pref: cfg.machine_default_sync_offset.sync_pref(),
         machine_allow_per_player_global_offsets: cfg.machine_allow_per_player_global_offsets,

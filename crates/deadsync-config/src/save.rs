@@ -387,7 +387,6 @@ const fn runtime_state_ids<'a>(
 const fn audio_options(cfg: &Config) -> AudioOptions {
     AudioOptions {
         visual_delay_seconds: cfg.visual_delay_seconds,
-        note_scroll_clock: cfg.note_scroll_clock,
         master_volume: cfg.master_volume,
         menu_music: cfg.menu_music,
         custom_sounds_enabled: cfg.custom_sounds_enabled,
@@ -1024,38 +1023,12 @@ mod tests {
     }
 
     #[test]
-    fn saved_content_round_trips_note_scroll_clock() {
-        let mut cfg = Config::default();
-        cfg.note_scroll_clock = crate::audio::NoteScrollClock::FrameStable;
-        let content =
-            build_saved_app_config_file(&cfg, &Keymap::default(), "", &[], &[], "", "", "", "");
-        assert!(content.contains("NoteScrollClock=FrameStable"));
-
-        let mut conf = SimpleIni::new();
-        conf.load_str(&content);
-        let loaded = crate::audio::load_audio_options(&conf, crate::audio::AudioOptions::default());
-        assert_eq!(
-            loaded.note_scroll_clock,
-            crate::audio::NoteScrollClock::FrameStable
-        );
-    }
-
-    #[test]
-    fn legacy_note_scroll_clock_value_migrates_to_frame_stable_on_save() {
+    fn saving_drops_the_removed_note_scroll_clock_option() {
         let mut legacy = SimpleIni::new();
-        legacy.load_str("[Options]\nNoteScrollClock=ITGDeStepped\n");
-        let loaded =
-            crate::audio::load_audio_options(&legacy, crate::audio::AudioOptions::default());
-        assert_eq!(
-            loaded.note_scroll_clock,
-            crate::audio::NoteScrollClock::FrameStable
-        );
-
-        let mut cfg = Config::default();
-        cfg.note_scroll_clock = loaded.note_scroll_clock;
+        legacy.load_str("[Options]\nNoteScrollClock=FrameStable\n");
+        let cfg = crate::load::load_app_config(&legacy, Config::default());
         let content =
             build_saved_app_config_file(&cfg, &Keymap::default(), "", &[], &[], "", "", "", "");
-        assert!(content.contains("NoteScrollClock=FrameStable"));
-        assert!(!content.contains("NoteScrollClock=ITGDeStepped"));
+        assert!(!content.contains("NoteScrollClock"));
     }
 }

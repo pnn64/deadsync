@@ -1,26 +1,21 @@
-﻿const DISPLAY_CLOCK_CORRECTION_HALF_LIFE_S: f32 = 0.012;
-const DISPLAY_CLOCK_MAX_LAG_S: f32 = 0.020;
-const DISPLAY_CLOCK_MAX_LEAD_S: f32 = 0.006;
+﻿/// The shown song time jumps instead of holding when the clock lands more
+/// than this far from it: a seek, a restart or a stall, not an estimate that
+/// slipped.
 const DISPLAY_CLOCK_RESET_ERROR_S: f32 = 0.100;
-const DISPLAY_CLOCK_MAX_STEP_S: f32 = 1.0 / 60.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayClockDiagEventKind {
+    /// The clock moved past the reset limit, so the display jumped to it.
     ResetJump,
-    TargetJump,
-    ClampStep,
-    ErrorThreshold,
-    CatchUpStart,
+    /// The clock stepped back slightly, so the display holds still.
+    HoldStart,
 }
 
 impl std::fmt::Display for DisplayClockDiagEventKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let label = match self {
             Self::ResetJump => "reset_jump",
-            Self::TargetJump => "target_jump",
-            Self::ClampStep => "clamp_step",
-            Self::ErrorThreshold => "error_threshold",
-            Self::CatchUpStart => "catch_up_start",
+            Self::HoldStart => "hold_start",
         };
         f.write_str(label)
     }
@@ -201,76 +196,38 @@ pub fn apply_chart_attacks_transforms(
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DisplayClockHealth {
+    /// The song clock minus the shown time; negative while the display holds.
     pub error_seconds: f32,
+    /// The display is holding until the clock passes the shown time again.
     pub catching_up: bool,
 }
 
+/// The song time a frame shows: the song clock read at the time the frame
+/// reaches the screen. When that estimate slips back by less than the reset
+/// limit, the picture holds still instead of running backwards.
 #[derive(Clone, Copy, Debug)]
-struct DisplayClockRateLimits {
-    max_error_ns: i128,
-    max_step_ns: i128,
-    max_lag_ns: i128,
-    max_lead_ns: i128,
-    target_jump_ns: i128,
-    clamp_step_ns: i128,
+pub struct DisplayClock {
+    shown_ns: SongTimeNs,
+    target_ns: SongTimeNs,
+    holding: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct DisplayClockFrameTiming {
-    slope: f32,
-    delta_ns: SongTimeNs,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct FrameStableDisplayClock {
-    current_time_ns: SongTimeNs,
-    target_time_ns: SongTimeNs,
-    catching_up: bool,
-    error_over_threshold: bool,
-    correction_delta_bits: u32,
-    correction_alpha: f32,
-    rate_limits_slope_bits: u32,
-    rate_limits: DisplayClockRateLimits,
-    frame_delta_time_bits: u32,
-    frame_rate_input_bits: u32,
-    frame_timing: DisplayClockFrameTiming,
-}
-
-impl FrameStableDisplayClock {
+impl DisplayClock {
     #[inline(always)]
     #[must_use]
     pub const fn new(time_ns: SongTimeNs) -> Self {
         Self {
-            current_time_ns: time_ns,
-            target_time_ns: time_ns,
-            catching_up: false,
-            error_over_threshold: false,
-            correction_delta_bits: u32::MAX,
-            correction_alpha: 0.0,
-            rate_limits_slope_bits: u32::MAX,
-            rate_limits: DisplayClockRateLimits {
-                max_error_ns: 0,
-                max_step_ns: 0,
-                max_lag_ns: 0,
-                max_lead_ns: 0,
-                target_jump_ns: 0,
-                clamp_step_ns: 0,
-            },
-            frame_delta_time_bits: u32::MAX,
-            frame_rate_input_bits: u32::MAX,
-            frame_timing: DisplayClockFrameTiming {
-                slope: 1.0,
-                delta_ns: 0,
-            },
+            shown_ns: time_ns,
+            target_ns: time_ns,
+            holding: false,
         }
     }
 
     #[inline(always)]
     pub const fn reset(&mut self, time_ns: SongTimeNs) -> SongTimeNs {
-        self.current_time_ns = time_ns;
-        self.target_time_ns = time_ns;
-        self.catching_up = false;
-        self.error_over_threshold = false;
+        self.shown_ns = time_ns;
+        self.target_ns = time_ns;
+        self.holding = false;
         time_ns
     }
 
@@ -279,68 +236,67 @@ impl FrameStableDisplayClock {
     pub fn health(self) -> DisplayClockHealth {
         DisplayClockHealth {
             error_seconds: song_time_ns_span_seconds(
-                i128::from(self.target_time_ns) - i128::from(self.current_time_ns),
+                i128::from(self.target_ns) - i128::from(self.shown_ns),
             ),
-            catching_up: self.catching_up,
+            catching_up: self.holding,
         }
     }
 
-    #[inline(always)]
-    fn correction_alpha(&mut self, delta_time: f32) -> f32 {
-        let bits = delta_time.to_bits();
-        if self.correction_delta_bits != bits {
-            self.correction_delta_bits = bits;
-            self.correction_alpha =
-                1.0 - f32::exp2(-delta_time / DISPLAY_CLOCK_CORRECTION_HALF_LIFE_S);
-        }
-        self.correction_alpha
-    }
-
-    #[inline(always)]
-    fn rate_limits(&mut self, slope: f32) -> DisplayClockRateLimits {
-        let bits = slope.to_bits();
-        if self.rate_limits_slope_bits != bits {
-            self.rate_limits_slope_bits = bits;
-            let max_step_ns = i128::from(scaled_song_time_ns(DISPLAY_CLOCK_MAX_STEP_S, slope));
-            self.rate_limits = DisplayClockRateLimits {
-                max_error_ns: i128::from(scaled_song_time_ns(
-                    DISPLAY_CLOCK_RESET_ERROR_S,
-                    slope,
-                )),
-                max_step_ns,
-                max_lag_ns: i128::from(scaled_song_time_ns(DISPLAY_CLOCK_MAX_LAG_S, slope)),
-                max_lead_ns: i128::from(scaled_song_time_ns(DISPLAY_CLOCK_MAX_LEAD_S, slope)),
-                target_jump_ns: (max_step_ns as f64 * 2.0).round() as i128,
-                clamp_step_ns: (max_step_ns as f64 * 1.2).round() as i128,
-            };
-        }
-        self.rate_limits
-    }
-
-    #[inline(always)]
-    fn frame_timing(
+    /// Shows `target_ns`, the song clock at this frame's present time, and
+    /// returns the time to draw.
+    pub fn step(
         &mut self,
-        delta_time: f32,
+        target_ns: SongTimeNs,
         seconds_per_second: f32,
-    ) -> DisplayClockFrameTiming {
-        let delta_bits = delta_time.to_bits();
-        let rate_bits = seconds_per_second.to_bits();
-        if self.frame_delta_time_bits != delta_bits || self.frame_rate_input_bits != rate_bits {
-            self.frame_delta_time_bits = delta_bits;
-            self.frame_rate_input_bits = rate_bits;
-            let slope = normalized_song_rate(seconds_per_second);
-            self.frame_timing = DisplayClockFrameTiming {
-                slope,
-                delta_ns: scaled_song_time_ns(delta_time, slope),
-            };
+        first_update: bool,
+        mut note_event: impl FnMut(DisplayClockStepEvent),
+    ) -> SongTimeNs {
+        self.target_ns = target_ns;
+        if first_update || song_time_ns_invalid(self.shown_ns) || song_time_ns_invalid(target_ns) {
+            return self.reset(target_ns);
         }
-        self.frame_timing
+        let previous_ns = self.shown_ns;
+        let step_ns = i128::from(target_ns) - i128::from(previous_ns);
+        let limit_ns = i128::from(scaled_song_time_ns(
+            DISPLAY_CLOCK_RESET_ERROR_S,
+            normalized_song_rate(seconds_per_second),
+        ));
+        if step_ns.abs() > limit_ns {
+            note_event(display_clock_step_event(
+                DisplayClockDiagEventKind::ResetJump,
+                target_ns,
+                previous_ns,
+                target_ns,
+                step_ns,
+                step_ns,
+                limit_ns,
+            ));
+            return self.reset(target_ns);
+        }
+        if step_ns >= 0 {
+            self.shown_ns = target_ns;
+            self.holding = false;
+            return target_ns;
+        }
+        if !self.holding {
+            note_event(display_clock_step_event(
+                DisplayClockDiagEventKind::HoldStart,
+                target_ns,
+                previous_ns,
+                previous_ns,
+                step_ns,
+                0,
+                limit_ns,
+            ));
+        }
+        self.holding = true;
+        previous_ns
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct GameplayDisplayClockState {
-    clock: FrameStableDisplayClock,
+    clock: DisplayClock,
     diag: DisplayClockDiagRing,
 }
 
@@ -349,7 +305,7 @@ impl GameplayDisplayClockState {
     #[must_use]
     pub const fn new(time_ns: SongTimeNs) -> Self {
         Self {
-            clock: FrameStableDisplayClock::new(time_ns),
+            clock: DisplayClock::new(time_ns),
             diag: DisplayClockDiagRing::new(),
         }
     }
@@ -381,50 +337,28 @@ impl GameplayDisplayClockState {
         self.diag.collect_recent(now_host_nanos, window_ns, out);
     }
 
+    /// Shows the song clock at `present_host_nanos`, the host time this
+    /// frame reaches the screen; `target_ns` is the clock read at that time.
     #[inline(always)]
     pub fn step(
         &mut self,
-        at_host_nanos: u64,
-        target_display_time_ns: SongTimeNs,
-        delta_time: f32,
+        present_host_nanos: u64,
+        target_ns: SongTimeNs,
         seconds_per_second: f32,
         first_update: bool,
         diag_enabled: bool,
     ) -> SongTimeNs {
-        let clock = &mut self.clock;
         let diag = &mut self.diag;
-        frame_stable_display_clock_step(
-            clock,
-            target_display_time_ns,
-            delta_time,
-            seconds_per_second,
-            first_update,
-            |event| {
-                if diag_enabled && at_host_nanos != 0 {
-                    diag.push(DisplayClockDiagEvent::from_step_event(at_host_nanos, event));
+        self.clock
+            .step(target_ns, seconds_per_second, first_update, |event| {
+                if diag_enabled && present_host_nanos != 0 {
+                    diag.push(DisplayClockDiagEvent::from_step_event(
+                        present_host_nanos,
+                        event,
+                    ));
                 }
-            },
-        )
+            })
     }
-}
-
-#[inline(always)]
-pub fn frame_stable_display_music_time_ns(
-    display_clock_state: &mut GameplayDisplayClockState,
-    at_host_nanos: u64,
-    target_display_time_ns: SongTimeNs,
-    delta_time: f32,
-    seconds_per_second: f32,
-    first_update: bool,
-) -> SongTimeNs {
-    display_clock_state.step(
-        at_host_nanos,
-        target_display_time_ns,
-        delta_time,
-        seconds_per_second,
-        first_update,
-        log::log_enabled!(log::Level::Trace),
-    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -487,111 +421,4 @@ fn display_clock_step_event(
         step_seconds: song_time_ns_span_seconds(step_ns),
         limit_seconds: song_time_ns_span_seconds(limit_ns),
     }
-}
-
-pub fn frame_stable_display_clock_step(
-    display_clock: &mut FrameStableDisplayClock,
-    target_display_time_ns: SongTimeNs,
-    delta_time: f32,
-    seconds_per_second: f32,
-    first_update: bool,
-    mut note_event: impl FnMut(DisplayClockStepEvent),
-) -> SongTimeNs {
-    display_clock.target_time_ns = target_display_time_ns;
-    if first_update
-        || song_time_ns_invalid(display_clock.current_time_ns)
-        || song_time_ns_invalid(target_display_time_ns)
-        || !delta_time.is_finite()
-        || delta_time <= 0.0
-    {
-        return display_clock.reset(target_display_time_ns);
-    }
-
-    let timing = display_clock.frame_timing(delta_time, seconds_per_second);
-    let slope = timing.slope;
-    let previous_display_time_ns = display_clock.current_time_ns;
-    let previous_catching_up = display_clock.catching_up;
-    let previous_error_over_threshold = display_clock.error_over_threshold;
-    let target_delta_ns = i128::from(target_display_time_ns) - i128::from(previous_display_time_ns);
-    let limits = display_clock.rate_limits(slope);
-    if target_delta_ns.abs() > limits.max_error_ns {
-        note_event(display_clock_step_event(
-            DisplayClockDiagEventKind::ResetJump,
-            target_display_time_ns,
-            previous_display_time_ns,
-            target_display_time_ns,
-            target_delta_ns,
-            target_delta_ns,
-            limits.max_error_ns,
-        ));
-        return display_clock.reset(target_display_time_ns);
-    }
-
-    let advanced_ns = i128::from(previous_display_time_ns) + i128::from(timing.delta_ns);
-    let correction_alpha = display_clock.correction_alpha(delta_time);
-    let mut corrected_ns = advanced_ns
-        + ((i128::from(target_display_time_ns) - advanced_ns) as f64
-            * f64::from(correction_alpha))
-        .round() as i128;
-    if target_delta_ns.abs() > limits.target_jump_ns {
-        note_event(display_clock_step_event(
-            DisplayClockDiagEventKind::TargetJump,
-            target_display_time_ns,
-            previous_display_time_ns,
-            clamp_song_time_ns(corrected_ns),
-            target_delta_ns,
-            target_delta_ns,
-            limits.target_jump_ns,
-        ));
-    }
-    let step_ns = corrected_ns - i128::from(previous_display_time_ns);
-    let mut clamped_step = false;
-    if step_ns.abs() > limits.clamp_step_ns {
-        corrected_ns =
-            i128::from(previous_display_time_ns) + step_ns.signum() * limits.max_step_ns;
-        clamped_step = true;
-    }
-    let min_allowed_ns = i128::from(target_display_time_ns) - limits.max_lag_ns;
-    let max_allowed_ns = i128::from(target_display_time_ns) + limits.max_lead_ns;
-    corrected_ns = corrected_ns
-        .clamp(min_allowed_ns, max_allowed_ns)
-        .max(i128::from(previous_display_time_ns));
-    display_clock.current_time_ns = clamp_song_time_ns(corrected_ns);
-    let error_ns = i128::from(target_display_time_ns) - corrected_ns;
-    display_clock.catching_up = error_ns.abs() > (limits.max_step_ns / 2);
-    display_clock.error_over_threshold = error_ns.abs() > limits.max_step_ns;
-    if clamped_step {
-        note_event(display_clock_step_event(
-            DisplayClockDiagEventKind::ClampStep,
-            target_display_time_ns,
-            previous_display_time_ns,
-            display_clock.current_time_ns,
-            error_ns,
-            corrected_ns - i128::from(previous_display_time_ns),
-            limits.max_step_ns,
-        ));
-    }
-    if !previous_error_over_threshold && display_clock.error_over_threshold {
-        note_event(display_clock_step_event(
-            DisplayClockDiagEventKind::ErrorThreshold,
-            target_display_time_ns,
-            previous_display_time_ns,
-            display_clock.current_time_ns,
-            error_ns,
-            corrected_ns - i128::from(previous_display_time_ns),
-            limits.max_step_ns,
-        ));
-    }
-    if !previous_catching_up && display_clock.catching_up {
-        note_event(display_clock_step_event(
-            DisplayClockDiagEventKind::CatchUpStart,
-            target_display_time_ns,
-            previous_display_time_ns,
-            display_clock.current_time_ns,
-            error_ns,
-            corrected_ns - i128::from(previous_display_time_ns),
-            limits.max_step_ns / 2,
-        ));
-    }
-    display_clock.current_time_ns
 }

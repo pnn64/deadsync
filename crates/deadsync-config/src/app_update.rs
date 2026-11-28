@@ -1,5 +1,5 @@
 use crate::app_config::{Config, DisplayMode};
-use crate::audio::{NoteScrollClock, clamp_audio_volume_percent, clamp_music_wheel_switch_speed};
+use crate::audio::{clamp_audio_volume_percent, clamp_music_wheel_switch_speed};
 use crate::coin::{
     CoinMode, MAX_COINS_PER_CREDIT, MAX_PREMIUM_FREE_MINUTES, MAX_SONG_CUTOFF_SECONDS,
     MAX_SONGS_PER_PLAY, MIN_COINS_PER_CREDIT, MIN_SONGS_PER_PLAY,
@@ -84,10 +84,6 @@ pub fn set_overscan(
 
 pub fn set_visual_delay_seconds(cfg: &mut Config, delay: f32) -> bool {
     set_f32_if_changed(&mut cfg.visual_delay_seconds, delay.clamp(-1.0, 1.0))
-}
-
-pub fn set_note_scroll_clock(cfg: &mut Config, clock: NoteScrollClock) -> bool {
-    set_if_changed(&mut cfg.note_scroll_clock, clock)
 }
 
 pub fn set_song_lua_mode(cfg: &mut Config, mode: SongLuaMode) -> bool {

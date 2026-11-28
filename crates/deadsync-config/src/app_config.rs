@@ -1,4 +1,4 @@
-use crate::audio::{AudioOptions, NoteScrollClock};
+use crate::audio::AudioOptions;
 use crate::coin::CoinOptions;
 use crate::defaults::*;
 use crate::null_or_die::{GraphOrigin, NullOrDieOptions};
@@ -307,8 +307,6 @@ pub struct Config {
     /// `ITGmania` held-panel row delay, independent of input debouncing.
     pub pad_stick_seconds: f32,
     pub visual_delay_seconds: f32,
-    /// Visual-only clock used for scrolling note placement.
-    pub note_scroll_clock: NoteScrollClock,
     pub master_volume: u8,
     pub menu_music: bool,
     pub custom_sounds_enabled: bool,
@@ -560,7 +558,6 @@ impl Default for Config {
             global_offset_seconds: system.global_offset_seconds,
             pad_stick_seconds: system.pad_stick_seconds,
             visual_delay_seconds: audio.visual_delay_seconds,
-            note_scroll_clock: audio.note_scroll_clock,
             master_volume: audio.master_volume,
             menu_music: audio.menu_music,
             custom_sounds_enabled: audio.custom_sounds_enabled,
@@ -659,10 +656,6 @@ mod tests {
         assert_eq!(
             Config::default().frame_stats_overlay_style,
             DEFAULT_FRAME_STATS_OVERLAY_STYLE
-        );
-        assert_eq!(
-            Config::default().note_scroll_clock,
-            NoteScrollClock::RawAudio
         );
         assert!(!Config::default().show_local_ip);
         assert!(!Config::default().allow_song_deletion);

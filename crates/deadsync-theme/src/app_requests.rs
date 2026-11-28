@@ -9,7 +9,6 @@ use crate::{AudioRequest, GraphicsRequest, PlatformRequest};
 use deadlib_platform::input::KeyCode;
 #[cfg(target_os = "windows")]
 use deadlib_platform::input::WindowsPadBackend;
-use deadsync_config::audio::NoteScrollClock;
 use deadsync_config::coin::CoinMode;
 use deadsync_config::options::SmxPackName;
 use deadsync_config::theme::{
@@ -642,7 +641,6 @@ pub enum CourseConfigRequest {
 pub enum GameplayConfigRequest {
     BackgroundBrightnessTenths(u8),
     CenterPlayerOneNotefield(bool),
-    NoteScrollClock(NoteScrollClock),
     SongLuaMode(deadsync_config::options::SongLuaMode),
     BannerMode(GameplayBannerMode),
     ZmodRatingBoxText(bool),

@@ -25,7 +25,7 @@ use deadsync_gameplay::practice::{
     PracticeSession, PracticeViewRequest,
 };
 use deadsync_gameplay::{
-    AutosyncMode, GameplayAudioSnapshot, GameplayTimingTickMode, ScrollEffects,
+    AutosyncMode, GameplayAudioSnapshot, GameplayFrameTime, GameplayTimingTickMode, ScrollEffects,
     spacing_multiplier_for_percent,
 };
 use deadsync_input::InputEvent;
@@ -648,7 +648,7 @@ pub fn update(
     state: &mut State,
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
-    fallback_host_nanos: impl FnOnce() -> u64,
+    frame_time: GameplayFrameTime,
     snap_music_start: MusicStartSnap,
     effects: &mut Vec<ThemeEffect>,
 ) {
@@ -656,7 +656,7 @@ pub fn update(
         state,
         delta_time,
         audio_snapshot,
-        fallback_host_nanos,
+        frame_time,
         snap_music_start,
     );
     append_pending_effects(
@@ -671,7 +671,7 @@ pub fn advance(
     state: &mut State,
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
-    fallback_host_nanos: impl FnOnce() -> u64,
+    frame_time: GameplayFrameTime,
     snap_music_start: MusicStartSnap,
 ) {
     advance_flash(&mut state.presentation, delta_time);
@@ -680,7 +680,7 @@ pub fn advance(
             game,
             delta_time,
             audio_snapshot,
-            fallback_host_nanos,
+            frame_time,
             snap_music_start,
             |game, feedback| presentation.emit(game, feedback),
         )
