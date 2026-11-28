@@ -22,20 +22,37 @@ pub fn resize_triangle(image: &RgbaImage, width: u32, height: u32) -> RgbaImage 
             }
         }
     }
-    let mut output = RgbaImage::new(width, height);
+    // Keep the output traversal row-major. The previous column-major pass
+    // repeatedly crossed the full intermediate raster and wrote strided pixels.
+    let mut horizontal_spans = Vec::with_capacity(width as usize);
+    let mut horizontal_weights = Vec::with_capacity(
+        (source_width as usize)
+            .saturating_mul(2)
+            .saturating_add((width as usize).saturating_mul(2)),
+    );
     for x in 0..width {
         let start = triangle_weights(source_width, width, x, &mut weights) as usize;
-        for (y, row) in vertical.chunks_exact(source_width as usize).enumerate() {
+        let begin = horizontal_weights.len();
+        horizontal_weights.extend_from_slice(&weights);
+        horizontal_spans.push((start, begin, horizontal_weights.len()));
+    }
+    let output_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .expect("RGBA raster dimensions overflow");
+    let mut output = Vec::with_capacity(output_bytes);
+    for row in vertical.chunks_exact(source_width as usize) {
+        for &(start, begin, end) in &horizontal_spans {
             let mut pixel = [0.0f32; 4];
-            for (&source, &weight) in row[start..].iter().zip(&weights) {
+            for (&source, &weight) in row[start..].iter().zip(&horizontal_weights[begin..end]) {
                 for (dest, value) in pixel.iter_mut().zip(source) {
                     *dest += value * weight;
                 }
             }
-            output.put_pixel(x, y as u32, Rgba(pixel.map(|value| value.round() as u8)));
+            output.extend_from_slice(&pixel.map(|value| value.round() as u8));
         }
     }
-    output
+    RgbaImage::from_raw(width, height, output).expect("resized RGBA raster has complete pixels")
 }
 
 fn triangle_weights(source: u32, target: u32, index: u32, weights: &mut Vec<f32>) -> u32 {
@@ -191,5 +208,28 @@ pub fn overlay(target: &mut RgbaImage, source: &RgbaImage, x: u32, y: u32) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn triangle_resize_preserves_corners_and_two_axis_interpolation() {
+        let source = RgbaImage::from_raw(
+            2,
+            2,
+            vec![
+                0, 5, 50, 255, 100, 15, 100, 255, 200, 25, 150, 255, 255, 35, 200, 255,
+            ],
+        )
+        .unwrap();
+        let resized = resize_triangle(&source, 3, 3);
+        assert_eq!(resized.get_pixel(0, 0), Rgba([0, 5, 50, 255]));
+        assert_eq!(resized.get_pixel(2, 0), Rgba([100, 15, 100, 255]));
+        assert_eq!(resized.get_pixel(0, 2), Rgba([200, 25, 150, 255]));
+        assert_eq!(resized.get_pixel(2, 2), Rgba([255, 35, 200, 255]));
+        assert_eq!(resized.get_pixel(1, 1), Rgba([139, 20, 125, 255]));
     }
 }
