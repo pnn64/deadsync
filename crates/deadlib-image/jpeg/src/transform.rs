@@ -311,7 +311,45 @@ fn inverse_line(a: [i64; 8]) -> [i64; 8] {
 /// pass directly, avoiding an extra rounding to integer DCT coefficients.
 pub(crate) fn fdct(samples: &[u16; 64], quant: &[u16; 64], precision: u8) -> [i16; 64] {
     let center = 1i64 << (precision - 1);
-    fdct_inner(samples, quant, |v| i64::from(v) - center).map(|v| v as i16)
+    fdct_inner(
+        samples,
+        quant,
+        |v| i64::from(v) - center,
+        |sum, i| quantize_exact(sum, quant[i]),
+    )
+    .map(|v| v as i16)
+}
+
+/// A Q20 transform's quantization divisor is always `q << 24`. The ceiling
+/// reciprocal gives an overestimate of at most one for a 64-bit numerator;
+/// one multiplication and correction replace each hardware integer division.
+/// Construct these once per component, outside the block loop.
+pub(crate) fn fdct_reciprocals(quant: &[u16; 64]) -> [u64; 64] {
+    quant.map(|q| u64::MAX / (u64::from(q) << 24) + 1)
+}
+
+pub(crate) fn fdct_with_reciprocals(
+    samples: &[u16; 64],
+    quant: &[u16; 64],
+    reciprocals: &[u64; 64],
+    precision: u8,
+) -> [i16; 64] {
+    let center = 1i64 << (precision - 1);
+    fdct_inner(
+        samples,
+        quant,
+        |v| i64::from(v) - center,
+        |sum, i| {
+            // Valid 16-bit samples bound the absolute transform sum below 2^45,
+            // so estimated * divisor fits u64 as well as the original signed sum.
+            let divisor = u64::from(quant[i]) << 24;
+            let numerator = sum.unsigned_abs() + divisor / 2;
+            let estimate = ((u128::from(numerator) * u128::from(reciprocals[i])) >> 64) as u64;
+            let quotient = estimate - u64::from(estimate * divisor > numerator);
+            (quotient as i64) * sum.signum()
+        },
+    )
+    .map(|v| v as i16)
 }
 
 /// Annex J's signed spatial differences undergo no forward level shift.
@@ -320,7 +358,12 @@ pub(crate) fn fdct_differential(
     samples: &[u16; 64],
     quant: &[u16; 64],
 ) -> crate::Result<[i16; 64]> {
-    let wide = fdct_inner(samples, quant, |v| i64::from(v as i16));
+    let wide = fdct_inner(
+        samples,
+        quant,
+        |v| i64::from(v as i16),
+        |sum, i| quantize_exact(sum, quant[i]),
+    );
     let mut result = [0; 64];
     for (to, value) in result.iter_mut().zip(wide) {
         *to = i16::try_from(value)
@@ -329,7 +372,18 @@ pub(crate) fn fdct_differential(
     Ok(result)
 }
 
-fn fdct_inner(samples: &[u16; 64], quant: &[u16; 64], read: impl Fn(u16) -> i64) -> [i64; 64] {
+#[inline(always)]
+fn quantize_exact(sum: i64, q: u16) -> i64 {
+    let divisor = i64::from(q) << 24;
+    sum.signum() * ((sum.abs() + divisor / 2) / divisor)
+}
+
+fn fdct_inner(
+    samples: &[u16; 64],
+    quant: &[u16; 64],
+    read: impl Fn(u16) -> i64,
+    quantize: impl Fn(i64, usize) -> i64,
+) -> [i64; 64] {
     if samples.iter().all(|&v| v == samples[0]) {
         let dc = read(samples[0]) * 8;
         let q = i64::from(quant[0]);
@@ -339,31 +393,102 @@ fn fdct_inner(samples: &[u16; 64], quant: &[u16; 64], read: impl Fn(u16) -> i64)
     }
     let mut tmp = [[0i64; 8]; 8];
     for y in 0..8 {
-        for u in 0..8 {
-            let mut sum = 0;
-            for x in 0..8 {
-                sum += read(samples[y * 8 + x]) * BASIS[x][u];
-            }
+        let sums = forward_line(core::array::from_fn(|x| read(samples[y * 8 + x])));
+        for (u, sum) in sums.into_iter().enumerate() {
             tmp[y][u] = (sum + (1 << 15)) >> 16;
         }
     }
     let mut out = [0i64; 64];
-    for v in 0..8 {
-        for u in 0..8 {
-            let mut sum = 0;
-            for y in 0..8 {
-                sum += tmp[y][u] * BASIS[y][v];
-            }
-            let divisor = i64::from(quant[v * 8 + u]) << 24;
-            out[v * 8 + u] = sum.signum() * ((sum.abs() + divisor / 2) / divisor);
+    for u in 0..8 {
+        let sums = forward_line(core::array::from_fn(|y| tmp[y][u]));
+        for (v, sum) in sums.into_iter().enumerate() {
+            out[v * 8 + u] = quantize(sum, v * 8 + u);
         }
     }
     out
 }
 
+/// The Q20 basis is symmetric for even frequencies and antisymmetric for odd
+/// frequencies. Pairing mirrored samples halves the multiplies in both DCT
+/// passes without changing the exact integer result or either rounding point.
+#[inline(always)]
+fn forward_line(input: [i64; 8]) -> [i64; 8] {
+    let pairs = [
+        [
+            input[0] + input[7],
+            input[1] + input[6],
+            input[2] + input[5],
+            input[3] + input[4],
+        ],
+        [
+            input[0] - input[7],
+            input[1] - input[6],
+            input[2] - input[5],
+            input[3] - input[4],
+        ],
+    ];
+    core::array::from_fn(|u| {
+        let x = &pairs[u & 1];
+        x[0] * BASIS[0][u] + x[1] * BASIS[1][u] + x[2] * BASIS[2][u] + x[3] * BASIS[3][u]
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reciprocal_quantizers_match_exact_division() {
+        let mut state = 0x2545_f491u32;
+        for precision in [8, 12, 16] {
+            let maximum = (1u32 << precision) - 1;
+            for case in 0..2500 {
+                let mut next = || {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state
+                };
+                let samples = core::array::from_fn(|_| {
+                    if case % 11 == 0 {
+                        maximum as u16
+                    } else if case % 13 == 0 {
+                        0
+                    } else {
+                        (next() & maximum) as u16
+                    }
+                });
+                let quant: [u16; 64] = core::array::from_fn(|i| match (case + i) % 7 {
+                    0 => 1,
+                    1 => 255,
+                    2 => u16::MAX,
+                    _ => (next() as u16).max(1),
+                });
+                assert_eq!(
+                    fdct_with_reciprocals(&samples, &quant, &fdct_reciprocals(&quant), precision),
+                    fdct(&samples, &quant, precision),
+                    "precision={precision} case={case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paired_forward_lines_match_the_full_integer_matrix() {
+        let mut state = 0x916a_35f8u32;
+        for case in 0..10_000 {
+            let input: [i64; 8] = core::array::from_fn(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state as i32 as i64) >> (case % 12)
+            });
+            let expected: [i64; 8] =
+                core::array::from_fn(|u| (0..8).map(|x| input[x] * BASIS[x][u]).sum());
+            assert_eq!(forward_line(input), expected);
+        }
+    }
+
     #[test]
     fn inverse_factorization_is_exact_for_sparse_and_wide_inputs() {
         let matrix =
