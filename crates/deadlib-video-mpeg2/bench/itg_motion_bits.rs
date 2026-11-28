@@ -10,10 +10,13 @@ impl<'a> Bits<'a> {
     }
 
     pub(crate) fn perf_motion_from_context(bytes: &'a [u8], offset: u8) -> Self {
-        Self {
-            bytes,
-            position: usize::from(offset),
+        let mut bits = Self::new(bytes);
+        if bytes.is_empty() {
+            bits.position = usize::from(offset);
+        } else {
+            bits.skip(offset).unwrap();
         }
+        bits
     }
 
     pub(crate) fn perf_motion_position(&self) -> usize {

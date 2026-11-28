@@ -47,37 +47,65 @@ pub(crate) fn find_prefix(bytes: &[u8], start: usize) -> Option<usize> {
 pub(crate) struct Bits<'a> {
     bytes: &'a [u8],
     position: usize,
+    window: u64,
+    cached: u8,
 }
 
 impl<'a> Bits<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
+        let mut bits = Self {
+            bytes,
+            position: 0,
+            window: 0,
+            cached: 0,
+        };
+        bits.refill();
+        bits
     }
 
-    // VLC lookup can look past the last byte; consumption still checks bounds.
+    #[inline(never)]
+    fn refill(&mut self) {
+        let tail = &self.bytes[self.position / 8..];
+        let shift = self.position % 8;
+        let word = if let Some(bytes) = tail.first_chunk::<8>() {
+            self.cached = (64 - shift) as u8;
+            u64::from_be_bytes(*bytes)
+        } else {
+            let mut bytes = [0; 8];
+            bytes[..tail.len()].copy_from_slice(tail);
+            self.cached = (tail.len() * 8).saturating_sub(shift) as u8;
+            u64::from_be_bytes(bytes)
+        };
+        self.window = word << shift;
+    }
+
+    // The window is zero-padded, but cached counts only physical input bits.
+    // VLC lookup may inspect padding; consuming it must still report truncation.
+    #[inline]
     pub(crate) fn peek(&self, count: u8) -> u32 {
         debug_assert!((1..=24).contains(&count));
-        let offset = self.position / 8;
-        let tail = &self.bytes[offset..];
-        let word = if let Some(bytes) = tail.first_chunk::<4>() {
-            u32::from_be_bytes(*bytes)
-        } else {
-            let mut bytes = [0; 4];
-            bytes[..tail.len()].copy_from_slice(tail);
-            u32::from_be_bytes(bytes)
-        };
-        (word << (self.position % 8)) >> (32 - count)
+        (self.window >> (64 - count)) as u32
     }
 
+    #[inline]
     pub(crate) fn skip(&mut self, count: u8) -> Result<()> {
         let end = self
             .position
             .checked_add(usize::from(count))
             .ok_or(Error::Truncated)?;
+        // Keep enough physical lookahead for every peek width. This also proves
+        // consumption fits the input, avoiding another length check per VLC.
+        if usize::from(count) + 24 <= usize::from(self.cached) {
+            self.window <<= count;
+            self.cached -= count;
+            self.position = end;
+            return Ok(());
+        }
         if end.div_ceil(8) > self.bytes.len() {
             return Err(Error::Truncated);
         }
         self.position = end;
+        self.refill();
         Ok(())
     }
 
@@ -142,7 +170,122 @@ pub(crate) const fn vlc_table<const N: usize>(codes: &[(u16, u8)]) -> [u16; N] {
 
 #[cfg(test)]
 mod tests {
-    use super::find_prefix;
+    use super::{find_prefix, vlc_table, Bits};
+    use crate::Error;
+
+    fn reference_peek(bytes: &[u8], position: usize, count: u8) -> u32 {
+        (0..usize::from(count)).fold(0, |value, bit| {
+            let position = position + bit;
+            let byte = bytes.get(position / 8).copied().unwrap_or(0);
+            (value << 1) | u32::from((byte >> (7 - position % 8)) & 1)
+        })
+    }
+
+    fn reader_at(bytes: &[u8], position: usize) -> Bits<'_> {
+        let mut reader = Bits::new(bytes);
+        while reader.position < position {
+            reader
+                .skip((position - reader.position).min(7) as u8)
+                .unwrap();
+        }
+        reader
+    }
+
+    #[test]
+    fn cached_bits_match_scalar_at_every_alignment_and_tail() {
+        let mut data = [0u8; 97];
+        let mut seed = 0x1357_9bdfu32;
+        for pattern in 0..3 {
+            for byte in &mut data {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = match pattern {
+                    0 => 0,
+                    1 => 255,
+                    _ => (seed >> 24) as u8,
+                };
+            }
+            for len in (0..=17).chain([31, 32, 33, 63, 64, 65, 97]) {
+                let bytes = &data[..len];
+                for position in 0..=len * 8 {
+                    let reader = reader_at(bytes, position);
+                    let padding = (position..len * 8).all(|bit| reference_peek(bytes, bit, 1) == 0);
+                    assert_eq!(reader.at_padding(), padding);
+                    for count in 0..=24 {
+                        let mut reader = reader_at(bytes, position);
+                        let value = reference_peek(bytes, position, count);
+                        if count != 0 {
+                            assert_eq!(reader.peek(count), value);
+                            assert_eq!(reader.position, position);
+                        }
+                        let state = (reader.position, reader.window, reader.cached);
+                        let fits = position + usize::from(count) <= len * 8;
+                        let expected = if fits {
+                            Ok(value)
+                        } else {
+                            Err(Error::Truncated)
+                        };
+                        assert_eq!(
+                            reader.read(count),
+                            expected,
+                            "{pattern}, {len}, {position}, {count}"
+                        );
+                        if fits {
+                            assert_eq!(reader.position, position + usize::from(count));
+                        } else {
+                            assert_eq!((reader.position, reader.window, reader.cached), state);
+                        }
+                        assert_eq!(reader.peek(24), reference_peek(bytes, reader.position, 24));
+                    }
+                    for count in [
+                        0, 1, 7, 8, 23, 24, 25, 31, 32, 39, 40, 41, 55, 56, 57, 63, 64, 65, 127,
+                        128, 255,
+                    ] {
+                        let mut reader = reader_at(bytes, position);
+                        let state = (reader.position, reader.window, reader.cached);
+                        let end = position + usize::from(count);
+                        if end <= len * 8 {
+                            assert_eq!(reader.skip(count), Ok(()));
+                            assert_eq!(reader.position, end);
+                        } else {
+                            assert_eq!(reader.skip(count), Err(Error::Truncated));
+                            assert_eq!((reader.position, reader.window, reader.cached), state);
+                        }
+                        assert_eq!(reader.peek(24), reference_peek(bytes, reader.position, 24));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_vlc_preserves_padding_errors_and_cursor() {
+        let short = vlc_table::<8>(&[(0b1, 1), (0b01, 2), (0b001, 3)]);
+        let long = vlc_table::<8>(&[(0b100, 3)]);
+        let bytes = [1];
+        let mut reader = reader_at(&bytes, 7);
+        assert_eq!(reader.vlc(&short), Ok(0));
+        assert_eq!(reader.position, 8);
+        assert_eq!(reader.read(0), Ok(0));
+        assert_eq!(reader.read(1), Err(Error::Truncated));
+        assert_eq!(reader.position, 8);
+        let mut reader = reader_at(&bytes, 7);
+        let state = (reader.position, reader.window, reader.cached);
+        assert_eq!(reader.vlc(&long), Err(Error::Truncated));
+        assert_eq!((reader.position, reader.window, reader.cached), state);
+        let mut reader = Bits::new(&[]);
+        assert_eq!(
+            reader.vlc(&short),
+            Err(Error::Invalid("variable-length code"))
+        );
+        assert_eq!(reader.position, 0);
+        let mut reader = Bits::new(&[0]);
+        assert_eq!(reader.marker(), Err(Error::Invalid("marker bit")));
+        assert_eq!(reader.position, 1);
+        reader.position = usize::MAX;
+        let state = (reader.position, reader.window, reader.cached);
+        assert_eq!(reader.skip(1), Err(Error::Truncated));
+        assert_eq!((reader.position, reader.window, reader.cached), state);
+    }
 
     #[test]
     fn prefix_matches_bytewise_search_at_every_offset() {
