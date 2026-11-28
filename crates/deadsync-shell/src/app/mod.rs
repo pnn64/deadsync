@@ -4786,6 +4786,8 @@ impl App {
             present_host_nanos: shell
                 .present_clock
                 .predict(shell.frame_update_host_nanos, shell.frame_vblanks),
+            // Input is flushed below, after this.
+            input_host_nanos: Some(shell.frame_update_host_nanos),
             uptime_seconds: deadlib_platform::uptime::since_start(redraw_started).as_secs_f64(),
         };
 

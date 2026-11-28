@@ -62,6 +62,9 @@ where
         }
         let music_time_sec = song_time_ns_to_seconds(music_time_ns);
         self.clock.song_position.current_music_time_ns = music_time_ns;
+        self.clock.song_position.input_lag_ns = frame_time.input_host_nanos.map_or(0, |host| {
+            clamp_song_time_ns((-song_clock_delta_ns(song_clock, host)).max(0))
+        });
 
         // The frame shows the song as it sounds when the frame reaches the
         // screen: the clock carried from its snapshot to the present time.
@@ -117,7 +120,9 @@ where
         if start_time.elapsed().as_secs_f32() < hold_to_exit_seconds(key) {
             return false;
         }
-        if key == HoldToExitKey::Start && music_time_ns >= self.notes_end_time_ns() {
+        if key == HoldToExitKey::Start
+            && self.settled_music_time_ns(music_time_ns) >= self.notes_end_time_ns()
+        {
             self.progress.stage.song_completed_naturally = true;
             self.finalize_completed_mines();
         }
@@ -154,7 +159,8 @@ where
         let all_failed = player_count > 0 && self.players_runtime.players[..player_count].iter()
             .all(|player| player.stage_failed || player.fail_time.is_some());
         let end = self.music_end_time_ns().saturating_add(if all_failed { 1_000_000_000 } else { 0 });
-        if self.clock.song_position.current_music_time_ns >= end {
+        // The last misses land once the settled time passes them.
+        if self.settled_music_time_ns(self.clock.song_position.current_music_time_ns) >= end {
             if !self.settle_completion_rows() && trace_enabled {
                 log::trace!("Music end time reached with pending score rows; completing gameplay.");
             }

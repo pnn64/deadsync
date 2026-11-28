@@ -165,6 +165,7 @@ const LATE_NOTES: &str = "0000\n0000\n0000\n0000\n,\n1000\n0000\n0000\n1000";
 fn host_frame(host_nanos: u64) -> game::GameplayFrameTime {
     game::GameplayFrameTime {
         present_host_nanos: host_nanos,
+        input_host_nanos: None,
         uptime_seconds: host_nanos as f64 / 1e9,
     }
 }

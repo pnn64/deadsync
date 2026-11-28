@@ -1666,6 +1666,43 @@ where
         )
     }
 
+    /// The music time up to which misses are declared, so that every press
+    /// that could still hit a note has reached gameplay first. Misses then
+    /// depend on the presses' own times, as they do in a replay.
+    pub fn settled_music_time_ns(&self, music_time_ns: SongTimeNs) -> SongTimeNs {
+        music_time_ns.saturating_sub(self.miss_delay_ns())
+    }
+
+    /// How much longer than ITG misses wait. ITG declares a miss once the step
+    /// distance has passed the note, set by the roll window, long after the
+    /// widest window a press can still hit. Misses wait only when a press can
+    /// reach gameplay later than that margin, which takes a long debounce.
+    pub fn miss_delay_ns(&self) -> SongTimeNs {
+        let players = self.setup.num_players.min(MAX_PLAYERS);
+        let press_reach_ns = self.timing_runtime.player_judgment_timing[..players]
+            .iter()
+            .map(|timing| {
+                timing.largest_tap_window_music_ns.max(timing.profile_music_ns.mine_window_ns)
+            })
+            .max()
+            .unwrap_or(0);
+        let margin_ns = self.timing_runtime.step_resolution_distance_ns.saturating_sub(press_reach_ns);
+        let input_delay_ns =
+            self.clock.song_position.input_lag_ns.saturating_add(self.input_horizon_music_ns());
+        input_delay_ns.saturating_sub(margin_ns).max(0)
+    }
+
+    /// The longest an edge takes to reach gameplay, in music time: up to the
+    /// arrival slack to reach the input thread, and up to the debounce window
+    /// held back there.
+    fn input_horizon_music_ns(&self) -> SongTimeNs {
+        let debounce = clamp_input_debounce_seconds(self.setup.config.input_debounce_seconds);
+        let horizon =
+            Duration::try_from_secs_f32(debounce).unwrap_or_default() + INPUT_ARRIVAL_SLACK;
+        let rate = f64::from(normalized_song_rate(self.music_rate()));
+        (horizon.as_nanos() as f64 * rate).round() as SongTimeNs
+    }
+
     #[inline(always)]
     fn missed_note_cutoff_rows(&mut self, music_time_ns: SongTimeNs) -> [usize; MAX_PLAYERS] {
         let num_players = self.setup.num_players;
@@ -2345,8 +2382,11 @@ where
         } else {
             None
         };
-        let cutoff_rows = self.missed_note_cutoff_rows(music_time_ns);
-        self.apply_time_based_mine_avoidance_with_cutoff(music_time_ns, &cutoff_rows);
+        // Mines are avoided and taps missed as of the settled time, so a press
+        // still on its way can hit them.
+        let settled_music_time_ns = self.settled_music_time_ns(music_time_ns);
+        let cutoff_rows = self.missed_note_cutoff_rows(settled_music_time_ns);
+        self.apply_time_based_mine_avoidance_with_cutoff(settled_music_time_ns, &cutoff_rows);
         if let Some(started) = mine_avoid_started {
             phase_timings.mine_avoid_us = elapsed_us_since(started);
         }
@@ -2356,7 +2396,7 @@ where
         } else {
             None
         };
-        self.apply_time_based_tap_misses_with_cutoff(music_time_ns, &cutoff_rows);
+        self.apply_time_based_tap_misses_with_cutoff(settled_music_time_ns, &cutoff_rows);
         self.resolve_pending_pump_hold_tails();
         if let Some(started) = tap_miss_started {
             phase_timings.tap_miss_us = elapsed_us_since(started);

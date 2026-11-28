@@ -3292,6 +3292,104 @@ mod runtime_regression_tests {
         }
     }
 
+    /// A press reaches gameplay up to the debounce window plus the arrival
+    /// slack after it happened. ITG misses a note well after the widest window
+    /// a press can hit, so at usual debounce settings misses keep ITG's timing.
+    /// A long debounce window holds them back by the excess, and a press held
+    /// back that long still hits.
+    #[test]
+    fn misses_wait_for_presses_still_on_their_way() {
+        const HOST: u64 = 1_000_000_000;
+        const MARGIN: SongTimeNs = 25_000_000;
+        let tap_state = |debounce_seconds: f32| {
+            let timing_segments = TimingSegments {
+                bpms: vec![(0.0, 120.0)],
+                ..TimingSegments::default()
+            };
+            let mut state = hold_regression_state_with_notes(
+                GameplayInputPlayStyle::Single,
+                timing_segments,
+                96,
+                vec![ParsedNote {
+                    player: 0,
+                    row_index: 48,
+                    column: 0,
+                    note_type: NoteType::Tap,
+                    tail_row_index: None,
+                }],
+            );
+            state.apply_global_offset_delta(-state.global_offset_seconds());
+            state.setup.config.input_debounce_seconds = debounce_seconds;
+            state
+        };
+        // The song clock reads `music` at HOST; input was flushed `lag` before.
+        let frame = |state: &mut State, music: SongTimeNs, lag: u64| {
+            let snapshot = GameplayAudioSnapshot {
+                stream_clock: GameplayStreamClockSnapshot {
+                    music_nanos: music,
+                    music_seconds_per_second: 1.0,
+                    has_music_mapping: true,
+                    valid_at_host_nanos: HOST,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let frame_time = GameplayFrameTime {
+                input_host_nanos: Some(HOST - lag),
+                ..GameplayFrameTime::at(HOST)
+            };
+            state.update_gameplay_frame(0.01, snapshot, "unused", frame_time);
+        };
+        let grade = |state: &State| state.chart_runtime.notes[0].result.as_ref().map(|j| j.grade);
+
+        // The default debounce keeps ITG's miss timing.
+        let mut state = tap_state(0.02);
+        assert_eq!(state.miss_delay_ns(), 0);
+        let note = state.chart_runtime.note_time_cache_ns[0];
+        let window_end = note + state.timing_runtime.step_resolution_distance_ns;
+        state.set_current_music_time_ns(window_end - MARGIN);
+        frame(&mut state, window_end - MARGIN, 0);
+        assert_eq!(grade(&state), None);
+        frame(&mut state, window_end + MARGIN, 0);
+        assert_eq!(grade(&state), Some(JudgeGrade::Miss));
+
+        // A 200 ms window can hold a press back beyond ITG's margin.
+        let mut state = tap_state(0.2);
+        let delay = state.miss_delay_ns();
+        assert!(delay > MARGIN, "miss delay {delay} ns");
+        state.set_current_music_time_ns(window_end);
+        frame(&mut state, window_end + MARGIN, 0);
+        assert_eq!(grade(&state), None, "a press inside the window may be on its way");
+        let reach = state.timing_runtime.player_judgment_timing[0].largest_tap_window_music_ns;
+        assert!(state.queue_pending_input_edge(
+            0,
+            test_input_edge_at(Lane::Left, true, note + reach - 5_000_000),
+        ));
+        frame(&mut state, window_end + MARGIN + 1_000_000, 0);
+        assert!(
+            !matches!(grade(&state), None | Some(JudgeGrade::Miss)),
+            "the press arrived in time to hit: {:?}",
+            grade(&state),
+        );
+
+        let mut state = tap_state(0.2);
+        state.set_current_music_time_ns(window_end);
+        frame(&mut state, window_end + delay - MARGIN, 0);
+        assert_eq!(grade(&state), None);
+        frame(&mut state, window_end + delay + MARGIN, 0);
+        assert_eq!(grade(&state), Some(JudgeGrade::Miss));
+
+        // Input flushed before the song clock was read holds misses back by
+        // the time in between.
+        let lag = 2 * MARGIN;
+        let mut state = tap_state(0.2);
+        state.set_current_music_time_ns(window_end);
+        frame(&mut state, window_end + delay + MARGIN, lag as u64);
+        assert_eq!(grade(&state), None);
+        frame(&mut state, window_end + delay + lag + MARGIN, lag as u64);
+        assert_eq!(grade(&state), Some(JudgeGrade::Miss));
+    }
+
     #[test]
     fn hold_render_activation_follows_native_update_order() {
         for autoplay in [false, true] {

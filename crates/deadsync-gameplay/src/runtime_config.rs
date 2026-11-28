@@ -748,6 +748,9 @@ pub struct GameplaySongPositionState {
     pub current_beat: f32,
     pub current_bpm: f32,
     pub current_music_time_ns: SongTimeNs,
+    /// How far this frame's music time runs past the shell's input flush.
+    /// Edges that fell due in between reach gameplay next frame.
+    pub input_lag_ns: SongTimeNs,
     pub current_beat_display: f32,
     pub current_bpm_display: f32,
     pub current_music_time_display: f32,
@@ -768,6 +771,7 @@ impl GameplaySongPositionState {
             current_beat,
             current_bpm,
             current_music_time_ns,
+            input_lag_ns: 0,
             current_beat_display,
             current_bpm_display,
             current_music_time_display,
@@ -827,6 +831,10 @@ pub struct GameplayFrameTime {
     /// Host time (`deadlib_platform::host_time`) at which this frame reaches
     /// the screen. Visuals show the song clock read at this time.
     pub present_host_nanos: u64,
+    /// A host time no later than the shell's flush of this frame's input:
+    /// every edge due by then has reached gameplay. `None` when input arrives
+    /// as it happens.
+    pub input_host_nanos: Option<u64>,
     /// Seconds since the process started, which song Lua reads as
     /// `GetTimeSinceStart`.
     pub uptime_seconds: f64,
@@ -839,6 +847,7 @@ impl GameplayFrameTime {
     pub const fn at(present_host_nanos: u64) -> Self {
         Self {
             present_host_nanos,
+            input_host_nanos: None,
             uptime_seconds: 0.0,
         }
     }
