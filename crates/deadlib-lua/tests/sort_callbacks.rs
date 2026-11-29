@@ -187,6 +187,7 @@ fn special_numeric_sort_values_retain_ordinary_dispatch_permutations() {
         compile(b"debug.sethook(function()error('unexpected hook')end,'',2147483647)").unwrap();
     for source in [
         b"local p=0;local n=-p;local t={p,n,1,-1,p,n};table.sort(t);return unpack(t)".as_slice(),
+        b"local p=0;local n=-p;local t={p,n,p,n,p,n};table.sort(t,function()return false end);return unpack(t)".as_slice(),
         b"local z=0;local n=z/z;local t={n,1,2,n,-1};table.sort(t);return unpack(t)".as_slice(),
         b"local z=0;local p=1/z;local t={p,3,-p,0,p};table.sort(t);return unpack(t)".as_slice(),
     ] {
