@@ -23,17 +23,24 @@ where
     }
 
     /// Install InputFilter's pressed state together with its transition ages.
-    /// This does not synthesize press edges or alter per-binding gameplay counts.
     pub fn set_input_snapshot(&mut self, ages: [f32; 32], pressed_actions: u32) {
+        self.set_input_age_by_action(ages);
+        self.set_pressed_input_snapshot(pressed_actions);
+    }
+
+    /// Install only InputFilter's pressed state when transition ages are unused.
+    /// This does not synthesize press edges or alter per-binding gameplay counts.
+    pub fn set_pressed_input_snapshot(&mut self, mut pressed_actions: u32) {
         if self.progress.replay.mode {
             return;
         }
-        self.set_input_age_by_action(ages);
         let mut pressed = 0;
-        for action in deadsync_input::ALL_VIRTUAL_ACTIONS {
-            if pressed_actions & action.bit() == 0 {
+        while pressed_actions != 0 {
+            let ix = pressed_actions.trailing_zeros() as usize;
+            pressed_actions &= pressed_actions - 1;
+            let Some(action) = deadsync_input::VirtualAction::from_ix(ix) else {
                 continue;
-            }
+            };
             let Some(lane) = lane_from_action(action).and_then(|lane| {
                 remap_live_input_lane(
                     self.setup.session.play_style,
