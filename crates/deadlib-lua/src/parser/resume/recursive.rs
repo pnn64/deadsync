@@ -732,16 +732,23 @@ impl Parser {
             if self.kind() != Kind::RBrace {
                 self.raccount(input, |r, cx| r.prepare_field_for_source::<WIDE>(cx))?;
             }
-            if self.kind() == Kind::Name && self.lookahead.is_none() {
+            let direct_key = if WIDE && self.kind() == Kind::Name && self.lookahead.is_none() {
+                self.rwide_record_name(input)?
+            } else {
+                None
+            };
+            if direct_key.is_none() && self.kind() == Kind::Name && self.lookahead.is_none() {
                 self.lookahead = Some(self.rtoken(input)?);
             }
-            if self.kind() == Kind::RBrace {
+            if direct_key.is_none() && self.kind() == Kind::RBrace {
                 let end_line = self.current().end_line;
                 self.discharge_last_field(mark, end_line);
                 self.bump(input)?;
                 break;
             }
-            let key = if self.kind() == Kind::Name
+            let key = if direct_key.is_some() {
+                direct_key
+            } else if self.kind() == Kind::Name
                 && self
                     .lookahead
                     .as_ref()
@@ -783,6 +790,33 @@ impl Parser {
         }
         let fields = publish(&mut self.ast.fields, &mut self.scratch.fields, mark)?;
         self.expression_with::<false>(input, Expr::Table(fields, previous), line)
+    }
+
+    #[inline]
+    fn rwide_record_name(&mut self, input: &[u8]) -> Result<Option<ExprId>, Error> {
+        if input.len() <= u16::MAX as usize {
+            return Ok(None);
+        }
+        let mut position = self.scanner.position();
+        while matches!(input.get(position), Some(b' ' | b'\t')) {
+            position += 1;
+        }
+        if input.get(position) != Some(&b'=') || input.get(position + 1) == Some(&b'=') {
+            return Ok(None);
+        }
+        // This source exceeds the closed-token replay limit. An assignment
+        // with only horizontal padding has the same line as the name.
+        let current = self.token.as_mut().expect("current name");
+        let line = current.line;
+        let end_line = current.end_line;
+        let text = std::mem::take(&mut current.text);
+        self.previous_line = end_line;
+        let key = self.rstring(input, text, line)?;
+        self.scanner.skip_closed_bytes(position + 1, end_line);
+        let current = self.token.as_mut().expect("current name");
+        Self::rscan(&mut self.scanner, &mut self.bindings, input, current)?;
+        self.raccount(input, |r, cx| r.record_key(key, cx))?;
+        Ok(Some(key))
     }
 
     fn repeated_leaf(
