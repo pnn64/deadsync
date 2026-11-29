@@ -2751,6 +2751,7 @@ mod camera_wrap_tests {
             offset: [12.0, 34.0],
             world_z: 5.0,
             local_transform: Mat4::IDENTITY,
+            direct_affine_placement: true,
             texture: "capture-hold".into(),
             tint: [0.8, 0.7, 0.6, 0.5],
             glow: [1.0, 1.0, 1.0, 0.25],

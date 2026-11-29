@@ -6370,10 +6370,11 @@ fn build_flat_draws<T: TextureContext + ?Sized>(
                     };
                     build_textured_mesh_actor(
                         TexturedMeshActorView {
-                            align: [0.0, 0.0],
+                            placement: TexturedMeshPlacement::Flat {
+                                direct_affine: mesh.direct_affine_placement,
+                            },
                             offset: mesh.offset,
                             world_z: mesh.world_z,
-                            size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
                             environment: mesh.environment.as_ref(),
                             local_transform: mesh.local_transform,
                             texture: &mesh.texture,
@@ -6758,12 +6759,21 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
     }
 }
 
+enum TexturedMeshPlacement {
+    Flat {
+        direct_affine: bool,
+    },
+    Actor {
+        align: [f32; 2],
+        size: [SizeSpec; 2],
+    },
+}
+
 struct TexturedMeshActorView<'a> {
     environment: Option<&'a actors::MeshEnvironment>,
-    align: [f32; 2],
+    placement: TexturedMeshPlacement,
     offset: [f32; 2],
     world_z: f32,
-    size: [actors::SizeSpec; 2],
     local_transform: Matrix4,
     texture: &'a actors::MeshTexture,
     tint: [f32; 4],
@@ -6932,10 +6942,9 @@ fn textured_mesh_actor_view(actor: &actors::Actor) -> Option<TexturedMeshActorVi
     };
     Some(TexturedMeshActorView {
         environment,
-        align,
+        placement: TexturedMeshPlacement::Actor { align, size },
         offset,
         world_z,
-        size,
         local_transform,
         texture,
         tint,
@@ -6984,6 +6993,66 @@ fn sphere_view(camera: Option<&Matrix4>, m: &Metrics) -> Matrix4 {
     Matrix4::from_cols(x, y, z, Vector4::W).transpose()
 }
 
+/// Whether a retained local matrix admits the flat placement shortcut with
+/// the same float bits as the full matrix product.
+#[must_use]
+pub fn flat_mesh_supports_affine_placement(local: &Matrix4) -> bool {
+    local.is_finite()
+        && local.w_axis.w == 1.0
+        && [local.x_axis, local.y_axis, local.z_axis]
+            .iter()
+            .all(|axis| {
+                axis.w.to_bits() == 0
+                // In a zero result, either nonnegative input guarantees one
+                // positive zero term in every lane of the original product.
+                && (!axis.x.is_sign_negative() || !axis.z.is_sign_negative())
+            })
+}
+
+#[inline(always)]
+fn place_flat_mesh_affine(
+    local: Matrix4,
+    parent: SmRect,
+    m: &Metrics,
+    offset: [f32; 2],
+    world_z: f32,
+) -> Option<Matrix4> {
+    let translation = Vector4::new(
+        m.left + (parent.x + offset[0]),
+        m.top - (parent.y + offset[1]),
+        world_z,
+        0.0,
+    );
+    if !translation.is_finite() {
+        return None;
+    }
+    let flip_y = Vector4::new(1.0, -1.0, 1.0, 1.0);
+    let reflect_basis = |axis| axis * flip_y + Vector4::ZERO;
+    Some(Matrix4::from_cols(
+        reflect_basis(local.x_axis),
+        reflect_basis(local.y_axis),
+        reflect_basis(local.z_axis),
+        local.w_axis * flip_y + (translation + Vector4::ZERO),
+    ))
+}
+
+#[inline(always)]
+fn textured_mesh_world_placement(
+    placement: &TexturedMeshPlacement,
+    parent: SmRect,
+    m: &Metrics,
+    offset: [f32; 2],
+    world_z: f32,
+) -> Matrix4 {
+    let (align, size) = match placement {
+        TexturedMeshPlacement::Flat { .. } => ([0.0; 2], [SizeSpec::Px(0.0); 2]),
+        TexturedMeshPlacement::Actor { align, size } => (*align, *size),
+    };
+    let rect = place_rect(parent, align, offset, size);
+    Matrix4::from_translation(Vector3::new(m.left + rect.x, m.top - rect.y, world_z))
+        * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
     mesh: TexturedMeshActorView<'_>,
@@ -7010,12 +7079,21 @@ fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
     }
 
     let offset = x_fold.map_or(mesh.offset, |fold| fold.offset(mesh.offset));
-    let rect = place_rect(parent, mesh.align, offset, mesh.size);
-    let base_x = m.left + rect.x;
-    let base_y = m.top - rect.y;
-    let transform = Matrix4::from_translation(Vector3::new(base_x, base_y, mesh.world_z))
-        * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0))
-        * mesh.local_transform;
+    let placement =
+        || textured_mesh_world_placement(&mesh.placement, parent, m, offset, mesh.world_z);
+    let transform = if matches!(
+        mesh.placement,
+        TexturedMeshPlacement::Flat {
+            direct_affine: true
+        }
+    ) && mesh.environment.is_none()
+        && let Some(transform) =
+            place_flat_mesh_affine(mesh.local_transform, parent, m, offset, mesh.world_z)
+    {
+        transform
+    } else {
+        placement() * mesh.local_transform
+    };
     let texture_handle = mesh.texture.texture_handle().unwrap_or_else(|| {
         let key = mesh
             .texture
@@ -7027,13 +7105,11 @@ fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
     let mut additive_texture = 0;
     let mut additive_uv = [1.0, 1.0, 0.0, 0.0];
     if let Some(environment) = mesh.environment {
-        let placement = Matrix4::from_translation(Vector3::new(base_x, base_y, mesh.world_z))
-            * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0));
         let view = environment
             .camera
             .filter(|(projection, _)| camera_matrix == Some(projection))
             .map_or_else(|| sphere_view(camera_matrix, m), |(_, view)| view);
-        let eye = view * placement * environment.transform;
+        let eye = view * placement() * environment.transform;
         sphere_rows = [
             eye.row(0).to_array(),
             eye.row(1).to_array(),
@@ -11497,6 +11573,94 @@ mod tests {
     }
 
     #[test]
+    fn flat_mesh_placement_matches_actor_matrix_arithmetic() {
+        use super::{
+            SmRect, TexturedMeshPlacement, flat_mesh_supports_affine_placement,
+            place_flat_mesh_affine, place_rect, textured_mesh_world_placement,
+        };
+        use glam::Vec4;
+
+        let mut affine = Matrix4::from_rotation_x(0.31)
+            * Matrix4::from_rotation_z(-1.6)
+            * Matrix4::from_scale(Vector3::new(-1.25, 0.5, 2.0));
+        affine.w_axis = Vec4::new(-0.0, 2.0, -3.0, 1.0);
+        let mut signed_zero_basis = Matrix4::IDENTITY;
+        signed_zero_basis.x_axis = Vec4::new(-1.0, 0.0, -2.0, 0.0);
+        let mut projective = affine;
+        projective.x_axis.w = -0.03125;
+        projective.y_axis.w = 0.0625;
+        projective.w_axis.w = 0.75;
+        let mut nonfinite = affine;
+        nonfinite.z_axis.x = f32::INFINITY;
+        let local_transforms = [
+            (Matrix4::IDENTITY, true),
+            (affine, true),
+            (signed_zero_basis, false),
+            (projective, false),
+            (nonfinite, false),
+        ];
+        let size = [SizeSpec::Px(0.0); 2];
+
+        for origin in [[-0.0; 2], [30.5, -205.0], [-15.0, 5.0]] {
+            let parent = SmRect {
+                x: origin[0],
+                y: origin[1],
+                w: 640.0,
+                h: 480.0,
+            };
+            let metrics = Metrics {
+                left: origin[0],
+                top: origin[1],
+                right: 640.0,
+                bottom: -480.0,
+            };
+            for offset in [
+                [-0.0, 0.0],
+                [1.125, -120.32],
+                [-98.51, 300.0],
+                [f32::INFINITY, 22.5],
+                [22.5, f32::NAN],
+            ] {
+                for world_z in [-0.0, 0.0, 17.4, -10.125, f32::NEG_INFINITY] {
+                    let rect = place_rect(parent, [0.0; 2], offset, size);
+                    let translation =
+                        Vector3::new(metrics.left + rect.x, metrics.top - rect.y, world_z);
+                    let expected = Matrix4::from_translation(translation)
+                        * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0));
+                    for (local, direct_affine) in local_transforms {
+                        assert_eq!(flat_mesh_supports_affine_placement(&local), direct_affine);
+                        let fast = direct_affine
+                            .then(|| {
+                                place_flat_mesh_affine(local, parent, &metrics, offset, world_z)
+                            })
+                            .flatten();
+                        assert_eq!(fast.is_some(), direct_affine && translation.is_finite());
+                        let actual = fast
+                            .unwrap_or_else(|| {
+                                textured_mesh_world_placement(
+                                    &TexturedMeshPlacement::Flat { direct_affine },
+                                    parent,
+                                    &metrics,
+                                    offset,
+                                    world_z,
+                                ) * local
+                            })
+                            .to_cols_array();
+                        let expected = (expected * local).to_cols_array();
+                        for (actual, expected) in actual.into_iter().zip(expected) {
+                            if expected.is_nan() {
+                                assert!(actual.is_nan());
+                            } else {
+                                assert_eq!(actual.to_bits(), expected.to_bits());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn flat_draw_tail_matches_actor_render_frame() {
         let view_proj = Matrix4::from_translation(Vector3::new(3.0, 4.0, 5.0));
         let eye = Matrix4::from_rotation_x(0.3) * Matrix4::from_scale(Vector3::new(0.9, -0.9, 1.0));
@@ -11555,6 +11719,7 @@ mod tests {
             offset: [16.0, 20.0],
             world_z: 9.0,
             local_transform: Matrix4::from_rotation_z(0.25),
+            direct_affine_placement: true,
             texture: "flat-model.png".into(),
             tint: [0.4, 0.5, 0.6, 0.7],
             glow: [0.8, 0.9, 1.0, 0.2],
@@ -15339,6 +15504,7 @@ mod tests {
             offset: [0.0, 0.0],
             world_z: 0.0,
             local_transform: Matrix4::IDENTITY,
+            direct_affine_placement: true,
             texture: "flat-reusable".into(),
             tint: [1.0; 4],
             glow: [1.0, 1.0, 1.0, 0.0],
@@ -15869,6 +16035,7 @@ mod tests {
             offset: [0.0; 2],
             world_z: 0.0,
             local_transform: Matrix4::IDENTITY,
+            direct_affine_placement: true,
             texture: "proxy-mesh".into(),
             tint: [0.0; 4],
             glow: [0.0; 4],

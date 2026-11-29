@@ -447,6 +447,7 @@ fn compose_flat_mine_slot<S, F, Z>(
         for draw in &mut draws[layer_start..] {
             if let FlatDraw::TexturedMesh(mesh) = draw {
                 crate::noteskin_model::noteskin_model_depth(model, &mut mesh.local_transform);
+                mesh.direct_affine_placement = false;
                 mesh.depth_test = true;
                 mesh.depth_write = true;
             }

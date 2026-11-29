@@ -674,6 +674,9 @@ pub struct FlatTexturedMesh {
     pub offset: [f32; 2],
     pub world_z: f32,
     pub local_transform: Matrix4,
+    /// Set when `compose::flat_mesh_supports_affine_placement` validates the
+    /// local transform. Clear this after changing the matrix.
+    pub direct_affine_placement: bool,
     pub texture: MeshTexture,
     pub tint: [f32; 4],
     pub vertex_color_encoding: VertexColorEncoding,

@@ -2,6 +2,7 @@ use crate::note_animation::NoteAnimationSamples;
 use crate::note_layers::NoteLayerPlan;
 use crate::notes::LaneWindowCursor;
 use deadlib_present::actors::{Actor, FlatTexturedMesh, MeshEnvironment, SizeSpec};
+use deadlib_present::compose::flat_mesh_supports_affine_placement;
 use deadlib_render_core::{BlendMode, CullMode, TMeshCacheKey, TexturedMeshVertex};
 use deadsync_core::input::MAX_COLS;
 use deadsync_noteskin::{
@@ -119,7 +120,7 @@ impl FlatModelMaterial {
 /// material clock, and let moving poses reuse the same texture selection.
 struct FlatModelDrawState {
     properties: FlatModelProperties,
-    transform: Option<(FlatModelTransformKey, Matrix4)>,
+    transform: Option<(FlatModelTransformKey, (Matrix4, bool))>,
     material: Option<(u32, FlatModelMaterial)>,
 }
 
@@ -131,7 +132,7 @@ impl FlatModelDrawState {
         rotation_deg: f32,
         draw: ModelDrawState,
         fixed_pose: bool,
-    ) -> Matrix4 {
+    ) -> (Matrix4, bool) {
         let key = FlatModelTransformKey {
             height: size[1].to_bits(),
             rotation_deg: rotation_deg.to_bits(),
@@ -148,8 +149,9 @@ impl FlatModelDrawState {
             return matrix;
         }
         let matrix = flat_model_transform(self.properties.model_height, size, rotation_deg, draw);
-        self.transform = Some((key, matrix));
-        matrix
+        let placement = (matrix, fixed_pose && flat_mesh_supports_affine_placement(&matrix));
+        self.transform = Some((key, placement));
+        placement
     }
 
     #[inline]
@@ -927,7 +929,7 @@ fn flat_from_vertices(
     tint: [f32; 4],
     vertices: Arc<[TexturedMeshVertex]>,
     geom_cache_key: TMeshCacheKey,
-    local_transform: Matrix4,
+    transform: (Matrix4, bool),
     environment: Option<deadlib_present::actors::MeshEnvironment>,
     uv_scale: [f32; 2],
     uv_offset: [f32; 2],
@@ -935,12 +937,14 @@ fn flat_from_vertices(
     blend: BlendMode,
     z: i16,
 ) -> FlatTexturedMesh {
+    let (local_transform, direct_affine_placement) = transform;
     FlatTexturedMesh {
         vertex_color_encoding: Default::default(),
         environment,
         offset: xy,
         world_z: 0.0,
         local_transform,
+        direct_affine_placement,
         texture: texture.into(),
         tint,
         glow: [1.0, 1.0, 1.0, 0.0],
@@ -1083,7 +1087,7 @@ pub(crate) fn noteskin_model_flat_draw_cached<S: NoteskinSlot>(
         .unwrap_or_else(|| cache.get_or_insert_with(slot, || build_model_geometry(slot)));
     let fixed_pose = slot_pose_is_unmodified
         && slot_index.is_some_and(|index| cache.slots[index.get()].fixed_draw);
-    let (local_transform, material, properties) = if let Some(index) = draw_index {
+    let (transform, material, properties) = if let Some(index) = draw_index {
         let state = &mut cache.flat_model_draws[index];
         (
             state.transform(size, rotation_deg, draw, fixed_pose),
@@ -1093,14 +1097,14 @@ pub(crate) fn noteskin_model_flat_draw_cached<S: NoteskinSlot>(
     } else {
         let properties = FlatModelProperties::new(slot, model.size()[1]);
         (
-            flat_model_transform(properties.model_height, size, rotation_deg, draw),
+            (flat_model_transform(properties.model_height, size, rotation_deg, draw), false),
             FlatModelMaterial::sample(slot, draw.texture_seconds),
             properties,
         )
     };
     let (uv_scale, uv_offset, uv_tex_shift) = slot.model_uv_params(uv_rect);
     let environment = material.has_environment.then(|| {
-        mesh_environment(local_transform, material.additive, uv_scale, uv_tex_shift)
+        mesh_environment(transform.0, material.additive, uv_scale, uv_tex_shift)
     });
     Some(flat_from_vertices(
         properties,
@@ -1109,7 +1113,7 @@ pub(crate) fn noteskin_model_flat_draw_cached<S: NoteskinSlot>(
         tint,
         vertices,
         geom_cache_key,
-        local_transform,
+        transform,
         environment,
         uv_scale,
         uv_offset,
@@ -2009,7 +2013,8 @@ mod tests {
                 .unwrap()
             };
             let actual = emit(&mut cached, index, !modified);
-            let expected = emit(&mut direct, None, false);
+            let mut expected = emit(&mut direct, None, false);
+            expected.direct_affine_placement = actual.direct_affine_placement;
             assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
             let (key, _) = cached.flat_model_draws[0].transform.unwrap();
             assert_eq!(key.pose.is_some(), modified);
