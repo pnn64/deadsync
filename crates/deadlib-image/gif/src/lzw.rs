@@ -324,6 +324,12 @@ impl Encoder {
                 if pixels <= 2048 {
                     return Self::encode_direct::<4, { direct_table_slots(2048, 16) }>(rows, emit);
                 }
+                if pixels <= 3072 {
+                    return Self::encode_direct::<4, { direct_table_slots(3072, 16) }>(rows, emit);
+                }
+                if pixels <= 4096 {
+                    return Self::encode_direct::<4, { direct_table_slots(4096, 16) }>(rows, emit);
+                }
             }
             return Self::encode_hashed::<8192>(rows, minimum, emit);
         }
