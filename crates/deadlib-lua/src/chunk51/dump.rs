@@ -160,7 +160,7 @@ fn serialize(data: &ProgramOwner, entry: usize, blocks: bool) -> Result<Output, 
                         Constant::String(_) | Constant::PooledString { .. } => {
                             output.block(&[4])?;
                             let bytes = k
-                                .string(&p.constant_strings)
+                                .string(p.constant_strings())
                                 .expect("verified constant string");
                             output.string(Some(bytes))?;
                         }

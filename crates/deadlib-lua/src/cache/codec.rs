@@ -3,7 +3,7 @@ use crate::{
     Error, ErrorKind, Program,
     bytecode::*,
     chunk51::Wire,
-    memory::{PackedCode, PackedDebug},
+    memory::{PackedCode, PackedConstants, PackedDebug},
 };
 use std::mem::size_of;
 
@@ -203,7 +203,7 @@ impl Writer {
             }
             Constant::String(_) | Constant::PooledString { .. } => {
                 w.u8(3)?;
-                w.bytes(k.string(&p.constant_strings)?)
+                w.bytes(k.string(p.constant_strings())?)
             }
         })?;
         self.list(&p.bindings, |w, binding| {
@@ -482,8 +482,7 @@ impl<'a> Reader<'a> {
                 upvalues,
                 instructions,
                 gc_maps: RegisterMaps::Owned(gc_maps),
-                original_constants: constants,
-                constant_strings: Box::default(),
+                constant_pool: PackedConstants::from_values(constants),
                 bindings,
                 debug: DebugInfo {
                     stack,
@@ -510,7 +509,7 @@ fn decoded_bytes(data: &ProgramOwner) -> usize {
             + size_of_val(&*p.gc_maps)
             + size_of_val(p.upvalues.as_ref())
             + size_of_val(p.constants())
-            + p.constant_strings.len()
+            + p.constant_strings().len()
             + size_of_val(p.bindings.as_ref())
             // Each pooled debug name occupies its own range. Decoding these
             // names into separate boxes uses the same byte payload.

@@ -229,16 +229,6 @@ fn recycle<'b>(mut tasks: Vec<Task<'_>>) -> Vec<Task<'b>> {
     tasks.into_iter().map(|_| unreachable!()).collect()
 }
 
-fn reusable_vec<T>(capacity: usize, old: Option<Box<[T]>>) -> Result<Vec<T>, Error> {
-    if let Some(previous) = old.filter(|buffer| buffer.len() == capacity) {
-        let mut buffer = previous.into_vec();
-        buffer.clear();
-        Ok(buffer)
-    } else {
-        fallible::with_capacity(capacity)
-    }
-}
-
 fn copy_boxed<T: Copy>(values: &[T], old: Option<Box<[T]>>) -> Result<Box<[T]>, Error> {
     if let Some(mut buffer) = old.filter(|buffer| buffer.len() == values.len()) {
         buffer.copy_from_slice(values);
@@ -523,10 +513,11 @@ impl<'a> Compiler<'a> {
             &f.debug_names,
             &f.debug_temporaries,
         )?;
-        let old_constants = old_body.as_mut().map(|p| constants::PackedConstants {
-            values: std::mem::take(&mut p.original_constants),
-            strings: std::mem::take(&mut p.constant_strings),
-        });
+        let old_constants = old_body
+            .as_mut()
+            .map_or_else(crate::memory::PackedConstants::default, |p| {
+                std::mem::take(&mut p.constant_pool)
+            });
         let constants = f.constants.finish_reusing(old_constants)?;
         self.prototypes.try_push(Prototype::new(
             PrototypeBody {
@@ -545,8 +536,7 @@ impl<'a> Compiler<'a> {
                     });
                     RegisterMaps::Owned(copy_boxed(&f.gc_maps, old_maps)?)
                 },
-                original_constants: constants.values,
-                constant_strings: constants.strings,
+                constant_pool: constants,
                 registers: f.max.max(f.debug_stack).max(2),
                 params: f.params,
                 vararg: f.vararg,

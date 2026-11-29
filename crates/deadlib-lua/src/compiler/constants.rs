@@ -3,7 +3,10 @@ use crate::{
     Error,
     bytecode::Constant,
     lexer::Lexeme,
-    memory::fallible::{SliceExt, VecExt},
+    memory::{
+        PackedConstants,
+        fallible::{SliceExt, VecExt},
+    },
 };
 
 #[derive(Default)]
@@ -17,10 +20,6 @@ pub(super) struct Constants {
     lookup_strings: bool,
 }
 
-pub(super) struct PackedConstants {
-    pub values: Box<[Constant]>,
-    pub strings: Box<[u8]>,
-}
 #[derive(Clone, Copy)]
 enum Key<'a> {
     Nil,
@@ -79,22 +78,13 @@ impl Constants {
     /// Publish the exact-size pools, keeping their work buffers for reuse.
     #[cfg(test)]
     pub fn finish(&mut self) -> Result<PackedConstants, Error> {
-        self.finish_reusing(None)
+        self.finish_reusing(PackedConstants::default())
     }
 
-    pub fn finish_reusing(
-        &mut self,
-        old: Option<PackedConstants>,
-    ) -> Result<PackedConstants, Error> {
-        let (values, bytes) = old.map_or((None, None), |p| (Some(p.values), Some(p.strings)));
-        let strings = super::copy_boxed(&self.strings, bytes)?;
-        let mut exact = super::reusable_vec(self.values.len(), values)?;
-        exact.append(&mut self.values);
+    pub fn finish_reusing(&mut self, mut pool: PackedConstants) -> Result<PackedConstants, Error> {
+        pool.try_replace(&mut self.values, &self.strings)?;
         self.clear();
-        Ok(PackedConstants {
-            values: exact.try_into_boxed_slice()?,
-            strings,
-        })
+        Ok(pool)
     }
     pub fn clear(&mut self) {
         self.values.clear();

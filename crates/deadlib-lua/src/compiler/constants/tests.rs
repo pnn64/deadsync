@@ -20,12 +20,12 @@ fn decoded_string_finds_a_parsed_string_after_switching_to_content_lookup() {
     let decoded = Lexeme::Owned(Text::new(b"old").unwrap());
     assert_eq!(pool.source_string(&decoded, b"").unwrap(), Some(0));
     assert_eq!(pool.source_string(&name, b"old").unwrap(), Some(0));
-    assert_eq!(pool.finish().unwrap().values.len(), 33);
+    assert_eq!(pool.finish().unwrap().values().len(), 33);
 
     assert_eq!(pool.source_string(&name, b"new").unwrap(), Some(0));
     let finished = pool.finish().unwrap();
     assert_eq!(
-        finished.values[0].string(&finished.strings),
+        finished.values()[0].string(finished.strings()),
         Some(b"new".as_slice())
     );
 }
@@ -87,13 +87,14 @@ fn indexed_pool_matches_append_ordered_linear_numeric_and_binary_pooling() {
         };
         assert_eq!(got, Some(id));
     }
-    let PackedConstants { values, strings } = actual.finish().unwrap();
+    let finished = actual.finish().unwrap();
+    let (values, strings) = (finished.values(), finished.strings());
     assert_eq!(values.len(), expected.len());
     assert!(
         values
             .iter()
             .zip(&expected)
-            .all(|(a, b)| same_bits(a, b, &strings))
+            .all(|(a, b)| same_bits(a, b, strings))
     );
 }
 
@@ -117,13 +118,14 @@ fn collided_wrapped_clusters_keep_full_equality_and_stable_ids_after_growth() {
             Some(i as u32)
         );
     }
-    let PackedConstants { values, strings } = pool.finish().unwrap();
+    let finished = pool.finish().unwrap();
+    let (values, strings) = (finished.values(), finished.strings());
     assert_eq!(values.len(), keys.len());
     assert!(
         values
             .iter()
             .zip(keys)
-            .all(|(v, k)| v.string(&strings) == Some(k.as_slice()))
+            .all(|(v, k)| v.string(strings) == Some(k.as_slice()))
     );
 }
 
@@ -147,7 +149,8 @@ fn borrowed_literals_copy_only_new_values_and_own_their_bytes() {
     let mut changed = original.clone();
     changed[2048] = 0;
     assert_eq!(pool.string(&changed).unwrap(), Some(1));
-    let PackedConstants { values, strings } = pool.finish().unwrap();
-    assert_eq!(values[0].string(&strings), Some(original.as_slice()));
-    assert_eq!(values[1].string(&strings), Some(changed.as_slice()));
+    let finished = pool.finish().unwrap();
+    let (values, strings) = (finished.values(), finished.strings());
+    assert_eq!(values[0].string(strings), Some(original.as_slice()));
+    assert_eq!(values[1].string(strings), Some(changed.as_slice()));
 }

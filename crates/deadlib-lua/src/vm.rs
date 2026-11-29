@@ -1581,7 +1581,7 @@ impl Vm {
                         Constant::Number(v) => Value::Number(*v),
                         Constant::String(_) | Constant::PooledString { .. } => self
                             .bind_constant_string(
-                                k.string(&prototype.constant_strings)
+                                k.string(prototype.constant_strings())
                                     .expect("verified constant string"),
                             )?,
                     });

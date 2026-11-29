@@ -54,23 +54,21 @@ pub(crate) fn compile_literal_return(
             Box::default(),
         ),
     };
+    let text;
     let (constant, strings) = match literal {
-        Literal::Scalar(value) => (value, Box::default()),
-        Literal::String(text) => {
+        Literal::Scalar(value) => (value, &[][..]),
+        Literal::String(spelling) => {
+            text = spelling;
             let bytes = text.bytes(source);
             let constant = Constant::PooledString {
                 start: 0,
                 end: bytes.len() as u32,
             };
-            (
-                constant,
-                copy_boxed(bytes, Some(std::mem::take(&mut reused.constant_strings)))?,
-            )
+            (constant, bytes)
         }
     };
     let nil = matches!(constant, Constant::Nil);
-    let mut constants = reusable_vec(1, Some(reused.original_constants))?;
-    constants.push(constant);
+    reused.constant_pool.try_replace_one(constant, strings)?;
     let instructions = [
         Instruction {
             op: Op::Load,
@@ -128,8 +126,7 @@ pub(crate) fn compile_literal_return(
         PrototypeBody {
             instructions: reused.instructions,
             gc_maps: RegisterMaps::Prefix { start: 0, len: 2 },
-            original_constants: constants.try_into_boxed_slice()?,
-            constant_strings: strings,
+            constant_pool: reused.constant_pool,
             registers: 2,
             vararg: true,
             debug,
