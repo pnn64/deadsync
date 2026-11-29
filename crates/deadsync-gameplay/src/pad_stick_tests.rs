@@ -17,9 +17,14 @@ fn pad_stick_uses_inputs_already_held_when_gameplay_starts() {
     for seconds in [0.0, -0.1, 0.1] {
         let mut state = pad_stick_mine_state(seconds);
         let head = state.chart_runtime.note_time_cache_ns[0];
-        let mut ages = [0.0; 32];
-        ages[VirtualAction::p1_left.ix()] = 1.0;
-        state.set_input_snapshot(ages, VirtualAction::p1_left.bit());
+        let action = VirtualAction::p1_left;
+        if seconds > 0.0 {
+            let mut ages = [0.0; 32];
+            ages[action.ix()] = 1.0;
+            state.set_input_snapshot(ages, action.bit());
+        } else {
+            state.set_pressed_input_snapshot(action.bit());
+        }
         let now = head + song_time_ns_from_seconds(seconds) + 1_000_000;
         pad_stick_post_frame(&mut state, now - 1_000_000, now);
         assert_eq!(
@@ -386,6 +391,26 @@ fn pad_stick_stop_allows_crossing_while_actual_delay_blocks_it() {
                 Some(MineResult::Hit)
             );
         }
+    }
+}
+
+#[test]
+fn pad_stick_does_not_shift_a_physical_dance_tap() {
+    for seconds in [0.0, -0.1, 0.1] {
+        let mut state = pad_stick_state(
+            seconds,
+            GameplayInputPlayStyle::Single,
+            vec![pad_stick_note(48, NoteType::Tap)],
+        );
+        let head = state.chart_runtime.note_time_cache_ns[0];
+        let early_ns = 10_000_000;
+        state.set_pressed_input_snapshot(VirtualAction::p1_left.bit());
+        let pressed = head - early_ns;
+        assert!(state.judge_a_tap(0, pressed));
+        pad_stick_post_frame(&mut state, pressed, head + 101_000_000);
+        let judgment = state.chart_runtime.notes[0].result.unwrap();
+        assert_eq!(judgment.grade, JudgeGrade::Fantastic);
+        assert_eq!(judgment.time_error_music_ns, -early_ns);
     }
 }
 

@@ -1089,6 +1089,30 @@ mod tests {
     }
 
     #[test]
+    fn pressed_snapshot_keeps_action_until_both_bindings_release() {
+        let action = VirtualAction::p1_left;
+        let mut keymap = Keymap::default();
+        keymap.bind(action, &[
+            InputBinding::Key(KeyCode::ArrowLeft),
+            InputBinding::Key(KeyCode::ArrowRight),
+        ]);
+        let mut input = InputState::new(&keymap, 0.02);
+        let start = Instant::now();
+        report_age_test_key(&mut input, KeyCode::ArrowLeft, true, start, start);
+        report_age_test_key(&mut input, KeyCode::ArrowRight, true, start, start);
+        let release = start + Duration::from_millis(1);
+        report_age_test_key(&mut input, KeyCode::ArrowLeft, false, release, release);
+        assert_eq!(input.pressed_action_mask(), action.bit());
+
+        let due = start + Duration::from_millis(20);
+        input.next_due(due).unwrap().for_each(drop);
+        assert_eq!(input.pressed_action_mask(), action.bit());
+
+        report_age_test_key(&mut input, KeyCode::ArrowRight, false, due, due);
+        assert_eq!(input.pressed_action_mask(), 0);
+    }
+
+    #[test]
     fn input_age_snapshot_takes_maximum_over_physical_bindings_and_sources() {
         let mut keymap = Keymap::default();
         keymap.bind(VirtualAction::p1_left, &[

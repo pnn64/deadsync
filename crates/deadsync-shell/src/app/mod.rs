@@ -4784,14 +4784,25 @@ impl App {
         self.poll_gameplay_preload(event_loop);
         self.poll_pending_gameplay_init(event_loop);
 
-        if self.state.screens.gameplay_state.is_some() || self.state.screens.practice_state.is_some() {
-            let input_ages = self.input.input_age_by_action(Instant::now());
-            let pressed_actions = self.input.pressed_action_mask();
-            if let Some(state) = self.state.screens.gameplay_state.as_mut() {
-                state.set_input_snapshot(input_ages, pressed_actions);
+        let screens = &mut self.state.screens;
+        let mut sampled_ages = None;
+        for state in screens.gameplay_state.iter_mut().chain(
+            screens
+                .practice_state
+                .iter_mut()
+                .map(|state| &mut state.gameplay),
+        ) {
+            if state.progress.replay.mode {
+                continue;
             }
-            if let Some(state) = self.state.screens.practice_state.as_mut() {
-                state.gameplay.set_input_snapshot(input_ages, pressed_actions);
+            let pressed_actions = self.input.pressed_action_mask();
+            // A live chart can enable a positive PAD Stick in a frame callback.
+            if state.pad_stick_seconds() > 0.0 || state.song_lua.is_some() {
+                let ages = sampled_ages
+                    .get_or_insert_with(|| self.input.input_age_by_action(Instant::now()));
+                state.set_input_snapshot(*ages, pressed_actions);
+            } else {
+                state.set_pressed_input_snapshot(pressed_actions);
             }
         }
 

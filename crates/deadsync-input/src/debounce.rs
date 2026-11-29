@@ -49,6 +49,14 @@ impl Default for SlotState {
     }
 }
 
+impl SlotState {
+    fn reported_action_mask(&self) -> u32 {
+        self.state
+            .filter(|state| state.held_reported)
+            .map_or(0, |state| state.action_mask)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct DebounceStore {
     slots: Vec<SlotState>,
@@ -59,6 +67,9 @@ pub struct DebounceStore {
     // bounded storage instead of appending stale records until the next drain.
     due_slots: Vec<usize>,
     active_len: usize,
+    pressed_action_mask: u32,
+    // Multiple physical slots can report the same action as held.
+    pressed_action_counts: [usize; 32],
     epoch: u32,
 }
 
@@ -71,6 +82,8 @@ impl DebounceStore {
             retired_slots: Vec::new(),
             due_slots: Vec::new(),
             active_len: 0,
+            pressed_action_mask: 0,
+            pressed_action_counts: [0; 32],
             epoch: 0,
         }
     }
@@ -80,6 +93,8 @@ impl DebounceStore {
         self.due_slots.clear();
         self.retired_slots.clear();
         self.active_len = 0;
+        self.pressed_action_mask = 0;
+        self.pressed_action_counts.fill(0);
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.slots.fill(SlotState::default());
@@ -114,20 +129,28 @@ impl DebounceStore {
             .is_some_and(|state| state.held_reported)
     }
 
-    pub(crate) fn pressed_action_mask(&self) -> u32 {
-        if self.active_len == 0 {
-            return 0;
+    pub(crate) const fn pressed_action_mask(&self) -> u32 {
+        self.pressed_action_mask
+    }
+
+    fn update_pressed_actions(&mut self, slot: usize, previous: u32) {
+        let current = self.slots[slot].reported_action_mask();
+        let mut added = current & !previous;
+        let mut removed = previous & !current;
+        self.pressed_action_mask |= added;
+        while added != 0 {
+            let action = added.trailing_zeros() as usize;
+            added &= added - 1;
+            self.pressed_action_counts[action] += 1;
         }
-        let mut mask = 0;
-        for slot in &self.slots {
-            if slot.epoch == self.epoch
-                && let Some(state) = slot.state
-                && state.held_reported
-            {
-                mask |= state.action_mask;
+        while removed != 0 {
+            let action = removed.trailing_zeros() as usize;
+            removed &= removed - 1;
+            self.pressed_action_counts[action] -= 1;
+            if self.pressed_action_counts[action] == 0 {
+                self.pressed_action_mask &= !(1 << action);
             }
         }
-        mask
     }
 
     pub(crate) fn accumulate_input_ages(&self, now: Instant, ages: &mut [f32; 32]) {
@@ -659,6 +682,7 @@ pub fn debounce_input_edge_in_store_mut(
     let was_empty = states.slots[slot].state.is_none();
     let had_retired_input = states.slots[slot].retired_input.is_some();
     let old_due_at = states.slots[slot].due_at;
+    let previous_pressed = states.slots[slot].reported_action_mask();
     let before_state = if debug_log {
         states.slots[slot].state
     } else {
@@ -705,6 +729,7 @@ pub fn debounce_input_edge_in_store_mut(
         };
         (edges, prune, new_due_at)
     };
+    states.update_pressed_actions(slot, previous_pressed);
 
     if prune && !had_retired_input && states.slots[slot].retired_input.is_some() {
         states.retired_slots.push(slot);
@@ -778,12 +803,14 @@ fn next_due_edge_for_snapshot(
 ) -> Option<DebouncedEdge> {
     while let Some((next_slot, old_due_at)) = states.next_due_slot(now) {
         let had_retired_input = states.slots[next_slot].retired_input.is_some();
+        let previous_pressed = states.slots[next_slot].reported_action_mask();
         let (edge, remove, new_due_at, after_state) = {
             let slot_state = &mut states.slots[next_slot];
             let input_slot = next_slot.min(u32::MAX as usize) as u32;
             let (edge, remove, new_due_at) = resolve_due_slot(slot_state, input_slot, now, windows);
             (edge, remove, new_due_at, slot_state.state)
         };
+        states.update_pressed_actions(next_slot, previous_pressed);
 
         if remove {
             states.active_len = states.active_len.saturating_sub(1);
