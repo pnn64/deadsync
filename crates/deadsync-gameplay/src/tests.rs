@@ -16302,6 +16302,70 @@ mod tests {
         )
     }
 
+    #[test]
+    fn note_aging_deadlines_match_native_cutoffs_for_split_timing() {
+        let profile = TimingProfile::default_itg_with_fa_plus();
+        let mut timing = eventful_cache_timing(0.013, 1.0);
+        let mut other = eventful_cache_timing(-0.027, 1.1);
+        let first_rows = [Some(6), Some(9)];
+        let row_count = 24 * ROWS_PER_BEAT as usize + 1;
+        let mut scheduled = GameplayTimeToBeatCaches::new(&timing, &[&timing, &other]);
+        let mut reference = scheduled.clone();
+
+        for rate in [1.0, 1.35] {
+            timing.set_global_offset_seconds_with_rate(0.013, rate);
+            other.set_global_offset_seconds_with_rate(-0.027, rate);
+            let players = [&timing, &other];
+            scheduled.reset(&timing, &players);
+            reference.reset(&timing, &players);
+            let distance = max_step_distance_ns(&profile, rate);
+            let mut next = first_rows;
+            let mut previous = i64::MIN;
+            let mut skipped = 0;
+            for frame in (-100_i64..2_600).chain(1_500..2_600) {
+                let now = frame * 4_166_667;
+                if now < previous {
+                    next = first_rows;
+                }
+                previous = now;
+
+                let cutoff = reference.missed_note_cutoff_rows_with_distance(
+                    &players, distance, now, 2,
+                );
+                let due = next.into_iter().zip(cutoff).any(|(next, cutoff)| {
+                    next.is_some_and(|row| row < cutoff)
+                });
+                let previous_query = scheduled.cutoff_memo.map(|memo| memo.cutoff_time_bits);
+                let rows = scheduled.note_aging_cutoff_rows_when_due(
+                    &players, distance, now, 2, next,
+                );
+                assert_eq!(rows, due.then_some(cutoff), "rate={rate}, time={now}, next={next:?}");
+                if next.iter().any(Option::is_some)
+                    && previous_query == scheduled.cutoff_memo.map(|memo| memo.cutoff_time_bits)
+                {
+                    skipped += 1;
+                }
+                if let Some(rows) = rows {
+                    for (player, next) in next.iter_mut().enumerate() {
+                        while let Some(row) = *next {
+                            if row >= rows[player] {
+                                break;
+                            }
+                            let row = row + [23, 31][player];
+                            *next = (row < row_count).then_some(row);
+                        }
+                    }
+                    scheduled.schedule_note_aging_deadline(
+                        &players,
+                        missed_note_cutoff_seconds(now, distance),
+                        next,
+                    );
+                }
+            }
+            assert!(skipped > 1_000, "rate={rate}, skipped={skipped}");
+        }
+    }
+
     fn assert_beat_info_same(actual: BeatInfo, expected: BeatInfo) {
         assert_eq!(actual.beat.to_bits(), expected.beat.to_bits());
         assert_eq!(actual.bpm.to_bits(), expected.bpm.to_bits());

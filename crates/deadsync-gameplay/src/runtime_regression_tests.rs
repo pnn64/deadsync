@@ -2162,6 +2162,85 @@ mod runtime_regression_tests {
     }
 
     #[test]
+    fn scheduled_aging_preserves_tap_and_mine_judgment_frames() {
+        use deadsync_rules::timing::{StopSegment, WarpSegment};
+
+        let segments = TimingSegments {
+            bpms: vec![(0.0, 120.0), (0.5, 60.0), (1.5, 180.0)],
+            delays: vec![DelaySegment {
+                beat: 1.0,
+                duration: 0.25,
+            }],
+            stops: vec![StopSegment {
+                beat: 2.0,
+                duration: 0.125,
+            }],
+            warps: vec![WarpSegment {
+                beat: 1.75,
+                length: 0.25,
+            }],
+            ..TimingSegments::default()
+        };
+        let create = || {
+            let mut state = regression_state_with_segments(segments.clone(), 4 * 48);
+            let mine_time = state.timing_runtime.timing_players[0].get_time_for_beat_ns(2.0);
+            set_regression_mine(&mut state, 1, 1, 96, mine_time);
+            state
+        };
+        let mut scheduled = create();
+        let mut reference = create();
+        let mut previous = -200_000_000;
+        for frame in 0_i64..650 {
+            let now = frame * 4_166_667 - 200_000_000;
+            // Force a native cutoff query on each frame of the control run.
+            reference.timing_runtime.time_to_beat_caches.note_aging_deadline = None;
+            for state in [&mut scheduled, &mut reference] {
+                if frame == 32 {
+                    assert!(state.set_music_rate(1.25));
+                }
+                if frame == 64 {
+                    assert!(state.apply_global_offset_delta(0.019));
+                }
+                state.update_song_position_from_time(now, now, now);
+                state.run_post_input_gameplay_phases(
+                    previous,
+                    false,
+                    now,
+                    song_time_ns_to_seconds(now),
+                    1.0 / 240.0,
+                    false,
+                    &mut GameplayUpdatePhaseTimings::default(),
+                );
+            }
+            let tap = |state: &State| {
+                state.chart_runtime.notes[0].result.as_ref().map(|judgment| {
+                    (judgment.grade, judgment.time_error_music_ns)
+                })
+            };
+            assert_eq!(tap(&scheduled), tap(&reference), "time={now}");
+            assert_eq!(
+                scheduled.chart_runtime.notes[1].mine_result,
+                reference.chart_runtime.notes[1].mine_result,
+                "time={now}",
+            );
+            let scheduled_scan = &scheduled.chart_runtime.mine_scan;
+            let reference_scan = &reference.chart_runtime.mine_scan;
+            assert_eq!(scheduled_scan.next_tap_miss_cursor, reference_scan.next_tap_miss_cursor);
+            assert_eq!(scheduled_scan.next_mine_ix_cursor, reference_scan.next_mine_ix_cursor);
+            assert_eq!(
+                scheduled_scan.pending_avoided_mine_judgments,
+                reference_scan.pending_avoided_mine_judgments,
+            );
+            previous = now;
+        }
+        assert_eq!(
+            scheduled.chart_runtime.notes[0].result.map(|judgment| judgment.grade),
+            Some(JudgeGrade::Miss),
+        );
+        assert_eq!(scheduled.chart_runtime.notes[1].mine_result, Some(MineResult::Avoided));
+    }
+
+    #[test]
     fn delayed_rows_do_not_time_miss_or_avoid_until_delay_finishes() {
         let timing_segments = TimingSegments {
             bpms: vec![(0.0, 60.0)],

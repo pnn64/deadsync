@@ -465,6 +465,14 @@ struct CutoffRowsMemo {
     cutoff_time_bits: u32,
     active_players: usize,
     rows: [usize; MAX_PLAYERS],
+    paused: [bool; MAX_PLAYERS],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NoteAgingDeadline {
+    next_rows: [Option<usize>; MAX_PLAYERS],
+    last_seconds: f32,
+    through_seconds: f32,
 }
 
 /// Game-thread, song-lifetime caches for monotonic time-to-beat query streams.
@@ -488,6 +496,7 @@ pub struct GameplayTimeToBeatCaches {
     assist_future: BeatInfoCache,
     input: [LaneSearchTimingCache; MAX_PLAYERS],
     cutoff_memo: Option<CutoffRowsMemo>,
+    note_aging_deadline: Option<NoteAgingDeadline>,
 }
 
 impl GameplayTimeToBeatCaches {
@@ -508,6 +517,7 @@ impl GameplayTimeToBeatCaches {
             assist_future: BeatInfoCache::new(timing),
             input: std::array::from_fn(|player| LaneSearchTimingCache::new(timing_players[player])),
             cutoff_memo: None,
+            note_aging_deadline: None,
         }
     }
 
@@ -534,6 +544,7 @@ impl GameplayTimeToBeatCaches {
             input.reset(timing_player);
         }
         self.cutoff_memo = None;
+        self.note_aging_deadline = None;
     }
 
     #[inline(always)]
@@ -596,12 +607,35 @@ impl GameplayTimeToBeatCaches {
         music_time_ns: SongTimeNs,
         num_players: usize,
     ) -> [usize; MAX_PLAYERS] {
-        // Player::UpdateTapNotesMissedOlderThan subtracts in float seconds and
-        // queries native float timing, including pause-onset rounding.
-        let cutoff_seconds = song_time_ns_to_seconds(music_time_ns)
-            - song_time_ns_to_seconds(step_resolution_distance_ns);
+        self.cutoff_rows_at_seconds(
+            timing_players,
+            missed_note_cutoff_seconds(music_time_ns, step_resolution_distance_ns),
+            num_players,
+        )
+    }
+
+    fn cutoff_rows_at_seconds(
+        &mut self,
+        timing_players: &[&TimingData; MAX_PLAYERS],
+        cutoff_seconds: f32,
+        num_players: usize,
+    ) -> [usize; MAX_PLAYERS] {
         let cutoff_time_bits = cutoff_seconds.to_bits();
         let active_players = num_players.min(MAX_PLAYERS);
+        if let Some(deadline) = self.note_aging_deadline.take()
+            && cutoff_seconds < deadline.last_seconds
+        {
+            // A rewind can cross a skipped query without crossing the last
+            // evaluated timestamp.
+            self.cutoff_memo = None;
+            for (timing, cache) in timing_players.iter().zip(&mut self.cutoff).take(active_players) {
+                timing.reset_song_position_cache_on_rewind(
+                    cutoff_seconds,
+                    deadline.last_seconds,
+                    cache,
+                );
+            }
+        }
         if let Some(memo) = self.cutoff_memo
             && memo.cutoff_time_bits == cutoff_time_bits
             && memo.active_players == active_players
@@ -610,6 +644,7 @@ impl GameplayTimeToBeatCaches {
         }
 
         let mut rows = [0; MAX_PLAYERS];
+        let mut paused = [false; MAX_PLAYERS];
         for (player, (timing_player, cache)) in timing_players
             .iter()
             .zip(&mut self.cutoff)
@@ -618,13 +653,84 @@ impl GameplayTimeToBeatCaches {
         {
             let info = timing_player.get_song_position_cached(cutoff_seconds, cache);
             rows[player] = missed_note_cutoff_row_from_info(timing_player, info);
+            paused[player] = info.is_in_delay || info.is_in_freeze;
         }
         self.cutoff_memo = Some(CutoffRowsMemo {
             cutoff_time_bits,
             active_players,
             rows,
+            paused,
         });
         rows
+    }
+
+    fn note_aging_cutoff_rows_when_due(
+        &mut self,
+        timing_players: &[&TimingData; MAX_PLAYERS],
+        step_resolution_distance_ns: SongTimeNs,
+        music_time_ns: SongTimeNs,
+        num_players: usize,
+        next_rows: [Option<usize>; MAX_PLAYERS],
+    ) -> Option<[usize; MAX_PLAYERS]> {
+        if next_rows.iter().all(Option::is_none) {
+            return None;
+        }
+        let seconds = missed_note_cutoff_seconds(music_time_ns, step_resolution_distance_ns);
+        if let Some(deadline) = &mut self.note_aging_deadline
+            && deadline.next_rows == next_rows
+            && seconds >= deadline.last_seconds
+            && seconds <= deadline.through_seconds
+        {
+            deadline.last_seconds = seconds;
+            return None;
+        }
+
+        let rows = self.cutoff_rows_at_seconds(timing_players, seconds, num_players);
+        if next_rows
+            .into_iter()
+            .zip(rows)
+            .any(|(next, cutoff)| next.is_some_and(|next| next < cutoff))
+        {
+            return Some(rows);
+        }
+        self.schedule_note_aging_deadline(timing_players, seconds, next_rows);
+        None
+    }
+
+    fn schedule_note_aging_deadline(
+        &mut self,
+        timing_players: &[&TimingData; MAX_PLAYERS],
+        seconds: f32,
+        next_rows: [Option<usize>; MAX_PLAYERS],
+    ) {
+        self.note_aging_deadline = None;
+        // A judgment callback can change timing and reset the native cursors.
+        let Some(memo) = self
+            .cutoff_memo
+            .filter(|memo| memo.cutoff_time_bits == seconds.to_bits())
+        else {
+            return;
+        };
+        let mut through_seconds = f32::INFINITY;
+        for (player, next_row) in next_rows.into_iter().enumerate() {
+            let Some(next_row) = next_row else { continue };
+            if memo.paused[player] {
+                return;
+            }
+            let Some(deadline) = timing_players[player]
+                .note_cutoff_quiet_until(seconds, next_row, &self.cutoff[player])
+            else {
+                return;
+            };
+            through_seconds = through_seconds.min(deadline);
+        }
+        if through_seconds.is_finite() {
+            self.note_aging_deadline = Some(NoteAgingDeadline {
+                next_rows,
+                last_seconds: seconds,
+                through_seconds,
+            });
+        }
     }
 
     #[inline(always)]
@@ -777,6 +883,15 @@ fn missed_note_cutoff_row_from_info(timing: &TimingData, beat_info: BeatInfo) ->
 }
 
 #[inline(always)]
+fn missed_note_cutoff_seconds(
+    music_time_ns: SongTimeNs,
+    step_resolution_distance_ns: SongTimeNs,
+) -> f32 {
+    // Player::UpdateTapNotesMissedOlderThan subtracts in float seconds.
+    song_time_ns_to_seconds(music_time_ns) - song_time_ns_to_seconds(step_resolution_distance_ns)
+}
+
+#[inline(always)]
 #[must_use]
 pub fn missed_note_cutoff_row_for_timing(timing: &TimingData, cutoff_time_ns: SongTimeNs) -> usize {
     missed_note_cutoff_row_from_info(
@@ -793,8 +908,10 @@ pub fn missed_note_cutoff_row_for_music_time(
     music_rate: f32,
     music_time_ns: SongTimeNs,
 ) -> usize {
-    let cutoff_seconds = song_time_ns_to_seconds(music_time_ns)
-        - song_time_ns_to_seconds(max_step_distance_ns(timing_profile, music_rate));
+    let cutoff_seconds = missed_note_cutoff_seconds(
+        music_time_ns,
+        max_step_distance_ns(timing_profile, music_rate),
+    );
     missed_note_cutoff_row_from_info(timing, timing.get_song_position(cutoff_seconds))
 }
 

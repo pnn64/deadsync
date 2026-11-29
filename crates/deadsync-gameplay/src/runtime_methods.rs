@@ -1666,6 +1666,59 @@ where
         )
     }
 
+    fn next_note_aging_rows(&self) -> [Option<usize>; MAX_PLAYERS] {
+        let active_players = self.setup.num_players.min(MAX_PLAYERS);
+        let GameplayChartRuntimeState {
+            notes,
+            note_time_cache_ns,
+            note_ranges,
+            mine_scan,
+            ..
+        } = &self.chart_runtime;
+        std::array::from_fn(|player| {
+            if player >= active_players {
+                return None;
+            }
+            let tap = next_time_based_tap_miss_row(
+                notes,
+                note_time_cache_ns.len(),
+                mine_scan.next_tap_miss_cursor[player],
+                player_note_range_for_ranges(note_ranges.ranges(), active_players, player),
+            );
+            let mine = mine_scan.mine_note_ix[player]
+                .get(mine_scan.next_mine_ix_cursor[player])
+                .map(|index| notes[index.get()].row_index);
+            [tap, mine].into_iter().flatten().min()
+        })
+    }
+
+    #[inline]
+    fn note_aging_cutoff_rows_when_due(
+        &mut self,
+        music_time_ns: SongTimeNs,
+    ) -> Option<[usize; MAX_PLAYERS]> {
+        let next_rows = self.next_note_aging_rows();
+        let timing = &mut self.timing_runtime;
+        let player_refs = timing.timing_players.each_ref().map(Arc::as_ref);
+        timing.time_to_beat_caches.note_aging_cutoff_rows_when_due(
+            &player_refs,
+            timing.step_resolution_distance_ns,
+            music_time_ns,
+            self.setup.num_players,
+            next_rows,
+        )
+    }
+
+    fn schedule_next_note_aging_deadline(&mut self, music_time_ns: SongTimeNs) {
+        let next_rows = self.next_note_aging_rows();
+        let timing = &mut self.timing_runtime;
+        let seconds = missed_note_cutoff_seconds(music_time_ns, timing.step_resolution_distance_ns);
+        let player_refs = timing.timing_players.each_ref().map(Arc::as_ref);
+        timing
+            .time_to_beat_caches
+            .schedule_note_aging_deadline(&player_refs, seconds, next_rows);
+    }
+
     #[inline(always)]
     fn missed_note_cutoff_rows(&mut self, music_time_ns: SongTimeNs) -> [usize; MAX_PLAYERS] {
         let num_players = self.setup.num_players;
@@ -2353,8 +2406,10 @@ where
         } else {
             None
         };
-        let cutoff_rows = self.missed_note_cutoff_rows(music_time_ns);
-        self.apply_time_based_mine_avoidance_with_cutoff(music_time_ns, &cutoff_rows);
+        let cutoff_rows = self.note_aging_cutoff_rows_when_due(music_time_ns);
+        if let Some(rows) = &cutoff_rows {
+            self.apply_time_based_mine_avoidance_with_cutoff(music_time_ns, rows);
+        }
         if let Some(started) = mine_avoid_started {
             phase_timings.mine_avoid_us = elapsed_us_since(started);
         }
@@ -2364,8 +2419,13 @@ where
         } else {
             None
         };
-        self.apply_time_based_tap_misses_with_cutoff(music_time_ns, &cutoff_rows);
+        if let Some(rows) = &cutoff_rows {
+            self.apply_time_based_tap_misses_with_cutoff(music_time_ns, rows);
+        }
         self.resolve_pending_pump_hold_tails();
+        if cutoff_rows.is_some() {
+            self.schedule_next_note_aging_deadline(music_time_ns);
+        }
         if let Some(started) = tap_miss_started {
             phase_timings.tap_miss_us = elapsed_us_since(started);
         }
