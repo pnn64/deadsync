@@ -127,7 +127,50 @@ pub(in crate::vm) use windows::{path as windows_path, wide as windows_wide};
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::{ffi::c_void, os::windows::io::FromRawHandle, ptr};
+    use std::{ffi::c_void, ops::Deref, os::windows::io::FromRawHandle, ptr};
+
+    const INLINE_WIDE_UNITS: usize = 256;
+
+    #[allow(clippy::large_enum_variant)] // Short paths own their UTF-16 storage inline.
+    pub(in crate::vm) enum WidePath {
+        Inline {
+            units: [u16; INLINE_WIDE_UNITS],
+            len: usize,
+        },
+        Heap(Vec<u16>),
+    }
+
+    impl WidePath {
+        fn terminated(units: impl Iterator<Item = u16>) -> Result<Self, Error> {
+            let mut inline = [0; INLINE_WIDE_UNITS];
+            let mut units = units.chain([0]);
+            let mut len = 0;
+            for (slot, unit) in inline.iter_mut().zip(&mut units) {
+                *slot = unit;
+                len += 1;
+            }
+            if let Some(unit) = units.next() {
+                let mut heap = fallible::with_capacity(INLINE_WIDE_UNITS * 2)?;
+                heap.extend_from_slice(&inline);
+                heap.push(unit);
+                heap.try_extend(units)?;
+                Ok(Self::Heap(heap))
+            } else {
+                Ok(Self::Inline { units: inline, len })
+            }
+        }
+    }
+
+    impl Deref for WidePath {
+        type Target = [u16];
+
+        fn deref(&self) -> &[u16] {
+            match self {
+                Self::Inline { units, len } => &units[..*len],
+                Self::Heap(units) => units,
+            }
+        }
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -233,21 +276,20 @@ mod windows {
 
     // Match the existing Rust Path conversion of Lua bytes, including replacement
     // of invalid UTF-8, without allocating a temporary lossy String.
-    pub(in crate::vm) fn wide(path: &[u8]) -> Result<Vec<u16>, Error> {
-        let mut result = Vec::new();
-        for chunk in path.utf8_chunks() {
-            for unit in chunk.valid().encode_utf16() {
-                result.try_push(unit)?;
-            }
-            if !chunk.invalid().is_empty() {
-                result.try_push(0xfffd)?;
-            }
-        }
-        result.try_push(0)?;
-        Ok(result)
+    pub(in crate::vm) fn wide(path: &[u8]) -> Result<WidePath, Error> {
+        WidePath::terminated(path.utf8_chunks().flat_map(|chunk| {
+            chunk
+                .valid()
+                .encode_utf16()
+                .chain((!chunk.invalid().is_empty()).then_some(0xfffd))
+        }))
     }
 
-    pub(in crate::vm) fn absolute(mut path: Vec<u16>) -> Result<Result<Vec<u16>, i32>, Error> {
+    pub(in crate::vm) fn absolute(path: Vec<u16>) -> Result<Result<WidePath, i32>, Error> {
+        normalize(WidePath::Heap(path))
+    }
+
+    fn normalize(path: WidePath) -> Result<Result<WidePath, i32>, Error> {
         const SLASH: u16 = b'\\' as u16;
         const FORWARD: u16 = b'/' as u16;
         const COLON: u16 = b':' as u16;
@@ -259,7 +301,7 @@ mod windows {
         // Preserve std's short absolute/UNC path behavior; relative and long
         // paths are normalized once and then passed to CreateFileW verbatim.
         if path.len() < 248 {
-            match path.as_slice() {
+            match &*path {
                 [drive, COLON, 0] | [drive, COLON, SLASH | FORWARD, ..]
                     if !matches!(*drive, SLASH | FORWARD) =>
                 {
@@ -269,9 +311,10 @@ mod windows {
                 _ => {}
             }
         }
-        let mut output = Vec::new();
-        output.try_resize(256, 0)?;
-        loop {
+        let mut inline = [0; INLINE_WIDE_UNITS];
+        let mut heap = Vec::new();
+        let mut output = inline.as_mut_slice();
+        let output = loop {
             let capacity = u32::try_from(output.len()).map_err(|_| Error::memory())?;
             // SAFETY: input is terminated and remains live; output is initialized
             // for capacity UTF-16 units. A larger required count is retried.
@@ -287,28 +330,26 @@ mod windows {
                 return Ok(Err(last_error()));
             }
             if used >= output.len() {
-                output.try_resize(used.checked_add(1).ok_or_else(Error::memory)?, 0)?;
+                heap.try_resize(used.checked_add(1).ok_or_else(Error::memory)?, 0)?;
+                output = &mut heap;
                 continue;
             }
-            output.truncate(used);
-            break;
-        }
-        let (prefix, skip): (&[u16], usize) = match output.as_slice() {
+            break &output[..used];
+        };
+        let (prefix, skip): (&[u16], usize) = match output {
             [_, COLON, SLASH, ..] => (VERBATIM, 0),
             [92, 92, 46, 92, ..] => (VERBATIM, 4),
             [92, 92, 63, 92, ..] | [92, 63, 63, 92, ..] => (&[], 0),
             [92, 92, ..] => (&[92, 92, 63, 92, 85, 78, 67, 92], 2),
             _ => (&[], 0),
         };
-        path.clear();
-        path.try_extend_from_slice(prefix)?;
-        path.try_extend_from_slice(&output[skip..])?;
-        path.try_push(0)?;
-        Ok(Ok(path))
+        Ok(Ok(WidePath::terminated(
+            prefix.iter().chain(&output[skip..]).copied(),
+        )?))
     }
 
-    pub(in crate::vm) fn path(bytes: &[u8]) -> Result<Result<Vec<u16>, i32>, Error> {
-        absolute(wide(bytes)?)
+    pub(in crate::vm) fn path(bytes: &[u8]) -> Result<Result<WidePath, i32>, Error> {
+        normalize(wide(bytes)?)
     }
 
     pub(in crate::vm::io) fn open(

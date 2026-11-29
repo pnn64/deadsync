@@ -174,7 +174,7 @@ fn named_io_errors_and_file_operations_recover_from_allocation_failures() {
 #[test]
 fn temporary_files_recover_from_allocation_failures_and_release_handles() {
     allocation_probe::probe(0, || drop(Vm::try_new().unwrap()));
-    let prefix = format!("deadsync-lua-{}-", std::process::id());
+    let prefix = format!("deadlib-lua-{}-", std::process::id());
     // Process IDs can be reused while an older crashed process's files remain.
     // Only files created by this run can indicate a leaked VM resource.
     let preexisting: std::collections::HashSet<_> = std::fs::read_dir(std::env::temp_dir())

@@ -370,6 +370,29 @@ fn rename_keeps_complete_names_when_native_paths_need_more_than_stack_storage() 
 }
 
 #[test]
+#[cfg(windows)]
+fn file_operations_preserve_lossy_utf16_in_short_and_long_paths() {
+    let fixture = Fixture::new();
+    let long_directory = format!("{}/{}", "a".repeat(128), "b".repeat(128));
+    std::fs::create_dir_all(fixture.0.join(&long_directory)).unwrap();
+
+    let source = format!(
+        r#"
+        for _,dir in ipairs{{@DIR@,@DIR@..'/{long_directory}'}} do
+            local path=dir..'/📄\255.lua'
+            local f=assert(io.open(path,'wb'))
+            assert(f:write('return 42'))
+            assert(f:close())
+            local decoded=dir..'/📄�.lua'
+            assert(assert(loadfile(decoded))()==42)
+            assert(os.remove(decoded))
+        end
+        "#
+    );
+    assert!(observe(&fixture.source(&source)).is_empty());
+}
+
+#[test]
 fn remove_preserves_success_count_c_string_paths_and_failure_tuples() {
     let fixture = Fixture::new();
     compare(&fixture.source(r#"
