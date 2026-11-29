@@ -70,9 +70,22 @@ impl RgbaImage {
 
     pub fn from_pixel(width: u32, height: u32, pixel: Rgba) -> Self {
         let length = Self::byte_count(width, height).expect("RGBA raster dimensions overflow");
+        if length <= 64 * 1024 {
+            let mut bytes = Vec::with_capacity(length);
+            for _ in 0..length / 4 {
+                bytes.extend_from_slice(&pixel.0);
+            }
+            return Self {
+                width,
+                height,
+                bytes,
+            };
+        }
         let mut bytes = Vec::with_capacity(length);
-        for _ in 0..length / 4 {
-            bytes.extend_from_slice(&pixel.0);
+        bytes.extend_from_slice(&pixel.0);
+        while bytes.len() < length {
+            let count = bytes.len().min(length - bytes.len());
+            bytes.extend_from_within(..count);
         }
         Self {
             width,
@@ -166,5 +179,31 @@ impl Deref for RgbaImage {
 impl AsMut<[u8]> for RgbaImage {
     fn as_mut(&mut self) -> &mut [u8] {
         &mut self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_pixel_preserves_exact_pattern_across_bulk_fill_cutoff() {
+        for width in [0, 1, 2, 255, 256, 257, 512, 1024] {
+            for height in [0, 1, 2, 64, 65, 257] {
+                for pixel in [Rgba([1, 7, 23, 254]), Rgba([0, 0, 0, 0]), Rgba([255; 4])] {
+                    let raster = RgbaImage::from_pixel(width, height, pixel);
+                    assert_eq!(raster.dimensions(), (width, height));
+                    assert_eq!(raster.as_raw().len(), width as usize * height as usize * 4);
+                    assert!(
+                        raster
+                            .as_raw()
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|p| *p == pixel.0)
+                    );
+                }
+            }
+        }
     }
 }
