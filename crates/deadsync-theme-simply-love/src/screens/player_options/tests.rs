@@ -2905,7 +2905,10 @@ pub(super) mod tests {
         skin.column_xs = vec![0; 4];
         skin.note_layers = vec![Arc::from([slot]); 4 * deadsync_noteskin::NUM_QUANTIZATIONS];
         skin.note_display_metrics.part_animation[0].length = 1.0;
-        skin.note_display_metrics.part_texture_translate[0].note_color_spacing = [0.12, 0.0];
+        let part = deadsync_noteskin::NoteAnimPart::Tap;
+        let mut translate = skin.note_display_metrics.part_texture_translate(part);
+        translate.note_color_spacing = [0.12, 0.0];
+        skin.note_display_metrics.set_part_texture_translate(part, translate);
         for frame in 0..6 {
             state.preview_time = (frame as f32 + 0.25) / 6.0;
             let actors = super::get_actors(&state, &asset_manager);

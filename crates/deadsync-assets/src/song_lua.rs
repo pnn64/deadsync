@@ -219,7 +219,7 @@ fn model_layer_from_slot_frame(
     );
     layer.material = model.material;
     layer.texture_frames = slot
-        .model_texture_states
+        .model_texture_states()
         .iter()
         .enumerate()
         .map(|(index, state)| {
@@ -247,7 +247,7 @@ fn model_layer_from_slot_frame(
     if let Some(texture) = &slot.model_additive {
         layer.additive = Some(texture.texture_key_shared());
         layer.additive_frames = texture
-            .model_texture_states
+            .model_texture_states()
             .iter()
             .enumerate()
             .map(|(index, state)| {

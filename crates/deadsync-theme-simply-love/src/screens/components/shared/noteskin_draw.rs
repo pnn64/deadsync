@@ -179,7 +179,7 @@ pub(crate) fn draw_noteskin_note(
     beat: f32,
 ) {
     let phase = ns.part_uv_phase(part, time, beat, 0.0);
-    let spacing = ns.note_display_metrics.part_texture_translate[part as usize].note_color_spacing;
+    let spacing = ns.note_display_metrics.part_texture_translate(part).note_color_spacing;
     let translation = [spacing[0] * quant_idx, spacing[1] * quant_idx];
     let slots = preview_note_slots(ns, part, note_idx);
     let note_scale = target_height / FIELD_UNIT_PX;
@@ -1657,12 +1657,12 @@ mod tests {
     #[test]
     fn quant_note_beats_select_gameplay_denominator_colors() {
         let mut skin = (*dance_skin("default")).clone();
-        let translate =
-            &mut skin.note_display_metrics.part_texture_translate[NoteAnimPart::Tap as usize];
+        let mut translate = skin.note_display_metrics.part_texture_translate(NoteAnimPart::Tap);
         translate.note_color_type = NoteColorType::Denominator;
         translate.note_color_count = 8;
         translate.note_color_spacing = [0.0, 0.125];
         translate.addition_offset = [0.0; 2];
+        skin.note_display_metrics.set_part_texture_translate(NoteAnimPart::Tap, translate);
         for (quant, beat) in QUANT_NOTE_BEATS.iter().enumerate() {
             // Gameplay colors a Denominator note by min(quant, count - 1).
             assert_eq!(
