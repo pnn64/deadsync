@@ -15,7 +15,7 @@ use crate::{
     hold_entry_head_beat, hold_entry_plan, hold_overlaps_visible_window, hold_parts_for_note_type,
     lane_hold_window_bounds_by_note_row_from_cursor, lane_note_transform_cache,
     lane_window_bounds_by_note_row_from_cursor, mine_hides_after_resolution, mine_part,
-    note_appearance_cache, note_part_phase_cached, note_part_uv_translation_for_quantization,
+    note_appearance_cache, note_part_phase_cached,
     offset_center, scale_sprite_to_arrow,
     share_actor_range, song_lua_note_model_draw, tap_part_for_note_type, tap_replacement_head,
     visual_arrow_effect_zoom_cached, visual_hold_body_needs_z_buffer,
@@ -675,7 +675,7 @@ fn compose_field_contents<S, F>(
                 visual.beat_y,
                 visual.beat_y_period,
             );
-        let note_display = ns.note_display_metrics;
+        let note_display = &ns.note_display_metrics;
         let lane_reverse = col_dir < 0.0;
         let active_state = frame.feedback.lanes[local_col]
             .active_hold
@@ -880,23 +880,22 @@ fn compose_field_contents<S, F>(
                     body_phase: hold_plan.body_phase,
                     top_cap_phase: hold_plan.top_cap_phase,
                     bottom_cap_phase: hold_plan.bottom_cap_phase,
-                    body_uv_translation: note_part_uv_translation_for_quantization(
+                    body_uv_translation: note_display.part_uv_translation_for_quantization(
+                        hold_parts.body,
                         note.beat,
                         note.quantization_idx,
-                        ns.note_display_metrics.part_texture_translate[hold_parts.body as usize],
                         false,
                     ),
-                    top_cap_uv_translation: note_part_uv_translation_for_quantization(
+                    top_cap_uv_translation: note_display.part_uv_translation_for_quantization(
+                        hold_parts.topcap,
                         note.beat,
                         note.quantization_idx,
-                        ns.note_display_metrics.part_texture_translate[hold_parts.topcap as usize],
                         false,
                     ),
-                    bottom_cap_uv_translation: note_part_uv_translation_for_quantization(
+                    bottom_cap_uv_translation: note_display.part_uv_translation_for_quantization(
+                        hold_parts.bottomcap,
                         note.beat,
                         note.quantization_idx,
-                        ns.note_display_metrics.part_texture_translate
-                            [hold_parts.bottomcap as usize],
                         false,
                     ),
                     target_arrow_px: hold_target_arrow_px,
@@ -957,10 +956,10 @@ fn compose_field_contents<S, F>(
         } else {
             note_part_phase_cached(note.beat, note_inputs.part_phase_caches[head_part as usize])
         };
-        let hold_head_translation = note_part_uv_translation_for_quantization(
+        let hold_head_translation = note_display.part_uv_translation_for_quantization(
+            head_part,
             note.beat,
             note.quantization_idx,
-            ns.note_display_metrics.part_texture_translate[head_part as usize],
             false,
         );
         let head_slot = head_slot.and_then(|slot| {
@@ -1385,10 +1384,10 @@ fn compose_visible_notes<S, F>(
                     }
                     let mine_part = mine_part();
                     let mine_uv_phase = note_part_phase_cached(note.beat, notes.mine_phase_cache);
-                    let mine_translation = note_part_uv_translation_for_quantization(
+                    let mine_translation = mine_ns.note_display_metrics.part_uv_translation_for_quantization(
+                        mine_part,
                         note.beat,
                         note.quantization_idx,
-                        mine_ns.note_display_metrics.part_texture_translate[mine_part as usize],
                         false,
                     );
                     compose_flat_mine_layers(
@@ -1435,10 +1434,10 @@ fn compose_visible_notes<S, F>(
                     let part = replacement.part;
                     let phase =
                         note_part_phase_cached(note.beat, notes.part_phase_caches[part as usize]);
-                    let translation = note_part_uv_translation_for_quantization(
+                    let translation = ns.note_display_metrics.part_uv_translation_for_quantization(
+                        part,
                         note.beat,
                         note.quantization_idx,
-                        ns.note_display_metrics.part_texture_translate[part as usize],
                         false,
                     );
                     let center = [column_center_x, y_pos];
@@ -1511,10 +1510,10 @@ fn compose_visible_notes<S, F>(
                 }
 
                 let note_idx = local_col * NUM_QUANTIZATIONS + note.quantization_idx as usize;
-                let translation = note_part_uv_translation_for_quantization(
+                let translation = ns.note_display_metrics.part_uv_translation_for_quantization(
+                    tap_part,
                     note.beat,
                     note.quantization_idx,
-                    ns.note_display_metrics.part_texture_translate[tap_part as usize],
                     false,
                 );
                 let lift_layers = (note.note_type == NoteType::Lift)

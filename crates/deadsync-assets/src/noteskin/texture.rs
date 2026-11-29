@@ -174,7 +174,8 @@ fn next_slot_id() -> u64 {
 pub struct SpriteSlot {
     pub sphere_mapped: bool,
     pub model_animation_length: f32,
-    pub model_texture_states: Arc<[ItgTextureState]>,
+    model_texture_states: Arc<[ItgTextureState]>,
+    model_texture_cycle_seconds: f32,
     /// Song/skin-owned image identities. Load and prewarm before gameplay;
     /// drawing only indexes this immutable, INI-bounded (1000 states) table.
     pub model_texture_keys: Arc<[Arc<str>]>,
@@ -218,6 +219,7 @@ impl Clone for SpriteSlot {
             sphere_mapped: self.sphere_mapped,
             model_animation_length: self.model_animation_length,
             model_texture_states: Arc::clone(&self.model_texture_states),
+            model_texture_cycle_seconds: self.model_texture_cycle_seconds,
             model_texture_keys: Arc::clone(&self.model_texture_keys),
             model_additive: self.model_additive.clone(),
             stable_id: next_slot_id(),
@@ -250,6 +252,16 @@ impl Clone for SpriteSlot {
 }
 
 impl SpriteSlot {
+    pub fn model_texture_states(&self) -> &[ItgTextureState] {
+        &self.model_texture_states
+    }
+
+    fn set_model_texture_states(&mut self, states: Arc<[ItgTextureState]>) {
+        self.model_texture_cycle_seconds =
+            states.iter().fold(0.0_f32, |sum, state| sum + state.delay);
+        self.model_texture_states = states;
+    }
+
     #[inline(always)]
     pub fn set_rotation_deg(&mut self, rotation_deg: i32) {
         self.def.rotation_deg = rotation_deg;
@@ -327,11 +339,7 @@ impl SpriteSlot {
     #[must_use]
     pub fn frame_index_from_phase(&self, phase: f32) -> usize {
         if !self.model_texture_states.is_empty() {
-            let cycle = self
-                .model_texture_states
-                .iter()
-                .fold(0.0_f32, |sum, state| sum + state.delay);
-            return self.model_frame_at(phase * cycle);
+            return self.model_frame_at(phase * self.model_texture_cycle_seconds);
         }
         match self.source.as_ref() {
             SpriteSource::Atlas { .. } => 0,
@@ -352,10 +360,7 @@ impl SpriteSlot {
     // NoteDisplay seeks the Model; standalone song Models use recorded Update
     // history instead. Match AnimatedTexture::SetSecondsIntoAnimation here.
     fn model_frame_at(&self, seconds: f32) -> usize {
-        let cycle = self
-            .model_texture_states
-            .iter()
-            .fold(0.0_f32, |sum, state| sum + state.delay);
+        let cycle = self.model_texture_cycle_seconds;
         if cycle <= f32::EPSILON || !cycle.is_finite() {
             return 0;
         }
@@ -746,6 +751,7 @@ pub fn test_model_slot() -> SpriteSlot {
         sphere_mapped: false,
         model_animation_length: 1.0,
         model_texture_states: Arc::from([]),
+        model_texture_cycle_seconds: 0.0,
         model_texture_keys: Arc::from([]),
         model_additive: None,
         stable_id: next_slot_id(),
@@ -896,11 +902,11 @@ pub fn apply_model_slot_plan(slot: &mut SpriteSlot, plan: ItgModelSlotPlan) {
     }
     slot.sphere_mapped = plan.sphere_mapped;
     slot.model_animation_length = plan.animation_length;
-    slot.model_texture_states = plan.texture_states;
+    slot.set_model_texture_states(plan.texture_states);
     slot.model_additive = plan.additive.and_then(|texture| {
         let mut additive = itg_slot_from_path_all_frames(&texture.texture_path, None, false)?;
         additive.sphere_mapped = texture.sphere_mapped;
-        additive.model_texture_states = texture.states;
+        additive.set_model_texture_states(texture.states);
         additive.model = plan.model.clone();
         if additive.model.is_some() && !additive.model_texture_states.is_empty() {
             bind_model_source(&mut additive);
@@ -1115,6 +1121,7 @@ fn slot_from_plan(plan: SpriteSlotPlan) -> SpriteSlot {
         sphere_mapped: false,
         model_animation_length: 1.0,
         model_texture_states: Arc::from([]),
+        model_texture_cycle_seconds: 0.0,
         model_texture_keys: Arc::from([]),
         model_additive: None,
         stable_id: next_slot_id(),
@@ -1964,6 +1971,31 @@ Materials: 1
         }
         // NoteDisplay seeks root sprites from the chart phase, overwriting setstate.
         assert_eq!(slot.frame_index_from_phase(0.0), 0);
+    }
+
+    #[test]
+    fn authored_model_texture_frames_follow_the_cached_cycle() {
+        let states = |delays: &[f32]| -> Arc<[ItgTextureState]> {
+            delays
+                .iter()
+                .map(|&delay| ItgTextureState {
+                    delay,
+                    translation: [0.0; 2],
+                })
+                .collect()
+        };
+        let mut slot = test_model_slot();
+        slot.model_animation_length = 8.0;
+        slot.set_model_texture_states(states(&[0.125, 0.375, 0.5]));
+        for (phase, frame) in [(0.0, 0), (0.124, 0), (0.125, 1), (0.5, 2), (1.0, 0)] {
+            assert_eq!(slot.frame_index_from_phase(phase), frame);
+            assert_eq!(slot.frame_index(phase, 0.0), frame);
+        }
+        let previous = slot.clone();
+        slot.set_model_texture_states(states(&[0.5, 1.5]));
+        assert_eq!(slot.frame_index_from_phase(0.25), 1);
+        assert_eq!(slot.frame_index(2.125, 0.0), 0);
+        assert_eq!(previous.frame_index(2.125, 0.0), 1);
     }
 
     #[test]

@@ -3205,11 +3205,14 @@ mod tests {
         base.notes = vec![TestSlot::new("tap-head"); 2 * NUM_QUANTIZATIONS];
         // HURG Dev TD Dark selects colors vertically; bundled Cel/Metal heads
         // select them horizontally. The latter splits a HURG sprite cell in half.
-        base.note_display_metrics.part_texture_translate[NoteAnimPart::Tap as usize]
-            .note_color_spacing = [0.0, 0.125];
-        for part in [NoteAnimPart::HoldHead, NoteAnimPart::RollHead] {
-            base.note_display_metrics.part_texture_translate[part as usize].note_color_spacing =
-                [0.03125, 0.0];
+        for (part, spacing) in [
+            (NoteAnimPart::Tap, [0.0, 0.125]),
+            (NoteAnimPart::HoldHead, [0.03125, 0.0]),
+            (NoteAnimPart::RollHead, [0.03125, 0.0]),
+        ] {
+            let mut metrics = base.note_display_metrics.part_texture_translate(part);
+            metrics.note_color_spacing = spacing;
+            base.note_display_metrics.set_part_texture_translate(part, metrics);
         }
         base.hold_columns[0].body_inactive = Some(TestSlot::new("body"));
         base.hold_columns[0].body_active = Some(TestSlot::new("body"));

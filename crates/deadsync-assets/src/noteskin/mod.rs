@@ -391,7 +391,7 @@ fn apply_note_animation(noteskin: &mut Noteskin, quantizations: usize) {
     }
     let tap_animation = noteskin.note_display_metrics.part_animation[NoteAnimPart::Tap as usize];
     let tap_translate =
-        noteskin.note_display_metrics.part_texture_translate[NoteAnimPart::Tap as usize];
+        noteskin.note_display_metrics.part_texture_translate(NoteAnimPart::Tap);
     animate_layer_groups(
         &mut noteskin.note_layers,
         quantizations,
@@ -407,7 +407,7 @@ fn apply_note_animation(noteskin: &mut Noteskin, quantizations: usize) {
 
     let lift_animation = noteskin.note_display_metrics.part_animation[NoteAnimPart::Lift as usize];
     let lift_translate =
-        noteskin.note_display_metrics.part_texture_translate[NoteAnimPart::Lift as usize];
+        noteskin.note_display_metrics.part_texture_translate(NoteAnimPart::Lift);
     animate_layer_groups(
         &mut noteskin.lift_note_layers,
         quantizations,
@@ -1874,7 +1874,7 @@ Bones: 0
             .unwrap();
             for col in 0..4 {
                 let mine = &skin.mine_layers[col][0];
-                assert_eq!(mine.model_texture_states.len(), 3);
+                assert_eq!(mine.model_texture_states().len(), 3);
                 assert_eq!(mine.model_texture_keys.len(), 3);
                 assert_eq!(mine.logical_size(), [64.0; 2]);
 
@@ -4333,7 +4333,7 @@ return t
         let default_ns = load_itg_skin(&style, "default")
             .expect("dance/default should load from assets/noteskins");
         let default_tap =
-            default_ns.note_display_metrics.part_texture_translate[NoteAnimPart::Tap as usize];
+            default_ns.note_display_metrics.part_texture_translate(NoteAnimPart::Tap);
         assert_eq!(default_tap.note_color_count, 8);
         assert_eq!(default_tap.note_color_type, NoteColorType::Denominator);
         assert!((default_tap.note_color_spacing[1] - 0.125).abs() <= 1e-6);
@@ -4344,7 +4344,7 @@ return t
         let cel_ns =
             load_itg_skin(&style, "cel").expect("dance/cel should load from assets/noteskins");
         let cel_roll_head =
-            cel_ns.note_display_metrics.part_texture_translate[NoteAnimPart::RollHead as usize];
+            cel_ns.note_display_metrics.part_texture_translate(NoteAnimPart::RollHead);
         assert_eq!(cel_roll_head.note_color_count, 8);
         assert_eq!(cel_roll_head.note_color_type, NoteColorType::Denominator);
         assert!((cel_roll_head.note_color_spacing[0] - 0.03125).abs() <= 1e-6);

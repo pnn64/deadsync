@@ -15,7 +15,7 @@ use deadsync_core::song_time::SongTimeNs;
 use deadsync_core::timing::beat_to_note_row;
 use deadsync_gameplay::ChartNoteIndex;
 use deadsync_noteskin::{
-    ModelDrawState, NoteColorType, NotePartAnimation, NotePartTextureTranslate, NoteskinSlot,
+    ModelDrawState, NotePartAnimation, NoteskinSlot,
 };
 use deadsync_rules::note::{MineResult, Note, NoteCountStat};
 use deadsync_rules::scroll::ScrollSpeedSetting;
@@ -125,63 +125,6 @@ pub(crate) fn note_part_phase_cached(note_beat: f32, cache: NotePartPhaseCache) 
     wrap_vivid_phase(cache.base_phase + vivid_offset)
 }
 
-#[inline(always)]
-pub(crate) fn note_part_uv_translation_for_quantization(
-    note_beat: f32,
-    quantization_idx: u8,
-    metrics: NotePartTextureTranslate,
-    is_addition: bool,
-) -> [f32; 2] {
-    let count = metrics.note_color_count.max(1);
-    let countf = count as f32;
-    let color = match metrics.note_color_type {
-        NoteColorType::Denominator => i32::from(quantization_idx).min(count - 1) as f32,
-        NoteColorType::Progress => integral_color_remainder((note_beat * countf).ceil(), count),
-        NoteColorType::ProgressAlternate => {
-            let mut scaled = note_beat * countf;
-            let in_fast_integer_range =
-                scaled.is_finite() && scaled.abs() < 9_223_372_036_854_775_808.0;
-            let is_integer = if in_fast_integer_range {
-                scaled == scaled.trunc()
-            } else {
-                scaled - (scaled as i64 as f32) == 0.0
-            };
-            if is_integer {
-                scaled += countf - 1.0;
-            }
-            integral_color_remainder(scaled.ceil(), count)
-        }
-    };
-    let add = if is_addition {
-        metrics.addition_offset
-    } else {
-        [0.0, 0.0]
-    };
-    [
-        metrics.note_color_spacing[0].mul_add(color, add[0]),
-        metrics.note_color_spacing[1].mul_add(color, add[1]),
-    ]
-}
-
-#[inline(always)]
-fn integral_color_remainder(value: f32, count: i32) -> f32 {
-    if value == 0.0 {
-        return value;
-    }
-    // Every integer through 2^24 is exact in f32; above that, `% count as f32`
-    // can intentionally use a rounded divisor and must remain on the float path.
-    if count <= 16_777_216 && value >= i32::MIN as f32 && value < 2_147_483_648.0 {
-        let remainder = (value as i32) % count;
-        if remainder == 0 && value.is_sign_negative() {
-            -0.0
-        } else {
-            remainder as f32
-        }
-    } else {
-        value % count as f32
-    }
-}
-
 #[cfg(test)]
 mod note_metadata_cache_tests {
     use super::*;
@@ -223,50 +166,6 @@ mod note_metadata_cache_tests {
         );
         assert_eq!(note_part_phase_cached(0.75, single_bucket), 0.5);
         assert!(note_part_phase_cached(f32::NAN, single_bucket).is_nan());
-    }
-
-    #[test]
-    fn preclassified_uv_translation_obeys_color_modes() {
-        let metrics = |note_color_type| NotePartTextureTranslate {
-            addition_offset: [0.125, -0.25],
-            note_color_spacing: [0.25, 0.5],
-            note_color_count: 4,
-            note_color_type,
-        };
-
-        let denominator = metrics(NoteColorType::Denominator);
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.0, 2, denominator, false),
-            [0.5, 1.0]
-        );
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.0, 2, denominator, true),
-            [0.625, 0.75]
-        );
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.0, u8::MAX, denominator, false),
-            [0.75, 1.5]
-        );
-
-        let progress = metrics(NoteColorType::Progress);
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.3, 0, progress, false),
-            [0.5, 1.0]
-        );
-        assert_eq!(
-            note_part_uv_translation_for_quantization(-0.25, 0, progress, false),
-            [-0.25, -0.5]
-        );
-
-        let alternate = metrics(NoteColorType::ProgressAlternate);
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.5, 0, alternate, false),
-            [0.25, 0.5]
-        );
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.25, 0, alternate, false),
-            [0.0, 0.0]
-        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::explosion::{
 use crate::script::{model_draw_program, model_draw_program_from_scripts};
 use crate::{
     ExplosionAnimation, ModelDrawState, ModelEffectState, ModelTweenSegment, NoteAnimPart,
-    NoteColorType, NoteDisplayMetrics, NotePartTextureTranslate, Quantization,
+    NoteColorType, NoteDisplayMetrics, Quantization,
     ReceptorGlowBehavior, ReceptorIdleGlow, ReceptorPulse, ReceptorReverseBehavior,
     ReceptorStepBehavior, ReceptorStepBehaviors,
 };
@@ -3357,8 +3357,8 @@ impl<T: Clone> NoteskinRuntime<T> {
             self.part_animation_is_beat_based[index] = source.part_animation_is_beat_based[index];
             self.note_display_metrics.part_animation[index] =
                 source.note_display_metrics.part_animation[index];
-            self.note_display_metrics.part_texture_translate[index] =
-                source.note_display_metrics.part_texture_translate[index];
+            self.note_display_metrics
+                .copy_part_texture_translate(part, &source.note_display_metrics);
         }
     }
 }
@@ -3574,8 +3574,18 @@ impl<T> NoteskinRuntime<T> {
         note_beat: f32,
         is_addition: bool,
     ) -> [f32; 2] {
-        let metrics = self.note_display_metrics.part_texture_translate[part as usize];
-        part_uv_translation_inner(note_beat, metrics, is_addition)
+        let metrics = self.note_display_metrics.part_texture_translate(part);
+        let quantization_idx = if metrics.note_color_type == NoteColorType::Denominator {
+            beat_to_note_type_index(note_beat)
+        } else {
+            0
+        };
+        self.note_display_metrics.part_uv_translation_for_quantization(
+            part,
+            note_beat,
+            quantization_idx,
+            is_addition,
+        )
     }
 
     #[inline(always)]
@@ -3657,72 +3667,15 @@ fn part_uv_phase_inner(
     phase
 }
 
-#[inline(always)]
-fn part_uv_translation_inner(
-    note_beat: f32,
-    metrics: NotePartTextureTranslate,
-    is_addition: bool,
-) -> [f32; 2] {
-    let count = metrics.note_color_count.max(1);
-    let countf = count as f32;
-    let color = match metrics.note_color_type {
-        NoteColorType::Denominator => {
-            let note_type = beat_to_note_type_index(note_beat) as f32;
-            note_type.clamp(0.0, (count - 1) as f32)
-        }
-        NoteColorType::Progress => integral_color_remainder((note_beat * countf).ceil(), count),
-        NoteColorType::ProgressAlternate => {
-            let mut scaled = note_beat * countf;
-            let in_fast_integer_range =
-                scaled.is_finite() && scaled.abs() < 9_223_372_036_854_775_808.0;
-            let is_integer = if in_fast_integer_range {
-                scaled == scaled.trunc()
-            } else {
-                scaled - (scaled as i64 as f32) == 0.0
-            };
-            if is_integer {
-                scaled += countf - 1.0;
-            }
-            integral_color_remainder(scaled.ceil(), count)
-        }
-    };
-    let add = if is_addition {
-        metrics.addition_offset
-    } else {
-        [0.0, 0.0]
-    };
-    [
-        metrics.note_color_spacing[0].mul_add(color, add[0]),
-        metrics.note_color_spacing[1].mul_add(color, add[1]),
-    ]
-}
-
-#[inline(always)]
-fn integral_color_remainder(value: f32, count: i32) -> f32 {
-    if value == 0.0 {
-        return value;
-    }
-    if count <= 16_777_216 && value >= i32::MIN as f32 && value < 2_147_483_648.0 {
-        let remainder = (value as i32) % count;
-        if remainder == 0 && value.is_sign_negative() {
-            -0.0
-        } else {
-            remainder as f32
-        }
-    } else {
-        value % count as f32
-    }
-}
-
 const NOTE_TYPE_BY_48TH: [u8; 48] = [
     0, 8, 8, 7, 6, 8, 5, 8, 4, 7, 8, 8, 3, 8, 8, 7, 2, 8, 5, 8, 6, 7, 8, 8, 1, 8, 8, 7, 6, 8, 5, 8,
     2, 7, 8, 8, 3, 8, 8, 7, 4, 8, 5, 8, 6, 7, 8, 8,
 ];
 
 #[inline(always)]
-fn beat_to_note_type_index(beat: f32) -> i32 {
+fn beat_to_note_type_index(beat: f32) -> u8 {
     let row = (beat * 48.0).round() as i32;
-    i32::from(NOTE_TYPE_BY_48TH[row.rem_euclid(48) as usize])
+    NOTE_TYPE_BY_48TH[row.rem_euclid(48) as usize]
 }
 
 #[cfg(test)]
@@ -6383,12 +6336,15 @@ Meshes: 2
             length: 2.0,
             vivid: false,
         };
-        metrics.part_texture_translate[NoteAnimPart::Tap as usize] = NotePartTextureTranslate {
-            addition_offset: [1.0, 2.0],
-            note_color_spacing: [0.25, 0.5],
-            note_color_count: 8,
-            ..NotePartTextureTranslate::default()
-        };
+        metrics.set_part_texture_translate(
+            NoteAnimPart::Tap,
+            NotePartTextureTranslate {
+                addition_offset: [1.0, 2.0],
+                note_color_spacing: [0.25, 0.5],
+                note_color_count: 8,
+                ..NotePartTextureTranslate::default()
+            },
+        );
         let runtime = NoteskinRuntime {
             part_animation_is_beat_based: [true; crate::NOTE_ANIM_PART_COUNT],
             note_display_metrics: metrics,
@@ -6475,7 +6431,13 @@ Meshes: 2
         let tap = NoteAnimPart::Tap as usize;
         source.note_display_metrics.part_animation[tap].length = 4.0;
         source.part_animation_is_beat_based[tap] = true;
-        source.note_display_metrics.part_texture_translate[tap].note_color_spacing = [0.0, 0.125];
+        source.note_display_metrics.set_part_texture_translate(
+            NoteAnimPart::Tap,
+            NotePartTextureTranslate {
+                note_color_spacing: [0.0, 0.125],
+                ..Default::default()
+            },
+        );
         for changed in [
             SkinPart::Arrows,
             SkinPart::HoldActive,
