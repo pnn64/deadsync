@@ -191,26 +191,39 @@ fn mix_thumbnail(a: [u64; 4], b: [u64; 4], fraction: f32, count: u32) -> Rgba {
 pub fn overlay(target: &mut RgbaImage, source: &RgbaImage, x: u32, y: u32) {
     let width = source.width().min(target.width().saturating_sub(x));
     let height = source.height().min(target.height().saturating_sub(y));
-    for row in 0..height {
-        for column in 0..width {
-            let upper = source.get_pixel(column, row);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let target_stride = target.width() as usize * 4;
+    let source_stride = source.width() as usize * 4;
+    let row_bytes = width as usize * 4;
+    let source_bytes = source.as_raw();
+    let target_bytes = target.as_mut();
+    for row in 0..height as usize {
+        let target_start = (y as usize + row) * target_stride + x as usize * 4;
+        let source_start = row * source_stride;
+        let target_row = &mut target_bytes[target_start..target_start + row_bytes];
+        let source_row = &source_bytes[source_start..source_start + row_bytes];
+        for (lower, &upper) in target_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(source_row.as_chunks::<4>().0)
+        {
             match upper[3] {
                 0 => {}
-                255 => target.put_pixel(x + column, y + row, upper),
+                255 => *lower = upper,
                 alpha => {
-                    let lower = target.get_pixel(x + column, y + row);
                     let upper_alpha = f32::from(alpha) / 255.0;
                     let lower_alpha = f32::from(lower[3]) / 255.0;
                     let alpha = lower_alpha + upper_alpha - lower_alpha * upper_alpha;
-                    let mut pixel = [0; 4];
                     for i in 0..3 {
                         let over = upper_alpha * (f32::from(upper[i]) / 255.0);
                         let under = lower_alpha * (f32::from(lower[i]) / 255.0);
                         let output = (over + under * (1.0 - upper_alpha)) / alpha;
-                        pixel[i] = (255.0 * output) as u8;
+                        lower[i] = (255.0 * output) as u8;
                     }
-                    pixel[3] = (255.0 * alpha) as u8;
-                    target.put_pixel(x + column, y + row, Rgba(pixel));
+                    lower[3] = (255.0 * alpha) as u8;
                 }
             }
         }
@@ -244,5 +257,63 @@ mod tests {
         let source = RgbaImage::from_fn(5, 4, |x, y| Rgba([(10 * y + x) as u8, 1, 2, 255]));
         let resized = thumbnail_region(&source, 3, 4, 1, 1);
         assert_eq!(resized.get_pixel(0, 0), Rgba([16, 1, 2, 255]));
+    }
+
+    #[test]
+    fn overlay_matches_pixel_reference_for_alpha_clipping_and_empty_rasters() {
+        for dw in [0, 1, 7, 23] {
+            for dh in [0, 1, 5, 17] {
+                for sw in [0, 1, 4, 29] {
+                    let source = RgbaImage::from_fn(sw, 11, |x, y| {
+                        let seed = x.wrapping_mul(1103515245) ^ y.wrapping_mul(12345);
+                        Rgba([
+                            seed as u8,
+                            (seed >> 8) as u8,
+                            (seed >> 16) as u8,
+                            [0, 1, 17, 127, 254, 255][((seed >> 12) % 6) as usize],
+                        ])
+                    });
+                    for (x, y) in [(0, 0), (1, 2), (21, 4), (u32::MAX, u32::MAX)] {
+                        let mut actual = RgbaImage::from_fn(dw, dh, |x, y| {
+                            Rgba([x as u8, y as u8, (x ^ y) as u8, (x * 53 + y * 17) as u8])
+                        });
+                        let mut expected = actual.clone();
+                        let width = source.width().min(expected.width().saturating_sub(x));
+                        let height = source.height().min(expected.height().saturating_sub(y));
+                        for row in 0..height {
+                            for column in 0..width {
+                                let upper = source.get_pixel(column, row);
+                                match upper[3] {
+                                    0 => {}
+                                    255 => expected.put_pixel(x + column, y + row, upper),
+                                    a => {
+                                        let lower = expected.get_pixel(x + column, y + row);
+                                        let upper_alpha = f32::from(a) / 255.0;
+                                        let lower_alpha = f32::from(lower[3]) / 255.0;
+                                        let alpha =
+                                            lower_alpha + upper_alpha - lower_alpha * upper_alpha;
+                                        let mut pixel = [0; 4];
+                                        for i in 0..3 {
+                                            let over = upper_alpha * (f32::from(upper[i]) / 255.0);
+                                            let under = lower_alpha * (f32::from(lower[i]) / 255.0);
+                                            let output =
+                                                (over + under * (1.0 - upper_alpha)) / alpha;
+                                            pixel[i] = (255.0 * output) as u8;
+                                        }
+                                        pixel[3] = (255.0 * alpha) as u8;
+                                        expected.put_pixel(x + column, y + row, Rgba(pixel));
+                                    }
+                                }
+                            }
+                        }
+                        overlay(&mut actual, &source, x, y);
+                        assert_eq!(
+                            actual, expected,
+                            "dst={dw}x{dh}, src width={sw}, at={x},{y}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
