@@ -200,11 +200,15 @@ impl LaneNoteTransformCache {
         (!self.pulse_active && self.shrink_mult == 0.0 && self.shrink_linear == 0.0)
             .then_some(self.tiny_zoom)
     }
+
+    pub(crate) const fn note_z_rotation_is_identity(&self) -> bool {
+        self.identity_rotation
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NoteAppearanceCache {
-    identity: bool,
+    pub(crate) identity: bool,
     path: AppearancePath,
     center_line: f32,
     hidden_active: bool,

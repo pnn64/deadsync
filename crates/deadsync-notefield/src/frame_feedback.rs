@@ -3891,6 +3891,91 @@ mod tests {
     }
 
     #[test]
+    fn plain_note_lanes_match_the_effect_path() {
+        use crate::{
+            CapturedActorScratch, HoldMeshScratch, NotefieldCameraCache, NotefieldFieldFrameView,
+            compose_notefield_field,
+        };
+        use deadsync_gameplay::ChartNoteIndex;
+
+        let mut ns = noteskin();
+        ns.notes = (0..2 * deadsync_noteskin::NUM_QUANTIZATIONS)
+            .map(|_| TestSlot::new("note"))
+            .collect();
+        ns.mine_layers = (0..2).map(|_| vec![TestSlot::new("mine")].into()).collect();
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let notes = [
+            Note {
+                beat: 0.5,
+                note_type: NoteType::Tap,
+                ..note(0)
+            },
+            Note {
+                beat: 1.0,
+                note_type: NoteType::Mine,
+                ..note(1)
+            },
+            Note {
+                beat: 1.5,
+                note_type: NoteType::Fake,
+                is_fake: true,
+                ..note(0)
+            },
+        ];
+        let index = |i| ChartNoteIndex::try_from_usize(i).unwrap();
+        let lanes = [vec![index(0), index(2)], vec![index(1)]];
+        let rows = notes
+            .each_ref()
+            .map(|n| deadsync_core::timing::beat_to_note_row(n.beat));
+        let frame = NotefieldFieldFrameView {
+            feedback: spline_feedback(&[]),
+            completed_rows: Default::default(),
+        };
+        let mut request = request(&ns, &timing, &notes, &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        request.chart.lane_note_row_indices = &lanes;
+        request.chart.note_itg_rows = &rows;
+        for (reverse, mini) in [(false, 0.0), (true, 0.35)] {
+            request.visual.scroll.reverse = f32::from(reverse);
+            request.visual.mini_percent = mini;
+            request.geometry.reverse_scroll = reverse;
+            request.geometry.column_dirs = [if reverse { -1.0 } else { 1.0 }; MAX_COLS];
+            // Lane offsets stay live even when the rest of the pose is fixed.
+            request.visual.visual.tiny_cols[0] = mini;
+            request.visual.visual.move_y_cols[1] = mini;
+            let mut prepared = prepare_notefield(&request).unwrap();
+            let compose = |prepared: &PreparedNotefield<'_, TestSlot>| {
+                let mut draws = Vec::new();
+                compose_notefield_field(
+                    &mut Vec::new(),
+                    &mut draws,
+                    &mut Vec::new(),
+                    &mut ModelMeshCache::default(),
+                    &mut HoldMeshScratch::default(),
+                    &mut CapturedActorScratch::with_capacities(32, 0),
+                    &mut NotefieldCameraCache::default(),
+                    &request,
+                    prepared,
+                    &frame,
+                    &source,
+                );
+                draws
+            };
+            let plain = compose(&prepared);
+            assert_eq!(
+                sprite_keys(&plain)
+                    .into_iter()
+                    .filter(|key| *key == "note" || *key == "mine")
+                    .collect::<Vec<_>>(),
+                ["note", "note", "mine"],
+            );
+            // Empty spline lanes produce the same inputs and select the general sampler.
+            prepared.splines = Some([Default::default(); MAX_COLS]);
+            assert_eq!(format!("{plain:?}"), format!("{:?}", compose(&prepared)));
+        }
+    }
+
+    #[test]
     fn draw_size_culls_composed_taps_and_mines_before_lane_transforms() {
         use crate::{
             CapturedActorScratch, HoldMeshScratch, NotefieldCameraCache, NotefieldFieldFrameView,
