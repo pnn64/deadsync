@@ -277,6 +277,7 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
             blend,
             crate::style::HOLD_EXPLOSION_Z,
             model_cache,
+            None,
         ) {
             if let Some(glow) = glow {
                 draws.push(FlatDraw::TexturedMesh(mesh.clone()));

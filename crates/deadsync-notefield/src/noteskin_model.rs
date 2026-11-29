@@ -10,6 +10,7 @@ use deadsync_noteskin::{
 };
 use glam::{Mat4 as Matrix4, Vec3 as Vector3, Vec4};
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 const MIN_SLOT_LOOKUP_SIZE: usize = 2;
@@ -22,6 +23,20 @@ static EMPTY_MODEL_GEOMETRY: std::sync::LazyLock<Arc<[TexturedMeshVertex]>> =
 struct SlotLookup {
     stable_id: u64,
     slot_index: usize,
+}
+
+/// Dense index valid for the cache that warmed the stage's noteskins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotCacheIndex(NonZeroUsize);
+
+impl SlotCacheIndex {
+    fn new(index: usize) -> Self {
+        Self(NonZeroUsize::new(index + 1).expect("one-based noteskin slot index"))
+    }
+
+    fn get(self) -> usize {
+        self.0.get() - 1
+    }
 }
 
 struct SlotFrameState {
@@ -198,15 +213,15 @@ impl ModelMeshCache {
         cache.note_animation = NoteAnimationSamples::new();
         for skin in skins.into_iter().flatten() {
             let id = std::ptr::from_ref(skin) as usize;
-            if cache.note_layer_plans.iter().all(|(known, _)| *known != id) {
-                cache
-                    .note_layer_plans
-                    .push((id, Arc::new(NoteLayerPlan::new(skin))));
+            if cache.note_layer_plans.iter().any(|(known, _)| *known == id) {
+                continue;
             }
             skin.for_each_slot(|slot| {
                 let retained = cache.prewarm_slot(slot);
                 debug_assert!(retained, "noteskin slot was lost during prewarming");
             });
+            let plan = NoteLayerPlan::new(skin, |slot| cache.slot_cache_index(slot));
+            cache.note_layer_plans.push((id, Arc::new(plan)));
         }
         cache.seal();
         cache.reset_stats();
@@ -305,13 +320,31 @@ impl ModelMeshCache {
 
     #[inline(always)]
     pub fn draw_at<S: NoteskinSlot>(&mut self, slot: &S, time: f32, beat: f32) -> ModelDrawState {
-        let Some(index) = self.ensure_slot(slot) else {
+        self.sample_slot(slot, None, time, beat).0
+    }
+
+    pub(crate) fn slot_cache_index<S: NoteskinSlot>(&self, slot: &S) -> Option<SlotCacheIndex> {
+        self.find_slot(slot.stable_id()).map(SlotCacheIndex::new)
+    }
+
+    /// Sample a bound slot directly. Return the resolved index so a caller
+    /// without a stage binding can still reuse this lookup when drawing it.
+    #[inline(always)]
+    pub(crate) fn sample_slot<S: NoteskinSlot>(
+        &mut self,
+        slot: &S,
+        binding: Option<SlotCacheIndex>,
+        time: f32,
+        beat: f32,
+    ) -> (ModelDrawState, Option<SlotCacheIndex>) {
+        let index = binding.or_else(|| self.ensure_slot(slot).map(SlotCacheIndex::new));
+        let Some(bound) = index else {
             self.frame_stats.unregistered_misses =
                 self.frame_stats.unregistered_misses.saturating_add(1);
             self.frame_stats.saturated_misses = self.frame_stats.saturated_misses.saturating_add(1);
-            return slot.model_draw_at(time, beat);
+            return (slot.model_draw_at(time, beat), None);
         };
-        let state = &mut self.slots[index];
+        let state = &mut self.slots[bound.get()];
         if state.draw_frame == self.frame
             && state.draw_time == time.to_bits()
             && state.draw_beat == beat.to_bits()
@@ -319,7 +352,7 @@ impl ModelMeshCache {
             if self.collect_hit_stats {
                 self.frame_stats.hits = self.frame_stats.hits.saturating_add(1);
             }
-            return state.draw;
+            return (state.draw, index);
         }
         let draw = slot.model_draw_at_cursor(time, beat, &mut state.tween_cursor);
         state.draw = draw;
@@ -329,7 +362,7 @@ impl ModelMeshCache {
         if self.collect_hit_stats {
             self.frame_stats.evaluations = self.frame_stats.evaluations.saturating_add(1);
         }
-        draw
+        (draw, index)
     }
 
     /// Return the slot's retained geometry and stable renderer cache key.
@@ -356,12 +389,9 @@ impl ModelMeshCache {
     {
         let stable_id = slot.stable_id();
         if let Some(index) = self.find_slot(stable_id)
-            && let Some(geometry) = &self.slots[index].geometry
+            && let Some(geometry) = self.retained_geometry(index)
         {
-            if self.collect_hit_stats {
-                self.stats.hits = self.stats.hits.saturating_add(1);
-            }
-            return (geometry.key, geometry.vertices.clone(), Some(geometry.flat_draw_index));
+            return geometry;
         }
         let geom_cache_key = hashed_model_cache_key(stable_id);
         self.stats.misses = self.stats.misses.saturating_add(1);
@@ -374,6 +404,18 @@ impl ModelMeshCache {
             self.stats.saturated_misses = self.stats.saturated_misses.saturating_add(1);
         }
         (geom_cache_key, vertices, flat_draw_index)
+    }
+
+    #[inline(always)]
+    fn retained_geometry(
+        &mut self,
+        index: usize,
+    ) -> Option<(TMeshCacheKey, Arc<[TexturedMeshVertex]>, Option<usize>)> {
+        let geometry = self.slots[index].geometry.as_ref()?;
+        if self.collect_hit_stats {
+            self.stats.hits = self.stats.hits.saturating_add(1);
+        }
+        Some((geometry.key, Arc::clone(&geometry.vertices), Some(geometry.flat_draw_index)))
     }
 
     #[inline(always)]
@@ -944,6 +986,7 @@ pub(crate) fn noteskin_model_flat_draw_cached<S: NoteskinSlot>(
     blend: BlendMode,
     z: i16,
     cache: &mut ModelMeshCache,
+    slot_index: Option<SlotCacheIndex>,
 ) -> Option<FlatTexturedMesh> {
     let model = slot.model()?;
     if !draw.visible || model.vertices.is_empty() {
@@ -951,8 +994,9 @@ pub(crate) fn noteskin_model_flat_draw_cached<S: NoteskinSlot>(
     }
 
     let tint = deadsync_noteskin::model_unlit_color(model.material, model_tint(color, draw));
-    let (geom_cache_key, vertices, draw_index) =
-        cache.get_or_insert_with(slot, || build_model_geometry(slot));
+    let (geom_cache_key, vertices, draw_index) = slot_index
+        .and_then(|index| cache.retained_geometry(index.get()))
+        .unwrap_or_else(|| cache.get_or_insert_with(slot, || build_model_geometry(slot)));
     let (local_transform, material) = if let Some(index) = draw_index {
         let state = &mut cache.flat_model_draws[index];
         (
@@ -1061,6 +1105,7 @@ mod tests {
         other_texture: Option<Arc<str>>,
         diffuse_samples: Cell<usize>,
         additive_samples: Cell<usize>,
+        identity_reads: Cell<usize>,
     }
 
     impl TestSlot {
@@ -1082,11 +1127,17 @@ mod tests {
                 other_texture: None,
                 diffuse_samples: Cell::new(0),
                 additive_samples: Cell::new(0),
+                identity_reads: Cell::new(0),
             }
         }
     }
 
     impl NoteskinSlot for TestSlot {
+        fn stable_id(&self) -> u64 {
+            self.identity_reads.set(self.identity_reads.get() + 1);
+            (self as *const Self as usize as u64).max(1)
+        }
+
         fn sprite_def(&self) -> &SpriteDefinition {
             &self.def
         }
@@ -1679,6 +1730,7 @@ mod tests {
             BlendMode::Alpha,
             140,
             &mut ModelMeshCache::default(),
+            None,
         )
         .unwrap();
         // RageMatrixRotationXYZ uses negative X/Y and positive Z in column
@@ -1711,6 +1763,7 @@ mod tests {
                 BlendMode::Alpha,
                 140,
                 &mut cache,
+                None,
             )
             .expect("a degenerate target keeps its Model geometry");
             assert_eq!(mesh.offset, [10.0, 20.0]);
@@ -1734,6 +1787,8 @@ mod tests {
         slot.other_texture = Some(Arc::from("second-state"));
         let mut cached = ModelMeshCache::with_capacity(1);
         assert!(cached.prewarm_slot(&slot));
+        let slot_index = cached.slot_cache_index(&slot);
+        assert!(slot_index.is_some());
         cached.seal();
         let mut direct = ModelMeshCache::default();
         direct.seal();
@@ -1761,19 +1816,23 @@ mod tests {
             draw.texture_seconds = clock;
             let xy = [32.0, index as f32 * 6.25];
             let uv = [u, 0.0, u + 0.5, 1.0];
-            let emit = |cache: &mut ModelMeshCache| {
+            let emit = |cache: &mut ModelMeshCache, slot_index| {
                 noteskin_model_flat_draw_cached(
                     &slot, draw, xy, [64.0, height], uv, rotation,
-                    [1.0; 4], BlendMode::Alpha, 140, cache,
+                    [1.0; 4], BlendMode::Alpha, 140, cache, slot_index,
                 )
                 .unwrap()
             };
             let diffuse_before = slot.diffuse_samples.get();
             let additive_before = slot.additive_samples.get();
-            let actual = emit(&mut cached);
+            let identity_before = slot.identity_reads.get();
+            let (_, sampled_index) = cached.sample_slot(&slot, slot_index, 1.0, 2.0);
+            assert_eq!(sampled_index, slot_index);
+            let actual = emit(&mut cached, sampled_index);
+            assert_eq!(slot.identity_reads.get(), identity_before);
             assert_eq!(slot.diffuse_samples.get(), diffuse_before + usize::from(resampled));
             assert_eq!(slot.additive_samples.get(), additive_before + usize::from(resampled));
-            let expected = emit(&mut direct);
+            let expected = emit(&mut direct, None);
             let matrix_bits = |matrix: Matrix4| matrix.to_cols_array().map(f32::to_bits);
             assert_eq!(matrix_bits(actual.local_transform), matrix_bits(expected.local_transform));
             assert_eq!(actual.offset, xy);

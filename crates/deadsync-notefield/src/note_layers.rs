@@ -1,8 +1,9 @@
 use crate::holds::{tap_part_for_note_type, tap_replacement_head};
+use crate::noteskin_model::SlotCacheIndex;
 use deadsync_core::{input::MAX_COLS, note::NoteType};
 use deadsync_noteskin::{NUM_QUANTIZATIONS, NoteAnimPart, NoteskinRuntime, NoteskinSlot};
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
+use std::ops::Range;
 
 const TAP_TYPES: [NoteType; 3] = [NoteType::Tap, NoteType::Lift, NoteType::Fake];
 const ROW_FLAG_COUNT: usize = 4;
@@ -50,15 +51,25 @@ impl TapAsset {
 }
 
 #[derive(Clone, Copy)]
+enum TapBinding {
+    Unbound,
+    Slot(SlotCacheIndex),
+    Layers(usize),
+}
+
+#[derive(Clone, Copy)]
 struct TapRecipe {
     asset: TapAsset,
     part: NoteAnimPart,
-    group: Option<NonZeroUsize>,
+    binding: TapBinding,
 }
 
 pub(crate) enum PreparedTapColumn {
     // These lanes share a contiguous run of layers across all three note kinds.
-    SingleLayers(usize),
+    SingleLayers {
+        start: usize,
+        slots: [Option<SlotCacheIndex>; NUM_QUANTIZATIONS],
+    },
     Choices(Box<TapChoices>),
 }
 
@@ -77,14 +88,17 @@ impl PreparedTapColumn {
 /// Immutable note choices and authored Model draw boundaries for a stage skin.
 pub(crate) struct NoteLayerPlan {
     columns: Box<[PreparedTapColumn]>,
-    groups: LayerGroups,
+    layers: LayerBindings,
 }
 
 impl NoteLayerPlan {
-    pub(crate) fn new<S: NoteskinSlot>(skin: &NoteskinRuntime<S>) -> Self {
-        let mut groups = LayerGroups::default();
+    pub(crate) fn new<S: NoteskinSlot>(
+        skin: &NoteskinRuntime<S>,
+        mut slot_index: impl FnMut(&S) -> Option<SlotCacheIndex>,
+    ) -> Self {
+        let mut bindings = LayerBindings::default();
         for layers in skin.note_layers.iter().chain(&skin.lift_note_layers) {
-            groups.register(layers);
+            bindings.register(layers, &mut slot_index);
         }
         for hold in [&skin.hold, &skin.roll]
             .into_iter()
@@ -95,20 +109,25 @@ impl NoteLayerPlan {
                 .into_iter()
                 .flatten()
             {
-                groups.register(layers);
+                bindings.register(layers, &mut slot_index);
             }
         }
         for layers in &skin.mine_layers {
-            groups.register(layers);
+            bindings.register(layers, &mut slot_index);
             if let Some(tail) = layers.get(1..) {
-                groups.register(tail);
+                bindings.register(tail, &mut slot_index);
             }
         }
-        let prepare = |column, recipe: Option<TapRecipe>| {
+        let mut prepare = |column, recipe: Option<TapRecipe>| {
             let mut recipe = recipe?;
-            if let Some(TapLayers::Layers(slots)) = recipe.asset.resolve(skin, column) {
-                recipe.group = groups.index(slots).flatten();
-            }
+            recipe.binding = match recipe.asset.resolve(skin, column)? {
+                TapLayers::Layers(slots) => bindings
+                    .index(slots)
+                    .map_or(TapBinding::Unbound, TapBinding::Layers),
+                TapLayers::Slot(slot) | TapLayers::HeadSlot(slot) => {
+                    slot_index(slot).map_or(TapBinding::Unbound, TapBinding::Slot)
+                }
+            };
             Some(recipe)
         };
         let columns = (0..skin.column_xs.len().min(MAX_COLS))
@@ -131,7 +150,12 @@ impl NoteLayerPlan {
                         .get(start..start + NUM_QUANTIZATIONS)
                         .is_some_and(|layers| layers.iter().all(|slots| slots.len() == 1))
                 {
-                    return PreparedTapColumn::SingleLayers(start);
+                    let slots = std::array::from_fn(|quant| {
+                        bindings
+                            .index(&skin.note_layers[start + quant])
+                            .and_then(|index| bindings.get(index).slot(0))
+                    });
+                    return PreparedTapColumn::SingleLayers { start, slots };
                 }
                 let regular = TAP_TYPES.map(|kind| {
                     std::array::from_fn(|quant| {
@@ -144,7 +168,10 @@ impl NoteLayerPlan {
                 }))
             })
             .collect();
-        Self { columns, groups }
+        Self {
+            columns,
+            layers: bindings,
+        }
     }
 
     #[inline]
@@ -152,20 +179,18 @@ impl NoteLayerPlan {
         self.columns.get(column)
     }
 
-    /// None indicates an unwarmed slice. An empty list means every layer owns
-    /// its own draw boundary and can be emitted without scanning actor IDs.
+    /// Return the prepared material groups and slot indices for a layer slice.
     #[inline]
-    pub(crate) fn groups_for<S>(&self, slots: &[S]) -> Option<&[usize]> {
-        self.groups
-            .index(slots)
-            .map(|index| self.groups.ends(index))
+    pub(crate) fn bindings_for<S>(&self, slots: &[S]) -> Option<CachedLayerSlice<'_>> {
+        self.layers.index(slots).map(|index| self.layers.get(index))
     }
 }
 
 pub(crate) struct SelectedTapLayers<'a, S> {
     pub part: NoteAnimPart,
     pub layers: TapLayers<'a, S>,
-    pub groups: Option<&'a [usize]>,
+    pub bindings: Option<CachedLayerSlice<'a>>,
+    pub slot_index: Option<SlotCacheIndex>,
 }
 
 /// A missing plan or unusual quantization takes the same asset-resolution
@@ -175,20 +200,24 @@ pub(crate) struct SelectedTapLayers<'a, S> {
 pub(crate) fn select_tap_layers<'a, S>(
     skin: &'a NoteskinRuntime<S>,
     plan: Option<&'a NoteLayerPlan>,
-    column_plan: Option<&PreparedTapColumn>,
+    column_plan: Option<&'a PreparedTapColumn>,
     column: usize,
     kind: NoteType,
     quant: u8,
     flags: u8,
 ) -> Option<SelectedTapLayers<'a, S>> {
     let quant = usize::from(quant);
-    if let Some(PreparedTapColumn::SingleLayers(start)) = column_plan
+    if let Some(PreparedTapColumn::SingleLayers { start, slots }) = column_plan
         && quant < NUM_QUANTIZATIONS
     {
         return Some(SelectedTapLayers {
             part: tap_part_for_note_type(kind),
             layers: TapLayers::Layers(skin.note_layers.get(start + quant)?),
-            groups: Some(&[]),
+            bindings: Some(CachedLayerSlice {
+                groups: &[],
+                slots: std::slice::from_ref(&slots[quant]),
+            }),
+            slot_index: None,
         });
     }
     let kind_index = match kind {
@@ -197,7 +226,7 @@ pub(crate) fn select_tap_layers<'a, S>(
         NoteType::Fake => 2,
         _ => return None,
     };
-    let (recipe, groups) = if let Some((plan, PreparedTapColumn::Choices(lane))) =
+    let (recipe, bindings, slot_index) = if let Some((plan, PreparedTapColumn::Choices(lane))) =
         plan.zip(column_plan)
         && quant < NUM_QUANTIZATIONS
     {
@@ -209,16 +238,21 @@ pub(crate) fn select_tap_layers<'a, S>(
             None
         };
         let recipe = replacement.or_else(|| lane.regular[kind_index][quant])?;
-        (recipe, Some(plan.groups.ends(recipe.group)))
+        match recipe.binding {
+            TapBinding::Layers(index) => (recipe, Some(plan.layers.get(index)), None),
+            TapBinding::Slot(index) => (recipe, None, Some(index)),
+            TapBinding::Unbound => (recipe, None, None),
+        }
     } else {
         let recipe = replacement_tap(skin, column, kind, flags)
             .or_else(|| regular_tap(skin, column, kind, quant))?;
-        (recipe, None)
+        (recipe, None, None)
     };
     Some(SelectedTapLayers {
         part: recipe.part,
         layers: recipe.asset.resolve(skin, column)?,
-        groups,
+        bindings,
+        slot_index,
     })
 }
 
@@ -241,7 +275,7 @@ fn regular_tap<S>(
     Some(TapRecipe {
         asset,
         part: tap_part_for_note_type(kind),
-        group: None,
+        binding: TapBinding::Unbound,
     })
 }
 
@@ -282,52 +316,84 @@ fn replacement_tap<S>(
     Some(TapRecipe {
         asset,
         part: replacement.part,
-        group: None,
+        binding: TapBinding::Unbound,
     })
 }
 
-#[derive(Default)]
-struct LayerGroups {
-    // A registered slice without shared Model materials needs no boundaries.
-    by_slice: HashMap<(usize, usize), Option<NonZeroUsize>>,
-    ends: Vec<Box<[usize]>>,
+#[derive(Clone, Copy)]
+pub(crate) struct CachedLayerSlice<'a> {
+    /// An empty list means each layer owns its draw boundary.
+    pub groups: &'a [usize],
+    slots: &'a [Option<SlotCacheIndex>],
 }
 
-impl LayerGroups {
-    fn register<S: NoteskinSlot>(&mut self, slots: &[S]) {
-        if slots.len() <= 1 {
-            return;
-        }
+impl CachedLayerSlice<'_> {
+    #[inline]
+    pub(crate) fn slot(self, layer: usize) -> Option<SlotCacheIndex> {
+        self.slots[layer]
+    }
+}
+
+struct LayerBinding {
+    slots: Range<usize>,
+    groups: Range<usize>,
+}
+
+#[derive(Default)]
+struct LayerBindings {
+    by_slice: HashMap<(usize, usize), usize>,
+    slices: Vec<LayerBinding>,
+    slots: Vec<Option<SlotCacheIndex>>,
+    ends: Vec<usize>,
+}
+
+impl LayerBindings {
+    fn register<S: NoteskinSlot>(
+        &mut self,
+        slots: &[S],
+        slot_index: &mut impl FnMut(&S) -> Option<SlotCacheIndex>,
+    ) {
         self.by_slice
             .entry((slots.as_ptr() as usize, slots.len()))
             .or_insert_with(|| {
-                let mut start = 0;
-                let mut ends = Vec::new();
-                while start < slots.len() {
-                    start = model_layer_group_end(slots, start);
-                    ends.push(start);
+                let slot_start = self.slots.len();
+                self.slots.extend(slots.iter().map(slot_index));
+
+                let group_start = self.ends.len();
+                if slots.len() > 1 {
+                    let mut start = 0;
+                    while start < slots.len() {
+                        start = model_layer_group_end(slots, start);
+                        self.ends.push(start);
+                    }
+                    if self.ends.len() - group_start == slots.len() {
+                        self.ends.truncate(group_start);
+                    }
                 }
-                (ends.len() < slots.len()).then(|| {
-                    self.ends.push(ends.into_boxed_slice());
-                    NonZeroUsize::new(self.ends.len()).expect("group just added")
-                })
+
+                let index = self.slices.len();
+                self.slices.push(LayerBinding {
+                    slots: slot_start..self.slots.len(),
+                    groups: group_start..self.ends.len(),
+                });
+                index
             });
     }
 
     #[inline]
-    fn index<S>(&self, slots: &[S]) -> Option<Option<NonZeroUsize>> {
-        if slots.len() <= 1 {
-            Some(None)
-        } else {
-            self.by_slice
-                .get(&(slots.as_ptr() as usize, slots.len()))
-                .copied()
-        }
+    fn index<S>(&self, slots: &[S]) -> Option<usize> {
+        self.by_slice
+            .get(&(slots.as_ptr() as usize, slots.len()))
+            .copied()
     }
 
     #[inline]
-    fn ends(&self, index: Option<NonZeroUsize>) -> &[usize] {
-        index.map_or(&[], |index| &self.ends[index.get() - 1])
+    fn get(&self, index: usize) -> CachedLayerSlice<'_> {
+        let binding = &self.slices[index];
+        CachedLayerSlice {
+            slots: &self.slots[binding.slots.clone()],
+            groups: &self.ends[binding.groups.clone()],
+        }
     }
 }
 
