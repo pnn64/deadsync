@@ -155,6 +155,9 @@ impl GameplayLaneIndexState {
 pub struct GameplayRowIndexState {
     pub row_entry_ranges: [(usize, usize); MAX_PLAYERS],
     pub judged_row_cursor: [usize; MAX_PLAYERS],
+    // Judgments can arrive out of order. Drain completed rows in chart order.
+    ready_judged_rows: [BinaryHeap<Reverse<usize>>; MAX_PLAYERS],
+    judged_row_times_ordered: [bool; MAX_PLAYERS],
     /// Song-lifetime row-entry index aligned one-to-one with chart notes.
     ///
     /// The game thread builds this once before gameplay. Judgment and
@@ -168,11 +171,7 @@ pub struct GameplayRowIndexState {
 
 impl Default for GameplayRowIndexState {
     fn default() -> Self {
-        Self {
-            row_entry_ranges: [(0, 0); MAX_PLAYERS],
-            judged_row_cursor: [0; MAX_PLAYERS],
-            note_row_entry_indices: Vec::new(),
-        }
+        Self::new([(0, 0); MAX_PLAYERS], [0; MAX_PLAYERS], Vec::new())
     }
 }
 
@@ -186,14 +185,70 @@ impl GameplayRowIndexState {
         Self {
             row_entry_ranges,
             judged_row_cursor,
+            ready_judged_rows: [const { BinaryHeap::new() }; MAX_PLAYERS],
+            judged_row_times_ordered: [false; MAX_PLAYERS],
             note_row_entry_indices,
         }
+    }
+
+    fn initialize_ready_judged_rows(&mut self, row_entries: &[RowEntry]) {
+        self.refresh_judged_row_time_order(row_entries);
+        for (player, &(start, end)) in self.row_entry_ranges.iter().enumerate() {
+            let start = start.max(self.judged_row_cursor[player]);
+            let rows = &row_entries[start..end];
+            let queue = &mut self.ready_judged_rows[player];
+            queue.reserve(rows.len().min(16));
+            queue.extend(rows.iter().enumerate().filter_map(|(offset, row)| {
+                (row.unresolved_count == 0 && row.final_outcome.is_none())
+                    .then_some(Reverse(start + offset))
+            }));
+        }
+    }
+
+    fn refresh_judged_row_time_order(&mut self, row_entries: &[RowEntry]) {
+        for (player, &(start, end)) in self.row_entry_ranges.iter().enumerate() {
+            self.judged_row_times_ordered[player] = row_entries
+                .get(start..end)
+                .is_some_and(|rows| rows.is_sorted_by_key(|row| row.time_ns));
+        }
+    }
+
+    #[inline]
+    fn queue_judged_row(&mut self, row_entry_index: usize) {
+        for (player, &(start, end)) in self.row_entry_ranges.iter().enumerate() {
+            if (start.max(self.judged_row_cursor[player])..end).contains(&row_entry_index) {
+                self.ready_judged_rows[player].push(Reverse(row_entry_index));
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn ready_judged_row_at_time(
+        &mut self,
+        player: usize,
+        row_entries: &[RowEntry],
+        lookahead_time_ns: SongTimeNs,
+    ) -> Option<usize> {
+        let queue = &mut self.ready_judged_rows[player];
+        while let Some(&Reverse(index)) = queue.peek() {
+            if index >= self.judged_row_cursor[player]
+                && let Some(row) = row_entries.get(index)
+                && row.final_outcome.is_none()
+            {
+                return (row.time_ns <= lookahead_time_ns).then_some(index);
+            }
+            queue.pop();
+        }
+        None
     }
 
     #[inline(always)]
     pub fn clear_for_test(&mut self) {
         self.row_entry_ranges.fill((0, 0));
         self.judged_row_cursor.fill(0);
+        self.ready_judged_rows.iter_mut().for_each(BinaryHeap::clear);
+        self.judged_row_times_ordered.fill(false);
         self.note_row_entry_indices.clear();
     }
 

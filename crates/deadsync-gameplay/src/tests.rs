@@ -6282,6 +6282,7 @@ mod tests {
                     held_miss_column: Some(2),
                 },
                 marked_row_entry: true,
+                ready_row_entry: Some(0),
             }
         );
         assert_eq!(

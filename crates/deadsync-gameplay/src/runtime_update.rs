@@ -1138,6 +1138,9 @@ where
             &self.chart_runtime.mine_scan.mine_note_ix,
             &mut self.chart_runtime.mine_scan.mine_note_time_ns,
         );
+        self.chart_runtime
+            .row_indices
+            .refresh_judged_row_time_order(&self.chart_runtime.row_entries);
         self.reset_time_to_beat_caches();
         let music_time_ns = self.clock.song_position.current_music_time_ns;
         for player in 0..self.setup.num_players {
@@ -2470,6 +2473,7 @@ where
                 .autoplay_runtime
                 .set_cursor(player, cursors.note_cursor[player]);
             self.chart_runtime.row_indices.judged_row_cursor[player] = cursors.row_cursor[player];
+            self.chart_runtime.row_indices.ready_judged_rows[player].clear();
             self.chart_runtime.mine_scan.next_mine_ix_cursor[player] =
                 cursors.mine_ix_cursor[player];
             self.chart_runtime.mine_scan.next_mine_avoid_cursor[player] =

@@ -1577,6 +1577,9 @@ where
             judgment,
             MAX_COLS,
         );
+        if let Some(row_entry_index) = update.ready_row_entry {
+            self.chart_runtime.row_indices.queue_judged_row(row_entry_index);
+        }
         let effects = update.effects;
         if let Some(column) = effects.trigger_miss_flash_column {
             self.trigger_column_flash_for_grade(column, judgment.grade);
@@ -2068,36 +2071,78 @@ where
             .current_music_time_ns
             .saturating_add(self.timing_runtime.step_resolution_distance_ns);
         for player in 0..self.setup.num_players {
-            let (row_start, row_end) = self.chart_runtime.row_indices.row_entry_ranges[player];
-            let row_count = row_end;
-            let mut scan_start =
-                self.chart_runtime.row_indices.judged_row_cursor[player].max(row_start);
-            let mut next_cursor = row_count;
-            let mut events = [None; 8];
-            loop {
-                let update = collect_ready_judged_row_events(
-                    &self.chart_runtime.row_entries,
-                    (row_start, row_end),
-                    scan_start,
-                    lookahead_time_ns,
-                    &mut events,
-                );
-                scan_start = update.next_scan_start;
-                next_cursor = next_cursor.min(update.next_cursor);
-                for event in events.iter().take(update.event_count).flatten() {
-                    self.finalize_row_judgment(
-                        player,
-                        event.row_index,
-                        event.row_entry_index,
-                        event.skip_life_change,
-                    );
-                }
-                if !update.stopped || update.event_count == 0 {
-                    break;
-                }
+            let mut ready = self.chart_runtime.row_indices.ready_judged_row_at_time(
+                player,
+                &self.chart_runtime.row_entries,
+                lookahead_time_ns,
+            );
+            if ready.is_none() {
+                continue;
             }
-            self.chart_runtime.row_indices.judged_row_cursor[player] = next_cursor;
+            // An out-of-order timestamp can block later rows. Autosync and
+            // judgment callbacks can also change eligibility within a batch.
+            if !self.chart_runtime.row_indices.judged_row_times_ordered[player]
+                || self.autosync_mode() != AutosyncMode::Off
+                || self.tap_row_judgment_callback.is_some()
+                || self.life_changed_callback.is_some()
+            {
+                self.scan_ready_judged_rows(player, lookahead_time_ns);
+                continue;
+            }
+            while let Some(index) = ready {
+                self.chart_runtime.row_indices.ready_judged_rows[player].pop();
+                let row = &self.chart_runtime.row_entries[index];
+                self.finalize_row_judgment(
+                    player,
+                    row.row_index.get(),
+                    index,
+                    row.had_provisional_early_hit,
+                );
+                ready = self.chart_runtime.row_indices.ready_judged_row_at_time(
+                    player,
+                    &self.chart_runtime.row_entries,
+                    lookahead_time_ns,
+                );
+            }
+            let indices = &mut self.chart_runtime.row_indices;
+            indices.judged_row_cursor[player] = advance_judged_row_cursor_for_entries(
+                &self.chart_runtime.row_entries,
+                indices.row_entry_ranges[player],
+                indices.judged_row_cursor[player],
+                lookahead_time_ns,
+            );
         }
+    }
+
+    fn scan_ready_judged_rows(&mut self, player: usize, lookahead_time_ns: SongTimeNs) {
+        let (row_start, row_end) = self.chart_runtime.row_indices.row_entry_ranges[player];
+        let mut scan_start =
+            self.chart_runtime.row_indices.judged_row_cursor[player].max(row_start);
+        let mut next_cursor = row_end;
+        let mut events = [None; 8];
+        loop {
+            let update = collect_ready_judged_row_events(
+                &self.chart_runtime.row_entries,
+                (row_start, row_end),
+                scan_start,
+                lookahead_time_ns,
+                &mut events,
+            );
+            scan_start = update.next_scan_start;
+            next_cursor = next_cursor.min(update.next_cursor);
+            for event in events.iter().take(update.event_count).flatten() {
+                self.finalize_row_judgment(
+                    player,
+                    event.row_index,
+                    event.row_entry_index,
+                    event.skip_life_change,
+                );
+            }
+            if !update.stopped || update.event_count == 0 {
+                break;
+            }
+        }
+        self.chart_runtime.row_indices.judged_row_cursor[player] = next_cursor;
     }
 
     #[inline(always)]

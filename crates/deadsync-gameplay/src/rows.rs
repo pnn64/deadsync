@@ -568,21 +568,25 @@ pub fn mark_row_entry_note_finalized(
     note_index: usize,
     note_type: NoteType,
 ) -> bool {
-    let Some(&metadata) = note_row_entry_indices.get(note_index) else {
-        return false;
-    };
-    let row_entry_index = metadata & NOTE_ROW_ENTRY_INDEX_MASK;
-    if row_entry_index == NOTE_ROW_ENTRY_INDEX_MASK {
-        return false;
-    }
-    let Some(row_entry) = row_entries.get_mut(row_entry_index as usize) else {
-        return false;
-    };
+    record_row_entry_note_finalized(row_entries, note_row_entry_indices, note_index, note_type)
+        .is_some()
+}
+
+#[inline(always)]
+fn record_row_entry_note_finalized(
+    row_entries: &mut [RowEntry],
+    note_row_entry_indices: &[u32],
+    note_index: usize,
+    note_type: NoteType,
+) -> Option<(usize, bool)> {
+    let row_entry_index = row_entry_index_for_note(note_row_entry_indices, note_index)?;
+    let row_entry = row_entries.get_mut(row_entry_index)?;
+    let completed = row_entry.unresolved_count == 1 && row_entry.final_outcome.is_none();
     row_entry.unresolved_count = row_entry.unresolved_count.saturating_sub(1);
     if note_type != NoteType::Lift {
         row_entry.unresolved_nonlift_count = row_entry.unresolved_nonlift_count.saturating_sub(1);
     }
-    true
+    Some((row_entry_index, completed))
 }
 
 #[inline(always)]

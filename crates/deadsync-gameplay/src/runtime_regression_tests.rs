@@ -2341,6 +2341,123 @@ mod runtime_regression_tests {
     }
 
     #[test]
+    fn completed_rows_wait_for_the_phase_and_finalize_in_chart_order() {
+        let notes = [(24, 0), (48, 0), (72, 0), (72, 1), (96, 0)]
+            .into_iter()
+            .map(|(row_index, column)| ParsedNote {
+                player: 0,
+                row_index,
+                column,
+                note_type: NoteType::Tap,
+                tail_row_index: None,
+            })
+            .collect();
+        let mut state = hold_regression_state_with_notes(
+            GameplayInputPlayStyle::Single,
+            TimingSegments {
+                bpms: vec![(0.0, 60.0)],
+                ..TimingSegments::default()
+            },
+            96,
+            notes,
+        );
+        let hit = Judgment {
+            time_error_ms: 0.0,
+            time_error_music_ns: 0,
+            grade: JudgeGrade::Fantastic,
+            window: Some(TimingWindow::W1),
+            miss_because_held: false,
+        };
+        let miss = Judgment {
+            grade: JudgeGrade::Miss,
+            window: None,
+            ..hit
+        };
+        let resolution_ns = state.timing_runtime.step_resolution_distance_ns;
+        let chord_due = state.chart_runtime.row_entries[2].time_ns - resolution_ns;
+        let last_due = state.chart_runtime.row_entries[3].time_ns - resolution_ns;
+
+        state.set_final_note_result(4, hit);
+        state.set_final_note_result(2, miss);
+        state.clock.song_position.current_music_time_ns = chord_due - 1;
+        state.update_judged_rows();
+        assert!(state
+            .chart_runtime
+            .row_entries
+            .iter()
+            .all(|row| row.final_outcome.is_none()));
+
+        state.set_final_note_result(3, miss);
+        state.set_final_note_result(0, hit);
+        assert!(state.chart_runtime.row_entries[0].final_outcome.is_none());
+        state.clock.song_position.current_music_time_ns = chord_due;
+        state.update_judged_rows();
+        let outcomes = |state: &State| -> [Option<JudgeGrade>; 4] {
+            std::array::from_fn(|index| {
+                state.chart_runtime.row_entries[index]
+                    .final_outcome
+                    .map(|outcome| outcome.final_grade)
+            })
+        };
+        assert_eq!(
+            outcomes(&state),
+            [Some(JudgeGrade::Fantastic), None, Some(JudgeGrade::Miss), None]
+        );
+        assert_eq!(
+            state.players_runtime.players[0].combo, 0,
+            "miss finalizes after the earlier hit"
+        );
+
+        state.set_final_note_result(1, hit);
+        state.update_judged_rows();
+        assert_eq!(outcomes(&state)[1], Some(JudgeGrade::Fantastic));
+        assert_eq!(state.chart_runtime.row_indices.judged_row_cursor[0], 3);
+
+        state.reset_practice_playback(song_time_ns_to_seconds(
+            state.chart_runtime.row_entries[1].time_ns,
+        ));
+        state.clock.song_position.current_music_time_ns = last_due;
+        state.set_final_note_result(0, hit);
+        state.update_judged_rows();
+        assert_eq!(outcomes(&state), [None; 4]);
+        state.set_final_note_result(4, hit);
+        state.update_judged_rows();
+        assert_eq!(
+            outcomes(&state),
+            [None, None, None, Some(JudgeGrade::Fantastic)]
+        );
+    }
+
+    #[test]
+    fn completed_row_respects_an_earlier_row_with_a_later_timestamp() {
+        let mut state = regression_state();
+        let later_time_ns = state.chart_runtime.row_entries[1].time_ns;
+        state.chart_runtime.row_entries[0].time_ns = later_time_ns + 500_000_000;
+        state
+            .chart_runtime
+            .row_indices
+            .refresh_judged_row_time_order(&state.chart_runtime.row_entries);
+        let resolution_ns = state.timing_runtime.step_resolution_distance_ns;
+        state.set_final_note_result(
+            1,
+            Judgment {
+                time_error_ms: 0.0,
+                time_error_music_ns: 0,
+                grade: JudgeGrade::Fantastic,
+                window: Some(TimingWindow::W1),
+                miss_because_held: false,
+            },
+        );
+
+        state.clock.song_position.current_music_time_ns = later_time_ns - resolution_ns;
+        state.update_judged_rows();
+        assert!(state.chart_runtime.row_entries[1].final_outcome.is_none());
+        state.clock.song_position.current_music_time_ns += 500_000_000;
+        state.update_judged_rows();
+        assert!(state.chart_runtime.row_entries[1].final_outcome.is_some());
+    }
+
+    #[test]
     fn completed_song_finalizes_last_tap_miss_before_eval() {
         let mut state = regression_state();
         let (note_start, note_end) = state.note_range_for_player(0);
