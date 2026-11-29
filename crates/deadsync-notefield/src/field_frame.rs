@@ -581,31 +581,21 @@ fn compose_field_contents<S, F>(
         let head_travel_offset = if is_head_dynamic {
             travel.raw_beat(head_beat)
         } else {
-            travel.raw_note(
-                note,
-                false,
-                request.chart.cached_note_time_ns(note_index, false),
-                request.chart.cached_displayed_beat(note_index, false),
-            )
+            travel.raw_note_endpoint(&request.chart, note_index, note.beat, false)
         };
-        let tail_travel_offset = travel.raw_note(
-            note,
-            true,
-            request.chart.cached_note_time_ns(note_index, true),
-            request.chart.cached_displayed_beat(note_index, true),
+        let tail_travel_offset =
+            travel.raw_note_endpoint(&request.chart, note_index, hold.end_beat, true);
+        let head_adjusted_travel = travel.adjusted_note_for_row(
+            head_travel_offset,
+            || {
+                if is_head_dynamic {
+                    deadsync_core::timing::beat_to_note_row(head_beat)
+                } else {
+                    request.chart.itg_note_row(note_index, head_beat)
+                }
+            },
+            local_col,
         );
-        let head_note_row = if is_head_dynamic {
-            deadsync_core::timing::beat_to_note_row(head_beat)
-        } else {
-            request
-                .chart
-                .note_itg_rows
-                .get(note_index)
-                .copied()
-                .unwrap_or_else(|| deadsync_core::timing::beat_to_note_row(head_beat))
-        };
-        let head_adjusted_travel =
-            travel.adjusted_note_for_row(head_travel_offset, head_note_row, local_col);
         let tail_adjusted_travel =
             travel.adjusted_note(tail_travel_offset, hold.end_beat, local_col);
         // NoteDisplay::DrawHoldsInRange includes holds crossing the range or
@@ -1256,41 +1246,27 @@ fn compose_visible_notes<S, F>(
             .song_lua
             .note_hides
             .filter(|hides| !zoom_spline_enabled && hides.has_column_hides(local_col));
-        for_each_lane_index(
-            request.chart.lane_note_rows(col),
+        travel.visit_note_heads(
+            &request.chart,
+            col,
+            local_col,
             visible_note_bounds[local_col],
-            |note_index| {
-                let note = &request.chart.notes[note_index];
+            |note_index, note| {
                 if matches!(note.note_type, NoteType::Hold | NoteType::Roll)
                     || lane_hides.is_some_and(|hides| song_lua_note_hidden(hides, local_col, note.beat))
                 {
-                    return;
+                    return false;
                 }
-                if !note.is_fake {
-                    if matches!(note.note_type, NoteType::Mine) {
-                        if mine_hides_after_resolution(note.mine_result) {
-                            return;
-                        }
-                    } else if note.result.is_some() && completed_rows.hides_note(note_index) {
-                        return;
-                    }
+                if note.is_fake {
+                    return true;
                 }
-                let note_row = request
-                    .chart
-                    .note_itg_rows
-                    .get(note_index)
-                    .copied()
-                    .unwrap_or_else(|| deadsync_core::timing::beat_to_note_row(note.beat));
-                let adjusted_travel = travel.adjusted_note_for_row(
-                    travel.raw_note(
-                        note,
-                        false,
-                        request.chart.cached_note_time_ns(note_index, false),
-                        request.chart.cached_displayed_beat(note_index, false),
-                    ),
-                    note_row,
-                    local_col,
-                );
+                if matches!(note.note_type, NoteType::Mine) {
+                    !mine_hides_after_resolution(note.mine_result)
+                } else {
+                    note.result.is_none() || !completed_rows.hides_note(note_index)
+                }
+            },
+            |note_index, note, adjusted_travel| {
                 if !prepared.draw_range.contains(adjusted_travel) {
                     return;
                 }

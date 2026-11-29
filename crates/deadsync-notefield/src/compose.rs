@@ -274,6 +274,14 @@ impl<'a> NotefieldChartView<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn itg_note_row(&self, note_index: usize, beat: f32) -> i32 {
+        self.note_itg_rows
+            .get(note_index)
+            .copied()
+            .unwrap_or_else(|| deadsync_core::timing::beat_to_note_row(beat))
+    }
+
+    #[inline(always)]
     pub(crate) fn cached_note_time_ns(&self, note_index: usize, use_hold_end: bool) -> Option<i64> {
         if use_hold_end {
             self.hold_end_time_cache_ns
