@@ -420,3 +420,16 @@ impl Owner {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Save the active field, load the incoming field, and pass on the placeholder.
+#[inline(always)]
+pub(crate) fn rotate_thread_field<T>(active: &mut T, outgoing: &mut T, incoming: &mut T) {
+    // SAFETY: the three exclusive borrows refer to disjoint fields. Each
+    // initialized value ends in one owner and none of these moves can unwind.
+    unsafe {
+        let spare = std::ptr::read(outgoing);
+        std::ptr::copy_nonoverlapping(active, outgoing, 1);
+        std::ptr::copy_nonoverlapping(incoming, active, 1);
+        std::ptr::write(incoming, spare);
+    }
+}

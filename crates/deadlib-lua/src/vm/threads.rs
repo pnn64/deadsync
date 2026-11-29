@@ -493,23 +493,24 @@ impl Vm {
             .distinct_slots_mut(slot_index(self.thread.0), slot_index(id.0));
         // Move each active field directly between disjoint locations. The
         // outgoing thread's placeholder becomes the incoming thread's.
+        use crate::memory::rotate_thread_field;
         #[inline(always)]
-        fn exchange<T>(active: &mut T, outgoing: &mut T, incoming: &mut T) {
+        fn exchange<T: Copy>(active: &mut T, outgoing: &mut T, incoming: &mut T) {
             std::mem::swap(active, outgoing);
             std::mem::swap(active, incoming);
         }
-        exchange(
+        rotate_thread_field(
             &mut self.registers,
             &mut outgoing.registers,
             &mut incoming.registers,
         );
-        exchange(&mut self.frames, &mut outgoing.frames, &mut incoming.frames);
+        rotate_thread_field(&mut self.frames, &mut outgoing.frames, &mut incoming.frames);
         exchange(
             &mut self.call_slots,
             &mut outgoing.call_slots,
             &mut incoming.call_slots,
         );
-        exchange(
+        rotate_thread_field(
             &mut self.open_upvalues,
             &mut outgoing.open_upvalues,
             &mut incoming.open_upvalues,
@@ -525,19 +526,19 @@ impl Vm {
             &mut outgoing.active_native,
             &mut incoming.active_native,
         );
-        exchange(
+        rotate_thread_field(
             &mut self.substitutions,
             &mut outgoing.substitutions,
             &mut incoming.substitutions,
         );
-        exchange(&mut self.sorts, &mut outgoing.sorts, &mut incoming.sorts);
-        exchange(&mut self.loads, &mut outgoing.loads, &mut incoming.loads);
-        exchange(
+        rotate_thread_field(&mut self.sorts, &mut outgoing.sorts, &mut incoming.sorts);
+        rotate_thread_field(&mut self.loads, &mut outgoing.loads, &mut incoming.loads);
+        rotate_thread_field(
             &mut self.tracebacks,
             &mut outgoing.tracebacks,
             &mut incoming.tracebacks,
         );
-        exchange(&mut self.hooks, &mut outgoing.hooks, &mut incoming.hooks);
+        rotate_thread_field(&mut self.hooks, &mut outgoing.hooks, &mut incoming.hooks);
         exchange(line, &mut outgoing.line, &mut incoming.line);
         self.thread = id;
     }
