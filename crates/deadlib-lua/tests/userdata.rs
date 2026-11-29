@@ -206,6 +206,27 @@ fn host_userdata_storage_and_collection_validate_live_handles() {
 }
 
 #[test]
+fn reclaimed_short_userdata_is_reused_with_zeroed_bytes() {
+    let mut vm = Vm::new();
+    let size = std::mem::size_of::<usize>();
+    let Value::Userdata(old) = vm.try_new_userdata(size).unwrap() else {
+        unreachable!()
+    };
+    let bytes = vm.userdata_bytes_mut(old).unwrap();
+    let address = bytes.as_ptr();
+    bytes.fill(0xa5);
+    vm.collect_garbage().unwrap();
+    assert!(vm.userdata_bytes(old).is_none());
+    let Value::Userdata(new) = vm.try_new_userdata(size).unwrap() else {
+        unreachable!()
+    };
+    let bytes = vm.userdata_bytes(new).unwrap();
+    assert_eq!(bytes.as_ptr(), address);
+    assert_eq!(bytes, &[0; std::mem::size_of::<usize>()]);
+    assert_ne!(old, new);
+}
+
+#[test]
 fn host_collection_runs_finalizers_and_preserves_return_roots() {
     let mut vm = Vm::new();
     let value=vm.execute(&compile(b"collectgarbage('stop');n=0;local p=newproxy(true);getmetatable(p).__gc=function()n=n+1 end;local q=newproxy(true);getmetatable(q).__gc=function()collectgarbage()end;return p").unwrap()).unwrap()[0];

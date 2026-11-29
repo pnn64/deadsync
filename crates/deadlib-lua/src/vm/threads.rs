@@ -375,9 +375,10 @@ impl Vm {
         captures: &[Value],
     ) -> Result<Value, Error> {
         let env = self.calling_environment(self.thread);
-        let mut owned = Buffer::new_in(self.native_closures.memory().clone());
-        owned
-            .try_reserve_exact(captures.len())
+        let mut owned = self
+            .compile_spare
+            .bindings
+            .take_native(captures.len(), self.native_closures.memory())
             .map_err(|_| self.memory_failure())?;
         owned.extend_from_slice(captures);
         let closure = NativeClosure {

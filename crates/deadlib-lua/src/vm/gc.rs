@@ -2178,9 +2178,11 @@ impl Vm {
                 }
                 4 => {
                     let bytes = &mut self.object_payload_bytes;
+                    let buffers = &mut self.compile_spare.bindings;
                     self.native_closures
                         .sweep_with(&mut cursor, budget, |closures, index| {
                             *bytes -= closures[index].heap_bytes();
+                            buffers.recycle_native(&mut closures[index].captures);
                         })
                 }
                 5 => {
@@ -2215,9 +2217,11 @@ impl Vm {
                 }
                 7 => {
                     let bytes = &mut self.object_payload_bytes;
+                    let buffers = &mut self.compile_spare.bindings;
                     self.userdata
                         .sweep_with(&mut cursor, budget, |userdata, index| {
                             *bytes -= userdata[index].bytes.storage_bytes();
+                            userdata[index].bytes.recycle(buffers);
                         })
                 }
                 8 => self.io.files.sweep_some(&mut cursor, budget),
