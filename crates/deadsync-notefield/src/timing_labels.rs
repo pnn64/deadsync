@@ -1,4 +1,4 @@
-use crate::{NotefieldComposeRequest, PreparedNotefield};
+use crate::{LaneNoteTransformCache, NotefieldComposeRequest, PreparedNotefield};
 use deadlib_present::actors::{Actor, TextAlign};
 use deadlib_present::dsl::TextBuilder;
 use deadsync_rules::scroll::ScrollSpeedSetting;
@@ -24,6 +24,7 @@ pub(crate) fn compose_timing_labels<S>(
     actors: &mut Vec<Actor>,
     request: &NotefieldComposeRequest<'_, S>,
     prepared: &PreparedNotefield<'_, S>,
+    transform: LaneNoteTransformCache,
 ) {
     if request.timing_labels.is_empty() {
         return;
@@ -35,10 +36,6 @@ pub(crate) fn compose_timing_labels<S>(
     let min_x = cols.iter().copied().fold(f32::INFINITY, f32::min);
     let max_x = cols.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let field_zoom = prepared.field_zoom;
-    let transform = crate::lane_note_transform_cache(
-        prepared.current_beat,
-        crate::gameplay_visual_effect_params(&request.visual.visual, 0),
-    );
     let width = (max_x - min_x + ScrollSpeedSetting::ARROW_SPACING * field_zoom)
         * crate::visual_arrow_effect_zoom_cached(0.0, transform, 1.0);
     let glow_alpha = timing_label_glow_alpha(request.visual.elapsed_screen_s);

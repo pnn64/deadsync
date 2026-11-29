@@ -9,6 +9,7 @@ use crate::{
     scroll_travel, song_time_ns_to_seconds, tiny_spacing_scale,
 };
 use deadsync_core::{input::MAX_COLS, song_time::song_time_ns_invalid};
+use crate::transforms::{LaneTransformGeometry, lane_tiny_amount};
 use deadsync_gameplay::{
     AccelEffects, AppearanceEffects, ChartNoteIndex, GameplayProfileData, GameplayRuntimeState,
     NotefieldPlayerOptions, PerspectiveEffects, ScrollEffects, SongLuaColumnOffsetWindowRuntime,
@@ -466,6 +467,7 @@ pub struct PreparedNotefieldNotes<'a, S> {
     pub invert_distances: [f32; MAX_COLS],
     pub tornado_bounds: [TornadoBounds; MAX_COLS],
     pub(crate) tornado_z_bounds: [TornadoBounds; MAX_COLS],
+    pub(crate) lane_transform_geometry: [LaneTransformGeometry; MAX_COLS],
     pub(crate) tornado_lane_caches: [TornadoLaneCache; MAX_COLS],
     pub(crate) move_x_offsets: [f32; MAX_COLS],
     pub(crate) note_x_params: NoteXParams,
@@ -1205,6 +1207,7 @@ struct NoteColumnsKey {
     skin_columns: [i32; MAX_COLS],
     spacing_zoom_and_mods: [u32; 5],
     move_x: [u32; MAX_COLS],
+    tiny_cols: [u32; MAX_COLS],
     tornado_z_active: bool,
 }
 
@@ -1215,6 +1218,7 @@ struct NoteColumns {
     invert_distances: [f32; MAX_COLS],
     tornado_bounds: [TornadoBounds; MAX_COLS],
     tornado_z_bounds: [TornadoBounds; MAX_COLS],
+    lane_transform_geometry: [LaneTransformGeometry; MAX_COLS],
     tornado_lane_caches: [TornadoLaneCache; MAX_COLS],
     move_x_offsets: [f32; MAX_COLS],
     static_note_x_offsets: Option<[f32; MAX_COLS]>,
@@ -1242,6 +1246,7 @@ fn prepare_note_columns(
             spacing_zoom_and_mods: [spacing, field_zoom, visual.flip, visual.invert, visual.tiny]
                 .map(f32::to_bits),
             move_x: visual.move_x_cols.map(f32::to_bits),
+            tiny_cols: visual.tiny_cols.map(f32::to_bits),
             tornado_z_active: visual.tornado_z != 0.0,
         };
         (cache, key)
@@ -1276,6 +1281,17 @@ fn prepare_note_columns(
             &mut tornado_z_bounds[..num_cols],
         );
     }
+    let lane_transform_geometry = std::array::from_fn(|col| {
+        if col >= num_cols {
+            return LaneTransformGeometry::IDENTITY;
+        }
+        LaneTransformGeometry::new(
+            lane_tiny_amount(visual.tiny, &visual.tiny_cols, col),
+            visual.tornado_z != 0.0,
+            unzoomed_col_offsets[col],
+            tornado_z_bounds[col],
+        )
+    });
     let mut tornado_lane_caches = [TornadoLaneCache::default(); MAX_COLS];
     compute_tornado_lane_caches(
         &unzoomed_col_offsets[..num_cols],
@@ -1304,6 +1320,7 @@ fn prepare_note_columns(
         invert_distances,
         tornado_bounds,
         tornado_z_bounds,
+        lane_transform_geometry,
         tornado_lane_caches,
         move_x_offsets,
         static_note_x_offsets,
@@ -1347,6 +1364,7 @@ fn prepare_notes<'a, S>(
         invert_distances,
         tornado_bounds,
         tornado_z_bounds,
+        lane_transform_geometry,
         tornado_lane_caches,
         move_x_offsets,
         static_note_x_offsets,
@@ -1435,6 +1453,7 @@ fn prepare_notes<'a, S>(
         invert_distances,
         tornado_bounds,
         tornado_z_bounds,
+        lane_transform_geometry,
         tornado_lane_caches,
         move_x_offsets,
         note_x_params,
