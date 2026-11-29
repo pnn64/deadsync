@@ -1,6 +1,7 @@
 use crate::holds::StaticHoldBodyPosition;
 use crate::note_layers::{NoteLayerPlan, TapLayers, select_tap_layers};
 use crate::notes::compose_flat_note_layers;
+use crate::noteskin_model::SlotCacheIndex;
 use crate::transforms::{
     appearance_note_alpha_is_identity, attenuate_offset, beat_wave_offset, move_col_extra,
     note_world_z_with_field_zoom, note_x_offset_with_field_zoom_cached, visual_note_rotation_x,
@@ -931,10 +932,8 @@ fn compose_field_contents<S, F>(
             false,
         );
         let head_slot = head_slot.and_then(|slot| {
-            let draw = song_lua_note_model_draw(
-                model_cache.draw_at(slot, elapsed, current_beat),
-                [note_rotation_x, note_rotation_y],
-            );
+            let (draw, slot_index) = model_cache.sample_slot(slot, None, elapsed, current_beat);
+            let draw = song_lua_note_model_draw(draw, [note_rotation_x, note_rotation_y]);
             if !draw.visible {
                 return None;
             }
@@ -943,9 +942,9 @@ fn compose_field_contents<S, F>(
             let base_size = note_slot_base_size(slot, model, note_scale);
             ((base_size[0] * draw.zoom[0].max(0.0)).abs() > f32::EPSILON
                 && (base_size[1] * draw.zoom[1].max(0.0)).abs() > f32::EPSILON)
-                .then_some((slot, draw, note_scale, base_size, model))
+                .then_some((slot, slot_index, draw, note_scale, base_size, model))
         });
-        if let Some((head_slot, draw, note_scale, base_size, model)) = head_slot {
+        if let Some((head_slot, slot_index, draw, note_scale, base_size, model)) = head_slot {
             let uv = model_cache.note_animation.note_uv(
                 head_slot,
                 hold_part_phase,
@@ -984,6 +983,7 @@ fn compose_field_contents<S, F>(
                 model_cache,
                 NoteLayerRequest {
                     slot: head_slot,
+                    slot_index,
                     draw: deadsync_noteskin::ModelDrawState {
                         texture_seconds: if head_slot.actor_frame_child() {
                             draw.texture_seconds
@@ -1019,12 +1019,14 @@ fn compose_field_contents<S, F>(
                 .map(std::convert::AsRef::as_ref)
         }) {
             let note_scale = hold_note_scale;
-            let groups = layer_plan.as_deref().and_then(|plan| plan.groups_for(note_slots));
-            compose_flat_note_layers(flat_draws, note_slots, groups, |_, note_slot, flat_draws| {
+            let bindings = layer_plan.as_deref().and_then(|plan| plan.bindings_for(note_slots));
+            let groups = bindings.map(|binding| binding.groups);
+            compose_flat_note_layers(flat_draws, note_slots, groups, |index, note_slot, flat_draws| {
                 compose_flat_noteskin_layer(
                     flat_draws,
                     model_cache,
                     note_slot,
+                    bindings.and_then(|binding| binding.slot(index)),
                     head_center,
                     spline_zoom,
                     note_scale,
@@ -1057,16 +1059,15 @@ fn compose_field_contents<S, F>(
                 hold_head_translation,
             );
             let size = scale_sprite_to_arrow(note_slot.size(), hold_head_target_arrow_px);
-            let draw = song_lua_note_model_draw(
-                model_cache.draw_at(note_slot, elapsed, current_beat),
-                [note_rotation_x, note_rotation_y],
-            );
+            let (draw, slot_index) = model_cache.sample_slot(note_slot, None, elapsed, current_beat);
+            let draw = song_lua_note_model_draw(draw, [note_rotation_x, note_rotation_y]);
             let rotation = -note_slot.sprite_def().rotation_deg as f32;
             compose_flat_note_layer(
                 flat_draws,
                 model_cache,
                 NoteLayerRequest {
                     slot: note_slot,
+                    slot_index,
                     draw: deadsync_noteskin::ModelDrawState {
                         texture_seconds: if note_slot.actor_frame_child() {
                             draw.texture_seconds
@@ -1215,10 +1216,10 @@ fn compose_visible_notes<S, F>(
             .mine_fill_slots
             .get(local_col)
             .and_then(|slot| slot.as_ref());
-        let mine_groups = mine_plan.and_then(|plan| plan.groups_for(mine_layers));
-        let mine_groups_after_gradient = fill_gradient_slot
+        let mine_bindings = mine_plan.and_then(|plan| plan.bindings_for(mine_layers));
+        let mine_bindings_after_gradient = fill_gradient_slot
             .and(mine_layers.get(1..))
-            .and_then(|tail| mine_plan.and_then(|plan| plan.groups_for(tail)));
+            .and_then(|tail| mine_plan.and_then(|plan| plan.bindings_for(tail)));
         let col = col_start + local_col;
         let direction = prepared.field.column_dirs[local_col];
         let receptor_y = prepared.field.column_receptor_ys[local_col];
@@ -1410,8 +1411,8 @@ fn compose_visible_notes<S, F>(
                         model_cache,
                         MineLayerRequest {
                             layers: mine_layers,
-                            layer_groups: mine_groups,
-                            groups_after_gradient: mine_groups_after_gradient,
+                            bindings: mine_bindings,
+                            bindings_after_gradient: mine_bindings_after_gradient,
                             gradient_slot: fill_gradient_slot,
                             gradient_size_ratio: crate::style::MINE_CORE_SIZE_RATIO,
                             center: [column_center_x, y_pos],
@@ -1466,12 +1467,15 @@ fn compose_visible_notes<S, F>(
                 });
                 match selected.layers {
                     TapLayers::Layers(slots) => {
+                        let bindings = selected.bindings;
+                        let groups = bindings.map(|binding| binding.groups);
                         compose_flat_note_layers(
-                            flat_draws, slots, selected.groups, |_, slot, flat_draws| {
+                            flat_draws, slots, groups, |index, slot, flat_draws| {
                                 compose_flat_noteskin_layer(
                                     flat_draws,
                                     model_cache,
                                     slot,
+                                    bindings.and_then(|binding| binding.slot(index)),
                                     center,
                                     spline_zoom,
                                     note_scale,
@@ -1498,6 +1502,7 @@ fn compose_visible_notes<S, F>(
                             flat_draws,
                             model_cache,
                             slot,
+                            selected.slot_index,
                             center,
                             spline_zoom,
                             note_scale,
@@ -1522,16 +1527,17 @@ fn compose_visible_notes<S, F>(
                             note_slot, phase, elapsed, translation,
                         );
                         let size = scale_sprite_to_arrow(note_slot.size(), target_arrow_px);
-                        let draw = song_lua_note_model_draw(
-                            model_cache.draw_at(note_slot, elapsed, current_beat),
-                            [note_rotation_x, note_rotation_y],
+                        let (draw, slot_index) = model_cache.sample_slot(
+                            note_slot, selected.slot_index, elapsed, current_beat,
                         );
+                        let draw = song_lua_note_model_draw(draw, [note_rotation_x, note_rotation_y]);
                         let rotation = -note_slot.sprite_def().rotation_deg as f32;
                         compose_flat_note_layer(
                             flat_draws,
                             model_cache,
                             NoteLayerRequest {
                                 slot: note_slot,
+                                slot_index,
                                 draw: deadsync_noteskin::ModelDrawState {
                                     texture_seconds: if note_slot.actor_frame_child() {
                                         draw.texture_seconds
@@ -1569,6 +1575,7 @@ fn compose_flat_noteskin_layer<S, F>(
     draws: &mut Vec<FlatDraw>,
     model_cache: &mut ModelMeshCache,
     slot: &S,
+    slot_index: Option<SlotCacheIndex>,
     center: [f32; 2],
     spline_zoom: [f32; 3],
     scale: f32,
@@ -1590,10 +1597,8 @@ fn compose_flat_noteskin_layer<S, F>(
     S: NoteskinSlot,
     F: Fn(&S) -> SpriteSource,
 {
-    let draw = song_lua_note_model_draw(
-        model_cache.draw_at(slot, elapsed, current_beat),
-        [rotation_x_deg, rotation_y_deg],
-    );
+    let (draw, slot_index) = model_cache.sample_slot(slot, slot_index, elapsed, current_beat);
+    let draw = song_lua_note_model_draw(draw, [rotation_x_deg, rotation_y_deg]);
     if !draw.visible {
         return;
     }
@@ -1630,6 +1635,7 @@ fn compose_flat_noteskin_layer<S, F>(
         model_cache,
         NoteLayerRequest {
             slot,
+            slot_index,
             draw: deadsync_noteskin::ModelDrawState {
                 texture_seconds: if slot.actor_frame_child() {
                     draw.texture_seconds
@@ -1662,6 +1668,7 @@ fn compose_flat_single_slot<S, F>(
     draws: &mut Vec<FlatDraw>,
     model_cache: &mut ModelMeshCache,
     slot: &S,
+    slot_index: Option<SlotCacheIndex>,
     center: [f32; 2],
     spline_zoom: [f32; 3],
     scale: f32,
@@ -1686,16 +1693,15 @@ fn compose_flat_single_slot<S, F>(
     let model = slot.model();
     let uv = model_cache.note_animation.note_uv(slot, phase, elapsed, translation);
     let size = note_slot_base_size(slot, model, scale);
-    let draw = song_lua_note_model_draw(
-        model_cache.draw_at(slot, elapsed, current_beat),
-        [rotation_x_deg, rotation_y_deg],
-    );
+    let (draw, slot_index) = model_cache.sample_slot(slot, slot_index, elapsed, current_beat);
+    let draw = song_lua_note_model_draw(draw, [rotation_x_deg, rotation_y_deg]);
     let rotation = -slot.sprite_def().rotation_deg as f32;
     compose_flat_note_layer(
         draws,
         model_cache,
         NoteLayerRequest {
             slot,
+            slot_index,
             draw: deadsync_noteskin::ModelDrawState {
                 texture_seconds: if slot.actor_frame_child() {
                     draw.texture_seconds
@@ -2406,6 +2412,7 @@ mod note_layer_tests {
                 &mut draws,
                 &mut ModelMeshCache::default(),
                 &slot,
+                None,
                 [120.0, 180.0],
                 [1.0; 3],
                 scale,
@@ -2509,6 +2516,7 @@ mod note_layer_tests {
             &mut draws,
             &mut cache,
             &slot,
+            None,
             [120.0, 180.0],
             [1.0; 3],
             1.0,

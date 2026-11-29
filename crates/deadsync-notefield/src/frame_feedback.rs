@@ -899,7 +899,8 @@ mod tests {
 
     #[test]
     fn prepared_note_layers_match_direct_choices_and_keep_model_boundaries() {
-        use crate::note_layers::{NoteLayerPlan, PreparedTapColumn, TapLayers, select_tap_layers};
+        use crate::note_layers::{PreparedTapColumn, TapLayers, select_tap_layers};
+        use crate::ModelMeshCache;
         use deadsync_noteskin::{NUM_QUANTIZATIONS, NoteAnimPart};
 
         let mut skin = noteskin();
@@ -927,9 +928,19 @@ mod tests {
 
         for hold_priority in [true, false] {
             skin.note_display_metrics.tap_hold_roll_on_row_means_hold = hold_priority;
-            let plan = NoteLayerPlan::new(&skin);
-            assert_eq!(plan.groups_for(&skin.mine_layers[0]), Some(&[1, 3, 4][..]));
-            assert_eq!(plan.groups_for(&skin.mine_layers[0][1..]), Some(&[2, 3][..]));
+            let cache = ModelMeshCache::for_noteskins([Some(&skin), None, None, None]);
+            let plan = cache.note_layer_plan(&skin).unwrap();
+            let mines = &skin.mine_layers[0];
+            let bindings = plan.bindings_for(mines).unwrap();
+            let tail = plan.bindings_for(&mines[1..]).unwrap();
+            assert_eq!(bindings.groups, &[1, 3, 4]);
+            assert_eq!(tail.groups, &[2, 3]);
+            for (i, slot) in mines.iter().enumerate() {
+                assert_eq!(bindings.slot(i), cache.slot_cache_index(slot));
+                if i > 0 {
+                    assert_eq!(tail.slot(i - 1), bindings.slot(i));
+                }
+            }
             for column in 0..2 {
                 let lane = plan.column(column);
                 assert!(lane.unwrap().uses_row_flags());
@@ -948,10 +959,19 @@ mod tests {
                                     match (warmed.layers, direct.layers) {
                                         (TapLayers::Layers(a), TapLayers::Layers(b)) => {
                                             assert!(std::ptr::eq(a, b));
+                                            if quant < NUM_QUANTIZATIONS as u8 {
+                                                let bindings = warmed.bindings.unwrap();
+                                                for (i, slot) in a.iter().enumerate() {
+                                                    assert_eq!(bindings.slot(i), cache.slot_cache_index(slot));
+                                                }
+                                            }
                                         }
                                         (TapLayers::Slot(a), TapLayers::Slot(b))
                                         | (TapLayers::HeadSlot(a), TapLayers::HeadSlot(b)) => {
                                             assert!(std::ptr::eq(a, b));
+                                            if quant < NUM_QUANTIZATIONS as u8 {
+                                                assert_eq!(warmed.slot_index, cache.slot_cache_index(a));
+                                            }
                                         }
                                         _ => panic!("different draw paths"),
                                     }
@@ -966,7 +986,7 @@ mod tests {
             let head = select_tap_layers(&skin, Some(&plan), plan.column(0), 0, NoteType::Lift, 0, 1)
                 .unwrap();
             assert_eq!(head.part, NoteAnimPart::HoldHead);
-            assert_eq!(head.groups, Some(&[2][..]));
+            assert_eq!(head.bindings.unwrap().groups, &[2]);
         }
 
         skin.note_display_metrics.draw_hold_head_for_taps_on_same_row = false;
@@ -975,9 +995,10 @@ mod tests {
         skin.note_layers = (0..2 * NUM_QUANTIZATIONS)
             .map(|i| Arc::from([TestSlot::new(format!("layer{i}"))]))
             .collect();
-        let plan = NoteLayerPlan::new(&skin);
+        let cache = ModelMeshCache::for_noteskins([Some(&skin), None, None, None]);
+        let plan = cache.note_layer_plan(&skin).unwrap();
         let lane = plan.column(1).unwrap();
-        assert!(matches!(lane, PreparedTapColumn::SingleLayers(_)));
+        assert!(matches!(lane, PreparedTapColumn::SingleLayers { .. }));
         assert!(!lane.uses_row_flags());
         for (kind, part) in [
             (NoteType::Tap, NoteAnimPart::Tap),
@@ -993,7 +1014,9 @@ mod tests {
                 };
                 assert!(std::ptr::eq(slots, skin.note_layers[NUM_QUANTIZATIONS + quant].as_ref()));
                 assert_eq!(selected.part, part);
-                assert_eq!(selected.groups, Some(&[][..]));
+                let bindings = selected.bindings.unwrap();
+                assert!(bindings.groups.is_empty());
+                assert_eq!(bindings.slot(0), cache.slot_cache_index(&slots[0]));
             }
         }
     }

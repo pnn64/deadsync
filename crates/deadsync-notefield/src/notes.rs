@@ -5,7 +5,8 @@ use crate::transforms::{
     apply_accel_y_with_peak_cached, move_col_extra, tipsy_y_extra,
 };
 use crate::note_animation::NoteFrameClock;
-use crate::note_layers::model_layer_group_end;
+use crate::note_layers::{CachedLayerSlice, model_layer_group_end};
+use crate::noteskin_model::SlotCacheIndex;
 use crate::{
     ModelMeshCache, itg_actor_glow_alpha, model_tint, noteskin_model_flat_draw_cached,
     song_lua_note_model_draw,
@@ -24,6 +25,7 @@ use deadsync_rules::timing::TimingData;
 /// white ITG Actor glow passes.
 pub(crate) struct NoteLayerRequest<'a, S> {
     pub slot: &'a S,
+    pub slot_index: Option<SlotCacheIndex>,
     pub draw: ModelDrawState,
     pub model_center: [f32; 2],
     pub sprite_center: [f32; 2],
@@ -45,8 +47,8 @@ pub(crate) struct NoteLayerRequest<'a, S> {
 /// Slot lookup and size calculation remain owned by the concrete theme adapter.
 pub(crate) struct MineLayerRequest<'a, S> {
     pub layers: &'a [S],
-    pub layer_groups: Option<&'a [usize]>,
-    pub groups_after_gradient: Option<&'a [usize]>,
+    pub bindings: Option<CachedLayerSlice<'a>>,
+    pub bindings_after_gradient: Option<CachedLayerSlice<'a>>,
     pub gradient_slot: Option<&'a S>,
     pub gradient_size_ratio: f32,
     pub center: [f32; 2],
@@ -122,6 +124,7 @@ pub(crate) fn compose_flat_note_layer<S, F>(
             request.blend,
             request.z,
             model_cache,
+            request.slot_index,
         )
     {
         mesh.world_z = request.world_z;
@@ -250,17 +253,20 @@ pub(crate) fn compose_flat_mine_layers<S, F, Z>(
     };
     let layer_start = usize::from(use_gradient);
     let slots = &request.layers[layer_start..];
-    let groups = if use_gradient {
-        request.groups_after_gradient
+    let bindings = if use_gradient {
+        request.bindings_after_gradient
     } else {
-        request.layer_groups
+        request.bindings
     };
+    let groups = bindings.map(|binding| binding.groups);
     compose_flat_note_layers(draws, slots, groups, |index, slot, draws| {
+        let slot_index = bindings.and_then(|binding| binding.slot(index));
         let index = index + layer_start;
         compose_flat_mine_slot(
             draws,
             model_cache,
             slot,
+            slot_index,
             &request,
             &|slot| match (index, frame_size) {
                 (1, Some(size)) => size,
@@ -325,6 +331,7 @@ fn compose_flat_mine_gradient<S, F>(
         model_cache,
         NoteLayerRequest {
             slot,
+            slot_index: None,
             draw: ModelDrawState {
                 rot: [request.rotation_x_deg, 0.0, 0.0],
                 ..ModelDrawState::default()
@@ -352,6 +359,7 @@ fn compose_flat_mine_slot<S, F, Z>(
     draws: &mut Vec<FlatDraw>,
     model_cache: &mut ModelMeshCache,
     slot: &S,
+    slot_index: Option<SlotCacheIndex>,
     request: &MineLayerRequest<'_, S>,
     size_for_slot: &Z,
     sprite_source: &F,
@@ -360,10 +368,9 @@ fn compose_flat_mine_slot<S, F, Z>(
     F: Fn(&S) -> SpriteSource,
     Z: Fn(&S) -> [f32; 2],
 {
-    let draw = song_lua_note_model_draw(
-        model_cache.draw_at(slot, request.display_time_s, request.current_beat),
-        [request.rotation_x_deg, request.rotation_y_deg],
-    );
+    let (draw, slot_index) =
+        model_cache.sample_slot(slot, slot_index, request.display_time_s, request.current_beat);
+    let draw = song_lua_note_model_draw(draw, [request.rotation_x_deg, request.rotation_y_deg]);
     if !draw.visible {
         return;
     }
@@ -401,6 +408,7 @@ fn compose_flat_mine_slot<S, F, Z>(
         model_cache,
         NoteLayerRequest {
             slot,
+            slot_index,
             draw: deadsync_noteskin::ModelDrawState {
                 texture_seconds: if slot.actor_frame_child() {
                     draw.texture_seconds
@@ -1383,6 +1391,7 @@ mod tests {
 
     fn layer_request(slot: &GlowSlot) -> NoteLayerRequest<'_, GlowSlot> {
         NoteLayerRequest {
+            slot_index: None,
             slot,
             draw: ModelDrawState::default(),
             model_center: [10.0, 20.0],
@@ -1749,8 +1758,8 @@ mod tests {
     ) -> MineLayerRequest<'a, GlowSlot> {
         MineLayerRequest {
             layers,
-            layer_groups: None,
-            groups_after_gradient: None,
+            bindings: None,
+            bindings_after_gradient: None,
             gradient_slot,
             gradient_size_ratio: 0.25,
             center: [30.0, 40.0],
