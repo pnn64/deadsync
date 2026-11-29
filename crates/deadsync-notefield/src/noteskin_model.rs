@@ -1,4 +1,5 @@
 use crate::note_animation::NoteAnimationSamples;
+use crate::note_layers::NoteLayerPlan;
 use crate::notes::LaneWindowCursor;
 use deadlib_present::actors::{Actor, FlatTexturedMesh, MeshEnvironment, SizeSpec};
 use deadlib_render_core::{BlendMode, TMeshCacheKey, TexturedMeshVertex};
@@ -165,6 +166,7 @@ pub struct ModelMeshCache {
     stats: ModelMeshCacheStats,
     frame_stats: NoteskinFrameCacheStats,
     pub(crate) note_animation: NoteAnimationSamples,
+    note_layer_plans: Vec<(usize, Arc<NoteLayerPlan>)>,
     note_window_cursors: [LaneWindowCursor; MAX_COLS],
     hold_window_cursors: [LaneWindowCursor; MAX_COLS],
 }
@@ -195,6 +197,12 @@ impl ModelMeshCache {
         cache.flat_model_draws.reserve_exact(models);
         cache.note_animation = NoteAnimationSamples::new();
         for skin in skins.into_iter().flatten() {
+            let id = std::ptr::from_ref(skin) as usize;
+            if cache.note_layer_plans.iter().all(|(known, _)| *known != id) {
+                cache
+                    .note_layer_plans
+                    .push((id, Arc::new(NoteLayerPlan::new(skin))));
+            }
             skin.for_each_slot(|slot| {
                 let retained = cache.prewarm_slot(slot);
                 debug_assert!(retained, "noteskin slot was lost during prewarming");
@@ -218,9 +226,19 @@ impl ModelMeshCache {
             stats: ModelMeshCacheStats::default(),
             frame_stats: NoteskinFrameCacheStats::default(),
             note_animation: NoteAnimationSamples::default(),
+            note_layer_plans: Vec::new(),
             note_window_cursors: [LaneWindowCursor::default(); MAX_COLS],
             hold_window_cursors: [LaneWindowCursor::default(); MAX_COLS],
         }
+    }
+
+    pub(crate) fn note_layer_plan<S>(&self, skin: &NoteskinRuntime<S>) -> Option<Arc<NoteLayerPlan>> {
+        // Stage noteskins are immutable and retained by the caller alongside
+        // this cache. A different runtime takes the direct resolution path.
+        let id = std::ptr::from_ref(skin) as usize;
+        self.note_layer_plans
+            .iter()
+            .find_map(|(known, plan)| (*known == id).then(|| Arc::clone(plan)))
     }
 
     #[inline(always)]

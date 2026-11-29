@@ -1,4 +1,5 @@
 use crate::holds::StaticHoldBodyPosition;
+use crate::note_layers::{NoteLayerPlan, TapLayers, select_tap_layers};
 use crate::notes::compose_flat_note_layers;
 use crate::transforms::{
     appearance_note_alpha_is_identity, attenuate_offset, beat_wave_offset, move_col_extra,
@@ -18,7 +19,7 @@ use crate::{
     lane_note_transform_cache, lane_window_bounds_by_note_row_from_cursor,
     mine_hides_after_resolution, mine_part, note_appearance_cache,
     offset_center, scale_sprite_to_arrow, share_actor_range, song_lua_note_model_draw,
-    tap_part_for_note_type, tap_replacement_head, visual_arrow_effect_zoom_cached,
+    visual_arrow_effect_zoom_cached,
     visual_hold_body_needs_z_buffer, visual_hold_head_rotation_z_cached,
     visual_note_rotation_z_cached, visual_use_legacy_hold_sprites,
 };
@@ -323,6 +324,7 @@ fn compose_field_contents<S, F>(
     let appearance_caches = alpha_params
         .map(|params| note_appearance_cache(prepared.arrow_effect_time_s, mini, params));
     let ns = note_inputs.base;
+    let layer_plan = model_cache.note_layer_plan(ns);
     let target_arrow_px = note_inputs.target_arrow_px;
     let column_x_offsets = prepared.column_x_offsets;
     let position_splines = &prepared.column_position_splines;
@@ -1017,7 +1019,8 @@ fn compose_field_contents<S, F>(
                 .map(std::convert::AsRef::as_ref)
         }) {
             let note_scale = hold_note_scale;
-            compose_flat_note_layers(flat_draws, note_slots, |_, note_slot, flat_draws| {
+            let groups = layer_plan.as_deref().and_then(|plan| plan.groups_for(note_slots));
+            compose_flat_note_layers(flat_draws, note_slots, groups, |_, note_slot, flat_draws| {
                 compose_flat_noteskin_layer(
                     flat_draws,
                     model_cache,
@@ -1126,6 +1129,7 @@ fn compose_field_contents<S, F>(
         request,
         prepared,
         note_inputs,
+        layer_plan.as_deref(),
         frame.completed_rows,
         &visible_note_bounds[..num_cols],
         &lane_transform_caches[..num_cols],
@@ -1161,6 +1165,7 @@ fn compose_visible_notes<S, F>(
     request: &NotefieldComposeRequest<'_, S>,
     prepared: &PreparedNotefield<'_, S>,
     notes: &PreparedNotefieldNotes<'_, S>,
+    layer_plan: Option<&NoteLayerPlan>,
     completed_rows: CompletedRowVisibility<'_>,
     visible_note_bounds: &[(usize, usize)],
     lane_transform_caches: &[LaneNoteTransformCache],
@@ -1184,14 +1189,24 @@ fn compose_visible_notes<S, F>(
     let travel = &notes.travel;
     let ns = notes.base;
     let mine_ns = notes.mine;
+    let uses_base_mines = std::ptr::eq(ns, mine_ns);
+    let custom_mine_plan = (!uses_base_mines)
+        .then(|| model_cache.note_layer_plan(mine_ns))
+        .flatten();
+    let mine_plan = if uses_base_mines {
+        layer_plan
+    } else {
+        custom_mine_plan.as_deref()
+    };
     let note_display_time = elapsed * notes.note_display_time_scale;
     let mine_fill_phase = current_beat.rem_euclid(1.0);
-    let draw_hold_same_row = ns.note_display_metrics.draw_hold_head_for_taps_on_same_row;
-    let draw_roll_same_row = ns.note_display_metrics.draw_roll_head_for_taps_on_same_row;
-    let tap_same_row_means_hold = ns.note_display_metrics.tap_hold_roll_on_row_means_hold;
+    let skin_uses_row_flags = ns.note_display_metrics.draw_hold_head_for_taps_on_same_row
+        || ns.note_display_metrics.draw_roll_head_for_taps_on_same_row;
     let prefer_sprite_note_path = false;
 
     for local_col in 0..num_cols {
+        let column_plan = layer_plan.and_then(|plan| plan.column(local_col));
+        let uses_row_flags = column_plan.map_or(skin_uses_row_flags, |plan| plan.uses_row_flags());
         let mine_layers = mine_ns
             .mine_layers
             .get(local_col)
@@ -1200,6 +1215,10 @@ fn compose_visible_notes<S, F>(
             .mine_fill_slots
             .get(local_col)
             .and_then(|slot| slot.as_ref());
+        let mine_groups = mine_plan.and_then(|plan| plan.groups_for(mine_layers));
+        let mine_groups_after_gradient = fill_gradient_slot
+            .and(mine_layers.get(1..))
+            .and_then(|tail| mine_plan.and_then(|plan| plan.groups_for(tail)));
         let col = col_start + local_col;
         let direction = prepared.field.column_dirs[local_col];
         let receptor_y = prepared.field.column_receptor_ys[local_col];
@@ -1387,6 +1406,8 @@ fn compose_visible_notes<S, F>(
                         model_cache,
                         MineLayerRequest {
                             layers: mine_layers,
+                            layer_groups: mine_groups,
+                            groups_after_gradient: mine_groups_after_gradient,
                             gradient_slot: fill_gradient_slot,
                             gradient_size_ratio: crate::style::MINE_CORE_SIZE_RATIO,
                             center: [column_center_x, y_pos],
@@ -1412,112 +1433,67 @@ fn compose_visible_notes<S, F>(
                     return;
                 }
 
-                let tap_part = tap_part_for_note_type(note.note_type);
-                let tap_row_flags = request.chart.tap_row_flags(note_index);
-                if let Some(replacement) = tap_replacement_head(
+                let row_flags = if uses_row_flags && note.note_type != NoteType::Fake {
+                    request.chart.tap_row_flags(note_index)
+                } else {
+                    0
+                };
+                let Some(selected) = select_tap_layers(
+                    ns,
+                    layer_plan,
+                    column_plan,
+                    local_col,
                     note.note_type,
-                    tap_row_flags & 0b01 != 0,
-                    tap_row_flags & 0b10 != 0,
-                    draw_hold_same_row,
-                    draw_roll_same_row,
-                    tap_same_row_means_hold,
-                ) {
-                    let visuals = ns.hold_visuals_for_col(local_col, replacement.is_roll);
-                    let part = replacement.part;
-                    let phase = notes.part_phases[part as usize].phase_for_note(note.beat);
-                    let translation = ns.note_display_metrics.part_uv_translation_for_quantization(
-                        part,
-                        note.beat,
-                        note.quantization_idx,
-                        false,
-                    );
-                    let center = [column_center_x, y_pos];
-                    if let Some(head_slots) = visuals
-                        .head_inactive_layers
-                        .as_deref()
-                        .or(visuals.head_active_layers.as_deref())
-                    {
-                        compose_flat_note_layers(flat_draws, head_slots, |_, head_slot, flat_draws| {
-                            compose_flat_noteskin_layer(
-                                flat_draws,
-                                model_cache,
-                                head_slot,
-                                center,
-                                spline_zoom,
-                                note_scale,
-                                phase,
-                                translation,
-                                elapsed,
-                                current_beat,
-                                note_rotation_x,
-                                note_rotation_y,
-                                flat_tap_face_rotation_y,
-                                note_rotation_z,
-                                note.participant
-                                    .map_or([1.0, 1.0, 1.0, note_alpha], |owner| {
-                                        routine_note_tint(owner, note_alpha)
-                                    }),
-                                glow_alpha,
-                                crate::style::NOTE_Z,
-                                world_z,
-                                prefer_sprite_note_path,
-                                sprite_source,
-                            );
-                        });
-                        return;
-                    }
-                    if let Some(head_slot) = visuals
-                        .head_inactive
-                        .as_ref()
-                        .or(visuals.head_active.as_ref())
-                    {
-                        compose_flat_single_slot(
-                            flat_draws,
-                            model_cache,
-                            head_slot,
-                            center,
-                            spline_zoom,
-                            note_scale,
-                            phase,
-                            translation,
-                            elapsed,
-                            current_beat,
-                            note_rotation_x,
-                            note_rotation_y,
-                            flat_tap_face_rotation_y,
-                            note_rotation_z,
-                            note.participant
-                                .map_or([1.0, 1.0, 1.0, note_alpha], |owner| {
-                                    routine_note_tint(owner, note_alpha)
-                                }),
-                            glow_alpha,
-                            crate::style::NOTE_Z,
-                            world_z,
-                            prefer_sprite_note_path,
-                            sprite_source,
-                        );
-                        return;
-                    }
-                }
-
-                let note_idx = local_col * NUM_QUANTIZATIONS + note.quantization_idx as usize;
+                    note.quantization_idx,
+                    row_flags,
+                ) else {
+                    return;
+                };
+                let center = [column_center_x, y_pos];
+                let phase = notes.part_phases[selected.part as usize].phase_for_note(note.beat);
                 let translation = ns.note_display_metrics.part_uv_translation_for_quantization(
-                    tap_part,
+                    selected.part,
                     note.beat,
                     note.quantization_idx,
                     false,
                 );
-                let lift_layers = (note.note_type == NoteType::Lift)
-                    .then(|| ns.lift_note_layers.get(note_idx))
-                    .flatten();
-                if let Some(note_slots) = lift_layers.or_else(|| ns.note_layers.get(note_idx)) {
-                    let center = [column_center_x, y_pos];
-                    let phase = notes.part_phases[tap_part as usize].phase_for_note(note.beat);
-                    compose_flat_note_layers(flat_draws, note_slots, |_, note_slot, flat_draws| {
-                        compose_flat_noteskin_layer(
+                let tint = note.participant.map_or([1.0, 1.0, 1.0, note_alpha], |owner| {
+                    routine_note_tint(owner, note_alpha)
+                });
+                match selected.layers {
+                    TapLayers::Layers(slots) => {
+                        compose_flat_note_layers(
+                            flat_draws, slots, selected.groups, |_, slot, flat_draws| {
+                                compose_flat_noteskin_layer(
+                                    flat_draws,
+                                    model_cache,
+                                    slot,
+                                    center,
+                                    spline_zoom,
+                                    note_scale,
+                                    phase,
+                                    translation,
+                                    elapsed,
+                                    current_beat,
+                                    note_rotation_x,
+                                    note_rotation_y,
+                                    flat_tap_face_rotation_y,
+                                    note_rotation_z,
+                                    tint,
+                                    glow_alpha,
+                                    crate::style::NOTE_Z,
+                                    world_z,
+                                    prefer_sprite_note_path,
+                                    sprite_source,
+                                );
+                            },
+                        );
+                    }
+                    TapLayers::HeadSlot(slot) => {
+                        compose_flat_single_slot(
                             flat_draws,
                             model_cache,
-                            note_slot,
+                            slot,
                             center,
                             spline_zoom,
                             note_scale,
@@ -1529,63 +1505,55 @@ fn compose_visible_notes<S, F>(
                             note_rotation_y,
                             flat_tap_face_rotation_y,
                             note_rotation_z,
-                            note.participant
-                                .map_or([1.0, 1.0, 1.0, note_alpha], |owner| {
-                                    routine_note_tint(owner, note_alpha)
-                                }),
+                            tint,
                             glow_alpha,
                             crate::style::NOTE_Z,
                             world_z,
                             prefer_sprite_note_path,
                             sprite_source,
                         );
-                    });
-                } else if let Some(note_slot) = ns.notes.get(note_idx) {
-                    let phase = notes.part_phases[tap_part as usize].phase_for_note(note.beat);
-                    let uv = model_cache
-                        .note_animation
-                        .note_uv(note_slot, phase, elapsed, translation);
-                    let size = scale_sprite_to_arrow(note_slot.size(), target_arrow_px);
-                    let center = [column_center_x, y_pos];
-                    let draw = song_lua_note_model_draw(
-                        model_cache.draw_at(note_slot, elapsed, current_beat),
-                        [note_rotation_x, note_rotation_y],
-                    );
-                    let rotation = -note_slot.sprite_def().rotation_deg as f32;
-                    compose_flat_note_layer(
-                        flat_draws,
-                        model_cache,
-                        NoteLayerRequest {
-                            slot: note_slot,
-                            draw: deadsync_noteskin::ModelDrawState {
-                                texture_seconds: if note_slot.actor_frame_child() {
-                                    draw.texture_seconds
-                                } else {
-                                    note_slot.model_seconds_from_phase(phase)
+                    }
+                    TapLayers::Slot(note_slot) => {
+                        let uv = model_cache.note_animation.note_uv(
+                            note_slot, phase, elapsed, translation,
+                        );
+                        let size = scale_sprite_to_arrow(note_slot.size(), target_arrow_px);
+                        let draw = song_lua_note_model_draw(
+                            model_cache.draw_at(note_slot, elapsed, current_beat),
+                            [note_rotation_x, note_rotation_y],
+                        );
+                        let rotation = -note_slot.sprite_def().rotation_deg as f32;
+                        compose_flat_note_layer(
+                            flat_draws,
+                            model_cache,
+                            NoteLayerRequest {
+                                slot: note_slot,
+                                draw: deadsync_noteskin::ModelDrawState {
+                                    texture_seconds: if note_slot.actor_frame_child() {
+                                        draw.texture_seconds
+                                    } else {
+                                        note_slot.model_seconds_from_phase(phase)
+                                    },
+                                    ..draw
                                 },
-                                ..draw
+                                model_center: center,
+                                sprite_center: center,
+                                size,
+                                uv,
+                                rotation_y_deg: flat_tap_face_rotation_y,
+                                model_rotation_z_deg: rotation + note_rotation_z,
+                                sprite_rotation_z_deg: rotation + note_rotation_z,
+                                tint,
+                                glow_alpha,
+                                blend: BlendMode::Alpha,
+                                z: crate::style::NOTE_Z,
+                                world_z,
+                                spline_zoom,
+                                prefer_sprite: prefer_sprite_note_path,
                             },
-                            model_center: center,
-                            sprite_center: center,
-                            size,
-                            uv,
-                            rotation_y_deg: flat_tap_face_rotation_y,
-                            model_rotation_z_deg: rotation + note_rotation_z,
-                            sprite_rotation_z_deg: rotation + note_rotation_z,
-                            tint: note
-                                .participant
-                                .map_or([1.0, 1.0, 1.0, note_alpha], |owner| {
-                                    routine_note_tint(owner, note_alpha)
-                                }),
-                            glow_alpha,
-                            blend: BlendMode::Alpha,
-                            z: crate::style::NOTE_Z,
-                            world_z,
-                            spline_zoom,
-                            prefer_sprite: prefer_sprite_note_path,
-                        },
-                        sprite_source,
-                    );
+                            sprite_source,
+                        );
+                    }
                 }
             },
         );
