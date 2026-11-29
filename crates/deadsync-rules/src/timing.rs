@@ -1827,6 +1827,13 @@ impl TimingData {
     }
 
     #[must_use]
+    pub fn displayed_beat_is_identity(&self) -> bool {
+        self.scroll_prefix.is_empty()
+            || matches!(self.scroll_prefix.as_ref(), [segment]
+                if segment.beat == 0.0 && segment.cum_displayed == 0.0 && segment.ratio == 1.0)
+    }
+
+    #[must_use]
     pub fn get_displayed_beat(&self, beat: f32) -> f32 {
         if self.scroll_prefix.is_empty() {
             return beat;
