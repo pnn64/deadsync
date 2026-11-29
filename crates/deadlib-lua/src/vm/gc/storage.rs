@@ -15,6 +15,7 @@ impl Vm {
             &mut self.gc.closed,
             additional,
             &mut self.gc.control_allocated,
+            &self.allocation_debt,
         )
         .map_err(|_| self.memory_failure())
     }
@@ -29,14 +30,20 @@ impl Vm {
         work: &mut Work,
         additional: usize,
     ) -> Result<(), Error> {
-        try_reserve_work(work, additional, &mut self.gc.control_allocated)
-            .map_err(|_| self.memory_failure())
+        try_reserve_work(
+            work,
+            additional,
+            &mut self.gc.control_allocated,
+            &self.allocation_debt,
+        )
+        .map_err(|_| self.memory_failure())
     }
     pub(super) fn reserve_gc_work(&mut self, additional: usize) -> Result<(), Error> {
         try_reserve_work(
             &mut self.gc.work,
             additional,
             &mut self.gc.control_allocated,
+            &self.allocation_debt,
         )
         .map_err(|_| self.memory_failure())
     }
@@ -86,7 +93,13 @@ impl Vm {
         // actual edge count, which can fit in the existing queue.
         if direct_leaves
             && (cursor != 0 || next.is_some())
-            && try_reserve_work(work, TABLE_SLICE_WORK, &mut self.gc.control_allocated).is_ok()
+            && try_reserve_work(
+                work,
+                TABLE_SLICE_WORK,
+                &mut self.gc.control_allocated,
+                &self.allocation_debt,
+            )
+            .is_ok()
         {
             return 0;
         }
@@ -257,12 +270,21 @@ impl Vm {
     }
 }
 
-fn try_reserve_work(work: &mut Work, additional: usize, debt: &mut usize) -> Result<(), Error> {
+fn try_reserve_work(
+    work: &mut Work,
+    additional: usize,
+    debt: &mut usize,
+    combined: &crate::arena::AllocationDebt,
+) -> Result<(), Error> {
     let before = work.capacity();
     if additional <= before - work.len() {
         return Ok(());
     }
     let result = work.try_reserve(additional);
-    *debt = debt.saturating_add((work.capacity() - before) * size_of::<Trace>());
+    let bytes = (work.capacity() - before) * size_of::<Trace>();
+    *debt = debt.saturating_add(bytes);
+    if bytes != 0 {
+        combined.add(bytes);
+    }
     result
 }

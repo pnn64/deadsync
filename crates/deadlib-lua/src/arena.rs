@@ -36,6 +36,34 @@ impl Identities {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct AllocationDebt(crate::memory::Shared<std::sync::atomic::AtomicUsize>);
+
+impl AllocationDebt {
+    pub(crate) fn new(memory: Memory) -> Result<Self, Error> {
+        crate::memory::Shared::try_new_in(std::sync::atomic::AtomicUsize::new(0), memory).map(Self)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn add(&self, bytes: usize) {
+        // Arenas contributing to one counter belong to the same Vm. Only
+        // an exclusive borrow of that Vm can update their allocation debt.
+        self.0.store(
+            self.get().saturating_add(bytes),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Arena<T> {
     values: Buffer<Option<T>>,
@@ -46,6 +74,7 @@ pub(crate) struct Arena<T> {
     live: usize,
     protect_new: bool,
     pub allocated: usize,
+    allocation_debt: Option<AllocationDebt>,
 }
 impl<T> Default for Arena<T> {
     fn default() -> Self {
@@ -63,8 +92,15 @@ impl<T> Arena<T> {
             live: 0,
             protect_new: false,
             allocated: 0,
+            allocation_debt: None,
         }
     }
+    pub(crate) fn track_allocations(&mut self, debt: &AllocationDebt) {
+        assert!(self.allocation_debt.is_none());
+        debt.add(self.allocated);
+        self.allocation_debt = Some(debt.clone());
+    }
+
     pub(crate) fn memory(&self) -> &Memory {
         self.values.memory()
     }
@@ -143,9 +179,7 @@ impl<T> Arena<T> {
         })();
         // A failed reservation can still grow an earlier buffer. Account for
         // that real storage while retaining all logical identities and marks.
-        self.allocated = self
-            .allocated
-            .saturating_add(self.storage_bytes().saturating_sub(before));
+        self.note_alloc(self.storage_bytes().saturating_sub(before));
         reserved
     }
     pub fn try_insert(&mut self, value: T) -> Result<u64, Error> {
@@ -166,7 +200,7 @@ impl<T> Arena<T> {
         if self.protect_new {
             self.marks[slot / 64] |= 1u64 << (slot % 64);
         }
-        self.allocated = self.allocated.saturating_add(std::mem::size_of::<T>());
+        self.note_alloc(std::mem::size_of::<T>());
         Ok((u64::from(self.generations[slot]) << 32) | (slot as u64))
     }
     pub fn key(&self, slot: usize) -> Option<u64> {
@@ -454,6 +488,11 @@ impl<T> Arena<T> {
     }
     pub fn note_alloc(&mut self, bytes: usize) {
         self.allocated = self.allocated.saturating_add(bytes);
+        if bytes != 0
+            && let Some(debt) = &self.allocation_debt
+        {
+            debt.add(bytes);
+        }
     }
 }
 impl<T> Index<usize> for Arena<T> {

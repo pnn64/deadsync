@@ -684,6 +684,9 @@ fn clear_unused_registers(registers: &mut [Value], frames: &[Frame], live: &[u64
 impl Vm {
     pub(super) fn gc_note_control(&mut self, bytes: usize) {
         self.gc.control_allocated = self.gc.control_allocated.saturating_add(bytes);
+        if bytes != 0 {
+            self.allocation_debt.add(bytes);
+        }
     }
     #[inline]
     pub(super) fn validate_value(&self, value: Value) -> Result<(), Error> {
@@ -897,6 +900,7 @@ impl Vm {
         self.parser_prototypes.allocated = 0;
         self.io.files.allocated = 0;
         self.gc.control_allocated = 0;
+        self.allocation_debt.clear();
         self.gc.pending = false;
         self.gc.last_live = self
             .heap_stats_with_thread_payload(thread_payload)
@@ -935,6 +939,14 @@ impl Vm {
     }
     #[inline]
     fn gc_debt(&self) -> usize {
+        let combined = self.allocation_debt.get();
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(combined, self.individual_gc_debts());
+        combined
+    }
+
+    #[cfg(debug_assertions)]
+    fn individual_gc_debts(&self) -> usize {
         self.strings
             .bytes
             .allocated
