@@ -285,7 +285,19 @@ impl Vm {
         } else {
             None
         };
-        let table = self.new_table();
+        // Single-option queries fit inline unless they request source fields.
+        let table = if self.lua51_table_order
+            || (options & INFO_SOURCE == 0 && options.count_ones() <= 1)
+        {
+            self.new_table()
+        } else {
+            let records = (options & (INFO_LINE | INFO_NAME | INFO_UPVALUES)).count_ones() as usize
+                + 5 * usize::from(options & INFO_SOURCE != 0)
+                + usize::from(options & INFO_NAME != 0 && (frame.is_some() || tail))
+                + usize::from(options & INFO_FUNC != 0 && !tail)
+                + usize::from(options & INFO_ACTIVE_LINES != 0 && code.is_some());
+            self.new_record_table(records)?
+        };
         if options & INFO_SOURCE != 0 {
             let (source, what, defined) = if let Some((data, p)) = &code {
                 let proto = &data.prototypes[*p];
