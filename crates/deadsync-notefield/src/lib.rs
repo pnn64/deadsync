@@ -17,6 +17,7 @@ mod judgment_feedback;
 mod measure_actors;
 mod measure_lines;
 mod mini_indicator;
+mod note_animation;
 mod note_placement;
 mod notes;
 mod noteskin_model;

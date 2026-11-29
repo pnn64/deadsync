@@ -4,6 +4,7 @@ use crate::transforms::{
     AccelYCache, AccelYParams, accel_y_cache, accel_y_is_identity, apply_accel_y_cached,
     apply_accel_y_with_peak_cached, move_col_extra, tipsy_y_extra,
 };
+use crate::note_animation::NoteFrameClock;
 use crate::{
     ModelMeshCache, itg_actor_glow_alpha, model_tint, noteskin_model_flat_draw_cached,
     song_lua_note_model_draw,
@@ -293,8 +294,12 @@ fn compose_flat_mine_gradient<S, F>(
     {
         return;
     }
-    let frame = slot.frame_index_from_phase(request.mine_fill_phase);
-    let uv = slot.uv_for_frame_at(frame, request.elapsed_s);
+    let uv = model_cache.note_animation.uv(
+        slot,
+        NoteFrameClock::Phase(request.mine_fill_phase),
+        request.elapsed_s,
+        None,
+    );
     compose_flat_note_layer(
         draws,
         model_cache,
@@ -342,10 +347,13 @@ fn compose_flat_mine_slot<S, F, Z>(
     if !draw.visible {
         return;
     }
-    let frame = if slot.actor_frame_child() {
-        slot.frame_index(request.elapsed_s, request.current_beat)
+    let frame_clock = if slot.actor_frame_child() {
+        NoteFrameClock::Actor {
+            seconds: request.elapsed_s,
+            beat: request.current_beat,
+        }
     } else {
-        slot.frame_index_from_phase(request.mine_uv_phase)
+        NoteFrameClock::Phase(request.mine_uv_phase)
     };
     let is_model = slot.model().is_some();
     let uv_elapsed = if slot.uv_uses_phase() {
@@ -353,7 +361,12 @@ fn compose_flat_mine_slot<S, F, Z>(
     } else {
         request.elapsed_s
     };
-    let uv = slot.uv_for_note_at(frame, uv_elapsed, request.uv_translation);
+    let uv = model_cache.note_animation.uv(
+        slot,
+        frame_clock,
+        uv_elapsed,
+        Some(request.uv_translation),
+    );
     let base_rotation = -slot.sprite_def().rotation_deg as f32;
     let mut size = size_for_slot(slot);
     let mut tint = [1.0, 1.0, 1.0, request.alpha];

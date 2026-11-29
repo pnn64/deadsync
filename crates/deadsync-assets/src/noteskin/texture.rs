@@ -646,6 +646,26 @@ impl NoteskinSlot for SpriteSlot {
         Self::uv_for_frame_at(self, frame_index, elapsed)
     }
 
+    #[inline]
+    fn static_note_uv(&self, translation: Option<[f32; 2]>) -> Option<[f32; 4]> {
+        let SpriteSource::Atlas { uv_cache, .. } = self.source.as_ref() else {
+            return None;
+        };
+        if !self.model_texture_states.is_empty()
+            || self.custom_uv.is_some()
+            || self.uv_velocity != [0.0; 2]
+            || self.uv_offset != [0.0; 2]
+        {
+            return None;
+        }
+        let uv = uv_cache.get(self.model.is_none());
+        Some(if let Some(translation) = translation {
+            self.translate_note_uv(uv, translation)
+        } else {
+            uv
+        })
+    }
+
     fn uv_translation_scale(&self) -> [f32; 2] {
         if !self.model_texture_states.is_empty() {
             return [1.0; 2];
@@ -1996,6 +2016,45 @@ Materials: 1
         assert_eq!(slot.frame_index_from_phase(0.25), 1);
         assert_eq!(slot.frame_index(2.125, 0.0), 0);
         assert_eq!(previous.frame_index(2.125, 0.0), 1);
+    }
+
+    #[test]
+    fn static_note_uv_matches_atlas_sampling_with_native_padding() {
+        let mut slot = slot_from_plan(SpriteSlotPlan {
+            def: SpriteDefinition {
+                src: [32, 16],
+                size: [64; 2],
+                ..SpriteDefinition::default()
+            },
+            source_size: [64; 2],
+            source: SpriteSourcePlan::Atlas {
+                texture_key: "tests/static-note.png".into(),
+                tex_dims: (300, 96),
+            },
+            note_color_translate: true,
+        });
+        for model in [None, test_model_slot().model] {
+            slot.model = model;
+            for elapsed in [0.125, -1.0, f32::INFINITY, f32::NAN] {
+                for translation in [None, Some([0.125, -0.25]), Some([-0.0, 0.0])] {
+                    let frame = slot.frame_index_from_phase(elapsed);
+                    let direct = if let Some(translation) = translation {
+                        slot.uv_for_note_at(frame, elapsed, translation)
+                    } else {
+                        slot.uv_for_frame_at(frame, elapsed)
+                    };
+                    assert_eq!(
+                        slot.static_note_uv(translation).unwrap().map(f32::to_bits),
+                        direct.map(f32::to_bits),
+                    );
+                }
+            }
+        }
+        slot.uv_velocity[0] = 0.25;
+        assert!(slot.static_note_uv(None).is_none());
+        slot.uv_velocity = [0.0; 2];
+        slot.uv_offset[1] = 0.125;
+        assert!(slot.static_note_uv(None).is_none());
     }
 
     #[test]
