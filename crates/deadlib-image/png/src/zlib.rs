@@ -1578,6 +1578,50 @@ const fn rle_header() -> RleHeader {
 // Eleven words also bound future header growth within the encoder's slack.
 const RLE_HEADER: RleHeader = rle_header();
 
+// Only zeros can be represented by matches in this encoder. Ignoring their
+// cost leaves a lower bound on the complete block's literal bits.
+const RLE_NONZERO_BITS: [u8; 256] = {
+    let mut bits = [0; 256];
+    let mut symbol = 1;
+    while symbol < bits.len() {
+        bits[symbol] = RLE_LENGTHS[symbol];
+        symbol += 1;
+    }
+    bits
+};
+
+#[inline]
+fn rle_literal_cost(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .map(|&byte| usize::from(RLE_NONZERO_BITS[usize::from(byte)]))
+        .sum()
+}
+
+fn rle_prefers_stored(input: &[u8], pending_bits: u8) -> bool {
+    const PROBE: usize = 128;
+    let Some((probe, remaining)) = input.split_at_checked(PROBE) else {
+        return false;
+    };
+    let probe_cost = rle_literal_cost(probe);
+    // This probe only avoids an unhelpful scan on compressible blocks. It
+    // cannot select stored output: the proof below charges the whole input.
+    if probe_cost <= PROBE * 9 {
+        return false;
+    }
+    let stored = 3 + (8 - (usize::from(pending_bits) + 3) % 8) % 8 + 32 + input.len() * 8;
+    let mut lower = 3 + RLE_HEADER.bits + usize::from(RLE_CODES[256].1) + probe_cost;
+    for bytes in remaining.chunks(256) {
+        if lower > stored {
+            return true;
+        }
+        lower += rle_literal_cost(bytes);
+    }
+    // Final-byte padding and zero tokens only increase the original cost.
+    // Strict inequality preserves the original compressed-output tie rule.
+    lower > stored
+}
+
 struct Writer {
     bytes: Vec<u8>,
     word: u64,
@@ -1704,6 +1748,11 @@ impl Writer {
         const RLE_OVERHEAD: usize =
             3 + RLE_HEADER.bits + RLE_CODES[256].1 as usize + RLE_ZERO_BITS as usize;
         if input.len() <= (RLE_OVERHEAD - STORED_OVERHEAD - 1) / 8 {
+            self.stored(input, final_block);
+            checksum.update(input);
+            return;
+        }
+        if rle_prefers_stored(input, self.count) {
             self.stored(input, final_block);
             checksum.update(input);
             return;
@@ -2262,6 +2311,109 @@ mod huffman_fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compare_rle_literal_block(input: &[u8], count: u8, final_block: bool, stored: bool) {
+        assert!(input.iter().all(|&byte| byte != 0));
+        let writer = || Writer {
+            bytes: vec![0xab],
+            word: 0x55 & ((1 << count) - 1),
+            count,
+        };
+        let checksum = || {
+            let mut checksum = Adler32::new();
+            checksum.update(&[0xff, 0, 39, 8, 1]);
+            checksum.update_zeros(65_522);
+            checksum
+        };
+        let (mut actual, mut expected) = (writer(), writer());
+        let (mut actual_sum, mut expected_sum) = (checksum(), checksum());
+        actual.rle_block(input, final_block, &mut actual_sum);
+        // Emit the complete literal block, then use the existing exact fallback.
+        // This path never calls the lower-bound shortcut.
+        let checkpoint = expected.start_rle(final_block);
+        for literals in input.chunks(4) {
+            expected.rle_literals(literals);
+        }
+        expected.write(RLE_CODES[256].0 as u32, RLE_CODES[256].1);
+        expected.finish_compressed(checkpoint, input, final_block);
+        expected_sum.update(input);
+        assert_eq!(actual.bytes, expected.bytes);
+        assert_eq!((actual.word, actual.count), (expected.word, expected.count));
+        assert_eq!(actual_sum.finish(), expected_sum.finish());
+        let first = u16::from_le_bytes([actual.bytes[1], actual.bytes[2]]);
+        assert_eq!((first >> (count + 1)) & 3, if stored { 0 } else { 2 });
+        assert_eq!((first >> count) & 1, u16::from(final_block));
+        if !final_block {
+            let tail = [39, 0, 1, 8, 0xff, 2, 0, 0, 3];
+            actual.stored(&tail, true);
+            expected.stored(&tail, true);
+            actual_sum.update(&tail);
+            expected_sum.update(&tail);
+        }
+        actual.align();
+        expected.align();
+        actual
+            .bytes
+            .extend_from_slice(&actual_sum.finish().to_be_bytes());
+        expected
+            .bytes
+            .extend_from_slice(&expected_sum.finish().to_be_bytes());
+        assert_eq!(actual.bytes, expected.bytes);
+    }
+
+    #[test]
+    fn rle_stored_shortcut_preserves_exact_ties_at_every_alignment() {
+        for count in 0u8..8 {
+            let stored_header = [40, 39, 38, 37, 36, 35, 42, 41][usize::from(count)];
+            for (size, costly, ones) in [(128usize, 0usize, 78usize), (512, 256, 206)] {
+                for delta in [-1isize, 0, 1] {
+                    let stored = 8 * size + stored_header;
+                    let base = 345 + 10 * costly + 4 * ones + 8 * 50;
+                    let replacements = stored as isize + delta - base as isize;
+                    assert!((0..=ones as isize).contains(&replacements));
+                    let mut input = vec![39; costly];
+                    input.resize(costly + ones, 1);
+                    input.resize(size, 8);
+                    input[costly..costly + replacements as usize].fill(2);
+                    if size == 512 {
+                        assert_eq!(rle_prefers_stored(&input, count), delta > 0);
+                    }
+                    // All symbols are nonzero, so the lower bound is exact.
+                    // Final padding turns the minus-one case into a tie too.
+                    for final_block in [false, true] {
+                        compare_rle_literal_block(&input, count, final_block, delta > 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rle_stored_shortcut_preserves_full_blocks_and_pending_bits() {
+        for len in [
+            128, 129, 255, 256, 257, 32_767, 32_768, 32_769, 65_534, 65_535,
+        ] {
+            let input = vec![39; len];
+            for count in 0u8..8 {
+                assert!(rle_prefers_stored(&input, count));
+                for final_block in [false, true] {
+                    compare_rle_literal_block(&input, count, final_block, true);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rle_stored_shortcut_does_not_extrapolate_from_a_costly_prefix() {
+        for run in [4096, 5551, 5552, 5553, 32_768, 65_268] {
+            let mut input = vec![39; 256];
+            input.resize(input.len() + run, 0);
+            input.extend_from_slice(&[1, 39, 0, 2, 8, 0xff, 0, 0, 3, 0x80, 4]);
+            for count in 0u8..8 {
+                assert!(!rle_prefers_stored(&input, count));
+            }
+        }
+    }
 
     #[test]
     fn stored_rows_and_zero_runs_preserve_block_boundaries() {
