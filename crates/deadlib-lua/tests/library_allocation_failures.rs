@@ -379,7 +379,7 @@ fn temporary_names_clean_up_unpublished_files_on_allocation_failure() {
                 path.file_name()
                     .unwrap()
                     .to_string_lossy()
-                    .starts_with(&format!("deadsync-lua-{}-", std::process::id()))
+                    .starts_with(&format!("deadlib-lua-{}-", std::process::id()))
             );
             #[cfg(unix)]
             {
@@ -406,7 +406,7 @@ fn temporary_names_clean_up_unpublished_files_on_allocation_failure() {
     }
     #[cfg(unix)]
     let files = || {
-        let prefix = format!("deadsync-lua-{}-", std::process::id());
+        let prefix = format!("deadlib-lua-{}-", std::process::id());
         let mut files: Vec<_> = std::fs::read_dir("/tmp")
             .unwrap()
             .map(|entry| entry.unwrap().path())
