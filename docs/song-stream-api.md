@@ -227,7 +227,6 @@ DeadSync has one client, and it works with every server. You add a server by put
 1. When the game starts, the client fetches each server's song list with timing. It fetches again only when a song's revision changes. Each song becomes a normal song folder, holding a step chart made from the beat times. The audio file in that folder is a small placeholder that points at the server. The song wheel, scores and packs then work the same as for songs on disk.
 2. When the player presses Start, the client downloads the whole song into memory. The song begins when the download finishes. If the server can't be reached, the game shows an error instead of starting.
 3. Audio is never written to disk. This keeps the client usable with servers whose sources forbid saving audio.
-4. Songs from a server don't submit scores to online leaderboards, because their audio isn't the audio those leaderboards were made with.
 
 ## Not in version 1
 
