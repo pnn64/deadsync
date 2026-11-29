@@ -30,7 +30,7 @@ Brewfile alternative for Drew (replaces the venv + source-built loader): `brew "
 $DS setup                 # once per checkout/build; rebuilds after code changes
 $DS launch [RUN_ID]       # prints the run dir; default id run-MMDD-HHMMSS
 ```
-`launch` creates `.verify/runs/<id>/` as a portable install: copied (and ad-hoc codesigned, rpath `@executable_path`) binary, `libvulkan.1.dylib`, `portable.txt` (data dir = run dir), symlinks `assets` `courses` (repo) and `songs` (fixture). It starts the game once to let it write `deadsync.ini`, stops it, sets `VideoRenderer=Metal`, `WriteCurrentScreen=1`, `LogLevel=Debug`, `MasterVolume=10`, then starts it for real with `--no-update-check`. Ready = `save/current_screen.txt` exists (cap 90 s, `DS_LAUNCH_CAP`). The window appears on beast's screen. After a code change, `ds stop` + `ds clean` + `ds launch` a new id (the binary is copied at launch).
+`launch` creates `.verify/runs/<id>/` as a portable install: copied (and ad-hoc codesigned, rpath `@executable_path`) binary, `libvulkan.1.dylib`, `portable.txt` (data dir = run dir), symlinks `assets` `courses` (repo) and `songs` (fixture). It starts the game once to let it write `deadsync.ini`, stops it, sets `VideoRenderer=Metal`, `WriteCurrentScreen=1`, `LogLevel=Debug`, `MasterVolume=10`, then starts it for real with `--no-update-check`. Ready = `save/current_screen.txt` exists and says ScreenTitleMenu (the file first shows ScreenInit) (cap 90 s, `DS_LAUNCH_CAP`). `ds` finds the repo from its own path, so it can be called from any cwd. Logs: `<run>/deadsync.log` (game, Debug level) and `<run>/stdout.log`; after `ds clean` they are in `.verify/evidence/<id>/`. The window appears on beast's screen. After a code change, `ds stop` + `ds clean` + `ds launch` a new id (the binary is copied at launch).
 
 Without `assets/` next to the binary the game crashes (Metal assert) and macOS opens a "Problem Reporter" window; `ds stop` kills the one tied to our pid.
 
@@ -48,11 +48,14 @@ $DS key RUN enter=ScreenSelectProfile enter=ScreenSelectColor ...   # NAME or NA
 $DS key RUN down up f8                                              # no expectation: short settle only
 $DS send RUN 'press Enter'                                          # raw agent-socket line: press|down|up <KeyCode>, screen
 $DS wait-screen RUN ScreenSelectMusic [TIMEOUT=30]                  # exit 1 on timeout
+$DS wait-log RUN 'TIMING HIT' [TIMEOUT=30]                          # bounded wait for a deadsync.log regex (ERE)
 $DS key --hid RUN enter                                             # tp hardware path (see below)
 ```
 Names: enter esc up down left right f8 select (= Slash), or any bare winit KeyCode name (`Enter`, `ArrowDown`, `F8`, `KeyR`). Default path: the game binds `<run>/agent.sock` (env `DEADSYNC_AGENT_INPUT`, exported by `start_game`; code `crates/deadsync-input/src/agent_command.rs`, `crates/deadsync-shell/src/agent_input.rs`). It feeds the same input pipeline as the platform backend but skips the window-focus gate, so no focus and no macOS permission is needed. It does not exercise the IOHID code path. `NAME=Screen` polls (cap `DS_KEY_WAIT`, default 20 s) for that screen and returns non-zero if it never arrives. Every key is appended to `<run>/evidence/actions.log` as `time key via reply before after [expect]`.
 
 `ds key --hid` sends through the ToothPaste HID board (`tp key HEX`) and refuses unless the DeadSync window is frontmost. It only works once Drew/infra grants Input Monitoring to `.verify/app/DeadsyncVerify.app` (FACTS.md "Input: blocked"); until then it does nothing. Launch/stop/key sending live in `start_game`, `stop_game`, `send_key_code`, `sock_send` in `bin/ds`.
+
+Attract timeout: after 30 s with no input the title menu goes to ScreenInit and back to ScreenTitleMenu (`ATTRACT_TIMEOUT` in `crates/deadsync-theme-simply-love/src/screens/menu.rs`; log `Starting global fade out to screen: Init`, then `Instant navigation Init?Menu`). Any key restarts the timer. If a run idles on the title for 30 s, `ds wait-screen RUN ScreenTitleMenu` before the next key.
 
 IMPORTANT, occlusion: when another app covers the window completely the game logs `Window occlusion changed: occluded=true`, drops to background frame pacing and stops presenting; transitions can stall (an Enter on ScreenSelectColor was observed to wait) and window captures are stale frames. `ds doctor`/`ds key` warn about it; `ds shot` refuses a stale capture. ds NEVER raises or activates the window (it would steal keys from other sessions driving the HID keyboard; raising also mostly fails on macOS here), so shots are only valid while the window is uncovered, typically right after launch.
 
@@ -61,8 +64,9 @@ Feature recipes: `features/README.md` (index) then `title-menu.md`, `start-song.
 ## Evidence
 
 ```
-$DS shot RUN LABEL     # captures ONLY our pid's DeadSync window (screencapture -l <CGWindowID>, id via bin/winid.swift compiled to .verify/tools/winid) -> <run>/evidence/HHMMSS-LABEL.png; look at it
+$DS shot RUN LABEL     # [--settle] captures ONLY our pid's DeadSync window (screencapture -l <CGWindowID>, id via bin/winid.swift compiled to .verify/tools/winid) -> <run>/evidence/HHMMSS-LABEL.png; look at it
 ```
+`ds shot --settle RUN LABEL` captures repeatedly until two consecutive window captures are nearly identical (mean pixel diff of thumbnails < `DS_SETTLE_EPS`=1.0, cap `DS_SETTLE_CAP`=15 s) and fails loudly (keeping `...-UNSETTLED.png`) otherwise. Use it for static screens (SelectMusic, Evaluation); plain `ds shot` for screens that never settle (live gameplay).
 Proof standard: exercise the real key path, not `--perf-case` or setters; capture the action (`actions.log`) and the resulting state (screen name + window screenshot; full-screen captures are invalid evidence because other apps cover the game, and a shot taken while occluded is refused); verify side effects in files (`save/`, `deadsync.log` lines such as `Starting global fade out to screen: X`, scores/profile files under the run dir). If a path cannot be reached, report the attempted command and the unmet precondition; do not claim it verified another way.
 
 ## Cleanup
