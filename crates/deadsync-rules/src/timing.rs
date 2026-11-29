@@ -1341,6 +1341,30 @@ impl TimingData {
         true
     }
 
+    /// Whether the native float cursor can resume with the same BPM and
+    /// event order as a fresh lookup from the start of the song.
+    #[must_use]
+    pub fn supports_exact_song_position_cache(&self) -> bool {
+        self.supports_row_time_cache()
+            // The origin reads the BPM at beat zero before consuming events.
+            // Before the first BPM event, a resumed cursor must recover that same BPM.
+            && self.bpms.get(1).is_none_or(|point| point.beat > 0.0)
+            && self.bpms.iter().all(|point| point.bpm / 60.0 > 0.0)
+            && self.stops.iter().all(|stop| {
+                stop.beat.is_finite() && stop.duration.is_finite() && stop.duration >= 0.0
+            })
+            && self.delays.iter().all(|delay| {
+                delay.beat.is_finite() && delay.duration.is_finite() && delay.duration >= 0.0
+            })
+            && self.warps.iter().all(|warp| {
+                warp.beat.is_finite()
+                    && warp.length >= 0.0
+                    && (warp.beat + warp.length).is_finite()
+            })
+            && (-self.native_song_offset_sec - self.native_group_offset_sec).is_finite()
+            && (self.global_offset_rate * self.global_offset_sec).is_finite()
+    }
+
     #[inline]
     pub fn get_time_for_beat_ns_cached(&self, target_beat: f32, cache: &mut BeatTimeCache) -> i64 {
         self.get_time_for_beat_internal_ns_cached(target_beat, cache)

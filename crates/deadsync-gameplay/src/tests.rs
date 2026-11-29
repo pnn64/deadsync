@@ -16373,6 +16373,68 @@ mod tests {
         assert_eq!(actual.is_in_delay, expected.is_in_delay);
     }
 
+    #[test]
+    fn crossed_rows_timing_matches_native_queries_through_events_and_rewinds() {
+        let mut first = eventful_cache_timing(0.013, 1.0);
+        let mut second = eventful_cache_timing(-0.027, 1.1);
+        let mut caches = GameplayTimeToBeatCaches::new(&first, &[&first, &second]);
+        for rate in [1.0, 1.35] {
+            first.set_global_offset_seconds_with_rate(0.013, rate);
+            second.set_global_offset_seconds_with_rate(-0.027, rate);
+            let players = [&first, &second];
+            caches.reset(&first, &players);
+            assert!(caches.crossed_rows.iter().all(Option::is_some));
+            for frame in (-100_i32..2_600).chain(1_500..2_600) {
+                let seconds = song_time_ns_to_seconds(i64::from(frame) * 4_166_667);
+                let stick = [0.0, -0.125, 0.1, -0.0][(frame + 100) as usize / 211 % 4];
+                for (player, timing) in players.into_iter().enumerate() {
+                    let expected = (!timing.get_song_position(seconds).is_in_delay)
+                        .then(|| timing.get_song_position(seconds - stick));
+                    let actual = caches.crossed_rows_position(player, timing, seconds, stick);
+                    match (actual, expected) {
+                        (Some(actual), Some(expected)) => assert_beat_info_same(actual, expected),
+                        (None, None) => {}
+                        _ => panic!("rate={rate}, player={player}, time={seconds}, stick={stick}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crossed_rows_timing_uses_fresh_lookup_when_the_cursor_cannot_recover_bpm() {
+        for (segments, times) in [
+            (
+                TimingSegments {
+                    bpms: vec![(0.0, 120.0), (1.001, 180.0), (4.0, 60.0)],
+                    ..TimingSegments::default()
+                },
+                [0.49, 0.5, 0.51, 0.6, 1.0, 0.51],
+            ),
+            (
+                TimingSegments {
+                    bpms: vec![(-4.0, 60.0), (-2.0, 120.0)],
+                    stops: vec![StopSegment {
+                        beat: -6.0,
+                        duration: 0.25,
+                    }],
+                    ..TimingSegments::default()
+                },
+                [-3.5, -3.0, -2.5, -2.45, -1.5, -2.5],
+            ),
+        ] {
+            let timing = TimingData::from_segments(0.0, 0.0, &segments, &[]);
+            let mut caches = GameplayTimeToBeatCaches::new(&timing, &[&timing; MAX_PLAYERS]);
+            assert!(caches.crossed_rows[0].is_none());
+            for seconds in times {
+                assert_beat_info_same(
+                    caches.crossed_rows_position(0, &timing, seconds, 0.0).unwrap(),
+                    timing.get_song_position(seconds),
+                );
+            }
+        }
+    }
+
     fn assert_time_to_beat_cache_parity(
         cache: &mut GameplayTimeToBeatCaches,
         timing: &TimingData,
