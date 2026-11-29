@@ -230,6 +230,12 @@ pub trait NoteskinSlot: Sized {
 
     fn model_draw_at(&self, time: f32, beat: f32) -> ModelDrawState;
 
+    /// An immutable draw sample when only `texture_seconds` depends on the
+    /// clock. Cached consumers replace that field with the requested time.
+    fn fixed_model_draw(&self) -> Option<ModelDrawState> {
+        None
+    }
+
     #[inline(always)]
     fn stable_id(&self) -> u64 {
         (self as *const Self as usize as u64).max(1)

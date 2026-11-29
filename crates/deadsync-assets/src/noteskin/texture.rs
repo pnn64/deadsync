@@ -696,6 +696,23 @@ impl NoteskinSlot for SpriteSlot {
         SpriteSlot::model_draw_at(self, time, beat)
     }
 
+    fn fixed_model_draw(&self) -> Option<ModelDrawState> {
+        use deadsync_noteskin::draw::model_draw_is_fixed;
+
+        self.model.as_ref()?;
+        let fixed = model_draw_is_fixed(
+            &self.model_timeline,
+            self.model_effect,
+            self.model_auto_rot_total_frames,
+            &self.model_auto_rot_z_keys,
+        ) && self.actor_frame_programs.as_ref().is_none_or(|parents| {
+            parents
+                .iter()
+                .all(|(_, timeline, effect)| model_draw_is_fixed(timeline, *effect, 0.0, &[]))
+        });
+        fixed.then(|| self.model_draw_at(0.0, 0.0))
+    }
+
     #[inline(always)]
     fn stable_id(&self) -> u64 {
         self.stable_id

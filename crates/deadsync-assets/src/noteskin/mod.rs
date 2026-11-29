@@ -3041,6 +3041,12 @@ Bones: 0
             "expected cel tap note model to expose multiple material layers; got {}",
             model_layers.len()
         );
+        assert!(
+            model_layers.iter().all(|slot| {
+                deadsync_noteskin::NoteskinSlot::fixed_model_draw(*slot).is_some()
+            }),
+            "cel tap models can retain their pose while their textures animate"
+        );
         let textures = model_layers
             .iter()
             .map(|slot| slot.texture_key().to_string())
@@ -5573,6 +5579,7 @@ return skin
             mine.model_auto_rot_z_keys.len() >= 2,
             "cel mine should expose at least two auto-rotation keys"
         );
+        assert!(deadsync_noteskin::NoteskinSlot::fixed_model_draw(mine).is_none());
         let rot_0 = mine.model_draw_at(0.0, 0.0).rot[2];
         let rot_1 = mine.model_draw_at(1.0, 0.0).rot[2];
         let delta = (rot_1 - rot_0 + 540.0).rem_euclid(360.0) - 180.0;

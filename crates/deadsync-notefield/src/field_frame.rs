@@ -967,13 +967,13 @@ fn compose_field_contents<S, F>(
                 return None;
             }
             let note_scale = hold_note_scale;
-            let model = slot.model();
-            let base_size = note_slot_base_size(slot, model, note_scale);
+            let (base_size, is_model) = model_cache.note_layer_geometry(slot, slot_index);
+            let base_size = base_size.map(|size| size * note_scale);
             ((base_size[0] * draw.zoom[0].max(0.0)).abs() > f32::EPSILON
                 && (base_size[1] * draw.zoom[1].max(0.0)).abs() > f32::EPSILON)
-                .then_some((slot, slot_index, draw, note_scale, base_size, model))
+                .then_some((slot, slot_index, draw, note_scale, base_size, is_model))
         });
-        if let Some((head_slot, slot_index, draw, note_scale, base_size, model)) = head_slot {
+        if let Some((head_slot, slot_index, draw, note_scale, base_size, is_model)) = head_slot {
             let uv = model_cache.note_animation.note_uv(
                 head_slot,
                 hold_part_phase,
@@ -983,7 +983,7 @@ fn compose_field_contents<S, F>(
             let local_offset = [draw.pos[0] * note_scale, draw.pos[1] * note_scale];
             let local_offset_rot_sin_cos = head_slot.base_rot_sin_cos();
             let model_center =
-                model_center(model, head_center, local_offset, local_offset_rot_sin_cos);
+                model_center(is_model, head_center, local_offset, local_offset_rot_sin_cos);
             let size = [
                 base_size[0] * draw.zoom[0].max(0.0),
                 base_size[1] * draw.zoom[1].max(0.0),
@@ -1013,6 +1013,7 @@ fn compose_field_contents<S, F>(
                 NoteLayerRequest {
                     slot: head_slot,
                     slot_index,
+                    slot_pose_is_unmodified: [note_rotation_x, note_rotation_y] == [0.0; 2],
                     draw: deadsync_noteskin::ModelDrawState {
                         texture_seconds: if head_slot.actor_frame_child() {
                             draw.texture_seconds
@@ -1097,6 +1098,7 @@ fn compose_field_contents<S, F>(
                 NoteLayerRequest {
                     slot: note_slot,
                     slot_index,
+                    slot_pose_is_unmodified: [note_rotation_x, note_rotation_y] == [0.0; 2],
                     draw: deadsync_noteskin::ModelDrawState {
                         texture_seconds: if note_slot.actor_frame_child() {
                             draw.texture_seconds
@@ -1583,6 +1585,7 @@ fn compose_visible_notes<S, F>(
                         NoteLayerRequest {
                             slot: note_slot,
                             slot_index,
+                            slot_pose_is_unmodified: [note_rotation_x, note_rotation_y] == [0.0; 2],
                             draw: deadsync_noteskin::ModelDrawState {
                                 texture_seconds: if note_slot.actor_frame_child() {
                                     draw.texture_seconds
@@ -1707,8 +1710,8 @@ fn compose_flat_noteskin_layer<S, F>(
     if !draw.visible {
         return;
     }
-    let model = slot.model();
-    let base_size = note_slot_base_size(slot, model, scale);
+    let (base_size, is_model) = model_cache.note_layer_geometry(slot, slot_index);
+    let base_size = base_size.map(|size| size * scale);
     let size = [
         base_size[0] * draw.zoom[0].max(0.0),
         base_size[1] * draw.zoom[1].max(0.0),
@@ -1741,6 +1744,7 @@ fn compose_flat_noteskin_layer<S, F>(
         NoteLayerRequest {
             slot,
             slot_index,
+            slot_pose_is_unmodified: [rotation_x_deg, rotation_y_deg] == [0.0; 2],
             draw: deadsync_noteskin::ModelDrawState {
                 texture_seconds: if slot.actor_frame_child() {
                     draw.texture_seconds
@@ -1749,7 +1753,7 @@ fn compose_flat_noteskin_layer<S, F>(
                 },
                 ..draw
             },
-            model_center: model_center(model, center, local_offset, rotation_sin_cos),
+            model_center: model_center(is_model, center, local_offset, rotation_sin_cos),
             sprite_center: offset_center(center, local_offset, rotation_sin_cos),
             size,
             uv,
@@ -1795,10 +1799,10 @@ fn compose_flat_single_slot<S, F>(
     S: NoteskinSlot,
     F: Fn(&S) -> SpriteSource,
 {
-    let model = slot.model();
     let uv = model_cache.note_animation.note_uv(slot, phase, elapsed, translation);
-    let size = note_slot_base_size(slot, model, scale);
     let (draw, slot_index) = model_cache.sample_slot(slot, slot_index, elapsed, current_beat);
+    let (base_size, _) = model_cache.note_layer_geometry(slot, slot_index);
+    let size = base_size.map(|size| size * scale);
     let draw = song_lua_note_model_draw(draw, [rotation_x_deg, rotation_y_deg]);
     let rotation = -slot.sprite_def().rotation_deg as f32;
     compose_flat_note_layer(
@@ -1807,6 +1811,7 @@ fn compose_flat_single_slot<S, F>(
         NoteLayerRequest {
             slot,
             slot_index,
+            slot_pose_is_unmodified: [rotation_x_deg, rotation_y_deg] == [0.0; 2],
             draw: deadsync_noteskin::ModelDrawState {
                 texture_seconds: if slot.actor_frame_child() {
                     draw.texture_seconds
@@ -1835,29 +1840,13 @@ fn compose_flat_single_slot<S, F>(
 }
 
 #[inline(always)]
-fn note_slot_base_size<S: NoteskinSlot>(
-    slot: &S,
-    model: Option<&deadsync_noteskin::ModelMesh>,
-    scale: f32,
-) -> [f32; 2] {
-    if let Some(model) = model {
-        let size = model.size();
-        if size[0] > f32::EPSILON && size[1] > f32::EPSILON {
-            return [size[0] * scale, size[1] * scale];
-        }
-    }
-    let logical = slot.logical_size();
-    [logical[0] * scale, logical[1] * scale]
-}
-
-#[inline(always)]
 fn model_center(
-    model: Option<&deadsync_noteskin::ModelMesh>,
+    is_model: bool,
     center: [f32; 2],
     local_offset: [f32; 2],
     [sin_r, cos_r]: [f32; 2],
 ) -> [f32; 2] {
-    if model.is_none() {
+    if !is_model {
         return center;
     }
     let offset = [
