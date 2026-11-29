@@ -10,16 +10,19 @@ const ALIGNMENT: usize = if align_of::<usize>() > align_of::<f64>() {
     align_of::<f64>()
 };
 
+pub(super) type PayloadBuffers =
+    crate::memory::recycled_buffers::RecycledBuffers<u8, { ALIGNMENT + 2 * size_of::<usize>() }>;
+
 #[derive(Debug)]
 pub(super) struct Bytes(Buffer<u8>);
 impl Bytes {
-    fn new(size: usize, memory: Memory) -> Result<Self, Error> {
+    fn new(size: usize, memory: &Memory, buffers: &mut loads::BindingPool) -> Result<Self, Error> {
         let failed = Error::memory;
         // Keep even a zero-sized payload address inside its own allocation,
         // so it cannot coincide with the next allocation's first address.
         let total = size.checked_add(ALIGNMENT).ok_or_else(failed)?;
-        let mut bytes = Buffer::new_in(memory);
-        bytes.try_reserve_exact(total).map_err(|_| failed())?;
+        let mut bytes = buffers.take_userdata(total, memory)?;
+        // A reused payload starts zeroed just like a new allocation.
         bytes.resize(total, 0);
         Ok(Self(bytes))
     }
@@ -34,6 +37,9 @@ impl Bytes {
     }
     pub(super) fn storage_bytes(&self) -> usize {
         self.0.capacity()
+    }
+    pub(super) fn recycle(&mut self, buffers: &mut loads::BindingPool) {
+        buffers.recycle_userdata(&mut self.0);
     }
 }
 impl AsRef<[u8]> for Bytes {
@@ -297,8 +303,12 @@ impl Vm {
             ));
         }
         self.reserve_finalizer_storage()?;
-        let bytes =
-            Bytes::new(size, self.userdata.memory().clone()).map_err(|_| self.memory_failure())?;
+        let bytes = Bytes::new(
+            size,
+            self.userdata.memory(),
+            &mut self.compile_spare.bindings,
+        )
+        .map_err(|_| self.memory_failure())?;
         let order = self
             .userdata_order
             .checked_add(1)

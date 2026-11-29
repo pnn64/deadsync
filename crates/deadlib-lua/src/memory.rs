@@ -17,6 +17,7 @@ use std::{
 mod buffer;
 pub(crate) mod capture_pool;
 mod hash_slots;
+pub(crate) mod recycled_buffers;
 pub(crate) use buffer::Buffer;
 pub(crate) use hash_slots::HashSlots;
 pub(crate) mod bytes;
