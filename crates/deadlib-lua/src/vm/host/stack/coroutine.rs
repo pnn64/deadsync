@@ -212,7 +212,11 @@ impl NativeStack<'_, '_> {
         }
         let source = self.base + self.top() - count;
         self.call.vm.frames[self.frame].pc = threads::HOST_YIELDED;
-        self.call.vm.transition = Some(threads::Transition::Yield { source, count });
+        self.call.vm.transition = Some(threads::Transition::Yield {
+            source,
+            count,
+            native_level: None,
+        });
         self.call.output = source;
         self.call.results = count;
         self.finished = true;

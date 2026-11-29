@@ -114,7 +114,7 @@ impl Vm {
         Ok(true)
     }
     pub(in crate::vm) fn suspend_native_body(&mut self, index: usize) -> bool {
-        let Some(threads::Transition::Yield { source, count }) = self.transition else {
+        let Some(threads::Transition::Yield { source, count, .. }) = self.transition else {
             return false;
         };
         let Some(body) = self

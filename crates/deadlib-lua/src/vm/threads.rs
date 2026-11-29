@@ -134,8 +134,15 @@ impl NativeClosure {
 #[derive(Debug)]
 pub(super) enum Transition {
     Resume(ThreadId),
-    Yield { source: usize, count: usize },
-    HookYield { base: usize, top: usize },
+    Yield {
+        source: usize,
+        count: usize,
+        native_level: Option<u16>,
+    },
+    HookYield {
+        base: usize,
+        top: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -555,11 +562,15 @@ impl Vm {
                     return Ok(Some(self.top));
                 }
             }
-            Some(Transition::Yield { source, count }) => {
-                return self.yield_thread(source..source + count, line);
+            Some(Transition::Yield {
+                source,
+                count,
+                native_level,
+            }) => {
+                return self.yield_thread(source..source + count, native_level, line);
             }
             Some(Transition::HookYield { base, top }) => {
-                return self.yield_thread(base..top, line);
+                return self.yield_thread(base..top, None, line);
             }
         }
         Ok(None)
@@ -567,6 +578,7 @@ impl Vm {
     fn yield_thread(
         &mut self,
         range: std::ops::Range<usize>,
+        native_level: Option<u16>,
         line: &mut u32,
     ) -> Result<Option<usize>, Error> {
         if let Some(scope) = self
@@ -584,7 +596,7 @@ impl Vm {
             return Ok(Some(0));
         }
         Ok(self
-            .finish_thread_range(range, false, true, line)?
+            .finish_thread_range(range, false, true, native_level, line)?
             .then_some(0))
     }
     pub(super) fn finish_thread(
@@ -595,13 +607,14 @@ impl Vm {
         suspended: bool,
         line: &mut u32,
     ) -> Result<bool, Error> {
-        self.finish_thread_range(source..source + count, failed, suspended, line)
+        self.finish_thread_range(source..source + count, failed, suspended, None, line)
     }
     fn finish_thread_range(
         &mut self,
         values: std::ops::Range<usize>,
         failed: bool,
         suspended: bool,
+        native_level: Option<u16>,
         line: &mut u32,
     ) -> Result<bool, Error> {
         let source = values.start;
@@ -609,13 +622,16 @@ impl Vm {
         let count = if inverted { 1 } else { values.len() };
         let prefix = self.reserve_thread_return(count)?;
         let id = self.thread;
-        let host = self.frames.last().is_some_and(
-            |f| matches!(f.function, FrameKind::Native(id) if self.host_callback(id).is_some()),
-        );
-        let level = self
-            .native_calls_for(id, self.frames.len())
-            .wrapping_sub(u16::from(host))
-            .wrapping_sub(1);
+        let current_level = || {
+            let host = self.frames.last().is_some_and(
+                |f| matches!(f.function, FrameKind::Native(id) if self.host_callback(id).is_some()),
+            );
+            self.native_calls_for(id, self.frames.len())
+                .wrapping_sub(u16::from(host))
+                .wrapping_sub(1)
+        };
+        debug_assert!(native_level.is_none_or(|level| level == current_level()));
+        let level = native_level.unwrap_or_else(current_level);
         self.threads[slot_index(id.0)].native_level = level;
         let parent = self.threads[slot_index(id.0)]
             .resumer
@@ -1118,19 +1134,27 @@ impl Vm {
         let owner = self.frames.len() - 1;
         if id == CO_YIELD {
             if frame.pc() == 0 {
-                if self.thread == self.main
-                    || (frame.barriers > 1 && !self.api_yield_allowed(frame.barriers))
-                    || self.thread_call_level(self.thread)
-                        > self.threads[slot_index(self.thread.0)].native_base_calls
-                {
+                let level = (self.thread != self.main
+                    && (frame.barriers <= 1 || self.api_yield_allowed(frame.barriers)))
+                .then(|| self.thread_call_level(self.thread));
+                let Some(level) = level.filter(|&level| {
+                    level <= self.threads[slot_index(self.thread.0)].native_base_calls
+                }) else {
                     let message = "attempt to yield across metamethod/C-call boundary";
                     let value = self.try_intern(message.as_bytes())?;
                     return Err(Error::raised_static(value, message));
-                }
+                };
+                // Plain yield contributes no native boundary in either phase.
+                // A host-attached body can change the depth as it suspends.
+                let native_level = self
+                    .native_bodies
+                    .is_empty()
+                    .then_some(level.wrapping_sub(1));
                 self.frames[owner].pc = 1;
                 self.transition = Some(Transition::Yield {
                     source: frame.vararg_start,
                     count: frame.argc(),
+                    native_level,
                 });
                 return Ok(None);
             }
