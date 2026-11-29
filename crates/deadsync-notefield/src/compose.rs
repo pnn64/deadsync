@@ -12,7 +12,7 @@ use deadsync_core::{input::MAX_COLS, song_time::song_time_ns_invalid};
 use deadsync_gameplay::{
     AccelEffects, AppearanceEffects, ChartNoteIndex, GameplayProfileData, GameplayRuntimeState,
     NotefieldPlayerOptions, PerspectiveEffects, ScrollEffects, SongLuaColumnOffsetWindowRuntime,
-    SongLuaNoteHideWindows, VisibilityEffects, VisualEffects,
+    SongLuaNoteHideWindows, SongLuaPositionSpline, VisibilityEffects, VisualEffects,
     draw_distance_after_targets, draw_distance_before_targets, song_lua_column_transforms,
     spacing_multiplier_for_percent,
 };
@@ -539,15 +539,15 @@ impl NoteDrawRange {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct CompiledSplineBlend<'a> {
-    other: deadsync_gameplay::SongLuaPositionSpline<'a>,
+struct CompiledSplineBlend<'a> {
+    other: SongLuaPositionSpline<'a>,
     fraction: f32,
 }
 
 impl CompiledSplineBlend<'_> {
     fn sample(
         self,
-        spline: deadsync_gameplay::SongLuaPositionSpline<'_>,
+        spline: SongLuaPositionSpline<'_>,
         current_beat: f32,
         note_beat: f32,
     ) -> ([f32; 3], [f32; 3]) {
@@ -566,7 +566,7 @@ impl CompiledSplineBlend<'_> {
 
     fn receptor(
         self,
-        spline: deadsync_gameplay::SongLuaPositionSpline<'_>,
+        spline: SongLuaPositionSpline<'_>,
         current_beat: f32,
     ) -> [f32; 3] {
         let a = spline.receptor(current_beat);
@@ -582,6 +582,38 @@ pub(crate) fn split_spline_zoom(zoom: [f32; 3]) -> (f32, [f32; 3]) {
         (zoom[0], [1.0; 3])
     } else {
         (1.0, zoom)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PreparedColumnSplines<'a> {
+    pub(crate) position: SongLuaPositionSpline<'a>,
+    pub(crate) rotation: SongLuaPositionSpline<'a>,
+    pub(crate) zoom: SongLuaPositionSpline<'a>,
+    position_blend: Option<CompiledSplineBlend<'a>>,
+    zoom_blend: Option<CompiledSplineBlend<'a>>,
+    pub(crate) receptor: [f32; 3],
+}
+
+impl PreparedColumnSplines<'_> {
+    #[inline]
+    pub(crate) fn has_position(&self) -> bool {
+        self.position.enabled || self.position_blend.is_some()
+    }
+
+    pub(crate) fn apply_rotation(
+        &self,
+        current_beat: f32,
+        beat: Option<f32>,
+        base: [f32; 3],
+    ) -> [f32; 3] {
+        let rotation = match beat {
+            Some(beat) => self.rotation.sample(current_beat, beat).0,
+            None => self.rotation.receptor(current_beat),
+        };
+        std::array::from_fn(|axis| {
+            rotation[axis].to_degrees() + if self.rotation.absolute { 0.0 } else { base[axis] }
+        })
     }
 }
 
@@ -601,13 +633,9 @@ pub struct PreparedNotefield<'a, S> {
     pub receptor_alphas: [f32; MAX_COLS],
     pub blind_active: bool,
     pub column_x_offsets: [f32; MAX_COLS],
-    pub column_position_splines: [deadsync_gameplay::SongLuaPositionSpline<'a>; MAX_COLS],
-    pub(crate) column_rotation_splines: [deadsync_gameplay::SongLuaPositionSpline<'a>; MAX_COLS],
-    pub column_zoom_splines: [deadsync_gameplay::SongLuaPositionSpline<'a>; MAX_COLS],
-    pub(crate) column_position_blends: [Option<CompiledSplineBlend<'a>>; MAX_COLS],
-    pub(crate) column_zoom_blends: [Option<CompiledSplineBlend<'a>>; MAX_COLS],
-    // Resolved once for each lane by prepare_notefield, valid for this frame.
-    pub(crate) column_spline_receptors: [[f32; 3]; MAX_COLS],
+    // Plain fields skip initialization of the inline storage. Fields with
+    // authored column state can still prepare and sample it without allocating.
+    pub(crate) splines: Option<[PreparedColumnSplines<'a>; MAX_COLS]>,
     pub spline_origin_y: f32,
     pub column_zooms: [f32; MAX_COLS],
     pub column_rotations_deg: [f32; MAX_COLS],
@@ -615,36 +643,37 @@ pub struct PreparedNotefield<'a, S> {
 }
 
 impl<S> PreparedNotefield<'_, S> {
+    #[inline]
+    pub(crate) fn column_splines(&self, col: usize) -> Option<&PreparedColumnSplines<'_>> {
+        self.splines.as_ref().map(|columns| &columns[col])
+    }
+
+    #[cfg(test)]
     pub(crate) fn spline_sample(&self, col: usize, beat: f32) -> ([f32; 3], [f32; 3]) {
-        let spline = self.column_position_splines[col];
+        self.column_splines(col)
+            .map_or(([0.0; 3], [0.0; 3]), |splines| self.sample_position(splines, beat))
+    }
+
+    fn sample_position(
+        &self,
+        splines: &PreparedColumnSplines<'_>,
+        beat: f32,
+    ) -> ([f32; 3], [f32; 3]) {
+        let spline = splines.position;
         // SetPoint writes move the receptor immediately. Interpolating its
         // pinned point can invent a sweep across the field during a teleport.
         // Held heads and the first body row must retain that same anchor.
         if beat == self.current_beat {
             return spline.sample(self.current_beat, beat);
         }
-        self.column_position_blends[col].map_or_else(
+        splines.position_blend.map_or_else(
             || spline.sample(self.current_beat, beat),
             |blend| blend.sample(spline, self.current_beat, beat),
         )
     }
 
     pub(crate) fn spline_position(&self, col: usize, beat: f32, base: [f32; 3]) -> [f32; 3] {
-        let spline = self.column_position_splines[col];
-        if !spline.enabled && self.column_position_blends[col].is_none() {
-            return base;
-        }
-        if spline.enabled && spline.absolute {
-            let position = self.spline_sample(col, beat).0;
-            [
-                self.field.playfield_center_x + position[0] * self.field_zoom,
-                self.spline_origin_y + position[1] * self.field_zoom,
-                position[2] * self.field_zoom,
-            ]
-        } else {
-            let offset = self.spline_offsets(col, beat).0;
-            std::array::from_fn(|axis| base[axis] + offset[axis])
-        }
+        self.spline_path(col, beat, base).0
     }
 
     /// Resolve hold position and direction from a single spline evaluation.
@@ -654,12 +683,11 @@ impl<S> PreparedNotefield<'_, S> {
         beat: f32,
         base: [f32; 3],
     ) -> ([f32; 3], [f32; 3]) {
-        let spline = self.column_position_splines[col];
-        if !spline.enabled && self.column_position_blends[col].is_none() {
+        let Some(splines) = self.column_splines(col).filter(|lane| lane.has_position()) else {
             return (base, [0.0; 3]);
-        }
-        if spline.enabled && spline.absolute {
-            let (position, derivative) = self.spline_sample(col, beat);
+        };
+        if splines.position.enabled && splines.position.absolute {
+            let (position, derivative) = self.sample_position(splines, beat);
             (
                 [
                     self.field.playfield_center_x + position[0] * self.field_zoom,
@@ -669,7 +697,7 @@ impl<S> PreparedNotefield<'_, S> {
                 derivative,
             )
         } else {
-            let (offset, derivative) = self.spline_offsets(col, beat);
+            let (offset, derivative) = self.sample_offsets(splines, beat);
             (
                 std::array::from_fn(|axis| base[axis] + offset[axis]),
                 derivative,
@@ -682,25 +710,24 @@ impl<S> PreparedNotefield<'_, S> {
     }
 
     pub(crate) fn spline_zoom_xyz(&self, col: usize, beat: f32, base: f32) -> [f32; 3] {
-        let spline = self.column_zoom_splines[col];
-        if spline.enabled {
-            let zoom = if let Some(blend) = self.column_zoom_blends[col] {
-                blend.sample(spline, self.current_beat, beat).0
-            } else {
-                spline.sample(self.current_beat, beat).0
-            };
-            zoom.map(|axis| axis + if spline.absolute { 0.0 } else { base })
+        let Some(splines) = self.column_splines(col).filter(|lane| lane.zoom.enabled) else {
+            return [base; 3];
+        };
+        let spline = splines.zoom;
+        let zoom = if let Some(blend) = splines.zoom_blend {
+            blend.sample(spline, self.current_beat, beat).0
         } else {
-            [base; 3]
-        }
+            spline.sample(self.current_beat, beat).0
+        };
+        zoom.map(|axis| axis + if spline.absolute { 0.0 } else { base })
     }
 
     pub(crate) fn spline_receptor_zoom_xyz(&self, col: usize, base: f32) -> [f32; 3] {
-        let spline = self.column_zoom_splines[col];
-        if !spline.enabled {
+        let Some(splines) = self.column_splines(col).filter(|lane| lane.zoom.enabled) else {
             return [base; 3];
-        }
-        let zoom = if let Some(blend) = self.column_zoom_blends[col] {
+        };
+        let spline = splines.zoom;
+        let zoom = if let Some(blend) = splines.zoom_blend {
             blend.receptor(spline, self.current_beat)
         } else {
             spline.receptor(self.current_beat)
@@ -709,28 +736,26 @@ impl<S> PreparedNotefield<'_, S> {
     }
 
     pub(crate) fn spline_rotation(&self, col: usize, beat: Option<f32>, base: [f32; 3]) -> [f32; 3] {
-        let spline = self.column_rotation_splines[col];
-        if !spline.enabled {
-            return base;
-        }
-        let rotation = match beat {
-            Some(beat) => spline.sample(self.current_beat, beat).0,
-            None => spline.receptor(self.current_beat),
-        };
-        std::array::from_fn(|axis| {
-            rotation[axis].to_degrees() + if spline.absolute { 0.0 } else { base[axis] }
-        })
+        self.column_splines(col)
+            .filter(|lane| lane.rotation.enabled)
+            .map_or(base, |lane| lane.apply_rotation(self.current_beat, beat, base))
     }
 
     pub(crate) fn spline_offsets(&self, col: usize, beat: f32) -> ([f32; 3], [f32; 3]) {
-        if !self.column_position_splines[col].enabled && self.column_position_blends[col].is_none() {
-            return ([0.0; 3], [0.0; 3]);
-        }
-        let (position, derivative) = self.spline_sample(col, beat);
-        let receptor = self.column_spline_receptors[col];
+        self.column_splines(col)
+            .filter(|lane| lane.has_position())
+            .map_or(([0.0; 3], [0.0; 3]), |splines| self.sample_offsets(splines, beat))
+    }
+
+    fn sample_offsets(
+        &self,
+        splines: &PreparedColumnSplines<'_>,
+        beat: f32,
+    ) -> ([f32; 3], [f32; 3]) {
+        let (position, derivative) = self.sample_position(splines, beat);
         (
             std::array::from_fn(|axis| {
-                (position[axis] - if axis < 2 { receptor[axis] } else { 0.0 }) * self.field_zoom
+                (position[axis] - if axis < 2 { splines.receptor[axis] } else { 0.0 }) * self.field_zoom
             }),
             derivative,
         )
@@ -773,6 +798,100 @@ pub(crate) fn prepare_notefield_cached<'a, S>(
         .scroll_speed
         .unwrap_or(request.geometry.scroll_speed);
     let current_time_s = song_time_ns_to_seconds(request.chart.visible_music_time_ns);
+    let ([column_x_offsets, column_y_offsets, column_zooms, column_rotations_deg], splines) =
+        if request.song_lua.column_offsets.is_empty() && request.song_lua.column_splines.is_empty() {
+            ([[0.0; MAX_COLS], [0.0; MAX_COLS], [1.0; MAX_COLS], [0.0; MAX_COLS]], None)
+        } else {
+            let (transforms, splines) =
+                prepare_column_splines(request, frame_plan.num_cols, current_time_s, field_zoom);
+            (transforms, Some(splines))
+        };
+    let mut field = prepare_field(
+        request,
+        frame_plan,
+        field_zoom,
+        column_y_offsets,
+        field_cache,
+    );
+    // Player::Load positions NoteField at the midpoint of the two native
+    // receptor metrics. Absolute spline coordinates retain that local origin.
+    let spline_origin_y = f32::midpoint(field.receptor_y_normal, field.receptor_y_reverse);
+    if let Some(columns) = splines.as_ref() {
+        for (col, splines) in columns.iter().enumerate().take(frame_plan.num_cols) {
+            if splines.position.enabled && splines.position.absolute {
+                field.column_receptor_ys[col] = spline_origin_y + splines.receptor[1] * field_zoom;
+            }
+        }
+    }
+    let mini = effective_mini_value(
+        request.visual.mini_percent,
+        request.settings.fallback_mini_percent,
+        request.visual.visual.big,
+    );
+    let effect_height = field_effect_height(
+        request.geometry.screen_height,
+        request.visual.perspective.tilt,
+    );
+    let draw_range = NoteDrawRange::new(request.geometry, request.visual, mini, field_zoom);
+    let arrow_effect_time_s = mod_timer_time(
+        request.visual.visual,
+        request.arrow_effect_time_s,
+        request.visual.current_display_beat,
+        request.music_time_s,
+    );
+    let tipsy_time_s = request.arrow_tipsy_time_s.map_or(arrow_effect_time_s, |time| {
+        mod_timer_time(
+            request.visual.visual,
+            time,
+            request.visual.current_display_beat,
+            request.music_time_s,
+        )
+    });
+    let notes = prepare_notes(
+        request,
+        frame_plan,
+        field_zoom,
+        scroll_speed,
+        effect_height,
+        draw_range,
+        arrow_effect_time_s,
+        tipsy_time_s,
+        column_cache,
+    )?;
+    Some(PreparedNotefield {
+        frame_plan,
+        field,
+        field_zoom,
+        scroll_speed,
+        current_time_s,
+        arrow_effect_time_s,
+        tipsy_time_s,
+        current_beat: request.chart.visible_beat,
+        is_in_delay: request.chart.is_in_delay,
+        mini,
+        draw_range,
+        // ITGmania adds global and column Dark before clamping receptor opacity.
+        receptor_alphas: request
+            .visual
+            .visibility
+            .dark_cols
+            .map(|dark| (1.0 - request.visual.visibility.dark - dark).clamp(0.0, 1.0)),
+        blind_active: request.visual.visibility.blind > f32::EPSILON,
+        column_x_offsets,
+        splines,
+        spline_origin_y,
+        column_zooms,
+        column_rotations_deg,
+        notes,
+    })
+}
+
+fn prepare_column_splines<'a, S>(
+    request: &NotefieldComposeRequest<'a, S>,
+    num_cols: usize,
+    current_time_s: f32,
+    field_zoom: f32,
+) -> ([[f32; MAX_COLS]; 4], [PreparedColumnSplines<'a>; MAX_COLS]) {
     let (
         [
             mut column_x_offsets,
@@ -780,37 +899,38 @@ pub(crate) fn prepare_notefield_cached<'a, S>(
             mut column_zooms,
             mut column_rotations_deg,
         ],
-        mut column_position_splines,
+        legacy_splines,
     ) = song_lua_column_transforms(
         request.song_lua.column_offsets,
-        frame_plan.num_cols,
+        num_cols,
         current_time_s,
     );
-    let mut column_zoom_splines = [deadsync_gameplay::SongLuaPositionSpline::default(); MAX_COLS];
-    let mut column_rotation_splines = [deadsync_gameplay::SongLuaPositionSpline::default(); MAX_COLS];
-    let mut column_position_blends = [None; MAX_COLS];
-    let mut column_zoom_blends = [None; MAX_COLS];
+    let mut columns = legacy_splines.map(|position| PreparedColumnSplines {
+        position,
+        ..PreparedColumnSplines::default()
+    });
     for track in request.song_lua.column_splines {
-        if track.column >= frame_plan.num_cols {
+        if track.column >= num_cols {
             continue;
         }
+        let column = &mut columns[track.column];
         let index = track
             .frames
             .partition_point(|frame| frame.second + track.time_offset <= current_time_s + 1e-5);
         if let Some(frame) = index.checked_sub(1).map(|index| &track.frames[index]) {
             if let Some(position) = &frame.position {
-                column_position_splines[track.column] = position.view();
+                column.position = position.view();
                 column_x_offsets[track.column] = 0.0;
                 column_y_offsets[track.column] = 0.0;
             }
             if let Some(rotation) = &frame.rotation {
-                column_rotation_splines[track.column] = rotation.view();
+                column.rotation = rotation.view();
                 column_rotations_deg[track.column] = 0.0;
             }
             if frame.zoom.is_some() {
                 column_zooms[track.column] = 1.0;
             }
-            column_zoom_splines[track.column] = frame
+            column.zoom = frame
                 .zoom
                 .as_ref()
                 .map_or_else(Default::default, |zoom| zoom.view());
@@ -873,16 +993,8 @@ pub(crate) fn prepare_notefield_cached<'a, S>(
                         (next, elapsed / span)
                     };
                     for (spline, other_spline, blend) in [
-                        (
-                            &frame.position,
-                            &other.position,
-                            &mut column_position_blends[track.column],
-                        ),
-                        (
-                            &frame.zoom,
-                            &other.zoom,
-                            &mut column_zoom_blends[track.column],
-                        ),
+                        (&frame.position, &other.position, &mut column.position_blend),
+                        (&frame.zoom, &other.zoom, &mut column.zoom_blend),
                     ] {
                         if let (Some(spline), Some(other_spline)) = (spline, other_spline)
                             && spline.absolute && other_spline.absolute
@@ -902,105 +1014,22 @@ pub(crate) fn prepare_notefield_cached<'a, S>(
             }
         }
     }
-    let mut column_spline_receptors = [[0.0; 3]; MAX_COLS];
-    for col in 0..frame_plan.num_cols {
-        let spline = column_position_splines[col];
+    for (col, splines) in columns.iter_mut().enumerate().take(num_cols) {
+        let spline = splines.position;
         if !spline.enabled {
             continue;
         }
         let receptor = spline.receptor(request.chart.visible_beat);
-        column_spline_receptors[col] = receptor;
-        if !column_position_splines[col].absolute {
+        splines.receptor = receptor;
+        if !spline.absolute {
             column_x_offsets[col] += receptor[0] * field_zoom;
             column_y_offsets[col] += receptor[1];
         }
     }
-    let mut field = prepare_field(
-        request,
-        frame_plan,
-        field_zoom,
-        column_y_offsets,
-        field_cache,
-    );
-    // Player::Load positions NoteField at the midpoint of the two native
-    // receptor metrics. Absolute spline coordinates retain that local origin.
-    let spline_origin_y = f32::midpoint(field.receptor_y_normal, field.receptor_y_reverse);
-    for (col, spline) in column_position_splines
-        .iter()
-        .enumerate()
-        .take(frame_plan.num_cols)
-    {
-        if spline.enabled && spline.absolute {
-            field.column_receptor_ys[col] =
-                spline_origin_y + column_spline_receptors[col][1] * field_zoom;
-        }
-    }
-    let mini = effective_mini_value(
-        request.visual.mini_percent,
-        request.settings.fallback_mini_percent,
-        request.visual.visual.big,
-    );
-    let effect_height = field_effect_height(
-        request.geometry.screen_height,
-        request.visual.perspective.tilt,
-    );
-    let draw_range = NoteDrawRange::new(request.geometry, request.visual, mini, field_zoom);
-    let arrow_effect_time_s = mod_timer_time(
-        request.visual.visual,
-        request.arrow_effect_time_s,
-        request.visual.current_display_beat,
-        request.music_time_s,
-    );
-    let tipsy_time_s = request.arrow_tipsy_time_s.map_or(arrow_effect_time_s, |time| {
-        mod_timer_time(
-            request.visual.visual,
-            time,
-            request.visual.current_display_beat,
-            request.music_time_s,
-        )
-    });
-    let notes = prepare_notes(
-        request,
-        frame_plan,
-        field_zoom,
-        scroll_speed,
-        effect_height,
-        draw_range,
-        arrow_effect_time_s,
-        tipsy_time_s,
-        column_cache,
-    )?;
-    Some(PreparedNotefield {
-        frame_plan,
-        field,
-        field_zoom,
-        scroll_speed,
-        current_time_s,
-        arrow_effect_time_s,
-        tipsy_time_s,
-        current_beat: request.chart.visible_beat,
-        is_in_delay: request.chart.is_in_delay,
-        mini,
-        draw_range,
-        // ITGmania adds global and column Dark before clamping receptor opacity.
-        receptor_alphas: request
-            .visual
-            .visibility
-            .dark_cols
-            .map(|dark| (1.0 - request.visual.visibility.dark - dark).clamp(0.0, 1.0)),
-        blind_active: request.visual.visibility.blind > f32::EPSILON,
-        column_x_offsets,
-        column_position_splines,
-        column_rotation_splines,
-        column_zoom_splines,
-        column_position_blends,
-        column_zoom_blends,
-        column_spline_receptors,
-        spline_origin_y,
-        column_zooms,
-        column_rotations_deg,
-        notes,
-    })
+    (
+        [column_x_offsets, column_y_offsets, column_zooms, column_rotations_deg],
+        columns,
+    )
 }
 
 // ArrowEffects::GetTime uses global GAMESTATE clocks, adds the offset first,

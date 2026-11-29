@@ -327,7 +327,6 @@ fn compose_field_contents<S, F>(
     let layer_plan = model_cache.note_layer_plan(ns);
     let target_arrow_px = note_inputs.target_arrow_px;
     let column_x_offsets = prepared.column_x_offsets;
-    let position_splines = &prepared.column_position_splines;
     let column_zooms = prepared.column_zooms;
     let column_rotations_deg = prepared.column_rotations_deg;
     let scale_mine_slot = |slot: &S| -> [f32; 2] {
@@ -724,12 +723,12 @@ fn compose_field_contents<S, F>(
         let head_layers = hold_plan.head_layers;
         let head_slot = hold_plan.head_slot;
 
-        let position_spline = &position_splines[local_col];
-        let rotation_spline = &prepared.column_rotation_splines[local_col];
-        let zoom_spline_enabled = prepared.column_zoom_splines[local_col].enabled;
-        let has_body_spline = position_spline.enabled
-            || prepared.column_position_blends[local_col].is_some()
-            || rotation_spline.enabled
+        let splines = prepared.column_splines(local_col);
+        let position_spline = splines.filter(|lane| lane.position.enabled).map(|lane| &lane.position);
+        let rotation_spline = splines.filter(|lane| lane.rotation.enabled).map(|lane| &lane.rotation);
+        let zoom_spline_enabled = splines.is_some_and(|lane| lane.zoom.enabled);
+        let has_body_spline = splines.is_some_and(|lane| lane.has_position())
+            || rotation_spline.is_some()
             || zoom_spline_enabled;
         let note_hides = request
             .song_lua
@@ -802,15 +801,15 @@ fn compose_field_contents<S, F>(
                 world_z,
                 position_offset: offset,
                 spline_derivative: derivative,
-                rotation_y_deg: rotation_spline.enabled.then(|| {
+                rotation_y_deg: rotation_spline.map(|rotation_spline| {
                     // Native strips twist by the sampled Y rotation about the path tangent.
                     let angle = rotation_spline.sample(current_beat, beat).0[1].to_degrees();
                     let arrow = transform_cache.confusion_rotation_y_deg
                         + visual_note_rotation_y(adjusted_travel, visual.twirl);
                     if rotation_spline.absolute { -angle } else { arrow - angle }
                 }),
-                spline_absolute: position_spline.absolute,
-                spline_step: if position_spline.enabled {
+                spline_absolute: position_spline.is_some_and(|spline| spline.absolute),
+                spline_step: if position_spline.is_some() {
                     field_zoom
                 } else {
                     0.0
@@ -821,12 +820,13 @@ fn compose_field_contents<S, F>(
         };
         // Native normalization of an identical-point Offset spline produces
         // no finite hold strip. Keep the head, and omit its body/caps.
-        let degenerate_position_spline = position_spline.enabled
-            && if position_spline.coefficients.is_empty() {
-                position_spline.points[0] == position_spline.points[1]
+        let degenerate_position_spline = position_spline.is_some_and(|spline| {
+            if spline.coefficients.is_empty() {
+                spline.points[0] == spline.points[1]
             } else {
-                position_spline.constant
-            };
+                spline.constant
+            }
+        });
         if !degenerate_position_spline {
             compose_hold_body_caps(
                 flat_draws,
@@ -1223,8 +1223,11 @@ fn compose_visible_notes<S, F>(
         let direction = prepared.field.column_dirs[local_col];
         let receptor_y = prepared.field.column_receptor_ys[local_col];
         let lane_offset = lane_offsets[local_col];
-        let has_position_spline = prepared.column_position_splines[local_col].enabled
-            || prepared.column_position_blends[local_col].is_some();
+        let splines = prepared.column_splines(local_col);
+        let has_position_spline = splines.is_some_and(|lane| lane.has_position());
+        let absolute_position = splines.is_some_and(|lane| lane.position.absolute);
+        let zoom_spline_enabled = splines.is_some_and(|lane| lane.zoom.enabled);
+        let rotation_spline = splines.filter(|lane| lane.rotation.enabled);
         let transform_cache = lane_transform_caches[local_col];
         let move_z = move_col_extra(&visual.move_z_cols, local_col);
         let static_world_z = transform_cache.depth_is_static().then(|| {
@@ -1244,13 +1247,14 @@ fn compose_visible_notes<S, F>(
             });
         let static_zoom = transform_cache
             .static_zoom()
-            .filter(|_| !prepared.column_zoom_splines[local_col].enabled)
+            .filter(|_| !zoom_spline_enabled)
             .map(|zoom| {
                 crate::compose::split_spline_zoom([prepared.column_zooms[local_col] * zoom; 3])
             });
-        let lane_hides = request.song_lua.note_hides.filter(|hides| {
-            !prepared.column_zoom_splines[local_col].enabled && hides.has_column_hides(local_col)
-        });
+        let lane_hides = request
+            .song_lua
+            .note_hides
+            .filter(|hides| !zoom_spline_enabled && hides.has_column_hides(local_col));
         for_each_lane_index(
             request.chart.lane_note_rows(col),
             visible_note_bounds[local_col],
@@ -1349,7 +1353,7 @@ fn compose_visible_notes<S, F>(
                         transform_cache,
                     )
                 }) + spline_offset[2];
-                if prepared.column_position_splines[local_col].absolute {
+                if absolute_position {
                     [column_center_x, y_pos, world_z] = prepared.spline_position(
                         local_col,
                         note.beat,
@@ -1375,18 +1379,18 @@ fn compose_visible_notes<S, F>(
                     let scale = field_zoom * effect_zoom * request.settings.mine_size_scale;
                     [size[0] * scale, size[1] * scale]
                 };
-                let [note_rotation_x, note_rotation_y, note_rotation_z] = prepared.spline_rotation(
-                    local_col,
-                    Some(note.beat),
-                    [
-                        transform_cache.confusion_rotation_x_deg
-                            + visual_note_rotation_x(adjusted_travel, visual.roll),
-                        transform_cache.confusion_rotation_y_deg
-                            + visual_note_rotation_y(adjusted_travel, visual.twirl),
-                        prepared.column_rotations_deg[local_col]
-                            + calc_note_rotation_z(note.beat, transform_cache),
-                    ],
-                );
+                let rotation = [
+                    transform_cache.confusion_rotation_x_deg
+                        + visual_note_rotation_x(adjusted_travel, visual.roll),
+                    transform_cache.confusion_rotation_y_deg
+                        + visual_note_rotation_y(adjusted_travel, visual.twirl),
+                    prepared.column_rotations_deg[local_col]
+                        + calc_note_rotation_z(note.beat, transform_cache),
+                ];
+                let [note_rotation_x, note_rotation_y, note_rotation_z] =
+                    rotation_spline.map_or(rotation, |lane| {
+                        lane.apply_rotation(current_beat, Some(note.beat), rotation)
+                    });
                 let flat_tap_face_rotation_y = note_rotation_y;
 
                 if matches!(note.note_type, NoteType::Mine) {
