@@ -201,7 +201,7 @@ impl Preamble {
         &self,
         base: &ProgramData,
         ast: &Ast,
-        folded: &[Option<f64>],
+        folded: &[f64],
         mut excluded: Vec<u64>,
     ) -> Option<((usize, usize), Box<[u64]>)> {
         // Lua can continue an expression after a newline. The grammar must
@@ -238,10 +238,7 @@ impl Preamble {
         )
         .ok()?;
         excluded.extend(folded.iter().enumerate().filter_map(|(index, value)| {
-            (index != *literal)
-                .then_some(*value)
-                .flatten()
-                .map(f64::to_bits)
+            (index != *literal && !value.is_nan()).then(|| value.to_bits())
         }));
         excluded.extend(ast.constant_operands.iter().filter_map(
             |(index, operand)| match operand {
@@ -335,7 +332,7 @@ impl Templates {
         candidate: Candidate,
         program: &Program,
         ast: &Ast,
-        folded: &[Option<f64>],
+        folded: &[f64],
     ) {
         if locale != crate::locale::revision() {
             return;

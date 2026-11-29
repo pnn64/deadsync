@@ -14,21 +14,28 @@ impl<'a> Compiler<'a> {
     }
 
     fn emits_immediately(&self, id: ExprId) -> bool {
-        Self::leaf(&self.ast.exprs[id].0) || self.folded[id].is_some()
+        Self::leaf(&self.ast.exprs[id].0) || self.folded.get(id).is_some()
     }
 
     pub(super) fn expr(&mut self, id: ExprId, dst: u8) -> Result<(), Error> {
         let saved = self.function.next;
         let (expr, span) = &self.ast.exprs[id];
         self.line = span.discharge;
-        if let Some(n) = self.folded[id] {
+        // Constants either come straight from a number token or from
+        // folding a compound expression. Other leaves have no fold to read.
+        let leaf = Self::leaf(expr);
+        let number = match expr {
+            Expr::Number(number) if !number.is_nan() => Some(*number),
+            _ if !leaf => self.folded.get(id),
+            _ => None,
+        };
+        if let Some(n) = number {
             self.load(dst, Constant::Number(n))?;
             self.result = dst;
             return Ok(());
         }
         // A leaf emits at once, so its end continuation runs here instead of
         // travelling through the task stack.
-        let leaf = Self::leaf(expr);
         if !leaf {
             self.tasks.try_push(Task::ExprEnd(saved, dst))?;
         }
@@ -103,7 +110,7 @@ impl<'a> Compiler<'a> {
                         | Kind::Slash
                         | Kind::Percent
                         | Kind::Caret
-                ) && let Some(number) = self.folded[*left]
+                ) && let Some(number) = self.folded.get(*left)
                 {
                     Some(self.constant(Constant::Number(number))?)
                 } else if *op != Kind::Concat {
@@ -323,7 +330,7 @@ impl<'a> Compiler<'a> {
                 Expr::Nil => false,
                 Expr::Boolean(value) => *value,
                 Expr::String(_) => true,
-                _ if self.folded[id].is_some() => true,
+                _ if self.folded.get(id).is_some() => true,
                 _ => return None,
             };
             return Some(truth ^ invert);
@@ -422,7 +429,7 @@ impl<'a> Compiler<'a> {
         let truth = match &self.ast.exprs[first].0 {
             Expr::Nil | Expr::Boolean(false) => Some(false),
             Expr::Boolean(true) | Expr::String(_) => Some(true),
-            _ if self.folded[first].is_some() => Some(true),
+            _ if self.folded.get(first).is_some() => Some(true),
             _ => None,
         };
         let omitted = truth == Some(and);
@@ -687,7 +694,7 @@ impl<'a> Compiler<'a> {
             if self.function.code.len() > u32::MAX as usize - BATCH - 1
                 || !group.iter().all(|field| {
                     field.key().is_none()
-                        && (self.folded[field.value].is_some()
+                        && (self.folded.get(field.value).is_some()
                             || matches!(
                                 self.ast.exprs[field.value].0,
                                 Expr::Nil | Expr::Boolean(_) | Expr::Number(_) | Expr::String(_)
@@ -701,7 +708,7 @@ impl<'a> Compiler<'a> {
             for (entry, field) in batch[..BATCH].iter_mut().zip(group) {
                 let (expr, span) = &self.ast.exprs[field.value];
                 self.line = span.discharge;
-                let slot = if let Some(n) = self.folded[field.value] {
+                let slot = if let Some(n) = self.folded.get(field.value) {
                     self.constant(Constant::Number(n))?
                 } else {
                     match expr {
@@ -779,7 +786,7 @@ impl<'a> Compiler<'a> {
                 Expr::Boolean(value) => Constant::Boolean(*value),
                 Expr::Number(value) => Constant::Number(*value),
                 _ => {
-                    let Some(number) = self.folded[field.value] else {
+                    let Some(number) = self.folded.get(field.value) else {
                         break;
                     };
                     Constant::Number(number)

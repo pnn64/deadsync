@@ -221,7 +221,7 @@ impl Compiler<'_> {
                     Expr::Nil => self.load(work, Constant::Nil)?,
                     Expr::Boolean(v) => self.load(work, Constant::Boolean(*v))?,
                     Expr::String(v) => self.load_string(work, v)?,
-                    _ => self.load(work, Constant::Number(self.folded[id].unwrap()))?,
+                    _ => self.load(work, Constant::Number(self.folded.get(id).unwrap()))?,
                 }
                 (work, false, false)
             }
