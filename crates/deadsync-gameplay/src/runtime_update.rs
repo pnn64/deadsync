@@ -1009,8 +1009,9 @@ where
     #[inline(always)]
     pub fn update_profile(&mut self, player_idx: usize, update: impl FnOnce(&mut Profile)) {
         if let Some(profile) = self.profiles_runtime.profiles.get_mut(player_idx) {
-            update(profile);
+            self.mods.settled_notefield_options[player_idx] = None;
             self.display.notefield_motion.mark_refresh_dirty();
+            update(profile);
         }
     }
 
@@ -1270,13 +1271,48 @@ where
     }
 
     #[inline(always)]
+    pub const fn attacks(&self) -> &GameplayAttackRuntimeState {
+        &self.mods.attacks
+    }
+
+    /// Editing attack state invalidates the resolved options and field motion.
+    pub fn attacks_mut(&mut self) -> &mut GameplayAttackRuntimeState {
+        self.mods.settled_notefield_options.fill(None);
+        self.display.notefield_motion.mark_refresh_dirty();
+        &mut self.mods.attacks
+    }
+
+    #[inline(always)]
     pub fn begin_outro_attack_clear(&mut self) {
+        if self.mods.attacks.cleared_for_outro {
+            return;
+        }
+        let num_players = self.setup.num_players;
+        let attacks = self.attacks_mut();
         begin_outro_attack_visual_clear(
-            &mut self.mods.attacks.cleared_for_outro,
-            self.setup.num_players,
-            &self.mods.attacks.visual,
-            &mut self.mods.attacks.outro_visual,
+            &mut attacks.cleared_for_outro,
+            num_players,
+            &attacks.visual,
+            &mut attacks.outro_visual,
         );
+    }
+
+    /// Publish the current options from the retained song Lua runtime.
+    /// Returns whether the caller needs to refresh field motion.
+    pub fn publish_song_lua_player_options(
+        &mut self,
+        player: usize,
+        options: &SongLuaPlayerOptions,
+    ) -> bool {
+        let Some(published) = self.mods.song_lua_player_options.get_mut(player) else {
+            return false;
+        };
+        if published.as_ref() == Some(options) {
+            return false;
+        }
+        self.mods.settled_notefield_options[player] = None;
+        *published = Some(*options);
+        true
     }
 
     /// Override only the next option-approach refresh with captured native input.
@@ -1302,25 +1338,30 @@ where
             return;
         }
 
-        let profile = &self.profiles_runtime.profiles[player];
-        let player_transform = self.mods.song_lua_player_transforms[player];
-        if let Some(transform) = self.mods.attacks.refresh_player_at_times(
-            player,
-            now,
-            native_attack_second,
-            delta_time,
-            base_appearance_effects(profile),
-            || AttackBaseEffects {
-                accel: AccelEffects::from_mask_bits(profile.accel_mask_bits()),
-                attack_flags: AttackFlags::from_mode(profile.attack_mode()),
-                visual: base_visual_effects(profile),
-                scroll: profile.scroll_effects(),
-                perspective: profile.perspective_effects(),
-                mini_percent: profile.mini_percent(),
-            },
-            player_transform,
-        ) {
-            self.mods.song_lua_player_transforms[player] = transform;
+        if self.mods.settled_notefield_options[player].is_none() {
+            let profile = &self.profiles_runtime.profiles[player];
+            let player_transform = self.mods.song_lua_player_transforms[player];
+            if let Some(transform) = self.mods.attacks.refresh_player_at_times(
+                player,
+                now,
+                native_attack_second,
+                delta_time,
+                base_appearance_effects(profile),
+                || AttackBaseEffects {
+                    accel: AccelEffects::from_mask_bits(profile.accel_mask_bits()),
+                    attack_flags: AttackFlags::from_mode(profile.attack_mode()),
+                    visual: base_visual_effects(profile),
+                    scroll: profile.scroll_effects(),
+                    perspective: profile.perspective_effects(),
+                    mini_percent: profile.mini_percent(),
+                },
+                player_transform,
+            ) {
+                self.mods.song_lua_player_transforms[player] = transform;
+            } else if self.mods.song_lua_player_options[player].is_none() {
+                self.mods.settled_notefield_options[player] =
+                    Some(self.resolve_notefield_player_options(player));
+            }
         }
         // Routine participants share the master player's life meter.
         let life_source = if self.setup.session.play_style.is_routine() { 0 } else { player };
@@ -1332,6 +1373,43 @@ where
         if update_player_failure(runtime, now, false) {
             self.capture_failed_ex_score_inputs(player, self.player_blue_window_ms(player));
             self.display.density_graph.life_dirty[player] = true;
+        }
+    }
+
+    #[inline]
+    pub fn notefield_player_options(&self, player: usize) -> NotefieldPlayerOptions {
+        if player >= self.setup.num_players || player >= MAX_PLAYERS {
+            return NotefieldPlayerOptions::default();
+        }
+        self.mods.settled_notefield_options[player]
+            .unwrap_or_else(|| self.resolve_notefield_player_options(player))
+    }
+
+    fn resolve_notefield_player_options(&self, player: usize) -> NotefieldPlayerOptions {
+        let profile = &self.profiles_runtime.profiles[player];
+        NotefieldPlayerOptions {
+            accel: self.effective_accel_effects_for_player_with_mask(
+                player,
+                profile.accel_mask_bits(),
+            ),
+            scroll: self.effective_scroll_effects_for_player_with_base(
+                player,
+                profile.scroll_effects(),
+            ),
+            perspective: self.effective_perspective_effects_for_player_with_base(
+                player,
+                profile.perspective_effects(),
+            ),
+            visual: self.effective_visual_effects_for_player_with_mask(
+                player,
+                profile.visual_mask_bits(),
+            ),
+            appearance: self.effective_appearance_effects_for_player(player),
+            visibility: self.effective_visibility_effects_for_player(player),
+            mini_percent: self.effective_mini_percent_for_player_with_base(
+                player,
+                profile.mini_percent(),
+            ),
         }
     }
 
@@ -2330,7 +2408,7 @@ where
                 AppearanceEffects::default()
             }
         });
-        self.mods.attacks.reset_for_practice(base_appearance);
+        self.attacks_mut().reset_for_practice(base_appearance);
         self.mods.song_lua_player_transforms = song_lua_player_transforms_default();
     }
 

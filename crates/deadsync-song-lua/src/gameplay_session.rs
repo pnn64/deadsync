@@ -1117,7 +1117,7 @@ fn drive_frame<H, P: GameplayProfileData, O, C, D, S>(
             GameplayAction::Navigate(GameplayExit::Complete)
             | GameplayAction::NavigateNoFade(GameplayExit::Complete)
                 if session.out.is_some()
-                    || (session.scene.is_some() && game.mods.attacks.cleared_for_outro) =>
+                    || (session.scene.is_some() && game.attacks().cleared_for_outro) =>
             {
                 // Repeated core completion requests keep the owned Lua outro's
                 // original clock. Suppression uses the original core action.

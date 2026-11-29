@@ -2325,6 +2325,7 @@ impl ChartAttackEffects {
 
 // ArrowEffects::Update deliberately uses OR: a freeze alone or delay alone
 // continues Expand. The accumulator uses wall delta, not song/mod-timer time.
+#[inline]
 pub fn advance_expand_phase(
     seconds: f32,
     delta: f32,
@@ -2332,10 +2333,19 @@ pub fn advance_expand_phase(
     freeze: bool,
     delay: bool,
 ) -> f32 {
-    if !freeze || !delay {
-        (seconds + delta) % (std::f32::consts::TAU / (period + 1.0))
+    if freeze && delay {
+        return seconds;
+    }
+    let next = seconds + delta;
+    let wrap = if period == 0.0 {
+        std::f32::consts::TAU
     } else {
-        seconds
+        std::f32::consts::TAU / (period + 1.0)
+    };
+    if next >= 0.0 && next < wrap {
+        next
+    } else {
+        next % wrap
     }
 }
 

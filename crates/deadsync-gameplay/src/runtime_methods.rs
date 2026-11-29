@@ -219,7 +219,7 @@ where
     }
 
     pub fn refresh_seek_dependent_state(&mut self) {
-        self.mods.attacks.reset_window_times();
+        self.attacks_mut().reset_window_times();
         // A seek reconstructs settled targets; a zero-length live update keeps
         // Current unchanged, as PlayerOptions::Approach does.
         refresh_active_attack_masks(self, f32::MAX);
@@ -2248,13 +2248,21 @@ where
         refresh_active_attack_masks_at_time(
             self, delta_time, Some(song_time_ns_to_seconds(previous_music_time_ns)),
         );
+        // Keep the native wall-clock phase even when Expand is currently off.
+        // A later attack or profile update can expose the accumulated phase.
         for player in 0..self.setup.num_players.min(MAX_PLAYERS) {
-            let expand_period = self
-                .effective_accel_effects_for_player_with_mask(
-                    player,
-                    self.profiles_runtime.profiles[player].accel_mask_bits(),
-                )
-                .expand_period;
+            let expand_period = self.mods.settled_notefield_options[player]
+                .as_ref()
+                .map_or_else(
+                    || {
+                        let override_period = match &self.mods.song_lua_player_options[player] {
+                            Some(options) => options.accel.expand_period,
+                            None => self.mods.attacks.accel[player].expand_period,
+                        };
+                        merge_attack_value(0.0, override_period)
+                    },
+                    |options| options.accel.expand_period,
+                );
             self.mods.expand_seconds[player] = advance_expand_phase(
                 self.mods.expand_seconds[player],
                 delta_time,
