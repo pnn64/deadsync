@@ -147,11 +147,10 @@ use mini_indicator::{
 };
 pub(crate) use mini_indicator::{zmod_broken_run_counter_text, zmod_measure_counter_text};
 pub(crate) use notes::{
-    MineLayerRequest, NoteLayerRequest, NotePartPhaseCache, ScrollTravelRequest,
+    MineLayerRequest, NoteLayerRequest, ScrollTravelRequest,
     compose_flat_mine_layers, compose_flat_note_layer, for_each_lane_index,
     hold_overlaps_visible_window, lane_hold_window_bounds_by_note_row_from_cursor,
-    lane_window_bounds_by_note_row_from_cursor, mine_hides_after_resolution, note_part_phase_cache,
-    note_part_phase_cached, scroll_travel,
+    lane_window_bounds_by_note_row_from_cursor, mine_hides_after_resolution, scroll_travel,
 };
 pub(crate) use noteskin_model::{model_tint, noteskin_model_flat_draw_cached};
 

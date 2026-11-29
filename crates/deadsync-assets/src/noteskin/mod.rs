@@ -389,7 +389,7 @@ fn apply_note_animation(noteskin: &mut Noteskin, quantizations: usize) {
     if quantizations == 0 {
         return;
     }
-    let tap_animation = noteskin.note_display_metrics.part_animation[NoteAnimPart::Tap as usize];
+    let tap_animation = noteskin.note_display_metrics.part_animation(NoteAnimPart::Tap);
     let tap_translate =
         noteskin.note_display_metrics.part_texture_translate(NoteAnimPart::Tap);
     animate_layer_groups(
@@ -397,7 +397,6 @@ fn apply_note_animation(noteskin: &mut Noteskin, quantizations: usize) {
         quantizations,
         tap_animation,
         tap_translate,
-        noteskin.part_animation_is_beat_based[NoteAnimPart::Tap as usize],
     );
     for (note, layers) in noteskin.notes.iter_mut().zip(&noteskin.note_layers) {
         if let Some(first) = layers.first() {
@@ -405,7 +404,7 @@ fn apply_note_animation(noteskin: &mut Noteskin, quantizations: usize) {
         }
     }
 
-    let lift_animation = noteskin.note_display_metrics.part_animation[NoteAnimPart::Lift as usize];
+    let lift_animation = noteskin.note_display_metrics.part_animation(NoteAnimPart::Lift);
     let lift_translate =
         noteskin.note_display_metrics.part_texture_translate(NoteAnimPart::Lift);
     animate_layer_groups(
@@ -413,7 +412,6 @@ fn apply_note_animation(noteskin: &mut Noteskin, quantizations: usize) {
         quantizations,
         lift_animation,
         lift_translate,
-        noteskin.part_animation_is_beat_based[NoteAnimPart::Lift as usize],
     );
 }
 
@@ -422,7 +420,6 @@ fn animate_layer_groups(
     quantizations: usize,
     animation: NotePartAnimation,
     translate: NotePartTextureTranslate,
-    beat_based: bool,
 ) {
     for group in groups.chunks_exact_mut(quantizations) {
         // Atlas skins share one layer set across quants; Var("Color") skins
@@ -431,9 +428,12 @@ fn animate_layer_groups(
             let (layers, rest) = shared.split_first_mut().expect("nonempty layer group");
             let mut changed = false;
             for index in 0..layers.len() {
-                if let Some(source) =
-                    itg_note_animation_source(&layers[index], animation, translate, beat_based)
-                {
+                if let Some(source) = itg_note_animation_source(
+                    &layers[index],
+                    animation,
+                    translate,
+                    animation.beat_based,
+                ) {
                     // Keep no-op groups intact and copy shared slots only when
                     // their source changes. Unique color variants stay in place.
                     Arc::make_mut(layers)[index].source = source;
@@ -4437,19 +4437,19 @@ return t
         );
         assert!((ns.note_display_metrics.hold_let_go_gray_percent - 0.33).abs() <= 1e-6);
         assert!(
-            (ns.note_display_metrics.part_animation[NoteAnimPart::HoldBody as usize].length - 4.0)
+            (ns.note_display_metrics.part_animation(NoteAnimPart::HoldBody).length - 4.0)
                 .abs()
                 <= 1e-6
         );
         // ITG NoteDisplay uses NotePart_HoldBody for both holds and rolls.
         assert!(
-            (ns.note_display_metrics.part_animation[NoteAnimPart::RollBody as usize].length - 4.0)
+            (ns.note_display_metrics.part_animation(NoteAnimPart::RollBody).length - 4.0)
                 .abs()
                 <= 1e-6
         );
         assert!(
-            !ns.note_display_metrics.part_animation[NoteAnimPart::HoldBody as usize].vivid
-                && !ns.note_display_metrics.part_animation[NoteAnimPart::RollBody as usize].vivid
+            !ns.note_display_metrics.part_animation(NoteAnimPart::HoldBody).vivid
+                && !ns.note_display_metrics.part_animation(NoteAnimPart::RollBody).vivid
         );
     }
 
@@ -5517,11 +5517,11 @@ return skin
         };
         let ns = load_itg_skin(&style, "cel").expect("dance/cel should load from assets/noteskins");
         assert!(
-            ns.part_animation_is_beat_based[NoteAnimPart::Mine as usize],
+            ns.note_display_metrics.part_animation(NoteAnimPart::Mine).beat_based,
             "cel metrics use beat-based noteskin animation"
         );
         assert!(
-            (ns.note_display_metrics.part_animation[NoteAnimPart::Mine as usize].length - 1.0)
+            (ns.note_display_metrics.part_animation(NoteAnimPart::Mine).length - 1.0)
                 .abs()
                 <= f32::EPSILON,
             "cel tap mine animation length should be 1 beat"

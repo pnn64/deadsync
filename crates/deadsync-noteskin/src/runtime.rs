@@ -2737,7 +2737,7 @@ fn itg_noteskin_runtime_selected<T: Clone>(
     data: &itg::NoteskinData,
     style: crate::Style,
     compiled: &compiled::CompiledLoader,
-    note_display_metrics: NoteDisplayMetrics,
+    mut note_display_metrics: NoteDisplayMetrics,
     animation_is_beat_based: bool,
     columns: ItgRuntimeColumns<T>,
     mut resolve_sprites: impl FnMut(&str, &str) -> Vec<ItgResolvedSprite<T>>,
@@ -2942,6 +2942,10 @@ fn itg_noteskin_runtime_selected<T: Clone>(
         Vec::new()
     };
     let column_xs = crate::parts::itg_column_xs(style.num_cols);
+    note_display_metrics.update_part_animations(|_, mut animation| {
+        animation.beat_based = animation_is_beat_based;
+        animation
+    });
 
     NoteskinRuntime {
         notes,
@@ -2971,7 +2975,6 @@ fn itg_noteskin_runtime_selected<T: Clone>(
         column_xs,
         note_display_metrics,
         custom_parts: SkinParts::default(),
-        part_animation_is_beat_based: [animation_is_beat_based; crate::NOTE_ANIM_PART_COUNT],
         hold_let_go_gray_percent,
     }
 }
@@ -3185,7 +3188,6 @@ pub struct NoteskinRuntime<T> {
     /// Components replaced after loading. Tap-backed heads in a mixed skin must
     /// use the selected arrows' metrics, not the hold provider's texture layout.
     pub custom_parts: SkinParts,
-    pub part_animation_is_beat_based: [bool; crate::NOTE_ANIM_PART_COUNT],
     pub note_display_metrics: NoteDisplayMetrics,
 }
 
@@ -3352,11 +3354,16 @@ impl<T: Clone> NoteskinRuntime<T> {
             ],
             _ => &[],
         };
+        if !metrics.is_empty() {
+            self.note_display_metrics.update_part_animations(|part, animation| {
+                if metrics.contains(&part) {
+                    source.note_display_metrics.part_animation(part)
+                } else {
+                    animation
+                }
+            });
+        }
         for &part in metrics {
-            let index = part as usize;
-            self.part_animation_is_beat_based[index] = source.part_animation_is_beat_based[index];
-            self.note_display_metrics.part_animation[index] =
-                source.note_display_metrics.part_animation[index];
             self.note_display_metrics
                 .copy_part_texture_translate(part, &source.note_display_metrics);
         }
@@ -3527,15 +3534,9 @@ impl<T> NoteskinRuntime<T> {
         song_beat: f32,
         note_beat: f32,
     ) -> f32 {
-        let anim = self.note_display_metrics.part_animation[part as usize];
-        part_uv_phase_inner(
-            song_seconds,
-            song_beat,
-            note_beat,
-            anim.length,
-            anim.vivid,
-            self.part_animation_is_beat_based[part as usize],
-        )
+        self.note_display_metrics
+            .sample_part_animation_phase(part, song_seconds, song_beat)
+            .preview_phase(note_beat)
     }
 
     #[inline(always)]
@@ -3644,27 +3645,6 @@ pub fn bright_tap_explosion_key(window: &str) -> Option<&'static str> {
         "Held" => Some("HeldBright"),
         _ => None,
     }
-}
-
-#[inline(always)]
-fn part_uv_phase_inner(
-    song_seconds: f32,
-    song_beat: f32,
-    note_beat: f32,
-    length: f32,
-    vivid: bool,
-    beat_based: bool,
-) -> f32 {
-    let length = length.max(1e-6);
-    let clock = if beat_based { song_beat } else { song_seconds };
-    let mut phase = clock.rem_euclid(length) / length;
-    if vivid {
-        let note_fraction = note_beat.rem_euclid(1.0);
-        let vivid_interval = 1.0 / length;
-        let vivid_offset = (note_fraction / vivid_interval).floor() * vivid_interval;
-        phase = (phase + vivid_offset).rem_euclid(1.0);
-    }
-    phase
 }
 
 const NOTE_TYPE_BY_48TH: [u8; 48] = [
@@ -6332,10 +6312,14 @@ Meshes: 2
     #[test]
     fn noteskin_runtime_samples_uv_phase_and_translation() {
         let mut metrics = NoteDisplayMetrics::default();
-        metrics.part_animation[NoteAnimPart::Tap as usize] = NotePartAnimation {
-            length: 2.0,
-            vivid: false,
-        };
+        metrics.set_part_animation(
+            NoteAnimPart::Tap,
+            NotePartAnimation {
+                length: 2.0,
+                beat_based: true,
+                vivid: false,
+            },
+        );
         metrics.set_part_texture_translate(
             NoteAnimPart::Tap,
             NotePartTextureTranslate {
@@ -6346,7 +6330,6 @@ Meshes: 2
             },
         );
         let runtime = NoteskinRuntime {
-            part_animation_is_beat_based: [true; crate::NOTE_ANIM_PART_COUNT],
             note_display_metrics: metrics,
             ..empty_runtime()
         };
@@ -6419,7 +6402,6 @@ Meshes: 2
             hold: HoldVisuals::default(),
             roll: HoldVisuals::default(),
             custom_parts: SkinParts::default(),
-            part_animation_is_beat_based: [false; crate::NOTE_ANIM_PART_COUNT],
             note_display_metrics: NoteDisplayMetrics::default(),
         }
     }
@@ -6428,9 +6410,14 @@ Meshes: 2
     fn mixed_head_fallback_uses_arrow_metrics_per_state() {
         use super::SkinPart;
         let mut source = empty_runtime();
-        let tap = NoteAnimPart::Tap as usize;
-        source.note_display_metrics.part_animation[tap].length = 4.0;
-        source.part_animation_is_beat_based[tap] = true;
+        source.note_display_metrics.set_part_animation(
+            NoteAnimPart::Tap,
+            NotePartAnimation {
+                length: 4.0,
+                beat_based: true,
+                vivid: false,
+            },
+        );
         source.note_display_metrics.set_part_texture_translate(
             NoteAnimPart::Tap,
             NotePartTextureTranslate {
@@ -6494,8 +6481,14 @@ Meshes: 2
         source.hold_columns = vec![source.hold.clone()];
         source.mines = vec![Some(Slot(9))];
         source.mine_layers = vec![Arc::from([Slot(9), Slot(10), Slot(12), Slot(13), Slot(14)])];
-        source.note_display_metrics.part_animation[NoteAnimPart::Tap as usize].length = 4.0;
-        source.part_animation_is_beat_based[NoteAnimPart::Tap as usize] = true;
+        source.note_display_metrics.set_part_animation(
+            NoteAnimPart::Tap,
+            NotePartAnimation {
+                length: 4.0,
+                beat_based: true,
+                vivid: false,
+            },
+        );
         base.apply_part(&source, SkinPart::Arrows);
         base.apply_part(&source, SkinPart::HoldActive);
         base.apply_part(&source, SkinPart::Mines);
@@ -6503,7 +6496,7 @@ Meshes: 2
         assert_eq!(base.column_xs, [-96, -32, 32, 96]);
         assert_eq!(base.note_layers[0].as_ref(), [Slot(4), Slot(5)]);
         assert_eq!(
-            base.note_display_metrics.part_animation[NoteAnimPart::Tap as usize].length,
+            base.note_display_metrics.part_animation(NoteAnimPart::Tap).length,
             4.0
         );
         assert_eq!(
@@ -6511,6 +6504,9 @@ Meshes: 2
             0.25,
             "the arrows retain their provider's beat clock"
         );
+        let phases = base.note_display_metrics.sample_animation_phases(0.5, 1.0);
+        assert_eq!(phases[NoteAnimPart::Tap as usize].phase_for_note(0.0), 0.25);
+        assert_eq!(phases[NoteAnimPart::Mine as usize].phase_for_note(0.0), 0.5);
         let hold = base.hold_visuals_for_col(0, false);
         assert_eq!(hold.body_active, Some(Slot(7)));
         assert_eq!(hold.body_inactive, Some(Slot(3)));

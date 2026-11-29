@@ -1,13 +1,12 @@
 use crate::{
     ErrorBarModes, FieldLayout, FieldLayoutRequest, FieldPlacement, HudLayoutOffsets,
     HudLayoutParams, LayoutMiniIndicatorPosition, MeasureLineMode, NoteDepthFrameCache,
-    NotePartPhaseCache, NoteXParams, NotefieldFramePlan, NotefieldFramePlanRequest,
-    ProxyCaptureRequests, ScrollTravel, ScrollTravelRequest, TornadoBounds, TornadoLaneCache,
+    NoteXParams, NotefieldFramePlan, NotefieldFramePlanRequest, ProxyCaptureRequests, ScrollTravel,
+    ScrollTravelRequest, TornadoBounds, TornadoLaneCache,
     ViewOverride, ZmodLayoutParams, compute_active_note_geometry, compute_tornado_lane_caches,
     effective_mini_value, field_effect_height, field_layout, fill_lane_col_offsets,
-    fill_move_col_extras, fill_static_note_x_offsets, note_depth_frame_cache,
-    note_part_phase_cache, notefield_frame_plan, scroll_travel, song_time_ns_to_seconds,
-    tiny_spacing_scale,
+    fill_move_col_extras, fill_static_note_x_offsets, note_depth_frame_cache, notefield_frame_plan,
+    scroll_travel, song_time_ns_to_seconds, tiny_spacing_scale,
 };
 use deadsync_core::{input::MAX_COLS, song_time::song_time_ns_invalid};
 use deadsync_gameplay::{
@@ -19,7 +18,7 @@ use deadsync_gameplay::{
 };
 #[cfg(test)]
 use deadsync_gameplay::{SongLuaColumnTransformTarget, song_lua_column_offset_window_value};
-use deadsync_noteskin::{NOTE_ANIM_PART_COUNT, NoteAnimPart, NoteskinRuntime};
+use deadsync_noteskin::{NOTE_ANIM_PART_COUNT, NoteAnimPart, NoteskinRuntime, parts::NotePartPhase};
 use deadsync_rules::note::{Note, NoteCountStat};
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::timing::{
@@ -489,8 +488,7 @@ pub struct PreparedNotefieldNotes<'a, S> {
     pub(crate) static_note_x_offsets: Option<[f32; MAX_COLS]>,
     pub(crate) note_depth_frame_cache: NoteDepthFrameCache,
     pub(crate) tiny_spacing_scale: f32,
-    pub(crate) part_phase_caches: [NotePartPhaseCache; NOTE_ANIM_PART_COUNT],
-    pub(crate) mine_phase_cache: NotePartPhaseCache,
+    pub(crate) part_phases: [NotePartPhase; NOTE_ANIM_PART_COUNT],
     pub measure_column_xs: [f32; MAX_COLS],
     pub note_display_time_scale: f32,
     pub travel: ScrollTravel<'a>,
@@ -1356,20 +1354,14 @@ fn prepare_notes<'a, S>(
         request.geometry.screen_height,
     );
     let mine = request.noteskin.mine.unwrap_or(base);
-    let part_phase_caches = NoteAnimPart::ALL.map(|part| {
-        note_part_phase_cache(
-            request.visual.elapsed_screen_s,
-            request.chart.visible_beat,
-            base.note_display_metrics.part_animation[part as usize],
-            base.part_animation_is_beat_based[part as usize],
-        )
-    });
-    let mine_phase_cache = note_part_phase_cache(
-        request.visual.elapsed_screen_s,
-        request.chart.visible_beat,
-        mine.note_display_metrics.part_animation[NoteAnimPart::Mine as usize],
-        mine.part_animation_is_beat_based[NoteAnimPart::Mine as usize],
-    );
+    let seconds = request.visual.elapsed_screen_s;
+    let beat = request.chart.visible_beat;
+    let mut part_phases = base.note_display_metrics.sample_animation_phases(seconds, beat);
+    if !std::ptr::eq(base, mine) {
+        part_phases[NoteAnimPart::Mine as usize] = mine
+            .note_display_metrics
+            .sample_part_animation_phase(NoteAnimPart::Mine, seconds, beat);
+    }
     let [after, before] = draw_range.bounds().unwrap_or([0.0; 2]);
     let travel = scroll_travel(ScrollTravelRequest {
         timing,
@@ -1435,8 +1427,7 @@ fn prepare_notes<'a, S>(
         static_note_x_offsets,
         note_depth_frame_cache,
         tiny_spacing_scale,
-        part_phase_caches,
-        mine_phase_cache,
+        part_phases,
         measure_column_xs,
         note_display_time_scale: request.geometry.num_players as f32 + 1.0,
         travel,

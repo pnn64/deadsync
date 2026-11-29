@@ -1,3 +1,8 @@
+mod animation;
+
+use animation::PreparedNoteAnimations;
+pub use animation::{NotePartAnimation, NotePartPhase};
+
 pub const NUM_QUANTIZATIONS: usize = 9;
 pub const ITG_DANCE_COL_SPACING: i32 = 64;
 pub const ITG_PUMP_COL_SPACING: i32 = 48;
@@ -162,11 +167,50 @@ pub struct NoteDisplayMetrics {
     pub flip_hold_body_when_reverse: bool,
     pub top_hold_anchor_when_reverse: bool,
     pub hold_active_is_add_layer: bool,
-    pub part_animation: [NotePartAnimation; NOTE_ANIM_PART_COUNT],
+    part_animations: PreparedNoteAnimations,
     part_texture_translate: [PreparedTextureTranslate; NOTE_ANIM_PART_COUNT],
 }
 
 impl NoteDisplayMetrics {
+    #[must_use]
+    pub fn part_animation(&self, part: NoteAnimPart) -> NotePartAnimation {
+        self.part_animations.part(part)
+    }
+
+    pub fn set_part_animation(&mut self, part: NoteAnimPart, animation: NotePartAnimation) {
+        self.update_part_animations(|current, settings| {
+            if current == part { animation } else { settings }
+        });
+    }
+
+    pub(crate) fn update_part_animations(
+        &mut self,
+        mut update: impl FnMut(NoteAnimPart, NotePartAnimation) -> NotePartAnimation,
+    ) {
+        self.part_animations = PreparedNoteAnimations::new(
+            NoteAnimPart::ALL.map(|part| update(part, self.part_animation(part))),
+        );
+    }
+
+    #[must_use]
+    pub fn sample_animation_phases(
+        &self,
+        seconds: f32,
+        beat: f32,
+    ) -> [NotePartPhase; NOTE_ANIM_PART_COUNT] {
+        self.part_animations.sample(seconds, beat)
+    }
+
+    #[must_use]
+    pub fn sample_part_animation_phase(
+        &self,
+        part: NoteAnimPart,
+        seconds: f32,
+        beat: f32,
+    ) -> NotePartPhase {
+        self.part_animations.sample_part(part, seconds, beat)
+    }
+
     #[must_use]
     pub const fn part_texture_translate(&self, part: NoteAnimPart) -> NotePartTextureTranslate {
         self.part_texture_translate[part as usize].metrics
@@ -203,21 +247,6 @@ impl NoteDisplayMetrics {
 #[must_use]
 pub const fn clamped_hold_let_go_gray_percent(metrics: &NoteDisplayMetrics) -> f32 {
     metrics.hold_let_go_gray_percent.clamp(0.0, 1.0)
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct NotePartAnimation {
-    pub length: f32,
-    pub vivid: bool,
-}
-
-impl Default for NotePartAnimation {
-    fn default() -> Self {
-        Self {
-            length: 1.0,
-            vivid: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,7 +379,7 @@ impl Default for NoteDisplayMetrics {
             flip_hold_body_when_reverse: false,
             top_hold_anchor_when_reverse: false,
             hold_active_is_add_layer: false,
-            part_animation: [NotePartAnimation::default(); NOTE_ANIM_PART_COUNT],
+            part_animations: PreparedNoteAnimations::default(),
             part_texture_translate: [
                 PreparedTextureTranslate::new(NotePartTextureTranslate::default());
                 NOTE_ANIM_PART_COUNT

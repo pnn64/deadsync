@@ -40,7 +40,6 @@ fn skin(marker: f32) -> Noteskin {
         hold: Default::default(),
         roll: Default::default(),
         custom_parts: Default::default(),
-        part_animation_is_beat_based: [false; deadsync_noteskin::NOTE_ANIM_PART_COUNT],
         note_display_metrics: Default::default(),
     }
 }

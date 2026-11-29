@@ -14,7 +14,7 @@ use crate::{
     for_each_lane_index, hold_entry_head_beat, hold_entry_plan, hold_overlaps_visible_window,
     hold_parts_for_note_type, lane_hold_window_bounds_by_note_row_from_cursor,
     lane_note_transform_cache, lane_window_bounds_by_note_row_from_cursor,
-    mine_hides_after_resolution, mine_part, note_appearance_cache, note_part_phase_cached,
+    mine_hides_after_resolution, mine_part, note_appearance_cache,
     offset_center, scale_sprite_to_arrow, share_actor_range, song_lua_note_model_draw,
     tap_part_for_note_type, tap_replacement_head, visual_arrow_effect_zoom_cached,
     visual_hold_body_needs_z_buffer, visual_hold_head_rotation_z_cached,
@@ -638,22 +638,14 @@ fn compose_field_contents<S, F>(
         let (engaged, use_active) = hold_head_render_flags(active_state, current_beat, note.beat);
         let visuals = ns.hold_visuals_for_col(local_col, matches!(note.note_type, NoteType::Roll));
         let hold_parts = hold_parts_for_note_type(note.note_type);
-        let hold_part_phase = note_part_phase_cached(
-            note.beat,
-            note_inputs.part_phase_caches[hold_parts.head as usize],
-        );
-        let hold_body_phase = note_part_phase_cached(
-            note.beat,
-            note_inputs.part_phase_caches[hold_parts.body as usize],
-        );
-        let hold_topcap_phase = note_part_phase_cached(
-            note.beat,
-            note_inputs.part_phase_caches[hold_parts.topcap as usize],
-        );
-        let hold_bottomcap_phase = note_part_phase_cached(
-            note.beat,
-            note_inputs.part_phase_caches[hold_parts.bottomcap as usize],
-        );
+        let hold_part_phase =
+            note_inputs.part_phases[hold_parts.head as usize].phase_for_note(note.beat);
+        let hold_body_phase =
+            note_inputs.part_phases[hold_parts.body as usize].phase_for_note(note.beat);
+        let hold_topcap_phase =
+            note_inputs.part_phases[hold_parts.topcap as usize].phase_for_note(note.beat);
+        let hold_bottomcap_phase =
+            note_inputs.part_phases[hold_parts.bottomcap as usize].phase_for_note(note.beat);
         let hold_plan = hold_entry_plan(HoldEntryPlanRequest {
             note_type: note.note_type,
             head_travel: head_travel_offset,
@@ -909,7 +901,7 @@ fn compose_field_contents<S, F>(
         let hold_part_phase = if head_part == hold_parts.head {
             hold_plan.head_phase
         } else {
-            note_part_phase_cached(note.beat, note_inputs.part_phase_caches[head_part as usize])
+            note_inputs.part_phases[head_part as usize].phase_for_note(note.beat)
         };
         let hold_head_translation = note_display.part_uv_translation_for_quantization(
             head_part,
@@ -1366,7 +1358,7 @@ fn compose_visible_notes<S, F>(
                         return;
                     }
                     let mine_part = mine_part();
-                    let mine_uv_phase = note_part_phase_cached(note.beat, notes.mine_phase_cache);
+                    let mine_uv_phase = notes.part_phases[mine_part as usize].phase_for_note(note.beat);
                     let mine_translation = mine_ns.note_display_metrics.part_uv_translation_for_quantization(
                         mine_part,
                         note.beat,
@@ -1415,8 +1407,7 @@ fn compose_visible_notes<S, F>(
                 ) {
                     let visuals = ns.hold_visuals_for_col(local_col, replacement.is_roll);
                     let part = replacement.part;
-                    let phase =
-                        note_part_phase_cached(note.beat, notes.part_phase_caches[part as usize]);
+                    let phase = notes.part_phases[part as usize].phase_for_note(note.beat);
                     let translation = ns.note_display_metrics.part_uv_translation_for_quantization(
                         part,
                         note.beat,
@@ -1504,10 +1495,7 @@ fn compose_visible_notes<S, F>(
                     .flatten();
                 if let Some(note_slots) = lift_layers.or_else(|| ns.note_layers.get(note_idx)) {
                     let center = [column_center_x, y_pos];
-                    let phase = note_part_phase_cached(
-                        note.beat,
-                        notes.part_phase_caches[tap_part as usize],
-                    );
+                    let phase = notes.part_phases[tap_part as usize].phase_for_note(note.beat);
                     compose_flat_note_layers(flat_draws, note_slots, |_, note_slot, flat_draws| {
                         compose_flat_noteskin_layer(
                             flat_draws,
@@ -1536,10 +1524,7 @@ fn compose_visible_notes<S, F>(
                         );
                     });
                 } else if let Some(note_slot) = ns.notes.get(note_idx) {
-                    let phase = note_part_phase_cached(
-                        note.beat,
-                        notes.part_phase_caches[tap_part as usize],
-                    );
+                    let phase = notes.part_phases[tap_part as usize].phase_for_note(note.beat);
                     let frame_index = note_slot.frame_index_from_phase(phase);
                     let uv_elapsed = if note_slot.uv_uses_phase() {
                         phase

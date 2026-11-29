@@ -9,8 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::{
-    NoteAnimPart, NoteColorType, NoteDisplayMetrics, NotePartAnimation, NotePartTextureTranslate,
-    Style,
+    NoteAnimPart, NoteColorType, NoteDisplayMetrics, NotePartTextureTranslate, Style,
     actor::ITG_ARG0_TOKEN,
     lua::itg_quoted_strings,
     script::{parse_script_float, parse_script_int},
@@ -1118,12 +1117,14 @@ pub fn note_display_metrics(metrics: &IniData) -> NoteDisplayMetrics {
     out.top_hold_anchor_when_reverse =
         read_bool("TopHoldAnchorWhenReverse", out.top_hold_anchor_when_reverse);
     out.hold_active_is_add_layer = read_bool("HoldActiveIsAddLayer", out.hold_active_is_add_layer);
+    out.update_part_animations(|part, mut animation| {
+        let keys = NOTE_METRIC_KEYS[part as usize];
+        animation.length = read_float(keys.length, animation.length).abs().max(1e-6);
+        animation.vivid = read_bool(keys.vivid, animation.vivid);
+        animation
+    });
     for part in NoteAnimPart::ALL {
         let keys = NOTE_METRIC_KEYS[part as usize];
-        let default_anim = out.part_animation[part as usize];
-        let length = read_float(keys.length, default_anim.length).abs().max(1e-6);
-        let vivid = read_bool(keys.vivid, default_anim.vivid);
-        out.part_animation[part as usize] = NotePartAnimation { length, vivid };
         let default_translate = out.part_texture_translate(part);
         let addition_offset = [
             read_float(keys.add_x, default_translate.addition_offset[0]),
@@ -1911,7 +1912,7 @@ mod tests {
         );
 
         let parsed = note_display_metrics(&metrics);
-        let tap_anim = parsed.part_animation[NoteAnimPart::Tap as usize];
+        let tap_anim = parsed.part_animation(NoteAnimPart::Tap);
             let tap_translate = parsed.part_texture_translate(NoteAnimPart::Tap);
 
         assert!(!parsed.draw_hold_head_for_taps_on_same_row);
@@ -1939,7 +1940,7 @@ mod tests {
         );
 
         let parsed = note_display_metrics(&metrics);
-        let roll_anim = parsed.part_animation[NoteAnimPart::RollHead as usize];
+        let roll_anim = parsed.part_animation(NoteAnimPart::RollHead);
             let roll_translate = parsed.part_texture_translate(NoteAnimPart::RollHead);
 
         assert_eq!(roll_anim.length, 1.0);
