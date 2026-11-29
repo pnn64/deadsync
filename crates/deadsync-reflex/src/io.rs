@@ -8,11 +8,10 @@ use deadlib_platform::{
 use protocol::{PID, VID, decode, light_packet};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    thread,
+    thread::{self, JoinHandle},
 };
 
 const STALE: Duration = Duration::from_millis(250);
-const DISCOVERY: Duration = Duration::from_secs(2);
 const LIGHT_FRAME: Duration = Duration::from_millis(20);
 
 struct Connection {
@@ -30,47 +29,83 @@ fn candidate(info: &DeviceInfo) -> bool {
         && (info.usage_page() == 0 || (info.usage_page() == 0xff00 && info.usage() == 1))
 }
 
-pub(super) fn run(service: Arc<Service>) {
+#[derive(Default)]
+pub(super) struct Worker {
+    thread: Option<JoinHandle<()>>,
+    scan: Option<HidApi>,
+    running: bool,
+}
+
+pub(super) fn refresh(service: &Arc<Service>) {
+    if service.stop.load(Ordering::Acquire) || !service.registry.lock().unwrap().config.enabled {
+        return;
+    }
+    match HidApi::new() {
+        Ok(api) => {
+            let found = api.device_list().any(candidate);
+            submit_scan(service, found.then_some(api));
+        }
+        Err(e) => service.diagnostic(format!("RE:Flex HID discovery failed: {e}")),
+    }
+}
+
+fn submit_scan(service: &Arc<Service>, scan: Option<HidApi>) {
+    let Some(api) = scan else { return };
+    let mut worker = service.worker.lock().unwrap();
+    if service.stop.load(Ordering::Acquire) {
+        return;
+    }
+    worker.scan = Some(api);
+    if let Some(thread) = &worker.thread
+        && worker.running
+        && !thread.is_finished()
+    {
+        thread.thread().unpark();
+        return;
+    }
+    // An idle worker clears running under this lock before returning. Its
+    // handle stays here so the next probe or shutdown can reap it.
+    if let Some(thread) = worker.thread.take()
+        && thread.join().is_err()
+    {
+        service.diagnostic("RE:Flex worker panicked".into());
+    }
+    worker.running = true;
+    let service_for_worker = service.clone();
+    match thread::Builder::new()
+        .name("reflex-service".into())
+        .spawn(move || run(service_for_worker))
+    {
+        Ok(thread) => worker.thread = Some(thread),
+        Err(e) => {
+            worker.running = false;
+            worker.scan = None;
+            service.diagnostic(format!("RE:Flex worker failed: {e}"));
+        }
+    }
+}
+
+pub(super) fn join(service: &Service) {
+    let thread = {
+        let mut worker = service.worker.lock().unwrap();
+        worker.scan = None;
+        worker.thread.take()
+    };
+    if let Some(thread) = thread {
+        thread.thread().unpark();
+        if thread.join().is_err() {
+            log::error!("RE:Flex service panicked during shutdown");
+        }
+    }
+}
+
+fn run(service: Arc<Service>) {
     let mut connections: Vec<Connection> = Vec::new();
-    let mut next_scan = Instant::now();
-    let mut next_token = 1usize;
     let mut persisted = service.registry.lock().unwrap().config.clone();
     let mut dirty_at = None;
     loop {
+        let scan = service.worker.lock().unwrap().scan.take();
         let stopping = service.stop.load(Ordering::Acquire);
-        // Collect settings even from a reader that just disconnected, before
-        // removing it. Disk I/O never happens under a device/input mutex.
-        let config = {
-            let mut r = service.registry.lock().unwrap();
-            for c in &connections {
-                r.config.devices.insert(
-                    c.device.serial.clone(),
-                    c.device.core.lock().unwrap().config.clone(),
-                );
-            }
-            r.config.clone()
-        };
-        let changed = config != persisted;
-        if changed && dirty_at.is_none() {
-            dirty_at = Some(Instant::now());
-        }
-        if changed
-            && (stopping
-                || dirty_at.is_some_and(|t: Instant| t.elapsed() >= Duration::from_millis(500)))
-        {
-            match config.save(&service.path) {
-                Ok(()) => {
-                    persisted = config;
-                    dirty_at = None;
-                    service.save_failed.store(false, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    service.save_failed.store(true, Ordering::Relaxed);
-                    service.diagnostic(format!("RE:Flex settings could not be saved: {e}"));
-                    dirty_at = Some(Instant::now());
-                }
-            }
-        }
         let mut i = 0;
         while i < connections.len() {
             if stopping
@@ -88,125 +123,159 @@ pub(super) fn run(service: Arc<Service>) {
                     service.diagnostic("RE:Flex light worker panicked".into());
                 }
                 let mut r = service.registry.lock().unwrap();
+                // Preserve the last edits even if the reader just disconnected.
                 r.config.devices.insert(
                     c.device.serial.clone(),
                     c.device.core.lock().unwrap().config.clone(),
                 );
                 r.devices.retain(|d| d.token != c.device.token);
+                service
+                    .has_devices
+                    .store(!r.devices.is_empty(), Ordering::Release);
             } else {
                 i += 1;
             }
         }
-        if stopping {
-            let config = service.registry.lock().unwrap().config.clone();
-            if config != persisted
-                && let Err(e) = config.save(&service.path)
-            {
-                service.diagnostic(format!("RE:Flex final settings save failed: {e}"));
+
+        // Disk I/O never happens under a device/input mutex.
+        let config = {
+            let mut r = service.registry.lock().unwrap();
+            for c in &connections {
+                r.config.devices.insert(
+                    c.device.serial.clone(),
+                    c.device.core.lock().unwrap().config.clone(),
+                );
             }
-            break;
+            r.config.clone()
+        };
+        let changed = config != persisted || service.save_failed.load(Ordering::Relaxed);
+        if !changed {
+            dirty_at = None;
+        } else if dirty_at.is_none() {
+            dirty_at = Some(Instant::now());
         }
-        if Instant::now() >= next_scan {
-            next_scan = Instant::now() + DISCOVERY;
-            match HidApi::new() {
-                Err(e) => service.diagnostic(format!("RE:Flex HID discovery failed: {e}")),
-                Ok(api) => {
-                    let mut candidates: BTreeMap<String, Vec<&DeviceInfo>> = BTreeMap::new();
-                    for info in api.device_list().filter(|i| candidate(i)) {
-                        let Some(serial) = info.serial_number().filter(|s| !s.trim().is_empty())
-                        else {
-                            service.diagnostic(
-                                "RE:Flex device has no serial; cannot safely associate calibration"
-                                    .into(),
-                            );
-                            continue;
-                        };
-                        candidates.entry(serial.to_owned()).or_default().push(info);
-                    }
-                    for (serial, infos) in candidates {
-                        if infos.len() != 1 {
-                            let mut r = service.registry.lock().unwrap();
-                            if !r.config.ambiguous_serials.contains(&serial) {
-                                r.config.ambiguous_serials.push(serial.clone());
-                            }
-                            drop(r);
-                            service.diagnostic(format!(
-                                "RE:Flex duplicate USB serial {serial}; devices ignored"
-                            ));
-                            for c in &connections {
-                                if c.device.serial == serial {
-                                    c.device.alive.store(false, Ordering::Release);
-                                }
-                            }
-                            continue;
-                        }
-                        if service
-                            .registry
-                            .lock()
-                            .unwrap()
-                            .config
-                            .ambiguous_serials
-                            .contains(&serial)
-                        {
-                            continue;
-                        }
-                        if connections.iter().any(|c| c.device.serial == serial) {
-                            continue;
-                        }
-                        let settings = {
-                            let mut r = service.registry.lock().unwrap();
-                            if let Some(c) = r.config.devices.get(&serial) {
-                                Some(c.clone())
-                            } else {
-                                let assigned: BTreeSet<_> = r
-                                    .config
-                                    .devices
-                                    .values()
-                                    .filter(|d| d.enabled)
-                                    .map(|d| d.player)
-                                    .collect();
-                                (0..2).find(|p| !assigned.contains(p)).map(|player| {
-                                    let c = DeviceConfig {
-                                        player,
-                                        ..Default::default()
-                                    };
-                                    r.config.devices.insert(serial.clone(), c.clone());
-                                    c
-                                })
-                            }
-                        };
-                        let Some(settings) = settings else {
-                            service.diagnostic(format!(
-                                "RE:Flex {serial}: both player assignments are occupied; review {}",
-                                service.path.display()
-                            ));
-                            continue;
-                        };
-                        if !settings.enabled {
-                            continue;
-                        }
-                        if connections
-                            .iter()
-                            .any(|c| c.device.player == settings.player)
-                        {
-                            service.diagnostic(format!(
-                                "RE:Flex {serial}: P{} is already occupied",
-                                settings.player + 1
-                            ));
-                            continue;
-                        }
-                        match connect(&api, infos[0], serial, settings, next_token, &service) {
-                            Ok(c) => {
-                                next_token += 1;
-                                connections.push(c);
-                            }
-                            Err(e) => service.diagnostic(e),
-                        }
-                    }
+        if changed
+            && (connections.is_empty()
+                || dirty_at.is_some_and(|t: Instant| t.elapsed() >= Duration::from_millis(500)))
+        {
+            match config.save(&service.path) {
+                Ok(()) => {
+                    persisted = config;
+                    dirty_at = None;
+                    service.save_failed.store(false, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    service.save_failed.store(true, Ordering::Relaxed);
+                    service.diagnostic(format!("RE:Flex settings could not be saved: {e}"));
+                    dirty_at = Some(Instant::now());
                 }
             }
         }
-        thread::sleep(Duration::from_millis(20));
+
+        if !stopping && let Some(api) = scan {
+            connect_devices(&api, &mut connections, &service);
+            continue;
+        }
+        if stopping || connections.is_empty() {
+            let mut worker = service.worker.lock().unwrap();
+            if !stopping && worker.scan.is_some() {
+                continue;
+            }
+            worker.running = false;
+            break;
+        }
+        thread::park_timeout(Duration::from_millis(20));
+    }
+}
+
+fn connect_devices(api: &HidApi, connections: &mut Vec<Connection>, service: &Arc<Service>) {
+    let mut candidates: BTreeMap<String, Vec<&DeviceInfo>> = BTreeMap::new();
+    for info in api.device_list().filter(|i| candidate(i)) {
+        let Some(serial) = info.serial_number().filter(|s| !s.trim().is_empty()) else {
+            service.diagnostic(
+                "RE:Flex device has no serial; cannot safely associate calibration".into(),
+            );
+            continue;
+        };
+        candidates.entry(serial.to_owned()).or_default().push(info);
+    }
+    for (serial, infos) in candidates {
+        if infos.len() != 1 {
+            let mut r = service.registry.lock().unwrap();
+            if !r.config.ambiguous_serials.contains(&serial) {
+                r.config.ambiguous_serials.push(serial.clone());
+            }
+            drop(r);
+            service.diagnostic(format!(
+                "RE:Flex duplicate USB serial {serial}; devices ignored"
+            ));
+            for c in connections.iter() {
+                if c.device.serial == serial {
+                    c.device.alive.store(false, Ordering::Release);
+                }
+            }
+            continue;
+        }
+        if service
+            .registry
+            .lock()
+            .unwrap()
+            .config
+            .ambiguous_serials
+            .contains(&serial)
+        {
+            continue;
+        }
+        if connections.iter().any(|c| c.device.serial == serial) {
+            continue;
+        }
+        let settings = {
+            let mut r = service.registry.lock().unwrap();
+            if let Some(c) = r.config.devices.get(&serial) {
+                Some(c.clone())
+            } else {
+                let assigned: BTreeSet<_> = r
+                    .config
+                    .devices
+                    .values()
+                    .filter(|d| d.enabled)
+                    .map(|d| d.player)
+                    .collect();
+                (0..2).find(|p| !assigned.contains(p)).map(|player| {
+                    let c = DeviceConfig {
+                        player,
+                        ..Default::default()
+                    };
+                    r.config.devices.insert(serial.clone(), c.clone());
+                    c
+                })
+            }
+        };
+        let Some(settings) = settings else {
+            service.diagnostic(format!(
+                "RE:Flex {serial}: both player assignments are occupied; review {}",
+                service.path.display()
+            ));
+            continue;
+        };
+        if !settings.enabled {
+            continue;
+        }
+        if connections
+            .iter()
+            .any(|c| c.device.player == settings.player)
+        {
+            service.diagnostic(format!(
+                "RE:Flex {serial}: P{} is already occupied",
+                settings.player + 1
+            ));
+            continue;
+        }
+        let token = service.next_token.fetch_add(1, Ordering::Relaxed);
+        match connect(api, infos[0], serial, settings, token, service) {
+            Ok(c) => connections.push(c),
+            Err(e) => service.diagnostic(e),
+        }
     }
 }
 
@@ -259,7 +328,11 @@ fn connect(
             service.diagnostic(format!("RE:Flex {} lights unavailable: {e}", d.serial));
         })
         .ok();
-    service.registry.lock().unwrap().devices.push(d.clone());
+    {
+        let mut r = service.registry.lock().unwrap();
+        r.devices.push(d.clone());
+        service.has_devices.store(true, Ordering::Release);
+    }
     system_event(service, &d, true);
     let rd = d.clone();
     let rs = service.clone();
@@ -268,12 +341,13 @@ fn connect(
         .spawn(move || read_loop(input, rd, rs))
         .map_err(|e| {
             d.alive.store(false, Ordering::Release);
-            service
-                .registry
-                .lock()
-                .unwrap()
-                .devices
-                .retain(|v| v.token != token);
+            {
+                let mut r = service.registry.lock().unwrap();
+                r.devices.retain(|v| v.token != token);
+                service
+                    .has_devices
+                    .store(!r.devices.is_empty(), Ordering::Release);
+            }
             system_event(service, &d, false);
             format!("RE:Flex input thread: {e}")
         })?;
