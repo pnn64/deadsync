@@ -284,7 +284,7 @@ impl Template {
         for call in root.debug.calls().iter() {
             if call.name.constant_index().is_none()
                 && let Some(slot) = root.constants().iter().position(|value| {
-                    value.string(&root.constant_strings) == Some(root.call_name(call))
+                    value.string(root.constant_strings()) == Some(root.call_name(call))
                 })
             {
                 fixed[offsets[entry] + slot] = true;
@@ -317,7 +317,7 @@ impl Template {
                     let key = root
                         .constants()
                         .iter()
-                        .position(|value| value.string(&root.constant_strings) == Some(bytes));
+                        .position(|value| value.string(root.constant_strings()) == Some(bytes));
                     if let Some(key) = key {
                         let slot = offsets[entry] + key;
                         let kind = match token.kind {
@@ -503,7 +503,7 @@ impl Template {
             // Every use has been checked for agreement. Only changed slots
             // can introduce a new collision, or need a replacement pool.
             for (replacement, value) in pool.iter_mut().zip(original) {
-                if replacement.same_constant(value, source, &p.constant_strings) {
+                if replacement.same_constant(value, source, p.constant_strings()) {
                     *replacement = Replacement::Original;
                 }
             }
@@ -514,7 +514,7 @@ impl Template {
                 for (other, &replacement) in pool.iter().enumerate() {
                     let equal = match replacement {
                         Replacement::Original => {
-                            value.same_constant(&original[other], source, &p.constant_strings)
+                            value.same_constant(&original[other], source, p.constant_strings())
                         }
                         _ => other > slot && value.equal(replacement, source),
                     };
@@ -686,7 +686,7 @@ mod tests {
         assert!(
             root.constants()
                 .iter()
-                .any(|constant| constant.string(&root.constant_strings) == Some(b"first"))
+                .any(|constant| constant.string(root.constant_strings()) == Some(b"first"))
         );
         assert!(matches!(
             first.data.prototypes[0]

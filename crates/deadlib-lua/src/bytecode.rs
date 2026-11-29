@@ -1,7 +1,7 @@
 //! Register instructions and structural verification of immutable compiled programs.
 
 use crate::memory::{
-    Memory, PackedDebug, Shared,
+    Memory, PackedConstants, PackedDebug, Shared,
     fallible::{SliceExt, VecExt},
 };
 use crate::{Error, ErrorKind};
@@ -443,8 +443,7 @@ pub(crate) struct PrototypeBody {
     pub instructions: crate::memory::PackedCode,
     pub gc_maps: RegisterMaps,
     /// The pool of the original body. Use `Prototype::constants` for an instance.
-    pub original_constants: Box<[Constant]>,
-    pub constant_strings: Box<[u8]>,
+    pub constant_pool: PackedConstants,
     pub registers: u16,
     pub params: u16,
     pub vararg: bool,
@@ -463,6 +462,19 @@ impl PrototypeBody {
     #[inline]
     pub(crate) fn metadata(&self) -> &[InstructionMetadata] {
         self.instructions.metadata()
+    }
+
+    #[inline]
+    pub(crate) fn constant_strings(&self) -> &[u8] {
+        self.constant_pool.strings()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_test_constants(&mut self, mut values: Vec<Constant>) {
+        let strings = self.constant_strings().to_vec();
+        self.constant_pool
+            .try_replace(&mut values, &strings)
+            .unwrap();
     }
 }
 
@@ -514,7 +526,7 @@ impl std::ops::DerefMut for Prototype {
             if let PrototypeStorage::Substituted { constants, .. } = &mut self.storage
                 && let Some(constants) = constants.take()
             {
-                body.original_constants = constants;
+                body.replace_test_constants(constants.into_vec());
             }
             Self::shift_metadata(&mut body, self.line_bias);
             self.line_bias = 0;
@@ -615,7 +627,7 @@ impl Prototype {
                 constants: Some(constants),
                 ..
             } => constants,
-            _ => &self.original_constants,
+            _ => self.constant_pool.values(),
         }
     }
 
@@ -623,7 +635,7 @@ impl Prototype {
         if let Some(index) = call.name.constant_index() {
             self.constants()
                 .get(index as usize)?
-                .string(&self.constant_strings)
+                .string(self.constant_strings())
         } else {
             call.name.bytes(self.debug.names())
         }
@@ -857,10 +869,10 @@ impl ProgramData {
                     .iter()
                     .map(|binding| std::mem::size_of_val(binding.upvalues.as_ref()))
                     .sum::<usize>()
-                + std::mem::size_of_val(prototype.original_constants.as_ref())
-                + prototype.constant_strings.len()
+                + prototype.constant_pool.heap_bytes()
                 + prototype
-                    .original_constants
+                    .constant_pool
+                    .values()
                     .iter()
                     .map(Constant::owned_bytes)
                     .sum::<usize>();
@@ -1187,7 +1199,7 @@ impl Prototype {
             || self.code().is_empty()
             || self.constants().iter().any(|constant| {
                 matches!(constant, Constant::PooledString { start, end }
-                    if start > end || *end as usize > self.constant_strings.len())
+                    if start > end || *end as usize > self.constant_strings().len())
             })
             || self.debug.upvalues().len() != self.upvalues.len()
             || self
@@ -1682,7 +1694,8 @@ mod tests {
                 }
                 3 => {
                     let constant = p
-                        .original_constants
+                        .constant_pool
+                        .values_mut()
                         .iter_mut()
                         .find(|constant| matches!(constant, Constant::PooledString { .. }))
                         .unwrap();

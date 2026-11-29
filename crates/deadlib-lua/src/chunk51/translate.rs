@@ -9,7 +9,7 @@ use crate::memory::fallible::Map as HashMap;
 use crate::{
     Error, ErrorKind,
     memory::{
-        PackedDebug,
+        PackedConstants, PackedDebug,
         fallible::{self, SliceExt, VecExt},
     },
 };
@@ -465,8 +465,7 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
         PrototypeBody {
             gc_maps: RegisterMaps::Owned(masks.try_into_boxed_slice()?),
             instructions,
-            original_constants: out.constants.try_into_boxed_slice()?,
-            constant_strings: Box::default(),
+            constant_pool: PackedConstants::from_values(out.constants.try_into_boxed_slice()?),
             registers,
             params: u16::from(p.params),
             vararg: p.vararg & 2 != 0,

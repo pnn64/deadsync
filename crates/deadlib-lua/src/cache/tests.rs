@@ -124,7 +124,7 @@ fn source_cache_round_trips_complete_metadata_and_number_bits() {
             let p=&mut data.prototypes[entry];
             let mut constants=p.constants().to_vec();
             constants.push(Constant::Number(f64::from_bits(bits)));
-            p.original_constants=constants.into_boxed_slice();
+            p.replace_test_constants(constants);
         }
         // Freeze the edited prototypes and rebuild their derived binding ranges.
         let program = Program::try_from_parts(

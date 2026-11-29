@@ -99,7 +99,7 @@ fn recycles_buffers_only_after_the_last_program_owner_drops() {
     let count = prototype.code().len();
     let code_address = prototype.code().as_ptr();
     let metadata_address = prototype.metadata().as_ptr();
-    let constants_address = prototype.original_constants.as_ptr();
+    let constants_address = prototype.constants().as_ptr();
     assert!((32..=256).contains(&count));
     let retained = program.clone();
 
@@ -113,7 +113,7 @@ fn recycles_buffers_only_after_the_last_program_owner_drops() {
     assert_eq!(slot.capacity(), 1);
     assert_eq!(body.code().as_ptr(), code_address);
     assert_eq!(body.metadata().as_ptr(), metadata_address);
-    assert_eq!(body.original_constants.as_ptr(), constants_address);
+    assert_eq!(body.constant_pool.values().as_ptr(), constants_address);
 }
 
 #[cfg(test)]
