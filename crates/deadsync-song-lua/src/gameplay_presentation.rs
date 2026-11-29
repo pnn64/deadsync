@@ -12,7 +12,7 @@ use deadsync_gameplay::GameplayProfileData;
 use deadsync_gameplay::practice::PracticeSession;
 use deadsync_notefield::{
     BuiltNotefield, CapturedActorScratch, NotefieldComposeRequest, NotefieldHudComposeResult,
-    NotefieldOptions, PreparedNotefield, TimingSegmentLabel, ViewOverride, prepare_notefield,
+    NotefieldOptions, PreparedNotefield, TimingSegmentLabel, ViewOverride,
 };
 use deadsync_noteskin::NoteskinSlot;
 
@@ -196,10 +196,10 @@ where
                 arrow_tipsy_time_s: None,
                 music_time_s: frame.music_time_s,
             };
-            let Some(prepared) = prepare_notefield(&request) else {
+            let mut scratch = stage.notefield_scratch(player);
+            let Some(prepared) = scratch.prepare(&request) else {
                 return BuiltNotefield::empty(request.geometry.screen_center_x);
             };
-            let mut scratch = stage.notefield_scratch(player);
             let sprite_source = |slot: &P::Slot| {
                 stage
                     .noteskin_assets
