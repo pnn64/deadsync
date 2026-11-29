@@ -311,11 +311,7 @@ impl Analysis {
             *value = sample as f64 * win;
         }
         let mut corr = [0f64; 33];
-        for (lag, value) in corr.iter_mut().enumerate().take(max_order + 1) {
-            for i in lag..samples.len() {
-                *value += window[i] * window[i - lag];
-            }
-        }
+        autocorrelate(window, &mut corr[..=max_order]);
         let mut coeff = [0f64; 32];
         let mut error = corr[0];
         for order in 1..=max_order {
@@ -381,6 +377,37 @@ impl Analysis {
                 .extend_from_slice(&self.rice.partitions);
         }
         Ok(())
+    }
+}
+
+fn autocorrelate(window: &[f64], corr: &mut [f64]) {
+    // Parallelize independent lags, keeping each lag's original ordered sum.
+    // Splitting one sum across accumulators would change LPC proposals and bytes.
+    let full = corr.len().min(window.len()) / 4 * 4;
+    let (groups, tail) = corr.split_at_mut(full);
+    for (group, output) in groups.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let lag = group * 4;
+        let mut sums = [0f64; 4];
+        for (shifted, &sample) in window[lag..].windows(4).zip(window) {
+            sums[0] += shifted[0] * sample;
+            sums[1] += shifted[1] * sample;
+            sums[2] += shifted[2] * sample;
+            sums[3] += shifted[3] * sample;
+        }
+        let common = window.len() - lag - 3;
+        for (lane, value) in output.iter_mut().enumerate() {
+            let mut sum = sums[lane];
+            for (&a, &b) in window[common + lag + lane..].iter().zip(&window[common..]) {
+                sum += a * b;
+            }
+            *value = sum;
+        }
+    }
+    for (index, value) in tail.iter_mut().enumerate() {
+        let lag = full + index;
+        for i in lag..window.len() {
+            *value += window[i] * window[i - lag];
+        }
     }
 }
 
@@ -676,6 +703,79 @@ pub(crate) fn resize<T: Clone>(data: &mut Vec<T>, len: usize, value: T) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_lag_sums_preserve_scalar_bits() {
+        let mut random = 0x9639_17ab_cafe_1234u64;
+        for len in [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 34, 65, 257, 4096, 65535,
+        ] {
+            for pattern in 0..5 {
+                let window: Vec<_> = (0..len)
+                    .map(|i| {
+                        random ^= random << 13;
+                        random ^= random >> 7;
+                        random ^= random << 17;
+                        let sample = match pattern {
+                            0 => {
+                                if i % 2 == 0 {
+                                    0.0
+                                } else {
+                                    -0.0
+                                }
+                            }
+                            1 => {
+                                if i % 2 == 0 {
+                                    -4_294_967_296.0
+                                } else {
+                                    4_294_967_295.0
+                                }
+                            }
+                            2 => {
+                                if i == 0 || i + 1 == len {
+                                    -32768.0
+                                } else {
+                                    0.0
+                                }
+                            }
+                            3 => f64::from(random as i32),
+                            _ => {
+                                if i % 3 == 0 {
+                                    1e-12
+                                } else {
+                                    f64::from(random as i32)
+                                }
+                            }
+                        };
+                        let weight = if len > 1 {
+                            0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / (len - 1) as f64).cos()
+                        } else {
+                            1.0
+                        };
+                        sample * weight
+                    })
+                    .collect();
+                for order in 0..=32 {
+                    if len == 65535 && order != 32 {
+                        continue;
+                    }
+                    let mut expected = [0f64; 33];
+                    for (lag, value) in expected.iter_mut().enumerate().take(order + 1) {
+                        for i in lag..window.len() {
+                            *value += window[i] * window[i - lag];
+                        }
+                    }
+                    let mut actual = [0f64; 33];
+                    autocorrelate(&window, &mut actual[..=order]);
+                    assert_eq!(
+                        actual.map(f64::to_bits),
+                        expected.map(f64::to_bits),
+                        "len={len} pattern={pattern} order={order}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn cached_hann_weights_and_signal_preserve_uncached_bits() {
