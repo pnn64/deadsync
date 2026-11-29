@@ -1978,6 +1978,96 @@ mod runtime_regression_tests {
     }
 
     #[test]
+    fn held_miss_cursor_matches_rescans_across_input_changes_and_practice_reset() {
+        let notes = [(48, 0), (49, 0), (50, 1), (51, 1), (52, 0)]
+            .into_iter()
+            .map(|(row_index, column)| ParsedNote {
+                player: 0,
+                row_index,
+                column,
+                note_type: NoteType::Tap,
+                tail_row_index: None,
+            })
+            .collect();
+        let mut state = hold_regression_state_with_notes(
+            GameplayInputPlayStyle::Versus,
+            TimingSegments {
+                bpms: vec![(0.0, 60.0)],
+                ..TimingSegments::default()
+            },
+            96,
+            notes,
+        );
+        let times: [SongTimeNs; 5] = state.chart_runtime.note_time_cache_ns[..5].try_into().unwrap();
+        let mut expected = vec![false; state.chart_runtime.notes.len()];
+        let check_frame = |state: &mut State, expected: &mut [bool], lanes, time| {
+            let inputs = lane_inputs_from_mask(lanes, state.setup.num_cols);
+            state.control.input_state.physical_pressed_lane_mask = Some(lanes);
+            track_held_misses_at_note_time_for_players(
+                &state.chart_runtime.notes,
+                &state.chart_runtime.note_time_cache_ns,
+                expected,
+                state.chart_runtime.note_ranges.ranges(),
+                &state.chart_runtime.mine_scan.next_tap_miss_cursor,
+                state.setup.num_players,
+                state.setup.cols_per_player,
+                &inputs,
+                &state.control.input_state.lane_pressed_since_ns,
+                time,
+            );
+            state.scan_held_lane_activity(time, time);
+            assert_eq!(state.hold_runtime.tap_miss_held_at_note, expected);
+        };
+        let left = input_lane_bit(0);
+        let down = input_lane_bit(1);
+        let p2_left = input_lane_bit(4);
+
+        state.press_input_lane(0, times[1] + 1);
+        state.press_input_lane(1, times[2]);
+        state.press_input_lane(4, times[0]);
+        check_frame(&mut state, &mut expected, left, times[3]);
+        assert!(expected.iter().all(|&held| !held));
+
+        state.press_input_lane(0, times[1]);
+        check_frame(&mut state, &mut expected, left, times[3]);
+        assert_eq!(&expected[..5], &[false, true, false, false, false]);
+
+        check_frame(&mut state, &mut expected, left | down | p2_left, times[3]);
+        assert_eq!(&expected[..5], &[false, true, true, true, false]);
+        assert!(expected[state.note_range_for_player(1).0]);
+
+        state.release_input_lane(0);
+        check_frame(&mut state, &mut expected, down | p2_left, times[3]);
+        state.press_input_lane(0, times[0]);
+        check_frame(&mut state, &mut expected, left | down, times[0]);
+        check_frame(&mut state, &mut expected, left | down, times[4]);
+        assert!(expected[..5].iter().all(|&held| held));
+
+        state.reset_practice_playback(song_time_ns_to_seconds(times[2]));
+        expected.fill(false);
+        state.press_input_lane(0, times[0]);
+        check_frame(&mut state, &mut expected, left, times[4]);
+        assert_eq!(&expected[..5], &[false, false, false, false, true]);
+    }
+
+    #[test]
+    fn held_miss_cursor_rechecks_pending_notes_after_offset_changes() {
+        let mut state = regression_state();
+        let first_time = state.chart_runtime.note_time_cache_ns[0];
+        let press = first_time + 10_000_000;
+        state.press_input_lane(0, press);
+        state.control.input_state.physical_pressed_lane_mask = Some(input_lane_bit(0));
+        state.scan_held_lane_activity(first_time, press);
+        assert!(!state.hold_runtime.tap_miss_held_at_note[0]);
+
+        assert!(state.apply_song_offset_delta(-0.02));
+        let shifted_time = state.chart_runtime.note_time_cache_ns[0];
+        assert!(shifted_time > press);
+        state.scan_held_lane_activity(press, shifted_time);
+        assert!(state.hold_runtime.tap_miss_held_at_note[0]);
+    }
+
+    #[test]
     fn idle_hold_housekeeping_preserves_chart_and_runtime_state() {
         let mut state = regression_state();
         assert!(state.hold_runtime.active_holds.iter().all(Option::is_none));

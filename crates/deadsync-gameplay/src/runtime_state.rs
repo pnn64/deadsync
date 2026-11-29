@@ -379,6 +379,7 @@ pub struct GameplayHoldRuntimeState {
     pub decaying_hold_indices: Vec<usize>,
     pub hold_decay_active: Vec<bool>,
     pub tap_miss_held_at_note: Vec<bool>,
+    held_miss_tracking: HeldMissTracking,
     pub pending_missed_hold_resolution: Vec<bool>,
     pub pending_missed_hold_indices: Vec<usize>,
     /// Song-lifetime, time-ordered Pump hold-resolution schedule.
@@ -415,6 +416,7 @@ impl GameplayHoldRuntimeState {
             decaying_hold_indices: Vec::with_capacity(decaying_hold_capacity),
             hold_decay_active: vec![false; notes_len],
             tap_miss_held_at_note: vec![false; notes_len],
+            held_miss_tracking: HeldMissTracking::default(),
             pending_missed_hold_resolution: vec![false; notes_len],
             pending_missed_hold_indices: Vec::with_capacity(decaying_hold_capacity),
             pump_events,
@@ -435,6 +437,7 @@ impl GameplayHoldRuntimeState {
         self.decaying_hold_indices.clear();
         self.hold_decay_active.fill(false);
         self.tap_miss_held_at_note.fill(false);
+        self.held_miss_tracking = HeldMissTracking::default();
         self.pending_missed_hold_resolution.fill(false);
         self.pending_missed_hold_indices.clear();
         self.pump_event_cursor = 0;
@@ -453,6 +456,7 @@ impl GameplayHoldRuntimeState {
         self.decaying_hold_indices.clear();
         self.hold_decay_active.clear();
         self.tap_miss_held_at_note.clear();
+        self.held_miss_tracking = HeldMissTracking::default();
         self.pending_missed_hold_resolution.clear();
         self.pending_missed_hold_indices.clear();
         self.pump_events.clear();

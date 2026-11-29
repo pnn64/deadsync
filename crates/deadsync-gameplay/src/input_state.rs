@@ -16,7 +16,9 @@ pub struct LaneInputUpdate {
 #[derive(Clone, Debug)]
 pub struct GameplayInputState {
     pub prev_inputs: [bool; MAX_COLS],
-    pub lane_pressed_since_ns: [Option<SongTimeNs>; MAX_COLS],
+    // Keep timestamp updates paired with held-miss scan invalidation.
+    lane_pressed_since_ns: [Option<SongTimeNs>; MAX_COLS],
+    held_miss_press_changes: LaneMask,
     /// InputFilter GetSecsHeld snapshot: age of the reported physical transition.
     pub input_age_seconds: [f32; MAX_COLS],
     /// Current InputFilter down state, including input held before Player load.
@@ -33,6 +35,7 @@ impl Default for GameplayInputState {
         Self {
             prev_inputs: [false; MAX_COLS],
             lane_pressed_since_ns: [None; MAX_COLS],
+            held_miss_press_changes: 0,
             input_age_seconds: [0.0; MAX_COLS],
             physical_pressed_lane_mask: None,
             replay_input_ages: ReplayInputAgeState::default(),
@@ -120,8 +123,16 @@ impl GameplayInputState {
     #[inline(always)]
     pub fn press_lane(&mut self, lane_idx: usize, event_music_time_ns: SongTimeNs) {
         if let Some(slot) = self.lane_pressed_since_ns.get_mut(lane_idx) {
+            if slot.is_none_or(|previous| event_music_time_ns < previous) {
+                self.held_miss_press_changes |= input_lane_bit(lane_idx);
+            }
             *slot = Some(event_music_time_ns);
         }
+    }
+
+    #[inline]
+    fn take_held_miss_press_changes(&mut self) -> LaneMask {
+        std::mem::take(&mut self.held_miss_press_changes)
     }
 
     #[inline(always)]
@@ -135,6 +146,7 @@ impl GameplayInputState {
     pub fn reset_live_state(&mut self) {
         self.prev_inputs.fill(false);
         self.lane_pressed_since_ns.fill(None);
+        self.held_miss_press_changes = 0;
         self.input_age_seconds.fill(0.0);
         self.physical_pressed_lane_mask = None;
         self.replay_input_ages.clear();

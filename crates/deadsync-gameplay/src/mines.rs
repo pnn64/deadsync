@@ -503,23 +503,74 @@ pub const fn note_tracks_held_miss(note_type: NoteType) -> bool {
     matches!(note_type, NoteType::Tap | NoteType::Hold | NoteType::Roll)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct HeldMissCursor {
+    next_note: usize,
+    next_note_time_ns: SongTimeNs,
+    checked_through_ns: SongTimeNs,
+}
+
+impl Default for HeldMissCursor {
+    fn default() -> Self {
+        Self {
+            next_note: 0,
+            next_note_time_ns: INVALID_SONG_TIME_NS,
+            checked_through_ns: INVALID_SONG_TIME_NS,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct HeldMissTracking {
+    cursors: [HeldMissCursor; MAX_PLAYERS],
+    pressed_lanes: LaneMask,
+}
+
+impl HeldMissTracking {
+    #[inline]
+    fn update_pressed_lanes(
+        &mut self,
+        pressed_lanes: LaneMask,
+        press_changes: LaneMask,
+        pressed_since_ns: &[Option<SongTimeNs>; MAX_COLS],
+        num_players: usize,
+        cols_per_player: usize,
+    ) {
+        let mut expanded_lanes = pressed_lanes & (!self.pressed_lanes | press_changes);
+        self.pressed_lanes = pressed_lanes;
+        while expanded_lanes != 0 {
+            let column = expanded_lanes.trailing_zeros() as usize;
+            expanded_lanes &= expanded_lanes - 1;
+            let player = player_index_for_column(num_players, cols_per_player, column);
+            let cursor = &mut self.cursors[player];
+            // A late edge or a newly effective physical input can cover
+            // notes we already passed. Rescan from the pending miss cursor.
+            if pressed_since_ns[column].is_some_and(|time| time <= cursor.checked_through_ns) {
+                *cursor = HeldMissCursor::default();
+            }
+        }
+    }
+}
+
+/// Latches held misses through the current time and returns the first unvisited index.
+#[inline]
 pub fn track_held_misses_at_note_time_for_player(
     notes: &[Note],
     note_times_ns: &[SongTimeNs],
     tap_miss_held_at_note: &mut [bool],
     note_range: (usize, usize),
     col_range: (usize, usize),
-    next_tap_miss_cursor: usize,
+    start_cursor: usize,
     inputs: &[bool; MAX_COLS],
     pressed_since_ns: &[Option<SongTimeNs>; MAX_COLS],
     music_time_ns: SongTimeNs,
-) {
+) -> usize {
     let note_end = note_range
         .1
         .min(notes.len())
         .min(note_times_ns.len())
         .min(tap_miss_held_at_note.len());
-    let mut cursor = next_tap_miss_cursor.max(note_range.0.min(note_end));
+    let mut cursor = start_cursor.max(note_range.0.min(note_end));
     let col_start = col_range.0.min(MAX_COLS);
     let col_end = col_range.1.min(MAX_COLS).max(col_start);
 
@@ -548,6 +599,7 @@ pub fn track_held_misses_at_note_time_for_player(
         }
         cursor += 1;
     }
+    cursor
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
