@@ -208,8 +208,17 @@ pub trait NoteskinSlot: Sized {
         [1.0; 2]
     }
 
+    /// A fixed sample when frame and elapsed time cannot affect this slot's UVs.
+    fn static_note_uv(&self, _translation: Option<[f32; 2]>) -> Option<[f32; 4]> {
+        None
+    }
+
     fn uv_for_note_at(&self, frame_index: usize, elapsed: f32, translation: [f32; 2]) -> [f32; 4] {
-        let mut uv = self.uv_for_frame_at(frame_index, elapsed);
+        self.translate_note_uv(self.uv_for_frame_at(frame_index, elapsed), translation)
+    }
+
+    #[inline]
+    fn translate_note_uv(&self, mut uv: [f32; 4], translation: [f32; 2]) -> [f32; 4] {
         let scale = self.uv_translation_scale();
         for axis in 0..2 {
             let shift = translation[axis] * scale[axis];

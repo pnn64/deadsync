@@ -1,3 +1,4 @@
+use crate::note_animation::NoteAnimationSamples;
 use crate::notes::LaneWindowCursor;
 use deadlib_present::actors::{Actor, FlatTexturedMesh, SizeSpec};
 use deadlib_render_core::{BlendMode, TMeshCacheKey, TexturedMeshVertex};
@@ -78,6 +79,7 @@ pub struct ModelMeshCache {
     collect_hit_stats: bool,
     stats: ModelMeshCacheStats,
     frame_stats: NoteskinFrameCacheStats,
+    pub(crate) note_animation: NoteAnimationSamples,
     note_window_cursors: [LaneWindowCursor; MAX_COLS],
     hold_window_cursors: [LaneWindowCursor; MAX_COLS],
 }
@@ -102,6 +104,7 @@ impl ModelMeshCache {
             stable_ids.len()
         };
         let mut cache = Self::with_capacity(capacity);
+        cache.note_animation = NoteAnimationSamples::new();
         for skin in skins.into_iter().flatten() {
             skin.for_each_slot(|slot| {
                 let retained = cache.prewarm_slot(slot);
@@ -124,6 +127,7 @@ impl ModelMeshCache {
             collect_hit_stats: false,
             stats: ModelMeshCacheStats::default(),
             frame_stats: NoteskinFrameCacheStats::default(),
+            note_animation: NoteAnimationSamples::default(),
             note_window_cursors: [LaneWindowCursor::default(); MAX_COLS],
             hold_window_cursors: [LaneWindowCursor::default(); MAX_COLS],
         }
@@ -159,6 +163,7 @@ impl ModelMeshCache {
     #[inline(always)]
     pub fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1).max(1);
+        self.note_animation.begin_frame();
     }
 
     #[inline(always)]

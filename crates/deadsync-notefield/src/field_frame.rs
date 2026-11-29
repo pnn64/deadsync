@@ -830,6 +830,7 @@ fn compose_field_contents<S, F>(
                 flat_draws,
                 hold_mesh_scratch,
                 HoldBodyCapRequest {
+                    animation: Some(&model_cache.note_animation),
                     body_slot: hold_plan.body_slot,
                     top_cap_slot: hold_plan.top_cap_slot,
                     bottom_cap_slot: hold_plan.bottom_cap_slot,
@@ -943,13 +944,12 @@ fn compose_field_contents<S, F>(
                 .then_some((slot, draw, note_scale, base_size, model))
         });
         if let Some((head_slot, draw, note_scale, base_size, model)) = head_slot {
-            let frame_index = head_slot.frame_index_from_phase(hold_part_phase);
-            let uv_elapsed = if head_slot.uv_uses_phase() {
-                hold_part_phase
-            } else {
-                elapsed
-            };
-            let uv = head_slot.uv_for_note_at(frame_index, uv_elapsed, hold_head_translation);
+            let uv = model_cache.note_animation.note_uv(
+                head_slot,
+                hold_part_phase,
+                elapsed,
+                hold_head_translation,
+            );
             let local_offset = [draw.pos[0] * note_scale, draw.pos[1] * note_scale];
             let local_offset_rot_sin_cos = head_slot.base_rot_sin_cos();
             let model_center =
@@ -1047,13 +1047,12 @@ fn compose_field_contents<S, F>(
                 );
             });
         } else if let Some(note_slot) = ns.notes.get(note_idx) {
-            let frame_index = note_slot.frame_index_from_phase(hold_part_phase);
-            let uv_elapsed = if note_slot.uv_uses_phase() {
-                hold_part_phase
-            } else {
-                elapsed
-            };
-            let uv = note_slot.uv_for_note_at(frame_index, uv_elapsed, hold_head_translation);
+            let uv = model_cache.note_animation.note_uv(
+                note_slot,
+                hold_part_phase,
+                elapsed,
+                hold_head_translation,
+            );
             let size = scale_sprite_to_arrow(note_slot.size(), hold_head_target_arrow_px);
             let draw = song_lua_note_model_draw(
                 model_cache.draw_at(note_slot, elapsed, current_beat),
@@ -1543,13 +1542,9 @@ fn compose_visible_notes<S, F>(
                     });
                 } else if let Some(note_slot) = ns.notes.get(note_idx) {
                     let phase = notes.part_phases[tap_part as usize].phase_for_note(note.beat);
-                    let frame_index = note_slot.frame_index_from_phase(phase);
-                    let uv_elapsed = if note_slot.uv_uses_phase() {
-                        phase
-                    } else {
-                        elapsed
-                    };
-                    let uv = note_slot.uv_for_note_at(frame_index, uv_elapsed, translation);
+                    let uv = model_cache
+                        .note_animation
+                        .note_uv(note_slot, phase, elapsed, translation);
                     let size = scale_sprite_to_arrow(note_slot.size(), target_arrow_px);
                     let center = [column_center_x, y_pos];
                     let draw = song_lua_note_model_draw(
@@ -1643,9 +1638,7 @@ fn compose_flat_noteskin_layer<S, F>(
     {
         return;
     }
-    let frame_index = slot.frame_index_from_phase(phase);
-    let uv_elapsed = if slot.uv_uses_phase() { phase } else { elapsed };
-    let uv = slot.uv_for_note_at(frame_index, uv_elapsed, translation);
+    let uv = model_cache.note_animation.note_uv(slot, phase, elapsed, translation);
     let local_offset = [draw.pos[0] * scale, draw.pos[1] * scale];
     let rotation_sin_cos = slot.base_rot_sin_cos();
     let blend = if draw.blend_add {
@@ -1718,10 +1711,8 @@ fn compose_flat_single_slot<S, F>(
     S: NoteskinSlot,
     F: Fn(&S) -> SpriteSource,
 {
-    let frame_index = slot.frame_index_from_phase(phase);
     let model = slot.model();
-    let uv_elapsed = if slot.uv_uses_phase() { phase } else { elapsed };
-    let uv = slot.uv_for_note_at(frame_index, uv_elapsed, translation);
+    let uv = model_cache.note_animation.note_uv(slot, phase, elapsed, translation);
     let size = note_slot_base_size(slot, model, scale);
     let draw = song_lua_note_model_draw(
         model_cache.draw_at(slot, elapsed, current_beat),
@@ -2286,6 +2277,7 @@ fn finish_field_camera(
 #[cfg(test)]
 mod note_layer_tests {
     use super::*;
+    use crate::note_animation::NoteFrameClock;
     use deadsync_noteskin::{ModelDrawState, ModelMesh, SpriteDefinition};
     use std::cell::Cell;
     use std::sync::Arc;
@@ -2317,18 +2309,17 @@ mod note_layer_tests {
         fn base_rot_sin_cos(&self) -> [f32; 2] {
             [0.0, 1.0]
         }
-        fn frame_index(&self, _time: f32, _beat: f32) -> usize {
-            0
+        fn frame_index(&self, time: f32, beat: f32) -> usize {
+            self.frame_samples.set(self.frame_samples.get() + 1);
+            ((time + beat) * 4.0) as usize
         }
         fn frame_index_from_phase(&self, phase: f32) -> usize {
-            assert_eq!(phase, 0.25);
             self.frame_samples.set(self.frame_samples.get() + 1);
-            2
+            (phase * 8.0) as usize
         }
         fn uv_for_frame_at(&self, frame: usize, elapsed: f32) -> [f32; 4] {
-            assert_eq!((frame, elapsed), (2, 3.0));
             self.uv_samples.set(self.uv_samples.get() + 1);
-            [0.125, 0.25, 0.5, 0.75]
+            [frame as f32 * 0.0625, elapsed / 12.0, 0.5, 0.75]
         }
         fn model_draw_at(&self, _time: f32, _beat: f32) -> ModelDrawState {
             self.draw
@@ -2345,6 +2336,64 @@ mod note_layer_tests {
         fn model_uv_params(&self, uv: [f32; 4]) -> ([f32; 2], [f32; 2], [f32; 2]) {
             ([uv[2] - uv[0], uv[3] - uv[1]], [uv[0], uv[1]], [0.0; 2])
         }
+    }
+
+    #[test]
+    fn visible_note_samples_match_direct_uvs_and_expire_with_the_frame() {
+        let make_slot = || TestSlot {
+            def: SpriteDefinition::default(),
+            draw: ModelDrawState::default(),
+            model: None,
+            frame_samples: Cell::new(0),
+            uv_samples: Cell::new(0),
+        };
+        let slot = make_slot();
+        let other_slot = make_slot();
+        let mut cache = ModelMeshCache::default();
+        cache.note_animation = crate::note_animation::NoteAnimationSamples::new();
+        cache.begin_frame();
+        let phase = NoteFrameClock::Phase(0.25);
+        let other_phase = NoteFrameClock::Phase(0.5);
+        let base_offset = Some([0.0, 0.0]);
+        for clock in [phase, other_phase, phase, other_phase] {
+            cache.note_animation.uv(&slot, clock, 3.0, base_offset);
+        }
+        assert_eq!(slot.uv_samples.get(), 2);
+        cache.begin_frame();
+        let cases = [
+            (&slot, phase, 3.0, base_offset),
+            (&slot, other_phase, 3.0, base_offset),
+            (&slot, phase, 4.0, base_offset),
+            (&slot, phase, 3.0, Some([0.125, -0.25])),
+            (&slot, phase, 3.0, Some([-0.0, 0.0])),
+            (&slot, phase, 3.0, None),
+            (
+                &slot,
+                NoteFrameClock::Actor { seconds: 0.25, beat: 0.0 },
+                3.0,
+                None,
+            ),
+            (
+                &slot,
+                NoteFrameClock::Actor { seconds: 0.25, beat: 1.0 },
+                3.0,
+                None,
+            ),
+            (&other_slot, phase, 3.0, base_offset),
+        ];
+        for (slot, clock, elapsed, translation) in cases {
+            let before = slot.uv_samples.get();
+            let expected = clock.sample_uv(slot, elapsed, translation).map(f32::to_bits);
+            for _ in 0..2 {
+                let uv = cache.note_animation.uv(slot, clock, elapsed, translation);
+                assert_eq!(uv.map(f32::to_bits), expected);
+            }
+            assert_eq!(slot.uv_samples.get(), before + 2);
+            assert_eq!(slot.frame_samples.get(), before + 2);
+        }
+        cache.begin_frame();
+        cache.note_animation.uv(&other_slot, phase, 3.0, base_offset);
+        assert_eq!(other_slot.uv_samples.get(), 3);
     }
 
     #[test]

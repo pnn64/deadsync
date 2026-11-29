@@ -1,4 +1,5 @@
 use crate::feedback::{hold_glow_color, itg_actor_glow_alpha};
+use crate::note_animation::{NoteAnimationSamples, NoteFrameClock};
 use crate::style::*;
 use crate::transforms::{
     NoteAlphaParams, NoteAppearanceCache, appearance_needs_rows, appearance_note_alpha_glow_cached,
@@ -106,6 +107,7 @@ struct HoldPathEndpoint {
 /// Canonical body and cap inputs after concrete noteskin/state resolution.
 #[derive(Debug)]
 pub(crate) struct HoldBodyCapRequest<'a, S> {
+    pub animation: Option<&'a NoteAnimationSamples>,
     pub body_slot: Option<&'a S>,
     pub top_cap_slot: Option<&'a S>,
     pub bottom_cap_slot: Option<&'a S>,
@@ -149,6 +151,19 @@ impl<S> HoldBodyCapRequest<'_, S> {
         sample.rotation_y_deg.unwrap_or_else(|| {
             self.rotation_y_deg + visual_note_rotation_y(sample.adjusted_travel, self.twirl)
         })
+    }
+}
+
+impl<S: NoteskinSlot> HoldBodyCapRequest<'_, S> {
+    #[inline]
+    fn part_uv(&self, slot: &S, phase: f32, translation: [f32; 2], is_model: bool) -> [f32; 4] {
+        let uv_elapsed = if is_model { phase } else { self.elapsed_s };
+        let clock = NoteFrameClock::Phase(phase);
+        if let Some(animation) = self.animation {
+            animation.uv(slot, clock, uv_elapsed, Some(translation))
+        } else {
+            clock.sample_uv(slot, uv_elapsed, Some(translation))
+        }
     }
 }
 
@@ -645,17 +660,16 @@ where
         return RenderedHoldBody::default();
     }
 
-    let body_frame = body_slot.frame_index_from_phase(request.body_phase);
     let scale = request.target_arrow_px / 64.0;
     let segment_height = (texture_height * scale).max(f32::EPSILON);
     let is_model = body_slot.model().is_some();
-    let uv_elapsed = if is_model {
-        request.body_phase
-    } else {
-        request.elapsed_s
-    };
     let body_uv = maybe_flip_uv_vert(
-        body_slot.uv_for_note_at(body_frame, uv_elapsed, request.body_uv_translation),
+        request.part_uv(
+            body_slot,
+            request.body_phase,
+            request.body_uv_translation,
+            is_model,
+        ),
         request.body_flipped,
     );
     let visible_top_distance = clipped_top - request.y_head;
@@ -1372,16 +1386,15 @@ fn compose_top_cap<S, F, P>(
     {
         return;
     }
-    let frame = slot.frame_index_from_phase(request.top_cap_phase);
     let is_model = slot.model().is_some();
-    let uv_elapsed = if is_model {
-        request.top_cap_phase
-    } else {
-        request.elapsed_s
-    };
     // NoteDisplay::DrawHoldPart flips top/bottom only, including swapped caps.
     let uv = maybe_flip_uv_vert(
-        slot.uv_for_note_at(frame, uv_elapsed, request.top_cap_uv_translation),
+        request.part_uv(
+            slot,
+            request.top_cap_phase,
+            request.top_cap_uv_translation,
+            is_model,
+        ),
         request.body_flipped,
     );
     let [u0, mut v0, u1, mut v1] = uv;
@@ -1692,15 +1705,14 @@ fn compose_bottom_cap<S, F, P>(
     {
         return;
     }
-    let frame = slot.frame_index_from_phase(request.bottom_cap_phase);
     let is_model = slot.model().is_some();
-    let uv_elapsed = if is_model {
-        request.bottom_cap_phase
-    } else {
-        request.elapsed_s
-    };
     let uv = maybe_flip_uv_vert(
-        slot.uv_for_note_at(frame, uv_elapsed, request.bottom_cap_uv_translation),
+        request.part_uv(
+            slot,
+            request.bottom_cap_phase,
+            request.bottom_cap_uv_translation,
+            is_model,
+        ),
         request.body_flipped,
     );
     let [u0, base_v0, u1, base_v1] = uv;
@@ -2442,6 +2454,7 @@ mod tests {
             ..NoteAlphaParams::default()
         };
         HoldBodyCapRequest {
+            animation: None,
             body_slot: body,
             top_cap_slot: top,
             bottom_cap_slot: bottom,
@@ -4356,6 +4369,8 @@ mod tests {
                     TestSlot::sprite("bottom")
                 };
                 let mut request = body_cap_request(None, Some(&top), Some(&bottom));
+                let animation = NoteAnimationSamples::new();
+                request.animation = Some(&animation);
                 request.y_tail = 80.0;
                 request.body_flipped = flipped;
                 request.lane_reverse = reverse;
@@ -4363,13 +4378,16 @@ mod tests {
                 request.top_cap_uv_translation = [0.01, 0.02];
                 request.bottom_cap_uv_translation = [0.01, 0.02];
                 let mut draws = Vec::new();
-                compose_hold_body_caps(
-                    &mut draws,
-                    &mut HoldMeshScratch::default(),
-                    request,
-                    &|y, _| straight_path(y),
-                    &test_source,
-                );
+                for _ in 0..2 {
+                    draws.clear();
+                    compose_hold_body_caps(
+                        &mut draws,
+                        &mut HoldMeshScratch::default(),
+                        request,
+                        &|y, _| straight_path(y),
+                        &test_source,
+                    );
+                }
                 assert_eq!(draws.len(), 4);
                 let [u0, mut v0, u1, mut v1] = [
                     0.1_f32 + 0.01,
