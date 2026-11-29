@@ -90,6 +90,12 @@ pub(crate) struct HoldPathSample {
     pub cap_step: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StaticHoldBodyPosition {
+    pub center_x: f32,
+    pub world_z: f32,
+}
+
 #[derive(Clone, Copy)]
 struct HoldPathEndpoint {
     y: f32,
@@ -125,6 +131,8 @@ pub(crate) struct HoldBodyCapRequest<'a, S> {
     pub appearance: NoteAlphaParams,
     pub appearance_cache: NoteAppearanceCache,
     pub use_legacy_sprites: bool,
+    /// Legacy sprite bodies with constant position, no twist, and full alpha.
+    pub static_body_position: Option<StaticHoldBodyPosition>,
     pub rotation_y_deg: f32,
     pub twirl: f32,
     pub depth_test: bool,
@@ -799,6 +807,8 @@ where
     P: Fn(f32) -> HoldPathSample,
 {
     let [u0, u1, v_top, v_bottom] = uv;
+    let width = scale_hold_part(slot.source_size(), request.target_arrow_px)[0];
+    let static_rotation_y_deg = request.rotation_y_deg + 0.0;
     let mut rendered = RenderedHoldBody::default();
     let mut emitted = 0;
     while phase + SEGMENT_PHASE_EPS < phase_end && emitted < max_segments {
@@ -829,8 +839,26 @@ where
             request.lane_reverse && request.top_anchor_reverse,
         );
         let center_y = f32::midpoint(segment_top, segment_bottom);
-        let sample = sample_path(center_y);
-        let (alpha, glow) = hold_alpha_glow(request, sample);
+        let (center_x, world_z, rotation_y_deg, alpha, glow) =
+            if let Some(position) = request.static_body_position {
+                (
+                    position.center_x,
+                    position.world_z,
+                    static_rotation_y_deg,
+                    1.0,
+                    0.0,
+                )
+            } else {
+                let sample = sample_path(center_y);
+                let (alpha, glow) = hold_alpha_glow(request, sample);
+                (
+                    sample.center_x,
+                    sample.world_z,
+                    request.path_rotation(sample),
+                    alpha,
+                    glow,
+                )
+            };
         if alpha > f32::EPSILON || glow > f32::EPSILON {
             rendered.top = Some(rendered.top.map_or(segment_top, |v| v.min(segment_top)));
             rendered.bottom = Some(
@@ -842,20 +870,17 @@ where
                 draws,
                 HoldSpritePass {
                     slot,
-                    center: [sample.center_x, center_y],
-                    size: [
-                        scale_hold_part(slot.source_size(), request.target_arrow_px)[0],
-                        segment_size,
-                    ],
+                    center: [center_x, center_y],
+                    size: [width, segment_size],
                     uv: [u0, v0, u1, v1],
-                    rotation_y_deg: request.path_rotation(sample),
+                    rotation_y_deg,
                     rotation_z_deg: 0.0,
                     diffuse: request.diffuse,
                     alpha,
                     glow,
                     diffuse_z: request.body_z,
                     glow_z: request.glow_z,
-                    world_z: sample.world_z,
+                    world_z,
                 },
                 sprite_source,
             );
@@ -2440,6 +2465,7 @@ mod tests {
             appearance,
             appearance_cache: crate::transforms::note_appearance_cache(9.0, 0.0, appearance),
             use_legacy_sprites: true,
+            static_body_position: None,
             rotation_y_deg: 0.0,
             twirl: 0.0,
             depth_test: false,
@@ -2803,6 +2829,104 @@ mod tests {
                         _ => panic!("hold caps emit sprites or textured meshes"),
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn static_hold_tiles_match_sampled_draws_bitwise() {
+        use std::cell::Cell;
+
+        let mut body = TestSlot::sprite("body");
+        body.def.size = [24, 16];
+        let mut top = TestSlot::sprite("top");
+        top.def.size = [20, 12];
+        let mut bottom = TestSlot::sprite("bottom");
+        bottom.def.size = [28, 12];
+        let mut scratch = HoldMeshScratch::with_columns(0);
+        let appearance = NoteAlphaParams::default();
+        let mut request = body_cap_request(Some(&body), Some(&top), Some(&bottom));
+        request.appearance = appearance;
+        request.appearance_cache = crate::transforms::note_appearance_cache(9.0, 0.0, appearance);
+        request.y_tail = 300.25;
+        request.draw_span = Some((106.25, 299.0));
+        request.draw_bounds = [94.0, 306.5];
+        request.diffuse = [0.25, 0.55, 0.75, 0.75];
+        request.body_uv_translation = [0.125, -0.25];
+        request.rotation_y_deg = -0.0;
+
+        for zoom in [0.5, 1.0, 1.5] {
+            for (reverse, top_anchor) in [(false, false), (true, false), (true, true)] {
+                request.target_arrow_px = 64.0 * zoom;
+                request.lane_reverse = reverse;
+                request.body_flipped = reverse;
+                request.top_anchor_reverse = top_anchor;
+                let position = StaticHoldBodyPosition {
+                    center_x: -112.375 * zoom,
+                    world_z: if reverse { -0.0 } else { 14.25 * zoom },
+                };
+                let calls = Cell::new(0);
+                let sample_path = |y: f32, _| {
+                    calls.set(calls.get() + 1);
+                    HoldPathSample {
+                        adjusted_travel: (y - 104.5) * if reverse { -1.0 } else { 1.0 },
+                        center_x: position.center_x,
+                        world_z: position.world_z,
+                        arrow_px: request.target_arrow_px,
+                        ..HoldPathSample::default()
+                    }
+                };
+                let mut sampled = Vec::new();
+                compose_hold_body_caps(
+                    &mut sampled,
+                    &mut scratch,
+                    request,
+                    &sample_path,
+                    &test_source,
+                );
+                let sampled_calls = calls.replace(0);
+                let mut reused = Vec::new();
+                compose_hold_body_caps(
+                    &mut reused,
+                    &mut scratch,
+                    HoldBodyCapRequest {
+                        static_body_position: Some(position),
+                        ..request
+                    },
+                    &sample_path,
+                    &test_source,
+                );
+                assert_eq!(sampled.len(), reused.len());
+                let mut body_tiles = 0;
+                for (expected, actual) in sampled.iter().zip(&reused) {
+                    let (FlatDraw::Sprite(expected), FlatDraw::Sprite(actual)) = (expected, actual)
+                    else {
+                        panic!("expected a legacy hold sprite");
+                    };
+                    let key = expected.source.texture_key();
+                    body_tiles += usize::from(key == Some("body"));
+                    assert_eq!(actual.source.texture_key(), key);
+                    assert_eq!(
+                        actual.center.map(f32::to_bits),
+                        expected.center.map(f32::to_bits),
+                    );
+                    assert_eq!(actual.size.map(f32::to_bits), expected.size.map(f32::to_bits));
+                    assert_eq!(
+                        actual.uv_rect.map(f32::to_bits),
+                        expected.uv_rect.map(f32::to_bits),
+                    );
+                    assert_eq!(actual.world_z.to_bits(), expected.world_z.to_bits());
+                    assert_eq!(actual.rot_y_deg.to_bits(), expected.rot_y_deg.to_bits());
+                    assert_eq!(actual.tint.map(f32::to_bits), expected.tint.map(f32::to_bits));
+                    assert_eq!(actual.glow.map(f32::to_bits), expected.glow.map(f32::to_bits));
+                    assert_eq!(
+                        (actual.flip_x, actual.flip_y, actual.z),
+                        (expected.flip_x, expected.flip_y, expected.z),
+                    );
+                }
+                assert!(body_tiles > 1);
+                assert!(calls.get() > 0, "caps still sample their endpoints");
+                assert_eq!(sampled_calls, calls.get() + body_tiles);
             }
         }
     }
