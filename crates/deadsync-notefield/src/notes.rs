@@ -5,6 +5,7 @@ use crate::transforms::{
     apply_accel_y_with_peak_cached, move_col_extra, tipsy_y_extra,
 };
 use crate::note_animation::NoteFrameClock;
+use crate::note_layers::model_layer_group_end;
 use crate::{
     ModelMeshCache, itg_actor_glow_alpha, model_tint, noteskin_model_flat_draw_cached,
     song_lua_note_model_draw,
@@ -44,6 +45,8 @@ pub(crate) struct NoteLayerRequest<'a, S> {
 /// Slot lookup and size calculation remain owned by the concrete theme adapter.
 pub(crate) struct MineLayerRequest<'a, S> {
     pub layers: &'a [S],
+    pub layer_groups: Option<&'a [usize]>,
+    pub groups_after_gradient: Option<&'a [usize]>,
     pub gradient_slot: Option<&'a S>,
     pub gradient_size_ratio: f32,
     pub center: [f32; 2],
@@ -158,17 +161,16 @@ pub(crate) fn compose_flat_note_layer<S, F>(
 pub(crate) fn compose_flat_note_layers<S: NoteskinSlot>(
     draws: &mut Vec<FlatDraw>,
     slots: &[S],
+    group_ends: Option<&[usize]>,
     mut compose: impl FnMut(usize, &S, &mut Vec<FlatDraw>),
 ) {
-    let mut start = 0;
-    while start < slots.len() {
-        let actor = slots[start].model_actor_id();
-        let mut end = start + 1;
-        if let Some(actor) = actor {
-            while end < slots.len() && slots[end].model_actor_id() == Some(actor) {
-                end += 1;
-            }
+    if group_ends == Some(&[]) {
+        for (index, slot) in slots.iter().enumerate() {
+            compose(index, slot, draws);
         }
+        return;
+    }
+    let mut emit_group = |start, end, draws: &mut Vec<FlatDraw>| {
         let draw_start = draws.len();
         for (index, slot) in slots[start..end].iter().enumerate() {
             compose(start + index, slot, draws);
@@ -176,6 +178,18 @@ pub(crate) fn compose_flat_note_layers<S: NoteskinSlot>(
         if end - start > 1 {
             partition_model_diffuse_before_glow(&mut draws[draw_start..]);
         }
+    };
+    let mut start = 0;
+    if let Some(ends) = group_ends {
+        for &end in ends {
+            emit_group(start, end, draws);
+            start = end;
+        }
+        return;
+    }
+    while start < slots.len() {
+        let end = model_layer_group_end(slots, start);
+        emit_group(start, end, draws);
         start = end;
     }
 }
@@ -235,7 +249,13 @@ pub(crate) fn compose_flat_mine_layers<S, F, Z>(
         false
     };
     let layer_start = usize::from(use_gradient);
-    compose_flat_note_layers(draws, &request.layers[layer_start..], |index, slot, draws| {
+    let slots = &request.layers[layer_start..];
+    let groups = if use_gradient {
+        request.groups_after_gradient
+    } else {
+        request.layer_groups
+    };
+    compose_flat_note_layers(draws, slots, groups, |index, slot, draws| {
         let index = index + layer_start;
         compose_flat_mine_slot(
             draws,
@@ -1585,7 +1605,7 @@ mod tests {
         });
         let mut draws = Vec::new();
         let mut cache = ModelMeshCache::default();
-        compose_flat_note_layers(&mut draws, &layers, |_, slot, draws| {
+        compose_flat_note_layers(&mut draws, &layers, None, |_, slot, draws| {
             compose_flat_note_layer(draws, &mut cache, layer_request(slot), &|_| {
                 panic!("model-backed note layers must retain their geometry")
             });
@@ -1641,7 +1661,7 @@ mod tests {
         }
         let mut draws = Vec::new();
         let mut cache = ModelMeshCache::default();
-        compose_flat_note_layers(&mut draws, &layers, |index, slot, draws| {
+        compose_flat_note_layers(&mut draws, &layers, Some(&[1, 3, 5, 6]), |index, slot, draws| {
             let mut request = layer_request(slot);
             request.model_center[0] = index as f32;
             request.sprite_center[0] = index as f32;
@@ -1729,6 +1749,8 @@ mod tests {
     ) -> MineLayerRequest<'a, GlowSlot> {
         MineLayerRequest {
             layers,
+            layer_groups: None,
+            groups_after_gradient: None,
             gradient_slot,
             gradient_size_ratio: 0.25,
             center: [30.0, 40.0],

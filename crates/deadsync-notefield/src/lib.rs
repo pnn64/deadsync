@@ -18,6 +18,7 @@ mod measure_actors;
 mod measure_lines;
 mod mini_indicator;
 mod note_animation;
+mod note_layers;
 mod note_placement;
 mod notes;
 mod noteskin_model;
@@ -118,11 +119,12 @@ pub(crate) use frame_feedback::compose_notefield_feedback;
 pub(crate) use holds::{
     HoldBodyCapRequest, HoldEntryPlanRequest, HoldPathSample, compose_hold_body_caps,
     hold_entry_head_beat, hold_entry_plan, hold_parts_for_note_type, mine_part, scale_effect_size,
-    scale_sprite_to_arrow, song_time_ns_to_seconds, tap_part_for_note_type, tap_replacement_head,
+    scale_sprite_to_arrow, song_time_ns_to_seconds,
 };
 #[cfg(test)]
 use holds::{
     TapReplacementHead, bottom_cap_uv_window, clipped_hold_body_bounds,
+    tap_part_for_note_type, tap_replacement_head,
     hold_body_bottom_for_tail_cap, hold_body_segment_budget, hold_draw_span,
     hold_head_part_for_roll, hold_segment_bounds, hold_strip_draw, hold_strip_glow_draw,
     hold_strip_quad, hold_strip_row_3d, hold_tail_cap_bounds, scale_hold_part,

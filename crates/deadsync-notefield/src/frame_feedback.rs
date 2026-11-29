@@ -761,6 +761,7 @@ mod tests {
     struct TestSlot {
         def: SpriteDefinition,
         key: Arc<str>,
+        actor: Option<Arc<()>>,
     }
 
     impl TestSlot {
@@ -771,6 +772,7 @@ mod tests {
                     ..SpriteDefinition::default()
                 },
                 key: key.into(),
+                actor: None,
             }
         }
     }
@@ -790,6 +792,10 @@ mod tests {
 
         fn model(&self) -> Option<&ModelMesh> {
             None
+        }
+
+        fn model_actor_id(&self) -> Option<usize> {
+            self.actor.as_ref().map(|actor| Arc::as_ptr(actor) as usize)
         }
 
         fn base_rot_sin_cos(&self) -> [f32; 2] {
@@ -887,6 +893,107 @@ mod tests {
             roll: HoldVisuals::default(),
             custom_parts: Default::default(),
             note_display_metrics: NoteDisplayMetrics::default(),
+        }
+    }
+
+    #[test]
+    fn prepared_note_layers_match_direct_choices_and_keep_model_boundaries() {
+        use crate::note_layers::{NoteLayerPlan, PreparedTapColumn, TapLayers, select_tap_layers};
+        use deadsync_noteskin::{NUM_QUANTIZATIONS, NoteAnimPart};
+
+        let mut skin = noteskin();
+        skin.notes = (0..2 * NUM_QUANTIZATIONS)
+            .map(|i| TestSlot::new(format!("slot{i}")))
+            .collect();
+        let actor = Arc::new(());
+        let materials = ["mesh1", "mesh2"].map(|key| TestSlot {
+            actor: Some(Arc::clone(&actor)),
+            ..TestSlot::new(key)
+        });
+        skin.note_layers = vec![Arc::from(materials.clone())];
+        skin.lift_note_layers = vec![Arc::from([TestSlot::new("lift")])];
+        skin.hold_columns[0].head_active_layers = Some(Arc::from(materials.clone()));
+        skin.hold_columns[1].head_inactive = Some(TestSlot::new("single-head"));
+        skin.roll.head_inactive = Some(TestSlot::new("roll"));
+        skin.mine_layers = vec![Arc::from([
+            TestSlot::new("gradient-placeholder"),
+            materials[0].clone(),
+            materials[1].clone(),
+            TestSlot::new("mine-frame"),
+        ])];
+        skin.note_display_metrics.draw_hold_head_for_taps_on_same_row = true;
+        skin.note_display_metrics.draw_roll_head_for_taps_on_same_row = true;
+
+        for hold_priority in [true, false] {
+            skin.note_display_metrics.tap_hold_roll_on_row_means_hold = hold_priority;
+            let plan = NoteLayerPlan::new(&skin);
+            assert_eq!(plan.groups_for(&skin.mine_layers[0]), Some(&[1, 3, 4][..]));
+            assert_eq!(plan.groups_for(&skin.mine_layers[0][1..]), Some(&[2, 3][..]));
+            for column in 0..2 {
+                let lane = plan.column(column);
+                assert!(lane.unwrap().uses_row_flags());
+                for kind in [NoteType::Tap, NoteType::Lift, NoteType::Fake] {
+                    for quant in 0..=NUM_QUANTIZATIONS as u8 {
+                        for flags in 0..4 {
+                            let warmed = select_tap_layers(
+                                &skin, Some(&plan), lane, column, kind, quant, flags,
+                            );
+                            let direct = select_tap_layers(
+                                &skin, None, None, column, kind, quant, flags,
+                            );
+                            match (warmed, direct) {
+                                (Some(warmed), Some(direct)) => {
+                                    assert_eq!(warmed.part, direct.part);
+                                    match (warmed.layers, direct.layers) {
+                                        (TapLayers::Layers(a), TapLayers::Layers(b)) => {
+                                            assert!(std::ptr::eq(a, b));
+                                        }
+                                        (TapLayers::Slot(a), TapLayers::Slot(b))
+                                        | (TapLayers::HeadSlot(a), TapLayers::HeadSlot(b)) => {
+                                            assert!(std::ptr::eq(a, b));
+                                        }
+                                        _ => panic!("different draw paths"),
+                                    }
+                                }
+                                (None, None) => {}
+                                _ => panic!("different note eligibility"),
+                            }
+                        }
+                    }
+                }
+            }
+            let head = select_tap_layers(&skin, Some(&plan), plan.column(0), 0, NoteType::Lift, 0, 1)
+                .unwrap();
+            assert_eq!(head.part, NoteAnimPart::HoldHead);
+            assert_eq!(head.groups, Some(&[2][..]));
+        }
+
+        skin.note_display_metrics.draw_hold_head_for_taps_on_same_row = false;
+        skin.note_display_metrics.draw_roll_head_for_taps_on_same_row = false;
+        skin.lift_note_layers.clear();
+        skin.note_layers = (0..2 * NUM_QUANTIZATIONS)
+            .map(|i| Arc::from([TestSlot::new(format!("layer{i}"))]))
+            .collect();
+        let plan = NoteLayerPlan::new(&skin);
+        let lane = plan.column(1).unwrap();
+        assert!(matches!(lane, PreparedTapColumn::SingleLayers(_)));
+        assert!(!lane.uses_row_flags());
+        for (kind, part) in [
+            (NoteType::Tap, NoteAnimPart::Tap),
+            (NoteType::Lift, NoteAnimPart::Lift),
+            (NoteType::Fake, NoteAnimPart::Fake),
+        ] {
+            for quant in 0..NUM_QUANTIZATIONS {
+                let selected =
+                    select_tap_layers(&skin, Some(&plan), Some(lane), 1, kind, quant as u8, 0)
+                        .unwrap();
+                let TapLayers::Layers(slots) = selected.layers else {
+                    panic!("expected a layered note");
+                };
+                assert!(std::ptr::eq(slots, skin.note_layers[NUM_QUANTIZATIONS + quant].as_ref()));
+                assert_eq!(selected.part, part);
+                assert_eq!(selected.groups, Some(&[][..]));
+            }
         }
     }
 
