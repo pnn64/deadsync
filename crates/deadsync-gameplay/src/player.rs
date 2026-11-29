@@ -1079,8 +1079,10 @@ pub const fn apply_final_note_result(
 pub struct FinalNoteResultUpdate {
     pub effects: FinalNoteResultEffects,
     pub marked_row_entry: bool,
+    pub ready_row_entry: Option<usize>,
 }
 
+#[inline]
 pub fn apply_final_note_result_to_rows(
     notes: &mut [Note],
     row_entries: &mut [RowEntry],
@@ -1094,16 +1096,20 @@ pub fn apply_final_note_result_to_rows(
     };
     let note_type = note.note_type;
     let effects = apply_final_note_result(note, judgment, column_count);
-    let marked_row_entry = effects.mark_row_finalized
-        && mark_row_entry_note_finalized(
+    let row_update = if effects.mark_row_finalized {
+        record_row_entry_note_finalized(
             row_entries,
             note_row_entry_indices,
             note_index,
             note_type,
-        );
+        )
+    } else {
+        None
+    };
     FinalNoteResultUpdate {
         effects,
-        marked_row_entry,
+        marked_row_entry: row_update.is_some(),
+        ready_row_entry: row_update.and_then(|(index, completed)| completed.then_some(index)),
     }
 }
 

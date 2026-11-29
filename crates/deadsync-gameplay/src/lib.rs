@@ -34,7 +34,8 @@ use deadsync_rules::timing::{
     classify_offset_ns_with_disabled_windows, combo_multipliers_at_beat,
     largest_enabled_tap_window_ns,
 };
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::hash::Hasher;
 use std::path::PathBuf;
 use std::sync::{

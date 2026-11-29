@@ -617,6 +617,12 @@ where
         num_players,
         notes.len() / 2,
     );
+    let mut row_indices = GameplayRowIndexState::new(
+        row_entry_ranges,
+        row_entry_ranges.map(|(start, _)| start),
+        note_row_entry_indices,
+    );
+    row_indices.initialize_ready_judged_rows(&row_entries);
     let cache_build_ms = cache_build_started.elapsed().as_secs_f64() * 1000.0;
 
     let timing_prep_started = Instant::now();
@@ -740,8 +746,6 @@ where
 
     let note_range_start: [usize; MAX_PLAYERS] =
         std::array::from_fn(|player| note_ranges[player].0);
-    let row_entry_range_start: [usize; MAX_PLAYERS] =
-        std::array::from_fn(|player| row_entry_ranges[player].0);
     let GameplaySetupIndices {
         lane_note_indices,
         lane_hold_indices,
@@ -1084,11 +1088,7 @@ where
                 lane_hold_indices,
                 note_itg_rows,
             ),
-            row_indices: GameplayRowIndexState::new(
-                row_entry_ranges,
-                row_entry_range_start,
-                note_row_entry_indices,
-            ),
+            row_indices,
             note_time_cache_ns,
             hold_end_time_cache_ns,
             note_displayed_beat_cache,
