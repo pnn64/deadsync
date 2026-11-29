@@ -342,21 +342,22 @@ pub(crate) fn compose_notefield_feedback<S, F>(
             notes.note_depth_frame_cache,
             transform_cache,
         );
-        let spline = prepared.column_position_splines[local_col];
-        let spline_z = prepared.column_spline_receptors[local_col][2] * field_zoom;
-        lane_depths[local_col] = if spline.enabled && spline.absolute {
+        let splines = prepared.column_splines(local_col);
+        let absolute_position =
+            splines.is_some_and(|lane| lane.position.enabled && lane.position.absolute);
+        let spline_z = splines.map_or(0.0, |lane| lane.receptor[2]) * field_zoom;
+        lane_depths[local_col] = if absolute_position {
             spline_z
         } else {
             lane_depths[local_col] + spline_z
         };
         let base_zoom = crate::visual_arrow_effect_zoom_cached(0.0, transform_cache, 1.0);
-        let zoom_spline = prepared.column_zoom_splines[local_col];
         let (base_zoom_with_spline, spline_zoom) = crate::compose::split_spline_zoom(
             prepared.spline_receptor_zoom_xyz(local_col, base_zoom),
         );
         lane_spline_zooms[local_col] = spline_zoom;
         lane_base_zooms[local_col] = base_zoom_with_spline;
-        let effect_zoom = if zoom_spline.enabled {
+        let effect_zoom = if splines.is_some_and(|lane| lane.zoom.enabled) {
             lane_base_zooms[local_col]
         } else {
             (base_zoom
@@ -408,9 +409,9 @@ pub(crate) fn compose_notefield_feedback<S, F>(
             visual.beat_y,
             visual.beat_y_period,
         );
-        if spline.enabled && spline.absolute {
+        if let Some(lane) = splines.filter(|_| absolute_position) {
             center = [
-                field.playfield_center_x + prepared.column_spline_receptors[local_col][0] * field_zoom,
+                field.playfield_center_x + lane.receptor[0] * field_zoom,
                 receptor_y,
             ];
         }
@@ -1923,7 +1924,7 @@ mod tests {
         request.song_lua.column_splines = &tracks;
         let prepared = prepare_notefield(&request).unwrap();
         let receptor = position.view().receptor(4.0);
-        assert_eq!(prepared.column_spline_receptors[0], receptor);
+        assert_eq!(prepared.column_splines(0).unwrap().receptor, receptor);
         assert_eq!(prepared.column_x_offsets[0], receptor[0] * 0.75);
         assert_eq!(prepared.column_rotations_deg[0], 0.0);
         assert_eq!(prepared.column_zooms[0], 1.0);
@@ -2003,13 +2004,14 @@ mod tests {
             request.chart.visible_music_time_ns = seconds * 1_000_000_000;
             request.chart.visible_beat = beat;
             let prepared = prepare_notefield(&request).unwrap();
-            let spline = prepared.column_position_splines[0];
+            let column = prepared.column_splines(0).unwrap();
+            let spline = column.position;
             let expected = spline.receptor(beat);
             assert_eq!(
-                prepared.column_spline_receptors[0].map(f32::to_bits),
+                column.receptor.map(f32::to_bits),
                 expected.map(f32::to_bits)
             );
-            assert_eq!(prepared.column_spline_receptors[1], [0.0; 3]);
+            assert_eq!(prepared.column_splines(1).unwrap().receptor, [0.0; 3]);
             if spline.enabled && spline.absolute {
                 assert_eq!(
                     prepared.field.column_receptor_ys[0].to_bits(),
@@ -4012,7 +4014,7 @@ mod tests {
                         "position at tick {tick}, axis {axis}: {position:?}"
                     );
                     assert!((tangent[axis] - slope).abs() < 0.00001);
-                    let receptor = prepared.column_spline_receptors[0][axis];
+                    let receptor = prepared.column_splines(0).unwrap().receptor[axis];
                     let captured_beat = timing.get_beat_for_time((tick / 4) as f32 * rate / 60.0);
                     assert!(
                         (receptor - slope * captured_beat).abs() < 0.00001,
@@ -4232,7 +4234,7 @@ mod tests {
             request.song_lua.column_splines = &tracks;
             let prepared = prepare_notefield(&request).unwrap();
             let expected = if tick < 4 { -200.0 } else { 200.0 };
-            assert_eq!(prepared.column_spline_receptors[0][1], expected);
+            assert_eq!(prepared.column_splines(0).unwrap().receptor[1], expected);
             assert_eq!(
                 prepared.spline_sample(0, request.chart.visible_beat).0[1],
                 expected
@@ -6545,7 +6547,9 @@ mod tests {
             request.geometry.field_zoom = value("field");
             request.visual.visual.shrink_linear = value("linear");
             let mut prepared = prepare_notefield(&request).expect("prepared spline");
-            prepared.column_zoom_splines[0] = deadsync_gameplay::SongLuaPositionSpline {
+            assert!(prepared.column_splines(0).is_none());
+            let columns = prepared.splines.get_or_insert_with(Default::default);
+            columns[0].zoom = deadsync_gameplay::SongLuaPositionSpline {
                 enabled: value("mode") != 0.0,
                 absolute: value("mode") == 2.0,
                 points: [[value("point"); 3]; 2],
