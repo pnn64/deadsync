@@ -140,10 +140,15 @@ where
             let (start, end) = self.note_range_for_player(player);
             let mut cursor = self.chart_runtime.mine_scan.crossed_note_cursor[player].max(start);
             while cursor < end {
-                let note = &self.chart_runtime.notes[cursor];
-                if beat_to_note_row(note.beat) > crossed_row {
+                let note_row = self
+                    .note_itg_rows()
+                    .get(cursor)
+                    .copied()
+                    .unwrap_or_else(|| beat_to_note_row(self.chart_runtime.notes[cursor].beat));
+                if note_row > crossed_row {
                     break;
                 }
+                let note = &self.chart_runtime.notes[cursor];
                 let note_index = cursor;
                 let column = note.column;
                 let note_type = note.note_type;
