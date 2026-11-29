@@ -168,10 +168,37 @@ impl Vm {
         // A tag method can start another cycle with an explicit step. Finish
         // its sweep before dispatching the newly separated tag methods.
         self.prepare_gc_finalizers()?;
+        // The ordinary file callback uses an argument, the environment and
+        // its close function. Dispatching that built-in body duplicates those
+        // three values and needs its function slot and four control slots.
+        const FILE_CLOSE_SLOTS: usize = 3 + 1 + 3 + 3 + 4;
+        let fast_files = (!self.gc.finalizers.is_empty()
+            && self.native_bodies.len() < self.native_bodies.capacity()
+            && self.frames.len() < self.frames.capacity()
+            && self.frames.len() + 1 < usize::from(self.call_slots)
+            && self.registers.capacity() - self.registers.len() >= FILE_CLOSE_SLOTS
+            && usize::from(frame.barriers)
+                + usize::from(self.threads[slot_index(self.thread.0)].depth)
+                < 198
+            && self.threads[slot_index(self.thread.0)].native_bias == 0
+            && self.loads.is_empty())
+        .then(|| self.builtin_file_finalizer())
+        .flatten();
         while let Some(id) = self.gc.finalizers.pop_front() {
             let value = Value::Userdata(id);
             let finalizer = self.metafield(value, Meta::Gc);
             if finalizer == Value::Nil {
+                continue;
+            }
+            if let Some(metatable) = fast_files
+                && self.try_finalize_file(id, finalizer, metatable)
+            {
+                // These callbacks cannot allocate, run Lua, or observe the
+                // saved collector controls. Only the call count is retained.
+                self.gc.tag_calls = self.gc.tag_calls.wrapping_add(1);
+                self.top = base;
+                self.registers[base] = finalizer;
+                self.registers[base + 1] = Value::Nil;
                 continue;
             }
             self.registers[base] = finalizer;

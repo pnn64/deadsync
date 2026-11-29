@@ -97,9 +97,10 @@ pub(crate) enum Expr {
     Number(f64),
     String(Lexeme),
     Name(Lexeme),
-    Unary(Kind, ExprId),
-    Binary(Kind, ExprId, ExprId, u32),
-    Paren(ExprId),
+    Unary(Kind, ExprId, f64),
+    /// The operator line and its pure numeric result, if one was folded.
+    Binary(Kind, ExprId, ExprId, u32, f64),
+    Paren(ExprId, f64),
     Index(ExprId, ExprId),
     /// Fields in [`Ast::fields`] and the constructor's load line.
     Table(Span, u32),
@@ -117,6 +118,12 @@ pub(crate) enum Expr {
         template_line: u32,
     },
     Vararg,
+}
+
+impl Expr {
+    fn binary(op: Kind, left: ExprId, right: ExprId, line: u32) -> Self {
+        Self::Binary(op, left, right, line, f64::NAN)
+    }
 }
 
 /// List-valued fields are [`Span`]s: names select [`Ast::names`], arms select
@@ -241,6 +248,32 @@ impl Ast {
         self.stacks.clear();
         self.root_stack = 0;
     }
+    /// The numeric value of an arithmetic expression without side effects.
+    #[inline]
+    pub(crate) fn literal_number(&self, id: ExprId) -> Option<f64> {
+        let number = match self.exprs[id].0 {
+            Expr::Number(value)
+            | Expr::Paren(_, value)
+            | Expr::Unary(_, _, value)
+            | Expr::Binary(_, _, _, _, value) => value,
+            _ => return None,
+        };
+        (!number.is_nan()).then_some(number)
+    }
+
+    fn parenthesized(&self, inner: ExprId) -> Expr {
+        Expr::Paren(inner, self.literal_number(inner).unwrap_or(f64::NAN))
+    }
+
+    fn unary(&self, op: Kind, inner: ExprId) -> Expr {
+        let number = if op == Kind::Minus {
+            -self.literal_number(inner).unwrap_or(f64::NAN)
+        } else {
+            f64::NAN
+        };
+        Expr::Unary(op, inner, number)
+    }
+
     pub(crate) fn ids(&self, span: Span) -> &[usize] {
         &self.ids[span.range()]
     }

@@ -1008,6 +1008,11 @@ impl Resources {
         Ok(slot)
     }
 
+    pub(super) fn numeric_result(&self, id: ExprId) -> Option<f64> {
+        let value = self.values[id];
+        (value.numeral() && !value.number.is_nan()).then_some(value.number)
+    }
+
     pub(super) fn expression(&mut self, id: ExprId, cx: &Context<'_>) -> Check<Option<u32>> {
         let mut string_slot = None;
         let v = match &cx.ast.exprs[id].0 {
@@ -1022,13 +1027,13 @@ impl Resources {
             }
             Expr::Vararg => Value::new(Form::Vararg, 0),
             Expr::Function { .. } => Value::new(Form::Reloc, 0),
-            Expr::Paren(inner) => {
+            Expr::Paren(inner, ..) => {
                 let mut v = self.values[*inner];
                 self.discharge(&mut v);
                 v
             }
-            Expr::Unary(op, inner) => self.unary(*op, self.values[*inner], cx)?,
-            Expr::Binary(op, a, b, _) => {
+            Expr::Unary(op, inner, ..) => self.unary(*op, self.values[*inner], cx)?,
+            Expr::Binary(op, a, b, _, ..) => {
                 self.binary(*op, *a, *b, self.values[*a], self.values[*b], cx)?
             }
             Expr::Index(table, key) => {

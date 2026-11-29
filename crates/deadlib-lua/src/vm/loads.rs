@@ -167,15 +167,8 @@ impl Spare {
         let result =
             crate::compiler::compile_in(&mut ast, source, name, &mut self.compiler, locale);
         if let (Some(candidate), Ok(program)) = (candidate, &result) {
-            self.source_templates.remember(
-                source,
-                depth,
-                locale,
-                candidate,
-                program,
-                &ast,
-                self.compiler.folded_literals(),
-            );
+            self.source_templates
+                .remember(source, depth, locale, candidate, program, &ast);
         }
         if let Ok(program) = &result {
             self.literal_tables

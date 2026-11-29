@@ -140,7 +140,7 @@ impl Compiler<'_> {
             key.name(method.bytes(self.source))?;
             key.push(&[u8::try_from(arguments.len()).ok()?])?;
             for &argument in arguments {
-                key.push(&[args.number(self.folded.get(argument)?)?])?;
+                key.push(&[args.number(self.ast.literal_number(argument)?)?])?;
             }
             let (receiver_expr, receiver_span) = &self.ast.exprs[*receiver];
             if matches!(receiver_expr, Expr::Name(_)) {

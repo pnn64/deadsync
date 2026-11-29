@@ -51,7 +51,7 @@ fn method_callback(ast: &Ast, id: ExprId) -> Option<Callback> {
         for &arg in ast.ids(args) {
             let number = match ast.exprs[arg].0 {
                 Expr::Number(number) => number,
-                Expr::Unary(Kind::Minus, id) => {
+                Expr::Unary(Kind::Minus, id, ..) => {
                     let Expr::Number(number) = ast.exprs[id].0 else {
                         return None;
                     };

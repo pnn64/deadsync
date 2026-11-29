@@ -556,6 +556,17 @@ impl Stream {
         self.eof = false;
         Ok(i64::try_from(result).unwrap_or(-1))
     }
+    // std::fs::File::flush is a no-op. With no pending bytes, closing an
+    // ordinary File can only release its handle and buffers.
+    pub(super) fn close_without_writes(&mut self) -> bool {
+        if !self.write.is_empty() || !matches!(self.resource, Some(Resource::File(_))) {
+            return false;
+        }
+        let result = self.close();
+        debug_assert_eq!(result, Ok(None));
+        true
+    }
+
     pub fn close(&mut self) -> Result<Option<i32>, i32> {
         let flush = self.flush();
         let resource = self.resource.take();
