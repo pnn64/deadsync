@@ -3381,6 +3381,52 @@ M000
     }
 
     #[test]
+    fn dense_plain_cel_model_notes_are_structurally_repeatable() {
+        let chart = generated_model_effects_simfile();
+        let dense_measure = "1111\n".repeat(32);
+        let chart = format!(
+            "{}#NOTES:\n{};\n",
+            chart.split_once("#NOTES:").unwrap().0,
+            [dense_measure.as_str(); 4].join(",\n"),
+        );
+        let simfile = write_fixture("f0-dense-cel-models", &chart);
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                let metrics = space::Metrics::centered(854.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(1280, 720);
+                space::set_overscan(0, 0, 0, 0);
+                let mut state = build_test_state(
+                    &simfile,
+                    GameplayViewport::new(1280.0, 720.0),
+                    GameplaySession::default(),
+                    std::array::from_fn(|_| profile_data::Profile::default()),
+                );
+                let mut actors = Vec::with_capacity(512);
+                let mut text_cache = compose::TextLayoutCache::default();
+                let mut scratch = compose::ComposeScratch::default();
+                let assets = fixture_assets();
+                for time in [2.0, 2.125] {
+                    set_fixture_time(&mut state, time);
+                    let frame = assert_repeatable_frame(
+                        &mut state,
+                        &assets,
+                        &metrics,
+                        &mut actors,
+                        &mut text_cache,
+                        &mut scratch,
+                    );
+                    assert!(frame.tmesh_instances.len() >= 16, "expected a dense model field");
+                }
+            },
+        );
+    }
+
+    #[test]
     fn model_effects_frame_is_structurally_repeatable() {
         let simfile = write_fixture("f0-model-effects", generated_model_effects_simfile());
         with_session(
