@@ -315,7 +315,7 @@ fn compose_field_contents<S, F>(
     let ns = note_inputs.base;
     let target_arrow_px = note_inputs.target_arrow_px;
     let column_x_offsets = prepared.column_x_offsets;
-    let position_splines = prepared.column_position_splines;
+    let position_splines = &prepared.column_position_splines;
     let column_zooms = prepared.column_zooms;
     let column_rotations_deg = prepared.column_rotations_deg;
     let scale_mine_slot = |slot: &S| -> [f32; 2] {
@@ -760,26 +760,27 @@ fn compose_field_contents<S, F>(
         let head_layers = hold_plan.head_layers;
         let head_slot = hold_plan.head_slot;
 
+        let position_spline = &position_splines[local_col];
+        let rotation_spline = &prepared.column_rotation_splines[local_col];
+        let zoom_spline_enabled = prepared.column_zoom_splines[local_col].enabled;
+        let has_body_spline = position_spline.enabled
+            || prepared.column_position_blends[local_col].is_some()
+            || rotation_spline.enabled
+            || zoom_spline_enabled;
         let note_hides = request
             .song_lua
             .note_hides
-            .filter(|hides| !prepared.column_zoom_splines[local_col].enabled
-                && hides.has_column_hides(local_col));
-        let has_zoom_spline = note_hides.is_some();
-        // NoteDisplay interpolates the beat along the body's original endpoints,
-        // then samples only the spline's X scale for each strip vertex.
+            .filter(|hides| !zoom_spline_enabled && hides.has_column_hides(local_col));
+        let needs_body_beat = has_body_spline || note_hides.is_some();
+        // NoteDisplay interpolates the beat along the body's original endpoints.
         let body_head_beat = if engaged { current_beat } else { note.beat };
-        let body_zoom_offset_at_y = |y: f32| {
-            let Some(note_hides) = note_hides else {
-                return 0.0;
-            };
-            let beat = if (y_tail - y_head).abs() <= f32::EPSILON {
+        let body_beat_at_y = |y: f32| {
+            if (y_tail - y_head).abs() <= f32::EPSILON {
                 body_head_beat
             } else {
                 body_head_beat
                     + (hold.end_beat - body_head_beat) * ((y - y_head) / (y_tail - y_head))
-            };
-            note_hides.zoom_offset(local_col, beat)
+            }
         };
         let hold_target_arrow_px = lane_frame.target_arrow_px;
         let (hold_head_zoom, spline_zoom) = crate::compose::split_spline_zoom(prepared.spline_zoom_xyz(
@@ -795,10 +796,8 @@ fn compose_field_contents<S, F>(
         let hold_head_target_arrow_px = target_arrow_px * hold_head_zoom;
         let hold_note_scale = field_zoom * hold_head_zoom;
         let use_legacy_hold_sprites = lane_frame.use_legacy_sprites
-            && !has_zoom_spline
-            && !prepared.column_zoom_splines[local_col].enabled
-            && !prepared.column_rotation_splines[local_col].enabled
-            && !position_splines[local_col].enabled;
+            && note_hides.is_none()
+            && !has_body_spline;
         let sample_hold_path = |screen_y: f32, spline_y: f32| {
             // Native GetYOffsetFromYPos inverts Reverse/Tipsy, not AttenuateY/BeatY.
             // NoteDisplay uses that same offset to sample the hold strip.
@@ -808,14 +807,28 @@ fn compose_field_contents<S, F>(
                 screen_y,
                 lane_offset,
             );
-            let beat = if (y_tail - y_head).abs() <= f32::EPSILON {
-                body_head_beat
-            } else {
-                body_head_beat
-                    + (hold.end_beat - body_head_beat) * ((spline_y - y_head) / (y_tail - y_head))
-            };
             let center_x = lane_center_x_from_adjusted_travel(local_col, adjusted_travel);
             let world_z = world_z_for_adjusted_travel(local_col, adjusted_travel);
+            let beat = if needs_body_beat {
+                body_beat_at_y(spline_y)
+            } else {
+                body_head_beat
+            };
+            let base_zoom = column_zoom
+                * (visual_arrow_effect_zoom_cached(
+                    adjusted_travel / field_zoom,
+                    transform_cache,
+                    1.0,
+                ) + note_hides.map_or(0.0, |hides| hides.zoom_offset(local_col, beat)));
+            if !has_body_spline {
+                return HoldPathSample {
+                    adjusted_travel,
+                    center_x,
+                    world_z,
+                    arrow_px: target_arrow_px * base_zoom,
+                    ..HoldPathSample::default()
+                };
+            }
             let base = [center_x, screen_y, world_z];
             let (position, derivative) = prepared.spline_path(local_col, beat, base);
             let offset = std::array::from_fn(|axis| position[axis] - base[axis]);
@@ -825,43 +838,32 @@ fn compose_field_contents<S, F>(
                 world_z,
                 position_offset: offset,
                 spline_derivative: derivative,
-                rotation_y_deg: prepared.column_rotation_splines[local_col].enabled.then(|| {
+                rotation_y_deg: rotation_spline.enabled.then(|| {
                     // Native strips twist by the sampled Y rotation about the path tangent.
-                    let spline = prepared.column_rotation_splines[local_col];
-                    let angle = spline.sample(current_beat, beat).0[1].to_degrees();
+                    let angle = rotation_spline.sample(current_beat, beat).0[1].to_degrees();
                     let arrow = transform_cache.confusion_rotation_y_deg
                         + visual_note_rotation_y(adjusted_travel, visual.twirl);
-                    if spline.absolute { -angle } else { arrow - angle }
+                    if rotation_spline.absolute { -angle } else { arrow - angle }
                 }),
-                spline_absolute: position_splines[local_col].absolute,
-                spline_step: if position_splines[local_col].enabled {
+                spline_absolute: position_spline.absolute,
+                spline_step: if position_spline.enabled {
                     field_zoom
                 } else {
                     0.0
                 },
                 cap_step: 0.0,
-                arrow_px: target_arrow_px
-                    * prepared.spline_zoom(
-                        local_col,
-                        beat,
-                        column_zoom
-                            * (visual_arrow_effect_zoom_cached(
-                                adjusted_travel / field_zoom,
-                                transform_cache,
-                                1.0,
-                            ) + body_zoom_offset_at_y(spline_y)),
-                    ),
+                arrow_px: target_arrow_px * prepared.spline_zoom(local_col, beat, base_zoom),
             }
         };
         // Native normalization of an identical-point Offset spline produces
         // no finite hold strip. Keep the head, and omit its body/caps.
-        let position_spline = position_splines[local_col];
-        let constant = if position_spline.coefficients.is_empty() {
-            position_spline.points[0] == position_spline.points[1]
-        } else {
-            position_spline.constant
-        };
-        if !position_spline.enabled || !constant {
+        let degenerate_position_spline = position_spline.enabled
+            && if position_spline.coefficients.is_empty() {
+                position_spline.points[0] == position_spline.points[1]
+            } else {
+                position_spline.constant
+            };
+        if !degenerate_position_spline {
             compose_hold_body_caps(
                 flat_draws,
                 hold_mesh_scratch,
