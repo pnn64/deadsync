@@ -23,16 +23,22 @@ pub(crate) fn compile_direct(
     if source.len() > u32::MAX as usize {
         return Ok(None);
     }
-    let short_locals = source.len() < 256
-        && source
-            .trim_ascii_start()
-            .strip_prefix(b"local")
-            .and_then(|tail| tail.first())
-            .is_some_and(u8::is_ascii_whitespace)
-        && source
-            .iter()
-            .any(|&byte| matches!(byte, b'+' | b'-' | b'*' | b'/' | b'%' | b'^'));
-    if source.len() < 128 && !short_locals {
+    let short_arithmetic = source.len() < 256 && {
+        let start = source.trim_ascii_start();
+        let begins = |keyword| {
+            start
+                .strip_prefix(keyword)
+                .and_then(|tail| tail.first())
+                .is_some_and(u8::is_ascii_whitespace)
+        };
+        (begins(b"local".as_slice())
+            && (source.len() < 128
+                || source
+                    .iter()
+                    .any(|&byte| matches!(byte, b'+' | b'-' | b'*' | b'/' | b'%' | b'^'))))
+            || (source.len() < 128 && begins(b"return".as_slice()))
+    };
+    if source.len() < 128 && !short_arithmetic {
         return Ok(None);
     }
     let mut scanner = DirectScanner::default();
@@ -45,7 +51,8 @@ pub(crate) fn compile_direct(
     if !matches!(
         token.kind,
         Kind::Local | Kind::Name | Kind::If | Kind::While | Kind::Repeat | Kind::Do | Kind::Eof
-    ) {
+    ) && !(short_arithmetic && token.kind == Kind::Return)
+    {
         return Ok(None);
     }
     let ast = Ast::default();
@@ -77,7 +84,7 @@ pub(crate) fn compile_direct(
         },
         scanner,
         token,
-        short_locals,
+        short_arithmetic,
         debug_stack: 0,
         previous_line: 1,
         last_label: None,
@@ -140,7 +147,7 @@ struct Frontend<'a> {
     compiler: Compiler<'a>,
     scanner: DirectScanner,
     token: DirectToken,
-    short_locals: bool,
+    short_arithmetic: bool,
     debug_stack: u16,
     previous_line: u32,
     last_label: Option<usize>,
@@ -527,7 +534,7 @@ impl Frontend<'_> {
                     self.compiler.function.code[pc].c = OPEN;
                     argc = OPEN_ARGS;
                 } else {
-                    self.compiler.line = if self.short_locals {
+                    self.compiler.line = if self.short_arithmetic {
                         argument_end
                     } else {
                         self.previous_line
@@ -610,7 +617,7 @@ impl Frontend<'_> {
                 std::mem::swap(&mut expression.no, &mut expression.yes);
                 return Ok(expression);
             }
-            Kind::Minus if self.short_locals => {
+            Kind::Minus if self.short_arithmetic => {
                 self.advance()?;
                 let value = self.expression(dst, 7, depth + 1)?;
                 return match value.value {
@@ -618,7 +625,7 @@ impl Frontend<'_> {
                     _ => Err(self.unsupported()),
                 };
             }
-            Kind::Number if self.short_locals => {
+            Kind::Number if self.short_arithmetic => {
                 let number = self.token.number();
                 if number.is_nan() {
                     return Err(self.unsupported());
@@ -664,7 +671,7 @@ impl Frontend<'_> {
                 op,
                 Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod | Op::Pow
             ) {
-                if !self.short_locals {
+                if !self.short_arithmetic {
                     return Err(self.unsupported());
                 }
                 let right = self.expression(dst, right_power, depth + 1)?;
@@ -680,7 +687,7 @@ impl Frontend<'_> {
                     left = Value::Binary(op, lhs, right, self.previous_line).into();
                 }
             } else if matches!(op, Op::JumpFalse | Op::JumpTrue) {
-                if self.short_locals {
+                if self.short_arithmetic {
                     return Err(self.unsupported());
                 }
                 let taken_when = op == Op::JumpTrue;
@@ -698,7 +705,7 @@ impl Frontend<'_> {
                     right.value = Value::Register(reg);
                 }
                 left = right;
-            } else if self.short_locals {
+            } else if self.short_arithmetic {
                 let lhs = self.arithmetic_operand(left)?;
                 let right = self.expression(dst, right_power, depth + 1)?;
                 let rhs = self.arithmetic_operand(right)?;
@@ -741,7 +748,9 @@ impl Frontend<'_> {
             Kind::Eof | Kind::End | Kind::Else | Kind::ElseIf | Kind::Until
         ) {
             self.compiler.line = self.token.line;
-            if self.short_locals && !matches!(self.token.kind, Kind::Local | Kind::Name) {
+            if self.short_arithmetic
+                && !matches!(self.token.kind, Kind::Local | Kind::Name | Kind::Return)
+            {
                 return Err(self.unsupported());
             }
             let terminal = match self.token.kind {
@@ -771,6 +780,10 @@ impl Frontend<'_> {
                     self.expect(Kind::End)?;
                     false
                 }
+                Kind::Return if self.short_arithmetic => {
+                    self.fixed_return(depth)?;
+                    true
+                }
                 Kind::Break => {
                     if self.compiler.function.loops.is_empty() {
                         return Err(self.unsupported());
@@ -792,10 +805,57 @@ impl Frontend<'_> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn fixed_return(&mut self, depth: u8) -> Result<(), Error> {
+        self.advance()?;
+        if matches!(self.token.kind, Kind::Semi | Kind::Eof) {
+            self.compiler.line = self.previous_line;
+            self.compiler.emit(Op::Return, 0, 0, 0)?;
+            return Ok(());
+        }
+        let saved = self.compiler.function.next;
+        let max = self.compiler.function.max;
+        let stack = self.debug_stack;
+        let base = self.alloc()?;
+        let first = self.expression(base, 0, depth)?;
+        if self.token.kind != Kind::Comma
+            && let Value::Local(register) = first.value
+        {
+            // A single local result reads its existing slot. The expression
+            // parser reserved a destination before it knew the result form.
+            self.compiler.reset(saved);
+            self.compiler.function.max = max;
+            self.debug_stack = stack;
+            self.compiler.line = self.previous_line;
+            self.compiler.emit(Op::Return, register, 0, 1)?;
+            return Ok(());
+        }
+
+        let (mut value, mut destination, mut count) = (first, base, 1);
+        loop {
+            if matches!(value.value, Value::Call(..)) {
+                return Err(self.unsupported());
+            }
+            let line = self.previous_line;
+            self.compiler.line = line;
+            self.write(value, destination)?;
+            if !self.take(Kind::Comma)? {
+                self.compiler.line = line;
+                break;
+            }
+            destination = self.alloc()?;
+            value = self.expression(destination, 0, depth)?;
+            count += 1;
+        }
+        self.compiler.emit(Op::Return, base, 0, count)?;
+        self.compiler.reset(saved);
+        Ok(())
+    }
+
     fn local(&mut self, depth: u8) -> Result<(), Error> {
         self.advance()?;
         let name = self.name()?;
-        if self.short_locals && self.token.kind == Kind::Comma {
+        if self.short_arithmetic && self.token.kind == Kind::Comma {
             return self.local_list(name, depth);
         }
         let dst = self.alloc()?;
@@ -1022,6 +1082,30 @@ mod tests {
                     .all(|i| { i.b >= direct.debug.stack }),
                 "comparison predicates must be outside the Lua-visible stack"
             );
+        }
+    }
+
+    #[test]
+    fn direct_fixed_returns_match_the_general_compiler() {
+        let inputs: &[&[u8]] = &[
+            b"local n = 12; return n",
+            b"local s = [=[short]=]\nreturn (s)\n;",
+            b"local n = -0; return n, n, 2.5",
+            b"local n, m = 5, 2; return n-m, m, false",
+            b"local v = true\nreturn v, nil, 'done'",
+            b"local n = 2\nreturn;",
+            b"return 0, false, 'text'",
+            b"return 2^4",
+        ];
+        let mut spare = Spare::default();
+        let name = b"=fixed-return";
+        for &source in inputs {
+            let general = crate::compile_named(source, name).unwrap();
+            let direct = compile_direct(source, name, &mut spare).unwrap().unwrap();
+            let dump = |program: &Program| {
+                crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
+            };
+            assert_eq!(dump(&direct), dump(&general), "{source:?}");
         }
     }
 
