@@ -128,6 +128,15 @@ fn parse_chart_notes_with_heads<T>(
     mut new_note: impl FnMut(usize, usize, NoteType) -> T,
     mut set_tail: impl FnMut(&mut T, usize),
 ) -> Vec<T> {
+    if hold_heads.len() == 4 {
+        return parse_four_lane_notes(
+            minimized_note_data,
+            hold_heads.try_into().unwrap(),
+            note_capacity,
+            new_note,
+            set_tail,
+        );
+    }
     let mut notes = Vec::with_capacity(note_capacity);
     let mut row_index = 0usize;
     let lanes = hold_heads.len();
@@ -206,6 +215,130 @@ fn parse_chart_notes_with_heads<T>(
     notes
 }
 
+#[inline]
+fn four_lane_taps(data: &[u8]) -> Option<u32> {
+    let row = data.first_chunk::<5>()?;
+    if row[4] != b'\n' {
+        return None;
+    }
+    let word = u32::from_le_bytes(row[..4].try_into().unwrap());
+    // Every cell is exactly ASCII '0' or '1'; the fifth byte completes the row.
+    (word & 0xfefe_fefe == 0x3030_3030).then_some(word & 0x0101_0101)
+}
+
+fn parse_four_lane_notes<T>(
+    data: &[u8],
+    hold_heads: &mut [usize; 4],
+    note_capacity: usize,
+    mut new_note: impl FnMut(usize, usize, NoteType) -> T,
+    mut set_tail: impl FnMut(&mut T, usize),
+) -> Vec<T> {
+    let mut notes = Vec::with_capacity(note_capacity);
+    let mut invalid_heads = Vec::new();
+    let mut row_index = 0;
+    let mut line_start = 0;
+
+    'remaining: loop {
+        while let Some(taps) = four_lane_taps(&data[line_start..]) {
+            if taps != 0 {
+                for (column, head) in hold_heads.iter_mut().enumerate() {
+                    if taps & (1 << (column * 8)) == 0 {
+                        continue;
+                    }
+                    let previous = std::mem::replace(head, usize::MAX);
+                    if previous != usize::MAX {
+                        invalid_heads.push(previous);
+                    }
+                    notes.push(new_note(row_index, column, NoteType::Tap));
+                }
+            }
+            row_index += 1;
+            line_start += 5;
+        }
+        if line_start == data.len() {
+            break;
+        }
+
+        // Keep the iterator across complex rows; restart only after a tap run.
+        let scan_start = line_start;
+        let remaining = &data[scan_start..];
+        for relative_end in
+            memchr::memchr_iter(b'\n', remaining).chain(std::iter::once(remaining.len()))
+        {
+            let line_end = scan_start + relative_end;
+            let line = &data[line_start..line_end];
+            let at_end = line_end == data.len();
+            line_start = if at_end { line_end } else { line_end + 1 };
+            let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+            if !trimmed.is_empty() && trimmed != b"," {
+                if trimmed.len() >= 4 {
+                    for (column, (&ch, head)) in
+                        trimmed[..4].iter().zip(hold_heads.iter_mut()).enumerate()
+                    {
+                        let note_type = match ch {
+                            b'1' => NoteType::Tap,
+                            b'F' | b'f' => NoteType::Fake,
+                            b'2' => NoteType::Hold,
+                            b'4' => NoteType::Roll,
+                            b'M' | b'm' => NoteType::Mine,
+                            b'L' | b'l' => NoteType::Lift,
+                            b'3' => {
+                                let head_idx = std::mem::replace(head, usize::MAX);
+                                if head_idx != usize::MAX
+                                    && let Some(note) = notes.get_mut(head_idx)
+                                {
+                                    set_tail(note, row_index);
+                                }
+                                continue;
+                            }
+                            _ => continue,
+                        };
+                        let previous = std::mem::replace(head, usize::MAX);
+                        if previous != usize::MAX {
+                            invalid_heads.push(previous);
+                        }
+                        let note_index = notes.len();
+                        notes.push(new_note(row_index, column, note_type));
+                        if matches!(note_type, NoteType::Hold | NoteType::Roll) {
+                            *head = note_index;
+                        }
+                    }
+                }
+                row_index += 1;
+            }
+            if at_end {
+                break 'remaining;
+            }
+            if four_lane_taps(&data[line_start..]).is_some() {
+                continue 'remaining;
+            }
+        }
+        break;
+    }
+
+    invalid_heads.extend(
+        hold_heads
+            .iter()
+            .copied()
+            .filter(|&index| index != usize::MAX),
+    );
+    if invalid_heads.is_empty() {
+        return notes;
+    }
+    invalid_heads.sort_unstable();
+    let mut invalid_iter = invalid_heads.into_iter().peekable();
+    let mut note_index = 0;
+    notes.retain(|_| {
+        let keep = invalid_iter.peek().copied() != Some(note_index);
+        if !keep {
+            invalid_iter.next();
+        }
+        note_index += 1;
+        keep
+    });
+    notes
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -264,6 +397,63 @@ mod tests {
                 tail_row_index: Some(1),
             }]
         );
+    }
+
+    #[test]
+    fn parse_chart_notes_tap_runs_preserve_hold_state_and_row_order() {
+        let notes = parse_chart_notes(b"2400\n0000\n0010\n0100\n0000\n3000\n0001", 4);
+        assert_eq!(
+            notes,
+            vec![
+                ParsedNote {
+                    player: 0,
+                    row_index: 0,
+                    column: 0,
+                    note_type: NoteType::Hold,
+                    tail_row_index: Some(5),
+                },
+                ParsedNote {
+                    player: 0,
+                    row_index: 2,
+                    column: 2,
+                    note_type: NoteType::Tap,
+                    tail_row_index: None,
+                },
+                ParsedNote {
+                    player: 0,
+                    row_index: 3,
+                    column: 1,
+                    note_type: NoteType::Tap,
+                    tail_row_index: None,
+                },
+                ParsedNote {
+                    player: 0,
+                    row_index: 6,
+                    column: 3,
+                    note_type: NoteType::Tap,
+                    tail_row_index: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_chart_notes_malformed_and_crlf_rows_keep_original_boundaries() {
+        let notes = parse_chart_notes(b"1\n01\n10001\n,\r\n1010\r\n0101\n0000\n1000", 4);
+        let expected = [(2, 0), (3, 0), (3, 2), (4, 1), (4, 3), (6, 0)]
+            .into_iter()
+            .map(|(row_index, column)| ParsedNote {
+                player: 0,
+                row_index,
+                column,
+                note_type: NoteType::Tap,
+                tail_row_index: None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(notes, expected);
+        // Reservation still counts recognized bytes in short rows and beyond
+        // the four parsed columns of a long row.
+        assert_eq!(notes.capacity(), 9);
     }
 
     #[test]
