@@ -61,6 +61,7 @@ struct Local {
 }
 const TAIL: u32 = OPEN - 1;
 const RK_LOAD: u16 = 2;
+pub(crate) const MIN_SHARED_TABLE_LITERALS: usize = 64;
 #[derive(Clone, Copy)]
 enum Target {
     Local(u8),

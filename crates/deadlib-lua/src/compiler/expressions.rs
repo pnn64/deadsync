@@ -5,6 +5,19 @@ use super::{
 };
 use crate::parser::{ConstantOperand, TableField};
 
+pub(super) fn constructor_hint(mut count: usize) -> u16 {
+    let mut exponent = 0u16;
+    while count >= 16 {
+        count = (count + 1) >> 1;
+        exponent += 1;
+    }
+    if count < 8 {
+        count as u16
+    } else {
+        ((exponent + 1) << 3) | (count as u16 - 8)
+    }
+}
+
 impl<'a> Compiler<'a> {
     fn leaf(expr: &Expr) -> bool {
         matches!(
@@ -155,19 +168,7 @@ impl<'a> Compiler<'a> {
                 {
                     array -= 1;
                 }
-                let hint = |mut count: usize| {
-                    let mut exponent = 0u16;
-                    while count >= 16 {
-                        count = (count + 1) >> 1;
-                        exponent += 1;
-                    }
-                    if count < 8 {
-                        count as u16
-                    } else {
-                        ((exponent + 1) << 3) | (count as u16 - 8)
-                    }
-                };
-                let (array, records) = (hint(array), hint(records));
+                let (array, records) = (constructor_hint(array), constructor_hint(records));
                 let table = if self.top_temporary(dst) {
                     dst
                 } else {
@@ -394,7 +395,7 @@ impl<'a> Compiler<'a> {
             Ok(dst)
         }
     }
-    fn top_temporary(&self, dst: u8) -> bool {
+    pub(super) fn top_temporary(&self, dst: u8) -> bool {
         u16::from(dst) + 1 == self.function.next
             && self.function.debug_named[usize::from(dst) / 64] & (1u64 << (dst % 64)) == 0
     }
