@@ -11193,6 +11193,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.handle_live_key_event(event_loop, ev);
             }
+            UserEvent::AgentKey(ev) => {
+                if self.pending_gameplay_init.is_some() || self.gameplay_preload_holds_frame() {
+                    return;
+                }
+                self.handle_live_key_event(event_loop, ev);
+            }
         }
     }
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {

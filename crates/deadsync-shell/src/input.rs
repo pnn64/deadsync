@@ -16,6 +16,8 @@ use winit::keyboard::KeyCode;
 pub enum UserEvent {
     Pad(PadEvent),
     Key(RawKeyboardEvent),
+    /// Key injected through the agent input socket; ignores window focus.
+    AgentKey(RawKeyboardEvent),
     GamepadSystem(GamepadSystemEvent),
 }
 

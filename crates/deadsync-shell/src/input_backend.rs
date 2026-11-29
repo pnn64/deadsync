@@ -126,6 +126,9 @@ pub fn launch_input_backends(proxy: EventLoopProxy<UserEvent>, config: InputBack
         });
     }
 
+    #[cfg(unix)]
+    crate::agent_input::start(&proxy, &config.data_dir);
+
     let _ = deadsync_input::set_button_labeler(|id, code| {
         deadsync_reflex::trigger_label(id, code).or_else(|| deadsync_smx::trigger_label(id, code))
     });

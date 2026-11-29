@@ -2,6 +2,8 @@
 #![allow(clippy::redundant_pub_crate)]
 
 pub mod app;
+#[cfg(unix)]
+mod agent_input;
 
 mod apply_replaygain;
 mod coin;

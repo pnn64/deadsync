@@ -7,6 +7,7 @@ use deadlib_platform::input::PadDir;
 use deadsync_core::input::{InputSource, Lane};
 use deadsync_core::song_time::SongTimeNs;
 
+pub mod agent_command;
 pub mod bindings;
 mod callback_input;
 pub mod debounce;
