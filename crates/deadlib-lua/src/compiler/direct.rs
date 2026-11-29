@@ -75,7 +75,7 @@ pub(crate) fn compile_direct(
             templates: templates::Templates::default(),
             numeric_templates: numeric_templates::NumericTemplates::default(),
             template_locale: None,
-            folded: Vec::new(),
+            folded: crate::optimizer::Folded::default(),
             tasks: Vec::new(),
             assignment_targets: Vec::new(),
             result: 0,

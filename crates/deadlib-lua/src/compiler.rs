@@ -194,7 +194,7 @@ struct Compiler<'a> {
     templates: templates::Templates,
     numeric_templates: numeric_templates::NumericTemplates,
     template_locale: Option<u64>,
-    folded: Vec<Option<f64>>,
+    folded: crate::optimizer::Folded,
     tasks: Vec<Task<'a>>,
     /// Assignment targets nest if a target or value contains a function.
     assignment_targets: Vec<Target>,
@@ -209,7 +209,7 @@ pub(crate) struct Spare {
     functions: Vec<Box<Function>>,
     parents: Vec<Box<Function>>,
     names: Vec<u8>,
-    folded: Vec<Option<f64>>,
+    folded: crate::optimizer::Folded,
     tasks: Vec<Task<'static>>,
     assignment_targets: Vec<Target>,
     templates: templates::Templates,
@@ -222,8 +222,8 @@ impl Spare {
         self.code.collect(collect)
     }
 
-    pub(crate) fn folded_literals(&self) -> &[Option<f64>] {
-        &self.folded
+    pub(crate) fn folded_literals(&self) -> &[f64] {
+        self.folded.values()
     }
 }
 
