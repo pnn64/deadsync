@@ -3,13 +3,18 @@ use super::{Buffer, Memory, Shared};
 use crate::Error;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{ptr, slice};
 
 const SLOT_BYTES: usize = 16;
+const MEDIUM_SLOT_BYTES: usize = 64;
 const SLOTS: usize = u64::BITS as usize;
+const PAGE_BYTES: usize = SLOT_BYTES * SLOTS;
+const WIDTHS: [usize; 2] = [SLOT_BYTES, MEDIUM_SLOT_BYTES];
 
 struct Page {
     occupied: AtomicU64,
-    slots: [UnsafeCell<[u8; SLOT_BYTES]>; SLOTS],
+    width: usize,
+    bytes: UnsafeCell<[u8; PAGE_BYTES]>,
 }
 
 // SAFETY: a successful claim gives exclusive write access to a slot. A live
@@ -18,14 +23,18 @@ struct Page {
 unsafe impl Sync for Page {}
 
 impl Page {
-    fn new() -> Self {
+    fn new(width: usize) -> Self {
+        // Mark the bits above the physical slot count as permanently occupied.
+        let slots = PAGE_BYTES / width;
         Self {
-            occupied: AtomicU64::new(0),
-            slots: [const { UnsafeCell::new([0; SLOT_BYTES]) }; SLOTS],
+            occupied: AtomicU64::new(u64::MAX.checked_shl(slots as u32).unwrap_or(0)),
+            width,
+            bytes: UnsafeCell::new([0; PAGE_BYTES]),
         }
     }
 
-    fn try_copy(&self, bytes: &[u8]) -> Option<usize> {
+    fn try_copy(&self, bytes: &[u8]) -> Option<(usize, usize)> {
+        debug_assert!(bytes.len() < self.width);
         let mut occupied = self.occupied.load(Ordering::Relaxed);
         while occupied != u64::MAX {
             let slot = (!occupied).trailing_zeros() as usize;
@@ -36,12 +45,15 @@ impl Page {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    // SAFETY: this claim owns the slot and no handle has been
-                    // published. Other writers can only claim disjoint slots.
-                    let output = unsafe { &mut *self.slots[slot].get() };
-                    output[..bytes.len()].copy_from_slice(bytes);
-                    output[bytes.len()] = 0;
-                    return Some(slot);
+                    let offset = slot * self.width;
+                    // SAFETY: this claim owns only its slot. Other handles or
+                    // writers can access disjoint slots in the same byte array.
+                    unsafe {
+                        let output = self.bytes.get().cast::<u8>().add(offset);
+                        ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+                        output.add(bytes.len()).write(0);
+                    }
+                    return Some((slot, offset));
                 }
                 Err(actual) => occupied = actual,
             }
@@ -53,23 +65,29 @@ impl Page {
 #[derive(Debug)]
 pub(crate) struct ShortString {
     page: Shared<Page>,
+    offset: u16,
     slot: u8,
     len: u8,
 }
 
 impl ShortString {
     fn copy(page: &Shared<Page>, bytes: &[u8]) -> Option<Self> {
+        let (slot, offset) = page.try_copy(bytes)?;
         Some(Self {
-            slot: page.try_copy(bytes)? as u8,
             page: page.clone(),
+            offset: offset as u16,
+            slot: slot as u8,
             len: (bytes.len() + 1) as u8,
         })
     }
 
     pub(crate) fn c_bytes(&self) -> &[u8] {
-        // SAFETY: this owning handle still owns an initialized immutable slot.
-        let bytes = unsafe { &*self.page.slots[usize::from(self.slot)].get() };
-        &bytes[..usize::from(self.len)]
+        // SAFETY: the retained claim owns exactly this initialized range.
+        // Read only that range while other slots remain writable.
+        unsafe {
+            let bytes = self.page.bytes.get().cast::<u8>().add(self.offset as usize);
+            slice::from_raw_parts(bytes, self.len as usize)
+        }
     }
 }
 
@@ -84,7 +102,7 @@ impl Drop for ShortString {
 #[derive(Debug, Default)]
 pub(crate) struct ShortStrings {
     pages: Buffer<Shared<Page>>,
-    first_available: usize,
+    first_available: [usize; WIDTHS.len()],
     page_bytes: usize,
 }
 
@@ -92,32 +110,37 @@ impl ShortStrings {
     pub(crate) fn new_in(memory: Memory) -> Self {
         Self {
             pages: Buffer::new_in(memory),
-            first_available: 0,
+            first_available: [0; WIDTHS.len()],
             page_bytes: 0,
         }
     }
 
     pub(crate) fn fits(bytes: &[u8]) -> bool {
-        bytes.len() < SLOT_BYTES
+        bytes.len() < MEDIUM_SLOT_BYTES
     }
 
     /// Return an owned slot and the newly allocated bytes to charge to the VM.
     pub(crate) fn insert(&mut self, bytes: &[u8]) -> Result<(ShortString, usize), Error> {
         assert!(Self::fits(bytes));
-        while let Some(page) = self.pages.get(self.first_available) {
-            if let Some(string) = ShortString::copy(page, bytes) {
+        let class = usize::from(bytes.len() >= SLOT_BYTES);
+        let width = WIDTHS[class];
+        let first_available = &mut self.first_available[class];
+        while let Some(page) = self.pages.get(*first_available) {
+            if page.width == width
+                && let Some(string) = ShortString::copy(page, bytes)
+            {
                 return Ok((string, 0));
             }
-            self.first_available += 1;
+            *first_available += 1;
         }
-        let page = Shared::try_new_in(Page::new(), self.pages.memory().clone())?;
+        let page = Shared::try_new_in(Page::new(width), self.pages.memory().clone())?;
         let before = self.pages.capacity();
         self.pages.try_reserve(1)?;
         let allocated = page.heap_bytes();
         self.page_bytes += allocated;
         self.pages.push(page);
         let growth = allocated + (self.pages.capacity() - before) * size_of::<Shared<Page>>();
-        let string = ShortString::copy(&self.pages[self.first_available], bytes)
+        let string = ShortString::copy(&self.pages[*first_available], bytes)
             .expect("a new string page has free slots");
         Ok((string, growth))
     }
@@ -133,7 +156,7 @@ impl ShortStrings {
             }
         });
         // Some older pages may now have reusable slots.
-        self.first_available = 0;
+        self.first_available.fill(0);
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -165,5 +188,41 @@ mod tests {
         assert_eq!(replacement.c_bytes(), b"reused\0");
         assert_eq!(kept.c_bytes().as_ptr(), address);
         assert_eq!(kept.c_bytes(), b"a\0b\0");
+    }
+
+    #[test]
+    fn medium_strings_share_pages_and_keep_live_slots_stable() {
+        let mut pool = ShortStrings::default();
+        let mut bytes = [b'x'; MEDIUM_SLOT_BYTES - 1];
+        bytes[19] = 0;
+        let (short, _) = pool.insert(b"short").unwrap();
+        let (kept, growth) = pool.insert(&bytes).unwrap();
+        assert!(growth >= PAGE_BYTES);
+        let kept_bytes = kept.c_bytes();
+        let mut filled = Vec::new();
+        for _ in 1..PAGE_BYTES / MEDIUM_SLOT_BYTES {
+            let (string, growth) = pool.insert(&bytes[..SLOT_BYTES]).unwrap();
+            assert_eq!(growth, 0);
+            filled.push(string);
+        }
+        let (failed, stats) = crate::allocation_probe::probe(1, || pool.insert(&bytes));
+        assert!(failed.is_err());
+        assert_eq!(stats.rejected, 1);
+        let (overflow, growth) = pool.insert(&bytes).unwrap();
+        assert!(growth >= PAGE_BYTES);
+        let peak = pool.heap_bytes();
+        drop(overflow);
+        drop(filled);
+        pool.sweep();
+        assert!(pool.heap_bytes() < peak);
+        let (replacement, growth) = pool.insert(&bytes[..SLOT_BYTES]).unwrap();
+        assert_eq!(growth, 0);
+        assert_eq!(replacement.c_bytes()[SLOT_BYTES], 0);
+        assert_eq!(kept_bytes[..bytes.len()], bytes);
+        assert_eq!(kept_bytes[bytes.len()], 0);
+        drop(pool);
+        assert_eq!(short.c_bytes(), b"short\0");
+        assert_eq!(kept.c_bytes().as_ptr(), kept_bytes.as_ptr());
+        assert!(!ShortStrings::fits(&[b'x'; MEDIUM_SLOT_BYTES]));
     }
 }

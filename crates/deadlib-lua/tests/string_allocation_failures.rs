@@ -159,6 +159,7 @@ fn disarm(_: &mut deadlib_lua::HostCall<'_>) -> Result<(), Error> {
 
 #[test]
 fn lua_protection_survives_string_failures_while_allocator_keeps_rejecting() {
+    let mut exercised_rejection = false;
     for expression in [
         "string.sub(s,2,-2)",
         "string.rep(s,2)",
@@ -177,7 +178,7 @@ fn lua_protection_survives_string_failures_while_allocator_keeps_rejecting() {
         "string.match(s,'(%b--)')",
     ] {
         for extended in [false, true] {
-            matrix(|nth| {
+            let case = |nth| {
                 eprintln!("STRING_FAILURE_CASE {expression} xpcall={extended} allocation={nth}");
                 let mut vm = Vm::new();
                 let f = vm.new_host_function_with_data(arm, &[], nth).unwrap();
@@ -201,9 +202,13 @@ fn lua_protection_survives_string_failures_while_allocator_keeps_rejecting() {
                 });
                 let stats = allocation_probe::statistics();
                 let result = result.unwrap();
-                assert_eq!(result[0], Value::Boolean(nth == 0), "{expression}, {nth}");
+                assert_eq!(
+                    result[0],
+                    Value::Boolean(stats.rejected == 0),
+                    "{expression}, {nth}"
+                );
                 assert_eq!(result[2], Value::Number(0.));
-                if nth != 0 {
+                if stats.rejected != 0 {
                     let Value::String(id) = result[1] else {
                         panic!("missing memory diagnostic")
                     };
@@ -211,9 +216,21 @@ fn lua_protection_survives_string_failures_while_allocator_keeps_rejecting() {
                 }
                 vm.collect_garbage().unwrap();
                 stats
-            });
+            };
+            let control = case(0);
+            assert_eq!(control.rejected, 0);
+            if control.attempts == 0 {
+                // A free slot can satisfy the operation while rejection is armed.
+                assert_eq!(case(1).attempts, 0);
+            } else {
+                exercised_rejection = true;
+                for nth in 1..=control.attempts {
+                    assert!(case(nth).rejected > 0, "unreached allocation {nth}");
+                }
+            }
         }
     }
+    assert!(exercised_rejection);
 }
 
 #[test]
