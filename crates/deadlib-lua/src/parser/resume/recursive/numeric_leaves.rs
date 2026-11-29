@@ -40,7 +40,7 @@ fn local_method_call(ast: &Ast, mut call: ExprId) -> bool {
         for &arg in ast.ids(args) {
             let number = match ast.exprs[arg].0 {
                 Expr::Number(n) => n,
-                Expr::Unary(Kind::Minus, id) => {
+                Expr::Unary(Kind::Minus, id, ..) => {
                     let Expr::Number(n) = ast.exprs[id].0 else {
                         return false;
                     };
@@ -82,7 +82,7 @@ impl NumericLeaf {
                 Expr::Name(Lexeme::Source { .. })
                     | Expr::Method(..)
                     | Expr::Number(_)
-                    | Expr::Unary(Kind::Minus, _)
+                    | Expr::Unary(Kind::Minus, _, ..)
             )
         }) {
             return None;
@@ -283,7 +283,7 @@ impl Parser {
             let expr = match expr {
                 Expr::Name(name) => Expr::Name(same_name(name)),
                 Expr::Number(_) => Expr::Number(numbers.next().expect("verified numeric argument")),
-                Expr::Unary(Kind::Minus, inner) => Expr::Unary(Kind::Minus, remap(*inner)),
+                Expr::Unary(Kind::Minus, inner, ..) => self.ast.unary(Kind::Minus, remap(*inner)),
                 Expr::Method(receiver, name, args, line) => {
                     let args = *args;
                     let start = u32::try_from(self.ast.ids.len()).map_err(|_| Error::memory())?;

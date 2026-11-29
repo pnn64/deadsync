@@ -14,7 +14,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn emits_immediately(&self, id: ExprId) -> bool {
-        Self::leaf(&self.ast.exprs[id].0) || self.folded.get(id).is_some()
+        Self::leaf(&self.ast.exprs[id].0) || self.ast.literal_number(id).is_some()
     }
 
     pub(super) fn expr(&mut self, id: ExprId, dst: u8) -> Result<(), Error> {
@@ -26,7 +26,7 @@ impl<'a> Compiler<'a> {
         let leaf = Self::leaf(expr);
         let number = match expr {
             Expr::Number(number) if !number.is_nan() => Some(*number),
-            _ if !leaf => self.folded.get(id),
+            _ if !leaf => self.ast.literal_number(id),
             _ => None,
         };
         if let Some(n) = number {
@@ -56,11 +56,11 @@ impl<'a> Compiler<'a> {
                 }
                 Target::Index(..) => unreachable!("name expression cannot use an index"),
             },
-            Expr::Paren(inner) => {
+            Expr::Paren(inner, ..) => {
                 self.tasks.try_push(Task::Paren(*inner, span.discharge))?;
                 self.tasks.try_push(Task::Expr(*inner, dst))?;
             }
-            Expr::Unary(op, inner) => {
+            Expr::Unary(op, inner, ..) => {
                 if *op == Kind::Not
                     && let Some(truth) = self.constant_truth(*inner)
                 {
@@ -68,7 +68,7 @@ impl<'a> Compiler<'a> {
                     return Ok(());
                 }
                 let mut root = self.unparen(*inner);
-                while let Expr::Unary(Kind::Not, inner) = self.ast.exprs[root].0 {
+                while let Expr::Unary(Kind::Not, inner, ..) = self.ast.exprs[root].0 {
                     root = self.unparen(inner);
                 }
                 if *op == Kind::Not
@@ -96,11 +96,11 @@ impl<'a> Compiler<'a> {
                     self.tasks.try_push(Task::Expr(*inner, work))?;
                 }
             }
-            Expr::Binary(Kind::And | Kind::Or, left, _, _) => {
+            Expr::Binary(Kind::And | Kind::Or, left, _, _, ..) => {
                 self.tasks.try_push(Task::LogicalLeft(id, dst))?;
                 self.tasks.try_push(Task::Expr(*left, dst))?;
             }
-            Expr::Binary(op, left, right, _) => {
+            Expr::Binary(op, left, right, _, ..) => {
                 let work = self.work_register(dst)?;
                 let constant = if matches!(
                     op,
@@ -110,7 +110,7 @@ impl<'a> Compiler<'a> {
                         | Kind::Slash
                         | Kind::Percent
                         | Kind::Caret
-                ) && let Some(number) = self.folded.get(*left)
+                ) && let Some(number) = self.ast.literal_number(*left)
                 {
                     Some(self.constant(Constant::Number(number))?)
                 } else if *op != Kind::Concat {
@@ -309,7 +309,7 @@ impl<'a> Compiler<'a> {
         self.expr(id, dst)
     }
     pub(super) fn unparen(&self, mut id: ExprId) -> ExprId {
-        while let Expr::Paren(inner) = self.ast.exprs[id].0 {
+        while let Expr::Paren(inner, ..) = self.ast.exprs[id].0 {
             id = inner;
         }
         id
@@ -322,7 +322,7 @@ impl<'a> Compiler<'a> {
         loop {
             id = self.unparen(id);
             let truth = match &self.ast.exprs[id].0 {
-                Expr::Unary(Kind::Not, inner) => {
+                Expr::Unary(Kind::Not, inner, ..) => {
                     invert = !invert;
                     id = *inner;
                     continue;
@@ -330,19 +330,19 @@ impl<'a> Compiler<'a> {
                 Expr::Nil => false,
                 Expr::Boolean(value) => *value,
                 Expr::String(_) => true,
-                _ if self.folded.get(id).is_some() => true,
+                _ if self.ast.literal_number(id).is_some() => true,
                 _ => return None,
             };
             return Some(truth ^ invert);
         }
     }
     pub(super) fn unary(&mut self, id: ExprId, dst: u8, work: u8) -> Result<(), Error> {
-        let Expr::Unary(op, inner) = self.ast.exprs[id].0 else {
+        let Expr::Unary(op, inner, ..) = self.ast.exprs[id].0 else {
             unreachable!("unary continuation")
         };
         self.line = self.ast.exprs[id].1.end;
         let mut source = self.unparen(inner);
-        while let Expr::Unary(Kind::Not, inner) = self.ast.exprs[source].0 {
+        while let Expr::Unary(Kind::Not, inner, ..) = self.ast.exprs[source].0 {
             source = self.unparen(inner);
         }
         if op == Kind::Not
@@ -416,20 +416,20 @@ impl<'a> Compiler<'a> {
         }
     }
     pub(super) fn logical_left(&mut self, id: ExprId, dst: u8) -> Result<(), Error> {
-        let Expr::Binary(op, left, right, op_line) = self.ast.exprs[id].0 else {
+        let Expr::Binary(op, left, right, op_line, ..) = self.ast.exprs[id].0 else {
             unreachable!()
         };
         self.discharge_line(left, op_line, LineUse::Condition);
         self.line = op_line;
         let and = op == Kind::And;
         let mut first = left;
-        while let Expr::Paren(inner) = self.ast.exprs[first].0 {
+        while let Expr::Paren(inner, ..) = self.ast.exprs[first].0 {
             first = inner;
         }
         let truth = match &self.ast.exprs[first].0 {
             Expr::Nil | Expr::Boolean(false) => Some(false),
             Expr::Boolean(true) | Expr::String(_) => Some(true),
-            _ if self.folded.get(first).is_some() => Some(true),
+            _ if self.ast.literal_number(first).is_some() => Some(true),
             _ => None,
         };
         let omitted = truth == Some(and);
@@ -459,7 +459,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
     pub(super) fn binary_right(&mut self, id: ExprId, dst: u8, left: u16) -> Result<(), Error> {
-        let Expr::Binary(op, _, right_id, _) = self.ast.exprs[id].0 else {
+        let Expr::Binary(op, _, right_id, _, ..) = self.ast.exprs[id].0 else {
             unreachable!()
         };
         let right = self.result;
@@ -529,7 +529,7 @@ impl<'a> Compiler<'a> {
         work: u8,
         constant: u32,
     ) -> Result<(), Error> {
-        let Expr::Binary(_, left, _, _) = self.ast.exprs[id].0 else {
+        let Expr::Binary(_, left, _, _, ..) = self.ast.exprs[id].0 else {
             unreachable!("constant left operand")
         };
         let right = self.result;
@@ -694,7 +694,7 @@ impl<'a> Compiler<'a> {
             if self.function.code.len() > u32::MAX as usize - BATCH - 1
                 || !group.iter().all(|field| {
                     field.key().is_none()
-                        && (self.folded.get(field.value).is_some()
+                        && (self.ast.literal_number(field.value).is_some()
                             || matches!(
                                 self.ast.exprs[field.value].0,
                                 Expr::Nil | Expr::Boolean(_) | Expr::Number(_) | Expr::String(_)
@@ -708,7 +708,7 @@ impl<'a> Compiler<'a> {
             for (entry, field) in batch[..BATCH].iter_mut().zip(group) {
                 let (expr, span) = &self.ast.exprs[field.value];
                 self.line = span.discharge;
-                let slot = if let Some(n) = self.folded.get(field.value) {
+                let slot = if let Some(n) = self.ast.literal_number(field.value) {
                     self.constant(Constant::Number(n))?
                 } else {
                     match expr {
@@ -786,7 +786,7 @@ impl<'a> Compiler<'a> {
                 Expr::Boolean(value) => Constant::Boolean(*value),
                 Expr::Number(value) => Constant::Number(*value),
                 _ => {
-                    let Some(number) = self.folded.get(field.value) else {
+                    let Some(number) = self.ast.literal_number(field.value) else {
                         break;
                     };
                     Constant::Number(number)

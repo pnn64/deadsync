@@ -517,7 +517,7 @@ impl Parser {
             Kind::Not | Kind::Minus | Kind::Hash => {
                 let op = self.bump(input)?.kind;
                 let inner = self.rexpr(input, 7)?;
-                self.expression_with::<false>(input, Expr::Unary(op, inner), line)?
+                self.expression_with::<false>(input, self.ast.unary(op, inner), line)?
             }
             Kind::Nil => {
                 self.bump(input)?;
@@ -558,7 +558,7 @@ impl Parser {
             let right = self.rexpr(input, right_power)?;
             left = self.expression_with::<false>(
                 input,
-                Expr::Binary(token.kind, left, right, token.end_line),
+                Expr::binary(token.kind, left, right, token.end_line),
                 line,
             )?;
         }
@@ -621,7 +621,7 @@ impl Parser {
                 self.bump(input)?;
                 let inner = self.rexpr(input, 0)?;
                 self.rexpect(input, Kind::RParen)?;
-                self.expression_with::<false>(input, Expr::Paren(inner), line)?
+                self.expression_with::<false>(input, self.ast.parenthesized(inner), line)?
             }
             _ => return Err(abandon()),
         };

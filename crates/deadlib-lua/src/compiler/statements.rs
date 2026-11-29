@@ -32,7 +32,7 @@ impl<'a> Compiler<'a> {
                 }
                 if values.len() == 1 {
                     let mut value = values[0];
-                    while let Expr::Paren(inner) = self.ast.exprs[value].0 {
+                    while let Expr::Paren(inner, ..) = self.ast.exprs[value].0 {
                         value = inner;
                     }
                     if let Some(register) = self.local_register(value) {
@@ -65,7 +65,9 @@ impl<'a> Compiler<'a> {
             Stmt::Repeat(body, _) => {
                 let start = self.function.code.len() as u32;
                 let locals = self.function.locals.len();
-                self.function.loops.try_push((saved, boolean::List::default()))?;
+                self.function
+                    .loops
+                    .try_push((saved, boolean::List::default()))?;
                 self.tasks
                     .try_push(Task::RepeatCond(id, saved, start, locals))?;
                 self.tasks.try_push(Task::Block(self.ast.ids(*body)))?;
@@ -163,7 +165,7 @@ impl<'a> Compiler<'a> {
         let locations = &self.assignment_targets[start..];
         if let ([Target::Local(dst)], [value]) = (locations, values) {
             let mut expression = *value;
-            while let Expr::Paren(inner) = self.ast.exprs[expression].0 {
+            while let Expr::Paren(inner, ..) = self.ast.exprs[expression].0 {
                 expression = inner;
             }
             if !matches!(
@@ -254,7 +256,9 @@ impl<'a> Compiler<'a> {
         for (i, name) in names.iter().enumerate() {
             self.bind(name.bytes(self.source), results + i as u8)?;
         }
-        self.function.loops.try_push((saved, boolean::List::default()))?;
+        self.function
+            .loops
+            .try_push((saved, boolean::List::default()))?;
         self.tasks
             .try_push(Task::ForInEnd(results, controls, locals, head, done))?;
         self.tasks.try_push(Task::Scope(ast.ids(*body)))?;

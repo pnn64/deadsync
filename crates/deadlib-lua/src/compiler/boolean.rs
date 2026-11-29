@@ -139,7 +139,7 @@ impl Compiler<'_> {
                 self.tasks.try_push(Task::BooleanLeft(inner, work))?;
                 self.tasks.try_push(Task::BooleanNode(left, work))?;
             }
-            Expr::Unary(Kind::Not, child) => {
+            Expr::Unary(Kind::Not, child, ..) => {
                 self.tasks.try_push(Task::BooleanNot(inner, work))?;
                 self.tasks.try_push(Task::BooleanNode(child, work))?;
             }
@@ -221,7 +221,7 @@ impl Compiler<'_> {
                     Expr::Nil => self.load(work, Constant::Nil)?,
                     Expr::Boolean(v) => self.load(work, Constant::Boolean(*v))?,
                     Expr::String(v) => self.load_string(work, v)?,
-                    _ => self.load(work, Constant::Number(self.folded.get(id).unwrap()))?,
+                    _ => self.load(work, Constant::Number(self.ast.literal_number(id).unwrap()))?,
                 }
                 (work, false, false)
             }
@@ -273,7 +273,7 @@ impl Compiler<'_> {
         Ok(())
     }
     pub(super) fn boolean_left(&mut self, id: ExprId, work: u8) -> Result<(), Error> {
-        let Expr::Binary(op, _, right, line) = self.ast.exprs[id].0 else {
+        let Expr::Binary(op, _, right, line, ..) = self.ast.exprs[id].0 else {
             unreachable!("boolean logical node")
         };
         let mut value = self.boolean;

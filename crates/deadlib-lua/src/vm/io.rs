@@ -439,6 +439,39 @@ impl Vm {
         })
     }
 
+    pub(super) fn builtin_file_finalizer(&self) -> Option<TableId> {
+        if !self.sort_fast_context() || !self.registers.memory().uses_global_allocator() {
+            return None;
+        }
+        self.file_metatable()
+    }
+
+    pub(super) fn try_finalize_file(
+        &mut self,
+        id: UserdataId,
+        function: Value,
+        metatable: TableId,
+    ) -> bool {
+        if function != Value::Native(GC) {
+            return false;
+        }
+        let user = &self.userdata[slot_index(id.0)];
+        let Some(key) = user.file else { return false };
+        if user.metatable != Some(metatable) {
+            return false;
+        }
+        let stream = &mut self.io.files[slot_index(key.get())];
+        if stream.resource.is_none() {
+            return true;
+        }
+        if let Some(name) = self.strings.find(b"__close")
+            && self.tables[slot_index(user.env.0)].get_string(name) == Value::Native(REAL_CLOSE)
+        {
+            return stream.close_without_writes();
+        }
+        false
+    }
+
     fn file_metatable(&self) -> Option<TableId> {
         let tag = self.io.file_tag.or_else(|| self.strings.find(b"FILE*"))?;
         match self.tables[slot_index(self.registry.0)].get(Value::String(tag)) {

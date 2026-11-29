@@ -274,10 +274,7 @@ impl Parser {
         self.keep
     }
 
-    pub(crate) fn initializer_numbers(
-        &self,
-        first: f64,
-    ) -> Option<impl Iterator<Item = f64> + '_> {
+    pub(crate) fn initializer_numbers(&self, first: f64) -> Option<impl Iterator<Item = f64> + '_> {
         self.resources.initializer_numbers(first)
     }
     /// Return storage to `spare` for the next `try_new_in`. A parser that
@@ -568,7 +565,7 @@ impl Parser {
         let id = self.ast.exprs.len();
         let scalar_cost = match &expr {
             Expr::Number(_) | Expr::Name(_) => 1,
-            Expr::Paren(inner) | Expr::Unary(_, inner) => {
+            Expr::Paren(inner, ..) | Expr::Unary(_, inner, ..) => {
                 let cost = self.ast.exprs[*inner].1.scalar_cost;
                 if cost != 0 && cost < 32 { cost + 1 } else { 0 }
             }
@@ -577,6 +574,7 @@ impl Parser {
                 left,
                 right,
                 _,
+                ..,
             ) => {
                 let a = self.ast.exprs[*left].1.scalar_cost;
                 let b = self.ast.exprs[*right].1.scalar_cost;
@@ -600,11 +598,22 @@ impl Parser {
                 binding: NameBinding::default(),
             },
         ))?;
-        if let Some(slot) = self.account_with::<STREAMING, _>(input, |r, cx| r.expression(id, cx))? {
+        if let Some(slot) =
+            self.account_with::<STREAMING, _>(input, |r, cx| r.expression(id, cx))?
+        {
             let Expr::String(spelling) = &mut self.ast.exprs[id].0 else {
                 unreachable!("a string slot belongs to a string literal");
             };
             spelling.set_string_slot(slot);
+        }
+        if let Expr::Binary(op, left, right, ..) = self.ast.exprs[id].0
+            && !matches!(op, Kind::And | Kind::Or)
+            && let Some(number) = self.resources.numeric_result(id)
+            && self.ast.literal_number(left).is_some()
+            && self.ast.literal_number(right).is_some()
+            && let Expr::Binary(_, _, _, _, folded) = &mut self.ast.exprs[id].0
+        {
+            *folded = number;
         }
         if STREAMING {
             self.expr = id;
@@ -1550,10 +1559,10 @@ impl Parser {
                     }
                 }
                 Task::Unary(op, line) => {
-                    self.expression(input, Expr::Unary(op, self.expr), line)?;
+                    self.expression(input, self.ast.unary(op, self.expr), line)?;
                 }
                 Task::Binary(min, line, left, op, op_line) => {
-                    self.expression(input, Expr::Binary(op, left, self.expr, op_line), line)?;
+                    self.expression(input, Expr::binary(op, left, self.expr, op_line), line)?;
                     self.tasks.try_push(Task::ExprLoop(min, line))?;
                 }
                 Task::Prefix => {
@@ -1586,7 +1595,7 @@ impl Parser {
                     self.tasks.try_push(Task::ParenEnd(line))?;
                 }
                 Task::ParenEnd(line) => {
-                    let id = self.expression(input, Expr::Paren(self.expr), line)?;
+                    let id = self.expression(input, self.ast.parenthesized(self.expr), line)?;
                     self.tasks.try_push(Task::Suffix(line, id))?;
                 }
                 Task::Suffix(line, id) => match self.kind() {

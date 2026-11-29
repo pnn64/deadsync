@@ -201,7 +201,6 @@ impl Preamble {
         &self,
         base: &ProgramData,
         ast: &Ast,
-        folded: &[f64],
         mut excluded: Vec<u64>,
     ) -> Option<((usize, usize), Box<[u64]>)> {
         // Lua can continue an expression after a newline. The grammar must
@@ -234,11 +233,14 @@ impl Preamble {
         // even when the final instructions do not use them.
         fallible::reserve(
             &mut excluded,
-            folded.len() + ast.constant_operands.len() + entry.constants().len(),
+            ast.exprs.len() + ast.constant_operands.len() + entry.constants().len(),
         )
         .ok()?;
-        excluded.extend(folded.iter().enumerate().filter_map(|(index, value)| {
-            (index != *literal && !value.is_nan()).then(|| value.to_bits())
+        excluded.extend((0..ast.exprs.len()).filter_map(|index| {
+            if index == *literal {
+                return None;
+            }
+            ast.literal_number(index).map(f64::to_bits)
         }));
         excluded.extend(ast.constant_operands.iter().filter_map(
             |(index, operand)| match operand {
@@ -332,7 +334,6 @@ impl Templates {
         candidate: Candidate,
         program: &Program,
         ast: &Ast,
-        folded: &[f64],
     ) {
         if locale != crate::locale::revision() {
             return;
@@ -346,7 +347,7 @@ impl Templates {
                 .function_target(&program.data)
                 .map(|target| (target, Box::default()))
         } else {
-            preamble.initializer_target(&program.data, ast, folded, parser_numbers)
+            preamble.initializer_target(&program.data, ast, parser_numbers)
         }) else {
             return;
         };

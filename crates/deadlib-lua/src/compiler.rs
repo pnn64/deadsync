@@ -194,7 +194,6 @@ struct Compiler<'a> {
     templates: templates::Templates,
     numeric_templates: numeric_templates::NumericTemplates,
     template_locale: Option<u64>,
-    folded: crate::optimizer::Folded,
     tasks: Vec<Task<'a>>,
     /// Assignment targets nest if a target or value contains a function.
     assignment_targets: Vec<Target>,
@@ -209,7 +208,6 @@ pub(crate) struct Spare {
     functions: Vec<Box<Function>>,
     parents: Vec<Box<Function>>,
     names: Vec<u8>,
-    folded: crate::optimizer::Folded,
     tasks: Vec<Task<'static>>,
     assignment_targets: Vec<Target>,
     templates: templates::Templates,
@@ -220,10 +218,6 @@ pub(crate) struct Spare {
 impl Spare {
     pub(crate) fn collect_with_code_pool<R>(&mut self, collect: impl FnOnce() -> R) -> R {
         self.code.collect(collect)
-    }
-
-    pub(crate) fn folded_literals(&self) -> &[f64] {
-        self.folded.values()
     }
 }
 
@@ -302,8 +296,6 @@ fn compile_with_templates(
     function.vararg = true;
     function.zero_sign = ast.root_zero_sign;
     function.debug_stack = ast.root_stack;
-    let mut folded = std::mem::take(&mut spare.folded);
-    crate::optimizer::literals_into(ast, &mut folded)?;
     let mut names = std::mem::take(&mut spare.names);
     names.clear();
     let mut tasks = recycle(std::mem::take(&mut spare.tasks));
@@ -333,7 +325,6 @@ fn compile_with_templates(
         templates,
         numeric_templates,
         template_locale,
-        folded,
         tasks,
         assignment_targets: std::mem::take(&mut spare.assignment_targets),
         result: 0,
@@ -350,7 +341,6 @@ fn compile_with_templates(
     debug_assert!(c.parents.is_empty());
     spare.parents = c.parents;
     spare.names = c.names;
-    spare.folded = c.folded;
     spare.tasks = recycle(c.tasks);
     debug_assert!(c.assignment_targets.is_empty());
     spare.assignment_targets = c.assignment_targets;
@@ -1044,7 +1034,7 @@ impl<'a> Compiler<'a> {
         } else {
             loop {
                 match self.ast.exprs[function].0 {
-                    Expr::Paren(inner) => function = inner,
+                    Expr::Paren(inner, ..) => function = inner,
                     Expr::Binary(Kind::Or, left, right, ..)
                         if matches!(self.ast.exprs[left].0, Expr::Binary(Kind::And, ..)) =>
                     {
@@ -1128,7 +1118,9 @@ impl<'a> Compiler<'a> {
     fn discharge_line(&mut self, mut id: ExprId, line: u32, usage: LineUse) {
         loop {
             match &self.ast.exprs[id].0 {
-                Expr::Paren(inner) | Expr::Binary(Kind::And | Kind::Or, _, inner, _) => id = *inner,
+                Expr::Paren(inner, ..) | Expr::Binary(Kind::And | Kind::Or, _, inner, _, ..) => {
+                    id = *inner
+                }
                 Expr::Name(_) => {
                     let local = self.local_register(id).is_some();
                     if matches!(usage, LineUse::Condition) && local {
