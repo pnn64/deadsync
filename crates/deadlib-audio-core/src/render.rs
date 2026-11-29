@@ -1,7 +1,7 @@
 use crate::ring::{AudioRenderHandle, MusicBlock};
 use crate::{
     ActiveSfx, CallbackClockSource, MAX_ACTIVE_SFX, MixControls, MusicMapSeg, QueuedSfx,
-    i16_to_f32, mark_music_track_started, mix_active_sfx, music_gain_snap_generation,
+    f32_to_i16, i16_to_f32, mark_music_track_started, mix_active_sfx, music_gain_snap_generation,
     music_map_generation, music_target_gain, music_total_frames, music_track_active_relaxed,
     music_track_has_started, music_track_start_frame, note_timing_diag_callback_gap,
     publish_callback_window_end, publish_callback_window_start_nanos, push_queued_sfx,
@@ -57,18 +57,11 @@ const MIX_CHUNK_FRAMES: usize = 2048;
 #[inline(always)]
 fn advance_gain(current: &mut f32, target: f32) -> bool {
     let diff = target - *current;
-    // Magnitude bits have numeric order up to infinity; larger patterns are NaNs.
-    let magnitude = diff.to_bits() & 0x7fff_ffff;
-    if magnitude <= MUSIC_GAIN_MAX_STEP.to_bits() {
+    if diff.abs() <= MUSIC_GAIN_MAX_STEP {
         *current = target;
         true
     } else {
-        *current = if magnitude > f32::INFINITY.to_bits() {
-            diff.signum().mul_add(MUSIC_GAIN_MAX_STEP, *current)
-        } else {
-            // Multiplying the step by +/-1 is exact, so only the addition rounds.
-            *current + MUSIC_GAIN_MAX_STEP.copysign(diff)
-        };
+        *current = diff.signum().mul_add(MUSIC_GAIN_MAX_STEP, *current);
         false
     }
 }
@@ -160,65 +153,13 @@ fn convert_music_chunk(
 }
 
 #[inline]
-#[allow(
-    unsafe_code,
-    reason = "PCM conversion is explicitly bounded and NaN-free"
-)]
 fn write_i16_samples(src: &[f32], dst: &mut [i16], has_audio: bool) {
     if !has_audio {
         dst.fill(0);
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    let offset = if src.len().min(dst.len()) >= 128 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: the AVX2 check covers the whole SIMD kernel, and its loads
-        // and stores process only complete eight-sample slices.
-        unsafe { pcm_avx2::convert(src, dst) }
-    } else {
-        0
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let offset = 0;
-    // Explicit saturation lets LLVM use packed float-to-integer conversions.
-    for (dst, &src) in dst[offset..].iter_mut().zip(&src[offset..]) {
-        let scaled = (src * 32768.0).clamp(-32768.0, 32767.0);
-        let bounded = if scaled.is_nan() { 0.0 } else { scaled };
-        // SAFETY: clamping maps infinities and out-of-range values to i16 bounds;
-        // the explicit NaN case leaves only finite, representable values.
-        *dst = unsafe { bounded.to_int_unchecked::<i16>() };
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(
-    unsafe_code,
-    reason = "AVX2 SIMD loads/stores bounded to complete sample groups"
-)]
-mod pcm_avx2 {
-    use std::arch::x86_64::*;
-
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn convert(src: &[f32], dst: &mut [i16]) -> usize {
-        let count = src.len().min(dst.len()) / 8;
-        let scale = _mm256_set1_ps(32768.0);
-        let low = _mm256_set1_ps(-32768.0);
-        let high = _mm256_set1_ps(32767.0);
-        for i in 0..count {
-            // SAFETY: count is bounded by both slices; each iteration reads
-            // and writes eight initialized, non-overlapping elements.
-            unsafe {
-                let samples = _mm256_loadu_ps(src.as_ptr().add(i * 8));
-                let scaled = _mm256_mul_ps(samples, scale);
-                let not_nan = _mm256_cmp_ps(scaled, scaled, _CMP_ORD_Q);
-                let limited = _mm256_max_ps(low, _mm256_min_ps(high, scaled));
-                let integers = _mm256_cvttps_epi32(_mm256_and_ps(limited, not_nan));
-                let low_half = _mm256_castsi256_si128(integers);
-                let high_half = _mm256_extracti128_si256(integers, 1);
-                let packed = _mm_packs_epi32(low_half, high_half);
-                _mm_storeu_si128(dst.as_mut_ptr().add(i * 8).cast(), packed);
-            }
-        }
-        count * 8
+    for (dst, &src) in dst.iter_mut().zip(src) {
+        *dst = f32_to_i16(src);
     }
 }
 
@@ -1169,8 +1110,3 @@ mod tests {
         assert_eq!(render.stale_blocks_left, pool_blocks - (pool_blocks - 1));
     }
 }
-
-
-#[cfg(test)]
-#[path = "pcm_conversion_tests.rs"]
-mod pcm_conversion_tests;
