@@ -2755,7 +2755,7 @@ end
                 let mut compose_scratch = compose::ComposeScratch::default();
 
                 compose_scratch.begin_frame_stats(true);
-                let checksum = prepare_fixture_frame(
+                let mut cold = compose_fixture_frame(
                     &mut state,
                     &assets,
                     &metrics,
@@ -2764,7 +2764,7 @@ end
                     &mut compose_scratch,
                 );
                 let stats = compose_scratch.frame_stats();
-                assert_ne!(checksum, 0);
+                assert!(!cold.ops.is_empty());
                 assert!(stats.sort_fallback);
                 assert_eq!(stats.sprite_gathered, 0);
                 assert_eq!(stats.sprite_runs_after, stats.sprite_runs_before);
@@ -2775,6 +2775,19 @@ end
                     stats.sprite_runs_before,
                     stats.sprite_runs_after,
                 );
+                let expected = cold.clone();
+                compose_scratch.recycle_frame(&mut cold);
+                compose_scratch.begin_frame_stats(true);
+                let warm = compose_fixture_frame(
+                    &mut state,
+                    &assets,
+                    &metrics,
+                    &mut actors,
+                    &mut text_cache,
+                    &mut compose_scratch,
+                );
+                assert!(!compose_scratch.frame_stats().sort_fallback);
+                assert_eq!(compare_render_frames(&expected, &warm), Ok(()));
             },
         );
     }
