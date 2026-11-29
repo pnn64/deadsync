@@ -139,11 +139,44 @@ pub(crate) struct LaneNoteTransformCache {
     identity_rotation: bool,
     static_rotation_z: Option<f32>,
     rotation_base_z: f32,
+    pub(crate) receptor_rotation_z_deg: f32,
     pub(crate) confusion_rotation_x_deg: f32,
     pub(crate) confusion_rotation_y_deg: f32,
     song_beat: f32,
     dizzy: f32,
     dizzy_holds: bool,
+}
+
+/// Lane coefficients that depend on layout and mod values, with no beat input.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LaneTransformGeometry {
+    tiny_zoom: f32,
+    tornado_z_angle: f32,
+}
+
+impl LaneTransformGeometry {
+    pub(crate) const IDENTITY: Self = Self {
+        tiny_zoom: 1.0,
+        tornado_z_angle: 0.0,
+    };
+
+    pub(crate) fn new(
+        tiny: f32,
+        tornado_z_active: bool,
+        col_x: f32,
+        tornado_z_bounds: TornadoBounds,
+    ) -> Self {
+        let tornado_z_angle = if tornado_z_active {
+            let bounds = tornado_z_bounds;
+            ((col_x - bounds.min_x) * 2.0 / (bounds.max_x - bounds.min_x) - 1.0).acos()
+        } else {
+            0.0
+        };
+        Self {
+            tiny_zoom: tiny_zoom(tiny),
+            tornado_z_angle,
+        }
+    }
 }
 
 impl LaneNoteTransformCache {
@@ -955,12 +988,17 @@ pub(crate) fn visual_use_legacy_hold_sprites(
         .all(|v| v.abs() <= f32::EPSILON)
 }
 
-pub(crate) fn visual_tiny_zoom(params: VisualEffectParams) -> f32 {
-    if !params.tiny.is_finite() || params.tiny.abs() <= f32::EPSILON {
+fn tiny_zoom(tiny: f32) -> f32 {
+    if !tiny.is_finite() || tiny.abs() <= f32::EPSILON {
         1.0
     } else {
-        0.5_f32.powf(params.tiny)
+        0.5_f32.powf(tiny)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn visual_tiny_zoom(params: VisualEffectParams) -> f32 {
+    tiny_zoom(params.tiny)
 }
 
 pub(crate) fn visual_pulse_active(params: VisualEffectParams) -> bool {
@@ -1014,9 +1052,24 @@ pub(crate) fn visual_arrow_effect_zoom(y: f32, params: VisualEffectParams) -> f3
     visual_tiny_zoom(params) * visual_pulse_zoom_for_y(y, params)
 }
 
+#[cfg(test)]
 pub(crate) fn lane_note_transform_cache(
     song_beat: f32,
     params: VisualEffectParams,
+) -> LaneNoteTransformCache {
+    let geometry = LaneTransformGeometry::new(
+        params.tiny,
+        params.tornado_z != 0.0,
+        params.col_x,
+        params.tornado_z_bounds,
+    );
+    lane_note_transform_with_geometry(song_beat, params, geometry)
+}
+
+pub(crate) fn lane_note_transform_with_geometry(
+    song_beat: f32,
+    params: VisualEffectParams,
+    geometry: LaneTransformGeometry,
 ) -> LaneNoteTransformCache {
     let bumpy_amplitude = if signed_effect_active(params.bumpy) {
         params.bumpy * BUMPY_Z_MAGNITUDE
@@ -1043,10 +1096,10 @@ pub(crate) fn lane_note_transform_cache(
         && params.confusion == 0.0
         && params.confusion_offset == 0.0
         && params.dizzy == 0.0;
-    let rotation_base_z =
-        itg_actor_rotation_z(params.rotate_z) + visual_confusion_rotation_deg(song_beat, params);
+    let receptor_rotation_z_deg = visual_confusion_rotation_deg(song_beat, params);
+    let rotation_base_z = itg_actor_rotation_z(params.rotate_z) + receptor_rotation_z_deg;
     let static_rotation_z = if !identity_rotation && params.dizzy == 0.0 && song_beat.is_finite() {
-        let rotation = visual_note_rotation_z_full(song_beat, song_beat, params);
+        let rotation = rotation_base_z + visual_dizzy_rotation_deg(song_beat, song_beat, params);
         (rotation.is_finite() && rotation != 0.0).then_some(rotation)
     } else {
         None
@@ -1101,18 +1154,13 @@ pub(crate) fn lane_note_transform_cache(
         sawtooth_z: params.sawtooth_z,
         sawtooth_z_period: params.sawtooth_z_period,
         tornado_z_bounds: params.tornado_z_bounds,
-        tornado_z_angle: if params.tornado_z != 0.0 {
-            let bounds = params.tornado_z_bounds;
-            ((params.col_x - bounds.min_x) * 2.0 / (bounds.max_x - bounds.min_x) - 1.0).acos()
-        } else {
-            0.0
-        },
+        tornado_z_angle: geometry.tornado_z_angle,
         zigzag_z: params.zigzag_z,
         square_z_offset: params.square_z_offset,
         zigzag_z_offset: params.zigzag_z_offset,
         square_z_period: params.square_z_period,
         zigzag_z_period: params.zigzag_z_period,
-        tiny_zoom: visual_tiny_zoom(params),
+        tiny_zoom: geometry.tiny_zoom,
         pulse_active,
         pulse_constant: pulse_active && pulse_outer == 0.0,
         pulse_inner_zoom: visual_pulse_inner_zoom(params),
@@ -1124,6 +1172,7 @@ pub(crate) fn lane_note_transform_cache(
         identity_rotation,
         static_rotation_z,
         rotation_base_z,
+        receptor_rotation_z_deg,
         confusion_rotation_x_deg: confusion_rotation_deg(
             song_beat,
             params.confusion_x,
@@ -1219,13 +1268,6 @@ pub(crate) fn visual_hold_head_rotation_z_cached(
     }
 }
 
-#[inline(always)]
-fn visual_note_rotation_z_full(note_beat: f32, song_beat: f32, params: VisualEffectParams) -> f32 {
-    itg_actor_rotation_z(params.rotate_z)
-        + visual_confusion_rotation_deg(song_beat, params)
-        + visual_dizzy_rotation_deg(note_beat, song_beat, params)
-}
-
 pub(crate) fn visual_effect_params_for_col(
     mut params: VisualEffectParams,
     col: usize,
@@ -1235,9 +1277,7 @@ pub(crate) fn visual_effect_params_for_col(
     confusion_y_offset: &[f32],
     bumpy: &[f32],
 ) -> VisualEffectParams {
-    if let Some(v) = tiny.get(col).copied().filter(|v| v.is_finite()) {
-        params.tiny += v;
-    }
+    params.tiny = lane_tiny_amount(params.tiny, tiny, col);
     if let Some(v) = confusion_offset.get(col).copied().filter(|v| v.is_finite()) {
         params.confusion_offset += v;
     }
@@ -1253,70 +1293,28 @@ pub(crate) fn visual_effect_params_for_col(
     params
 }
 
+pub(crate) fn lane_tiny_amount(mut tiny: f32, column_tiny: &[f32], col: usize) -> f32 {
+    if let Some(v) = column_tiny.get(col).copied().filter(|v| v.is_finite()) {
+        tiny += v;
+    }
+    tiny
+}
+
+#[cfg(test)]
 pub(crate) fn gameplay_visual_effect_params(
     visual: &VisualEffects,
     local_col: usize,
 ) -> VisualEffectParams {
+    gameplay_lane_effect_params(gameplay_visual_effect_base(visual), visual, local_col)
+}
+
+pub(crate) fn gameplay_lane_effect_params(
+    base: VisualEffectParams,
+    visual: &VisualEffects,
+    local_col: usize,
+) -> VisualEffectParams {
     visual_effect_params_for_col(
-        VisualEffectParams {
-            tiny: visual.tiny,
-            pulse_inner: visual.pulse_inner,
-            pulse_outer: visual.pulse_outer,
-            pulse_offset: visual.pulse_offset,
-            pulse_period: visual.pulse_period,
-            shrink_linear: visual.shrink_linear,
-            shrink_mult: visual.shrink_mult,
-            confusion: visual.confusion,
-            confusion_x: visual.confusion_x,
-            confusion_y: visual.confusion_y,
-            confusion_x_offset: visual.confusion_x_offset,
-            confusion_y_offset: visual.confusion_y_offset,
-            confusion_offset: visual.confusion_offset,
-            dizzy: visual.dizzy,
-            dizzy_holds: visual.dizzy_holds,
-            twirl: visual.twirl,
-            parabola_z: visual.parabola_z,
-            attenuate_z: visual.attenuate_z,
-            beat_z: visual.beat_z,
-            beat_z_offset: visual.beat_z_offset,
-            beat_z_mult: visual.beat_z_mult,
-            beat_z_period: visual.beat_z_period,
-            bounce_z: visual.bounce_z,
-            bounce_z_offset: visual.bounce_z_offset,
-            bounce_z_period: visual.bounce_z_period,
-            digital_z: visual.digital_z,
-            digital_z_offset: visual.digital_z_offset,
-            digital_z_period: visual.digital_z_period,
-            digital_z_steps: visual.digital_z_steps,
-            tornado_z: visual.tornado_z,
-            tornado_z_offset: visual.tornado_z_offset,
-            tornado_z_period: visual.tornado_z_period,
-            sawtooth_z: visual.sawtooth_z,
-            sawtooth_z_period: visual.sawtooth_z_period,
-            tornado_z_bounds: TornadoBounds::default(),
-            local_col,
-            col_x: 0.0,
-            cosecant: visual.cosecant,
-            drunk_z: visual.drunk_z,
-            drunk_z_offset: visual.drunk_z_offset,
-            drunk_z_speed: visual.drunk_z_speed,
-            drunk_z_period: visual.drunk_z_period,
-            tan_drunk_z: visual.tan_drunk_z,
-            tan_drunk_z_offset: visual.tan_drunk_z_offset,
-            tan_drunk_z_speed: visual.tan_drunk_z_speed,
-            tan_drunk_z_period: visual.tan_drunk_z_period,
-            square_z: visual.square_z,
-            zigzag_z: visual.zigzag_z,
-            square_z_offset: visual.square_z_offset,
-            zigzag_z_offset: visual.zigzag_z_offset,
-            square_z_period: visual.square_z_period,
-            zigzag_z_period: visual.zigzag_z_period,
-            bumpy: visual.bumpy,
-            tan_bumpy: visual.tan_bumpy,
-            tan_bumpy_offset: visual.tan_bumpy_offset,
-            tan_bumpy_period: visual.tan_bumpy_period,
-            rotate_z: 0.0,
-        },
+        VisualEffectParams { local_col, ..base },
         local_col,
         &visual.tiny_cols,
         &visual.confusion_offset_cols,
@@ -1326,6 +1324,87 @@ pub(crate) fn gameplay_visual_effect_params(
     )
 }
 
+pub(crate) fn gameplay_visual_effect_base(visual: &VisualEffects) -> VisualEffectParams {
+    VisualEffectParams {
+        tiny: visual.tiny,
+        pulse_inner: visual.pulse_inner,
+        pulse_outer: visual.pulse_outer,
+        pulse_offset: visual.pulse_offset,
+        pulse_period: visual.pulse_period,
+        shrink_linear: visual.shrink_linear,
+        shrink_mult: visual.shrink_mult,
+        confusion: visual.confusion,
+        confusion_x: visual.confusion_x,
+        confusion_y: visual.confusion_y,
+        confusion_x_offset: visual.confusion_x_offset,
+        confusion_y_offset: visual.confusion_y_offset,
+        confusion_offset: visual.confusion_offset,
+        dizzy: visual.dizzy,
+        dizzy_holds: visual.dizzy_holds,
+        twirl: visual.twirl,
+        parabola_z: visual.parabola_z,
+        attenuate_z: visual.attenuate_z,
+        beat_z: visual.beat_z,
+        beat_z_offset: visual.beat_z_offset,
+        beat_z_mult: visual.beat_z_mult,
+        beat_z_period: visual.beat_z_period,
+        bounce_z: visual.bounce_z,
+        bounce_z_offset: visual.bounce_z_offset,
+        bounce_z_period: visual.bounce_z_period,
+        digital_z: visual.digital_z,
+        digital_z_offset: visual.digital_z_offset,
+        digital_z_period: visual.digital_z_period,
+        digital_z_steps: visual.digital_z_steps,
+        tornado_z: visual.tornado_z,
+        tornado_z_offset: visual.tornado_z_offset,
+        tornado_z_period: visual.tornado_z_period,
+        sawtooth_z: visual.sawtooth_z,
+        sawtooth_z_period: visual.sawtooth_z_period,
+        tornado_z_bounds: TornadoBounds::default(),
+        local_col: 0,
+        col_x: 0.0,
+        cosecant: visual.cosecant,
+        drunk_z: visual.drunk_z,
+        drunk_z_offset: visual.drunk_z_offset,
+        drunk_z_speed: visual.drunk_z_speed,
+        drunk_z_period: visual.drunk_z_period,
+        tan_drunk_z: visual.tan_drunk_z,
+        tan_drunk_z_offset: visual.tan_drunk_z_offset,
+        tan_drunk_z_speed: visual.tan_drunk_z_speed,
+        tan_drunk_z_period: visual.tan_drunk_z_period,
+        square_z: visual.square_z,
+        zigzag_z: visual.zigzag_z,
+        square_z_offset: visual.square_z_offset,
+        zigzag_z_offset: visual.zigzag_z_offset,
+        square_z_period: visual.square_z_period,
+        zigzag_z_period: visual.zigzag_z_period,
+        bumpy: visual.bumpy,
+        tan_bumpy: visual.tan_bumpy,
+        tan_bumpy_offset: visual.tan_bumpy_offset,
+        tan_bumpy_period: visual.tan_bumpy_period,
+        rotate_z: 0.0,
+    }
+}
+
+pub(crate) fn gameplay_lane_y_offsets(
+    visual: &VisualEffects,
+    local_col: usize,
+    arrow_effect_time_s: f32,
+    field_zoom: f32,
+) -> [f32; 2] {
+    let tipsy = tipsy_y_extra(
+        local_col,
+        arrow_effect_time_s,
+        visual.tipsy,
+        visual.tipsy_offset,
+        visual.tipsy_speed,
+    );
+    // GetMoveY is local to NoteField. Mini scales it before screen placement.
+    let move_y = move_col_extra(&visual.move_y_cols, local_col) * field_zoom;
+    [tipsy, move_y]
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_gameplay_lane_effects(
     visual: &VisualEffects,
@@ -1344,16 +1423,8 @@ pub(crate) fn fill_gameplay_lane_effects(
         .min(move_y_offsets.len());
     for local_col in 0..columns {
         effect_params[local_col] = gameplay_visual_effect_params(visual, local_col);
-        let tipsy = tipsy_y_extra(
-            local_col,
-            arrow_effect_time_s,
-            visual.tipsy,
-            visual.tipsy_offset,
-            visual.tipsy_speed,
-        );
-        // GetMoveY is local to NoteField; Player's Mini zoom scales that
-        // translation before it reaches these screen-space lane coordinates.
-        let move_y = move_col_extra(&visual.move_y_cols, local_col) * field_zoom;
+        let [tipsy, move_y] =
+            gameplay_lane_y_offsets(visual, local_col, arrow_effect_time_s, field_zoom);
         lane_offsets[local_col] = tipsy + move_y;
         tipsy_offsets[local_col] = tipsy;
         move_y_offsets[local_col] = move_y;

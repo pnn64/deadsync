@@ -1,10 +1,12 @@
-use crate::transforms::move_col_extra;
+use crate::field_frame::PreparedLaneEffects;
 use crate::explosions::{ExplosionComposeRequest, ExplosionRotation, compose_explosion_layers};
 use crate::{
     ColumnFeedbackRequest, ModelMeshCache, NotefieldComposeRequest, PreparedNotefield,
     ReceptorDrawRequest, ReceptorPress, compose_column_feedback, compose_receptor_draws,
-    gameplay_visual_effect_params, receptor_row_center, visual_confusion_rotation_deg,
+    receptor_row_center,
 };
+#[cfg(test)]
+use crate::{gameplay_visual_effect_params, visual_confusion_rotation_deg};
 #[cfg(test)]
 use deadlib_present::actors::FlatSprite;
 use deadlib_present::actors::{FlatDraw, SpriteSource};
@@ -223,8 +225,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
     request: &NotefieldComposeRequest<'_, S>,
     prepared: &PreparedNotefield<'_, S>,
     frame: &NotefieldFeedbackFrameView<'_>,
-    lane_move_y_offsets: &[f32],
-    lane_tipsy_offsets: &[f32],
+    lane_effects: &[PreparedLaneEffects],
     sprite_source: &F,
 ) where
     S: NoteskinSlot,
@@ -329,16 +330,14 @@ pub(crate) fn compose_notefield_feedback<S, F>(
             continue;
         }
         let lane = frame.lanes[local_col];
-        let mut effect = gameplay_visual_effect_params(&visual, local_col);
-        effect.col_x = notes.unzoomed_col_offsets[local_col];
-        effect.tornado_z_bounds = notes.tornado_z_bounds[local_col];
-        let transform_cache = crate::lane_note_transform_cache(current_beat, effect);
+        let effects = &lane_effects[local_col];
+        let transform_cache = effects.transform;
         lane_rotations_x[local_col] = transform_cache.confusion_rotation_x_deg;
         lane_rotations_y[local_col] = transform_cache.confusion_rotation_y_deg;
         lane_depths[local_col] = crate::transforms::note_world_z_with_field_zoom(
             0.0,
             field_zoom,
-            move_col_extra(&visual.move_z_cols, local_col),
+            effects.move_z,
             notes.note_depth_frame_cache,
             transform_cache,
         );
@@ -372,7 +371,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
         let [rx, ry, confusion_rotation_deg] = prepared.spline_rotation(local_col, None, [
             lane_rotations_x[local_col],
             lane_rotations_y[local_col],
-            visual_confusion_rotation_deg(current_beat, effect) + prepared.column_rotations_deg[local_col],
+            transform_cache.receptor_rotation_z_deg + prepared.column_rotations_deg[local_col],
         ]);
         lane_rotations_x[local_col] = rx;
         lane_rotations_y[local_col] = ry;
@@ -380,7 +379,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
         let mut center = if let Some(offsets) = &notes.static_note_x_offsets {
             [
                 0.0 + offsets[local_col],
-                receptor_y + lane_move_y_offsets[local_col] + lane_tipsy_offsets[local_col],
+                receptor_y + effects.move_y + effects.tipsy_y,
             ]
         } else {
             receptor_row_center(
@@ -394,10 +393,10 @@ pub(crate) fn compose_notefield_feedback<S, F>(
                 &tornado_bounds[..num_cols],
                 &notes.tornado_lane_caches[..num_cols],
                 &notes.move_x_offsets[..num_cols],
-                lane_move_y_offsets[local_col],
+                effects.move_y,
                 notes.note_x_params,
                 notes.tiny_spacing_scale,
-                lane_tipsy_offsets[local_col],
+                effects.tipsy_y,
             )
         };
         center[0] = field.playfield_center_x
@@ -733,18 +732,8 @@ mod tests {
         frame: &NotefieldFeedbackFrameView<'_>,
         sprite_source: &impl Fn(&TestSlot) -> SpriteSource,
     ) {
-        let mut move_y = [0.0; MAX_COLS];
-        let mut tipsy = [0.0; MAX_COLS];
-        crate::fill_gameplay_lane_effects(
-            &request.visual.visual,
-            prepared.tipsy_time_s,
-            prepared.field_zoom,
-            prepared.frame_plan.num_cols,
-            &mut [crate::VisualEffectParams::default(); MAX_COLS],
-            &mut [0.0; MAX_COLS],
-            &mut tipsy,
-            &mut move_y,
-        );
+        let Some(notes) = prepared.notes.as_ref() else { return; };
+        let lanes = crate::field_frame::prepare_lane_effects(request, prepared, notes);
         super::compose_notefield_feedback(
             draws,
             hud_draws,
@@ -752,8 +741,7 @@ mod tests {
             request,
             prepared,
             frame,
-            &move_y,
-            &tipsy,
+            &lanes,
             sprite_source,
         );
     }
@@ -2122,6 +2110,70 @@ mod tests {
                     .to_bits(),
                 travel.raw_beat(4.5).to_bits()
             );
+        }
+    }
+
+    #[test]
+    fn shared_lane_effects_follow_beat_layout_and_column_mod_changes() {
+        use crate::compose::{NotefieldLayoutCache, prepare_notefield_cached};
+        use crate::transforms::{move_col_extra, note_world_z_with_field_zoom};
+        let ns = noteskin();
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let mut request = request(&ns, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        request.visual.visual.tiny = 0.125;
+        request.visual.visual.tornado_z = 0.6;
+        request.visual.visual.confusion = 0.3;
+        request.visual.visual.tipsy = 0.33;
+        request.visual.visual.move_z_cols[0] = 0.25;
+        request.visual.visual.confusion_y_offset_cols[0] = 0.17;
+        let mut layout = NotefieldLayoutCache::default();
+        for (beat, spacing, tiny) in [
+            (1.25, 1.0, -0.25),
+            (4.5, 1.0, -0.25),
+            (5.0, 1.0, 0.83),
+            (5.5, 1.2, 0.83),
+        ] {
+            request.chart.visible_beat = beat;
+            request.arrow_effect_time_s = f64::from(beat);
+            request.visual.spacing_multiplier = spacing;
+            request.visual.visual.tiny_cols[0] = tiny;
+            let prepared = prepare_notefield_cached(&request, Some(&mut layout)).unwrap();
+            let notes = prepared.notes.as_ref().unwrap();
+            let lanes = crate::field_frame::prepare_lane_effects(&request, &prepared, notes);
+            for (col, lane) in lanes.iter().enumerate().take(prepared.frame_plan.num_cols) {
+                let visual = &request.visual.visual;
+                let mut params = gameplay_visual_effect_params(visual, col);
+                params.col_x = notes.unzoomed_col_offsets[col];
+                params.tornado_z_bounds = notes.tornado_z_bounds[col];
+                let direct = crate::lane_note_transform_cache(beat, params);
+                assert_eq!(
+                    lane.offset_y.to_bits(),
+                    notes.travel.lane_offset(col).to_bits()
+                );
+                assert_eq!(
+                    lane.transform.receptor_rotation_z_deg.to_bits(),
+                    visual_confusion_rotation_deg(beat, params).to_bits()
+                );
+                let move_z = move_col_extra(&visual.move_z_cols, col);
+                for travel in [-20.75, 0.0, 128.125] {
+                    let zoom = |transform| {
+                        crate::visual_arrow_effect_zoom_cached(travel, transform, 1.0).to_bits()
+                    };
+                    assert_eq!(zoom(lane.transform), zoom(direct));
+                    let depth = |move_z, transform| {
+                        note_world_z_with_field_zoom(
+                            travel,
+                            prepared.field_zoom,
+                            move_z,
+                            notes.note_depth_frame_cache,
+                            transform,
+                        )
+                        .to_bits()
+                    };
+                    assert_eq!(depth(lane.move_z, lane.transform), depth(move_z, direct));
+                }
+            }
         }
     }
 

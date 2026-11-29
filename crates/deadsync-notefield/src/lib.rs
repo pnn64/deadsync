@@ -175,19 +175,19 @@ pub(crate) use transforms::{
     AccelYParams, LaneNoteTransformCache, NoteAlphaParams, NoteAppearanceCache,
     NoteDepthFrameCache, NoteXParams, TornadoLaneCache, VisualEffectParams,
     appearance_note_alpha_glow_cached, beat_factor, compute_active_note_geometry,
-    compute_tornado_lane_caches, fill_gameplay_lane_effects, fill_move_col_extras,
-    fill_static_note_x_offsets, gameplay_visual_effect_params, lane_note_transform_cache,
+    compute_tornado_lane_caches, fill_move_col_extras, fill_static_note_x_offsets,
     note_appearance_cache, note_depth_frame_cache, note_x_offset,
     note_x_offset_cached, smoothstep01, tiny_spacing_scale, visual_arrow_effect_zoom_cached,
-    visual_confusion_rotation_deg, visual_hold_body_needs_z_buffer,
+    visual_hold_body_needs_z_buffer,
     visual_hold_head_rotation_z_cached, visual_note_rotation_z_cached,
     visual_use_legacy_hold_sprites,
 };
 #[cfg(test)]
 use transforms::{
     appearance_needs_rows, beat_wave_offset, drunk_x_extra, itg_actor_rotation_z, mod_divisor,
+    fill_gameplay_lane_effects, gameplay_visual_effect_params, lane_note_transform_cache,
     move_col_extra, note_x_extra, quantize_step, signed_effect_active, sm_scale, tipsy_y_extra,
-    tornado_x_extra, visual_arrow_effect_zoom, visual_effect_params_for_col,
+    tornado_x_extra, visual_arrow_effect_zoom, visual_confusion_rotation_deg, visual_effect_params_for_col,
     visual_pulse_inner_zoom, visual_pulse_zoom_for_y, visual_tiny_zoom,
 };
 #[cfg(test)]
