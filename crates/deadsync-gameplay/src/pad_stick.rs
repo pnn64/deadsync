@@ -102,6 +102,9 @@ where
         for player in 0..self.setup.num_players.min(MAX_PLAYERS) {
             let (start, end) = self.note_range_for_player(player);
             let timing = &self.timing_runtime.timing_players[player];
+            self.timing_runtime
+                .time_to_beat_caches
+                .reset_crossed_rows_timing(player, timing);
             let beat = timing.get_beat_for_time_ns(music_time_ns);
             self.chart_runtime.mine_scan.crossed_note_cursor[player] = start
                 + self.chart_runtime.notes[start..end].partition_point(|note| note.beat < beat);
@@ -120,12 +123,16 @@ where
         }
         let music_seconds = song_time_ns_to_seconds(music_time_ns);
         for player in 0..self.setup.num_players.min(MAX_PLAYERS) {
+            let stick = self.pad_stick_seconds();
             let timing = &self.timing_runtime.timing_players[player];
-            // Player tests the actual position's delay flag, not the shifted one.
-            if timing.get_song_position(music_seconds).is_in_delay {
+            let Some(position) = self.timing_runtime.time_to_beat_caches.crossed_rows_position(
+                player,
+                timing,
+                music_seconds,
+                stick,
+            ) else {
                 continue;
-            }
-            let position = timing.get_song_position(music_seconds - self.pad_stick_seconds());
+            };
             let crossed_row = (position.beat * ROWS_PER_BEAT as f32) as i32;
             if crossed_row < 0 {
                 continue;

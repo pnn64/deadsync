@@ -475,6 +475,21 @@ struct NoteAgingDeadline {
     through_seconds: f32,
 }
 
+#[derive(Clone, Debug)]
+struct CrossedRowsTimingCache {
+    actual: SongPositionCache,
+    shifted: SongPositionCache,
+}
+
+impl CrossedRowsTimingCache {
+    fn for_timing(timing: &TimingData) -> Option<Self> {
+        timing.supports_exact_song_position_cache().then(|| Self {
+            actual: SongPositionCache::new(timing),
+            shifted: SongPositionCache::new(timing),
+        })
+    }
+}
+
 /// Game-thread, song-lifetime caches for monotonic time-to-beat query streams.
 ///
 /// The cache has fixed capacity, allocates nothing, and is warmed when gameplay
@@ -492,6 +507,7 @@ pub struct GameplayTimeToBeatCaches {
     visible: [BeatInfoCache; MAX_PLAYERS],
     notefield_search: [BeatInfoCache; MAX_PLAYERS],
     cutoff: [SongPositionCache; MAX_PLAYERS],
+    crossed_rows: [Option<CrossedRowsTimingCache>; MAX_PLAYERS],
     assist: BeatInfoCache,
     assist_future: BeatInfoCache,
     input: [LaneSearchTimingCache; MAX_PLAYERS],
@@ -513,6 +529,7 @@ impl GameplayTimeToBeatCaches {
                 BeatInfoCache::new(timing_players[player])
             }),
             cutoff: std::array::from_fn(|player| SongPositionCache::new(timing_players[player])),
+            crossed_rows: timing_players.map(CrossedRowsTimingCache::for_timing),
             assist: BeatInfoCache::new(timing),
             assist_future: BeatInfoCache::new(timing),
             input: std::array::from_fn(|player| LaneSearchTimingCache::new(timing_players[player])),
@@ -530,21 +547,50 @@ impl GameplayTimeToBeatCaches {
         self.display.reset(timing);
         self.assist.reset(timing);
         self.assist_future.reset(timing);
-        for ((((visible, notefield_search), cutoff), input), timing_player) in self
-            .visible
-            .iter_mut()
-            .zip(&mut self.notefield_search)
-            .zip(&mut self.cutoff)
-            .zip(&mut self.input)
-            .zip(timing_players)
-        {
-            visible.reset(timing_player);
-            notefield_search.reset(timing_player);
-            cutoff.reset(timing_player);
-            input.reset(timing_player);
+        for (player, timing_player) in timing_players.iter().enumerate() {
+            self.visible[player].reset(timing_player);
+            self.notefield_search[player].reset(timing_player);
+            self.cutoff[player].reset(timing_player);
+            self.reset_crossed_rows_timing(player, timing_player);
+            self.input[player].reset(timing_player);
         }
         self.cutoff_memo = None;
         self.note_aging_deadline = None;
+    }
+
+    fn reset_crossed_rows_timing(&mut self, player: usize, timing: &TimingData) {
+        self.crossed_rows[player] = CrossedRowsTimingCache::for_timing(timing);
+    }
+
+    #[inline]
+    fn crossed_rows_position(
+        &mut self,
+        player: usize,
+        timing: &TimingData,
+        music_seconds: f32,
+        pad_stick_seconds: f32,
+    ) -> Option<BeatInfo> {
+        let cache = &mut self.crossed_rows[player];
+        let actual = match cache {
+            Some(cache) if music_seconds.is_finite() => {
+                timing.get_song_position_cached(music_seconds, &mut cache.actual)
+            }
+            _ => timing.get_song_position(music_seconds),
+        };
+        // Native Player blocks crossings during a delay at the actual position.
+        if actual.is_in_delay {
+            return None;
+        }
+        let shifted_seconds = music_seconds - pad_stick_seconds;
+        if shifted_seconds.to_bits() == music_seconds.to_bits() {
+            return Some(actual);
+        }
+        Some(match cache {
+            Some(cache) if shifted_seconds.is_finite() => {
+                timing.get_song_position_cached(shifted_seconds, &mut cache.shifted)
+            }
+            _ => timing.get_song_position(shifted_seconds),
+        })
     }
 
     #[inline(always)]
