@@ -104,6 +104,29 @@ pub fn thumbnail_region(
     if width == 0 || height == 0 || source_width == 0 || source_height == 0 {
         return RgbaImage::new(width, height);
     }
+    // At 1:1 every span is exactly one pixel while its integer endpoints remain
+    // representable in f32. Larger dimensions retain the original rounding path.
+    if width == source_width && height == source_height && width <= (1 << 24) && height <= (1 << 24)
+    {
+        let row_bytes = width as usize * 4;
+        let output_bytes = row_bytes
+            .checked_mul(height as usize)
+            .expect("RGBA raster dimensions overflow");
+        let source = image.as_raw();
+        let bytes = if width == image.width() {
+            // The existing thumbnail drops storage beyond the requested raster.
+            source[..output_bytes].to_vec()
+        } else {
+            let source_stride = image.width() as usize * 4;
+            let mut bytes = Vec::with_capacity(output_bytes);
+            for row in source.chunks_exact(source_stride).take(height as usize) {
+                bytes.extend_from_slice(&row[..row_bytes]);
+            }
+            bytes
+        };
+        return RgbaImage::from_raw(width, height, bytes)
+            .expect("thumbnail RGBA raster has complete pixels");
+    }
     let x_ratio = source_width as f32 / width as f32;
     let y_ratio = source_height as f32 / height as f32;
     RgbaImage::from_fn(width, height, |x, y| {
@@ -257,6 +280,71 @@ mod tests {
         let source = RgbaImage::from_fn(5, 4, |x, y| Rgba([(10 * y + x) as u8, 1, 2, 255]));
         let resized = thumbnail_region(&source, 3, 4, 1, 1);
         assert_eq!(resized.get_pixel(0, 0), Rgba([16, 1, 2, 255]));
+    }
+
+    #[test]
+    fn identity_thumbnail_copies_only_the_requested_pixels() {
+        let pixels = RgbaImage::from_fn(5, 4, |x, y| {
+            Rgba([
+                (17 * x + 31 * y) as u8,
+                (13 * x + 7 * y) as u8,
+                (x ^ y) as u8,
+                [0, 127, 255][((x + y) % 3) as usize],
+            ])
+        });
+        for trailing in [0, 1, 4, 7] {
+            let mut bytes = pixels.as_raw().clone();
+            bytes.extend(std::iter::repeat_n(0xa5, trailing));
+            let source = RgbaImage::from_raw(5, 4, bytes).unwrap();
+            for (width, height) in [(5, 4), (5, 2), (3, 4), (3, 2)] {
+                let expected = RgbaImage::from_fn(width, height, |x, y| source.get_pixel(x, y));
+                assert_eq!(
+                    thumbnail_region(&source, width, height, width, height),
+                    expected,
+                    "region={width}x{height}, trailing={trailing}"
+                );
+            }
+            for (width, height) in [(5, 4), (5, 7), (9, 4)] {
+                assert_eq!(
+                    thumbnail_fit(&source, width, height),
+                    pixels,
+                    "fit={width}x{height}, trailing={trailing}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thumbnail_empty_outputs_keep_region_validation() {
+        let source = RgbaImage::from_pixel(3, 2, Rgba([19, 37, 71, 127]));
+        for (sw, sh, width, height) in [
+            (0, 2, 3, 4),
+            (3, 0, 4, 3),
+            (0, 0, 1, 1),
+            (3, 2, 0, 2),
+            (3, 2, 3, 0),
+            (3, 2, 0, 0),
+        ] {
+            assert_eq!(
+                thumbnail_region(&source, sw, sh, width, height),
+                RgbaImage::new(width, height)
+            );
+        }
+        for (sw, sh) in [(4, 2), (3, 3)] {
+            assert!(
+                std::panic::catch_unwind(|| thumbnail_region(&source, sw, sh, 0, 0)).is_err(),
+                "invalid region {sw}x{sh} must be rejected before the empty-output return"
+            );
+        }
+    }
+
+    #[test]
+    fn thumbnail_identity_spans_require_exact_f32_endpoints() {
+        let limit = 1 << 24;
+        for index in [limit - 2, limit - 1] {
+            assert_eq!(thumbnail_span(index, 1.0, limit), (index, index + 1, 0.0));
+        }
+        assert_eq!(thumbnail_span(limit, 1.0, limit + 1), (limit, limit, 0.0));
     }
 
     #[test]
