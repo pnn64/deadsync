@@ -1,7 +1,9 @@
+use crate::holds::StaticHoldBodyPosition;
 use crate::notes::compose_flat_note_layers;
 use crate::transforms::{
-    attenuate_offset, beat_wave_offset, move_col_extra, note_world_z_with_field_zoom,
-    note_x_offset_with_field_zoom_cached, visual_note_rotation_x, visual_note_rotation_y,
+    appearance_note_alpha_is_identity, attenuate_offset, beat_wave_offset, move_col_extra,
+    note_world_z_with_field_zoom, note_x_offset_with_field_zoom_cached, visual_note_rotation_x,
+    visual_note_rotation_y,
 };
 use crate::{
     CapturedActorScratch, CapturedActorSource, HoldBodyCapRequest, HoldEmitterState,
@@ -148,6 +150,7 @@ struct HoldLaneFrame {
     receptor_draw_y: f32,
     target_arrow_px: f32,
     use_legacy_sprites: bool,
+    static_body_position: Option<StaticHoldBodyPosition>,
 }
 
 /// Compose the complete canonical playfield pass in display order:
@@ -544,15 +547,27 @@ fn compose_field_contents<S, F>(
         let lane_receptor_y = column_receptor_ys[local_col];
         let lane_offset = lane_offsets[local_col];
         let lane_frame = *hold_lane_frames[local_col].get_or_insert_with(|| {
-            hold_lane_frame(
+            let transform_cache = lane_transform_caches[local_col];
+            let mut frame = hold_lane_frame(
                 lane_receptor_y,
                 target_arrow_px * column_zoom,
                 lane_move_y_offsets[local_col],
                 lane_tipsy_offsets[local_col],
                 visual,
                 lane_effect_params[local_col],
-                lane_transform_caches[local_col],
-            )
+                transform_cache,
+            );
+            if frame.use_legacy_sprites
+                && static_note_x_offsets.is_some()
+                && transform_cache.depth_is_static()
+                && appearance_note_alpha_is_identity(alpha_params[local_col])
+            {
+                frame.static_body_position = Some(StaticHoldBodyPosition {
+                    center_x: lane_center_x_from_adjusted_travel(local_col, 0.0),
+                    world_z: world_z_for_adjusted_travel(local_col, 0.0),
+                });
+            }
+            frame
         });
         let receptor_draw_y = lane_frame.receptor_draw_y
             + beat_wave_offset(
@@ -853,6 +868,9 @@ fn compose_field_contents<S, F>(
                     appearance: alpha_params[local_col],
                     appearance_cache: appearance_caches[local_col],
                     use_legacy_sprites: use_legacy_hold_sprites,
+                    static_body_position: lane_frame
+                        .static_body_position
+                        .filter(|_| use_legacy_hold_sprites),
                     rotation_y_deg: transform_cache.confusion_rotation_y_deg,
                     twirl: visual.twirl,
                     depth_test: hold_depth_test,
@@ -1916,6 +1934,7 @@ fn hold_lane_frame(
         receptor_draw_y: receptor_y + move_y_offset + tipsy_y_offset,
         target_arrow_px: target_arrow_px
             * visual_arrow_effect_zoom_cached(0.0, transform_cache, 1.0),
+        static_body_position: None,
         use_legacy_sprites: !visual.z_buffer
             && visual.twirl == 0.0
             && visual.confusion_y == 0.0
