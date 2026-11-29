@@ -68,6 +68,27 @@ impl PlainFormat {
         }
         (plan.fields >= 2).then_some(plan)
     }
+
+    fn write(
+        &self,
+        format: &[u8],
+        arguments: &[Option<PlainFormatArgument<'_>>],
+        mut append: impl FnMut(&[u8]),
+    ) {
+        let mut start = 0;
+        for (&end, argument) in self.ends[..self.fields].iter().zip(arguments) {
+            let end = usize::from(end);
+            append(&format[start..end]);
+            append(
+                argument
+                    .as_ref()
+                    .expect("validated format argument")
+                    .bytes(),
+            );
+            start = end + 2;
+        }
+        append(&format[start..]);
+    }
 }
 pub(super) const STR_DUMP: u64 = 77;
 pub(super) const STR_GFIND_REMOVED: u64 = 78;
@@ -1483,6 +1504,18 @@ impl Vm {
             total = size;
             *input = Some(argument);
         }
+        if total <= ShortStrings::MAX_LEN {
+            // Complete the bytes before interning so duplicates claim no slot.
+            let mut output = [0; ShortStrings::MAX_LEN];
+            let mut len = 0;
+            plan.write(format, &arguments, |bytes| {
+                let end = len + bytes.len();
+                output[len..end].copy_from_slice(bytes);
+                len = end;
+            });
+            self.registers[base] = Value::String(self.strings.try_intern(&output[..len])?);
+            return Ok(true);
+        }
         let Some(capacity) = total.checked_add(1) else {
             return Ok(false);
         };
@@ -1490,14 +1523,7 @@ impl Vm {
         output
             .try_reserve_exact(capacity)
             .map_err(|_| self.memory_failure())?;
-        let mut start = 0;
-        for (&end, argument) in plan.ends[..plan.fields].iter().zip(arguments) {
-            let end = usize::from(end);
-            output.extend_from_slice(&format[start..end]);
-            output.extend_from_slice(argument.expect("validated format argument").bytes());
-            start = end + 2;
-        }
-        output.extend_from_slice(&format[start..]);
+        plan.write(format, &arguments, |bytes| output.extend_from_slice(bytes));
         self.registers[base] = Value::String(self.strings.try_intern_owned(output)?);
         Ok(true)
     }

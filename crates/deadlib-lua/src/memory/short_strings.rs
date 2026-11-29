@@ -6,10 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{ptr, slice};
 
 const SLOT_BYTES: usize = 16;
-const MEDIUM_SLOT_BYTES: usize = 64;
 const SLOTS: usize = u64::BITS as usize;
 const PAGE_BYTES: usize = SLOT_BYTES * SLOTS;
-const WIDTHS: [usize; 2] = [SLOT_BYTES, MEDIUM_SLOT_BYTES];
+const WIDTHS: [usize; 4] = [SLOT_BYTES, 64, 128, 192];
 
 struct Page {
     occupied: AtomicU64,
@@ -107,6 +106,8 @@ pub(crate) struct ShortStrings {
 }
 
 impl ShortStrings {
+    pub(crate) const MAX_LEN: usize = WIDTHS[WIDTHS.len() - 1] - 1;
+
     pub(crate) fn new_in(memory: Memory) -> Self {
         Self {
             pages: Buffer::new_in(memory),
@@ -116,13 +117,15 @@ impl ShortStrings {
     }
 
     pub(crate) fn fits(bytes: &[u8]) -> bool {
-        bytes.len() < MEDIUM_SLOT_BYTES
+        bytes.len() <= Self::MAX_LEN
     }
 
     /// Return an owned slot and the newly allocated bytes to charge to the VM.
     pub(crate) fn insert(&mut self, bytes: &[u8]) -> Result<(ShortString, usize), Error> {
-        assert!(Self::fits(bytes));
-        let class = usize::from(bytes.len() >= SLOT_BYTES);
+        let class = WIDTHS
+            .iter()
+            .position(|&width| bytes.len() < width)
+            .expect("pooled string length");
         let width = WIDTHS[class];
         let first_available = &mut self.first_available[class];
         while let Some(page) = self.pages.get(*first_available) {
@@ -191,38 +194,41 @@ mod tests {
     }
 
     #[test]
-    fn medium_strings_share_pages_and_keep_live_slots_stable() {
-        let mut pool = ShortStrings::default();
-        let mut bytes = [b'x'; MEDIUM_SLOT_BYTES - 1];
-        bytes[19] = 0;
-        let (short, _) = pool.insert(b"short").unwrap();
-        let (kept, growth) = pool.insert(&bytes).unwrap();
-        assert!(growth >= PAGE_BYTES);
-        let kept_bytes = kept.c_bytes();
-        let mut filled = Vec::new();
-        for _ in 1..PAGE_BYTES / MEDIUM_SLOT_BYTES {
-            let (string, growth) = pool.insert(&bytes[..SLOT_BYTES]).unwrap();
+    fn wider_strings_share_pages_and_keep_live_slots_stable() {
+        for widths in WIDTHS.windows(2) {
+            let (minimum, width) = (widths[0], widths[1]);
+            let mut pool = ShortStrings::default();
+            let mut bytes = vec![b'x'; width - 1];
+            bytes[19] = 0;
+            let (short, _) = pool.insert(b"short").unwrap();
+            let (kept, growth) = pool.insert(&bytes).unwrap();
+            assert!(growth >= PAGE_BYTES);
+            let kept_bytes = kept.c_bytes();
+            let mut filled = Vec::new();
+            for _ in 1..PAGE_BYTES / width {
+                let (string, growth) = pool.insert(&bytes[..minimum]).unwrap();
+                assert_eq!(growth, 0);
+                filled.push(string);
+            }
+            let (failed, stats) = crate::allocation_probe::probe(1, || pool.insert(&bytes));
+            assert!(failed.is_err());
+            assert_eq!(stats.rejected, 1);
+            let (overflow, growth) = pool.insert(&bytes).unwrap();
+            assert!(growth >= PAGE_BYTES);
+            let peak = pool.heap_bytes();
+            drop(overflow);
+            drop(filled);
+            pool.sweep();
+            assert!(pool.heap_bytes() < peak);
+            let (replacement, growth) = pool.insert(&bytes[..minimum]).unwrap();
             assert_eq!(growth, 0);
-            filled.push(string);
+            assert_eq!(replacement.c_bytes()[minimum], 0);
+            assert_eq!(kept_bytes[..bytes.len()], bytes);
+            assert_eq!(kept_bytes[bytes.len()], 0);
+            drop(pool);
+            assert_eq!(short.c_bytes(), b"short\0");
+            assert_eq!(kept.c_bytes().as_ptr(), kept_bytes.as_ptr());
         }
-        let (failed, stats) = crate::allocation_probe::probe(1, || pool.insert(&bytes));
-        assert!(failed.is_err());
-        assert_eq!(stats.rejected, 1);
-        let (overflow, growth) = pool.insert(&bytes).unwrap();
-        assert!(growth >= PAGE_BYTES);
-        let peak = pool.heap_bytes();
-        drop(overflow);
-        drop(filled);
-        pool.sweep();
-        assert!(pool.heap_bytes() < peak);
-        let (replacement, growth) = pool.insert(&bytes[..SLOT_BYTES]).unwrap();
-        assert_eq!(growth, 0);
-        assert_eq!(replacement.c_bytes()[SLOT_BYTES], 0);
-        assert_eq!(kept_bytes[..bytes.len()], bytes);
-        assert_eq!(kept_bytes[bytes.len()], 0);
-        drop(pool);
-        assert_eq!(short.c_bytes(), b"short\0");
-        assert_eq!(kept.c_bytes().as_ptr(), kept_bytes.as_ptr());
-        assert!(!ShortStrings::fits(&[b'x'; MEDIUM_SLOT_BYTES]));
+        assert!(!ShortStrings::fits(&[b'x'; ShortStrings::MAX_LEN + 1]));
     }
 }
