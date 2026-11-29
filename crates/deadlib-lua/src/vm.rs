@@ -688,6 +688,7 @@ pub struct Vm {
     capture_pool: CapturePool,
     // Heap payload of tables, userdata, closures, and program objects.
     object_payload_bytes: usize,
+    allocation_debt: crate::arena::AllocationDebt,
     upvalues: Arena<Cell>,
     open_upvalues: Buffer<u32>,
     frames: Buffer<Frame>,
@@ -830,6 +831,7 @@ impl Vm {
             functions: Arena::identified_in(memory.clone()),
             capture_pool: CapturePool::new(memory.clone()),
             object_payload_bytes: 0,
+            allocation_debt: crate::arena::AllocationDebt::new(memory.clone())?,
             upvalues: Arena::new_in(memory.clone()),
             open_upvalues: Buffer::new_in(memory.clone()),
             frames: Buffer::new_in(memory.clone()),
@@ -884,6 +886,16 @@ impl Vm {
             host_state: None,
             static_strings: StaticStrings::new_in(memory),
         };
+        vm.strings.bytes.track_allocations(&vm.allocation_debt);
+        vm.tables.track_allocations(&vm.allocation_debt);
+        vm.functions.track_allocations(&vm.allocation_debt);
+        vm.upvalues.track_allocations(&vm.allocation_debt);
+        vm.threads.track_allocations(&vm.allocation_debt);
+        vm.native_closures.track_allocations(&vm.allocation_debt);
+        vm.programs.track_allocations(&vm.allocation_debt);
+        vm.userdata.track_allocations(&vm.allocation_debt);
+        vm.parser_prototypes.track_allocations(&vm.allocation_debt);
+        vm.io.files.track_allocations(&vm.allocation_debt);
         vm.memory_error = vm.strings.try_intern(b"not enough memory")?;
         for (slot, name) in vm.meta_names.iter_mut().zip(META_NAMES) {
             *slot = vm.strings.try_intern(name)?;
