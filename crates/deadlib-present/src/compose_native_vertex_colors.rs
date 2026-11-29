@@ -315,6 +315,7 @@ fn native_multi_vertex_colors_pack_plain_meshes_at_final_submission() {
     for reusable in [false, true] {
         let actor = if reusable {
             Actor::ReusableMesh {
+                vertex_range: None,
                 align: [0.0; 2], offset: [0.0; 2], size: [SizeSpec::Px(0.0); 2],
                 tint: [0.8, 0.6, 0.75, 0.8],
                 vertex_color_encoding: VertexColorEncoding::RageMultiVertex,

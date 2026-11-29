@@ -456,6 +456,8 @@ pub enum Actor {
         tint: [f32; 4],
         vertex_color_encoding: VertexColorEncoding,
         vertices: Arc<Vec<MeshVertex>>,
+        /// Select a contiguous set of triangles from the shared buffer.
+        vertex_range: Option<std::ops::Range<usize>>,
         visible: bool,
         blend: BlendMode,
         z: i16,

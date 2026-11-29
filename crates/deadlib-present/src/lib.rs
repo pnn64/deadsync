@@ -8,6 +8,7 @@ pub mod compose;
 pub mod dsl;
 pub mod font;
 pub mod line;
+pub mod mesh_window;
 pub mod runtime;
 pub mod space;
 pub mod texture;

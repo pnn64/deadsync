@@ -9812,6 +9812,7 @@ fn song_lua_graph_display_body_actor(
     };
     Some(if let Some(scratch) = scratch {
         Actor::ReusableMesh {
+            vertex_range: None,
             vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [0.0, 0.0],
@@ -9914,6 +9915,7 @@ fn song_lua_graph_display_line_actor(
     };
     Some(if let Some(scratch) = scratch {
         Actor::ReusableMesh {
+            vertex_range: None,
             vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [0.0, 0.0],
@@ -11891,6 +11893,7 @@ fn build_song_lua_overlay_actor_with_scratch<S: NoteskinSlot + Clone>(
                     );
                 });
                 Actor::ReusableMesh {
+                    vertex_range: None,
                     vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::RageMultiVertex,
                     align: [0.0, 0.0],
                     offset: [
@@ -12437,13 +12440,17 @@ fn song_lua_overlay_glow_actor_with_static_vertices(
             }
             let vertices: &[MeshVertex] = match actor {
                 Actor::Mesh { vertices, .. } => vertices,
-                Actor::ReusableMesh { vertices, .. } => vertices,
+                Actor::ReusableMesh { vertices, vertex_range, .. } => match vertex_range {
+                    Some(range) => vertices.get(range.clone()).unwrap_or(&[]),
+                    None => vertices,
+                },
                 _ => unreachable!(),
             };
             // AMV glow replaces authored vertex bytes with the final glow
             // color. It uses FTOC directly, without byte diffuse modulation.
             Some(if let Some(scratch) = scratch {
                 Actor::ReusableMesh {
+                    vertex_range: None,
                     vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::RageVColor,
                     align: *align,
                     offset: *offset,

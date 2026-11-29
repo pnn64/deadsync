@@ -13,7 +13,7 @@ use crate::screens::components::gameplay::{
     FRAME_TEXT_BPM, FRAME_TEXT_COUNTDOWN_BASE, FRAME_TEXT_EDIT_MEASURE_BASE, FRAME_TEXT_LIFE_BASE,
     FRAME_TEXT_VERTEX_BUFFERS, gameplay_stats, notefield, step_stats_gifs,
 };
-use crate::screens::components::shared::density::{self, DensityHistCache};
+use crate::screens::components::shared::density::{self, ScrollingDensityHist};
 use crate::screens::components::shared::heart_rate;
 pub use crate::screens::components::shared::heart_rate::{HeartRatePlayerView, HeartRateView};
 use crate::screens::components::shared::screen_bar::{self, AvatarParams, ScreenBarParams};
@@ -248,11 +248,9 @@ pub const TRANSITION_OUT_FADE_DURATION: f32 = gameplay_session::SONG_LUA_OUT_FAD
 const TRANSITION_OUT_DURATION: f32 = gameplay_session::GAMEPLAY_EXIT_TRANSITION_SECONDS;
 
 pub struct DensityGraphRenderState {
-    pub cache: [Option<DensityHistCache>; MAX_PLAYERS],
-    pub mesh: [Option<Arc<Vec<MeshVertex>>>; MAX_PLAYERS],
-    pub mesh_offset: [f32; MAX_PLAYERS],
-    pub life_mesh: [Option<Arc<Vec<MeshVertex>>>; MAX_PLAYERS],
-    pub life_mesh_offset: [f32; MAX_PLAYERS],
+    pub(crate) histogram: [Option<ScrollingDensityHist>; MAX_PLAYERS],
+    pub(crate) life_mesh: [deadlib_present::line::ScrollingLineMesh; MAX_PLAYERS],
+    pub(crate) life_mesh_offset: [f32; MAX_PLAYERS],
     pub top_mesh: [Option<Arc<[MeshVertex]>>; MAX_PLAYERS],
 }
 
@@ -287,7 +285,7 @@ impl DensityGraphRenderState {
             }
         });
 
-        let cache: [Option<DensityHistCache>; MAX_PLAYERS] = std::array::from_fn(|player| {
+        let histogram = std::array::from_fn(|player| {
             if player >= state.num_players() || graph.graph_w <= 0.0 || graph.graph_h <= 0.0 {
                 return None;
             }
@@ -304,27 +302,12 @@ impl DensityGraphRenderState {
                 None,
                 1.0,
             )
-        });
-
-        let mesh: [Option<Arc<Vec<MeshVertex>>>; MAX_PLAYERS] = std::array::from_fn(|player| {
-            if player >= state.num_players() || cache[player].is_none() {
-                return None;
-            }
-            let mut mesh = None;
-            density::update_density_hist_mesh_reusable(
-                &mut mesh,
-                cache[player].as_ref(),
-                0.0,
-                graph.graph_w,
-            );
-            mesh
+            .map(|cache| ScrollingDensityHist::new(cache, graph.graph_w, 0.0))
         });
 
         Self {
-            cache,
-            mesh,
-            mesh_offset: [0.0; MAX_PLAYERS],
-            life_mesh: std::array::from_fn(|_| None),
+            histogram,
+            life_mesh: std::array::from_fn(|_| Default::default()),
             life_mesh_offset: [0.0; MAX_PLAYERS],
             top_mesh,
         }

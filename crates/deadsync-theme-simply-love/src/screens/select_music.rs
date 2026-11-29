@@ -6827,6 +6827,7 @@ fn push_null_or_die_overlay_unreserved(
 
     if let Some(mesh) = overlay.curve_mesh.clone() {
         actors.push(Actor::ReusableMesh {
+            vertex_range: None,
             align: [0.0, 0.0],
             offset: [graph_x, graph_y],
             size: [SizeSpec::Px(graph_w), SizeSpec::Px(graph_h)],
