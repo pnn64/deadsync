@@ -1,3 +1,4 @@
+use crate::compose::NotefieldChartView;
 use crate::holds::song_time_ns_delta_seconds;
 use crate::measure_lines::{beat_scroll_travel, edit_beat_scroll_travel};
 use crate::transforms::{
@@ -599,9 +600,7 @@ impl ScrollTravel<'_> {
                 beats_per_second,
             } => {
                 let note_time_ns = self.request.timing.get_time_for_beat_ns(beat);
-                song_time_ns_delta_seconds(note_time_ns, current_time_ns)
-                    * beats_per_second
-                    * ScrollSpeedSetting::ARROW_SPACING
+                constant_travel(note_time_ns, current_time_ns, beats_per_second)
             }
             RawTravel::Constant {
                 current_time_ns,
@@ -609,8 +608,7 @@ impl ScrollTravel<'_> {
                 beats_per_second,
             } => {
                 let note_time_ns = self.request.timing.get_time_for_beat_ns(beat);
-                let real_seconds = song_time_ns_delta_seconds(note_time_ns, current_time_ns) / rate;
-                real_seconds * beats_per_second * ScrollSpeedSetting::ARROW_SPACING
+                rated_constant_travel(note_time_ns, current_time_ns, beats_per_second, rate)
             }
             RawTravel::Beat {
                 current_displayed_beat,
@@ -623,57 +621,108 @@ impl ScrollTravel<'_> {
         }
     }
 
-    pub(crate) fn raw_note(
+    pub(crate) fn raw_note_endpoint(
         &self,
-        note: &Note,
+        chart: &NotefieldChartView<'_>,
+        note_index: usize,
+        beat: f32,
         use_hold_end: bool,
-        cached_time_ns: Option<SongTimeNs>,
-        cached_displayed_beat: Option<f32>,
     ) -> f32 {
-        if let (
+        match self.raw {
+            RawTravel::Edit { current_beat } => edit_beat_scroll_travel(beat, current_beat),
             RawTravel::ConstantOneRate {
                 current_time_ns,
                 beats_per_second,
-            },
-            Some(note_time_ns),
-        ) = (self.raw, cached_time_ns)
-        {
-            return song_time_ns_delta_seconds(note_time_ns, current_time_ns)
-                * beats_per_second
-                * ScrollSpeedSetting::ARROW_SPACING;
-        }
-        if let (
+            } => constant_travel(
+                chart
+                    .cached_note_time_ns(note_index, use_hold_end)
+                    .unwrap_or_else(|| self.request.timing.get_time_for_beat_ns(beat)),
+                current_time_ns,
+                beats_per_second,
+            ),
             RawTravel::Constant {
                 current_time_ns,
                 rate,
                 beats_per_second,
-            },
-            Some(note_time_ns),
-        ) = (self.raw, cached_time_ns)
-        {
-            let real_seconds = song_time_ns_delta_seconds(note_time_ns, current_time_ns) / rate;
-            return real_seconds * beats_per_second * ScrollSpeedSetting::ARROW_SPACING;
-        }
-        if let (
+            } => rated_constant_travel(
+                chart
+                    .cached_note_time_ns(note_index, use_hold_end)
+                    .unwrap_or_else(|| self.request.timing.get_time_for_beat_ns(beat)),
+                current_time_ns,
+                beats_per_second,
+                rate,
+            ),
             RawTravel::Beat {
                 current_displayed_beat,
                 displayed_speed_percent,
-            },
-            Some(displayed_beat),
-        ) = (self.raw, cached_displayed_beat)
-        {
-            return beat_scroll_travel(
-                displayed_beat,
+            } => beat_scroll_travel(
+                chart
+                    .cached_displayed_beat(note_index, use_hold_end)
+                    .unwrap_or_else(|| self.request.timing.get_displayed_beat(beat)),
                 current_displayed_beat,
                 displayed_speed_percent,
-            );
+            ),
         }
-        let beat = if use_hold_end {
-            note.hold.as_ref().map_or(note.beat, |hold| hold.end_beat)
-        } else {
-            note.beat
+    }
+
+    /// Dispatch before walking the lane so its notes read only the timing
+    /// data used by the field's current scroll mode.
+    pub(crate) fn visit_note_heads<'chart>(
+        &self,
+        chart: &NotefieldChartView<'chart>,
+        column: usize,
+        local_col: usize,
+        bounds: (usize, usize),
+        visible: impl FnMut(usize, &'chart Note) -> bool,
+        compose: impl FnMut(usize, &'chart Note, f32),
+    ) {
+        let lane = NoteTravelLane {
+            travel: self,
+            chart,
+            column,
+            local_col,
+            bounds,
         };
-        self.raw_beat(beat)
+        let timing = self.request.timing;
+        match self.raw {
+            RawTravel::Edit { current_beat } => lane.visit(visible, compose, |_, note| {
+                edit_beat_scroll_travel(note.beat, current_beat)
+            }),
+            RawTravel::ConstantOneRate {
+                current_time_ns,
+                beats_per_second,
+            } => {
+                lane.visit(visible, compose, |index, note| {
+                    let note_time = chart
+                        .note_time_cache_ns
+                        .get(index)
+                        .copied()
+                        .unwrap_or_else(|| timing.get_time_for_beat_ns(note.beat));
+                    constant_travel(note_time, current_time_ns, beats_per_second)
+                });
+            }
+            RawTravel::Constant {
+                current_time_ns,
+                rate,
+                beats_per_second,
+            } => lane.visit(visible, compose, |index, note| {
+                let note_time = chart
+                    .note_time_cache_ns
+                    .get(index)
+                    .copied()
+                    .unwrap_or_else(|| timing.get_time_for_beat_ns(note.beat));
+                rated_constant_travel(note_time, current_time_ns, beats_per_second, rate)
+            }),
+            RawTravel::Beat {
+                current_displayed_beat,
+                displayed_speed_percent,
+            } => lane.visit(visible, compose, |index, note| {
+                let displayed = chart
+                    .cached_displayed_beat(index, false)
+                    .unwrap_or_else(|| timing.get_displayed_beat(note.beat));
+                beat_scroll_travel(displayed, current_displayed_beat, displayed_speed_percent)
+            }),
+        }
     }
 
     #[inline(always)]
@@ -709,14 +758,14 @@ impl ScrollTravel<'_> {
 
     #[inline(always)]
     pub(crate) fn adjusted_note(&self, raw_travel: f32, beat: f32, local_col: usize) -> f32 {
-        self.adjusted_note_for_row(raw_travel, beat_to_note_row(beat), local_col)
+        self.adjusted_note_for_row(raw_travel, || beat_to_note_row(beat), local_col)
     }
 
     #[inline(always)]
     pub(crate) fn adjusted_note_for_row(
         &self,
         raw_travel: f32,
-        note_row: i32,
+        note_row: impl FnOnce() -> i32,
         local_col: usize,
     ) -> f32 {
         let adjusted = self.adjusted(raw_travel);
@@ -727,7 +776,7 @@ impl ScrollTravel<'_> {
         adjusted
             * random_speed_mult_from_lane_seed(
                 self.random_speed_lane_seeds[local_col],
-                note_row,
+                note_row(),
                 self.request.random_speed,
             )
     }
@@ -942,6 +991,58 @@ impl ScrollTravel<'_> {
     #[must_use]
     pub const fn arrow_effect_time_s(&self) -> f32 {
         self.request.arrow_effect_time_s
+    }
+}
+
+#[inline(always)]
+fn constant_travel(note_time_ns: SongTimeNs, now_ns: SongTimeNs, beats_per_second: f32) -> f32 {
+    song_time_ns_delta_seconds(note_time_ns, now_ns)
+        * beats_per_second
+        * ScrollSpeedSetting::ARROW_SPACING
+}
+
+#[inline(always)]
+fn rated_constant_travel(
+    note_time_ns: SongTimeNs,
+    now_ns: SongTimeNs,
+    beats_per_second: f32,
+    rate: f32,
+) -> f32 {
+    let real_seconds = song_time_ns_delta_seconds(note_time_ns, now_ns) / rate;
+    real_seconds * beats_per_second * ScrollSpeedSetting::ARROW_SPACING
+}
+
+struct NoteTravelLane<'a, 'chart> {
+    travel: &'a ScrollTravel<'a>,
+    chart: &'a NotefieldChartView<'chart>,
+    column: usize,
+    local_col: usize,
+    bounds: (usize, usize),
+}
+
+impl<'chart> NoteTravelLane<'_, 'chart> {
+    fn visit(
+        self,
+        mut visible: impl FnMut(usize, &'chart Note) -> bool,
+        mut compose: impl FnMut(usize, &'chart Note, f32),
+        raw_travel: impl Fn(usize, &Note) -> f32,
+    ) {
+        for_each_lane_index(
+            self.chart.lane_note_rows(self.column),
+            self.bounds,
+            |index| {
+                let note = &self.chart.notes[index];
+                if visible(index, note) {
+                    let raw = raw_travel(index, note);
+                    let adjusted = self.travel.adjusted_note_for_row(
+                        raw,
+                        || self.chart.itg_note_row(index, note.beat),
+                        self.local_col,
+                    );
+                    compose(index, note, adjusted);
+                }
+            },
+        );
     }
 }
 
@@ -2329,7 +2430,7 @@ mod tests {
 
         assert_eq!(
             travel
-                .adjusted_note_for_row(raw, beat_to_note_row(5.0), 0)
+                .adjusted_note_for_row(raw, || beat_to_note_row(5.0), 0)
                 .to_bits(),
             first.to_bits(),
         );
@@ -2338,8 +2439,19 @@ mod tests {
         assert!((base..=base * 1.5).contains(&second));
         assert_ne!(first.to_bits(), second.to_bits());
         assert_eq!(
-            travel.adjusted_note(-raw, 3.0, 0).to_bits(),
+            travel
+                .adjusted_note_for_row(-raw, || panic!("a passed note needs no row"), 0)
+                .to_bits(),
             travel.adjusted(-raw).to_bits()
+        );
+
+        travel_request.random_speed = 0.0;
+        let travel = scroll_travel(travel_request);
+        assert_eq!(
+            travel
+                .adjusted_note_for_row(raw, || panic!("random speed is disabled"), 0)
+                .to_bits(),
+            travel.adjusted(raw).to_bits(),
         );
     }
 

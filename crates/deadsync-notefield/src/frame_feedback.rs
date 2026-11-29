@@ -2061,6 +2061,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn note_travel_uses_the_selected_clock_and_falls_back_for_missing_endpoints() {
+        let ns = noteskin();
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let notes = [1.5, 2.5, 3.5].map(|beat| Note {
+            beat,
+            note_type: NoteType::Tap,
+            ..note(0)
+        });
+        let lanes = [vec![0, 1, 2]
+            .into_iter()
+            .map(|index| deadsync_gameplay::ChartNoteIndex::try_from_usize(index).unwrap())
+            .collect()];
+        let mut request = request(&ns, &timing, &notes, &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        request.chart.lane_note_row_indices = &lanes;
+        request.chart.visible_music_time_ns = 1_000_000_000;
+        request.chart.note_time_cache_ns = &[3_000_000_000];
+        request.chart.hold_end_time_cache_ns = &[4_000_000_000, i64::MIN];
+        request.chart.note_displayed_beat_cache = &[[5.0, 6.0], [f32::NAN; 2]];
+
+        for (speed, rate, edit, raw_head, raw_tail) in [
+            (ScrollSpeedSetting::CMod(600.0), 1.0, false, 1280.0, 1920.0),
+            (ScrollSpeedSetting::CMod(600.0), 2.0, false, 640.0, 960.0),
+            (ScrollSpeedSetting::XMod(1.0), 1.0, false, 256.0, 320.0),
+            (ScrollSpeedSetting::MMod(480.0), 1.0, false, 256.0, 320.0),
+            (ScrollSpeedSetting::XMod(1.0), 1.0, true, 32.0, 192.0),
+        ] {
+            request.geometry.scroll_speed = speed;
+            request.chart.music_rate = rate;
+            request.view.edit_beat_bars = edit;
+            let prepared = prepare_notefield(&request).unwrap();
+            let travel = &prepared.notes.as_ref().unwrap().travel;
+            let mut emitted = Vec::new();
+            travel.visit_note_heads(
+                &request.chart,
+                0,
+                0,
+                (0, notes.len()),
+                |index, _| index != 2,
+                |index, _, y| emitted.push((index, y.to_bits())),
+            );
+            assert_eq!(
+                emitted,
+                [
+                    (0, travel.adjusted(raw_head).to_bits()),
+                    (1, travel.adjusted(travel.raw_beat(notes[1].beat)).to_bits()),
+                ]
+            );
+            assert_eq!(
+                travel
+                    .raw_note_endpoint(&request.chart, 0, 4.0, true)
+                    .to_bits(),
+                f32::to_bits(raw_tail)
+            );
+            assert_eq!(
+                travel
+                    .raw_note_endpoint(&request.chart, 1, 4.5, true)
+                    .to_bits(),
+                travel.raw_beat(4.5).to_bits()
+            );
+        }
+    }
+
     fn active_hold(note_index: usize) -> ActiveHold {
         ActiveHold {
             note_index,
