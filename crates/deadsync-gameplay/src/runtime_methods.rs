@@ -2508,7 +2508,7 @@ where
         let current_inputs = lane_inputs_from_mask(pressed_lane_mask, columns);
         self.cross_pad_stick_rows(music_time_ns);
         if pressed_lane_mask != 0 {
-            self.track_held_misses(&current_inputs, music_time_ns);
+            self.track_held_misses_with_mask(&current_inputs, pressed_lane_mask, music_time_ns);
         }
         self.set_previous_lane_inputs(current_inputs);
         current_inputs
@@ -3040,17 +3040,73 @@ where
     }
 
     pub fn track_held_misses(&mut self, inputs: &[bool; MAX_COLS], music_time_ns: SongTimeNs) {
-        track_held_misses_at_note_time_for_players(
-            &self.chart_runtime.notes,
-            &self.chart_runtime.note_time_cache_ns,
-            &mut self.hold_runtime.tap_miss_held_at_note,
-            self.chart_runtime.note_ranges.ranges(),
-            &self.chart_runtime.mine_scan.next_tap_miss_cursor,
-            self.setup.num_players,
-            self.setup.cols_per_player,
-            inputs,
-            &self.control.input_state.lane_pressed_since_ns,
-            music_time_ns,
+        let mut pressed_lanes = 0;
+        for (column, &pressed) in inputs.iter().enumerate() {
+            if pressed {
+                pressed_lanes |= input_lane_bit(column);
+            }
+        }
+        self.track_held_misses_with_mask(inputs, pressed_lanes, music_time_ns);
+    }
+
+    #[inline]
+    fn track_held_misses_with_mask(
+        &mut self,
+        inputs: &[bool; MAX_COLS],
+        pressed_lanes: LaneMask,
+        music_time_ns: SongTimeNs,
+    ) {
+        let num_players = self.setup.num_players.min(MAX_PLAYERS);
+        let cols_per_player = self.setup.cols_per_player;
+        let input_state = &mut self.control.input_state;
+        let press_changes = input_state.take_held_miss_press_changes();
+        let pressed_since_ns = &input_state.lane_pressed_since_ns;
+        let tracking = &mut self.hold_runtime.held_miss_tracking;
+        tracking.update_pressed_lanes(
+            pressed_lanes,
+            press_changes,
+            pressed_since_ns,
+            num_players,
+            cols_per_player,
         );
+        for player in 0..num_players {
+            let cursor = &mut tracking.cursors[player];
+            let tap_miss_cursor = self.chart_runtime.mine_scan.next_tap_miss_cursor[player];
+            // Aging may advance beyond the cached future note on unusual timing.
+            if music_time_ns < cursor.next_note_time_ns && tap_miss_cursor <= cursor.next_note {
+                continue;
+            }
+            let col_range = player_column_range(cols_per_player, player);
+            let player_lanes = input_lane_mask(col_range.1) & !input_lane_mask(col_range.0);
+            if pressed_lanes & player_lanes == 0 {
+                continue;
+            }
+            let note_range = player_note_range_for_ranges(
+                self.chart_runtime.note_ranges.ranges(),
+                num_players,
+                player,
+            );
+            let start = cursor.next_note.max(tap_miss_cursor).max(note_range.0);
+            let note_times = &self.chart_runtime.note_time_cache_ns;
+            cursor.next_note = track_held_misses_at_note_time_for_player(
+                &self.chart_runtime.notes,
+                note_times,
+                &mut self.hold_runtime.tap_miss_held_at_note,
+                note_range,
+                col_range,
+                start,
+                inputs,
+                pressed_since_ns,
+                music_time_ns,
+            );
+            cursor.next_note_time_ns = if cursor.next_note < note_range.1 {
+                note_times.get(cursor.next_note).copied().unwrap_or(i64::MAX)
+            } else {
+                i64::MAX
+            };
+            if cursor.next_note > start {
+                cursor.checked_through_ns = cursor.checked_through_ns.max(music_time_ns);
+            }
+        }
     }
 }

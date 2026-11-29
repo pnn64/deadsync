@@ -1141,6 +1141,7 @@ where
         self.chart_runtime
             .row_indices
             .refresh_judged_row_time_order(&self.chart_runtime.row_entries);
+        self.hold_runtime.held_miss_tracking = HeldMissTracking::default();
         self.reset_time_to_beat_caches();
         let music_time_ns = self.clock.song_position.current_music_time_ns;
         for player in 0..self.setup.num_players {
