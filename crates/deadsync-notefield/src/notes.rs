@@ -15,8 +15,8 @@ use crate::{
 use deadlib_present::actors::{FlatDraw, FlatSprite, SpriteSource};
 use deadlib_render_core::BlendMode;
 use deadsync_core::input::MAX_COLS;
-use deadsync_core::song_time::SongTimeNs;
-use deadsync_core::timing::beat_to_note_row;
+use deadsync_core::song_time::{SongTimeNs, song_time_ns_invalid};
+use deadsync_core::timing::{beat_to_note_row, note_row_to_beat};
 use deadsync_gameplay::ChartNoteIndex;
 use deadsync_noteskin::{ModelDrawState, NoteskinSlot};
 use deadsync_rules::note::{MineResult, Note, NoteCountStat};
@@ -890,31 +890,50 @@ impl ScrollTravel<'_> {
         draw_distance_after_targets: f32,
         draw_distance_before_targets: f32,
     ) -> Option<(i32, i32)> {
-        let [first, last] = self.linear_visible_rows(
-            draw_distance_after_targets,
-            draw_distance_before_targets,
-        );
         let stop_at_row_precision = matches!(
             self.raw,
             RawTravel::ConstantOneRate { .. } | RawTravel::Constant { .. }
         );
+        let ([first, last], [first_cutoff, last_cutoff]) = if stop_at_row_precision {
+            (
+                [None; 2],
+                self.constant_visible_row_cutoffs(
+                    draw_distance_after_targets,
+                    draw_distance_before_targets,
+                ),
+            )
+        } else {
+            (
+                self.linear_visible_rows(draw_distance_after_targets, draw_distance_before_targets),
+                [None; 2],
+            )
+        };
         let first_row = first.or_else(|| {
             find_first_displayed_beat_inner(
                 self.request.search_beat,
                 draw_distance_after_targets,
                 self.request.note_count_stats,
-                |beat| self.adjusted(self.raw_beat(beat)),
+                |beat| match first_cutoff {
+                    Some(row) => beat_to_note_row(beat) < row,
+                    None => self.adjusted(self.raw_beat(beat)) < -draw_distance_after_targets,
+                },
                 stop_at_row_precision,
             )
             .map(beat_to_note_row)
         });
+        let boomerang = self.request.accel.boomerang != 0.0;
         let last_row = last.or_else(|| {
             find_last_displayed_beat_inner(
                 self.request.search_beat,
                 draw_distance_before_targets,
                 self.displayed_speed_percent,
-                self.request.accel.boomerang != 0.0,
-                |beat| self.adjusted_with_peak(self.raw_beat(beat)),
+                |beat| match last_cutoff {
+                    Some(row) => beat_to_note_row(beat) >= row,
+                    None => {
+                        let (travel, before_peak) = self.adjusted_with_peak(self.raw_beat(beat));
+                        (!boomerang || before_peak) && travel > draw_distance_before_targets
+                    }
+                },
                 stop_at_row_precision,
             )
             .map(beat_to_note_row)
@@ -922,6 +941,73 @@ impl ScrollTravel<'_> {
         first_row
             .zip(last_row)
             .map(|(first, last)| (first, last.max(first)))
+    }
+
+    fn constant_visible_row_cutoffs(&self, after: f32, before: f32) -> [Option<i32>; 2] {
+        let (time_ns, beats_per_second, rate) = match self.raw {
+            RawTravel::ConstantOneRate {
+                current_time_ns,
+                beats_per_second,
+            } => (current_time_ns, beats_per_second, 1.0),
+            RawTravel::Constant {
+                current_time_ns,
+                beats_per_second,
+                rate,
+            } => (current_time_ns, beats_per_second, rate),
+            _ => return [None; 2],
+        };
+        if !self.accel_is_identity
+            || !self.request.timing.row_times_are_monotonic()
+            || !(self.request.search_beat.abs() <= 65_536.0)
+            || song_time_ns_invalid(time_ns)
+            || !(beats_per_second.is_finite() && beats_per_second > 0.0)
+            || !(self.post_accel_scale.is_finite() && self.post_accel_scale > 0.0)
+        {
+            return [None; 2];
+        }
+
+        let ns_per_pixel = 1_000_000_000.0 * f64::from(rate)
+            / (f64::from(beats_per_second)
+                * f64::from(ScrollSpeedSetting::ARROW_SPACING)
+                * f64::from(self.post_accel_scale));
+        // Travel is constant within each rounded row. Verify the two rows on
+        // either side of the crossing, then the native searches can compare
+        // row numbers while keeping their step sizes, rounding and clamps.
+        let cutoff = |distance: f32, qualifies: fn(f32, f32) -> bool| {
+            let delta_ns = f64::from(distance) * ns_per_pixel;
+            if !(delta_ns.abs() < SongTimeNs::MAX as f64) {
+                return None;
+            }
+            let estimated_time_ns = time_ns.checked_add(delta_ns.round() as SongTimeNs)?;
+            let beat = self.request.timing.get_beat_for_time_ns(estimated_time_ns);
+            if !(beat.abs() <= 65_536.0) {
+                return None;
+            }
+            let row = beat_to_note_row(beat);
+            let is_past = |row| {
+                let beat = note_row_to_beat(row);
+                if beat_to_note_row(beat) != row {
+                    return None;
+                }
+                let travel = self.raw_beat(beat) * self.post_accel_scale;
+                travel.is_finite().then(|| qualifies(travel, distance))
+            };
+            if is_past(row)? {
+                if !is_past(row - 1)? {
+                    Some(row)
+                } else {
+                    (!is_past(row - 2)?).then_some(row - 1)
+                }
+            } else if is_past(row + 1)? {
+                Some(row + 1)
+            } else {
+                is_past(row + 2)?.then_some(row + 2)
+            }
+        };
+        [
+            cutoff(-after, |travel, distance| travel >= distance),
+            cutoff(before, |travel, distance| travel > distance),
+        ]
     }
 
     fn linear_visible_rows(&self, after: f32, before: f32) -> [Option<i32>; 2] {
@@ -1248,16 +1334,22 @@ pub(crate) fn find_first_displayed_beat<F: FnMut(f32) -> f32>(
     current_beat: f32,
     draw_distance: f32,
     stats: &[NoteCountStat],
-    y_for_beat: F,
+    mut y_for_beat: F,
 ) -> Option<f32> {
-    find_first_displayed_beat_inner(current_beat, draw_distance, stats, y_for_beat, false)
+    find_first_displayed_beat_inner(
+        current_beat,
+        draw_distance,
+        stats,
+        |beat| y_for_beat(beat) < -draw_distance,
+        false,
+    )
 }
 
-fn find_first_displayed_beat_inner<F: FnMut(f32) -> f32>(
+fn find_first_displayed_beat_inner(
     current_beat: f32,
     draw_distance: f32,
     stats: &[NoteCountStat],
-    mut y_for_beat: F,
+    mut before_draw_range: impl FnMut(f32) -> bool,
     stop_at_row_precision: bool,
 ) -> Option<f32> {
     if !current_beat.is_finite() || !draw_distance.is_finite() {
@@ -1266,7 +1358,7 @@ fn find_first_displayed_beat_inner<F: FnMut(f32) -> f32>(
     let (mut low, mut high, note_count_cutoff) = first_displayed_beat_bounds(current_beat, stats);
     for _ in 0..FIRST_DISPLAY_SEARCH_STEPS {
         let mid = f32::midpoint(low, high);
-        if mid < note_count_cutoff || y_for_beat(mid) < -draw_distance {
+        if mid < note_count_cutoff || before_draw_range(mid) {
             low = mid;
         } else {
             high = mid;
@@ -1284,24 +1376,25 @@ pub(crate) fn find_last_displayed_beat<F: FnMut(f32) -> (f32, bool)>(
     draw_distance: f32,
     displayed_speed_percent: f32,
     boomerang: bool,
-    y_for_beat: F,
+    mut y_for_beat: F,
 ) -> Option<f32> {
     find_last_displayed_beat_inner(
         current_beat,
         draw_distance,
         displayed_speed_percent,
-        boomerang,
-        y_for_beat,
+        |beat| {
+            let (travel, before_peak) = y_for_beat(beat);
+            (!boomerang || before_peak) && travel > draw_distance
+        },
         false,
     )
 }
 
-fn find_last_displayed_beat_inner<F: FnMut(f32) -> (f32, bool)>(
+fn find_last_displayed_beat_inner(
     current_beat: f32,
     draw_distance: f32,
     displayed_speed_percent: f32,
-    boomerang: bool,
-    mut y_for_beat: F,
+    mut after_draw_range: impl FnMut(f32) -> bool,
     stop_at_row_precision: bool,
 ) -> Option<f32> {
     if !current_beat.is_finite() || !draw_distance.is_finite() {
@@ -1311,10 +1404,7 @@ fn find_last_displayed_beat_inner<F: FnMut(f32) -> (f32, bool)>(
     let mut last = current_beat + search_distance;
     let cap = last_displayed_beat_cap(current_beat, displayed_speed_percent);
     for _ in 0..LAST_DISPLAY_SEARCH_STEPS {
-        let (y_offset, before_peak) = y_for_beat(last);
-        if boomerang && !before_peak {
-            last += search_distance;
-        } else if y_offset > draw_distance {
+        if after_draw_range(last) {
             last -= search_distance;
         } else {
             last += search_distance;
@@ -1342,9 +1432,9 @@ use crate::style::MAX_NOTES_AFTER;
 #[cfg(test)]
 mod tests {
     use super::{
-        LaneWindowCursor, MineLayerRequest, NoteLayerRequest, ScrollTravel, ScrollTravelRequest,
+        LaneWindowCursor, MineLayerRequest, NoteLayerRequest, RawTravel, ScrollTravel, ScrollTravelRequest,
         compose_flat_mine_layers, compose_flat_note_layer, compose_flat_note_layers,
-        find_first_displayed_beat, find_last_displayed_beat, hold_overlaps_visible_window,
+        find_first_displayed_beat_inner, find_last_displayed_beat_inner, hold_overlaps_visible_window,
         lane_hold_window_bounds_by_note_row_from_cursor,
         lane_window_bounds_by_note_row_from_cursor, random_speed_lane_seed, random_speed_seed,
         random_speed_seed_from_lane_seed, scroll_travel, song_time_ns_delta_seconds,
@@ -1361,7 +1451,8 @@ mod tests {
     use deadsync_rules::note::{HoldData, Note, NoteCountStat};
     use deadsync_rules::scroll::ScrollSpeedSetting;
     use deadsync_rules::timing::{
-        ScrollSegment, SpeedSegment, SpeedUnit, TimingData, TimingSegments,
+        DelaySegment, ScrollSegment, SpeedSegment, SpeedUnit, StopSegment, TimingData,
+        TimingSegments, WarpSegment,
     };
     use std::cell::Cell;
     use std::sync::Arc;
@@ -2653,20 +2744,145 @@ mod tests {
         assert!(fast_ranges > ranges * 9 / 10, "fast ranges {fast_ranges}/{ranges}");
     }
 
-    fn native_visible_rows(travel: &ScrollTravel<'_>, after: f32, before: f32) -> Option<(i32, i32)> {
-        let first = find_first_displayed_beat(
+    #[test]
+    fn cmod_visible_rows_match_direct_timing_probes() {
+        let changes = TimingData::from_segments(
+            0.125,
+            -0.041,
+            &TimingSegments {
+                bpms: vec![(0.0, 120.0), (4.0, 196.0), (28.0, 87.7)],
+                stops: vec![StopSegment {
+                    beat: 3.0,
+                    duration: 0.5,
+                }],
+                delays: vec![DelaySegment {
+                    beat: 11.0,
+                    duration: 0.25,
+                }],
+                speeds: vec![SpeedSegment {
+                    beat: 21.0,
+                    ratio: 0.6,
+                    delay: 0.0,
+                    unit: SpeedUnit::Beats,
+                }],
+                ..TimingSegments::default()
+            },
+            &[],
+        );
+        let stats: Vec<_> = (0..4096)
+            .map(|index| NoteCountStat {
+                beat: index as f32 / 16.0,
+                notes_lower: index * 3,
+                notes_upper: index * 3 + 3,
+            })
+            .collect();
+        for timing in [&timing(), &changes] {
+            let mut fast_ranges = 0;
+            for frame in 0..4096 {
+                let song_time = -2_501_034_862 + i64::from(frame) * 7_312_641;
+                let beat = timing.get_beat_for_time_ns(song_time);
+                let mut request = request(
+                    timing,
+                    ScrollSpeedSetting::CMod(350.0 + (frame % 490) as f32),
+                    beat,
+                );
+                request.current_time_ns = song_time;
+                request.search_beat += (frame % 5) as f32 * 0.025;
+                request.music_rate = [1.0, 1.35, 0.75][frame as usize % 3];
+                request.field_zoom = if frame % 7 == 0 { 0.65 } else { 1.0 };
+                request.note_count_stats = if frame % 11 == 0 { &[] } else { &stats };
+                let travel = scroll_travel(request);
+                let after = (frame % 210) as f32 - 15.0;
+                let before = (frame % 625) as f32 + 160.0;
+                let cutoffs = travel.constant_visible_row_cutoffs(after, before);
+                fast_ranges += usize::from(cutoffs.iter().all(Option::is_some));
+                assert_eq!(
+                    travel.visible_row_range_for_distances(after, before),
+                    native_visible_rows(&travel, after, before),
+                    "frame={frame}, beat={beat}, cutoffs={cutoffs:?}",
+                );
+            }
+            assert!(
+                fast_ranges > 4050,
+                "verified both cutoffs on {fast_ranges}/4096 frames"
+            );
+        }
+    }
+
+    #[test]
+    fn cmod_visible_rows_preserve_ties_and_fallbacks() {
+        let timing = timing();
+        let warped = TimingData::from_segments(
+            0.0,
+            0.0,
+            &TimingSegments {
+                bpms: vec![(0.0, 120.0)],
+                warps: vec![WarpSegment {
+                    beat: 4.0,
+                    length: 2.0,
+                }],
+                ..TimingSegments::default()
+            },
+            &[],
+        );
+        let speed = ScrollSpeedSetting::CMod(420.0);
+        for timing in [&timing, &warped] {
+            for wave in [0.0, 0.25] {
+                for center in [-4.0, 0.0, 4.0, 5.0, 6.0, 1024.0, 65_536.0] {
+                    let mut request = request(timing, speed, center);
+                    request.accel.wave = wave;
+                    let travel = scroll_travel(request);
+                    let tail = travel.adjusted(travel.raw_beat(center + 4.5));
+                    let head = -travel.adjusted(travel.raw_beat(center - 1.5));
+                    for (after, before) in [
+                        (head.next_down(), tail.next_down()),
+                        (head, tail),
+                        (head.next_up(), tail.next_up()),
+                    ] {
+                        if wave != 0.0 || std::ptr::eq(timing, &warped) {
+                            assert_eq!(
+                                travel.constant_visible_row_cutoffs(after, before),
+                                [None; 2]
+                            );
+                        }
+                        assert_eq!(
+                            travel.visible_row_range_for_distances(after, before),
+                            native_visible_rows(&travel, after, before),
+                            "wave={wave}, center={center}, after={after}, before={before}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn native_visible_rows(
+        travel: &ScrollTravel<'_>,
+        after: f32,
+        before: f32,
+    ) -> Option<(i32, i32)> {
+        let stop_at_row_precision = matches!(
+            travel.raw,
+            RawTravel::ConstantOneRate { .. } | RawTravel::Constant { .. }
+        );
+        let first = find_first_displayed_beat_inner(
             travel.request.search_beat,
             after,
             travel.request.note_count_stats,
-            |beat| travel.adjusted(travel.raw_beat(beat)),
+            |beat| travel.adjusted(travel.raw_beat(beat)) < -after,
+            stop_at_row_precision,
         )
         .map(beat_to_note_row)?;
-        let last = find_last_displayed_beat(
+        let last = find_last_displayed_beat_inner(
             travel.request.search_beat,
             before,
             travel.displayed_speed_percent,
-            travel.request.accel.boomerang != 0.0,
-            |beat| travel.adjusted_with_peak(travel.raw_beat(beat)),
+            |beat| {
+                let (y, before_peak) = travel.adjusted_with_peak(travel.raw_beat(beat));
+                let boomerang = travel.request.accel.boomerang != 0.0;
+                (!boomerang || before_peak) && y > before
+            },
+            stop_at_row_precision,
         )
         .map(beat_to_note_row)?;
         Some((first, last.max(first)))
