@@ -439,6 +439,28 @@ fn interpolate_model_draw_samples(
     s
 }
 
+/// Whether the draw state is independent of time and beat, apart from the
+/// texture clock. Glow effects are evaluated separately.
+#[inline]
+#[must_use]
+pub fn model_draw_is_fixed(
+    timeline: &[ModelTweenSegment],
+    effect: ModelEffectState,
+    auto_rot_total_frames: f32,
+    auto_rot_z_keys: &[ModelAutoRotKey],
+) -> bool {
+    timeline.is_empty()
+        && (auto_rot_total_frames <= f32::EPSILON || auto_rot_z_keys.is_empty())
+        && matches!(
+            effect.mode,
+            ModelEffectMode::None
+                | ModelEffectMode::GlowShift
+                | ModelEffectMode::Bob
+                | ModelEffectMode::Bounce
+                | ModelEffectMode::Wag
+        )
+}
+
 fn model_draw_at_impl(
     base_draw: ModelDrawState,
     timeline: &[ModelTweenSegment],
@@ -454,18 +476,7 @@ fn model_draw_at_impl(
         (b - a).mul_add(t, a)
     }
 
-    if optimized
-        && timeline.is_empty()
-        && (auto_rot_total_frames <= f32::EPSILON || auto_rot_z_keys.is_empty())
-        && matches!(
-            effect.mode,
-            ModelEffectMode::None
-                | ModelEffectMode::GlowShift
-                | ModelEffectMode::Bob
-                | ModelEffectMode::Bounce
-                | ModelEffectMode::Wag
-        )
-    {
+    if optimized && model_draw_is_fixed(timeline, effect, auto_rot_total_frames, auto_rot_z_keys) {
         return sanitize_model_draw(ModelDrawState {
             texture_seconds: time,
             ..base_draw

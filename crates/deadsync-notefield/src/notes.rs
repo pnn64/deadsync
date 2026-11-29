@@ -27,6 +27,8 @@ use deadsync_rules::timing::TimingData;
 pub(crate) struct NoteLayerRequest<'a, S> {
     pub slot: &'a S,
     pub slot_index: Option<SlotCacheIndex>,
+    /// The sampled slot pose is intact, apart from the material clock.
+    pub slot_pose_is_unmodified: bool,
     pub draw: ModelDrawState,
     pub model_center: [f32; 2],
     pub sprite_center: [f32; 2],
@@ -126,6 +128,7 @@ pub(crate) fn compose_flat_note_layer<S, F>(
             request.z,
             model_cache,
             request.slot_index,
+            request.slot_pose_is_unmodified && request.spline_zoom == [1.0; 3],
         )
     {
         mesh.world_z = request.world_z;
@@ -333,6 +336,7 @@ fn compose_flat_mine_gradient<S, F>(
         NoteLayerRequest {
             slot,
             slot_index: None,
+            slot_pose_is_unmodified: false,
             draw: ModelDrawState {
                 rot: [request.rotation_x_deg, 0.0, 0.0],
                 ..ModelDrawState::default()
@@ -410,6 +414,7 @@ fn compose_flat_mine_slot<S, F, Z>(
         NoteLayerRequest {
             slot,
             slot_index,
+            slot_pose_is_unmodified: [request.rotation_x_deg, request.rotation_y_deg] == [0.0; 2],
             draw: deadsync_noteskin::ModelDrawState {
                 texture_seconds: if slot.actor_frame_child() {
                     draw.texture_seconds
@@ -1584,6 +1589,7 @@ mod tests {
     fn layer_request(slot: &GlowSlot) -> NoteLayerRequest<'_, GlowSlot> {
         NoteLayerRequest {
             slot_index: None,
+            slot_pose_is_unmodified: false,
             slot,
             draw: ModelDrawState::default(),
             model_center: [10.0, 20.0],
