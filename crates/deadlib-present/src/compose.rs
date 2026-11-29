@@ -459,6 +459,7 @@ enum EditablePayload {
 enum MeshVertices {
     Shared(Arc<[renderer::MeshVertex]>),
     Reusable(Arc<Vec<renderer::MeshVertex>>),
+    ReusableRange(Arc<Vec<renderer::MeshVertex>>, std::ops::Range<usize>),
 }
 
 impl AsRef<[renderer::MeshVertex]> for MeshVertices {
@@ -467,6 +468,7 @@ impl AsRef<[renderer::MeshVertex]> for MeshVertices {
         match self {
             Self::Shared(vertices) => vertices.as_ref(),
             Self::Reusable(vertices) => vertices.as_slice(),
+            Self::ReusableRange(vertices, range) => vertices.get(range.clone()).unwrap_or(&[]),
         }
     }
 }
@@ -7416,12 +7418,17 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
             tint,
             vertex_color_encoding,
             vertices,
+            vertex_range,
             visible,
             blend,
             z,
         } => {
             let tint = mul_rgba(style.tint, *tint);
-            if !*visible || vertices.is_empty()
+            if !*visible
+                || vertices.is_empty()
+                || vertex_range
+                    .as_ref()
+                    .is_some_and(|range| range.is_empty() || range.end > vertices.len())
                 || (*vertex_color_encoding != actors::VertexColorEncoding::Float && tint[3] <= 0.0)
             {
                 return;
@@ -7445,7 +7452,12 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                 MeshPayload {
                     transform,
                     tint,
-                    vertices: MeshVertices::Reusable(Arc::clone(vertices)),
+                    vertices: match vertex_range {
+                        Some(range) => {
+                            MeshVertices::ReusableRange(Arc::clone(vertices), range.clone())
+                        }
+                        None => MeshVertices::Reusable(Arc::clone(vertices)),
+                    },
                 },
             );
             out.encode_vertex_colors(out.len() - 1, *vertex_color_encoding);
@@ -11007,6 +11019,7 @@ mod tests {
             color: [0.8, 0.6, 0.4, 0.5],
         }]);
         let actors = [Actor::ReusableMesh {
+            vertex_range: None,
             vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [0.0, 0.0],
@@ -11030,6 +11043,42 @@ mod tests {
             [run.vertex_start as usize..(run.vertex_start + run.vertex_count) as usize];
         assert_eq!(composed.len(), vertices.len());
         assert_eq!(composed[0].color, [0.4, 0.15, 0.4, 0.375]);
+    }
+
+    #[test]
+    fn reusable_mesh_draws_only_the_selected_triangles() {
+        let vertices = Arc::new(
+            (0..12)
+                .map(|x| MeshVertex {
+                    pos: [x as f32, 0.0],
+                    color: [1.0; 4],
+                })
+                .collect(),
+        );
+        let actors = [Actor::ReusableMesh {
+            align: [0.0; 2],
+            offset: [-3.0, 0.0],
+            size: [SizeSpec::Px(12.0), SizeSpec::Px(1.0)],
+            tint: [1.0; 4],
+            vertex_color_encoding: Default::default(),
+            vertices,
+            vertex_range: Some(3..9),
+            visible: true,
+            blend: BlendMode::Alpha,
+            z: 4,
+        }];
+        let metrics = Metrics {
+            left: 0.0,
+            right: 100.0,
+            top: 100.0,
+            bottom: 0.0,
+        };
+        let frame = build_screen(&actors, [0.0; 4], &metrics, &font::FontMap::default(), 0.0);
+        let run = mesh_run(&frame, 0);
+        assert_eq!(run.vertex_count, 6);
+        for (index, vertex) in frame.mesh_vertices.iter().enumerate() {
+            assert_eq!(vertex.pos[0], index as f32);
+        }
     }
 
     #[test]

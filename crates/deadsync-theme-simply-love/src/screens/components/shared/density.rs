@@ -1,6 +1,7 @@
 //! Simply Love measure-density histograms and reusable mesh updates.
 
 use deadlib_present::color::{desaturate_rgb, lerp, lerp_color};
+use deadlib_present::mesh_window::MeshWindow;
 use deadlib_render_core::MeshVertex;
 use std::sync::Arc;
 
@@ -382,6 +383,73 @@ impl DensityHistCache {
     }
 }
 
+pub(crate) struct ScrollingDensityHist {
+    cache: DensityHistCache,
+    width: f32,
+    offset: Option<f32>,
+    pub(crate) mesh: MeshWindow,
+}
+
+impl ScrollingDensityHist {
+    pub(crate) fn new(cache: DensityHistCache, width: f32, offset: f32) -> Self {
+        let mut vertices = Vec::with_capacity((cache.cols.len() - 1) * 6);
+        for columns in cache.cols.windows(2) {
+            push_hist_segment(
+                &mut vertices,
+                columns[0],
+                columns[1],
+                0.0,
+                cache.height,
+                cache.bottom_color,
+            );
+        }
+        let mut graph = Self {
+            cache,
+            width,
+            offset: None,
+            mesh: MeshWindow::new(vertices),
+        };
+        graph.scroll_to(offset);
+        graph
+    }
+
+    pub(crate) fn scroll_to(&mut self, offset: f32) {
+        if self.offset == Some(offset) {
+            return;
+        }
+        self.offset = Some(offset);
+        let view = self.cache.view();
+        let Some(window) = view.visible_window(offset, self.width) else {
+            self.mesh.clear_view();
+            return;
+        };
+
+        let cols = view.cols;
+        let left = (window.li > 0)
+            .then(|| interp_hist_col(cols[window.li - 1], cols[window.li], window.left));
+        let right = (window.ri < cols.len() && window.ri > 0)
+            .then(|| interp_hist_col(cols[window.ri - 1], cols[window.ri], window.right));
+        let segment =
+            |a, b| hist_segment_vertices(a, b, window.left, view.height, view.bottom_color);
+        let left_edge = left
+            .zip(if window.li < window.ri {
+                Some(cols[window.li])
+            } else {
+                right
+            })
+            .map(|(a, b)| segment(a, b));
+        let right_edge = right
+            .filter(|_| window.li < window.ri)
+            .map(|b| segment(cols[window.ri - 1], b));
+        self.mesh.set_view(
+            window.li * 6..window.ri.saturating_sub(1).max(window.li) * 6,
+            window.left,
+            left_edge.into_iter().flatten(),
+            right_edge.into_iter().flatten(),
+        );
+    }
+}
+
 impl HistView<'_> {
     fn visible_window(&self, offset: f32, visible_width: f32) -> Option<HistWindow> {
         let visible_width = visible_width.max(0.0);
@@ -667,6 +735,35 @@ mod tests {
         for (index, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
             assert_eq!(actual.pos, expected.pos, "pos mismatch at {index}");
             assert_eq!(actual.color, expected.color, "color mismatch at {index}");
+        }
+    }
+
+    #[test]
+    fn scrolling_histogram_matches_clipped_geometry_and_keeps_the_same_interior() {
+        for width in [1.0, 80.0, 120.0, 240.0] {
+            let mut graph = ScrollingDensityHist::new(sample_cache(), width, 0.0);
+            let mut retained = None;
+            for offset in [
+                0.0, 16.0, 88.125, 120.0, 123.5, 179.25, 231.0, 240.0, 99.5, 0.0,
+            ] {
+                graph.scroll_to(offset);
+                let mut actual = Vec::new();
+                for section in graph.mesh.sections() {
+                    let vertices = section.vertices;
+                    let visible = if let Some(range) = section.range {
+                        let original = retained.get_or_insert_with(|| Arc::clone(vertices));
+                        assert!(Arc::ptr_eq(original, vertices));
+                        &vertices[range]
+                    } else {
+                        vertices.as_slice()
+                    };
+                    actual.extend(visible.iter().copied().map(|mut vertex| {
+                        vertex.pos[0] -= section.offset;
+                        vertex
+                    }));
+                }
+                assert_mesh_matches(&actual, &graph.cache.mesh(offset, width));
+            }
         }
     }
 

@@ -6,7 +6,6 @@ use crate::screens::components::gameplay::score_counter::{
     ScoreCounterParams, prewarm_score_counter_layout, push_score_counter,
 };
 use crate::screens::components::gameplay::step_stats_gifs;
-use crate::screens::components::shared::density;
 use crate::screens::components::shared::heart_rate;
 use crate::screens::gameplay::GameplayCoreState;
 use crate::screens::gameplay::{self as gameplay_screen, DensityGraphRenderState, GameplayScreenView};
@@ -21,6 +20,8 @@ use deadlib_present::compose::{
     ComposeScratch, TextLayoutCache, prewarm_prepared_inline_text_slot,
 };
 use deadlib_present::font;
+use deadlib_present::line::LinePointChange;
+use deadlib_present::mesh_window::MeshWindow;
 use deadlib_present::space::*;
 use deadlib_render_core::BlendMode;
 use deadsync_core::input::MAX_PLAYERS;
@@ -577,6 +578,8 @@ mod density_life_clip_tests {
     use super::{
         DENSITY_LIFE_COMPACT_THRESHOLD, clip_density_life_points_impl, density_life_edge_feather,
     };
+    use deadlib_present::line::{LinePointChange, ScrollingLineMesh, update_line_mesh_reusable};
+    use std::sync::Arc;
 
     fn visible_points(points: &[[f32; 2]], offset: f32) -> &[[f32; 2]] {
         let start = points.partition_point(|point| point[0] < offset);
@@ -634,6 +637,76 @@ mod density_life_clip_tests {
         assert!((feather - 0.266_75).abs() < 0.001);
         assert_eq!(density_life_edge_feather(854, 480, 854.0, 480.0), 0.5);
     }
+
+    #[test]
+    fn scrolling_life_mesh_matches_rebuilds_across_samples_compaction_and_rewinds() {
+        let mut points: Vec<_> = (0..12)
+            .map(|i| [i as f32 * 5.125, (i % 7) as f32])
+            .collect();
+        let mut line = ScrollingLineMesh::default();
+        let mut reference = None;
+        let mut previous_offset = 0.0;
+        let mut previous_vertices = None;
+        for frame in 0..48 {
+            let offset = if frame == 47 {
+                15.25
+            } else {
+                frame as f32 * 1.3
+            };
+            let mut change = LinePointChange::Unchanged;
+            if frame % 5 == 0 {
+                let [x, _] = *points.last().unwrap();
+                points.push([x + 2.125, (frame % 11) as f32]);
+                change = LinePointChange::Tail;
+            } else if frame % 7 == 0 {
+                points.last_mut().unwrap()[1] += 0.75;
+                change = LinePointChange::Tail;
+            }
+            if (offset > previous_offset
+                && clip_density_life_points_impl(&mut points, offset, 3) > 0)
+                || offset < previous_offset
+            {
+                change = LinePointChange::Reset;
+            }
+            previous_offset = offset;
+
+            line.update(&points, offset, 40.0, 2.0, 0.4, [1.0; 4], change);
+            update_line_mesh_reusable(&mut reference, &points, offset, 40.0, 2.0, 0.4, [1.0; 4]);
+            let mut actual = Vec::new();
+            let mut interior = None;
+            for section in line.mesh.sections() {
+                let vertices = if let Some(range) = section.range {
+                    interior = Some(Arc::clone(section.vertices));
+                    &section.vertices[range]
+                } else {
+                    section.vertices.as_slice()
+                };
+                actual.extend(vertices.iter().copied().map(|mut vertex| {
+                    vertex.pos[0] -= section.offset;
+                    vertex
+                }));
+            }
+            if change == LinePointChange::Unchanged
+                && let (Some(prev), Some(next)) = (&previous_vertices, &interior)
+            {
+                assert!(Arc::ptr_eq(prev, next));
+            }
+            previous_vertices = interior;
+
+            let expected = reference
+                .as_ref()
+                .map_or(&[][..], |vertices| vertices.as_slice());
+            assert_eq!(actual.len(), expected.len(), "frame {frame}");
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert!(
+                    (actual.pos[0] - expected.pos[0]).abs() < 0.000_02,
+                    "frame {frame}"
+                );
+                assert_eq!(actual.pos[1], expected.pos[1], "frame {frame}");
+                assert_eq!(actual.color, expected.color, "frame {frame}");
+            }
+        }
+    }
 }
 
 fn refresh_density_graph_meshes_for_player(
@@ -651,62 +724,62 @@ fn refresh_density_graph_meshes_for_player(
         || graph_h <= 0.0_f32
         || scaled_width <= 0.0_f32
     {
-        render.mesh[player_idx] = None;
-        render.life_mesh[player_idx] = None;
-        render.mesh_offset[player_idx] = 0.0;
+        render.histogram[player_idx] = None;
+        render.life_mesh[player_idx] = Default::default();
         render.life_mesh_offset[player_idx] = 0.0;
         game.set_density_graph_life_dirty(player_idx, false);
         return;
     }
 
     let offset = (graph.u0 * scaled_width).clamp(0.0_f32, scaled_width);
-    if offset != render.mesh_offset[player_idx] {
-        render.mesh_offset[player_idx] = offset;
-        density::update_density_hist_mesh_reusable(
-            &mut render.mesh[player_idx],
-            render.cache[player_idx].as_ref(),
-            offset,
-            graph_w,
-        );
+    if let Some(histogram) = &mut render.histogram[player_idx] {
+        histogram.scroll_to(offset);
     }
 
     let prev_offset = render.life_mesh_offset[player_idx];
-    let offset_changed = offset != prev_offset;
-    if !offset_changed && !game.density_graph_life_dirty(player_idx) {
+    let new_sample = game.density_graph_life_dirty(player_idx);
+    if offset == prev_offset && !new_sample {
         return;
     }
 
     render.life_mesh_offset[player_idx] = offset;
     game.set_density_graph_life_dirty(player_idx, false);
+    let mut compacted = false;
     if offset > prev_offset
         && let Some(points) = game.density_graph_life_points_mut(player_idx)
     {
+        let count = points.len();
         clip_density_life_points(points, offset);
+        compacted = points.len() != count;
     }
     let Some(points) = game.density_graph_life_points(player_idx) else {
-        render.life_mesh[player_idx] = None;
         return;
     };
-    if points.len() < 2 {
-        render.life_mesh[player_idx] = None;
-        return;
-    }
-
+    let change = if compacted || offset < prev_offset {
+        LinePointChange::Reset
+    } else if new_sample {
+        LinePointChange::Tail
+    } else {
+        LinePointChange::Unchanged
+    };
     let (pixel_width, pixel_height) = current_window_px();
     let edge_feather =
         density_life_edge_feather(pixel_width, pixel_height, screen_width(), screen_height());
-    deadlib_present::line::update_line_mesh_reusable(
-        &mut render.life_mesh[player_idx],
+    render.life_mesh[player_idx].update(
         points,
         offset,
         graph_w,
         DENSITY_LIFE_LINE_WIDTH,
         edge_feather,
-        [1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+        [1.0; 4],
+        change,
     );
 }
 
-pub(crate) fn refresh_density_graph_meshes(game: &mut GameplayCoreState, render: &mut DensityGraphRenderState) {
+pub(crate) fn refresh_density_graph_meshes(
+    game: &mut GameplayCoreState,
+    render: &mut DensityGraphRenderState,
+) {
     for player_idx in 0..game.num_players() {
         refresh_density_graph_meshes_for_player(game, render, player_idx);
     }
@@ -749,35 +822,44 @@ fn push_density_graph_at(
         z(59)
     ));
 
-    if let Some(mesh) = &state.presentation().density_graph.mesh[player_idx]
-        && !mesh.is_empty()
-    {
-        actors.push(Actor::ReusableMesh {
-            align: [0.0, 0.0],
-            offset: [DENSITY_LIFE_LINE_WIDTH.mul_add(0.5, x0), y0],
-            size: [SizeSpec::Px(graph_w), SizeSpec::Px(graph_h)],
-            tint: [1.0; 4],
-            vertices: Arc::clone(mesh),
-            vertex_color_encoding: Default::default(),
-            visible: true,
-            blend: BlendMode::Alpha,
-            z: 60,
-        });
+    let render = &state.presentation().density_graph;
+    if let Some(histogram) = &render.histogram[player_idx] {
+        push_density_mesh(
+            actors,
+            &histogram.mesh,
+            [DENSITY_LIFE_LINE_WIDTH.mul_add(0.5, x0), y0],
+            [graph_w, graph_h],
+            60,
+        );
     }
+    push_density_mesh(
+        actors,
+        &render.life_mesh[player_idx].mesh,
+        [x0, y0],
+        [graph_w, graph_h],
+        61,
+    );
+}
 
-    if let Some(mesh) = &state.presentation().density_graph.life_mesh[player_idx]
-        && !mesh.is_empty()
-    {
+fn push_density_mesh(
+    actors: &mut Vec<Actor>,
+    mesh: &MeshWindow,
+    [x, y]: [f32; 2],
+    [width, height]: [f32; 2],
+    z: i16,
+) {
+    for section in mesh.sections() {
         actors.push(Actor::ReusableMesh {
             align: [0.0, 0.0],
-            offset: [x0, y0],
-            size: [SizeSpec::Px(graph_w), SizeSpec::Px(graph_h)],
+            offset: [x - section.offset, y],
+            size: [SizeSpec::Px(width), SizeSpec::Px(height)],
             tint: [1.0; 4],
-            vertices: Arc::clone(mesh),
+            vertices: Arc::clone(section.vertices),
+            vertex_range: section.range,
             vertex_color_encoding: Default::default(),
             visible: true,
             blend: BlendMode::Alpha,
-            z: 61,
+            z,
         });
     }
 }

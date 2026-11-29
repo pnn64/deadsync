@@ -4,6 +4,7 @@
 //! retain uniquely owned vertex capacity; shared frames remain immutable.
 
 use crate::color::lerp;
+use crate::mesh_window::MeshWindow;
 use deadlib_render_core::MeshVertex;
 use std::sync::Arc;
 
@@ -177,8 +178,11 @@ fn for_each_line_segment(
     color: [f32; 4],
     mut emit: impl FnMut([MeshVertex; LINE_SEGMENT_VERTS]),
 ) {
-    let inner_half = feather.mul_add(-0.5, half).max(f32::EPSILON);
-    let outer_scale = feather.mul_add(0.5, half) / inner_half;
+    let LineStroke {
+        inner_half,
+        outer_scale,
+        ..
+    } = LineStroke::new(half, feather, color);
     let mut a = line_window_point(points, window, 0);
     let mut b = line_window_point(points, window, 1);
     let mut normal = if window.point_count > 2 {
@@ -384,6 +388,168 @@ pub fn update_line_mesh_reusable(
     vertices.truncate(written);
     if vertices.is_empty() {
         *mesh = None;
+    }
+}
+
+/// How the producer changed the source points since the last update.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LinePointChange {
+    /// The source interior is unchanged. A point at the viewport's left edge
+    /// may have been clipped in place.
+    Unchanged,
+    /// The final sample may have been replaced or new samples appended.
+    Tail,
+    /// Source indices or points elsewhere in the line changed.
+    Reset,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LineStroke {
+    inner_half: f32,
+    outer_scale: f32,
+    color: [f32; 4],
+}
+
+impl LineStroke {
+    fn new(half: f32, feather: f32, color: [f32; 4]) -> Self {
+        let feather = feather.max(0.0);
+        let inner_half = feather.mul_add(-0.5, half).max(f32::EPSILON);
+        Self {
+            inner_half,
+            outer_scale: feather.mul_add(0.5, half) / inner_half,
+            color,
+        }
+    }
+
+    fn segment(
+        self,
+        previous: Option<[f32; 2]>,
+        a: [f32; 2],
+        b: [f32; 2],
+        next: Option<[f32; 2]>,
+        left: f32,
+    ) -> Option<[MeshVertex; LINE_SEGMENT_VERTS]> {
+        let normal = line_normal(a, b, 1.0);
+        let a_offset = previous.map_or_else(
+            || line_normal(a, b, self.inner_half),
+            |previous| line_join(line_normal(previous, a, 1.0), normal, self.inner_half),
+        );
+        let b_offset = next.map_or_else(
+            || line_normal(a, b, self.inner_half),
+            |next| line_join(normal, line_normal(b, next, 1.0), self.inner_half),
+        );
+        let mut vertices = None;
+        emit_line_segment(
+            a,
+            b,
+            a_offset,
+            b_offset,
+            line_outer_offset(a_offset, self.outer_scale),
+            self.outer_scale,
+            left,
+            self.color,
+            &mut |segment| vertices = Some(segment),
+        );
+        vertices
+    }
+}
+
+/// Retains the unclipped interior of a sampled line in source coordinates.
+/// Advancing the viewport only tessellates the edges and their adjacent joins.
+#[derive(Default)]
+pub struct ScrollingLineMesh {
+    pub mesh: MeshWindow,
+    // Prefix sums let a vertex range skip degenerate source segments.
+    vertex_offsets: Vec<usize>,
+    stroke: Option<LineStroke>,
+}
+
+impl ScrollingLineMesh {
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        points: &[[f32; 2]],
+        offset: f32,
+        width: f32,
+        thickness: f32,
+        feather: f32,
+        color: [f32; 4],
+        change: LinePointChange,
+    ) {
+        if points.len() < 2 || width <= 0.0 || thickness <= 0.0 {
+            self.mesh = MeshWindow::default();
+            self.vertex_offsets.clear();
+            return;
+        }
+
+        let stroke = LineStroke::new(thickness * 0.5, feather, color);
+        let old_points = self.vertex_offsets.len();
+        let first_update = if self.stroke != Some(stroke)
+            || change == LinePointChange::Reset
+            || old_points > points.len()
+        {
+            Some(0)
+        } else if change == LinePointChange::Tail || old_points != points.len() {
+            Some(old_points.saturating_sub(3))
+        } else {
+            None
+        };
+        if let Some(first) = first_update {
+            let vertices = self.mesh.vertices_mut();
+            vertices.truncate(self.vertex_offsets.get(first).copied().unwrap_or(0));
+            self.vertex_offsets.truncate(first + 1);
+            if self.vertex_offsets.is_empty() {
+                self.vertex_offsets.push(0);
+            }
+            for index in first..points.len() - 1 {
+                let previous = index.checked_sub(1).map(|i| points[i]);
+                if let Some(segment) = stroke.segment(
+                    previous,
+                    points[index],
+                    points[index + 1],
+                    points.get(index + 2).copied(),
+                    0.0,
+                ) {
+                    vertices.extend_from_slice(&segment);
+                }
+                self.vertex_offsets.push(vertices.len());
+            }
+            self.stroke = Some(stroke);
+        }
+
+        let Some((window, _)) = line_window(points, offset, width, thickness) else {
+            self.mesh.clear_view();
+            return;
+        };
+        let point = |i| line_window_point(points, window, i);
+        let edge = |index: usize| {
+            stroke.segment(
+                index.checked_sub(1).map(point),
+                point(index),
+                point(index + 1),
+                (index + 2 < window.point_count).then(|| point(index + 2)),
+                window.left,
+            )
+        };
+        let segments = window.point_count - 1;
+        let head_end = if window.start == 0 && window.left == 0.0 {
+            0
+        } else {
+            segments.min(2)
+        };
+        let tail_start = if window.end == points.len() {
+            segments
+        } else {
+            segments.saturating_sub(2).max(head_end)
+        };
+        let start = window.start - usize::from(window.clip_left);
+        let range = self.vertex_offsets[start + head_end]..self.vertex_offsets[start + tail_start];
+        self.mesh.set_view(
+            range,
+            window.left,
+            (0..head_end).filter_map(edge).flatten(),
+            (tail_start..segments).filter_map(edge).flatten(),
+        );
     }
 }
 
