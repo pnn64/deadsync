@@ -1,6 +1,6 @@
 //! Bulk initialization for runs of constant fields in table constructors.
 
-use super::{Buffer, Error, FunctionId, Memory, Op, Table, Value, Vm, slot_index};
+use super::{Buffer, Error, FunctionId, Memory, Op, Strings, Table, Value, Vm, slot_index};
 use crate::bytecode::{Instruction, Prototype, RK};
 
 const MIN_FIELDS: usize = 64;
@@ -236,6 +236,71 @@ fn record_field(code: &[Instruction], constants: &[Value], table: u8) -> Option<
     })
 }
 
+/// Consume consecutive key and value loads followed by a store of both.
+/// The last loads are the only scratch values a subsequent opcode can see.
+#[inline(never)]
+fn load_record_triples(
+    code: &[Instruction],
+    constants: &[Value],
+    table_register: u8,
+    limit: usize,
+    table: &mut Table,
+    strings: &Strings,
+    registers: &mut [Option<Value>; 256],
+) -> Result<usize, Error> {
+    let [first, second, ..] = code else {
+        return Ok(0);
+    };
+    let (key_register, value_register) = (first.a, second.a);
+    if key_register == table_register
+        || value_register == table_register
+        || key_register == value_register
+    {
+        return Ok(0);
+    }
+    let mut count = 0;
+    let mut last = None;
+    for &[key, value, store] in code.as_chunks::<3>().0.iter().take(limit) {
+        if key.op != Op::Load
+            || value.op != Op::Load
+            || store.op != Op::SetTable
+            || key.b != 0
+            || value.b != 0
+            || key.a != key_register
+            || value.a != value_register
+            || store.a != table_register
+            || store.b != u16::from(key_register)
+            || store.c != u32::from(value_register)
+        {
+            break;
+        }
+        let (Some(&key), Some(&value)) = (
+            constants.get(key.c as usize),
+            constants.get(value.c as usize),
+        ) else {
+            break;
+        };
+        if !matches!(key, Value::String(_))
+            || !matches!(
+                value,
+                Value::Nil | Value::Boolean(_) | Value::Number(_) | Value::String(_)
+            )
+        {
+            break;
+        }
+        table.set_with_native_hash(key, value, |id| {
+            Table::native_string_hash(&strings.bytes[slot_index(id.0)])
+        })?;
+        last = Some((key, value));
+        count += 1;
+    }
+    if let Some((key, value)) = last {
+        registers[usize::from(key_register)] = Some(key);
+        registers[usize::from(value_register)] = Some(value);
+    }
+    Ok(count)
+}
+
 impl Vm {
     #[cold]
     #[inline(never)]
@@ -324,16 +389,34 @@ impl Vm {
             }
             Table::from_literal_array(values, native)
         } else {
-            let Some(mut field) = record_field(&code[end..], constants, new.a) else {
+            if record_field(&code[end..], constants, new.a).is_none() {
                 return Ok(None);
-            };
+            }
 
             let mut table = if native {
                 Table::with_native51_capacity(0, capacity, memory)?
             } else {
                 Table::new_in(memory)
             };
-            for _ in 0..capacity {
+            let mut remaining = capacity;
+            while remaining != 0 {
+                let loaded = load_record_triples(
+                    &code[end..],
+                    constants,
+                    new.a,
+                    remaining,
+                    &mut table,
+                    &self.strings,
+                    &mut register_values,
+                )?;
+                if loaded != 0 {
+                    end += loaded * 3;
+                    remaining -= loaded;
+                    continue;
+                }
+                let Some(field) = record_field(&code[end..], constants, new.a) else {
+                    break;
+                };
                 table.set_with_native_hash(field.key, field.value, |id| {
                     Table::native_string_hash(&self.strings.bytes[slot_index(id.0)])
                 })?;
@@ -341,10 +424,7 @@ impl Vm {
                     register_values[usize::from(register)] = Some(value);
                 }
                 end += field.instructions;
-                let Some(next) = record_field(&code[end..], constants, new.a) else {
-                    break;
-                };
-                field = next;
+                remaining -= 1;
             }
             table
         };
