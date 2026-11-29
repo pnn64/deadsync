@@ -2334,7 +2334,6 @@ pub(super) mod tests {
             hold: Default::default(),
             roll: Default::default(),
             custom_parts: Default::default(),
-            part_animation_is_beat_based: [false; deadsync_noteskin::NOTE_ANIM_PART_COUNT],
             note_display_metrics: Default::default(),
         }
     }
@@ -2904,7 +2903,6 @@ pub(super) mod tests {
         let skin = Arc::make_mut(state.noteskin.cache.get_mut("model-fixture").unwrap());
         skin.column_xs = vec![0; 4];
         skin.note_layers = vec![Arc::from([slot]); 4 * deadsync_noteskin::NUM_QUANTIZATIONS];
-        skin.note_display_metrics.part_animation[0].length = 1.0;
         let part = deadsync_noteskin::NoteAnimPart::Tap;
         let mut translate = skin.note_display_metrics.part_texture_translate(part);
         translate.note_color_spacing = [0.12, 0.0];

@@ -886,7 +886,6 @@ mod tests {
             hold: HoldVisuals::default(),
             roll: HoldVisuals::default(),
             custom_parts: Default::default(),
-            part_animation_is_beat_based: [false; deadsync_noteskin::NOTE_ANIM_PART_COUNT],
             note_display_metrics: NoteDisplayMetrics::default(),
         }
     }
@@ -1229,6 +1228,39 @@ mod tests {
         );
         request.song_lua.column_offsets = &[];
         assert_eq!(compare(&request), static_layout);
+    }
+
+    #[test]
+    fn field_uses_the_mine_provider_animation_clock() {
+        use deadsync_noteskin::{NoteAnimPart, NotePartAnimation};
+
+        let base = noteskin();
+        let mut mines = noteskin();
+        mines.note_display_metrics.set_part_animation(
+            NoteAnimPart::Mine,
+            NotePartAnimation {
+                length: 2.0,
+                vivid: true,
+                beat_based: true,
+            },
+        );
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let mut request = request(&base, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        request.visual.elapsed_screen_s = 5.5;
+        request.chart.visible_beat = 3.25;
+        for (mine_skin, expected_phase) in [(None, 0.5), (Some(&mines), 0.125), (Some(&base), 0.5)] {
+            request.noteskin.mine = mine_skin;
+            let frame = prepare_notefield(&request).unwrap().notes.unwrap();
+            assert_eq!(
+                frame.part_phases[NoteAnimPart::Mine as usize].phase_for_note(0.75),
+                expected_phase,
+            );
+            assert_eq!(
+                frame.part_phases[NoteAnimPart::Tap as usize].phase_for_note(0.75),
+                0.5,
+            );
+        }
     }
 
     fn request<'a>(
