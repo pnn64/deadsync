@@ -386,6 +386,7 @@ pub struct TimingData {
     pause_rows_sorted: [bool; 2],
     scroll_prefix_sorted: bool,
     bpms_strictly_sorted: bool,
+    monotonic_row_times: bool,
     // Calibration is stored in real seconds for native helpers with explicit rates.
     global_offset_sec: f32,
     global_offset_rate: f32,
@@ -414,6 +415,7 @@ impl Default for TimingData {
             pause_rows_sorted: [false; 2],
             scroll_prefix_sorted: false,
             bpms_strictly_sorted: false,
+            monotonic_row_times: true,
             global_offset_sec: 0.0,
             global_offset_rate: 1.0,
             global_offset_ns: 0,
@@ -735,6 +737,19 @@ impl TimingData {
         ];
         let scroll_prefix_sorted = scrolls.windows(2).all(|pair| pair[0].beat <= pair[1].beat);
         let bpms_strictly_sorted = bpms.windows(2).all(|pair| pair[0].beat < pair[1].beat);
+        // Leave room for the signed row differences in the timing walk.
+        let usable_row = |beat: f32| {
+            beat.is_finite() && beat_to_note_row(beat).unsigned_abs() <= i32::MAX as u32 / 2
+        };
+        let positive_pause = |beat, duration: f32| {
+            usable_row(beat) && duration.is_finite() && duration >= 0.0
+        };
+        let monotonic_row_times = warps.is_empty()
+            && bpms.iter().all(|point| {
+                usable_row(point.beat) && point.bpm.is_finite() && point.bpm / 60.0 > 0.0
+            })
+            && stops.iter().all(|stop| positive_pause(stop.beat, stop.duration))
+            && delays.iter().all(|delay| positive_pause(delay.beat, delay.duration));
         let mut timing_with_stops = Self {
             row_to_beat: if row_to_beat.is_empty() {
                 Arc::default()
@@ -754,6 +769,7 @@ impl TimingData {
             pause_rows_sorted,
             scroll_prefix_sorted,
             bpms_strictly_sorted,
+            monotonic_row_times,
             global_offset_sec,
             global_offset_rate: 1.0,
             global_offset_ns,
@@ -1324,6 +1340,13 @@ impl TimingData {
     pub fn get_time_for_beat_ns(&self, target_beat: f32) -> i64 {
         self.get_time_for_beat_internal_ns(target_beat)
             .saturating_sub(self.global_offset_ns)
+    }
+
+    /// Whether the prepared timing events guarantee nondecreasing song times
+    /// for normal row-grid queries. Warps and unusual timing use direct probes.
+    #[must_use]
+    pub const fn row_times_are_monotonic(&self) -> bool {
+        self.monotonic_row_times
     }
 
     /// Whether row-grid queries can resume the beat-time cursor without
