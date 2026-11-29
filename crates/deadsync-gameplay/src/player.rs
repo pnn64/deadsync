@@ -833,6 +833,18 @@ pub struct TimeBasedTapMissPlayersUpdate {
 }
 
 #[inline(always)]
+fn next_time_based_tap_miss_row(
+    notes: &[Note],
+    note_time_count: usize,
+    cursor: usize,
+    note_range: (usize, usize),
+) -> Option<usize> {
+    let end = note_range.1.min(notes.len()).min(note_time_count);
+    let cursor = cursor.max(note_range.0.min(end));
+    (cursor < end).then(|| notes[cursor].row_index)
+}
+
+#[inline(always)]
 #[must_use]
 pub fn time_based_tap_miss_work_ready_for_players(
     notes: &[Note],
@@ -845,13 +857,13 @@ pub fn time_based_tap_miss_work_ready_for_players(
     let active_players = num_players.min(MAX_PLAYERS);
     (0..active_players).any(|player| {
         let note_range = player_note_range_for_ranges(note_ranges, active_players, player);
-        let end = note_range.1.min(notes.len()).min(note_time_cache_ns.len());
         let cursor = next_cursors
             .get(player)
             .copied()
-            .unwrap_or(note_range.0)
-            .max(note_range.0.min(end));
-        cursor < end && notes[cursor].row_index < cutoff_rows.get(player).copied().unwrap_or(0)
+            .unwrap_or(note_range.0);
+        let cutoff_row = cutoff_rows.get(player).copied().unwrap_or(0);
+        next_time_based_tap_miss_row(notes, note_time_cache_ns.len(), cursor, note_range)
+            .is_some_and(|row| row < cutoff_row)
     })
 }
 

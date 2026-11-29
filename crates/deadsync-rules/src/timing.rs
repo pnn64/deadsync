@@ -1024,6 +1024,93 @@ impl TimingData {
         self.song_position_from_elapsed_time(seconds, cache)
     }
 
+    /// A cutoff query can skip through this time if `next_row` remains pending.
+    /// The projection is confined to the native cursor's current linear span.
+    #[must_use]
+    pub fn note_cutoff_quiet_until(
+        &self,
+        seconds: f32,
+        next_row: usize,
+        cache: &SongPositionCache,
+    ) -> Option<f32> {
+        let beat = self.get_beat_for_row(next_row)?;
+        let offset = self.global_offset_rate * self.global_offset_sec;
+        let now = seconds + offset;
+        let start = cache.start;
+        let bps = self.bpm_at_start(&start) / 60.0;
+        if !beat.is_finite()
+            || !now.is_finite()
+            || now.to_bits() != cache.last_seconds.to_bits()
+            || !cache.time.is_finite()
+            || !bps.is_finite()
+            || bps <= 0.0
+            || start.is_warping
+        {
+            return None;
+        }
+
+        let mut row = i32::MAX;
+        let mut event = TimingEvent::NotFound;
+        find_event(
+            &mut row,
+            &mut event,
+            start,
+            0.0,
+            false,
+            &self.bpms,
+            &self.warps,
+            &self.stops,
+            &self.delays,
+        );
+        let end = if event == TimingEvent::NotFound {
+            f32::INFINITY
+        } else {
+            cache.time + note_row_to_beat(row.checked_sub(start.last_row)?) / bps
+        };
+        // A cursor inside a pause retains the prior linear span.
+        if end.is_nan() || now >= end {
+            return None;
+        }
+
+        let start_beat = note_row_to_beat(start.last_row);
+        let cutoff_beat = (beat_to_note_row(beat) as f32 + 0.5) / ROWS_PER_BEAT as f32;
+        let estimate = (cache.time + (cutoff_beat - start_beat) / bps) - offset;
+        let probe = estimate.min(end - offset).next_down();
+
+        // The inverse is only a guess. Verify the endpoint using the original
+        // float operations, including the chart's raw-to-dense cutoff mapping.
+        // With a positive slope and no intervening event, every earlier
+        // cutoff in this span is at most the verified endpoint's cutoff.
+        let safe = |time: f32| {
+            let elapsed = time + offset;
+            time > seconds
+                && elapsed.is_finite()
+                && elapsed < end
+                && self.cutoff_row_for_note_row(beat_to_note_row(
+                    start_beat + (elapsed - cache.time) * bps,
+                )) <= next_row
+        };
+        if safe(probe) {
+            Some(probe)
+        } else {
+            let midpoint = seconds.midpoint(probe);
+            safe(midpoint).then_some(midpoint)
+        }
+    }
+
+    /// A skipped query can still be the previous timestamp for rewind detection.
+    pub fn reset_song_position_cache_on_rewind(
+        &self,
+        seconds: f32,
+        previous_seconds: f32,
+        cache: &mut SongPositionCache,
+    ) {
+        let offset = self.global_offset_rate * self.global_offset_sec;
+        if seconds + offset < previous_seconds + offset {
+            cache.reset(self);
+        }
+    }
+
     fn song_position_from_elapsed_time(
         &self,
         seconds: f32,
