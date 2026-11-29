@@ -200,21 +200,38 @@ impl Vm {
             .scalar_sort_values(len, numbers)
             .expect("validated primitive array");
         let mut compared = false;
-        let result = crate::table::sort::scalar(values, after, before, |left, right| {
-            compared = true;
-            if let Some(counter) = &mut plan.counter {
-                counter.step();
+        let result = if matches!(plan.predicate, Predicate::Always(false)) && plan.counter.is_none()
+        {
+            compared = len > 1;
+            // A pure false comparator cannot observe swaps between identical
+            // values. Compare numeric bits to preserve signed zeros and NaNs.
+            if values.split_first().is_none_or(|(first, rest)| {
+                rest.iter().all(|value| match (*first, *value) {
+                    (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
+                    (a, b) => a == b,
+                })
+            }) {
+                Ok(())
+            } else {
+                crate::table::sort::scalar(values, after, before, |_, _| false)
             }
-            match plan.predicate {
-                Predicate::Always(value) => value,
-                Predicate::Numbers(reverse) => {
-                    let (Value::Number(left), Value::Number(right)) = (left, right) else {
-                        unreachable!("strict numeric predicate stays within its numeric array");
-                    };
-                    if reverse { left > right } else { left < right }
+        } else {
+            crate::table::sort::scalar(values, after, before, |left, right| {
+                compared = true;
+                if let Some(counter) = &mut plan.counter {
+                    counter.step();
                 }
-            }
-        });
+                match plan.predicate {
+                    Predicate::Always(value) => value,
+                    Predicate::Numbers(reverse) => {
+                        let (Value::Number(left), Value::Number(right)) = (left, right) else {
+                            unreachable!("strict numeric predicate stays within its numeric array");
+                        };
+                        if reverse { left > right } else { left < right }
+                    }
+                }
+            })
+        };
         if compared {
             *error_line = Some(plan.line);
         }

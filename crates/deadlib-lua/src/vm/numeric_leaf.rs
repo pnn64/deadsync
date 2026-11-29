@@ -1,4 +1,4 @@
-//! Numeric Lua functions with one or two straight-line results.
+//! Lua functions with straight-line numeric or comparison results.
 
 use super::{FunctionId, Value, Vm, slot_index};
 use crate::bytecode::{Instruction, Op, PrototypeBody, RK};
@@ -7,6 +7,30 @@ use crate::bytecode::{Instruction, Op, PrototypeBody, RK};
 pub(super) enum Input {
     Argument(usize),
     Constant(f64),
+}
+
+impl Input {
+    fn number(self, arguments: &[Value]) -> Option<f64> {
+        match self {
+            Self::Constant(value) => Some(value),
+            Self::Argument(index) => match *arguments.get(index)? {
+                Value::Number(value) => Some(value),
+                _ => None,
+            },
+        }
+    }
+}
+
+fn decode_input(index: u32, params: u16, constants: &[Value]) -> Option<Input> {
+    if index < u32::from(params) {
+        Some(Input::Argument(index as usize))
+    } else if index >= RK
+        && let Value::Number(value) = constants[(index - RK) as usize]
+    {
+        Some(Input::Constant(value))
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -18,13 +42,7 @@ pub(super) enum Expression {
 
 impl Expression {
     fn evaluate(self, arguments: &[Value]) -> Option<f64> {
-        self.evaluate_with(|input| match input {
-            Input::Constant(value) => Some(value),
-            Input::Argument(index) => match *arguments.get(index)? {
-                Value::Number(value) => Some(value),
-                _ => None,
-            },
-        })
+        self.evaluate_with(|input| input.number(arguments))
     }
 
     pub(super) fn evaluate_with(
@@ -49,19 +67,52 @@ pub(super) struct Leaf {
     line: u32,
 }
 
+#[derive(Clone, Copy)]
+struct Comparison {
+    op: Op,
+    left: Input,
+    right: Input,
+    invert: bool,
+    registers: usize,
+    line: u32,
+}
+
+impl Comparison {
+    fn evaluate(self, arguments: &[Value]) -> Option<bool> {
+        let left = self.left.number(arguments)?;
+        let right = self.right.number(arguments)?;
+        let result = match self.op {
+            Op::Eq => left == right,
+            Op::Ne => left != right,
+            Op::Lt => left < right,
+            Op::Le => left <= right,
+            Op::Gt => left > right,
+            Op::Ge => left >= right,
+            _ => unreachable!("decoded numeric comparison"),
+        };
+        Some(result ^ self.invert)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CallLeaf {
+    Numbers(Leaf),
+    Comparison(Comparison),
+}
+
 /// One live closure's decoded body. The generational ID includes its identity
 /// across collections, and a cached body carries no references to Lua objects.
 #[derive(Default)]
-pub(super) struct Cache(Option<(FunctionId, Option<Leaf>)>);
+pub(super) struct Cache(Option<(FunctionId, Option<CallLeaf>)>);
 
 impl Cache {
-    fn get(&mut self, vm: &Vm, function: FunctionId) -> Option<Leaf> {
+    fn get(&mut self, vm: &Vm, function: FunctionId) -> Option<CallLeaf> {
         if let Some((cached, leaf)) = self.0
             && cached == function
         {
             return leaf;
         }
-        let leaf = vm.numeric_leaf(function);
+        let leaf = vm.call_leaf(function, true);
         self.0 = Some((function, leaf));
         leaf
     }
@@ -69,6 +120,13 @@ impl Cache {
 
 impl Vm {
     pub(super) fn numeric_leaf(&self, function: FunctionId) -> Option<Leaf> {
+        match self.call_leaf(function, false)? {
+            CallLeaf::Numbers(leaf) => Some(leaf),
+            CallLeaf::Comparison(_) => None,
+        }
+    }
+
+    fn call_leaf(&self, function: FunctionId, allow_comparison: bool) -> Option<CallLeaf> {
         let closure = &self.functions[slot_index(function.0)];
         let program = &self.programs[closure.program];
         let prototype = &program.data.prototypes[closure.prototype];
@@ -84,16 +142,35 @@ impl Vm {
             return None;
         }
         let constants = program.bound_constants(closure.prototype);
+        let first = code[0];
+        if allow_comparison
+            && matches!(
+                first.op,
+                Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
+            )
+        {
+            let next = *code.get(1)?;
+            let (ret, pc, result, invert) = if next.op == Op::Bool && next.b == u16::from(first.a) {
+                (*code.get(2)?, 2, next.a, next.c != 0)
+            } else {
+                (next, 1, first.a, false)
+            };
+            if ret.op != Op::Return || ret.c != 1 || ret.a != result {
+                return None;
+            }
+            return Some(CallLeaf::Comparison(Comparison {
+                op: first.op,
+                left: decode_input(u32::from(first.b), *params, constants)?,
+                right: decode_input(first.c, *params, constants)?,
+                invert,
+                registers: usize::from(*registers),
+                line: prototype.instruction_line(pc),
+            }));
+        }
         let decode = |instruction: Instruction, written: Option<u8>| {
             let operand = |index| {
-                if index < u32::from(*params) {
-                    (written.map(u32::from) != Some(index))
-                        .then_some(Input::Argument(index as usize))
-                } else if index >= RK {
-                    let Value::Number(number) = constants[(index - RK) as usize] else {
-                        return None;
-                    };
-                    Some(Input::Constant(number))
+                if written.map(u32::from) != Some(index) {
+                    decode_input(index, *params, constants)
                 } else {
                     None
                 }
@@ -115,7 +192,6 @@ impl Vm {
                 _ => return None,
             })
         };
-        let first = code[0];
         let (first, second, return_pc) = if first.op == Op::Return {
             if !matches!(first.c, 1 | 2) || u32::from(first.a) + first.c > u32::from(*params) {
                 return None;
@@ -144,12 +220,12 @@ impl Vm {
                 (expression, Some(decode(next, Some(first.a))?), 2)
             }
         };
-        Some(Leaf {
+        Some(CallLeaf::Numbers(Leaf {
             registers: usize::from(*registers),
             first,
             second,
             line: prototype.instruction_line(return_pc),
-        })
+        }))
     }
 
     pub(super) fn has_numeric_call_space(&self, registers: usize) -> bool {
@@ -181,20 +257,29 @@ impl Vm {
             return false;
         };
         let arguments = &self.registers[call + 1..call + 1 + count];
-        let Some(first) = leaf.first.evaluate(arguments) else {
-            return false;
+        // Even a discarded result can invoke a metamethod or fail.
+        let (first, second, registers, line) = match leaf {
+            CallLeaf::Numbers(leaf) => {
+                let Some(first) = leaf.first.evaluate(arguments) else {
+                    return false;
+                };
+                let second = if let Some(expression) = leaf.second {
+                    let Some(second) = expression.evaluate(arguments) else {
+                        return false;
+                    };
+                    Value::Number(second)
+                } else {
+                    Value::Nil
+                };
+                (Value::Number(first), second, leaf.registers, leaf.line)
+            }
+            CallLeaf::Comparison(leaf) => {
+                let Some(value) = leaf.evaluate(arguments) else {
+                    return false;
+                };
+                (Value::Boolean(value), Value::Nil, leaf.registers, leaf.line)
+            }
         };
-        // Even a discarded result can invoke a metamethod or fail. Only
-        // publish the call after checking all of the callee's operations.
-        let second = if let Some(expression) = leaf.second {
-            let Some(second) = expression.evaluate(arguments) else {
-                return false;
-            };
-            Value::Number(second)
-        } else {
-            Value::Nil
-        };
-        let (registers, line) = (leaf.registers, leaf.line);
         let ready = if checkpoint_ready {
             self.has_numeric_call_space(registers)
         } else {
@@ -204,7 +289,7 @@ impl Vm {
             return false;
         }
         if wanted != 0 {
-            self.registers[call] = Value::Number(first);
+            self.registers[call] = first;
         }
         if wanted == 2 {
             self.registers[call + 1] = second;
