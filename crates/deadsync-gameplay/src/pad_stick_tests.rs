@@ -156,6 +156,25 @@ fn pad_stick_zero_hits_crossed_mine_and_positive_waits_for_shifted_row() {
 }
 
 #[test]
+fn pad_stick_crosses_mine_after_lane_indices_are_cleared() {
+    let mut state = pad_stick_mine_state(0.0);
+    let head = state.chart_runtime.note_time_cache_ns[0];
+    state.clear_lane_indices();
+    pad_stick_input_snapshot(&mut state, true, 1.0);
+
+    state.cross_pad_stick_rows(head - 1_000_000);
+    assert_eq!(state.chart_runtime.mine_scan.crossed_note_cursor[0], 0);
+    assert_eq!(state.chart_runtime.notes[0].mine_result, None);
+
+    state.cross_pad_stick_rows(head + 1_000_000);
+    assert_eq!(state.chart_runtime.mine_scan.crossed_note_cursor[0], 1);
+    assert_eq!(
+        state.chart_runtime.notes[0].mine_result,
+        Some(MineResult::Hit)
+    );
+}
+
+#[test]
 fn pad_stick_positive_uses_physical_age_and_does_not_revisit_short_inputs() {
     for (down, age, hit) in [(true, 0.099, false), (true, 0.1, true), (false, 0.1, true)] {
         let mut state = pad_stick_mine_state(0.1);
