@@ -1,8 +1,9 @@
 # RE:Flex V2
 
-DeadSync has a native backend for the RE:Flex V2 I/O board. It connects at startup
-and reconnects automatically, without Playground, keyboard emulation, or a Lua
-connection command. Sensor input continues while the pad editor is closed.
+DeadSync has a native backend for the RE:Flex V2 I/O board. It checks at startup
+and when you open the standalone Configure Pads screen. Sensor input continues
+while the editor is closed. The service worker starts only after a matching
+board is found and exits after the last board disconnects.
 
 The implementation follows the upstream V2 HID protocol. Automated tests cover
 decoding, thresholds, calibration, disconnects, lighting, and editor behavior;
@@ -11,7 +12,7 @@ physical hardware validation is still pending on every platform.
 ## First connection
 
 1. Close Playground and other applications controlling the pad, then connect it
-   and start DS. Hotplug discovery runs every two seconds.
+   and start DS.
 2. Open **Options → Input Options → Configure Pads**. A connected RE:Flex enables
    the editor even when **Use FSRs** is off. Song Select's pad editor also works.
 3. Select the pad and press **Start** to enter Advanced mode. **Step completely
@@ -23,9 +24,9 @@ physical hardware validation is still pending on every platform.
    assigned player while preserving existing mappings. Further connections do
    not overwrite your mapping choices.
 
-First-use mapping installation waits until you leave gameplay or practice, so
-connecting a new board cannot reset another controller's held inputs mid-song.
-Previously mapped boards reconnect during gameplay immediately.
+To connect or reconnect a board after startup, plug it in and open the
+standalone **Configure Pads** screen from Options. If that screen is already
+open, leave it and reopen it to check again.
 
 A new pad sends no gameplay presses until it is calibrated. DS never silently
 calibrates a pad at startup, since someone might be standing on it. A stable load
@@ -117,8 +118,9 @@ internally stalled panel. Lighting is best effort, not timing-critical input.
 
 ## Hardware validation checklist
 
-- Connect before startup and during a song; reconnect after unplugging while
-  holding a panel. Verify releases, restored settings, and no duplicated presses.
+- Connect before startup and through Configure Pads. Unplug while holding a
+  panel, then reopen Configure Pads after plugging it in again. Verify releases,
+  restored settings, and no duplicated presses.
 - Test all 16 sensors independently, two sensors on one panel, overlapping
   panels, disabled sensors, press/release boundaries, and unloaded calibration.
 - Test two boards, port changes, player swapping, P2 single, double, and routine.

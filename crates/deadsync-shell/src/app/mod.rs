@@ -9561,6 +9561,7 @@ impl App {
             self.state.screens.credits_state.active_color_index =
                 self.state.screens.options_state.active_color_index;
         } else if target == CurrentScreen::ConfigurePads {
+            deadsync_reflex::refresh();
             screens::pad_config::set_fsr_enabled(
                 &mut self.state.screens.pad_config_state,
                 config::runtime::get().use_fsrs || deadsync_reflex::connected(),

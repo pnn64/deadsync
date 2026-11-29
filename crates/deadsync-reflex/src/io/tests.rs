@@ -26,11 +26,49 @@ fn fixture(input: impl Fn(PadEvent) + Send + Sync + 'static) -> (Arc<Device>, Ar
         lights: Mutex::new(([LightFrame::default(); 2], Instant::now())),
         stop: AtomicBool::new(false),
         save_failed: AtomicBool::new(false),
-        thread: Mutex::new(None),
+        worker: Mutex::default(),
+        has_devices: AtomicBool::new(true),
+        next_token: AtomicUsize::new(2),
         input: Arc::new(input),
         system: Arc::new(|_| {}),
     });
     (d, s)
+}
+
+#[test]
+fn empty_scan_leaves_worker_unstarted() {
+    let (_, service) = fixture(|_| {});
+    service.registry.lock().unwrap().devices.clear();
+    service.has_devices.store(false, Ordering::Release);
+
+    submit_scan(&service, None);
+
+    let worker = service.worker.lock().unwrap();
+    assert!(worker.thread.is_none());
+    assert!(worker.scan.is_none());
+    assert!(!worker.running);
+}
+
+#[test]
+fn worker_retires_when_scan_and_connections_are_empty() {
+    let (_, service) = fixture(|_| {});
+    service.registry.lock().unwrap().devices.clear();
+    service.has_devices.store(false, Ordering::Release);
+    service.worker.lock().unwrap().running = true;
+
+    let (tx, rx) = mpsc::channel();
+    let test_service = service.clone();
+    let worker = thread::spawn(move || {
+        run(test_service);
+        tx.send(()).unwrap();
+    });
+    let result = rx.recv_timeout(Duration::from_secs(1));
+    service.stop.store(true, Ordering::Release);
+    worker.thread().unpark();
+    worker.join().unwrap();
+
+    result.expect("an empty worker must retire without waiting for shutdown");
+    assert!(!service.worker.lock().unwrap().running);
 }
 fn report(left: [u16; 4]) -> [u8; 64] {
     let mut values = [1000u16; 16];
