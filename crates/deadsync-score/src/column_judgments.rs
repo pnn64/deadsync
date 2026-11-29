@@ -133,6 +133,36 @@ pub fn compute_column_judgments(
     let mut row_start = 0;
     while row_start < notes.len() {
         let row_index = notes[row_start].row_index;
+        if row_start + 1 == notes.len() || notes[row_start + 1].row_index != row_index {
+            // A one-note row selects that note's own judgment and early source.
+            // Apply it directly without repeating the row's eligibility checks.
+            // Only adjacent rows matter, matching the general reduction below.
+            let note = &notes[row_start];
+            let is_eligible = eligible[row_start];
+            row_start += 1;
+            if !is_eligible || !note_counts_for_column_judgments(note) {
+                continue;
+            }
+            let Some(col) = column_judgment_col(note, col_offset, cols) else {
+                continue;
+            };
+            let Some(row_judgment) = note.result.as_ref() else {
+                continue;
+            };
+            let slot = &mut out[col];
+            add_column_judgment(slot, row_judgment, show_fa_plus_window);
+            if row_judgment.grade == JudgeGrade::Miss
+                && !matches!(note.note_type, NoteType::Lift)
+                && row_judgment.miss_because_held
+            {
+                slot.held_miss = slot.held_miss.saturating_add(1);
+            }
+            if let Some(early) = note.early_result.as_ref() {
+                add_early_total(slot, row_judgment, false);
+                add_early_total(slot, early, true);
+            }
+            continue;
+        }
         let mut row_has_unjudged_note = false;
         let mut row_judgment = None;
         let mut row_early_judgment = None;
@@ -381,5 +411,140 @@ mod tests {
         assert_eq!(actual[0].early_total_w3, 1);
         assert_eq!(actual[0].early_total_w5, 1);
         assert_eq!(actual[0].early_total_w4, 0);
+    }
+
+    #[test]
+    fn mixed_rows_preserve_contiguous_groups_and_tied_early_source() {
+        let mut notes = [
+            tap_note(
+                0,
+                judgment(JudgeGrade::Fantastic, Some(TimingWindow::W0), -4.0),
+                None,
+            ),
+            tap_note(
+                0,
+                judgment(JudgeGrade::Excellent, Some(TimingWindow::W2), 12.0),
+                Some(judgment(JudgeGrade::Decent, Some(TimingWindow::W4), -80.0)),
+            ),
+            tap_note(
+                1,
+                judgment(JudgeGrade::Great, Some(TimingWindow::W3), 12.0),
+                Some(judgment(JudgeGrade::WayOff, Some(TimingWindow::W5), -96.0)),
+            ),
+            tap_note(
+                1,
+                judgment(JudgeGrade::Excellent, Some(TimingWindow::W2), -18.0),
+                None,
+            ),
+            tap_note(0, judgment(JudgeGrade::Miss, None, 0.0), None),
+            tap_note(
+                1,
+                judgment(JudgeGrade::Fantastic, Some(TimingWindow::W1), 8.0),
+                None,
+            ),
+        ];
+        // Equal row IDs separated by another group remain separate. Descending
+        // IDs and usize::MAX are valid because grouping uses only adjacency.
+        for (note, row) in notes.iter_mut().zip([usize::MAX, 10, 10, usize::MAX, 5, 5]) {
+            note.row_index = row;
+        }
+
+        let actual = compute_column_judgments(&notes, &[true; 6], 2, 0, true);
+
+        assert_eq!(
+            actual.as_slice(),
+            &[
+                ColumnJudgments {
+                    w0: 1,
+                    w3: 1,
+                    miss: 1,
+                    early_total_w3: 1,
+                    early_total_w5: 1,
+                    ..ColumnJudgments::default()
+                },
+                ColumnJudgments {
+                    w2: 1,
+                    w3: 1,
+                    miss: 1,
+                    early_w2: 1,
+                    early_total_w3: 1,
+                    early_total_w5: 1,
+                    ..ColumnJudgments::default()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn singleton_filters_offsets_and_held_misses_preserve_rescore_totals() {
+        let mut held_miss = judgment(JudgeGrade::Miss, None, 0.0);
+        held_miss.miss_because_held = true;
+        let ignored = judgment(JudgeGrade::Great, Some(TimingWindow::W3), -55.0);
+        let mut notes = [
+            tap_note(
+                4,
+                judgment(JudgeGrade::Fantastic, Some(TimingWindow::W1), -8.0),
+                Some(judgment(JudgeGrade::WayOff, Some(TimingWindow::W5), -120.0)),
+            ),
+            tap_note(5, held_miss, None),
+            tap_note(4, held_miss, None),
+            tap_note(
+                5,
+                judgment(JudgeGrade::Excellent, Some(TimingWindow::W2), -18.0),
+                Some(judgment(JudgeGrade::Decent, Some(TimingWindow::W4), -80.0)),
+            ),
+            tap_note(
+                4,
+                ignored,
+                Some(judgment(
+                    JudgeGrade::Fantastic,
+                    Some(TimingWindow::W0),
+                    -4.0,
+                )),
+            ),
+            tap_note(3, ignored, None),
+            tap_note(6, ignored, None),
+            tap_note(4, ignored, None),
+            tap_note(5, ignored, None),
+            tap_note(4, ignored, None),
+            tap_note(5, ignored, None),
+        ];
+        for (row, note) in notes.iter_mut().enumerate() {
+            note.row_index = row;
+        }
+        notes[1].note_type = NoteType::Lift;
+        notes[4].result = None;
+        notes[7].is_fake = true;
+        notes[8].can_be_judged = false;
+        notes[9].note_type = NoteType::Mine;
+        let mut eligible = [true; 11];
+        eligible[10] = false;
+
+        for (fa, early_w1) in [(false, 0), (true, 1)] {
+            let actual = compute_column_judgments(&notes, &eligible, 2, 4, fa);
+            assert_eq!(
+                actual.as_slice(),
+                &[
+                    ColumnJudgments {
+                        w1: 1,
+                        miss: 1,
+                        early_w1,
+                        early_total_w1: 1,
+                        early_total_w5: 1,
+                        held_miss: 1,
+                        ..ColumnJudgments::default()
+                    },
+                    ColumnJudgments {
+                        w2: 1,
+                        miss: 1,
+                        early_w2: 1,
+                        early_total_w2: 1,
+                        early_total_w4: 1,
+                        ..ColumnJudgments::default()
+                    },
+                ],
+                "fa={fa}"
+            );
+        }
     }
 }
