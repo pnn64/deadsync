@@ -2,6 +2,8 @@
 use super::*;
 use crate::lexer::{DirectScanner, DirectToken};
 
+mod tables;
+
 const MAX_DEPTH: u8 = 48;
 const MAX_LOCAL_NAMES: usize = 8;
 // Leave headroom below the Lua 5.1 logical register limit. The direct emitter
@@ -38,7 +40,8 @@ pub(crate) fn compile_direct(
                     .any(|&byte| matches!(byte, b'+' | b'-' | b'*' | b'/' | b'%' | b'^'))))
             || (source.len() < 128 && begins(b"return".as_slice()))
     };
-    if source.len() < 128 && !short_arithmetic {
+    let small_table = source.len() < 128 && !short_arithmetic;
+    if small_table && !source.contains(&b'{') {
         return Ok(None);
     }
     let mut scanner = DirectScanner::default();
@@ -51,7 +54,19 @@ pub(crate) fn compile_direct(
     if !matches!(
         token.kind,
         Kind::Local | Kind::Name | Kind::If | Kind::While | Kind::Repeat | Kind::Do | Kind::Eof
-    ) && !(short_arithmetic && token.kind == Kind::Return)
+    ) && !(token.kind == Kind::Return && (short_arithmetic || source.contains(&b'{')))
+    {
+        return Ok(None);
+    }
+    // The general compiler can share bytecode across large literal tables.
+    // Each numeric literal in those tables has its own field delimiter.
+    if token.kind == Kind::Return
+        && source.len() >= 2 * MIN_SHARED_TABLE_LITERALS
+        && source
+            .iter()
+            .filter(|&&byte| matches!(byte, b',' | b';' | b']' | b'}'))
+            .nth(MIN_SHARED_TABLE_LITERALS - 1)
+            .is_some()
     {
         return Ok(None);
     }
@@ -88,6 +103,8 @@ pub(crate) fn compile_direct(
         previous_line: 1,
         last_label: None,
         nil_run: None,
+        has_table: false,
+        needs_table: small_table,
     };
     let entry = match parser.compile(&mut spare.code) {
         Ok(entry) => Some(entry),
@@ -151,6 +168,8 @@ struct Frontend<'a> {
     previous_line: u32,
     last_label: Option<usize>,
     nil_run: Option<(usize, u8, u8)>,
+    has_table: bool,
+    needs_table: bool,
 }
 
 impl Frontend<'_> {
@@ -160,11 +179,16 @@ impl Frontend<'_> {
         if self.token.kind != Kind::Eof
             || function.max > MAX_DIRECT_REGISTERS
             || function.constants.len() > MAX_DIRECT_CONSTANTS
+            || (self.needs_table && !self.has_table)
         {
             return Err(self.unsupported());
         }
         self.compiler.line = self.previous_line;
-        self.compiler.function.debug_stack = self.debug_stack;
+        self.compiler.function.debug_stack = if self.has_table {
+            self.debug_stack.max(2)
+        } else {
+            self.debug_stack
+        };
         self.compiler.emit(Op::Return, 0, 0, 0)?;
         self.compiler.finish_with_buffers(Some(pool))
     }
@@ -508,16 +532,33 @@ impl Frontend<'_> {
         dst: u8,
         wanted: u32,
         depth: u8,
+        method: bool,
     ) -> Result<Value, Error> {
         let call_line = self.token.line;
-        if call_line != self.previous_line {
+        if self.token.kind == Kind::LParen && call_line != self.previous_line {
             return Err(self.unsupported());
         }
-        self.write_value(value, dst)?;
-        self.expect(Kind::LParen)?;
         let saved = self.compiler.function.next;
+        self.write_value(value, dst)?;
+        if method {
+            let receiver = self.alloc()?;
+            self.compiler.emit(Op::Move, receiver, u16::from(dst), 0)?;
+            let key = self.compiler.alloc(1)?;
+            self.compiler.load_string(key, name)?;
+            self.compiler.function.debug_hidden[usize::from(key) / 64] |= 1u64 << (key % 64);
+            self.compiler
+                .emit(Op::GetTable, dst, u16::from(receiver), u32::from(key))?;
+            self.compiler.reset(u16::from(key));
+        }
         let mut argc = 0;
-        if !self.take(Kind::RParen)? {
+        if self.token.kind == Kind::LBrace {
+            let arg = self.alloc()?;
+            self.table(arg, depth + 1)?;
+            argc = 1;
+        } else {
+            self.expect(Kind::LParen)?;
+        }
+        if argc == 0 && !self.take(Kind::RParen)? {
             loop {
                 let arg = self.alloc()?;
                 let value = self.expression(arg, 0, depth + 1)?;
@@ -545,10 +586,18 @@ impl Frontend<'_> {
         }
         let c = &mut self.compiler;
         c.line = call_line;
-        let (name, kind) = match value {
-            Value::Global(index) => (CallName::Constant(index), NameKind::Global),
-            Value::Local(_) => (CallName::Text(name.bytes(c.source)), NameKind::Local),
-            _ => unreachable!("direct call name"),
+        let (name, kind) = if method {
+            if argc != OPEN_ARGS {
+                argc += 1;
+            }
+            (CallName::Text(name.bytes(c.source)), NameKind::Method)
+        } else {
+            match value {
+                Value::Global(index) => (CallName::Constant(index), NameKind::Global),
+                Value::Local(_) => (CallName::Text(name.bytes(c.source)), NameKind::Local),
+                Value::Register(_) => (CallName::Text(name.bytes(c.source)), NameKind::Field),
+                _ => unreachable!("direct call name"),
+            }
         };
         c.record_call_site(name, kind, dst)?;
         let pc = c.emit(Op::Call, dst, argc, wanted)?;
@@ -556,19 +605,54 @@ impl Frontend<'_> {
         Ok(Value::Call(dst, pc))
     }
 
+    fn name_expression(
+        &mut self,
+        mut name: Lexeme,
+        dst: u8,
+        line: u32,
+        depth: u8,
+    ) -> Result<Expression, Error> {
+        let mut value = self.lookup(&name)?;
+        self.compiler.line = line;
+        while self.take(Kind::Dot)? {
+            self.needs_table = true;
+            let table = match value {
+                Value::Local(reg) => reg,
+                _ => {
+                    self.write_value(value, dst)?;
+                    dst
+                }
+            };
+            name = self.name()?;
+            let key = self.compiler.string_constant(&name)?;
+            self.compiler.line = self.previous_line;
+            self.compiler
+                .emit(Op::GetTable, dst, u16::from(table), RK + key)?;
+            value = Value::Register(dst);
+        }
+        if self.take(Kind::Colon)? {
+            self.needs_table = true;
+            let method = self.name()?;
+            return self
+                .call(&method, value, dst, 1, depth, true)
+                .map(Into::into);
+        }
+        if matches!(self.token.kind, Kind::LParen | Kind::LBrace) {
+            return self
+                .call(&name, value, dst, 1, depth, false)
+                .map(Into::into);
+        }
+        Ok(value.into())
+    }
+
     fn primary(&mut self, dst: u8, depth: u8) -> Result<Expression, Error> {
         let line = self.token.line;
         let value = match self.token.kind {
             Kind::Name => {
                 let name = self.name()?;
-                let value = self.lookup(&name)?;
-                self.compiler.line = line;
-                return if self.token.kind == Kind::LParen {
-                    self.call(&name, value, dst, 1, depth).map(Into::into)
-                } else {
-                    Ok(value.into())
-                };
+                return self.name_expression(name, dst, line, depth);
             }
+            Kind::LBrace => return self.table(dst, depth).map(Into::into),
             Kind::LParen => {
                 self.advance()?;
                 let mut expression = self.expression(dst, 0, depth + 1)?;
@@ -636,9 +720,11 @@ impl Frontend<'_> {
             Kind::Nil => self.compiler.constant(Constant::Nil)?,
             Kind::True => self.compiler.constant(Constant::Boolean(true))?,
             Kind::False => self.compiler.constant(Constant::Boolean(false))?,
-            Kind::Number if self.token.number() != 0.0 => self
-                .compiler
-                .constant(Constant::Number(self.token.number()))?,
+            Kind::Number => {
+                let number = self.token.number();
+                self.needs_table |= number == 0.0;
+                self.number_constant(number)?
+            }
             Kind::String => {
                 let text = self.scanner.take_text(self.token);
                 self.compiler.string_constant(&text)?
@@ -659,7 +745,17 @@ impl Frontend<'_> {
         if depth >= MAX_DEPTH {
             return Err(self.unsupported());
         }
-        let mut left = self.primary(dst, depth)?;
+        let left = self.primary(dst, depth)?;
+        self.expression_tail(left, dst, limit, depth)
+    }
+
+    fn expression_tail(
+        &mut self,
+        mut left: Expression,
+        dst: u8,
+        limit: u8,
+        depth: u8,
+    ) -> Result<Expression, Error> {
         while let Some((precedence, right_power, op)) = binary(self.token.kind) {
             if precedence <= limit {
                 break;
@@ -779,7 +875,8 @@ impl Frontend<'_> {
                     self.expect(Kind::End)?;
                     false
                 }
-                Kind::Return if self.short_arithmetic => {
+                Kind::Return => {
+                    self.needs_table |= !self.short_arithmetic;
                     self.fixed_return(depth)?;
                     true
                 }
@@ -817,6 +914,19 @@ impl Frontend<'_> {
         let stack = self.debug_stack;
         let base = self.alloc()?;
         let first = self.expression(base, 0, depth)?;
+        if self.has_table
+            && self.token.kind != Kind::Comma
+            && let Value::Call(_, pc) = first.value
+        {
+            let call = &mut self.compiler.function.code[pc];
+            call.op = Op::TailCall;
+            call.c = 0;
+            self.compiler.line = call.line;
+            let ret = self.compiler.emit(Op::Return, base, 0, OPEN)?;
+            self.compiler.function.code[ret].line = self.previous_line;
+            self.compiler.reset(saved);
+            return Ok(());
+        }
         if self.token.kind != Kind::Comma
             && let Value::Local(register) = first.value
         {
@@ -915,8 +1025,8 @@ impl Frontend<'_> {
                 };
                 self.compiler.emit(Op::SetGlobal, src, 0, index)?;
             }
-        } else if self.token.kind == Kind::LParen {
-            self.call(&name, target, temp, 0, depth)?;
+        } else if matches!(self.token.kind, Kind::LParen | Kind::LBrace) {
+            self.call(&name, target, temp, 0, depth, false)?;
         } else {
             return Err(self.unsupported());
         }
@@ -1106,6 +1216,69 @@ mod tests {
             };
             assert_eq!(dump(&direct), dump(&general), "{source:?}");
         }
+    }
+
+    #[test]
+    fn direct_constructors_match_the_general_compiler() {
+        let batch = format!("return {{{} f(),}}", "123,".repeat(53));
+        let inputs: &[&[u8]] = &[
+            b"return {}",
+            b"return {10, 20; 30}",
+            b"return {x = 'first', [2] = true, nested = {1, nil}, 4}",
+            b"local x = 2; return {[x] = x; x}",
+            b"local t = Def.Model {Mesh = 'body.obj'; Smooth = true}; return t",
+            b"local t = Def\n .Model { Mesh = 'body.obj' };\nreturn t",
+            b"local t = {f(), x = g(), h()}; return t",
+            b"return { f(), (g()), h(),\n}",
+            b"return {\n x = 17\n ,\n 31\n ;\n 43\n ,\n}",
+            b"local v = 1; return {[probe(v)] = value(v), copy = shape.depth}",
+            b"local t = {a = 0}; t = {t, 1}; return t",
+            b"report {version = {major = 0, minor = 1}}",
+            b"return Factory.Build {entry = Model:Read('body')} ",
+            b"return Factory.Build {\n entry = Model:Read('body'),\n}\n",
+            b"return factory:build{meta = {enabled = true}}",
+            b"local n = 2; return {[model:read(n)] = store:track(n, f())}",
+            b"return Def.Sprite{Texture=NOTESKIN:GetPath('_up','tap'); Frames=Sprite.LinearFrames(8,1);};",
+            batch.as_bytes(),
+        ];
+        let mut spare = Spare::default();
+        let mut failed = false;
+        for &source in inputs {
+            let name = b"=constructor";
+            let general = crate::compile_named(source, name).unwrap();
+            let Some(direct) = compile_direct(source, name, &mut spare).unwrap() else {
+                eprintln!("direct fallback for {:?}", String::from_utf8_lossy(source));
+                failed = true;
+                continue;
+            };
+            let dump = |program: &Program| {
+                crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
+            };
+            let fast = &direct.data.prototypes[0];
+            let full = &general.data.prototypes[0];
+            let hook_lines = |proto: &Prototype| -> Vec<_> {
+                (0..proto.code().len())
+                    .map(|pc| proto.hook_line(pc))
+                    .collect()
+            };
+            if dump(&direct) != dump(&general)
+                || fast.debug.stack != full.debug.stack
+                || hook_lines(fast) != hook_lines(full)
+            {
+                eprintln!(
+                    "{}\ndirect stack {} lines {:?}: {:?}\ngeneral stack {} lines {:?}: {:?}",
+                    String::from_utf8_lossy(source),
+                    fast.debug.stack,
+                    hook_lines(fast),
+                    fast.code(),
+                    full.debug.stack,
+                    hook_lines(full),
+                    full.code()
+                );
+                failed = true;
+            }
+        }
+        assert!(!failed);
     }
 
     #[test]

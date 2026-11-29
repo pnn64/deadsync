@@ -2,11 +2,11 @@
 use super::*;
 use crate::{
     bytecode::Constant,
+    compiler::MIN_SHARED_TABLE_LITERALS,
     lexer::{Kind, Scanner, Token, short_decimal_integer},
     parser::{Ast, Expr, Stmt},
 };
 
-const MIN_LITERALS: usize = 64;
 const MAX_LITERALS: usize = 1024;
 const MAX_TEMPLATES: usize = 4;
 const MAX_BYTES: usize = 1024 * 1024;
@@ -66,7 +66,9 @@ impl Template {
                 _ => return None,
             }
         }
-        if !(MIN_LITERALS..=MAX_LITERALS).contains(&count) || program.data.prototypes.len() != 1 {
+        if !(MIN_SHARED_TABLE_LITERALS..=MAX_LITERALS).contains(&count)
+            || program.data.prototypes.len() != 1
+        {
             return None;
         }
         let mut slots = fallible::with_capacity(count).ok()?;
@@ -184,7 +186,7 @@ impl Templates {
         program: &Program,
         ast: &Ast,
     ) {
-        if ast.exprs.len() < MIN_LITERALS
+        if ast.exprs.len() < MIN_SHARED_TABLE_LITERALS
             || crate::memory::compilation::active()
             || locale != crate::locale::revision()
         {
