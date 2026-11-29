@@ -96,15 +96,18 @@ fn stretched_worker_preserves_cuts_fades_channels_and_timing() {
             assert!(output.as_chunks::<2>().0.iter().all(|p| p[0] == p[1]));
             assert!((output[2_000] - 12_000).abs() <= 1);
             assert!(output.last().unwrap().abs() < 30);
-            assert_eq!(timing[0].music_start_sec, 0.0);
+            assert!(timing[0].music_start_sec.abs() < 1.0 / 48_000.0);
             for pair in timing.windows(2) {
                 let end =
                     pair[0].music_start_sec + pair[0].frames as f64 * pair[0].music_sec_per_frame;
                 assert!((end - pair[1].music_start_sec).abs() < 1e-10);
             }
+            // With constant PCM the correlation ties choose the first candidate.
+            // The first window plays at unity and subsequent full windows follow the rate.
+            assert!((timing[0].music_sec_per_frame * f64::from(hz) - 1.0).abs() < 1e-10);
             assert!(
-                timing.iter().all(
-                    |s| (s.music_sec_per_frame - f64::from(rate) / f64::from(hz)).abs() < 1e-12
+                timing.iter().any(
+                    |s| (s.music_sec_per_frame * f64::from(hz) - f64::from(rate)).abs() < 1e-6
                 )
             );
         }
@@ -164,7 +167,54 @@ fn stretched_worker_preserves_cuts_fades_channels_and_timing() {
     assert_eq!(timing[0].music_start_sec, -0.03);
     drop(wav);
 
+    mapped_click_after_seek();
     live_and_looped_playback();
+}
+
+fn mapped_click_after_seek() {
+    // The PCM encodes its source index; the click marks the beginning of
+    // SOLA's third window at 1.25x, after the seek's eight preroll frames.
+    const START: usize = 960;
+    const CLICK: usize = START - 8 + 3240;
+    let mut source: Vec<i16> = (0..14_000).map(|frame| 1000 + frame).collect();
+    source[CLICK] += 18_000;
+    let wav = Wav::new(&source, 48_000);
+    for output_hz in [48_000, 44_100] {
+        let (pcm, timing) = decode(
+            &wav,
+            Cut {
+                start_sec: START as f64 / 48_000.0,
+                length_sec: 0.14,
+                ..Cut::default()
+            },
+            1.25,
+            output_hz,
+        );
+        let frames = pcm.as_chunks::<2>().0;
+        assert_eq!(frames.len(), (0.14 * f64::from(output_hz)).round() as usize);
+        let mut map = deadlib_audio_core::PlaybackPosMap::default();
+        for span in timing {
+            map.insert(span);
+        }
+        let source_at = |i: usize| map.search(i as f64).unwrap().0 * 48_000.0;
+        let (peak, sample) = frames.iter().enumerate().max_by_key(|(_, s)| s[0]).unwrap();
+        assert!(sample[0] > 17_000);
+        assert!(
+            (source_at(peak) - CLICK as f64).abs() < 1.5,
+            "{output_hz} Hz, click mapped to {}",
+            source_at(peak)
+        );
+        for (i, sample) in frames.iter().enumerate().skip(256) {
+            let position = source_at(i);
+            if (position - CLICK as f64).abs() > 700.0 {
+                assert!(
+                    (f64::from(sample[0]) - 1000.0 - position).abs() < 1.4,
+                    "{output_hz} Hz, output {i}, PCM {}, mapped {position}",
+                    sample[0]
+                );
+            }
+        }
+    }
 }
 
 fn live_and_looped_playback() {
@@ -253,7 +303,7 @@ fn live_and_looped_playback() {
             assert!(
                 timing
                     .iter()
-                    .all(|s| (s.music_sec_per_frame - f64::from(rate) / 48_000.0).abs() < 1e-12)
+                    .all(|s| (s.music_sec_per_frame - 1.0 / 48_000.0).abs() < 1e-12)
             );
             let starts: Vec<_> = timing
                 .iter()

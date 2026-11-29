@@ -600,6 +600,7 @@ fn music_decoder_thread_loop(
     let mut stages = MusicStages::new(in_ch, in_hz, out_hz);
     let mut out_tmp = Vec::with_capacity(OUT_FRAMES_PER_CALL * out_ch);
     let mut pkt_buf = Vec::new();
+    let mut spans = Vec::new();
 
     let mut output_generation;
     'main_loop: loop {
@@ -688,30 +689,11 @@ fn music_decoder_thread_loop(
         };
 
         let mut frames_emitted_total: u64 = 0;
-        let mut next_music_output_sec =
+        let source_start_sec =
             music_output_start_sec(seek_ok, seek_start_frame, cut.start_sec, in_hz);
-
-        #[inline(always)]
-        fn cap_out_frames(
-            out_tmp: &mut Vec<i16>,
-            out_ch: usize,
-            frames_left_out: &mut Option<u64>,
-        ) -> bool {
-            if let Some(left) = frames_left_out {
-                let frames = out_tmp.len() / out_ch;
-                if *left == 0 {
-                    out_tmp.clear();
-                    return true;
-                }
-                if (frames as u64) > *left {
-                    out_tmp.truncate((*left as usize) * out_ch);
-                    *left = 0;
-                    return true;
-                }
-                *left -= frames as u64;
-            }
-            false
-        }
+        let mut stage_start_sec = source_start_sec;
+        let mut decoded_frames = 0u64;
+        let source_sec_per_frame = 1.0 / f64::from(in_hz);
 
         out_tmp.clear();
         pkt_buf.clear();
@@ -738,6 +720,9 @@ fn music_decoder_thread_loop(
                 slice = &pkt_buf[drop_samples..];
                 to_drop_in = 0;
             }
+            let packet_start_sec =
+                (decoded_frames as f64).mul_add(source_sec_per_frame, source_start_sec);
+            decoded_frames += (slice.len() / in_ch) as u64;
             if !eof {
                 // Load the generation before the settings it tags — see note above.
                 output_generation = generation.load(Ordering::Acquire);
@@ -752,7 +737,9 @@ fn music_decoder_thread_loop(
                 if (desired_rate - current_rate_f32).abs() > RATE_EPS || desired_pp != current_pp {
                     current_rate_f32 = desired_rate;
                     current_pp = desired_pp;
-                    stages.set_rate(current_rate_f32, current_pp)?;
+                    if stages.set_rate(current_rate_f32, current_pp)? {
+                        stage_start_sec = packet_start_sec;
+                    }
                 }
             }
             if stages.is_direct() {
@@ -760,6 +747,7 @@ fn music_decoder_thread_loop(
                     break;
                 }
                 let music_sec_per_frame = 1.0 / f64::from(out_hz.max(1));
+                let mut next_music_output_sec = packet_start_sec;
                 let mut direct = slice;
                 if preroll_out_frames > 0 {
                     let frames = direct.len() / in_ch;
@@ -790,7 +778,7 @@ fn music_decoder_thread_loop(
                     let frames = (direct.len() / in_ch) as u64;
                     if in_ch == out_ch && fade_spec.is_none() {
                         frames_emitted_total = frames_emitted_total.saturating_add(frames);
-                        next_music_output_sec = push_music_block(
+                        push_music_block(
                             writer,
                             direct,
                             out_ch,
@@ -813,7 +801,7 @@ fn music_decoder_thread_loop(
                             apply_fade_envelope(&mut out_tmp, out_ch, frames_emitted_total, fade);
                         }
                         frames_emitted_total = frames_emitted_total.saturating_add(frames);
-                        next_music_output_sec = push_music_block(
+                        push_music_block(
                             writer,
                             &out_tmp,
                             out_ch,
@@ -835,41 +823,42 @@ fn music_decoder_thread_loop(
             if !eof {
                 stages.push(slice);
             }
-            while let Some(music_sec_per_frame) = stages.pull(&mut out_tmp, out_ch)? {
-                let produced_frames = out_tmp.len() / out_ch;
-                if preroll_out_frames > 0 {
-                    let drop_frames = (preroll_out_frames as usize).min(produced_frames);
-                    let drop_samples = drop_frames * out_ch;
-                    if drop_samples > 0 {
-                        drop_front_samples(&mut out_tmp, drop_samples);
-                        preroll_out_frames = preroll_out_frames.saturating_sub(drop_frames as u64);
-                        next_music_output_sec = (drop_frames as f64)
-                            .mul_add(music_sec_per_frame, next_music_output_sec);
+            while frames_left_out != Some(0) && stages.pull(&mut out_tmp, out_ch, &mut spans)? {
+                let mut samples = out_tmp.as_mut_slice();
+                for span in &spans {
+                    let (block, rest) = samples.split_at_mut(span.frames * out_ch);
+                    samples = rest;
+                    let skip = preroll_out_frames.min(span.frames as u64) as usize;
+                    preroll_out_frames -= skip as u64;
+                    let mut frames = span.frames - skip;
+                    if let Some(left) = &mut frames_left_out {
+                        frames = (*left).min(frames as u64) as usize;
+                        *left -= frames as u64;
                     }
-                }
-                let finished = cap_out_frames(&mut out_tmp, out_ch, &mut frames_left_out);
-                if !out_tmp.is_empty() {
+                    if frames == 0 {
+                        continue;
+                    }
+                    let block = &mut block[skip * out_ch..(skip + frames) * out_ch];
                     if let Some(fade) = fade_spec {
-                        apply_fade_envelope(&mut out_tmp, out_ch, frames_emitted_total, fade);
+                        apply_fade_envelope(block, out_ch, frames_emitted_total, fade);
                     }
-                    frames_emitted_total =
-                        frames_emitted_total.saturating_add((out_tmp.len() / out_ch) as u64);
-                    next_music_output_sec = push_music_block(
+                    frames_emitted_total += frames as u64;
+                    let source_frame = span.frame_at(skip as f64);
+                    push_music_block(
                         writer,
-                        &out_tmp,
+                        block,
                         out_ch,
                         MusicBlockTiming {
                             generation: output_generation,
-                            music_start_sec: next_music_output_sec,
-                            music_sec_per_frame,
+                            music_start_sec: source_frame
+                                .mul_add(source_sec_per_frame, stage_start_sec),
+                            music_sec_per_frame: span.source_per_frame * source_sec_per_frame,
                         },
                         control,
                         &mut backpressure,
                     )?;
                 }
-                if finished {
-                    break;
-                }
+                debug_assert!(samples.is_empty());
             }
             if eof || matches!(frames_left_out, Some(0)) {
                 break;

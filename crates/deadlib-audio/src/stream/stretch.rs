@@ -9,7 +9,7 @@
 //!
 //! Architecture: the decoder pushes interleaved `i16` source frames in via
 //! [`SolaStretcher::push_interleaved_i16`]; the next stage pulls planar `f32`
-//! stretched frames out via [`SolaStretcher::pull`]. Source frames stay buffered
+//! stretched windows out via [`SolaStretcher::pull_window`]. Source frames stay buffered
 //! as native i16 until the SOLA algorithm has slid past them.
 //!
 //! Algorithm parameters match upstream:
@@ -155,6 +155,22 @@ fn append_fixed_channels<const CHANNELS: usize>(state: &mut [ChannelState], inpu
     }
 }
 
+/// Source position at the first output frame, and its advance per output
+/// frame. A crossfade has two source positions; the map follows their
+/// interpolation between those positions, averaged across the rendered channels.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SourceSpan {
+    pub frames: usize,
+    pub source_frame: f64,
+    pub source_per_frame: f64,
+}
+
+impl SourceSpan {
+    pub(super) fn frame_at(self, offset: f64) -> f64 {
+        offset.mul_add(self.source_per_frame, self.source_frame)
+    }
+}
+
 pub struct SolaStretcher {
     channels: usize,
     sample_rate: u32,
@@ -185,6 +201,8 @@ pub struct SolaStretcher {
     /// `data[data_start + logical]` and the invariant
     /// `data.len() == data_start + data_avail_frames` holds for every channel.
     data_start: usize,
+    /// Source index of logical frame zero, independent of buffer compaction.
+    source_origin: u64,
     uncorrelated_pos: usize,
     pos: usize,
 
@@ -228,6 +246,7 @@ impl SolaStretcher {
             max_last_correlated_pos: 0,
             data_avail_frames: 0,
             data_start: 0,
+            source_origin: 0,
             uncorrelated_pos: 0,
             pos: 0,
             speed_ratio: 1.0,
@@ -260,7 +279,7 @@ impl SolaStretcher {
     /// Current speed ratio that has been committed to the next block. SOLA
     /// reads `trailing_ratio * window` source frames per output window, so this
     /// is the ratio actually being applied to the output frames produced by the
-    /// next [`pull`].
+    /// next [`Self::pull_window`].
     #[allow(dead_code)]
     pub(super) const fn trailing_speed_ratio(&self) -> f32 {
         self.trailing_speed_ratio
@@ -283,6 +302,7 @@ impl SolaStretcher {
         self.trailing_speed_ratio = self.speed_ratio;
         self.data_avail_frames = 0;
         self.data_start = 0;
+        self.source_origin = 0;
         for ch in &mut self.state {
             ch.data.clear();
             ch.correlated_pos = 0;
@@ -297,7 +317,7 @@ impl SolaStretcher {
         self.finishing = false;
     }
 
-    /// Signal that no more source will be pushed. The next [`pull`] calls drain
+    /// Signal that no more source will be pushed. The next [`Self::pull_window`] calls drain
     /// the final partial window instead of stalling for a full search window,
     /// mirroring upstream's EOF branch in `RageSoundReader_SpeedChange::Step`.
     /// Cleared by [`reset`] before decoding another loop iteration.
@@ -348,32 +368,58 @@ impl SolaStretcher {
         self.data_avail_frames += frames;
     }
 
-    /// Pull up to `max_frames` stretched output frames into `output` (planar
-    /// f32 per channel). Frames are *appended* to each `output[c]` Vec.
-    /// Returns the number of frames actually appended; will be less than
-    /// `max_frames` if the internal buffer doesn't yet hold enough source
-    /// samples for SOLA to make progress.
+    #[cfg(test)]
     pub(super) fn pull(&mut self, output: &mut [Vec<f32>], max_frames: usize) -> usize {
+        let mut pulled = 0;
+        while let Some(span) = self.pull_window(output, max_frames - pulled, self.channels) {
+            pulled += span.frames;
+        }
+        pulled
+    }
+
+    /// Append at most one window so its source mapping travels with its PCM.
+    pub(super) fn pull_window(
+        &mut self,
+        output: &mut [Vec<f32>],
+        max_frames: usize,
+        output_channels: usize,
+    ) -> Option<SourceSpan> {
         debug_assert_eq!(output.len(), self.channels);
         if max_frames == 0 {
-            return 0;
+            return None;
         }
-        let mut remaining = max_frames;
-        loop {
-            let cursor_avail = self.cursor_avail();
-            if cursor_avail == 0 {
-                if !self.step() {
-                    return max_frames - remaining;
-                }
-                continue;
-            }
-            let n = cursor_avail.min(remaining);
-            self.emit(output, n);
-            remaining -= n;
-            if remaining == 0 {
-                return max_frames;
-            }
+        let available = self.cursor_avail();
+        let frames = if available > 0 {
+            available
+        } else if self.step() {
+            self.cursor_avail()
+        } else {
+            return None;
         }
+        .min(max_frames);
+        debug_assert!(frames > 0);
+
+        // write_resampler_output drops excess channels or repeats them cyclically.
+        // Count only the positions that contribute to the output mix.
+        let mut previous = 0usize;
+        let mut current = 0usize;
+        for ch in self.state.iter().cycle().take(output_channels) {
+            previous += ch.last_correlated_pos;
+            current += ch.correlated_pos;
+        }
+        let channels = output_channels as f64;
+        let source_per_frame =
+            1.0 + (current as f64 - previous as f64) / (channels * self.window_frames as f64);
+        let source_frame = (self.pos as f64).mul_add(
+            source_per_frame,
+            self.source_origin as f64 + previous as f64 / channels,
+        );
+        self.emit(output, frames);
+        Some(SourceSpan {
+            frames,
+            source_frame,
+            source_per_frame,
+        })
     }
 
     fn cursor_avail(&self) -> usize {
@@ -579,6 +625,7 @@ impl SolaStretcher {
         // EOF-flush path relies on the `data_start`-relative read still landing
         // on the same source frame. Advancing the cursor instead of draining
         // keeps every logical position valid without a memmove.
+        self.source_origin += frames as u64;
         self.data_start += frames;
         self.data_avail_frames -= frames;
         self.uncorrelated_pos -= frames;

@@ -20,10 +20,11 @@ fn warmed_music_tail_needs_no_allocator_work() {
         stages.set_rate(1.0, false).unwrap();
         stages.push(&samples(731, channels));
         let mut out = Vec::with_capacity(OUT_FRAMES_PER_CALL * channels);
-        while stages.pull(&mut out, channels).unwrap().is_some() {}
+        let mut spans = Vec::with_capacity(1);
+        while stages.pull(&mut out, channels, &mut spans).unwrap() {}
         allocations::assert_no_churn(|| {
             stages.finish();
-            while stages.pull(&mut out, channels).unwrap().is_some() {
+            while stages.pull(&mut out, channels, &mut spans).unwrap() {
                 black_box(&out);
             }
         });
