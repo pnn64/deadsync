@@ -7,7 +7,6 @@ use crate::{
 };
 use std::{boxed::Box, string::String, vec::Vec};
 
-
 /// Return the number of bytes required to encode a value.
 pub fn encoded_size<E: Encode, C: Config>(val: E, config: C) -> Result<usize, EncodeError> {
     let mut encoder = enc::EncoderImpl::<_, C>::new(SizeWriter::default(), config);
@@ -270,7 +269,7 @@ fn decode_varint_vec_into<T, D: Decoder>(
         ($ty:ty, $decode:path, $batch:literal, $single:expr) => {
             if crate::unty::type_equal::<T, $ty>() {
                 values.reserve(len);
-                // Only the measured u32/i32 paths batch small varints.
+                // Batch small varints for the measured integer widths.
                 // Stop at the first marker so mixed-width inputs pay for
                 // at most one unsuccessful probe.
                 while $batch && len - values.len() >= 8 {
@@ -336,23 +335,19 @@ fn decode_varint_vec_into<T, D: Decoder>(
         as u16);
     decode_as!(u32, crate::varint::varint_decode_u32, true, |byte| byte
         as u32);
-    decode_as!(u64, crate::varint::varint_decode_u64, false, |byte| byte
+    decode_as!(u64, crate::varint::varint_decode_u64, true, |byte| byte
         as u64);
     decode_as!(u128, crate::varint::varint_decode_u128, false, |byte| byte
         as u128);
-    decode_as!(
-        usize,
-        crate::varint::varint_decode_usize,
-        false,
-        |byte| byte as usize
-    );
+    decode_as!(usize, crate::varint::varint_decode_usize, true, |byte| byte
+        as usize);
     decode_as!(i16, crate::varint::varint_decode_i16, false, |byte: u8| {
         ((byte >> 1) as i16) ^ -((byte & 1) as i16)
     });
     decode_as!(i32, crate::varint::varint_decode_i32, true, |byte: u8| {
         ((byte >> 1) as i32) ^ -((byte & 1) as i32)
     });
-    decode_as!(i64, crate::varint::varint_decode_i64, false, |byte: u8| {
+    decode_as!(i64, crate::varint::varint_decode_i64, true, |byte: u8| {
         ((byte >> 1) as i64) ^ -((byte & 1) as i64)
     });
     decode_as!(
@@ -364,7 +359,7 @@ fn decode_varint_vec_into<T, D: Decoder>(
     decode_as!(
         isize,
         crate::varint::varint_decode_isize,
-        false,
+        true,
         |byte: u8| { ((byte >> 1) as isize) ^ -((byte & 1) as isize) }
     );
     None
