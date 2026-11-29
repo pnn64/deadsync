@@ -2056,8 +2056,9 @@ end
                 );
                 compose_scratch.recycle_frame(&mut without_feedback);
 
-                state.profiles_runtime.profiles[0]
-                    .set_scroll_option(profile_data::ScrollOption::Reverse);
+                state.update_profile(0, |profile| {
+                    profile.set_scroll_option(profile_data::ScrollOption::Reverse);
+                });
                 state.refresh_live_notefield_options(120.0);
                 add_sprite_core_feedback(&mut state, 0, 0, 42);
                 let reverse = assert_repeatable_frame(
@@ -2573,8 +2574,9 @@ end
                 &mut compose_scratch,
                 output_dir,
             )?;
-            state.profiles_runtime.profiles[0]
-                .set_scroll_option(profile_data::ScrollOption::Reverse);
+            state.update_profile(0, |profile| {
+                profile.set_scroll_option(profile_data::ScrollOption::Reverse);
+            });
             state.refresh_live_notefield_options(120.0);
             add_sprite_core_feedback(&mut state, 0, 0, 42);
             let (reverse_path, reverse) = capture_gpu_frame(
@@ -3290,8 +3292,9 @@ M000
                     &mut compose_scratch,
                 );
 
-                state.profiles_runtime.profiles[0]
-                    .set_scroll_option(profile_data::ScrollOption::Reverse);
+                state.update_profile(0, |profile| {
+                    profile.set_scroll_option(profile_data::ScrollOption::Reverse);
+                });
                 state.refresh_live_notefield_options(120.0);
                 let reverse = assert_repeatable_frame(
                     &mut state,
@@ -3437,7 +3440,9 @@ M000
                 let mut compose_scratch = compose::ComposeScratch::default();
                 let mut render_variant =
                     |scroll_option: profile_data::ScrollOption, reverse: [f32; 4]| {
-                        state.profiles_runtime.profiles[0].set_scroll_option(scroll_option);
+                        state.update_profile(0, |profile| {
+                            profile.set_scroll_option(scroll_option);
+                        });
                         state.refresh_live_notefield_options(120.0);
                         let scroll = deadsync_gameplay::effective_scroll_effects_for_player(
                             &state.gameplay,
@@ -3538,7 +3543,7 @@ M000
                     len_seconds: 10.0,
                     mods: "100% drunk,100% cover,80% mini,reverse".to_string(),
                 };
-                state.gameplay.mods.attacks.mask_windows[0] =
+                state.gameplay.attacks_mut().mask_windows[0] =
                     deadsync_gameplay::build_attack_mask_windows(std::slice::from_ref(&attack));
                 // Native attacks approach their targets over elapsed time.
                 refresh_active_attack_masks(&mut state.gameplay, 1.0);
@@ -8265,7 +8270,7 @@ return Def.ActorFrame {
                     [1.0, 0.65]
                 );
 
-                state.profiles_runtime.profiles[1].show_ex_score = true;
+                state.update_profile(1, |profile| profile.show_ex_score = true);
                 assert_eq!(
                     screen_gameplay::gameplay_score_leader_alphas(&state.gameplay),
                     [1.0, 1.0]
@@ -8735,11 +8740,11 @@ return Def.ActorFrame{}
                             ),
                             noteskin_assets,
                         );
-                        assert!(!state.mods.attacks.song_lua_ease_windows[0].is_empty());
+                        assert!(!state.attacks().song_lua_ease_windows[0].is_empty());
 
                         let mut times =
                             vec![0.0, state.clock.song_position.current_music_time_display];
-                        for window in &state.mods.attacks.song_lua_ease_windows[0] {
+                        for window in &state.attacks().song_lua_ease_windows[0] {
                             times.push(window.start_second);
                             times.push(f32::midpoint(window.start_second, window.end_second));
                             times.push(window.end_second);

@@ -351,23 +351,15 @@ impl SongLiveScene {
             rate.core = Some(game.music_rate());
         }
         runtime.refresh_gameplay_options(std::array::from_fn(|player| {
-            deadsync_gameplay::base_appearance_effects(&game.profiles_runtime.profiles[player])
+            deadsync_gameplay::base_appearance_effects(&game.profiles()[player])
         }))?;
         for player in 0..LUA_PLAYERS {
             game.mods.song_lua_fail_types[player] = runtime.gameplay_fail_type(player)?;
         }
         // Compare in place and copy only a player whose options changed.
         let mut changed = false;
-        for (published, options) in game
-            .mods
-            .song_lua_player_options
-            .iter_mut()
-            .zip(runtime.gameplay_options())
-        {
-            if published.as_ref() != Some(options) {
-                *published = Some(*options);
-                changed = true;
-            }
+        for (player, options) in runtime.gameplay_options().into_iter().enumerate() {
+            changed |= game.publish_song_lua_player_options(player, options);
         }
         drop(runtime);
         if changed {

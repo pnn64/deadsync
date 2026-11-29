@@ -6102,18 +6102,32 @@ impl GameplayAttackRuntimeState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NotefieldPlayerOptions {
+    pub accel: AccelEffects,
+    pub scroll: ScrollEffects,
+    pub perspective: PerspectiveEffects,
+    pub visual: VisualEffects,
+    pub appearance: AppearanceEffects,
+    pub visibility: VisibilityEffects,
+    pub mini_percent: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct GameplayModRuntimeState<OverlayActor, CapturedActor, StateDelta> {
     pub song_lua_compile_succeeded: bool,
     pub song_lua_visuals: SongLuaRuntimeVisuals<OverlayActor, CapturedActor, StateDelta>,
-    pub song_lua_player_transforms: SongLuaPlayerTransforms,
+    song_lua_player_transforms: SongLuaPlayerTransforms,
     pub song_lua_fail_types: [Option<crate::GameplayFailType>; MAX_PLAYERS],
     /// Current PlayerOptions already advanced by the retained Lua runtime.
-    pub song_lua_player_options: [Option<SongLuaPlayerOptions>; MAX_PLAYERS],
+    song_lua_player_options: [Option<SongLuaPlayerOptions>; MAX_PLAYERS],
     /// Independent native ModsGroup timers for the next diagnostic refresh.
     #[cfg(any(test, feature = "test-support"))]
     replay_player_option_clock_deltas: Option<[f32; MAX_PLAYERS]>,
-    pub attacks: GameplayAttackRuntimeState,
+    attacks: GameplayAttackRuntimeState,
+    /// Populated after an attack refresh confirms there are no pending
+    /// windows and the player's options have settled to their profile.
+    settled_notefield_options: [Option<NotefieldPlayerOptions>; MAX_PLAYERS],
     pub expand_seconds: [f32; MAX_PLAYERS],
 }
 

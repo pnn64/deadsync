@@ -11,8 +11,8 @@ use crate::{
 use deadsync_core::{input::MAX_COLS, song_time::song_time_ns_invalid};
 use deadsync_gameplay::{
     AccelEffects, AppearanceEffects, ChartNoteIndex, GameplayProfileData, GameplayRuntimeState,
-    PerspectiveEffects, ScrollEffects, SongLuaColumnOffsetWindowRuntime, SongLuaNoteHideWindows,
-    VisibilityEffects, VisualEffects,
+    NotefieldPlayerOptions, PerspectiveEffects, ScrollEffects, SongLuaColumnOffsetWindowRuntime,
+    SongLuaNoteHideWindows, VisibilityEffects, VisualEffects,
     draw_distance_after_targets, draw_distance_before_targets, song_lua_column_transforms,
     spacing_multiplier_for_percent,
 };
@@ -83,20 +83,20 @@ pub fn resolve_notefield_motion<P: GameplayProfileData, O, C, D>(
     apply_attacks: bool,
 ) -> (NotefieldGeometry, NotefieldVisualState) {
     let profile = &game.profiles()[player];
-    let visual_mask = profile.visual_mask_bits();
-    let mini_percent = if apply_attacks {
-        game.effective_mini_percent_for_player_with_base(player, profile.mini_percent())
+    let options = if apply_attacks {
+        game.notefield_player_options(player)
     } else {
-        profile.mini_percent()
-    };
-    let scroll = scroll_override.unwrap_or_else(|| {
-        let base = profile.scroll_effects();
-        if apply_attacks {
-            game.effective_scroll_effects_for_player_with_base(player, base)
-        } else {
-            base
+        NotefieldPlayerOptions {
+            accel: AccelEffects::from_mask_bits(profile.accel_mask_bits()),
+            scroll: scroll_override.unwrap_or_else(|| profile.scroll_effects()),
+            perspective: profile.perspective_effects(),
+            visual: profile.visual_effects(),
+            appearance: profile.appearance_effects(),
+            visibility: VisibilityEffects::default(),
+            mini_percent: profile.mini_percent(),
         }
-    });
+    };
+    let scroll = scroll_override.unwrap_or(options.scroll);
     let use_cached_scroll = apply_attacks && scroll_override.is_none();
     let cols_per_player = game.cols_per_player();
     let total_cols = game.num_cols();
@@ -131,7 +131,7 @@ pub fn resolve_notefield_motion<P: GameplayProfileData, O, C, D>(
             game.field_zoom_for_player(player)
         } else {
             profile
-                .effective_mini_value_with_visual_mask(visual_mask, mini_percent)
+                .effective_mini_value_with_visual_mask(profile.visual_mask_bits(), options.mini_percent)
                 .mul_add(-0.5, 1.0)
         },
         scroll_speed: if apply_attacks {
@@ -152,37 +152,14 @@ pub fn resolve_notefield_motion<P: GameplayProfileData, O, C, D>(
         elapsed_screen_s: game.total_elapsed_in_screen(),
         expand_seconds: game.mods.expand_seconds[player],
         current_display_beat: game.current_beat_display(),
-        accel: if apply_attacks {
-            game.effective_accel_effects_for_player_with_mask(player, profile.accel_mask_bits())
-        } else {
-            AccelEffects::from_mask_bits(profile.accel_mask_bits())
-        },
+        accel: options.accel,
         scroll,
-        perspective: if apply_attacks {
-            game.effective_perspective_effects_for_player_with_base(
-                player,
-                profile.perspective_effects(),
-            )
-        } else {
-            profile.perspective_effects()
-        },
-        visual: if apply_attacks {
-            game.effective_visual_effects_for_player_with_mask(player, visual_mask)
-        } else {
-            profile.visual_effects()
-        },
-        appearance: if apply_attacks {
-            game.effective_appearance_effects_for_player(player)
-        } else {
-            profile.appearance_effects()
-        },
+        perspective: options.perspective,
+        visual: options.visual,
+        appearance: options.appearance,
         dynamic_sudden: profile.dynamic_sudden(),
-        visibility: if apply_attacks {
-            game.effective_visibility_effects_for_player(player)
-        } else {
-            VisibilityEffects::default()
-        },
-        mini_percent,
+        visibility: options.visibility,
+        mini_percent: options.mini_percent,
         spacing_multiplier: if player < game.num_players() {
             spacing_multiplier_for_percent(profile.spacing_percent())
         } else {

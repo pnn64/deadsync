@@ -1478,7 +1478,7 @@ mod runtime_regression_tests {
     #[test]
     fn attack_flags_use_gameplay_wall_delta() {
         let mut state = regression_state();
-        state.mods.attacks.mask_windows[0].push(
+        state.attacks_mut().mask_windows[0].push(
             build_song_lua_constant_attack_mask_window(
                 0.0,
                 1000.0,
@@ -1504,8 +1504,8 @@ mod runtime_regression_tests {
     #[test]
     fn attack_flags_approach_from_profile_base() {
         let mut state = regression_state();
-        state.profiles_runtime.profiles[0].attack_mode = GameplayAttackMode::Off;
-        state.mods.attacks.mask_windows[0].push(
+        state.update_profile(0, |profile| profile.attack_mode = GameplayAttackMode::Off);
+        state.attacks_mut().mask_windows[0].push(
             build_song_lua_constant_attack_mask_window(0.0, 1000.0, "*0.5 no NoAttacks")
                 .expect("clear profile NoAttack gradually"),
         );
@@ -1516,7 +1516,7 @@ mod runtime_regression_tests {
     #[test]
     fn expand_phase_uses_gameplay_wall_delta() {
         let mut state = regression_state();
-        state.mods.attacks.mask_windows[0].push(
+        state.attacks_mut().mask_windows[0].push(
             build_song_lua_constant_attack_mask_window(0.0, 1000.0, "*9999 50% ExpandPeriod")
                 .expect("native period modifier"),
         );
@@ -1546,6 +1546,52 @@ mod runtime_regression_tests {
     }
 
     #[test]
+    fn expand_phase_retains_idle_history_when_an_attack_enables_it() {
+        let mut state = regression_state();
+        assert!(state.mods.settled_notefield_options[0].is_some());
+        state.run_pre_notes_phase(0, 0, 0, 0, 0.25, 1.0, 0, "unused");
+        assert_eq!(state.mods.expand_seconds[0], 0.25);
+
+        state.attacks_mut().mask_windows[0].push(
+            build_song_lua_constant_attack_mask_window(
+                0.0,
+                10.0,
+                "*9999 50% Expand,*9999 50% ExpandPeriod",
+            )
+            .expect("Expand attack"),
+        );
+        state.run_pre_notes_phase(0, 0, 0, 0, 0.125, 1.0, 0, "unused");
+        assert!(state.mods.settled_notefield_options[0].is_none());
+        assert_eq!(state.notefield_player_options(0).accel.expand, 0.5);
+        assert_eq!(state.notefield_player_options(0).accel.expand_period, 0.5);
+        assert_eq!(state.mods.expand_seconds[0], 0.375);
+    }
+
+    #[test]
+    fn expand_phase_fast_path_matches_native_remainder() {
+        for period in [-2.0, -1.0, -0.0, 0.0, 0.5, 1.0, f32::NAN] {
+            let wrap = std::f32::consts::TAU / (period + 1.0);
+            for seconds in [-0.0, 0.0, 0.125, wrap, f32::MAX, f32::INFINITY] {
+                for delta in [-1.0, -0.0, 0.0, 0.016, 12.0] {
+                    for (freeze, delay) in [(false, false), (true, false), (false, true), (true, true)] {
+                        let expected = if !freeze || !delay {
+                            (seconds + delta) % wrap
+                        } else {
+                            seconds
+                        };
+                        let actual = advance_expand_phase(seconds, delta, period, freeze, delay);
+                        assert!(
+                            expected.to_bits() == actual.to_bits()
+                                || (expected.is_nan() && actual.is_nan()),
+                            "seconds={seconds}, delta={delta}, period={period}: {expected:?} != {actual:?}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn regression_state_passes_hot_state_audit() {
         let state = regression_state();
         assert_valid_hot_state_for_tests(
@@ -1558,12 +1604,12 @@ mod runtime_regression_tests {
     #[test]
     fn live_notefield_refresh_updates_direction_and_motion_together() {
         let mut state = regression_state();
-        state.mods.attacks.scroll[0] = ScrollOverrides {
+        state.attacks_mut().scroll[0] = ScrollOverrides {
             reverse: Some(1.0),
             alternate: Some(1.0),
             ..ScrollOverrides::default()
         };
-        state.mods.attacks.mini_percent[0] = Some(50.0);
+        state.attacks_mut().mini_percent[0] = Some(50.0);
 
         state.refresh_live_notefield_options(180.0);
 
@@ -1584,7 +1630,7 @@ mod runtime_regression_tests {
         // Player::Update/PlayerNoteFieldPositioner use 1 - Mini / 2;
         // the +0.01 guard belongs only to ArrowEffects' reverse divisor.
         for (mini_percent, expected) in [(199.0, 0.005), (200.0, 0.0), (201.0, -0.005)] {
-            state.mods.attacks.mini_percent[0] = Some(mini_percent);
+            state.attacks_mut().mini_percent[0] = Some(mini_percent);
             state.refresh_live_notefield_options(180.0);
             let actual = state.field_zoom_for_player(0);
             assert!(
@@ -1612,6 +1658,35 @@ mod runtime_regression_tests {
         assert!(state.live_notefield_refresh_needed(bpm));
         state.refresh_live_notefield_options(bpm);
         assert!(state.live_notefield_refresh_needed(bpm + 1.0));
+    }
+
+    #[test]
+    fn settled_notefield_options_follow_profile_practice_and_lua_updates() {
+        let mut state = regression_state();
+        assert!(state.mods.settled_notefield_options[0].is_some());
+        assert_eq!(state.notefield_player_options(0).mini_percent, 0.0);
+
+        state.update_profile(0, |profile| profile.mini_percent = 50.0);
+        assert!(state.mods.settled_notefield_options[0].is_none());
+        assert_eq!(state.notefield_player_options(0).mini_percent, 50.0);
+        state.refresh_player_attacks(0, 0.0, 0.125);
+        assert!(state.mods.settled_notefield_options[0].is_some());
+
+        state.reset_practice_playback(0.0);
+        assert!(state.mods.settled_notefield_options[0].is_none());
+        state.refresh_seek_dependent_state();
+        assert!(state.mods.settled_notefield_options[0].is_some());
+        assert_eq!(state.notefield_player_options(0).mini_percent, 50.0);
+
+        let options = SongLuaPlayerOptions {
+            mini_percent: Some(25.0),
+            ..SongLuaPlayerOptions::default()
+        };
+        assert!(state.publish_song_lua_player_options(0, &options));
+        assert!(!state.publish_song_lua_player_options(0, &options));
+        state.refresh_player_attacks(0, 0.0, 0.125);
+        assert!(state.mods.settled_notefield_options[0].is_none());
+        assert_eq!(state.notefield_player_options(0).mini_percent, 25.0);
     }
 
     #[test]
@@ -2262,7 +2337,7 @@ mod runtime_regression_tests {
     fn fail_off_keeps_score() {
         let mut state = regression_state();
         state.setup.config.default_fail_type = GameplayFailType::Immediate;
-        state.mods.attacks.mask_windows[0] = vec![
+        state.attacks_mut().mask_windows[0] = vec![
             build_course_modifier_mask_window("failoff").expect("fail mode window")
         ];
         state.refresh_player_attacks(0, 0.0, 0.0);
@@ -2339,7 +2414,7 @@ mod runtime_regression_tests {
         state.refresh_player_attacks(0, 0.1, 0.1);
         assert!(state.players_runtime.players[0].is_failing);
         assert!(state.finish_gameplay_if_ready(false).is_none());
-        state.mods.attacks.mask_windows[0] = vec![
+        state.attacks_mut().mask_windows[0] = vec![
             build_course_modifier_mask_window("failimmediate").expect("fail mode window")
         ];
         state.refresh_player_attacks(0, 0.2, 0.1);
@@ -2356,7 +2431,7 @@ mod runtime_regression_tests {
     fn fail_modes_finish_song() {
         for (modifiers, should_fail) in [("failoff", false), ("failatend", true)] {
             let mut state = regression_state();
-            state.mods.attacks.mask_windows[0] = vec![
+            state.attacks_mut().mask_windows[0] = vec![
                 build_course_modifier_mask_window(modifiers).expect("fail mode window")
             ];
             state.refresh_player_attacks(0, 0.0, 0.0);
@@ -3115,7 +3190,7 @@ mod runtime_regression_tests {
         state.clock.song_position.current_music_time_ns = state.music_end_time_ns() + 1_000_000_000;
         assert!(state.finish_gameplay_if_ready(false).is_none(), "pause blocks screen completion");
         state.set_gameplay_paused(false);
-        state.mods.attacks.cleared_for_outro = true;
+        state.attacks_mut().cleared_for_outro = true;
         state.set_gameplay_paused(true);
         assert!(!state.control.paused, "native ignores pause requests during outro");
     }
@@ -3135,7 +3210,7 @@ mod runtime_regression_tests {
         masks.push(build_song_lua_constant_attack_mask_window(
             0.75, 3.0, "*1000 50 movey1",
         ).unwrap());
-        state.mods.attacks = GameplayAttackRuntimeState::new(
+        *state.attacks_mut() = GameplayAttackRuntimeState::new(
             [masks, Vec::new()], [Vec::new(), Vec::new()],
         );
 
@@ -3177,7 +3252,7 @@ mod runtime_regression_tests {
         assert_eq!(state.setup.num_players, 2);
         let music = state.chart_runtime.note_time_cache_ns[0] + 10_000_000;
         for runtime in [&mut state, &mut control] {
-            for appearance in &mut runtime.mods.attacks.current_appearance {
+            for appearance in &mut runtime.attacks_mut().current_appearance {
                 appearance.sudden_offset = -1.0;
             }
             runtime.progress.stage.autoplay_enabled = true;
@@ -3269,7 +3344,7 @@ mod runtime_regression_tests {
         let mut state = regression_state();
         state.set_player_option_clock_deltas([0.5, 0.25]);
         state.reset_practice_playback(0.0);
-        state.mods.attacks.current_appearance[0].sudden_offset = -1.0;
+        state.attacks_mut().current_appearance[0].sudden_offset = -1.0;
         refresh_active_attack_masks(&mut state, 0.125);
         assert_eq!(
             state.mods.attacks.appearance[0].sudden_offset, -0.875,
@@ -3278,7 +3353,7 @@ mod runtime_regression_tests {
 
         for player in 0..MAX_PLAYERS {
             for invalid in [-0.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-                state.mods.attacks.current_appearance[0].sudden_offset = -1.0;
+                state.attacks_mut().current_appearance[0].sudden_offset = -1.0;
                 state.set_player_option_clock_deltas([0.25, 0.5]);
                 let mut deltas = [0.25, 0.5];
                 deltas[player] = invalid;
@@ -6020,7 +6095,7 @@ mod runtime_regression_tests {
     #[test]
     fn chart_attack_sudden_offset_approaches_instead_of_snapping() {
         let mut state = regression_state();
-        state.mods.attacks.mask_windows[0] = build_attack_mask_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_attack_mask_windows_for_player(
             Some(
                 "TIME=0.000:LEN=3.000:MODS=*1000 sudden,*1000 -125% suddenoffset\
                  :TIME=0.083:LEN=3.000:MODS=*2.4 150% suddenoffset",
@@ -6053,7 +6128,7 @@ mod runtime_regression_tests {
     #[test]
     fn chart_attack_runtime_mods_stop_after_len() {
         let mut state = regression_state();
-        state.mods.attacks.mask_windows[0] = build_attack_mask_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_attack_mask_windows_for_player(
             Some("TIME=0.000:LEN=1.000:MODS=50% drunk"),
             GameplayAttackMode::On,
             0,
@@ -6071,7 +6146,7 @@ mod runtime_regression_tests {
     #[test]
     fn practice_restart_reactivates_chart_attacks_after_outro_clear() {
         let mut state = regression_state();
-        state.mods.attacks.mask_windows[0] = build_attack_mask_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_attack_mask_windows_for_player(
             Some("TIME=1.000:LEN=2.000:MODS=50% drunk"),
             GameplayAttackMode::On,
             0,
@@ -6114,7 +6189,7 @@ mod runtime_regression_tests {
         let (windows, unsupported) =
             build_song_lua_ease_windows_for_player(&eases, &timing, 0, 0.0, &[], |_| {});
         assert_eq!(unsupported, 0);
-        state.mods.attacks.song_lua_ease_windows[0] = windows;
+        state.attacks_mut().song_lua_ease_windows[0] = windows;
         state.clock.visible_timing.current_music_time[0] = 2.5;
 
         state.begin_outro_attack_clear();
@@ -6190,8 +6265,8 @@ mod runtime_regression_tests {
         assert!(song_lua_ease_window_value(stealth, 6.25).is_none());
         assert!(song_lua_ease_window_value(pulse_outer, 6.25).is_none());
 
-        state.mods.attacks.mask_windows[0] = constants;
-        state.mods.attacks.song_lua_ease_windows[0] = windows;
+        state.attacks_mut().mask_windows[0] = constants;
+        state.attacks_mut().song_lua_ease_windows[0] = windows;
         state.clock.visible_timing.current_music_time[0] = 5.99;
         refresh_active_attack_masks(&mut state, 0.0);
         let eased_stealth = state.effective_appearance_effects_for_player(0).stealth;
@@ -6227,7 +6302,7 @@ mod runtime_regression_tests {
     fn song_lua_constant_mods_persist_after_attack_window() {
         let mut state = regression_state();
         let timing = song_lua_test_timing();
-        state.mods.attacks.mask_windows[0] = build_song_lua_constant_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_song_lua_constant_windows_for_player(
             &[],
             &[song_lua_beat_mod(
                 0.0,
@@ -6251,7 +6326,7 @@ mod runtime_regression_tests {
     fn song_lua_constant_visual_scroll_and_mini_mods_approach() {
         let mut state = regression_state();
         let timing = song_lua_test_timing();
-        state.mods.attacks.mask_windows[0] = build_song_lua_constant_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_song_lua_constant_windows_for_player(
             &[],
             &[song_lua_beat_mod(
                 0.0,
@@ -6290,7 +6365,7 @@ mod runtime_regression_tests {
             ..TestProfile::default()
         }));
         let timing = song_lua_test_timing();
-        state.mods.attacks.mask_windows[0] = build_song_lua_constant_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_song_lua_constant_windows_for_player(
             &[],
             &[song_lua_beat_mod(
                 0.0,
@@ -6332,7 +6407,7 @@ mod runtime_regression_tests {
         let (windows, unsupported) =
             build_song_lua_ease_windows_for_player(&eases, &timing, 0, 0.0, &[], |_| {});
         assert_eq!(unsupported, 0);
-        state.mods.attacks.song_lua_ease_windows[0] = windows;
+        state.attacks_mut().song_lua_ease_windows[0] = windows;
 
         state.clock.visible_timing.current_music_time[0] = 2.0;
         refresh_active_attack_masks(&mut state, 0.0);
@@ -6347,7 +6422,7 @@ mod runtime_regression_tests {
             mini_percent: if player == 0 { 50.0 } else { 0.0 },
             ..TestProfile::default()
         }));
-        state.mods.attacks.mask_windows[0] = build_attack_mask_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_attack_mask_windows_for_player(
             Some("TIME=0.000:LEN=3.000:MODS=*1000 25% mini"),
             GameplayAttackMode::On,
             0,
@@ -6366,7 +6441,7 @@ mod runtime_regression_tests {
     fn song_lua_active_reset_overrides_ended_constant_mods() {
         let mut state = regression_state();
         let timing = song_lua_test_timing();
-        state.mods.attacks.mask_windows[0] = build_song_lua_constant_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_song_lua_constant_windows_for_player(
             &[],
             &[
                 song_lua_beat_mod(
@@ -6399,9 +6474,9 @@ mod runtime_regression_tests {
     #[test]
     fn outro_attack_clear_phases_out_song_lua_visual_mods() {
         let mut state = regression_state();
-        state.mods.attacks.visual[0].confusion_offset = Some(-12.56);
-        state.mods.attacks.visual[0].tipsy = Some(0.75);
-        state.mods.attacks.visibility[0].dark = Some(1.0);
+        state.attacks_mut().visual[0].confusion_offset = Some(-12.56);
+        state.attacks_mut().visual[0].tipsy = Some(0.75);
+        state.attacks_mut().visibility[0].dark = Some(1.0);
 
         state.begin_outro_attack_clear();
         refresh_active_attack_masks(&mut state, 0.5);

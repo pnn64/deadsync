@@ -1139,7 +1139,7 @@ pub struct GameplayRuntimeState<Profile, OverlayActor, CapturedActor, StateDelta
     pub players_runtime: GameplayPlayersRuntimeState,
     pub display: GameplayDisplayRuntimeState,
     pub progress: GameplayProgressRuntimeState,
-    pub profiles_runtime: GameplayProfilesRuntimeState<Profile>,
+    profiles_runtime: GameplayProfilesRuntimeState<Profile>,
     pub mods: GameplayModRuntimeState<OverlayActor, CapturedActor, StateDelta>,
     pub control: GameplayControlRuntimeState,
     pub pending_input: GameplayPendingInputState<GameplayInputEdge>,

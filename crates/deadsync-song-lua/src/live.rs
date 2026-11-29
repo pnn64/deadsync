@@ -223,8 +223,8 @@ impl SongLuaLiveFrame {
             steps_seconds: f64::from(game.boundary.steps_seconds),
             delta_seconds: f64::from(delta_seconds),
             uptime_seconds: None,
-            gameplay_outro: game.mods.attacks.cleared_for_outro,
-            chart_attacks: Some(game.mods.attacks.option_windows.clone()),
+            gameplay_outro: game.attacks().cleared_for_outro,
+            chart_attacks: Some(game.attacks().option_windows.clone()),
             routine: game.routine_shared_stage_itg_score_inputs().map(|score| {
                 SongLuaLivePlayer::from_player(
                     &game.players_runtime.routine.as_ref().unwrap().stats,

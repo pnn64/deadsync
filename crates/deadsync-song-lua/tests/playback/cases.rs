@@ -13805,7 +13805,7 @@ fn compositor_runs_without_a_theme_and_preserves_lua_across_hud_styles() {
             frame_rows: 6,
         })
         .into();
-    state.mods.attacks.mask_windows[0] = deadsync_gameplay::build_attack_mask_windows(&[
+    state.attacks_mut().mask_windows[0] = deadsync_gameplay::build_attack_mask_windows(&[
         deadsync_gameplay::ChartAttackWindow {
             start_second: 0.0,
             len_seconds: 10.0,

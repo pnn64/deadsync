@@ -1622,13 +1622,13 @@ end }
             state.gameplay.clock.song_position.current_music_time_ns = end;
             if failed {
                 assert!(state.gameplay.finish_gameplay_if_ready(false).is_none());
-                assert!(!state.gameplay.mods.attacks.cleared_for_outro);
+                assert!(!state.gameplay.attacks().cleared_for_outro);
                 state.gameplay.clock.song_position.current_music_time_ns = end + 999_999_999;
                 assert!(state.gameplay.finish_gameplay_if_ready(false).is_none());
                 state.gameplay.clock.song_position.current_music_time_ns = end + 1_000_000_000;
             }
             assert!(state.gameplay.finish_gameplay_if_ready(false).is_some());
-            assert!(state.gameplay.mods.attacks.cleared_for_outro);
+            assert!(state.gameplay.attacks().cleared_for_outro);
         }
     }
 
@@ -2654,7 +2654,7 @@ return Def.ActorFrame { OnCommand=function(self)
  end)
 end }
 "#, 0.0, "TIME=-10000:LEN=10000:MODS=*1000 1.8x");
-        assert_eq!(state.gameplay.mods.attacks.option_windows[0][0].start_second, 0.0);
+        assert_eq!(state.gameplay.attacks().option_windows[0][0].start_second, 0.0);
         update_judgment_control(&mut state, -250_000_000, 1_000_000_000);
         update_judgment_control(&mut state, 20_000_000, 1_020_000_000);
         let output = update_judgment_control(&mut state, 40_000_000, 1_040_000_000);
@@ -2690,12 +2690,12 @@ return Def.ActorFrame {
     end,
 }
 "#, 0.0, "TIME=2.802432:LEN=0.405405:MODS=Overhead, Onlyonecouples");
-        assert_eq!(state.gameplay.mods.attacks.option_windows[0].len(), 1);
-        assert!(state.gameplay.mods.attacks.option_windows[1].is_empty());
+        assert_eq!(state.gameplay.attacks().option_windows[0].len(), 1);
+        assert!(state.gameplay.attacks().option_windows[1].is_empty());
         update_judgment_control(&mut state, -250_000_000, 1_000_000_000);
         update_judgment_control(&mut state, 1_000_000_000, 2_000_000_000);
         update_judgment_control(&mut state, 2_000_000_000, 3_000_000_000);
-        assert!(!state.gameplay.mods.attacks.cleared_for_outro,
+        assert!(!state.gameplay.attacks().cleared_for_outro,
             "control ended before attack: last={}", state.gameplay.source.song.precise_last_second());
         let before = update_judgment_control(&mut state, 3_000_000_000, 4_000_000_000);
         assert!(!before.source_broadcasts.iter().any(|event| event.name == "AttackOptionsRebuilt"),
