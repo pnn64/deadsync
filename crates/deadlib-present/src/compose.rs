@@ -1385,17 +1385,20 @@ where
         &mut sprite_instances,
         &mut scratch.recycled_text_mesh_vertices,
     );
-    let sort_fallback = !builder
+    let needs_draw_order = !builder
         .items
         .windows(2)
         .all(|pair| pair[0].sort_key() <= pair[1].sort_key());
-    if sort_fallback {
+    if needs_draw_order {
         let sort_started = scratch.collect_frame_stats.then(Instant::now);
-        sort_composed_draw_items(&mut builder.items, scratch);
+        let used_prepared = scratch.draw_layer_order.apply(&mut builder.items);
+        if !used_prepared {
+            sort_composed_draw_items(&mut builder.items, scratch);
+        }
         if let Some(started) = sort_started {
             scratch.frame_stats.sort_us = elapsed_us_since(started);
+            scratch.frame_stats.sort_fallback = !used_prepared;
         }
-        scratch.frame_stats.sort_fallback = scratch.collect_frame_stats;
     }
     scratch.masks = masks;
     scratch.texture_cache = texture_cache;
@@ -1420,9 +1423,9 @@ where
     tmesh_geometries.clear();
     ops.clear();
     tmesh_geom_map.clear();
-    // Fallback sorting can fragment sprite runs. Count the gather plan while
+    // Reordering can fragment sprite runs. Count the gather plan while
     // finalizing so the hot path never rescans the completed operation list.
-    let gather_plan = if sort_fallback {
+    let gather_plan = if needs_draw_order {
         finish_frame::<true>(
             &mut builder,
             &mut mesh_vertices,
@@ -1441,7 +1444,7 @@ where
             &mut tmesh_geom_map,
         )
     };
-    if sort_fallback {
+    if needs_draw_order {
         let gather = if sprite_gather_is_profitable(gather_plan) {
             let mut sorted_sprite_instances = std::mem::take(&mut scratch.sorted_sprite_instances);
             gather_finalized_sprites(
@@ -1494,6 +1497,7 @@ pub struct ComposeScratch {
     tmesh_geom_map: HashMap<TMeshGeomKey, u32, rustc_hash::FxBuildHasher>,
     cameras: Vec<Matrix4>,
     masks: Vec<WorldRect>,
+    draw_layer_order: DrawLayerOrder,
     z_counts: Vec<usize>,
     z_perm: Vec<usize>,
     sparse_z_keys: Vec<usize>,
@@ -1541,6 +1545,7 @@ pub struct ComposeStorageStats {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ComposeFrameStats {
     pub sort_us: u32,
+    /// The general sorter was needed for this frame.
     pub sort_fallback: bool,
     pub sprite_gathered: u32,
     pub sprite_runs_before: u32,
@@ -1577,6 +1582,9 @@ impl ComposeScratch {
         lookup_floor: usize,
     ) {
         reserve_vec_headroom(&mut self.frame_builder.items, draw_floor);
+        let ordered_capacity = self.frame_builder.items.capacity().min(MAX_PREPARED_LAYER_ITEMS);
+        let ordered_items = &mut self.draw_layer_order.ordered_items;
+        ordered_items.reserve_exact(ordered_capacity.saturating_sub(ordered_items.len()));
         reserve_vec_headroom(&mut self.frame_builder.textured_meshes, textured_mesh_floor);
         reserve_vec_headroom(&mut self.sprite_instances, draw_floor);
         reserve_vec_headroom(&mut self.sorted_sprite_instances, sorted_sprite_floor);
@@ -1686,7 +1694,10 @@ impl ComposeScratch {
         });
         ComposeStorageStats {
             capacities: [
-                saturating_u32(self.frame_builder.items.capacity()),
+                saturating_u32(
+                    self.frame_builder.items.capacity()
+                        .saturating_add(self.draw_layer_order.ordered_items.capacity()),
+                ),
                 saturating_u32(self.frame_builder.meshes.capacity()),
                 saturating_u32(self.frame_builder.textured_meshes.capacity()),
                 saturating_u32(self.sprite_instances.capacity()),
@@ -2148,6 +2159,74 @@ fn append_mesh_vertices(
             },
         }
     }));
+}
+
+const MAX_PREPARED_LAYER_RUNS: usize = 128;
+const MAX_PREPARED_LAYER_ITEMS: usize = 4096;
+
+/// A pass usually emits the same sequence of layer runs even as draw counts
+/// vary. Keep their submission order and refresh only the live run boundaries.
+#[derive(Default)]
+struct DrawLayerOrder {
+    source_layers: Vec<i16>,
+    ordered_runs: Vec<usize>,
+    ordered_items: Vec<DrawItem>,
+}
+
+impl DrawLayerOrder {
+    fn apply(&mut self, items: &mut Vec<DrawItem>) -> bool {
+        if !(32..=MAX_PREPARED_LAYER_ITEMS).contains(&items.len()) {
+            return false;
+        }
+        let mut layers = [0i16; MAX_PREPARED_LAYER_RUNS];
+        let mut ends = [0usize; MAX_PREPARED_LAYER_RUNS + 1];
+        let mut count = 0;
+        for run in
+            items.chunk_by(|previous, next| previous.z == next.z && previous.order <= next.order)
+        {
+            let z = run[0].z;
+            // Consecutive runs of the same layer signal an order inversion.
+            if count == layers.len() || (count != 0 && layers[count - 1] == z) {
+                return false;
+            }
+            layers[count] = z;
+            ends[count + 1] = ends[count] + run.len();
+            count += 1;
+        }
+        if self.source_layers != layers[..count] {
+            self.source_layers.clear();
+            self.source_layers.extend_from_slice(&layers[..count]);
+            self.ordered_runs.clear();
+            self.ordered_runs.extend(0..count);
+            self.ordered_runs
+                .sort_unstable_by_key(|&run| (layers[run], run));
+            return false;
+        }
+
+        self.ordered_items.clear();
+        self.ordered_items.reserve(items.len());
+        for &run in &self.ordered_runs {
+            let slice = &items[ends[run]..ends[run + 1]];
+            // Separate runs of one layer can still interleave their order
+            // values, for example when an actor appends a shadow.
+            if self
+                .ordered_items
+                .last()
+                .is_some_and(|previous| previous.sort_key() > slice[0].sort_key())
+            {
+                return false;
+            }
+            self.ordered_items.extend_from_slice(slice);
+        }
+        // Preserve emitter headroom if a scene prewarmed a larger buffer.
+        if self.ordered_items.capacity() < items.capacity() {
+            items.copy_from_slice(&self.ordered_items);
+        } else {
+            std::mem::swap(items, &mut self.ordered_items);
+        }
+        self.ordered_items.clear();
+        true
+    }
 }
 
 // Discover, count, and validate the usual small layer set in one pass.
@@ -14879,6 +14958,52 @@ mod tests {
             &mut scratch,
         );
         assert_eq!(scratch.frame_stats(), super::ComposeFrameStats::default());
+    }
+
+    #[test]
+    fn prepared_draw_layers_preserve_order_with_changing_run_lengths() {
+        use super::DrawLayerOrder;
+
+        let frame = |lengths: [usize; 5]| {
+            [10, -10, 0, 10, -10]
+                .into_iter()
+                .zip(lengths)
+                .flat_map(|(z, len)| std::iter::repeat_n(z, len))
+                .enumerate()
+                .map(|(index, z)| DrawItem::synthetic(z, index as u32, index as u32))
+                .collect::<Vec<_>>()
+        };
+        let mut plan = DrawLayerOrder::default();
+        let mut cold = frame([8; 5]);
+        assert!(!plan.apply(&mut cold));
+        assert_eq!(cold, frame([8; 5]));
+
+        for lengths in [[8; 5], [23, 1, 15, 24, 6], [1, 20, 30, 40, 50]] {
+            let mut draws = frame(lengths);
+            draws.reserve(512);
+            let capacity = draws.capacity();
+            let mut expected = draws.clone();
+            sort_composed_draw_items(&mut expected, &mut ComposeScratch::default());
+            assert!(plan.apply(&mut draws));
+            assert_eq!(draws, expected);
+            assert!(draws.capacity() >= capacity);
+        }
+
+        let mut inverted = frame([8; 5]);
+        // The two runs of Z=10 are sorted individually, but their painter
+        // orders overlap. The plan must leave the input for the fallback.
+        inverted[24].order = 0;
+        let original = inverted.clone();
+        assert!(!plan.apply(&mut inverted));
+        assert_eq!(inverted, original);
+        inverted[24].order = 25;
+        inverted[25].order = 24;
+        let original = inverted.clone();
+        assert!(!plan.apply(&mut inverted));
+        assert_eq!(inverted, original);
+
+        let mut heavy = frame([super::MAX_PREPARED_LAYER_ITEMS; 5]);
+        assert!(!plan.apply(&mut heavy));
     }
 
     #[test]
