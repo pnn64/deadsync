@@ -146,6 +146,29 @@ pub(crate) struct LaneNoteTransformCache {
     dizzy_holds: bool,
 }
 
+impl LaneNoteTransformCache {
+    pub(crate) fn depth_is_static(&self) -> bool {
+        self.tan_bumpy[0] == 0.0
+            && self.drunk_z.amount == 0.0
+            && self.tan_drunk_z.amount == 0.0
+            && self.bumpy_amplitude == 0.0
+            && self.parabola_z == 0.0
+            && self.attenuate_z == 0.0
+            && self.beat_z == 0.0
+            && self.bounce_z == 0.0
+            && self.digital_z == 0.0
+            && self.tornado_z == 0.0
+            && self.sawtooth_z == 0.0
+            && self.square_z == 0.0
+            && self.zigzag_z == 0.0
+    }
+
+    pub(crate) fn static_zoom(&self) -> Option<f32> {
+        (!self.pulse_active && self.shrink_mult == 0.0 && self.shrink_linear == 0.0)
+            .then_some(self.tiny_zoom)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NoteAppearanceCache {
     identity: bool,
@@ -286,6 +309,78 @@ pub(crate) struct NoteXParams {
     pub double_style: bool,
 }
 
+impl NoteXParams {
+    pub(crate) fn from_visual(
+        visual: &VisualEffects,
+        screen_height: f32,
+        player_p2: bool,
+        double_style: bool,
+    ) -> Self {
+        Self {
+            screen_height,
+            tornado: visual.tornado,
+            tornado_period: visual.tornado_period,
+            tornado_offset: visual.tornado_offset,
+            bounce: visual.bounce,
+            sawtooth: visual.sawtooth,
+            sawtooth_period: visual.sawtooth_period,
+            bounce_period: visual.bounce_period,
+            bounce_offset: visual.bounce_offset,
+            drunk: visual.drunk,
+            drunk_offset: visual.drunk_offset,
+            drunk_speed: visual.drunk_speed,
+            drunk_period: visual.drunk_period,
+            cosecant: visual.cosecant,
+            bumpy_x: visual.bumpy_x,
+            bumpy_x_offset: visual.bumpy_x_offset,
+            bumpy_x_period: visual.bumpy_x_period,
+            tan_bumpy_x: visual.tan_bumpy_x,
+            tan_bumpy_x_offset: visual.tan_bumpy_x_offset,
+            tan_bumpy_x_period: visual.tan_bumpy_x_period,
+            tan_drunk: visual.tan_drunk,
+            tan_drunk_offset: visual.tan_drunk_offset,
+            tan_drunk_speed: visual.tan_drunk_speed,
+            tan_drunk_period: visual.tan_drunk_period,
+            flip: visual.flip,
+            invert: visual.invert,
+            beat: visual.beat,
+            beat_period: visual.beat_period,
+            parabola_x: visual.parabola_x,
+            attenuate_x: visual.attenuate_x,
+            square: visual.square,
+            digital: visual.digital,
+            zigzag: visual.zigzag,
+            zigzag_offset: visual.zigzag_offset,
+            zigzag_period: visual.zigzag_period,
+            square_offset: visual.square_offset,
+            digital_offset: visual.digital_offset,
+            digital_steps: visual.digital_steps,
+            square_period: visual.square_period,
+            digital_period: visual.digital_period,
+            xmode: visual.xmode,
+            player_p2,
+            double_style,
+        }
+    }
+
+    pub(crate) fn has_static_offsets(self) -> bool {
+        !((self.sawtooth.is_finite() && self.sawtooth != 0.0)
+            || signed_effect_active(self.tornado)
+            || (self.bounce.is_finite() && self.bounce != 0.0)
+            || self.bumpy_x != 0.0
+            || self.tan_bumpy_x != 0.0
+            || self.drunk != 0.0
+            || self.tan_drunk != 0.0
+            || (self.beat.is_finite() && self.beat != 0.0)
+            || (self.parabola_x.is_finite() && self.parabola_x != 0.0)
+            || (self.attenuate_x.is_finite() && self.attenuate_x != 0.0)
+            || (self.xmode.is_finite() && self.xmode != 0.0)
+            || (self.digital.is_finite() && self.digital != 0.0)
+            || (self.zigzag.is_finite() && self.zigzag != 0.0)
+            || (self.square.is_finite() && self.square != 0.0))
+    }
+}
+
 pub(crate) fn sm_scale(v: f32, in0: f32, in1: f32, out0: f32, out1: f32) -> f32 {
     let denom = in1 - in0;
     if denom.abs() < 1e-6 {
@@ -374,6 +469,15 @@ pub(crate) fn beat_factor(song_beat: f32, offset: f32, mult: f32) -> f32 {
         factor *= -1.0;
     }
     factor * 20.0
+}
+
+#[inline(always)]
+pub(crate) fn active_beat_factor(amount: f32, song_beat: f32, offset: f32, mult: f32) -> f32 {
+    if amount == 0.0 || !amount.is_finite() {
+        0.0
+    } else {
+        beat_factor(song_beat, offset, mult)
+    }
 }
 
 pub(crate) fn mod_divisor(value: f32) -> f32 {
@@ -801,7 +905,7 @@ fn confusion_rotation_deg(beat: f32, strength: f32, offset: f32) -> f32 {
         0.0
     };
     let spin = if beat.is_finite() && strength.is_finite() {
-        (beat * strength) % std::f32::consts::TAU
+        wrap_rotation_radians(beat * strength)
     } else {
         0.0
     };
@@ -977,7 +1081,12 @@ pub(crate) fn lane_note_transform_cache(
         attenuate_z: params.attenuate_z,
         col_x: params.col_x,
         beat_z: params.beat_z,
-        beat_z_factor: beat_factor(song_beat, params.beat_z_offset, params.beat_z_mult),
+        beat_z_factor: active_beat_factor(
+            params.beat_z,
+            song_beat,
+            params.beat_z_offset,
+            params.beat_z_mult,
+        ),
         beat_z_period: params.beat_z_period,
         bounce_z: params.bounce_z,
         bounce_z_offset: params.bounce_z_offset,
@@ -1062,7 +1171,7 @@ pub(crate) fn visual_arrow_effect_zoom_cached(
 pub(crate) fn visual_confusion_rotation_deg(song_beat: f32, params: VisualEffectParams) -> f32 {
     // ArrowEffects uses +offset and -beat*confusion in screen coordinates.
     // Flat draws rotate in Y-up world coordinates, so negate the native angle.
-    let spin = (song_beat * params.confusion) % std::f32::consts::TAU;
+    let spin = wrap_rotation_radians(song_beat * params.confusion);
     (spin - params.confusion_offset) * (180.0 / std::f32::consts::PI)
 }
 
@@ -1076,7 +1185,7 @@ pub(crate) fn visual_dizzy_rotation_deg(
 }
 
 #[inline(always)]
-fn wrap_dizzy_radians(radians: f32) -> f32 {
+fn wrap_rotation_radians(radians: f32) -> f32 {
     if radians > -std::f32::consts::TAU && radians < std::f32::consts::TAU {
         radians
     } else {
@@ -1093,7 +1202,7 @@ pub(crate) fn visual_note_rotation_z_cached(note_beat: f32, cache: LaneNoteTrans
         return rotation;
     }
     let radians = (note_beat - cache.song_beat) * cache.dizzy;
-    let wrapped = wrap_dizzy_radians(radians);
+    let wrapped = wrap_rotation_radians(radians);
     cache.rotation_base_z + wrapped * (-180.0 / std::f32::consts::PI)
 }
 
@@ -1805,21 +1914,7 @@ pub(crate) fn fill_static_note_x_offsets(
     tiny_scale: f32,
     out: &mut [f32],
 ) -> bool {
-    if (params.sawtooth.is_finite() && params.sawtooth != 0.0)
-        || signed_effect_active(params.tornado)
-        || (params.bounce.is_finite() && params.bounce != 0.0)
-        || params.bumpy_x != 0.0
-        || params.tan_bumpy_x != 0.0
-        || params.drunk != 0.0
-        || params.tan_drunk != 0.0
-        || (params.beat.is_finite() && params.beat != 0.0)
-        || (params.parabola_x.is_finite() && params.parabola_x != 0.0)
-        || (params.attenuate_x.is_finite() && params.attenuate_x != 0.0)
-        || (params.xmode.is_finite() && params.xmode != 0.0)
-        || (params.digital.is_finite() && params.digital != 0.0)
-        || (params.zigzag.is_finite() && params.zigzag != 0.0)
-        || (params.square.is_finite() && params.square != 0.0)
-    {
+    if !params.has_static_offsets() {
         return false;
     }
     let columns = num_cols.min(out.len());

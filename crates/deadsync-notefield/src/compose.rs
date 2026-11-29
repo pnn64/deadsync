@@ -1,12 +1,13 @@
 use crate::{
     ErrorBarModes, FieldLayout, FieldLayoutRequest, FieldPlacement, HudLayoutOffsets,
     HudLayoutParams, LayoutMiniIndicatorPosition, MeasureLineMode, NoteDepthFrameCache,
-    NotePartPhaseCache, NotefieldFramePlan, NotefieldFramePlanRequest, ProxyCaptureRequests,
-    ScrollTravel, ScrollTravelRequest, TornadoBounds, TornadoLaneCache, ViewOverride,
-    ZmodLayoutParams, beat_factor, compute_active_note_geometry, compute_tornado_lane_caches,
+    NotePartPhaseCache, NoteXParams, NotefieldFramePlan, NotefieldFramePlanRequest,
+    ProxyCaptureRequests, ScrollTravel, ScrollTravelRequest, TornadoBounds, TornadoLaneCache,
+    ViewOverride, ZmodLayoutParams, compute_active_note_geometry, compute_tornado_lane_caches,
     effective_mini_value, field_effect_height, field_layout, fill_lane_col_offsets,
-    fill_move_col_extras, note_depth_frame_cache, note_part_phase_cache, notefield_frame_plan,
-    scroll_travel, song_time_ns_to_seconds, tiny_spacing_scale,
+    fill_move_col_extras, fill_static_note_x_offsets, note_depth_frame_cache,
+    note_part_phase_cache, notefield_frame_plan, scroll_travel, song_time_ns_to_seconds,
+    tiny_spacing_scale,
 };
 use deadsync_core::{input::MAX_COLS, song_time::song_time_ns_invalid};
 use deadsync_gameplay::{
@@ -483,6 +484,9 @@ pub struct PreparedNotefieldNotes<'a, S> {
     pub(crate) tornado_z_bounds: [TornadoBounds; MAX_COLS],
     pub(crate) tornado_lane_caches: [TornadoLaneCache; MAX_COLS],
     pub(crate) move_x_offsets: [f32; MAX_COLS],
+    pub(crate) note_x_params: NoteXParams,
+    /// Offsets before Mini scaling, shared by notes, holds, and receptors.
+    pub(crate) static_note_x_offsets: Option<[f32; MAX_COLS]>,
     pub(crate) note_depth_frame_cache: NoteDepthFrameCache,
     pub(crate) tiny_spacing_scale: f32,
     pub(crate) part_phase_caches: [NotePartPhaseCache; NOTE_ANIM_PART_COUNT],
@@ -763,6 +767,16 @@ impl<S> PreparedNotefield<'_, S> {
 pub fn prepare_notefield<'a, S>(
     request: &'a NotefieldComposeRequest<'a, S>,
 ) -> Option<PreparedNotefield<'a, S>> {
+    prepare_notefield_cached(request, None)
+}
+
+pub(crate) fn prepare_notefield_cached<'a, S>(
+    request: &'a NotefieldComposeRequest<'a, S>,
+    cache: Option<&mut NotefieldLayoutCache>,
+) -> Option<PreparedNotefield<'a, S>> {
+    let (field_cache, column_cache) = cache.map_or((None, None), |cache| {
+        (Some(&mut cache.field), Some(&mut cache.columns))
+    });
     let frame_plan = notefield_frame_plan(NotefieldFramePlanRequest {
         placement: request.placement,
         num_players: request.geometry.num_players,
@@ -926,7 +940,13 @@ pub fn prepare_notefield<'a, S>(
             column_y_offsets[col] += receptor[1];
         }
     }
-    let mut field = prepare_field(request, frame_plan, field_zoom, column_y_offsets);
+    let mut field = prepare_field(
+        request,
+        frame_plan,
+        field_zoom,
+        column_y_offsets,
+        field_cache,
+    );
     // Player::Load positions NoteField at the midpoint of the two native
     // receptor metrics. Absolute spline coordinates retain that local origin.
     let spline_origin_y = f32::midpoint(field.receptor_y_normal, field.receptor_y_reverse);
@@ -973,6 +993,7 @@ pub fn prepare_notefield<'a, S>(
         draw_range,
         arrow_effect_time_s,
         tipsy_time_s,
+        column_cache,
     )?;
     Some(PreparedNotefield {
         frame_plan,
@@ -1023,10 +1044,10 @@ fn prepare_field<S>(
     frame_plan: NotefieldFramePlan,
     field_zoom: f32,
     column_y_offsets: [f32; MAX_COLS],
+    cache: Option<&mut Option<(FieldLayoutKey, FieldLayout)>>,
 ) -> FieldLayout {
     let num_cols = frame_plan.num_cols;
-    let column_reverse_percent = column_reverse_percents(request.visual.scroll, num_cols);
-    field_layout(FieldLayoutRequest {
+    let mut layout = FieldLayoutRequest {
         hud_style: request.hud_style,
         placement: request.placement,
         num_players: request.geometry.num_players,
@@ -1044,7 +1065,7 @@ fn prepare_field<S>(
         receptor_y_override: request.view.receptor_y,
         center_receptors_y: request.view.center_receptors_y,
         centered_scroll: request.visual.scroll.centered,
-        column_reverse_percent,
+        column_reverse_percent: [0.0; MAX_COLS],
         column_dirs: request.geometry.column_dirs,
         song_lua_column_y_offsets: column_y_offsets,
         judgment_offset_x: request.options.judgment_offset[0],
@@ -1061,7 +1082,228 @@ fn prepare_field<S>(
             error_bar_up: request.options.error_bar_up,
             error_bar_offset: request.hud_style.error_bar_offset_y,
         },
-    })
+    };
+    let scroll = request.visual.scroll;
+    if let Some(cache) = cache
+        && request.song_lua.column_offsets.is_empty()
+        && request.song_lua.column_splines.is_empty()
+    {
+        let key = FieldLayoutKey::new(&layout, scroll);
+        if let Some((previous, field)) = cache.as_ref()
+            && *previous == key
+        {
+            return *field;
+        }
+        layout.column_reverse_percent = column_reverse_percents(scroll, num_cols);
+        let field = field_layout(layout);
+        *cache = Some((key, field));
+        return field;
+    }
+    layout.column_reverse_percent = column_reverse_percents(scroll, num_cols);
+    field_layout(layout)
+}
+
+/// Fixed per-player storage. The keys describe resolved geometry, independent
+/// of the chart clock and of the address or lifetime of the selected noteskin.
+#[derive(Default)]
+pub(crate) struct NotefieldLayoutCache {
+    field: Option<(FieldLayoutKey, FieldLayout)>,
+    columns: Option<(NoteColumnsKey, NoteColumns)>,
+}
+
+#[derive(PartialEq)]
+struct FieldLayoutKey {
+    placement: FieldPlacement,
+    num_players: usize,
+    num_cols: usize,
+    flags: [bool; 7],
+    viewport: [u32; 3],
+    notefield_offset: [u32; 2],
+    zoom: u32,
+    receptor_y_override: Option<u32>,
+    scroll: [u32; 5],
+    column_dirs: [u32; MAX_COLS],
+    hud_positions: [u32; 12],
+    zmod: ZmodLayoutParams,
+    judgment_height: u32,
+}
+
+impl FieldLayoutKey {
+    fn new(layout: &FieldLayoutRequest, scroll: ScrollEffects) -> Self {
+        let style = &layout.hud_style;
+        let hud = &layout.hud_params;
+        let offsets = &layout.hud_offsets;
+        Self {
+            placement: layout.placement,
+            num_players: layout.num_players,
+            num_cols: layout.num_cols,
+            flags: [
+                layout.single_style,
+                layout.double_style,
+                layout.shared_sides,
+                layout.center_one_player,
+                layout.center_receptors_y,
+                hud.has_judgment_texture,
+                hud.error_bar_up,
+            ],
+            viewport: [
+                layout.screen_width,
+                layout.screen_center_x,
+                layout.screen_center_y,
+            ]
+            .map(f32::to_bits),
+            notefield_offset: [layout.notefield_offset_x, layout.notefield_offset_y]
+                .map(f32::to_bits),
+            zoom: layout.field_zoom.to_bits(),
+            receptor_y_override: layout.receptor_y_override.map(f32::to_bits),
+            scroll: [
+                scroll.reverse,
+                scroll.split,
+                scroll.alternate,
+                scroll.cross,
+                scroll.centered,
+            ]
+            .map(f32::to_bits),
+            column_dirs: layout.column_dirs.map(f32::to_bits),
+            hud_positions: [
+                style.judgment_normal_y,
+                style.judgment_reverse_y,
+                style.combo_normal_y,
+                style.combo_reverse_y,
+                style.combo_centered_y,
+                hud.error_bar_offset,
+                layout.judgment_offset_x,
+                layout.combo_offset_x,
+                layout.error_bar_offset_x,
+                offsets.judgment_extra_y,
+                offsets.combo_extra_y,
+                offsets.error_bar_extra_y,
+            ]
+            .map(f32::to_bits),
+            zmod: hud.zmod,
+            judgment_height: hud.zmod.judgment_height.to_bits(),
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct NoteColumnsKey {
+    num_cols: usize,
+    supplied_cols: usize,
+    skin_columns: [i32; MAX_COLS],
+    spacing_zoom_and_mods: [u32; 5],
+    move_x: [u32; MAX_COLS],
+    tornado_z_active: bool,
+}
+
+#[derive(Clone, Copy)]
+struct NoteColumns {
+    col_offsets: [f32; MAX_COLS],
+    unzoomed_col_offsets: [f32; MAX_COLS],
+    invert_distances: [f32; MAX_COLS],
+    tornado_bounds: [TornadoBounds; MAX_COLS],
+    tornado_z_bounds: [TornadoBounds; MAX_COLS],
+    tornado_lane_caches: [TornadoLaneCache; MAX_COLS],
+    move_x_offsets: [f32; MAX_COLS],
+    static_note_x_offsets: Option<[f32; MAX_COLS]>,
+    tiny_spacing_scale: f32,
+    measure_column_xs: [f32; MAX_COLS],
+}
+
+fn prepare_note_columns(
+    skin_columns: &[i32],
+    num_cols: usize,
+    field_zoom: f32,
+    spacing: f32,
+    visual: &VisualEffects,
+    params: NoteXParams,
+    cache: Option<&mut Option<(NoteColumnsKey, NoteColumns)>>,
+) -> NoteColumns {
+    let cache_key = cache.filter(|_| params.has_static_offsets()).map(|cache| {
+        let supplied_cols = skin_columns.len().min(MAX_COLS);
+        let mut columns = [0; MAX_COLS];
+        columns[..supplied_cols].copy_from_slice(&skin_columns[..supplied_cols]);
+        let key = NoteColumnsKey {
+            num_cols,
+            supplied_cols,
+            skin_columns: columns,
+            spacing_zoom_and_mods: [spacing, field_zoom, visual.flip, visual.invert, visual.tiny]
+                .map(f32::to_bits),
+            move_x: visual.move_x_cols.map(f32::to_bits),
+            tornado_z_active: visual.tornado_z != 0.0,
+        };
+        (cache, key)
+    });
+    if let Some((cache, key)) = &cache_key
+        && let Some((previous, value)) = cache.as_ref()
+        && previous == key
+    {
+        return *value;
+    }
+    let mut unzoomed_col_offsets = [0.0; MAX_COLS];
+    fill_lane_col_offsets(
+        &mut unzoomed_col_offsets,
+        Some(skin_columns),
+        num_cols,
+        spacing,
+        1.0,
+    );
+    let col_offsets = unzoomed_col_offsets.map(|offset| offset * field_zoom);
+    let mut invert_distances = [0.0; MAX_COLS];
+    let mut tornado_bounds = [TornadoBounds::default(); MAX_COLS];
+    compute_active_note_geometry(
+        visual,
+        &unzoomed_col_offsets[..num_cols],
+        &mut invert_distances[..num_cols],
+        &mut tornado_bounds[..num_cols],
+    );
+    let mut tornado_z_bounds = [TornadoBounds::default(); MAX_COLS];
+    if visual.tornado_z != 0.0 {
+        crate::transforms::compute_tornado_z_bounds(
+            &unzoomed_col_offsets[..num_cols],
+            &mut tornado_z_bounds[..num_cols],
+        );
+    }
+    let mut tornado_lane_caches = [TornadoLaneCache::default(); MAX_COLS];
+    compute_tornado_lane_caches(
+        &unzoomed_col_offsets[..num_cols],
+        &tornado_bounds[..num_cols],
+        visual.tornado,
+        &mut tornado_lane_caches[..num_cols],
+    );
+    let mut move_x_offsets = [0.0; MAX_COLS];
+    fill_move_col_extras(&visual.move_x_cols, &mut move_x_offsets[..num_cols]);
+    let tiny_spacing_scale = tiny_spacing_scale(visual.tiny);
+    let mut static_x = [0.0; MAX_COLS];
+    let static_note_x_offsets = fill_static_note_x_offsets(
+        num_cols,
+        &unzoomed_col_offsets[..num_cols],
+        &invert_distances[..num_cols],
+        &tornado_bounds[..num_cols],
+        &move_x_offsets[..num_cols],
+        params,
+        tiny_spacing_scale,
+        &mut static_x,
+    )
+    .then_some(static_x);
+    let value = NoteColumns {
+        col_offsets,
+        unzoomed_col_offsets,
+        invert_distances,
+        tornado_bounds,
+        tornado_z_bounds,
+        tornado_lane_caches,
+        move_x_offsets,
+        static_note_x_offsets,
+        tiny_spacing_scale,
+        measure_column_xs: std::array::from_fn(|i| {
+            skin_columns.get(i).copied().unwrap_or_default() as f32
+        }),
+    };
+    if let Some((cache, key)) = cache_key {
+        *cache = Some((key, value));
+    }
+    value
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1074,47 +1316,38 @@ fn prepare_notes<'a, S>(
     draw_range: NoteDrawRange,
     arrow_effect_time_s: f32,
     tipsy_time_s: f32,
+    cache: Option<&mut Option<(NoteColumnsKey, NoteColumns)>>,
 ) -> Option<Option<PreparedNotefieldNotes<'a, S>>> {
     let Some(base) = request.noteskin.base else {
         return Some(None);
     };
     let timing = request.chart.timing?;
     let num_cols = frame_plan.num_cols;
-    let mut unzoomed_col_offsets = [0.0; MAX_COLS];
-    fill_lane_col_offsets(
-        &mut unzoomed_col_offsets,
-        Some(base.column_xs.as_slice()),
-        num_cols,
-        request.visual.spacing_multiplier,
-        1.0,
-    );
-    let col_offsets = unzoomed_col_offsets.map(|offset| offset * field_zoom);
-    let mut invert_distances = [0.0; MAX_COLS];
-    let mut tornado_bounds = [TornadoBounds::default(); MAX_COLS];
-    compute_active_note_geometry(
+    let note_x_params = NoteXParams::from_visual(
         &request.visual.visual,
-        &unzoomed_col_offsets[..num_cols],
-        &mut invert_distances[..num_cols],
-        &mut tornado_bounds[..num_cols],
+        request.geometry.screen_height,
+        matches!(request.placement, FieldPlacement::P2),
+        request.geometry.double_style,
     );
-    let mut tornado_z_bounds = [TornadoBounds::default(); MAX_COLS];
-    if request.visual.visual.tornado_z != 0.0 {
-        crate::transforms::compute_tornado_z_bounds(
-            &unzoomed_col_offsets[..num_cols],
-            &mut tornado_z_bounds[..num_cols],
-        );
-    }
-    let mut tornado_lane_caches = [TornadoLaneCache::default(); MAX_COLS];
-    compute_tornado_lane_caches(
-        &unzoomed_col_offsets[..num_cols],
-        &tornado_bounds[..num_cols],
-        request.visual.visual.tornado,
-        &mut tornado_lane_caches[..num_cols],
-    );
-    let mut move_x_offsets = [0.0; MAX_COLS];
-    fill_move_col_extras(
-        &request.visual.visual.move_x_cols,
-        &mut move_x_offsets[..num_cols],
+    let NoteColumns {
+        col_offsets,
+        unzoomed_col_offsets,
+        invert_distances,
+        tornado_bounds,
+        tornado_z_bounds,
+        tornado_lane_caches,
+        move_x_offsets,
+        static_note_x_offsets,
+        tiny_spacing_scale,
+        measure_column_xs,
+    } = prepare_note_columns(
+        &base.column_xs,
+        num_cols,
+        field_zoom,
+        request.visual.spacing_multiplier,
+        &request.visual.visual,
+        note_x_params,
+        cache,
     );
     let note_depth_frame_cache = note_depth_frame_cache(
         request.visual.visual.bumpy_offset,
@@ -1122,7 +1355,6 @@ fn prepare_notes<'a, S>(
         arrow_effect_time_s,
         request.geometry.screen_height,
     );
-    let tiny_spacing_scale = tiny_spacing_scale(request.visual.visual.tiny);
     let mine = request.noteskin.mine.unwrap_or(base);
     let part_phase_caches = NoteAnimPart::ALL.map(|part| {
         note_part_phase_cache(
@@ -1174,20 +1406,20 @@ fn prepare_notes<'a, S>(
         lane_tipsy_speed: request.visual.visual.tipsy_speed,
         lane_move_y: &request.visual.visual.move_y_cols,
     });
-    let measure_column_xs =
-        std::array::from_fn(|i| base.column_xs.get(i).copied().unwrap_or_default() as f32);
     Some(Some(PreparedNotefieldNotes {
         base,
         mine,
         receptor: request.noteskin.receptor.unwrap_or(base),
         tap_explosion: request.noteskin.tap_explosion,
         target_arrow_px: ScrollSpeedSetting::ARROW_SPACING * field_zoom,
-        beat_factor: beat_factor(
+        beat_factor: crate::transforms::active_beat_factor(
+            request.visual.visual.beat,
             request.chart.visible_beat,
             request.visual.visual.beat_offset,
             request.visual.visual.beat_mult,
         ),
-        beat_y_factor: beat_factor(
+        beat_y_factor: crate::transforms::active_beat_factor(
+            request.visual.visual.beat_y,
             request.chart.visible_beat,
             request.visual.visual.beat_y_offset,
             request.visual.visual.beat_y_mult,
@@ -1199,6 +1431,8 @@ fn prepare_notes<'a, S>(
         tornado_z_bounds,
         tornado_lane_caches,
         move_x_offsets,
+        note_x_params,
+        static_note_x_offsets,
         note_depth_frame_cache,
         tiny_spacing_scale,
         part_phase_caches,

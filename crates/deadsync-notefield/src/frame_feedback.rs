@@ -1,7 +1,7 @@
 use crate::transforms::move_col_extra;
 use crate::explosions::{ExplosionComposeRequest, ExplosionRotation, compose_explosion_layers};
 use crate::{
-    ColumnFeedbackRequest, ModelMeshCache, NoteXParams, NotefieldComposeRequest, PreparedNotefield,
+    ColumnFeedbackRequest, ModelMeshCache, NotefieldComposeRequest, PreparedNotefield,
     ReceptorDrawRequest, ReceptorPress, compose_column_feedback, compose_receptor_draws,
     gameplay_visual_effect_params, receptor_row_center, visual_confusion_rotation_deg,
 };
@@ -376,66 +376,29 @@ pub(crate) fn compose_notefield_feedback<S, F>(
         lane_rotations_x[local_col] = rx;
         lane_rotations_y[local_col] = ry;
         lane_rotations[local_col] = confusion_rotation_deg;
-        let mut center = receptor_row_center(
-            0.0,
-            local_col,
-            receptor_y,
-            beat_factor,
-            prepared.arrow_effect_time_s,
-            &col_offsets[..num_cols],
-            &invert_distances[..num_cols],
-            &tornado_bounds[..num_cols],
-            &notes.tornado_lane_caches[..num_cols],
-            &notes.move_x_offsets[..num_cols],
-            lane_move_y_offsets[local_col],
-            NoteXParams {
-                screen_height: request.geometry.screen_height,
-                tornado: visual.tornado,
-                tornado_period: visual.tornado_period,
-                tornado_offset: visual.tornado_offset,
-                bounce: visual.bounce,
-                sawtooth: visual.sawtooth,
-                sawtooth_period: visual.sawtooth_period,
-                bounce_period: visual.bounce_period,
-                bounce_offset: visual.bounce_offset,
-                drunk: visual.drunk,
-                drunk_offset: visual.drunk_offset,
-                drunk_speed: visual.drunk_speed,
-                drunk_period: visual.drunk_period,
-                cosecant: visual.cosecant,
-                bumpy_x: visual.bumpy_x,
-                bumpy_x_offset: visual.bumpy_x_offset,
-                bumpy_x_period: visual.bumpy_x_period,
-                tan_bumpy_x: visual.tan_bumpy_x,
-                tan_bumpy_x_offset: visual.tan_bumpy_x_offset,
-                tan_bumpy_x_period: visual.tan_bumpy_x_period,
-                tan_drunk: visual.tan_drunk,
-                tan_drunk_offset: visual.tan_drunk_offset,
-                tan_drunk_speed: visual.tan_drunk_speed,
-                tan_drunk_period: visual.tan_drunk_period,
-                flip: visual.flip,
-                invert: visual.invert,
-                beat: visual.beat,
-                beat_period: visual.beat_period,
-                parabola_x: visual.parabola_x,
-                attenuate_x: visual.attenuate_x,
-                square: visual.square,
-                digital: visual.digital,
-                zigzag: visual.zigzag,
-                zigzag_offset: visual.zigzag_offset,
-                zigzag_period: visual.zigzag_period,
-                square_offset: visual.square_offset,
-                digital_offset: visual.digital_offset,
-                digital_steps: visual.digital_steps,
-                square_period: visual.square_period,
-                digital_period: visual.digital_period,
-                xmode: visual.xmode,
-                player_p2: matches!(request.placement, crate::FieldPlacement::P2),
-                double_style: request.geometry.double_style,
-            },
-            notes.tiny_spacing_scale,
-            lane_tipsy_offsets[local_col],
-        );
+        let mut center = if let Some(offsets) = &notes.static_note_x_offsets {
+            [
+                0.0 + offsets[local_col],
+                receptor_y + lane_move_y_offsets[local_col] + lane_tipsy_offsets[local_col],
+            ]
+        } else {
+            receptor_row_center(
+                0.0,
+                local_col,
+                receptor_y,
+                beat_factor,
+                prepared.arrow_effect_time_s,
+                &col_offsets[..num_cols],
+                &invert_distances[..num_cols],
+                &tornado_bounds[..num_cols],
+                &notes.tornado_lane_caches[..num_cols],
+                &notes.move_x_offsets[..num_cols],
+                lane_move_y_offsets[local_col],
+                notes.note_x_params,
+                notes.tiny_spacing_scale,
+                lane_tipsy_offsets[local_col],
+            )
+        };
         center[0] = field.playfield_center_x
             + center[0] * field_zoom
             + prepared.column_x_offsets[local_col];
@@ -1179,6 +1142,93 @@ mod tests {
             mini_indicator_zoom: 1.0,
             counter_left: false,
         }
+    }
+
+    #[test]
+    fn retained_lane_layout_matches_fresh_layout_across_input_changes() {
+        use crate::compose::{NotefieldLayoutCache, prepare_notefield_cached};
+        use deadsync_gameplay::{
+            SongLuaColumnOffsetWindowRuntime, SongLuaColumnTransformTarget, SongLuaEase,
+        };
+
+        let base = noteskin();
+        let mut replacement = noteskin();
+        // The supplied zero column differs from a missing column's fallback.
+        replacement.column_xs = vec![0];
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let offsets = [SongLuaColumnOffsetWindowRuntime {
+            target: SongLuaColumnTransformTarget::OffsetY,
+            column: 0,
+            start_second: 0.0,
+            end_second: 1.0,
+            sustain_end_second: 2.0,
+            from_y: 10.0,
+            to_y: 58.0,
+            easing: SongLuaEase::Linear,
+            opt1: None,
+            opt2: None,
+        }];
+        let mut request = request(&base, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        let mut cache = NotefieldLayoutCache::default();
+        let mut compare = |request: &NotefieldComposeRequest<'_, TestSlot>| {
+            let expected = prepare_notefield(request).unwrap();
+            for _ in 0..2 {
+                let actual = prepare_notefield_cached(request, Some(&mut cache)).unwrap();
+                assert_eq!(actual.field, expected.field);
+                let actual_notes = actual.notes.unwrap();
+                let expected_notes = expected.notes.as_ref().unwrap();
+                assert_eq!(actual_notes.col_offsets, expected_notes.col_offsets);
+                assert_eq!(
+                    actual_notes.measure_column_xs,
+                    expected_notes.measure_column_xs
+                );
+                assert_eq!(
+                    actual_notes
+                        .static_note_x_offsets
+                        .map(|offsets| offsets.map(f32::to_bits)),
+                    expected_notes
+                        .static_note_x_offsets
+                        .map(|offsets| offsets.map(f32::to_bits)),
+                );
+            }
+            expected.field
+        };
+
+        let normal = compare(&request);
+        request.visual.scroll.reverse = 1.0;
+        request.geometry.column_dirs.fill(-1.0);
+        assert_ne!(
+            compare(&request).column_receptor_ys,
+            normal.column_receptor_ys
+        );
+        request.view.field_zoom = Some(0.0075);
+        request.geometry.screen_width = 854.0;
+        request.geometry.screen_center_x = 427.0;
+        request.geometry.screen_center_y = 300.0;
+        request.options.combo_offset = [3.0, 11.0];
+        compare(&request);
+
+        request.view.field_zoom = Some(0.75);
+        request.noteskin.base = Some(&replacement);
+        request.visual.spacing_multiplier = 1.25;
+        request.visual.visual.flip = 0.5;
+        request.visual.visual.invert = 1.0;
+        request.visual.visual.tiny = 0.25;
+        request.visual.visual.move_x_cols[0] = 0.3;
+        let static_layout = compare(&request);
+        request.visual.visual.drunk = 0.5;
+        compare(&request);
+        request.visual.visual.drunk = 0.0;
+        request.song_lua.column_offsets = &offsets;
+        let moving = compare(&request);
+        request.chart.visible_music_time_ns = 750_000_000;
+        assert_ne!(
+            compare(&request).column_receptor_ys,
+            moving.column_receptor_ys
+        );
+        request.song_lua.column_offsets = &[];
+        assert_eq!(compare(&request), static_layout);
     }
 
     fn request<'a>(
