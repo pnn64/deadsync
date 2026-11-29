@@ -4,8 +4,8 @@ Maintained source for verifying user-facing DeadSync behavior in the real window
 
 ## Baseline preconditions
 
-- `ds setup` done; fresh run: `RUN=$($DS launch)` (a new portable run dir, never reuse another session's).
-- `ds doctor $RUN` is OK: Metal, 1 song (`Goin' Under`, pack `Verify`), agent socket answers. (Frontmost and `tp ping` are informational: only `--hid` needs them.)
+- `ds setup` done; fresh run: `RUN=$($DS launch)` (a new portable run dir; never drive an instance this run did not start).
+- `ds doctor $RUN` is OK: renderer ok, 1 song (`Goin' Under`, pack `Verify`), agent socket answers. (The window need not be frontmost: keys use the socket.)
 - Start state: `ds screen $RUN` = `ScreenTitleMenu` (`ds launch` waits for it). Idle 30 s on the title and it bounces through ScreenInit and back (attract timeout): `ds wait-screen $RUN ScreenTitleMenu` first.
 - Logs: `<run>/deadsync.log`; after `ds clean`, `.verify/evidence/<id>/deadsync.log`.
 - Never drive an instance not started by this run.

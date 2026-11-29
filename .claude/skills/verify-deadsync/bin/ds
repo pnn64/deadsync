@@ -1,24 +1,30 @@
 #!/usr/bin/env bash
-# ds - drive and verify DeadSync on beast. See ../SKILL.md. Bash, not zsh.
+# ds - launch, drive and capture a real DeadSync window for verification. See ../SKILL.md.
+# Bash (not zsh). macOS is proven; Linux is best-effort (UNVERIFIED); Windows is unsupported.
 set -euo pipefail
 
 # repo root from this script's own path (bin -> skill -> skills -> .claude -> repo), not from the cwd
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd -P)"
-V="$ROOT/.verify"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+ROOT="$(cd "$SELF_DIR/../../../.." && pwd -P)"
+V="$ROOT/.verify"                 # scratch, kept out of git (see SKILL.md)
 RUNS="$V/runs"
 EVID="$V/evidence"
-BIN_SRC="$ROOT/target/local/deadsync"
 FIXTURE="$V/fixture-songs"
-VULKAN_LIB="$V/vulkan/lib"
-RUST_TC="1.100"
-LAUNCH_CAP="${DS_LAUNCH_CAP:-90}"   # seconds to wait for first screen
+FALLBACK_VULKAN="$V/vulkan"       # only used by `ds setup --vendor-deps`
+OS="$(uname -s)"
+LAUNCH_CAP="${DS_LAUNCH_CAP:-90}"
 WAIT_DEFAULT=30
 
 die() { echo "ds: $*" >&2; exit 1; }
 say() { echo "ds: $*" >&2; }
 
+case "$OS" in
+  Darwin|Linux) ;;
+  *) die "unsupported platform $OS (ds supports macOS and, unverified, Linux; not Windows)" ;;
+esac
+
 # ---------------------------------------------------------------- run helpers
-run_dir() { # RUN -> absolute dir (accepts id or path)
+run_dir() { # RUN -> absolute dir (accepts id or path; empty = newest run)
   local r="${1:-}"
   [ -n "$r" ] || r="$(ls -1t "$RUNS" 2>/dev/null | head -1)"
   [ -n "$r" ] || die "no RUN given and no runs exist"
@@ -26,30 +32,104 @@ run_dir() { # RUN -> absolute dir (accepts id or path)
 }
 run_pid() { cat "$1/pid" 2>/dev/null || true; }
 pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
-pid_is_ours() { # pid's executable is the run dir's binary
-  # (ps is blocked in the agent sandbox; lsof works)
-  lsof -p "$1" -a -d txt -Fn 2>/dev/null | grep -qx "n$2/deadsync"
+pid_is_ours() { plat_proc_is_ours "$@"; }
+current_screen() { tr -d '\n' <"$1/save/current_screen.txt" 2>/dev/null || true; }
+occluded() { # RUNDIR: last logged occlusion state is true (needs LogLevel=Debug)
+  [ "$(grep -ah "Window occlusion changed" "$1/deadsync.log" 2>/dev/null | tail -1 | sed -n 's/.*occluded=\([a-z]*\).*/\1/p')" = "true" ]
 }
-current_screen() { cat "$1/save/current_screen.txt" 2>/dev/null | tr -d '\n' || true; }
-front_pid() {
-  local asn out
-  asn="$(lsappinfo front 2>/dev/null || true)"
-  [ -n "$asn" ] || return 0
-  out="$(lsappinfo info -only pid "$asn" 2>/dev/null || true)"
-  echo "$out" | sed -n 's/.*pid"\{0,1\} *= *\([0-9][0-9]*\).*/\1/p' | head -1
+sedi() { sed -i.dsbak "$@" && rm -f -- "${@: -1}.dsbak"; } # portable in-place edit; file is the last arg
+
+# ---------------------------------------------------------------- platform functions
+# Every OS-specific step lives in a plat_* function. See ../platforms.md for the per-OS table.
+# macOS: proven. Linux: UNVERIFIED. Windows: unsupported.
+
+plat_proc_is_ours() { # PID RUNDIR: the pid's executable is this run's binary
+  if [ "$OS" = Linux ]; then
+    [ "$(readlink "/proc/$1/exe" 2>/dev/null || true)" = "$2/deadsync" ]
+  else
+    lsof -p "$1" -a -d txt -Fn 2>/dev/null | grep -qx "n$2/deadsync"
+  fi
 }
-front_name() {
-  local asn; asn="$(lsappinfo front 2>/dev/null || true)"
-  [ -n "$asn" ] && lsappinfo info -only name "$asn" 2>/dev/null | sed -n 's/^"\([^"]*\)".*/\1/p' | head -1
+
+plat_lib_dirs() { # directories the linker/loader would search for the Vulkan loader (one per line)
+  [ -d "$FALLBACK_VULKAN/lib" ] && echo "$FALLBACK_VULKAN/lib"
+  [ -n "${LIBRARY_PATH:-}" ] && echo "$LIBRARY_PATH" | tr ':' '\n'
+  # link-search paths the repo itself configures
+  sed -n 's/.*"native=\([^"]*\)".*/\1/p' "$ROOT/.cargo/config.toml" 2>/dev/null
+  command -v pkg-config >/dev/null && pkg-config --variable=libdir vulkan 2>/dev/null || true
+  echo /usr/local/lib
 }
-is_frontmost() { # RUNDIR
-  local p; p="$(run_pid "$1")"
-  [ -n "$p" ] && [ "$(front_pid)" = "$p" ]
+plat_vulkan_lib() { # macOS: full path of libvulkan.1.dylib, or empty
+  local d
+  while IFS= read -r d; do [ -n "$d" ] && [ -e "$d/libvulkan.1.dylib" ] && { echo "$d/libvulkan.1.dylib"; return; }; done < <(plat_lib_dirs)
+}
+
+plat_missing_build_deps() { # prints one line per missing prerequisite
+  command -v cmake >/dev/null || echo "cmake (not on PATH)"
+  if [ "$OS" = Darwin ]; then
+    [ -n "$(plat_vulkan_lib)" ] || echo "a Vulkan loader the linker can find (libvulkan.1.dylib)"
+  else
+    pkg-config --exists vulkan 2>/dev/null || echo "a Vulkan loader (pkg-config does not know 'vulkan')"
+  fi
+}
+
+plat_prepare_run_dir() { # RUNDIR: make the copied binary self-contained
+  local d="$1"
+  if [ "$OS" = Darwin ]; then
+    local lib; lib="$(plat_vulkan_lib)"
+    if [ -n "$lib" ]; then
+      cp -L "$lib" "$d/libvulkan.1.dylib"
+      install_name_tool -add_rpath @executable_path "$d/deadsync" 2>/dev/null || true
+    fi
+    codesign -s - -f "$d/deadsync" >/dev/null 2>&1 || true
+  fi
+}
+
+plat_build_env() { # exported before cargo build
+  if [ "$OS" = Darwin ]; then
+    local lib; lib="$(plat_vulkan_lib)"
+    [ -n "$lib" ] && export LIBRARY_PATH="$(dirname "$lib")${LIBRARY_PATH:+:$LIBRARY_PATH}"
+  fi
+  [ -x "$V/venv/bin/cmake" ] && export PATH="$V/venv/bin:$PATH"
+  return 0
+}
+
+plat_ini_overrides() { # RUNDIR: extra deadsync.ini settings for this OS
+  [ "$OS" = Darwin ] && set_ini "$1/deadsync.ini" VideoRenderer Metal
+  return 0
+}
+plat_expected_renderer() { [ "$OS" = Darwin ] && echo Metal || true; }
+
+plat_window_id() { # PID -> window id on stdout (empty/failure if none)
+  if [ "$OS" = Darwin ]; then
+    local t="$V/tools/winid"
+    [ -x "$t" ] || { mkdir -p "$V/tools"; swiftc -O "$SELF_DIR/winid.swift" -o "$t" >&2 || die "cannot build winid (needs swiftc / command line developer tools)"; }
+    "$t" "$1"
+  else
+    command -v xdotool >/dev/null && xdotool search --pid "$1" 2>/dev/null | tail -1
+  fi
+}
+plat_screenshot_window() { # PID OUTFILE: capture only the game's window when possible
+  local p="$1" f="$2" wid
+  wid="$(plat_window_id "$p" || true)"
+  if [ "$OS" = Darwin ]; then
+    [ -n "$wid" ] || die "no window for pid $p"
+    screencapture -x -o -l "$wid" "$f"
+  else
+    command -v import >/dev/null || die "no screenshot tool: install ImageMagick (import) and xdotool"
+    if [ -n "$wid" ]; then import -window "$wid" "$f"
+    else say "WARNING: no window id for pid $p; capturing the whole screen (not valid window-only evidence)"; import -window root "$f"; fi
+  fi
+}
+plat_thumb() { # IN.png OUT -> prints header bytes to skip, or fails; writes a 48px raw thumbnail
+  if [ "$OS" = Darwin ]; then sips -Z 48 -s format bmp "$1" --out "$2" >/dev/null 2>&1 && echo 54
+  else convert "$1" -resize '48x48!' -depth 8 "rgb:$2" 2>/dev/null && echo 0; fi
 }
 
 # ------------------------------------------------- launch + input (ONE-PLACE EDIT)
-# If the input path changes (signed .app via `open -n`, different key sender),
-# edit ONLY start_game, stop_game and send_key_code below.
+# Keys reach the game only through the DEADSYNC_AGENT_INPUT unix socket (crates/deadsync-shell/src/agent_input.rs).
+# On macOS real key input comes from IOHID and needs an Input Monitoring grant, so the socket is the
+# scripted path. If launch or input changes, edit only start_game, stop_game and sock_send.
 
 start_game() { # RUNDIR: starts the game, writes RUNDIR/pid
   local d="$1"
@@ -68,10 +148,7 @@ stop_game() { # RUNDIR [quiet]: kill only the recorded pid
     [ -n "$q" ] || say "pid '${p:-none}' not running as our binary; nothing to kill"
   fi
 }
-send_key_code() { # HEX (tp Arduino encoding): hardware HID path, needs focus + Input Monitoring grant
-  tp key "$1" >/dev/null
-}
-sock_send() { # RUNDIR 'raw line' -> prints reply; exit 1 on err/timeout (agent socket, no focus needed)
+sock_send() { # RUNDIR 'raw line' -> prints reply; exit 1 on err/timeout (no window focus needed)
   local reply
   reply="$(python3 -I - "$1/agent.sock" "$2" <<'PY'
 import socket, sys
@@ -91,18 +168,7 @@ PY
   echo "$reply"
   case "$reply" in err*) return 1 ;; esac
 }
-
-key_hex() { # NAME -> tp hex (HID path only)
-  case "$1" in
-    enter|start) echo B0 ;;
-    esc|back)    echo B1 ;;
-    right) echo D7 ;; left) echo D8 ;; down) echo D9 ;; up) echo DA ;;
-    f8) echo C9 ;;
-    select) echo 2F ;;   # '/' ASCII; UNVERIFIED through tp
-    *) return 1 ;;
-  esac
-}
-key_code() { # NAME -> winit KeyCode name for the socket; unknown names pass through if CamelCase
+key_code() { # NAME -> winit KeyCode name; CamelCase names pass through
   case "$1" in
     enter|start) echo Enter ;; esc|back) echo Escape ;;
     up) echo ArrowUp ;; down) echo ArrowDown ;; left) echo ArrowLeft ;; right) echo ArrowRight ;;
@@ -113,45 +179,68 @@ key_code() { # NAME -> winit KeyCode name for the socket; unknown names pass thr
 }
 
 # ------------------------------------------------------------------- setup
-cmd_setup() {
-  mkdir -p "$V"
-  if [ ! -x "$V/venv/bin/cmake" ]; then
-    say "creating venv cmake+ninja"
-    command -v uv >/dev/null || die "uv not found (needed for the venv)"
-    uv venv "$V/venv" >&2
-    uv pip install --python "$V/venv/bin/python" cmake ninja >&2
+rust_need() { sed -n 's/^rust-version *= *"\([^"]*\)".*/\1/p' "$ROOT/Cargo.toml" | head -1; }
+ver_ge() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$2" ]; } # $1 >= $2
+cargo_cmd() { # prints the cargo invocation that satisfies rust-version, or fails with instructions
+  local need have; need="$(rust_need)"; [ -n "$need" ] || { echo cargo; return; }
+  have="$(rustc --version 2>/dev/null | awk '{print $2}')"
+  if [ -n "$have" ] && ver_ge "$have" "$need"; then echo cargo; return; fi
+  if command -v rustup >/dev/null && rustup toolchain list 2>/dev/null | grep -q "^$need"; then echo "cargo +$need"; return; fi
+  die "Cargo.toml needs rust $need (found ${have:-none}). Install it: rustup toolchain install $need"
+}
+
+vendor_deps() { # opt-in: cmake in a local venv + Vulkan-Loader built from source, all under .verify/
+  say "vendoring deps under .verify/ (venv cmake, Vulkan-Loader v1.4.369 from source)"
+  if ! command -v cmake >/dev/null; then
+    [ -x "$V/venv/bin/cmake" ] || {
+      if command -v uv >/dev/null; then uv venv "$V/venv" >&2 && uv pip install --python "$V/venv/bin/python" cmake ninja >&2
+      else python3 -m venv "$V/venv" && "$V/venv/bin/pip" install -q cmake ninja >&2; fi
+    }
+    export PATH="$V/venv/bin:$PATH"
   fi
-  export PATH="$V/venv/bin:$PATH"
-  if [ ! -e "$VULKAN_LIB/libvulkan.1.dylib" ]; then
-    say "building Vulkan-Loader (Headers+Loader v1.4.369) into .verify/vulkan"
-    [ -d "$V/src-headers" ] || git clone -q --depth 1 --branch v1.4.369 https://github.com/KhronosGroup/Vulkan-Headers.git "$V/src-headers"
-    [ -d "$V/src-loader" ]  || git clone -q --depth 1 --branch v1.4.369 https://github.com/KhronosGroup/Vulkan-Loader.git "$V/src-loader"
-    cmake -S "$V/src-headers" -B "$V/b-headers" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$V/vulkan" >&2
+  if [ ! -e "$FALLBACK_VULKAN/lib/libvulkan.1.dylib" ] && [ ! -e "$FALLBACK_VULKAN/lib/libvulkan.so.1" ]; then
+    local tag=v1.4.369
+    [ -d "$V/src-headers" ] || git clone -q --depth 1 --branch $tag https://github.com/KhronosGroup/Vulkan-Headers.git "$V/src-headers"
+    [ -d "$V/src-loader" ]  || git clone -q --depth 1 --branch $tag https://github.com/KhronosGroup/Vulkan-Loader.git "$V/src-loader"
+    cmake -S "$V/src-headers" -B "$V/b-headers" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$FALLBACK_VULKAN" >&2
     cmake --build "$V/b-headers" --target install >&2
-    cmake -S "$V/src-loader" -B "$V/b-loader" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF \
-      -DCMAKE_INSTALL_PREFIX="$V/vulkan" -DCMAKE_PREFIX_PATH="$V/vulkan" >&2
+    cmake -S "$V/src-loader" -B "$V/b-loader" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF \
+      -DCMAKE_INSTALL_PREFIX="$FALLBACK_VULKAN" -DCMAKE_PREFIX_PATH="$FALLBACK_VULKAN" >&2
     cmake --build "$V/b-loader" --target install >&2
+  fi
+}
+
+cmd_setup() {
+  local vendor=0; [ "${1:-}" = "--vendor-deps" ] && vendor=1
+  mkdir -p "$V"
+  # keep scratch out of git without touching tracked files
+  ( cd "$ROOT" && git check-ignore -q .verify 2>/dev/null ) || echo '.verify/' >>"$(cd "$ROOT" && git rev-parse --git-path info/exclude)"
+  local cargo; cargo="$(cargo_cmd)"
+  [ $vendor -eq 1 ] && vendor_deps
+  plat_build_env
+  local missing; missing="$(plat_missing_build_deps)"
+  if [ -n "$missing" ]; then
+    echo "ds: missing build prerequisites:" >&2; echo "$missing" | sed 's/^/  - /' >&2
+    die "install the build prerequisites in README.md for your OS, or run: ds setup --vendor-deps (local, under .verify/)"
   fi
   local song="$FIXTURE/Verify/Goin' Under"
   if [ ! -f "$song/Goin' Under.ssc" ] || [ ! -f "$song/Goin' Under.ogg" ]; then
-    say "fetching fixture song Goin' Under (itgmania release)"
+    say "fetching fixture song Goin' Under (StepMania 5 song shipped in the itgmania repo)"
     mkdir -p "$song"
-    local base="https://raw.githubusercontent.com/itgmania/itgmania/release/Songs/StepMania%205/Goin'%20Under"
+    local base="https://raw.githubusercontent.com/itgmania/itgmania/release/Songs/StepMania%205/Goin'%20Under" f
     for f in "Goin' Under.ogg" "Goin' Under.ssc" bg.png bn.png; do
       [ -s "$song/$f" ] || curl -fsSL -o "$song/$f" "$base/${f// /%20}"
     done
   fi
-  rustup toolchain list | grep -q "^$RUST_TC" || { say "installing rust $RUST_TC"; rustup toolchain install "$RUST_TC" >&2; }
   say "cargo build (local profile)"
-  ( cd "$ROOT" && LIBRARY_PATH="$VULKAN_LIB${LIBRARY_PATH:+:$LIBRARY_PATH}" \
-      cargo +"$RUST_TC" build --profile local --bin deadsync >&2 )
-  [ -x "$BIN_SRC" ] || die "build produced no $BIN_SRC"
-  echo "setup ok: $BIN_SRC"
+  ( cd "$ROOT" && $cargo build --profile local --bin deadsync >&2 )
+  [ -x "$ROOT/target/local/deadsync" ] || die "build produced no $ROOT/target/local/deadsync"
+  echo "setup ok: $ROOT/target/local/deadsync"
 }
 
 # ------------------------------------------------------------------- launch
 set_ini() { # FILE KEY VALUE
-  if grep -q "^$2=" "$1"; then sed -i '' "s|^$2=.*|$2=$3|" "$1"; else echo "$2=$3" >>"$1"; fi
+  if grep -q "^$2=" "$1"; then sedi "s|^$2=.*|$2=$3|" "$1"; else echo "$2=$3" >>"$1"; fi
 }
 wait_for() { # CAP_SECS cmd... ; returns 0 when cmd succeeds
   local cap="$1"; shift; local i=0
@@ -161,21 +250,19 @@ wait_for() { # CAP_SECS cmd... ; returns 0 when cmd succeeds
 file_exists() { [ -e "$1" ]; }
 
 cmd_launch() {
-  local id="${1:-run-$(date +%m%d-%H%M%S)}" d
+  local id="${1:-run-$(date +%m%d-%H%M%S)}" d bin="$ROOT/target/local/deadsync"
   d="$RUNS/$id"
-  [ -x "$BIN_SRC" ] || die "no binary at $BIN_SRC; run: ds setup"
-  [ -e "$VULKAN_LIB/libvulkan.1.dylib" ] || die "no vulkan loader; run: ds setup"
+  [ -x "$bin" ] || die "no binary at $bin; run: ds setup"
   [ -d "$FIXTURE/Verify" ] || die "no fixture song; run: ds setup"
   [ ! -e "$d" ] || die "run dir exists: $d (pick another id or ds clean $id)"
   mkdir -p "$d/evidence"
-  cp "$BIN_SRC" "$d/deadsync"
-  cp -L "$VULKAN_LIB/libvulkan.1.dylib" "$d/libvulkan.1.dylib"
+  # Portable layout: portable.txt makes the data dir the binary's folder, so the user's real data dir is untouched.
+  cp "$bin" "$d/deadsync"
   touch "$d/portable.txt"
   ln -s "$ROOT/assets" "$d/assets"
   ln -s "$ROOT/courses" "$d/courses"
   ln -s "$FIXTURE" "$d/songs"
-  install_name_tool -add_rpath @executable_path "$d/deadsync" 2>/dev/null || true
-  codesign -s - -f "$d/deadsync" >/dev/null 2>&1
+  plat_prepare_run_dir "$d"
 
   # First launch only to let the game write its default deadsync.ini.
   say "first launch to generate ini"
@@ -183,8 +270,9 @@ cmd_launch() {
   if ! wait_for 30 file_exists "$d/deadsync.ini"; then
     stop_game "$d" quiet; die "no deadsync.ini after 30 s; see $d/stdout.log"
   fi
-  sleep 1; stop_game "$d" quiet; say "generated default ini (first-run launch closed)"; rm -f "$d/pid" "$d/save/current_screen.txt"
-  set_ini "$d/deadsync.ini" VideoRenderer Metal
+  sleep 1; stop_game "$d" quiet; say "generated default ini (first-run launch closed)"
+  rm -f "$d/pid" "$d/save/current_screen.txt"
+  plat_ini_overrides "$d"
   set_ini "$d/deadsync.ini" WriteCurrentScreen 1
   set_ini "$d/deadsync.ini" LogLevel Debug
   set_ini "$d/deadsync.ini" MasterVolume 10
@@ -199,7 +287,7 @@ cmd_launch() {
   # the file appears on ScreenInit first; wait for the title menu itself
   screen_is() { [ "$(current_screen "$d")" = "$1" ]; }
   wait_for 30 screen_is ScreenTitleMenu || die "never reached ScreenTitleMenu (now: $(current_screen "$d"))"
-  # frontmost is NOT required (socket keys + window shots work unfocused); do not steal focus.
+  # ds never raises or activates the window: socket keys and window captures do not need focus.
   echo "$d"
 }
 
@@ -213,20 +301,19 @@ cmd_doctor() {
   if pid_alive "$p"; then
     if pid_is_ours "$p" "$d"; then chk pid "OK $p ($d/deadsync)"; else fail pid "$p alive but is not $d/deadsync"; fi
   else fail pid "'${p:-none}' not alive"; fi
-  grep -q "Portable mode: true" "$d"/deadsync.log 2>/dev/null && chk portable OK || fail portable "no 'Portable mode: true' in deadsync.log"
-  grep -q "Data directory: $d" "$d"/deadsync.log 2>/dev/null && chk datadir OK || fail datadir "log data dir is not the run dir"
-  grep -q "Video renderer: Metal" "$d"/deadsync.log 2>/dev/null && chk renderer "OK Metal" || fail renderer "log does not say 'Video renderer: Metal'"
-  local scan; scan="$(grep -h "Finished scan" "$d"/deadsync.log 2>/dev/null | tail -1 | sed 's/.*Found/Found/')"
+  grep -aq "Portable mode: true" "$d"/deadsync.log 2>/dev/null && chk portable OK || fail portable "no 'Portable mode: true' in deadsync.log"
+  grep -aq "Data directory: $d" "$d"/deadsync.log 2>/dev/null && chk datadir OK || fail datadir "log data dir is not the run dir"
+  local rend; rend="$(grep -ah "Video renderer:" "$d"/deadsync.log 2>/dev/null | tail -1 | sed 's/.*Video renderer: *//')"
+  local want_r; want_r="$(plat_expected_renderer)"
+  if [ -n "$want_r" ]; then [ "$rend" = "$want_r" ] && chk renderer "OK $rend" || fail renderer "expected $want_r, log says '${rend:-nothing}'"
+  else chk renderer "${rend:-unknown} (info)"; fi
+  local scan; scan="$(grep -ah "Finished scan" "$d"/deadsync.log 2>/dev/null | tail -1 | sed 's/.*Found/Found/')"
   case "$scan" in *"1 songs"*) chk songs "OK $scan" ;; *) fail songs "${scan:-no scan line}" ;; esac
   local s; s="$(current_screen "$d")"
   [ -n "$s" ] && chk screen "OK $s" || fail screen "save/current_screen.txt missing/empty"
   local sr; sr="$(sock_send "$d" screen 2>&1 || true)"
   case "$sr" in err*|"") fail "agent socket" "${sr:-no reply} ($d/agent.sock)" ;; *) chk "agent socket" "OK (screen reply: $sr)" ;; esac
-  # informational only: needed for --hid keys, not for socket keys or window shots
-  if is_frontmost "$d"; then chk "frontmost(info)" "deadsync"; else chk "frontmost(info)" "no, front is '$(front_name)' (fine for socket keys)"; fi
-  if tp ping 2>&1 | grep -q pong; then chk "tp ping(info)" OK; else chk "tp ping(info)" "no pong (only --hid needs it)"; fi
-  local ex; ex="$(pgrep -f "Problem Reporter" || true)"
-  [ -z "$ex" ] || chk "problem reporter" "WARNING pids: $(echo $ex | tr '\n' ' ') (crash? check stdout.log)"
+  if occluded "$d"; then chk "window" "WARNING occluded: the game is not redrawing; window captures would be stale"; fi
   [ $bad -eq 0 ] && echo "doctor: OK" || { echo "doctor: PROBLEMS"; return 1; }
 }
 
@@ -254,47 +341,39 @@ cmd_wait_log() { # ds wait-log RUN REGEX [TIMEOUT=30]: ERE against <run>/deadsyn
 }
 
 cmd_key() {
-  # ds key [--hid] RUN NAME[=ExpectedScreen]...   (socket by default; --hid = tp hardware path)
-  local hid=0; [ "${1:-}" = "--hid" ] && { hid=1; shift; }
+  # ds key RUN NAME[=ExpectedScreen]...
   local d; d="$(run_dir "${1:?RUN}")"; shift
-  [ $# -gt 0 ] || die "usage: ds key [--hid] RUN NAME[=Screen]..."
+  [ $# -gt 0 ] || die "usage: ds key RUN NAME[=Screen]..."
   mkdir -p "$d/evidence"
-  local log="$d/evidence/actions.log" arg k want before after hex code r i
-  local prev_want="" retried=""
+  local log="$d/evidence/actions.log" arg k want before after code r i retried prev_want=""
   for arg in "$@"; do
     retried=""; k="${arg%%=*}"; want=""; [ "$k" != "$arg" ] && want="${arg#*=}"
     # A just-entered screen may ignore input during its entry transition: short pause after a transition key.
     [ -n "$prev_want" ] && sleep "${DS_TRANSITION_PAUSE:-0.5}"
     prev_want="$want"
     pid_alive "$(run_pid "$d")" || die "game not running"
-    occluded "$d" && say "WARNING: window occluded; the game throttles/freezes transitions while occluded (ds shot will refuse)"
+    occluded "$d" && say "WARNING: window occluded; the game throttles transitions while occluded and ds shot will refuse"
     before="$(current_screen "$d")"
-    if [ $hid -eq 1 ]; then
-      hex="$(key_hex "$k")" || die "unknown key '$k' for --hid (enter esc up down left right f8 select)"
-      is_frontmost "$d" || die "deadsync is not frontmost (front: '$(front_name)'); refusing to send '$k' over HID"
-      send_key_code "$hex"; r="hid:$hex"
-    else
-      code="$(key_code "$k")" || die "unknown key '$k' (enter esc up down left right f8 select, or a KeyCode name like Enter)"
-      [ -S "$d/agent.sock" ] || die "no $d/agent.sock (binary built without the agent hook? ds setup, relaunch)"
-      r="$(sock_send "$d" "press $code")" || { echo "ds: socket: $r" >&2; return 1; }
-    fi
+    code="$(key_code "$k")" || die "unknown key '$k' (enter esc up down left right f8 select, or a KeyCode name like Enter)"
+    [ -S "$d/agent.sock" ] || die "no $d/agent.sock (binary without the agent input hook? ds setup, relaunch)"
+    r="$(sock_send "$d" "press $code")" || { echo "ds: socket: $r" >&2; return 1; }
     # transitions: poll (capped) for the expected screen, else for any change, else short settle
     after="$(current_screen "$d")"; i=0
     local cap="${DS_KEY_WAIT:-20}"
     if [ -n "$want" ]; then
       while [ "$after" != "$want" ] && [ $i -lt $((cap*5)) ]; do
         sleep 0.2; i=$((i+1)); after="$(current_screen "$d")"
-        # Observed: a key is sometimes silently dropped (Enter on SelectColor/SelectMusic, Esc on Options),
-        # the next identical press works. Re-press ONCE if the screen has not changed after DS_KEY_RETRY s.
-        if [ -z "$retried" ] && [ "$after" = "$before" ] && [ $i -ge $(( ${DS_KEY_RETRY:-5} * 5 )) ] && [ $hid -eq 0 ]; then
+        # Observed: a key is sometimes silently dropped; the next identical press works. Re-press ONCE
+        # if the screen has not changed after DS_KEY_RETRY seconds.
+        if [ -z "$retried" ] && [ "$after" = "$before" ] && [ $i -ge $(( ${DS_KEY_RETRY:-5} * 5 )) ]; then
           sock_send "$d" "press $code" >/dev/null || true; retried=" retry=1"
         fi
       done
     else
       while [ "$after" = "$before" ] && [ $i -lt $((${DS_KEY_SETTLE_TICKS:-3})) ]; do sleep 0.2; i=$((i+1)); after="$(current_screen "$d")"; done
     fi
-    printf '%s key=%s via=%s reply=%s before=%s after=%s%s\n' "$(date +%H:%M:%S)" "$k" "$([ $hid -eq 1 ] && echo hid || echo sock)" "$r" "$before" "$after" \
-      "${retried:-}$([ -n "$want" ] && { [ "$after" = "$want" ] && echo ' expect=OK' || echo " expect=FAIL(want $want)"; })" | tee -a "$log"
+    printf '%s key=%s reply=%s before=%s after=%s%s%s\n' "$(date +%H:%M:%S)" "$k" "$r" "$before" "$after" "$retried" \
+      "$([ -n "$want" ] && { [ "$after" = "$want" ] && echo ' expect=OK' || echo " expect=FAIL(want $want)"; })" | tee -a "$log"
     [ -z "$want" ] || [ "$after" = "$want" ] || return 1
   done
 }
@@ -307,36 +386,28 @@ cmd_send() { # ds send RUN 'raw line'  (press|down|up <KeyCode> | screen)
   return $rc
 }
 
-occluded() { # RUNDIR: last logged occlusion state is true (needs LogLevel=Debug)
-  [ "$(grep -h "Window occlusion changed" "$1/deadsync.log" 2>/dev/null | tail -1 | sed -n 's/.*occluded=\([a-z]*\).*/\1/p')" = "true" ]
-}
-ensure_winid() {
-  local t="$V/tools/winid"
-  [ -x "$t" ] || { mkdir -p "$V/tools"; swiftc -O "$(dirname "${BASH_SOURCE[0]}")/winid.swift" -o "$t" >&2 || die "cannot build winid"; }
-  echo "$t"
-}
-shot_once() { # RUNDIR OUTFILE
-  local d="$1" f="$2" p t wid
+# ------------------------------------------------------------------- screenshots
+shot_once() { # RUNDIR OUTFILE: captures ONLY the game's window when the platform allows
+  local d="$1" f="$2" p
   p="$(run_pid "$d")"; pid_alive "$p" || die "game not running"
   # An occluded window is NOT redrawn by the game (log: occluded=true), so a capture would be a stale
-  # frame. ds never raises/activates windows (it would steal keys from other sessions): refuse instead.
-  occluded "$d" && die "window occluded (covered by another app): a capture would be a stale frame; not raising it"
-  t="$(ensure_winid)"; wid="$("$t" "$p")" || die "no window for pid $p"
-  screencapture -x -o -l "$wid" "$f"
-  [ -s "$f" ] || die "screencapture produced nothing (window $wid)"
+  # frame. ds never raises/activates windows: it refuses instead.
+  occluded "$d" && die "window occluded (covered by another window): a capture would be a stale frame; not raising it"
+  plat_screenshot_window "$p" "$f"
+  [ -s "$f" ] || die "screenshot produced nothing"
 }
-tiny_diff() { # A.png B.png -> mean abs pixel diff (0-255) on 48px downscales
-  local a="$1" b="$2" t; t="$(mktemp -d)"
-  sips -Z 48 -s format bmp "$a" --out "$t/a.bmp" >/dev/null 2>&1 && sips -Z 48 -s format bmp "$b" --out "$t/b.bmp" >/dev/null 2>&1 || { rm -rf -- "$t"; echo 999; return; }
-  python3 -I - "$t/a.bmp" "$t/b.bmp" <<'PY'
+tiny_diff() { # A.png B.png -> mean abs pixel diff (0-255) on 48px thumbnails
+  local a="$1" b="$2" t skip skip2; t="$(mktemp -d)"
+  skip="$(plat_thumb "$a" "$t/a.raw")" && skip2="$(plat_thumb "$b" "$t/b.raw")" || { rm -rf -- "$t"; echo 999; return; }
+  python3 -I - "$t/a.raw" "$t/b.raw" "$skip" <<'PY'
 import sys
-a=open(sys.argv[1],'rb').read(); b=open(sys.argv[2],'rb').read()
+a=open(sys.argv[1],'rb').read(); b=open(sys.argv[2],'rb').read(); k=int(sys.argv[3])
 if len(a)!=len(b): print(999)
-else: print(round(sum(abs(x-y) for x,y in zip(a[54:],b[54:]))/max(1,len(a)-54),3))
+else: print(round(sum(abs(x-y) for x,y in zip(a[k:],b[k:]))/max(1,len(a)-k),3))
 PY
   rm -rf -- "$t"
 }
-cmd_shot() { # ds shot [--settle] RUN LABEL : ONLY our pid's DeadSync window; --settle waits for the picture to stop changing
+cmd_shot() { # ds shot [--settle] RUN LABEL; --settle waits for the picture to stop changing
   local settle=0; [ "${1:-}" = "--settle" ] && { settle=1; shift; }
   local d label; d="$(run_dir "${1:?RUN}")"; label="${2:?LABEL}"
   mkdir -p "$d/evidence"
@@ -344,7 +415,7 @@ cmd_shot() { # ds shot [--settle] RUN LABEL : ONLY our pid's DeadSync window; --
   if [ $settle -eq 0 ]; then shot_once "$d" "$f"; echo "$f"; return; fi
   # capture repeatedly (each capture takes a few hundred ms; no fixed sleeps) until two consecutive
   # captures differ by < DS_SETTLE_EPS (mean abs pixel diff of 48px thumbnails), cap DS_SETTLE_CAP s
-  local eps="${DS_SETTLE_EPS:-1.0}" cap="${DS_SETTLE_CAP:-15}" start="$SECONDS" prev="" cur n=0 df
+  local eps="${DS_SETTLE_EPS:-1.0}" cap="${DS_SETTLE_CAP:-15}" start="$SECONDS" prev="" cur n=0 df=""
   local tmp; tmp="$(mktemp -d)"
   while :; do
     cur="$tmp/c$n.png"; shot_once "$d" "$cur"
@@ -362,14 +433,8 @@ cmd_shot() { # ds shot [--settle] RUN LABEL : ONLY our pid's DeadSync window; --
 
 # ------------------------------------------------------------------- teardown
 cmd_stop() {
-  local d p; d="$(run_dir "${1:?RUN}")"; p="$(run_pid "$d")"
+  local d; d="$(run_dir "${1:?RUN}")"
   stop_game "$d"
-  # Problem Reporter windows spawned for our pid (crash dialogs): parent or args mention it
-  # crash dialogs: only those whose command line names our pid (pgrep -f matches args)
-  local rp
-  for rp in $(pgrep -f "Problem Reporter.*\b$p\b" || true); do
-    kill "$rp" 2>/dev/null || true; say "killed Problem Reporter $rp for pid $p"
-  done
 }
 
 cmd_clean() {
@@ -380,13 +445,14 @@ cmd_clean() {
   mkdir -p "$EVID/$id"
   [ -d "$d/evidence" ] && cp -R "$d/evidence/." "$EVID/$id/"
   # keep the logs with the proof
-  for f in deadsync.log stdout.log deadsync.ini; do [ -f "$d/$f" ] && cp "$d/$f" "$EVID/$id/" || true; done
-  # literal-safe removal: run dir is under $RUNS and is a real directory
+  local f
+  for f in deadsync.log stdout.log deadsync.ini; do if [ -f "$d/$f" ]; then cp "$d/$f" "$EVID/$id/"; fi; done
+  # the run dir must be a real directory directly under $RUNS
   case "$d" in "$RUNS"/*) rm -rf -- "$d" ;; *) die "refusing to remove $d" ;; esac
   echo "$EVID/$id"
 }
 
-usage() { sed -n '2,2p' "$0"; echo "subcommands: setup launch doctor screen wait-screen wait-log key send shot stop clean"; }
+usage() { echo "usage: ds setup [--vendor-deps] | launch [ID] | doctor [RUN] | screen [RUN] | wait-screen RUN NAME [SECS] | wait-log RUN REGEX [SECS] | key RUN NAME[=Screen]... | send RUN 'line' | shot [--settle] RUN LABEL | stop RUN | clean RUN"; }
 
 c="${1:-}"; shift || true
 case "$c" in
@@ -396,8 +462,8 @@ case "$c" in
   screen) cmd_screen "$@" ;;
   wait-screen) cmd_wait_screen "$@" ;;
   wait-log) cmd_wait_log "$@" ;;
-  send) cmd_send "$@" ;;
   key) cmd_key "$@" ;;
+  send) cmd_send "$@" ;;
   shot) cmd_shot "$@" ;;
   stop) cmd_stop "$@" ;;
   clean) cmd_clean "$@" ;;
