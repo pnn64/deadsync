@@ -1,5 +1,4 @@
-// Unsafe code is confined to runtime CPU dispatch and bounded audio kernels.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod mixer;
 pub mod output;
