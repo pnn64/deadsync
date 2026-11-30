@@ -11,6 +11,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const CREDITS: &str = "music/credits.ogg";
 const SRPG10: &str = "music/SRPG10-GameOver.ogg";
 const BOOM: &str = "sounds/boom.ogg";
+const SEEK_FIXTURES: [(&str, usize, usize); 4] = [
+    (CREDITS, 512 * 1024, 64),
+    (SRPG10, 1024 * 1024, 17),
+    ("media/openitg/ranking.ogg", 256 * 1024, 47),
+    ("media/stepmania-395/training.ogg", 128 * 1024, 8),
+];
 
 struct TempOgg(PathBuf);
 
@@ -129,7 +135,7 @@ fn damage(mut pages: Vec<Vec<u8>>, index: usize, kind: Damage) -> Vec<u8> {
     pages.concat()
 }
 
-fn collect(reader: &mut Reader, channels: usize) -> Vec<i16> {
+fn collect(reader: &mut Reader, channels: usize, packet_ends: &mut Vec<u64>) -> Vec<i16> {
     let mut packet = vec![12_345, -12_345];
     let mut output = Vec::new();
     let start = reader.current_frame();
@@ -142,6 +148,7 @@ fn collect(reader: &mut Reader, channels: usize) -> Vec<i16> {
             start + (output.len() / channels) as u64,
             "application cursor counts emitted frames, including after a hole"
         );
+        packet_ends.push(reader.current_frame());
     }
     assert!(packet.is_empty(), "EOF clears the caller's packet");
     assert!(!reader.read_dec_packet_into(&mut packet).unwrap());
@@ -155,13 +162,15 @@ struct Decoded {
     hint: u64,
     seconds: f32,
     pcm: Vec<i16>,
+    packet_ends: Vec<u64>,
 }
 
 fn decode(path: &Path) -> Decoded {
     let mut opened = open_file(path, DecodeOptions::default()).unwrap();
     assert!(matches!(&opened.reader, Reader::Ogg(_)));
     assert_eq!(opened.reader.current_frame(), 0);
-    let pcm = collect(&mut opened.reader, opened.channels);
+    let mut packet_ends = Vec::new();
+    let pcm = collect(&mut opened.reader, opened.channels, &mut packet_ends);
     Decoded {
         reader: opened.reader,
         channels: opened.channels,
@@ -169,6 +178,7 @@ fn decode(path: &Path) -> Decoded {
         hint: opened.frames_total_hint.unwrap(),
         seconds: file_length_seconds(path, DecodeOptions::default()).unwrap(),
         pcm,
+        packet_ends,
     }
 }
 
@@ -182,18 +192,47 @@ fn assert_pcm(actual: &[i16], expected: &[i16], context: &str) {
     }
 }
 
-fn seek_window(decoded: &mut Decoded, target: u64) -> Vec<i16> {
-    decoded.reader.seek_frame(target).unwrap();
-    assert_eq!(decoded.reader.current_frame(), target);
+fn read_window(reader: &mut Reader, channels: usize, frames: usize) -> Vec<i16> {
+    let start = reader.current_frame();
     let mut output = Vec::new();
     let mut packet = Vec::new();
-    let wanted = 512 * decoded.channels;
-    while output.len() < wanted && decoded.reader.read_dec_packet_into(&mut packet).unwrap() {
+    let wanted = frames * channels;
+    while output.len() < wanted && reader.read_dec_packet_into(&mut packet).unwrap() {
         assert!(!packet.is_empty());
+        assert_eq!(packet.len() % channels, 0);
         output.extend_from_slice(&packet);
+        assert_eq!(
+            reader.current_frame(),
+            start + (output.len() / channels) as u64
+        );
     }
     output.truncate(wanted);
     output
+}
+
+fn seek_window(decoded: &mut Decoded, target: u64) -> Vec<i16> {
+    decoded.reader.seek_frame(target).unwrap();
+    assert_eq!(decoded.reader.current_frame(), target);
+    read_window(&mut decoded.reader, decoded.channels, 512)
+}
+
+fn first_decodable_frame(pages: &[Vec<u8>], lost: usize, clean: &Decoded) -> u64 {
+    let lost_end = granule(&pages[lost]);
+    let continued = Page::parse(&pages[lost + 1])
+        .unwrap()
+        .0
+        .header()
+        .is_continued();
+    // The first complete surviving packet supplies overlap pre-roll. Its clean
+    // end is the next packet's first independently decodable frame. A leading
+    // continued packet is unavailable because its beginning was on the lost page.
+    clean
+        .packet_ends
+        .iter()
+        .copied()
+        .filter(|&end| end > lost_end)
+        .nth(usize::from(continued))
+        .expect("clean fixture includes surviving complete packets")
 }
 
 fn assert_duration(decoded: &Decoded, frames: u64) {
@@ -422,6 +461,95 @@ fn missing_eos_after_a_hole_and_unknown_granule_keeps_verified_endpoint() {
                 &reference,
                 "missing-EOS recovery seek",
             );
+        }
+    }
+}
+
+#[test]
+fn page_damage_keeps_exact_pcm_windows_in_the_first_surviving_page() {
+    for (asset, minimum_bytes, lost) in SEEK_FIXTURES {
+        let pages = closed_prefix(asset, minimum_bytes);
+        assert!(lost + 3 < pages.len());
+        let lost_end = granule(&pages[lost]);
+        let upper = granule(&pages[lost + 1]);
+        let original = TempOgg::new(&pages.concat());
+        let clean = decode(original.path());
+        let earliest = first_decodable_frame(&pages, lost, &clean);
+        let middle = lost_end + (upper - lost_end) / 2;
+        assert!(middle >= earliest && upper - 512 >= earliest);
+        assert!(upper + 1025 < clean.hint);
+
+        for kind in [Damage::Checksum, Damage::Missing] {
+            for unknown_survivor in [false, true] {
+                let mut changed = pages.clone();
+                if unknown_survivor {
+                    unknown_granule(&mut changed, lost + 1);
+                }
+                let fixture = TempOgg::new(&damage(changed, lost, kind));
+                let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+                assert_eq!(opened.channels, clean.channels);
+                // Include one frame before the page boundary and then reverse
+                // direction, so a retained decoder packet cannot mask bad seeks.
+                for target in [
+                    middle,
+                    upper - 512,
+                    upper - 1,
+                    upper,
+                    upper + 1,
+                    upper - 1,
+                    middle,
+                ] {
+                    let context =
+                        format!("{asset}/{kind:?}/unknown={unknown_survivor}/target={target}");
+                    opened.reader.seek_frame(target).unwrap();
+                    assert_eq!(opened.reader.current_frame(), target, "{context}");
+                    let actual = read_window(&mut opened.reader, opened.channels, 1024);
+                    let begin = target as usize * clean.channels;
+                    let end = begin + 1024 * clean.channels;
+                    assert_pcm(&actual, &clean.pcm[begin..end], &context);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn seeks_into_page_loss_publish_the_first_decodable_clock_before_reading() {
+    for (asset, minimum_bytes, lost) in SEEK_FIXTURES {
+        let pages = closed_prefix(asset, minimum_bytes);
+        assert!(lost + 3 < pages.len());
+        let lower = granule(&pages[lost - 1]);
+        let lost_end = granule(&pages[lost]);
+        let original = TempOgg::new(&pages.concat());
+        let clean = decode(original.path());
+        let earliest = first_decodable_frame(&pages, lost, &clean);
+        let unavailable = lower + (lost_end - lower) / 2;
+        assert!(unavailable < lost_end && lost_end < earliest);
+        assert!(earliest + 1024 < granule(&pages[lost + 1]));
+        let begin = earliest as usize * clean.channels;
+        let end = begin + 1024 * clean.channels;
+
+        for kind in [Damage::Checksum, Damage::Missing] {
+            for unknown_survivor in [false, true] {
+                let mut changed = pages.clone();
+                if unknown_survivor {
+                    unknown_granule(&mut changed, lost + 1);
+                }
+                let fixture = TempOgg::new(&damage(changed, lost, kind));
+                let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+                assert_eq!(opened.channels, clean.channels);
+                for target in [unavailable, earliest - 1, unavailable] {
+                    let context = format!(
+                        "{asset}/{kind:?}/unknown={unknown_survivor}/clamp={target}->{earliest}"
+                    );
+                    opened.reader.seek_frame(target).unwrap();
+                    // The audio worker samples this clock before asking for
+                    // PCM, so recovery must publish the clamp during seek.
+                    assert_eq!(opened.reader.current_frame(), earliest, "{context}");
+                    let actual = read_window(&mut opened.reader, opened.channels, 1024);
+                    assert_pcm(&actual, &clean.pcm[begin..end], &context);
+                }
+            }
         }
     }
 }

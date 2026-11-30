@@ -718,6 +718,38 @@ fn resync_crc<R: Read + Seek>(
     }
 }
 
+fn next_playback_page<R: Read + Seek>(
+    pages: &mut PageReader<R>,
+    recovery_header_end: Option<u64>,
+    physical_len: u64,
+) -> Result<bool, Error> {
+    loop {
+        if pages.position() >= physical_len {
+            return Ok(false);
+        }
+        match pages.next_page().map(|page| page.is_some()) {
+            Ok(found) => return Ok(found),
+            Err(container::Error::Checksum { .. })
+                if recovery_header_end.is_some_and(|end| pages.position() >= end) =>
+            {
+                if !resync_crc(pages, Some(physical_len))? {
+                    return Ok(false);
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+struct SeekRecovery {
+    // Replay from the same capture reset: an initial continuation is unavailable
+    // and must be skipped identically during the probe and the actual seek.
+    start: u64,
+    packet: u64,
+    end_page: u64,
+    clock: i128,
+}
+
 /// Sequential playback with verified boundaries. Ordinary opening uses bounded
 /// prefix/tail probes; explicit recovery scans surviving pages before playback.
 /// Every returned audio page is verified again as it is read.
@@ -858,6 +890,13 @@ impl<R: Read + Seek> OggLinearReader<R> {
         &self.stream
     }
 
+    /// Retained source-clock position. Seeking into unavailable audio can move
+    /// forward to the first overlap that has both surviving packets. This is
+    /// resolved before a successful seek returns, without inserting silence.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
     /// Run a probe on the open byte source with the playback cursor restored
     /// afterwards. The caller must use the same source for a full-index fallback.
     pub fn inspect_source<T>(&mut self, inspect: impl FnOnce(&mut R) -> T) -> Result<T, Error> {
@@ -867,6 +906,8 @@ impl<R: Read + Seek> OggLinearReader<R> {
     /// Seek by retained frames using a verified page and one overlap packet.
     /// `false` leaves the cursor unchanged and requests a complete index.
     /// Recovered streams restart from zero when sparse pre-roll is unavailable.
+    /// Missing audio can move the requested position forward; call `position`
+    /// after success to obtain the effective start before reading PCM.
     /// A seek error is terminal until a successful seek.
     pub fn try_seek(&mut self, target: u64) -> Result<bool, Error> {
         let result = self.seek_inner(target);
@@ -898,6 +939,7 @@ impl<R: Read + Seek> OggLinearReader<R> {
         let mut from_start = self
             .prefix_end_page
             .is_none_or(|first| gp < first.header.granule_position);
+        let mut seek_base = None;
         let sequence = if from_start {
             self.pages.seek(0)?;
             self.decoder.reset_at(0);
@@ -948,6 +990,7 @@ impl<R: Read + Seek> OggLinearReader<R> {
             })??;
             if let Some(base) = anchor {
                 self.pages.seek(base.offset + u64::from(base.length))?;
+                seek_base = Some(base);
                 Some(base.header.sequence.wrapping_add(1))
             } else if self.verified_end.is_some() || self.options.allow_missing_completed_granules {
                 // A missing granule or an unavailable sparse pre-roll packet
@@ -971,7 +1014,263 @@ impl<R: Read + Seek> OggLinearReader<R> {
         self.timeline_origin = stream.origin;
         self.next_sequence = sequence;
         self.reanchoring = false;
+        self.resolve_seek_start(seek_base, target, gp)?;
         Ok(true)
+    }
+
+    fn resolve_seek_start(
+        &mut self,
+        base: Option<container::GranuleLocation>,
+        target: u64,
+        gp: u64,
+    ) -> Result<(), Error> {
+        if base.is_none()
+            && self.verified_end.is_none()
+            && self
+                .prefix_end_page
+                .is_some_and(|first| gp < first.header.granule_position)
+        {
+            // The bounded opening probe verified this entire initial interval.
+            return Ok(());
+        }
+        if base.is_some()
+            && next_playback_page(&mut self.pages, self.recovery_header_end, self.physical_len)?
+        {
+            let header = self.pages.current_page().unwrap().page.header();
+            if self.next_sequence == Some(header.sequence)
+                && header.serial == self.stream.info.id.serial
+                && !header.is_bos()
+                && (header.is_eos()
+                    || (header.granule_position != UNKNOWN_GRANULE_POSITION
+                        && header.granule_position > gp))
+            {
+                // The usual valid seek reads this same page next. Keep it in
+                // the existing buffer rather than probing or decoding it twice.
+                self.pending_page = true;
+                self.next_sequence = Some(header.sequence.wrapping_add(1));
+                return Ok(());
+            }
+        }
+        if let Some(recovery) = self.seek_recovery(base, gp)? {
+            self.prime_seek_recovery(recovery, target)?;
+        } else {
+            // No actual hole before the target, or no untrimmed anchor after
+            // it. Preserve counted timing and the existing EOS-only policy.
+            self.pages
+                .seek(base.map_or(0, |base| base.offset + u64::from(base.length)))?;
+        }
+        Ok(())
+    }
+
+    fn seek_recovery(
+        &mut self,
+        base: Option<container::GranuleLocation>,
+        target: u64,
+    ) -> Result<Option<SeekRecovery>, Error> {
+        self.pages.seek(base.map_or(0, |base| base.offset))?;
+        let stream = &self.stream;
+        let setup = self.decoder.setup();
+        let mut capture = PacketCapture::with_validation(
+            stream.info.id.serial,
+            self.options.container_limits,
+            self.options.validation(),
+        );
+        let mut next_sequence = None;
+        let mut from_start = base.is_none();
+        let mut previous = None;
+        let mut clock = base.map_or(stream.origin, |base| base.header.granule_position as i128);
+        let mut has_overlap = base.is_some();
+        let mut recovering = false;
+        let mut recovery = None;
+        let mut reset_start = 0;
+        let mut packet_number = 0_u64;
+        let mut span = 0_u64;
+        for _ in 0..self.options.max_index_pages {
+            if !next_playback_page(&mut self.pages, self.recovery_header_end, self.physical_len)? {
+                return Ok(None);
+            }
+            let located = self.pages.current_page().unwrap();
+            let page = located.page;
+            let header = page.header();
+            if header.serial != stream.info.id.serial
+                || (header.is_bos() && located.offset != 0)
+                || self.verified_end.is_some_and(|end| {
+                    located.offset > end.offset
+                        || (located.offset == end.offset
+                            && (header != end.header || page.bytes().len() != end.length as usize))
+                })
+            {
+                return Err(Error::Invalid("source changed during Vorbis seek probe"));
+            }
+            if let Some(expected) = next_sequence
+                && header.sequence != expected
+            {
+                if self
+                    .recovery_header_end
+                    .is_some_and(|end| located.offset < end)
+                    || (self.verified_end.is_none()
+                        && self
+                            .prefix_end_page
+                            .is_some_and(|first| located.offset <= first.offset))
+                {
+                    return Err(Error::Invalid("Vorbis headers changed during seek probe"));
+                }
+                forward_gap(header.serial, expected, header.sequence)?;
+                capture.reset();
+                from_start = false;
+                recovering = true;
+                recovery = None;
+                reset_start = located.offset;
+                packet_number = 0;
+                span = 0;
+            }
+            next_sequence = Some(header.sequence.wrapping_add(1));
+            let is_base = base.is_some_and(|base| located.offset == base.offset);
+            let mut failure = None;
+            capture.push_page_until(page, located.offset, |packet| {
+                let result = (|| {
+                    let number = packet_number;
+                    packet_number = packet_number
+                        .checked_add(1)
+                        .ok_or(Error::LimitExceeded("seek packet count"))?;
+                    if from_start
+                        && packet.info.number.unwrap_or(0) < stream.first_audio.unwrap_or(3)
+                    {
+                        return Ok(());
+                    }
+                    let Some((header, _)) =
+                        crate::decoder::packet_header(setup, &self.options.limits, packet.data)?
+                    else {
+                        return Ok(());
+                    };
+                    let size = header.block_size;
+                    let frames = previous.map_or(0, |previous| (previous + size) / 4) as u64;
+                    if !is_base {
+                        clock += frames as i128;
+                        has_overlap |= frames != 0;
+                    }
+                    if recovering {
+                        if recovery.is_some() {
+                            span = span
+                                .checked_add(frames)
+                                .ok_or(Error::LimitExceeded("seek overlap span"))?;
+                        } else {
+                            recovery = Some(SeekRecovery {
+                                start: reset_start,
+                                packet: number,
+                                end_page: located.offset,
+                                clock: 0,
+                            });
+                        }
+                    }
+                    previous = Some(size);
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(error) => {
+                        failure = Some(error);
+                        ControlFlow::Break(())
+                    }
+                }
+            })?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if header.is_eos() {
+                // The final granule can trim the last overlap. It cannot locate
+                // the first surviving packet after loss without an earlier anchor.
+                return Ok(None);
+            }
+            if page.completed_packets() != 0 && header.granule_position != UNKNOWN_GRANULE_POSITION
+            {
+                let got = granule(header.granule_position)? as i128;
+                if recovering {
+                    // Retained sequential overlap supplies a lower bound even
+                    // though its first post-hole block is not safe seek pre-roll.
+                    if got < if has_overlap { clock } else { 0 } {
+                        return Err(Error::Invalid("linear seek probe page granule"));
+                    }
+                    if let Some(mut found) = recovery.take() {
+                        found.clock = got - span as i128;
+                        if got > target as i128 {
+                            return Ok(Some(found));
+                        }
+                        // This hole is entirely before the target. A later hole
+                        // can still require a different surviving pre-roll.
+                        recovering = false;
+                        clock = got;
+                        has_overlap = true;
+                    } else {
+                        clock = got;
+                    }
+                } else if !is_base && got != if has_overlap { clock } else { 0 } {
+                    return Err(Error::Invalid("linear seek probe page granule"));
+                }
+            }
+            if !recovering && has_overlap && clock > target as i128 {
+                return Ok(None);
+            }
+        }
+        Err(Error::LimitExceeded("seek recovery pages"))
+    }
+
+    fn prime_seek_recovery(&mut self, recovery: SeekRecovery, target: u64) -> Result<(), Error> {
+        let raw = u64::try_from(recovery.clock - self.stream.origin)
+            .map_err(|_| Error::Invalid("recovered seek raw frame"))?;
+        let position =
+            u64::try_from((recovery.clock - self.stream.end.emitted_start_granule as i128).max(0))
+                .map_err(|_| Error::LimitExceeded("recovered seek position"))?;
+        if position > self.stream.end.emitted_frames {
+            return Err(Error::Invalid("recovered seek beyond stream end"));
+        }
+        self.pages.seek(recovery.start)?;
+        self.capture.reset();
+        self.decoder.reset_at(raw);
+        let mut number = 0_u64;
+        for _ in 0..self.options.max_index_pages {
+            if !next_playback_page(&mut self.pages, self.recovery_header_end, self.physical_len)? {
+                return Err(Error::Container(container::Error::Truncated));
+            }
+            let located = self.pages.current_page().unwrap();
+            let header = located.page.header();
+            if header.serial != self.stream.info.id.serial || located.offset > recovery.end_page {
+                return Err(Error::Invalid("source changed during recovered seek"));
+            }
+            let mut primed = None;
+            let complete =
+                self.capture
+                    .push_page_until(located.page, located.offset, |packet| {
+                        if number == recovery.packet {
+                            primed = Some(self.decoder.decode(packet.data).and_then(|block| {
+                                if located.offset == recovery.end_page
+                                    && block.is_some_and(|block| block.frames == 0)
+                                {
+                                    Ok(())
+                                } else {
+                                    Err(Error::Invalid("recovered seek pre-roll changed"))
+                                }
+                            }));
+                            ControlFlow::Break(())
+                        } else if let Some(next) = number.checked_add(1) {
+                            number = next;
+                            ControlFlow::Continue(())
+                        } else {
+                            primed = Some(Err(Error::LimitExceeded("seek packet count")));
+                            ControlFlow::Break(())
+                        }
+                    })?;
+            if let Some(primed) = primed {
+                primed?;
+                self.pending_page = !complete;
+                self.next_sequence = Some(header.sequence.wrapping_add(1));
+                self.from_start = false;
+                self.position = target.max(position);
+                self.finished = self.position == self.stream.end.emitted_frames;
+                return Ok(());
+            }
+        }
+        Err(Error::LimitExceeded("seek recovery pages"))
     }
 
     pub fn read_packet(&mut self, mut emit: impl FnMut(OggEvent<'_>)) -> Result<bool, Error> {
@@ -987,23 +1286,10 @@ impl<R: Read + Seek> OggLinearReader<R> {
     }
 
     fn read_inner(&mut self, emit: &mut impl FnMut(OggEvent<'_>)) -> Result<bool, Error> {
-        if !self.pending_page {
-            loop {
-                match self.pages.next_page().map(|page| page.is_some()) {
-                    Ok(true) => break,
-                    Ok(false) => return Err(Error::Container(container::Error::Truncated)),
-                    Err(container::Error::Checksum { .. })
-                        if self
-                            .recovery_header_end
-                            .is_some_and(|end| self.pages.position() >= end) =>
-                    {
-                        if !resync_crc(&mut self.pages, Some(self.physical_len))? {
-                            return Err(Error::Container(container::Error::Truncated));
-                        }
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
+        if !self.pending_page
+            && !next_playback_page(&mut self.pages, self.recovery_header_end, self.physical_len)?
+        {
+            return Err(Error::Container(container::Error::Truncated));
         }
         let located = self
             .pages
