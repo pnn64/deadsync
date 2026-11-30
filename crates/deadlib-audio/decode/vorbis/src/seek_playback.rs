@@ -150,6 +150,8 @@ pub(super) struct BoundaryProbe {
     stream: SeekStream,
     setup: Option<Setup>,
     prefix_end_page: Option<container::GranuleLocation>,
+    verified_end: Option<container::GranuleLocation>,
+    recovery_header_end: Option<u64>,
     physical_len: u64,
     modes: Vec<crate::Mode>,
 }
@@ -219,6 +221,8 @@ pub(super) fn probe_boundaries<R: Read + Seek>(
                     stream: builder.streams.pop().unwrap(),
                     setup: builder.first_setup,
                     prefix_end_page: None,
+                    verified_end: None,
+                    recovery_header_end: None,
                     physical_len: length,
                     modes: Vec::new(),
                 }));
@@ -307,6 +311,8 @@ pub(super) fn probe_boundaries<R: Read + Seek>(
         stream,
         setup: builder.first_setup,
         prefix_end_page: Some(first_audio),
+        verified_end: None,
+        recovery_header_end: None,
         physical_len: length,
         modes: builder
             .active
@@ -315,8 +321,406 @@ pub(super) fn probe_boundaries<R: Read + Seek>(
     }))
 }
 
-/// Sequential playback from a bounded prefix/tail probe. Each audio page is
-/// verified as it is read. A complete seek index is built only when requested.
+// Headers remain strict. After setup, CRC failures and forward page losses use
+// the same overlap and source-clock recovery as linear playback. Other complete
+// page/codec errors and non-EOF IO failures remain errors.
+pub(super) fn probe_recovered<R: Read + Seek>(
+    reader: &mut R,
+    mut options: SeekOptions,
+    retain_setup: bool,
+) -> Result<BoundaryProbe, Error> {
+    if options.seek_behavior != SeekBehavior::Retained
+        || options.eos_behavior != EosBehavior::Vorbis
+        || options.trim_to_final_granule
+    {
+        return Err(Error::Invalid("unsupported recovered Vorbis timing policy"));
+    }
+    options.packet_preroll = false;
+    reader.rewind().map_err(container::Error::from)?;
+    let mut builder = IndexBuilder::new(options, retain_setup);
+    let mut demux = Some(container::Demuxer::with_validation(
+        options.container_limits,
+        options.validation(),
+    ));
+    let mut capture: Option<PacketCapture> = None;
+    let mut terminal: Option<(container::GranuleLocation, bool)> = None;
+    let mut prefix_end_page = None;
+    let mut header_end = None;
+    let mut truncated = false;
+    let mut count = 0;
+    let mut next_packet = 0_u64;
+    let mut clock_origin = 0_i128;
+    let mut last_span = 0_u64;
+    let mut reanchoring = false;
+    let mut inferred_nil_eos = false;
+    let mut final_granule = None;
+    {
+        let mut pages = PageReader::new(&mut *reader);
+        loop {
+            match pages.next_page() {
+                Ok(Some(_)) => (),
+                Ok(None) => break,
+                Err(container::Error::Checksum { .. })
+                    if header_end.is_some()
+                        && terminal.is_some_and(|(last, _)| !last.header.is_eos()) =>
+                {
+                    if resync_crc(&mut pages, None)? {
+                        continue;
+                    }
+                    break;
+                }
+                Err(container::Error::Truncated)
+                    if terminal.is_some_and(|(last, _)| !last.header.is_eos()) =>
+                {
+                    truncated = true;
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            let located = pages.current_page().unwrap();
+            let page = located.page;
+            let header = page.header();
+            if terminal.is_some_and(|(last, _)| {
+                last.header.is_eos() || last.header.serial != header.serial || header.is_bos()
+            }) {
+                return Err(Error::Invalid(
+                    "recovery requires one Vorbis logical stream",
+                ));
+            }
+            if let Some((previous, _)) = terminal
+                && header.sequence != previous.header.sequence.wrapping_add(1)
+            {
+                let expected = previous.header.sequence.wrapping_add(1);
+                if header_end.is_none() || header.is_bos() {
+                    return Err(container::Error::Sequence {
+                        serial: header.serial,
+                        expected,
+                        actual: header.sequence,
+                    }
+                    .into());
+                }
+                forward_gap(header.serial, expected, header.sequence)?;
+                if capture.is_none() {
+                    clock_origin = builder.active[0].timing.origin.unwrap_or(0);
+                    demux = None;
+                    capture = Some(PacketCapture::with_validation(
+                        header.serial,
+                        options.container_limits,
+                        options.validation(),
+                    ));
+                } else {
+                    capture.as_mut().unwrap().reset();
+                }
+                reanchoring = true;
+            }
+            if count == options.max_index_pages {
+                return Err(Error::LimitExceeded("index pages"));
+            }
+            count += 1;
+            let mut parsed = Ok(());
+            if let Some(capture) = &mut capture {
+                capture.push_page(page, located.offset, |packet| {
+                    if parsed.is_err() {
+                        return;
+                    }
+                    let number = next_packet;
+                    parsed = (|| {
+                        let before = builder.active[0].timing.raw_end;
+                        builder.recovered_packet(
+                            page,
+                            container::Packet {
+                                data: packet.data,
+                                info: container::PacketInfo {
+                                    serial: packet.info.serial,
+                                    chain: 0,
+                                    number,
+                                    first_in_stream: false,
+                                    last_in_stream: packet.info.last_in_stream,
+                                    granule_position: packet
+                                        .info
+                                        .granule_position
+                                        .filter(|&value| value != UNKNOWN_GRANULE_POSITION),
+                                    start_page_offset: packet.info.start_page_offset,
+                                    end_page_offset: packet.info.end_page_offset,
+                                },
+                            },
+                        )?;
+                        let state = &builder.active[0];
+                        if state.last_audio == Some(number) {
+                            last_span = state.timing.raw_end - before;
+                        }
+                        next_packet = next_packet
+                            .checked_add(1)
+                            .ok_or(Error::LimitExceeded("packet count"))?;
+                        Ok(())
+                    })();
+                })?;
+            } else {
+                demux
+                    .as_mut()
+                    .unwrap()
+                    .push_page(page, located.offset, |packet| {
+                        if parsed.is_ok() {
+                            parsed = (|| {
+                                next_packet = packet
+                                    .info
+                                    .number
+                                    .checked_add(1)
+                                    .ok_or(Error::LimitExceeded("packet count"))?;
+                                builder.packet(page, packet)
+                            })();
+                        }
+                    })?;
+            }
+            parsed?;
+            inferred_nil_eos = header.is_eos()
+                && header.granule_position == UNKNOWN_GRANULE_POSITION
+                && page.completed_packets() == 0
+                && options.allow_missing_completed_granules;
+            if capture.is_some() {
+                let expected = clock_origin + builder.active[0].timing.raw_end as i128;
+                if header.is_eos() {
+                    let got = if header.granule_position == UNKNOWN_GRANULE_POSITION {
+                        expected
+                    } else {
+                        granule(header.granule_position)? as i128
+                    };
+                    if (got > expected && !reanchoring)
+                        || got < expected - last_span as i128
+                        || (page.completed_packets() == 0 && got < expected)
+                    {
+                        return Err(Error::Invalid("recovered Vorbis end granule"));
+                    }
+                    final_granule =
+                        Some(u64::try_from(got).map_err(|_| {
+                            Error::Invalid("recovered Vorbis endpoint out of range")
+                        })?);
+                    capture.as_mut().unwrap().finish()?;
+                } else if page.completed_packets() != 0
+                    && header.granule_position != UNKNOWN_GRANULE_POSITION
+                {
+                    let got = granule(header.granule_position)? as i128;
+                    if reanchoring && got >= expected {
+                        clock_origin += got - expected;
+                        reanchoring = false;
+                    } else if got != expected {
+                        return Err(Error::Invalid("recovered Vorbis page granule"));
+                    }
+                }
+            } else if !inferred_nil_eos {
+                builder.page(page, located.offset)?;
+            }
+            if builder.streams.len() != 1 {
+                return Err(Error::Invalid(
+                    "recovery requires one Vorbis logical stream",
+                ));
+            }
+            let location = container::GranuleLocation {
+                header,
+                offset: located.offset,
+                length: page.bytes().len() as u32,
+            };
+            if builder
+                .active
+                .first()
+                .is_some_and(|active| active.setup_page == Some(located.offset))
+            {
+                header_end = Some(located.offset + u64::from(location.length));
+            }
+            if prefix_end_page.is_none()
+                && header.granule_position != UNKNOWN_GRANULE_POSITION
+                && builder
+                    .active
+                    .first()
+                    .is_some_and(|active| active.timing.origin.is_some())
+            {
+                prefix_end_page = Some(location);
+            }
+            terminal = Some((location, page.lacing().last() == Some(&255)));
+        }
+    }
+    let (terminal, continuing) = terminal.ok_or(Error::Container(container::Error::Truncated))?;
+    let end_offset = terminal
+        .offset
+        .checked_add(u64::from(terminal.length))
+        .ok_or(Error::LimitExceeded("recovered file length"))?;
+    if truncated {
+        check_truncated_tail(
+            reader,
+            end_offset,
+            terminal.header,
+            continuing,
+            header_end.is_some(),
+        )?;
+    }
+    if terminal.header.is_eos() && capture.is_none() && !inferred_nil_eos {
+        demux.as_mut().unwrap().finish()?;
+    } else {
+        let [active] = builder.active.as_slice() else {
+            return Err(Error::Container(container::Error::Truncated));
+        };
+        if active.setup_page.is_none() {
+            return Err(Error::Container(container::Error::Truncated));
+        }
+        if active.timing.frames == 0 {
+            return Err(Error::Invalid("no complete Vorbis overlap frames"));
+        }
+        let stream = &mut builder.streams[active.stream];
+        stream.origin = active.timing.origin.unwrap_or(0);
+        let origin = if capture.is_some() {
+            clock_origin
+        } else {
+            stream.origin
+        };
+        // Without a known EOS declaration, retain only complete overlap with
+        // the most recently restored source clock. Never infer lost duration.
+        let end = match final_granule {
+            Some(end) => end,
+            None => u64::try_from(origin + active.timing.raw_end as i128)
+                .map_err(|_| Error::Invalid("recovered Vorbis endpoint out of range"))?,
+        };
+        if capture.is_none() {
+            let mut endpoint = terminal.header;
+            endpoint.granule_position = end;
+            stream.end = active.timing.end(stream.info.id, endpoint)?;
+        } else {
+            let start = stream.origin.max(0) as u64;
+            let frames = end
+                .checked_sub(start)
+                .ok_or(Error::Invalid("recovered Vorbis sample count"))?;
+            stream.end = StreamEnd {
+                stream: stream.info.id,
+                frames,
+                emitted_frames: frames,
+                emitted_start_granule: start,
+                start_granule: start,
+                end_granule: end,
+            };
+        }
+    }
+    let stream = builder.streams.pop().unwrap();
+    if stream.end.emitted_frames == 0 {
+        return Err(Error::Invalid("no complete Vorbis overlap frames"));
+    }
+    Ok(BoundaryProbe {
+        stream,
+        setup: builder.first_setup,
+        prefix_end_page,
+        verified_end: Some(terminal),
+        recovery_header_end: header_end,
+        physical_len: end_offset,
+        modes: Vec::new(),
+    })
+}
+
+// A short physical tail is only a truncated page when every available header
+// field is consistent with the next page. In particular, random trailing bytes
+// shorter than a page header must not become an EOF compatibility exception.
+fn check_truncated_tail<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    previous: container::PageHeader,
+    continuing: bool,
+    allow_holes: bool,
+) -> Result<(), Error> {
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(container::Error::from)?;
+    let mut header = [0; 27];
+    let mut length = 0;
+    while length < header.len() {
+        match reader.read(&mut header[length..]) {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(container::Error::from(error).into()),
+        }
+    }
+    let capture = length.min(4);
+    let adjacent = !allow_holes
+        || (length >= 22
+            && u32::from_le_bytes(header[18..22].try_into().unwrap())
+                == previous.sequence.wrapping_add(1));
+    if header[..capture] != b"OggS"[..capture]
+        || (length > 4 && header[4] != 0)
+        || (length > 5
+            && (header[5] & !(container::CONTINUED | container::EOS) != 0
+                || (adjacent && (header[5] & container::CONTINUED != 0) != continuing)))
+    {
+        return Err(Error::Invalid("invalid truncated Ogg page header"));
+    }
+    if length >= 18 && u32::from_le_bytes(header[14..18].try_into().unwrap()) != previous.serial {
+        return Err(Error::Invalid("truncated Ogg page changes logical stream"));
+    }
+    if length >= 22 {
+        let sequence = u32::from_le_bytes(header[18..22].try_into().unwrap());
+        if sequence != previous.sequence.wrapping_add(1) && !allow_holes {
+            return Err(container::Error::Sequence {
+                serial: previous.serial,
+                expected: previous.sequence.wrapping_add(1),
+                actual: sequence,
+            }
+            .into());
+        }
+        if sequence != previous.sequence.wrapping_add(1) {
+            forward_gap(previous.serial, previous.sequence.wrapping_add(1), sequence)?;
+        }
+    }
+    Ok(())
+}
+
+fn forward_gap(serial: u32, expected: u32, actual: u32) -> Result<(), container::Error> {
+    if actual.wrapping_sub(expected) < (1 << 31) {
+        Ok(())
+    } else {
+        Err(container::Error::Sequence {
+            serial,
+            expected,
+            actual,
+        })
+    }
+}
+
+// Search only after an established CRC failure. A false capture inside those
+// unavailable bytes may contain a later valid page, even when its claimed body
+// is truncated. Recover searches through those unverified candidates; the outer
+// reader resumes strict validation at the next verified page. IO errors remain
+// errors in both paths.
+fn resync_crc<R: Read + Seek>(
+    pages: &mut PageReader<R>,
+    end: Option<u64>,
+) -> Result<bool, container::Error> {
+    let start = pages
+        .position()
+        .checked_add(1)
+        .ok_or(container::Error::LimitExceeded("recovery offset"))?;
+    if end.is_some_and(|end| start >= end) {
+        return Ok(false);
+    }
+    let next = pages.inspect_source(|source| -> Result<_, container::Error> {
+        source.seek(SeekFrom::Start(start))?;
+        let length = end.map_or(u64::MAX, |end| end - start);
+        let mut search = PageReader::with_mode(source.take(length), SyncMode::Recover);
+        search
+            .next_page()?
+            .map(|page| {
+                start
+                    .checked_add(page.offset)
+                    .ok_or(container::Error::LimitExceeded("recovery offset"))
+            })
+            .transpose()
+    })??;
+    if let Some(next) = next {
+        pages.seek(next)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Sequential playback with verified boundaries. Ordinary opening uses bounded
+/// prefix/tail probes; explicit recovery scans surviving pages before playback.
+/// Every returned audio page is verified again as it is read.
 pub struct OggLinearReader<R> {
     pages: PageReader<R>,
     stream: SeekStream,
@@ -327,7 +731,9 @@ pub struct OggLinearReader<R> {
     failed: bool,
     position: u64,
     last_span: u64,
-    prefix_end_page: container::GranuleLocation,
+    prefix_end_page: Option<container::GranuleLocation>,
+    verified_end: Option<container::GranuleLocation>,
+    recovery_header_end: Option<u64>,
     physical_len: u64,
     options: SeekOptions,
     from_start: bool,
@@ -341,7 +747,6 @@ impl<R: Read + Seek> OggLinearReader<R> {
     /// source for full indexing if the layout or options need it.
     pub fn try_open(mut reader: R, mut options: SeekOptions) -> Result<Self, R> {
         if options.seek_behavior != SeekBehavior::Retained
-            || options.allow_missing_completed_granules
             || options.eos_behavior != EosBehavior::Vorbis
             || options.trim_to_final_granule
         {
@@ -380,8 +785,67 @@ impl<R: Read + Seek> OggLinearReader<R> {
             failed: false,
             position: 0,
             last_span: 0,
-            prefix_end_page,
+            prefix_end_page: Some(prefix_end_page),
+            verified_end: None,
+            recovery_header_end: None,
             physical_len,
+            options,
+            from_start: true,
+            timeline_origin,
+            next_sequence: None,
+            reanchoring: false,
+        })
+    }
+
+    /// Open a single verified stream even when its final EOS page is missing
+    /// or physically truncated. This explicitly performs a full forward page
+    /// scan. Headers remain strict; CRC failures and forward missing audio
+    /// pages can be recovered after setup. Complete surviving pages and codec
+    /// timing still validate. Unknown granules retain audio only when explicitly
+    /// enabled. Incomplete final fragments are dropped. Known granules restore
+    /// the source clock without inserting PCM for lost pages, so the declared
+    /// duration can exceed the number of frames actually emitted after damage.
+    ///
+    /// Strict container/index APIs are unaffected. The source must remain
+    /// unchanged; playback and seeks stop at the recorded verified prefix.
+    /// Failure returns the original source and cause with its position unspecified.
+    pub fn try_open_recovering(
+        mut reader: R,
+        mut options: SeekOptions,
+    ) -> Result<Self, (R, Error)> {
+        options.packet_preroll = false;
+        let probe = match probe_recovered(&mut reader, options, true) {
+            Ok(probe) => probe,
+            Err(error) => return Err((reader, error)),
+        };
+        let decoder = match probe.setup.map(|setup| packet_decoder(setup, options)) {
+            Some(Ok(decoder)) => decoder,
+            Some(Err(error)) => return Err((reader, error)),
+            None => return Err((reader, Error::Invalid("missing recovered Vorbis setup"))),
+        };
+        if let Err(error) = reader.rewind() {
+            return Err((reader, container::Error::from(error).into()));
+        }
+        let capture = PacketCapture::with_validation(
+            probe.stream.info.id.serial,
+            options.container_limits,
+            options.validation(),
+        );
+        let timeline_origin = probe.stream.origin;
+        Ok(Self {
+            pages: PageReader::new(reader),
+            stream: probe.stream,
+            capture,
+            decoder,
+            pending_page: false,
+            finished: false,
+            failed: false,
+            position: 0,
+            last_span: 0,
+            prefix_end_page: probe.prefix_end_page,
+            verified_end: probe.verified_end,
+            recovery_header_end: probe.recovery_header_end,
+            physical_len: probe.physical_len,
             options,
             from_start: true,
             timeline_origin,
@@ -402,6 +866,7 @@ impl<R: Read + Seek> OggLinearReader<R> {
 
     /// Seek by retained frames using a verified page and one overlap packet.
     /// `false` leaves the cursor unchanged and requests a complete index.
+    /// Recovered streams restart from zero when sparse pre-roll is unavailable.
     /// A seek error is terminal until a successful seek.
     pub fn try_seek(&mut self, target: u64) -> Result<bool, Error> {
         let result = self.seek_inner(target);
@@ -430,13 +895,15 @@ impl<R: Read + Seek> OggLinearReader<R> {
             self.options.container_limits,
             self.options.validation(),
         );
-        let from_start = gp < self.prefix_end_page.header.granule_position;
+        let mut from_start = self
+            .prefix_end_page
+            .is_none_or(|first| gp < first.header.granule_position);
         let sequence = if from_start {
             self.pages.seek(0)?;
             self.decoder.reset_at(0);
             None
         } else {
-            let search = self.prefix_end_page.offset..self.physical_len;
+            let search = self.prefix_end_page.unwrap().offset..self.physical_len;
             let decoder = &mut self.decoder;
             let anchor = self.pages.inspect_source(|source| -> Result<_, Error> {
                 let Some(base) = container::find_granule(source, search, serial, gp)? else {
@@ -479,11 +946,20 @@ impl<R: Read + Seek> OggLinearReader<R> {
                 })?;
                 primed.transpose()
             })??;
-            let Some(base) = anchor else {
+            if let Some(base) = anchor {
+                self.pages.seek(base.offset + u64::from(base.length))?;
+                Some(base.header.sequence.wrapping_add(1))
+            } else if self.verified_end.is_some() || self.options.allow_missing_completed_granules {
+                // A missing granule or an unavailable sparse pre-roll packet
+                // cannot require a strict full index for a recovered stream.
+                self.pages.seek(0)?;
+                self.decoder.reset_at(0);
+                capture.reset();
+                from_start = true;
+                None
+            } else {
                 return Ok(false);
-            };
-            self.pages.seek(base.offset + u64::from(base.length))?;
-            Some(base.header.sequence.wrapping_add(1))
+            }
         };
         self.capture = capture;
         self.pending_page = false;
@@ -511,15 +987,38 @@ impl<R: Read + Seek> OggLinearReader<R> {
     }
 
     fn read_inner(&mut self, emit: &mut impl FnMut(OggEvent<'_>)) -> Result<bool, Error> {
-        let located = if self.pending_page {
-            self.pages.current_page()
-        } else {
-            self.pages.next_page()?
-        };
-        let located = located.ok_or(Error::Container(container::Error::Truncated))?;
+        if !self.pending_page {
+            loop {
+                match self.pages.next_page().map(|page| page.is_some()) {
+                    Ok(true) => break,
+                    Ok(false) => return Err(Error::Container(container::Error::Truncated)),
+                    Err(container::Error::Checksum { .. })
+                        if self
+                            .recovery_header_end
+                            .is_some_and(|end| self.pages.position() >= end) =>
+                    {
+                        if !resync_crc(&mut self.pages, Some(self.physical_len))? {
+                            return Err(Error::Container(container::Error::Truncated));
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        let located = self
+            .pages
+            .current_page()
+            .ok_or(Error::Container(container::Error::Truncated))?;
         let page = located.page;
         let header = page.header();
         let stream = &self.stream;
+        if let Some(end) = self.verified_end
+            && (located.offset > end.offset
+                || (located.offset == end.offset
+                    && (header != end.header || page.bytes().len() != end.length as usize)))
+        {
+            return Err(Error::Invalid("source changed after Vorbis recovery scan"));
+        }
         if header.serial != stream.info.id.serial {
             return Err(Error::Invalid(
                 "Vorbis logical stream changed after the boundary probe",
@@ -530,11 +1029,20 @@ impl<R: Read + Seek> OggLinearReader<R> {
                 .next_sequence
                 .is_some_and(|sequence| header.sequence != sequence)
             {
-                if located.offset <= self.prefix_end_page.offset || header.is_bos() {
+                if self
+                    .recovery_header_end
+                    .is_some_and(|end| located.offset < end)
+                    || (self.verified_end.is_none()
+                        && self
+                            .prefix_end_page
+                            .is_some_and(|first| located.offset <= first.offset))
+                    || header.is_bos()
+                {
                     return Err(Error::Invalid(
                         "Vorbis headers changed after the boundary probe",
                     ));
                 }
+                forward_gap(header.serial, self.next_sequence.unwrap(), header.sequence)?;
                 // An unavailable page can leave part of a packet on either side
                 // of the hole. Start packet assembly at the new page, retaining
                 // the last decoded Vorbis block for overlap with the next packet.
@@ -583,7 +1091,14 @@ impl<R: Read + Seek> OggLinearReader<R> {
             } else {
                 self.timeline_origin + self.decoder.position() as i128
             };
-            let got = granule(header.granule_position)? as i128;
+            let got = if header.is_eos()
+                && header.granule_position == UNKNOWN_GRANULE_POSITION
+                && self.verified_end.is_some()
+            {
+                stream.end.end_granule as i128
+            } else {
+                granule(header.granule_position)? as i128
+            };
             if header.is_eos() {
                 self.capture.finish()?;
                 if got != stream.end.end_granule as i128
@@ -609,6 +1124,22 @@ impl<R: Read + Seek> OggLinearReader<R> {
             } else if expected != got {
                 return Err(Error::Invalid("linear playback page granule"));
             }
+        }
+        if complete
+            && !header.is_eos()
+            && self
+                .verified_end
+                .is_some_and(|end| located.offset == end.offset)
+        {
+            if self.position != stream.end.emitted_frames
+                || self.timeline_origin + self.decoder.position() as i128
+                    != stream.end.end_granule as i128
+            {
+                return Err(Error::Invalid("recovered Vorbis endpoint changed"));
+            }
+            self.capture.reset();
+            self.finished = true;
+            emit(OggEvent::StreamEnd(stream.end));
         }
         Ok(true)
     }

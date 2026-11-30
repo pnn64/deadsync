@@ -1,0 +1,481 @@
+use deadlib_audio_decode::{
+    DecodeOptions, Reader, file_length_seconds, open_file, snap_start_forward_to_packet,
+};
+use deadlib_audio_decode_ogg::{EOS, MAX_PAGE_SIZE, Page, PageHeader, encode_page};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const CREDITS: &str = "music/credits.ogg";
+const SRPG10: &str = "music/SRPG10-GameOver.ogg";
+const BOOM: &str = "sounds/boom.ogg";
+
+struct TempOgg(PathBuf);
+
+impl TempOgg {
+    fn new(bytes: &[u8]) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fixture = Self(std::env::temp_dir().join(format!(
+            "deadsync-vorbis-recovery-{}-{stamp}-{}.ogg",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&fixture.0)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+        fixture
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempOgg {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn asset_pages(asset: &str) -> Vec<Vec<u8>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets")
+        .join(asset);
+    let bytes = fs::read(path).unwrap();
+    let mut remaining = bytes.as_slice();
+    let mut pages = Vec::new();
+    while !remaining.is_empty() {
+        let (page, length) = Page::parse(remaining).unwrap();
+        pages.push(page.bytes().to_vec());
+        remaining = &remaining[length..];
+    }
+    assert!(
+        Page::parse(pages.last().unwrap())
+            .unwrap()
+            .0
+            .header()
+            .is_eos()
+    );
+    pages
+}
+
+fn edit_header(bytes: &mut Vec<u8>, edit: impl FnOnce(&mut PageHeader)) {
+    let (page, length) = Page::parse(bytes).unwrap();
+    assert_eq!(length, bytes.len());
+    let mut header = page.header();
+    edit(&mut header);
+    *bytes = encode_page(header, page.lacing(), page.body()).unwrap();
+}
+
+fn granule(bytes: &[u8]) -> u64 {
+    Page::parse(bytes).unwrap().0.header().granule_position
+}
+
+fn offset(pages: &[Vec<u8>], index: usize) -> usize {
+    pages[..index].iter().map(Vec::len).sum()
+}
+
+// End at a complete packet on an ordinary known-granule page. The unchanged
+// granule describes all its overlap PCM, so this adds no artificial end trim.
+fn closed_prefix(asset: &str, minimum_bytes: usize) -> Vec<Vec<u8>> {
+    let mut pages = asset_pages(asset);
+    let last = (4..pages.len() - 1)
+        .find(|&index| {
+            let page = Page::parse(&pages[index]).unwrap().0;
+            offset(&pages, index + 1) >= minimum_bytes
+                && page.completed_packets() != 0
+                && page.lacing().last() != Some(&255)
+                && page.header().granule_position != u64::MAX
+        })
+        .expect("bundled asset has a usable page boundary");
+    pages.truncate(last + 1);
+    edit_header(pages.last_mut().unwrap(), |header| header.flags |= EOS);
+    pages
+}
+
+fn unknown_granule(pages: &mut [Vec<u8>], index: usize) {
+    let page = Page::parse(&pages[index]).unwrap().0;
+    assert!(page.completed_packets() != 0);
+    assert!(!page.header().is_eos());
+    edit_header(&mut pages[index], |header| {
+        header.granule_position = u64::MAX
+    });
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Damage {
+    Checksum,
+    Missing,
+}
+
+fn damage(mut pages: Vec<Vec<u8>>, index: usize, kind: Damage) -> Vec<u8> {
+    assert!(index > 2 && index + 1 < pages.len());
+    match kind {
+        Damage::Checksum => pages[index][22] ^= 1,
+        Damage::Missing => {
+            pages.remove(index);
+        }
+    }
+    pages.concat()
+}
+
+fn collect(reader: &mut Reader, channels: usize) -> Vec<i16> {
+    let mut packet = vec![12_345, -12_345];
+    let mut output = Vec::new();
+    let start = reader.current_frame();
+    while reader.read_dec_packet_into(&mut packet).unwrap() {
+        assert!(!packet.is_empty(), "successful reads must make progress");
+        assert_eq!(packet.len() % channels, 0);
+        output.extend_from_slice(&packet);
+        assert_eq!(
+            reader.current_frame(),
+            start + (output.len() / channels) as u64,
+            "application cursor counts emitted frames, including after a hole"
+        );
+    }
+    assert!(packet.is_empty(), "EOF clears the caller's packet");
+    assert!(!reader.read_dec_packet_into(&mut packet).unwrap());
+    output
+}
+
+struct Decoded {
+    reader: Reader,
+    channels: usize,
+    rate: u32,
+    hint: u64,
+    seconds: f32,
+    pcm: Vec<i16>,
+}
+
+fn decode(path: &Path) -> Decoded {
+    let mut opened = open_file(path, DecodeOptions::default()).unwrap();
+    assert!(matches!(&opened.reader, Reader::Ogg(_)));
+    assert_eq!(opened.reader.current_frame(), 0);
+    let pcm = collect(&mut opened.reader, opened.channels);
+    Decoded {
+        reader: opened.reader,
+        channels: opened.channels,
+        rate: opened.sample_rate_hz,
+        hint: opened.frames_total_hint.unwrap(),
+        seconds: file_length_seconds(path, DecodeOptions::default()).unwrap(),
+        pcm,
+    }
+}
+
+fn assert_pcm(actual: &[i16], expected: &[i16], context: &str) {
+    assert_eq!(actual.len(), expected.len(), "PCM length: {context}");
+    if let Some(index) = actual.iter().zip(expected).position(|(a, b)| a != b) {
+        panic!(
+            "PCM mismatch for {context} at sample {index}: {} != {}",
+            actual[index], expected[index]
+        );
+    }
+}
+
+fn seek_window(decoded: &mut Decoded, target: u64) -> Vec<i16> {
+    decoded.reader.seek_frame(target).unwrap();
+    assert_eq!(decoded.reader.current_frame(), target);
+    let mut output = Vec::new();
+    let mut packet = Vec::new();
+    let wanted = 512 * decoded.channels;
+    while output.len() < wanted && decoded.reader.read_dec_packet_into(&mut packet).unwrap() {
+        assert!(!packet.is_empty());
+        output.extend_from_slice(&packet);
+    }
+    output.truncate(wanted);
+    output
+}
+
+fn assert_duration(decoded: &Decoded, frames: u64) {
+    assert_eq!(decoded.hint, frames);
+    assert_eq!(
+        decoded.seconds.to_bits(),
+        ((frames as f64 / f64::from(decoded.rate)) as f32).to_bits()
+    );
+}
+
+#[test]
+fn missing_or_partial_final_page_retains_verified_pcm_and_exact_seeks() {
+    for (asset, pages) in [
+        (BOOM, asset_pages(BOOM)),
+        (CREDITS, closed_prefix(CREDITS, 256 * 1024)),
+    ] {
+        let original = TempOgg::new(&pages.concat());
+        let expected = decode(original.path());
+        let last = pages.len() - 1;
+        assert_duration(&expected, granule(&pages[last]));
+        assert_eq!(
+            (expected.pcm.len() / expected.channels) as u64,
+            expected.hint
+        );
+        let retained_frames = granule(&pages[last - 1]);
+        assert!(retained_frames > 0 && retained_frames < expected.hint);
+        let prefix = &expected.pcm[..retained_frames as usize * expected.channels];
+        let final_start = offset(&pages, last);
+        let bytes = pages.concat();
+        // A missing page, partial fixed header, partial body and missing last
+        // byte must all discard that unverified final page in its entirety.
+        for tail_bytes in [0, 13, pages[last].len() / 2, pages[last].len() - 1] {
+            let fixture = TempOgg::new(&bytes[..final_start + tail_bytes]);
+            let mut actual = decode(fixture.path());
+            assert_eq!(actual.channels, expected.channels);
+            assert_eq!(actual.rate, expected.rate);
+            assert_duration(&actual, retained_frames);
+            assert_pcm(&actual.pcm, prefix, asset);
+            for target in [
+                0,
+                1,
+                retained_frames / 2,
+                retained_frames - 1,
+                retained_frames,
+            ] {
+                let begin = target as usize * actual.channels;
+                let end = (begin + 512 * actual.channels).min(prefix.len());
+                assert_pcm(
+                    &seek_window(&mut actual, target),
+                    &prefix[begin..end],
+                    asset,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn clean_legacy_granules_preserve_pcm_duration_and_unsnapped_preview() {
+    let mut pages = asset_pages(BOOM);
+    let original = TempOgg::new(&pages.concat());
+    let expected = decode(original.path());
+    assert_eq!(expected.hint, 17_152);
+    assert!(
+        snap_start_forward_to_packet(original.path(), 0.1)
+            .unwrap()
+            .is_some()
+    );
+    unknown_granule(&mut pages, 2);
+    let fixture = TempOgg::new(&pages.concat());
+    let mut actual = decode(fixture.path());
+    assert_duration(&actual, expected.hint);
+    assert_pcm(&actual.pcm, &expected.pcm, "clean legacy");
+    assert_eq!(
+        snap_start_forward_to_packet(fixture.path(), 0.1).unwrap(),
+        None
+    );
+    for target in [0, 1, 8_000, expected.hint - 1, expected.hint] {
+        let begin = target as usize * actual.channels;
+        let end = (begin + 512 * actual.channels).min(expected.pcm.len());
+        assert_pcm(
+            &seek_window(&mut actual, target),
+            &expected.pcm[begin..end],
+            "legacy seek",
+        );
+    }
+}
+
+#[test]
+fn unknown_granules_after_opening_probe_preserve_verified_audio() {
+    let mut pages = closed_prefix(CREDITS, 1024 * 1024 + MAX_PAGE_SIZE);
+    assert!(offset(&pages, pages.len()) > 1024 * 1024);
+    let late = (2..pages.len() - 1)
+        .find(|&index| offset(&pages, index) > 64 * 1024)
+        .unwrap();
+    let before = granule(&pages[late - 1]);
+    let after = granule(&pages[late]);
+    let original = TempOgg::new(&pages.concat());
+    let expected = decode(original.path());
+    unknown_granule(&mut pages, late);
+    let fixture = TempOgg::new(&pages.concat());
+    let mut actual = decode(fixture.path());
+    assert_duration(&actual, expected.hint);
+    // Unknown timing is not evidence that CRC-verified audio should be dropped.
+    assert_pcm(&actual.pcm, &expected.pcm, "late unknown granule");
+    assert!(expected.hint >= 2 * u64::from(expected.rate));
+    assert!(expected.pcm.len() <= 32 * 1024 * 1024);
+    assert!(offset(&pages, pages.len()) <= 16 * 1024 * 1024);
+    let cursor = actual.reader.current_frame();
+    let parallel = actual.reader.try_load_parallel(DecodeOptions::default());
+    if std::thread::available_parallelism().is_ok_and(|count| count.get() > 1) {
+        // This is the only parallel-load attempt in this integration test
+        // binary, so no other test can hold the loader's shared slot.
+        assert!(
+            parallel.is_some(),
+            "eligible late-granule load uses both halves"
+        );
+    }
+    if let Some(pcm) = parallel {
+        assert_pcm(&pcm, &expected.pcm, "late-granule parallel load");
+    }
+    assert_eq!(actual.reader.current_frame(), cursor);
+    for target in [
+        before - 1,
+        before,
+        (before + after) / 2,
+        after + 1,
+        expected.hint - 1,
+    ] {
+        let begin = target as usize * actual.channels;
+        let end = (begin + 512 * actual.channels).min(expected.pcm.len());
+        assert_pcm(
+            &seek_window(&mut actual, target),
+            &expected.pcm[begin..end],
+            "late seek",
+        );
+    }
+}
+
+fn combined_recovery(asset: &str, minimum_bytes: usize, lost: usize, deferred_anchor: bool) {
+    let pages = closed_prefix(asset, minimum_bytes);
+    if deferred_anchor {
+        assert!(offset(&pages, 3) < MAX_PAGE_SIZE);
+        assert!(offset(&pages, 4) > MAX_PAGE_SIZE);
+    }
+    assert!(lost + 4 < pages.len());
+    let end = granule(pages.last().unwrap());
+    let later = granule(&pages[lost + 3]) + 17;
+    assert!(later + 512 < end);
+    for kind in [Damage::Checksum, Damage::Missing] {
+        let control = TempOgg::new(&damage(pages.clone(), lost, kind));
+        let mut expected = decode(control.path());
+        assert_duration(&expected, end);
+        assert!(((expected.pcm.len() / expected.channels) as u64) < end);
+        let mut legacy = pages.clone();
+        unknown_granule(&mut legacy, 2);
+        // The first surviving page supplies no new landmark either: recovery
+        // must remain pending until a subsequent known granule can reanchor it.
+        unknown_granule(&mut legacy, lost + 1);
+        let fixture = TempOgg::new(&damage(legacy, lost, kind));
+        let mut actual = decode(fixture.path());
+        assert_eq!(actual.channels, expected.channels);
+        assert_eq!(actual.rate, expected.rate);
+        assert_duration(&actual, end);
+        assert_pcm(&actual.pcm, &expected.pcm, &format!("{asset}/{kind:?}"));
+        assert_eq!(
+            snap_start_forward_to_packet(fixture.path(), 0.1).unwrap(),
+            None
+        );
+        // Missing audio has no unique sequential slice at a source-clock seek.
+        // Compare healthy intervals before and after the hole with the exact
+        // same transport damage, then seek backwards after reaching EOF.
+        for target in [0, 1, later, end - 1, end, 1] {
+            let reference = seek_window(&mut expected, target);
+            assert_pcm(
+                &seek_window(&mut actual, target),
+                &reference,
+                "combined seek",
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_granules_and_page_damage_preserve_surviving_pcm() {
+    combined_recovery(CREDITS, 256 * 1024, 20, false);
+}
+
+#[test]
+fn legacy_and_damage_recover_when_first_known_anchor_exceeds_probe() {
+    combined_recovery(SRPG10, 512 * 1024, 5, true);
+}
+
+#[test]
+fn missing_eos_after_a_hole_and_unknown_granule_keeps_verified_endpoint() {
+    let mut pages = closed_prefix(CREDITS, 256 * 1024);
+    let last = pages.len() - 1;
+    let end = granule(&pages[last]);
+    let later = granule(&pages[23]) + 17;
+    let following = asset_pages(CREDITS)[last + 1].clone();
+    unknown_granule(&mut pages, 21);
+    let control = TempOgg::new(&damage(pages.clone(), 20, Damage::Missing));
+    let mut expected = decode(control.path());
+    assert_duration(&expected, end);
+    assert!(((expected.pcm.len() / expected.channels) as u64) < end);
+
+    // The control's final known granule is an ordinary untrimmed endpoint.
+    // Remove only EOS, then optionally append the next page's partial header.
+    // The earlier hole and unknown surviving page are identical in both files.
+    edit_header(&mut pages[last], |header| header.flags &= !EOS);
+    let verified = damage(pages, 20, Damage::Missing);
+    for tail_bytes in [0, 13] {
+        let mut bytes = verified.clone();
+        bytes.extend_from_slice(&following[..tail_bytes]);
+        let fixture = TempOgg::new(&bytes);
+        let mut actual = decode(fixture.path());
+        assert_eq!(actual.channels, expected.channels);
+        assert_eq!(actual.rate, expected.rate);
+        // Source-clock duration still includes the hole; emitted PCM does not.
+        assert_duration(&actual, end);
+        assert_pcm(&actual.pcm, &expected.pcm, "missing EOS after a hole");
+        for target in [0, 1, later, end - 1, end, 1] {
+            let reference = seek_window(&mut expected, target);
+            assert_pcm(
+                &seek_window(&mut actual, target),
+                &reference,
+                "missing-EOS recovery seek",
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the rebuilt pinned DEADLIB_LIBVORBIS_ORACLE with oggpcm16recover"]
+fn recovery_pcm16_matches_pinned_libvorbis() {
+    let oracle = std::env::var_os("DEADLIB_LIBVORBIS_ORACLE").expect("set oracle path");
+    let boom = asset_pages(BOOM);
+    let mut legacy = boom.clone();
+    unknown_granule(&mut legacy, 2);
+    let mut cases = vec![
+        ("clean legacy", legacy.concat(), false),
+        ("missing EOS", boom[..boom.len() - 1].concat(), false),
+    ];
+    let mut late = closed_prefix(CREDITS, 1024 * 1024 + MAX_PAGE_SIZE);
+    let page = (2..late.len() - 1)
+        .find(|&index| offset(&late, index) > 64 * 1024)
+        .unwrap();
+    unknown_granule(&mut late, page);
+    cases.push(("late granule", late.concat(), false));
+    for (asset, minimum_bytes, lost) in [(CREDITS, 256 * 1024, 20), (SRPG10, 512 * 1024, 5)] {
+        let mut pages = closed_prefix(asset, minimum_bytes);
+        unknown_granule(&mut pages, 2);
+        unknown_granule(&mut pages, lost + 1);
+        for kind in [Damage::Checksum, Damage::Missing] {
+            cases.push((asset, damage(pages.clone(), lost, kind), true));
+        }
+    }
+    for (name, bytes, has_hole) in cases {
+        let fixture = TempOgg::new(&bytes);
+        let reference = std::process::Command::new(&oracle)
+            .arg("oggpcm16recover")
+            .arg(fixture.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&reference.stderr);
+        assert!(reference.status.success(), "{name}: {stderr}");
+        let holes = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("holes\t"))
+            .expect("oracle reports its recovery events")
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(holes != 0, has_hole, "{name}: {stderr}");
+        assert_eq!(reference.stdout.len() % 2, 0);
+        let expected: Vec<_> = reference
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&sample| i16::from_le_bytes(sample))
+            .collect();
+        let actual = decode(fixture.path());
+        assert_pcm(&actual.pcm, &expected, name);
+    }
+}
