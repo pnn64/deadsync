@@ -213,10 +213,16 @@ fn add_stereo_vectors<const DIM: usize>(
     }
     let vectors = book.vector_table::<DIM>()?;
     let (full, tail) = dest.as_chunks_mut::<DIM>();
-    for samples in full {
-        let vector = &vectors[book.decode_scalar(bits)? as usize];
-        for i in 0..DIM {
-            samples[i] += vector[i];
+    if DIM == 2
+        && let Some(decoder) = book.prefix_vector_decoder(vectors)
+    {
+        decoder.add_vectors(bits, full)?;
+    } else {
+        for samples in full {
+            let vector = &vectors[book.decode_scalar(bits)? as usize];
+            for i in 0..DIM {
+                samples[i] += vector[i];
+            }
         }
     }
     if !tail.is_empty() {
@@ -763,6 +769,114 @@ mod tests {
                 },
             )
             .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod prefix_partition_tests {
+    use super::*;
+    use crate::{Limits, bitpack::BitWriter};
+
+    fn vector_book(lengths: &[u8]) -> Codebook {
+        let mut packed = BitWriter::new();
+        for (value, width) in [
+            (0x564342, 24),
+            (2, 16),
+            (lengths.len() as u32, 24),
+            (0, 1),
+            (1, 1),
+        ] {
+            packed.write(value, width).unwrap();
+        }
+        for &length in lengths {
+            packed.write(u32::from(length != 0), 1).unwrap();
+            if length != 0 {
+                packed.write(u32::from(length - 1), 5).unwrap();
+            }
+        }
+        for (value, width) in [(2, 4), (0, 32), ((788 << 21) | 1, 32), (3, 4), (0, 1)] {
+            packed.write(value, width).unwrap();
+        }
+        for entry in 0..lengths.len() {
+            packed.write((entry * 3 % 16) as u32, 4).unwrap();
+            packed.write((entry * 7 % 16) as u32, 4).unwrap();
+        }
+        Codebook::read(
+            &mut BitReader::new(&packed.finish().unwrap()),
+            &Limits::default(),
+        )
+        .unwrap()
+    }
+
+    fn state(bits: &BitReader<'_>) -> (usize, usize, bool) {
+        (bits.position(), bits.remaining(), bits.is_exhausted())
+    }
+
+    #[test]
+    fn accelerated_stereo_matches_planar_on_partial_vectors_and_truncation() {
+        let mut deep: Vec<u8> = (1..=32).collect();
+        deep.push(32);
+        for lengths in [vec![2, 4, 4, 4, 4, 2, 3, 3], deep] {
+            let books = [vector_book(&[1]), vector_book(&lengths)];
+            assert!(
+                books[1]
+                    .prefix_vector_decoder(books[1].vector_table::<2>().unwrap())
+                    .is_some()
+            );
+            let config = Residue {
+                kind: 2,
+                begin: 1,
+                end: 36,
+                partition_size: 5,
+                classbook: 0,
+                books: vec![[Some(1), Some(1), None, None, None, None, None, None]],
+            };
+            for layout in [Residue2Layout::Interleaved, Residue2Layout::Libvorbis] {
+                for behavior in [ResidueBehavior::Vorbis, ResidueBehavior::Libvorbis] {
+                    for payload in [
+                        [0; 12],
+                        [255; 12],
+                        [
+                            0xfe, 0xff, 0xff, 0xff, 0x51, 0x83, 0x19, 0x42, 0x53, 0xaa, 0x55, 0xff,
+                        ],
+                    ] {
+                        for length in 0..=payload.len() {
+                            for offset in 0..8 {
+                                let mut bits = BitReader::new(&payload[..length]);
+                                let mut reference_bits = bits.clone();
+                                assert_eq!(bits.read(offset), reference_bits.read(offset));
+                                let mut planar = [0.125; 64];
+                                let mut stereo = [0.125; 64];
+                                let mut out = Output {
+                                    behavior,
+                                    layout,
+                                    spectrum: &mut planar,
+                                    stride: 32,
+                                    bins: 32,
+                                    bundle: &[0, 1],
+                                    nonzero: &[true, true],
+                                    classes: &mut [0; 7],
+                                };
+                                let reference =
+                                    decode(&config, &books, &mut reference_bits, &mut out);
+                                out.spectrum = &mut stereo;
+                                out.classes.fill(0);
+                                let actual = decode_stereo(&config, &books, &mut bits, &mut out);
+                                assert_eq!(actual, reference, "length={length}, offset={offset}");
+                                assert_eq!(state(&bits), state(&reference_bits));
+                                for (bin, samples) in stereo.as_chunks::<2>().0.iter().enumerate() {
+                                    assert_eq!(
+                                        [samples[0].to_bits(), samples[1].to_bits()],
+                                        [planar[bin].to_bits(), planar[32 + bin].to_bits()],
+                                        "bin={bin}, length={length}, offset={offset}",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

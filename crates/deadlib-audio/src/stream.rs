@@ -551,6 +551,39 @@ fn music_decoder_thread_loop(
     writer: &mut MusicBlockWriter,
     context: MusicDecodeContext,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut backpressure = MusicBackpressure::new(
+        context.output.sample_rate_hz,
+        writer.capacity_blocks(),
+        context.generation,
+    );
+    let result = decode_music_segments(
+        path,
+        cut,
+        looping,
+        control,
+        writer,
+        context,
+        &mut backpressure,
+    );
+    // A decoder error can leave valid PCM below the normal transition prefill.
+    // Publish that prefix on completion while preserving the original error.
+    // finish_generation also checks that the current generation was produced.
+    if !control.stop_signal.load(Ordering::Acquire) {
+        backpressure.finish_generation(writer, control.generation.load(Ordering::Acquire));
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_music_segments(
+    path: PathBuf,
+    cut: Cut,
+    looping: bool,
+    control: &MusicControl,
+    writer: &mut MusicBlockWriter,
+    context: MusicDecodeContext,
+    backpressure: &mut MusicBackpressure,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let MusicControl {
         stop_signal: stop,
         rate_bits,
@@ -565,8 +598,6 @@ fn music_decoder_thread_loop(
 
     let out_ch = context.output.channels;
     let out_hz = context.output.sample_rate_hz;
-    let mut backpressure =
-        MusicBackpressure::new(out_hz, writer.capacity_blocks(), context.generation);
     let is_ogg_stream = matches!(&reader, decode::Reader::Ogg(_));
 
     debug!(
@@ -592,7 +623,7 @@ fn music_decoder_thread_loop(
                 cut.start_sec,
                 music_sec_per_frame,
                 control,
-                &mut backpressure,
+                backpressure,
             )?;
         }
     }
@@ -800,7 +831,7 @@ fn music_decoder_thread_loop(
                                 music_sec_per_frame,
                             },
                             control,
-                            &mut backpressure,
+                            backpressure,
                         )?;
                     } else {
                         if in_ch == out_ch {
@@ -823,7 +854,7 @@ fn music_decoder_thread_loop(
                                 music_sec_per_frame,
                             },
                             control,
-                            &mut backpressure,
+                            backpressure,
                         )?;
                     }
                 }
@@ -864,7 +895,7 @@ fn music_decoder_thread_loop(
                             music_sec_per_frame,
                         },
                         control,
-                        &mut backpressure,
+                        backpressure,
                     )?;
                 }
                 if finished {
@@ -876,7 +907,9 @@ fn music_decoder_thread_loop(
             }
         }
 
-        if !looping || stop.load(Ordering::Acquire) {
+        // An empty cut or a start beyond EOF never reaches push backpressure.
+        // Reopening it cannot make progress and would spin until cancellation.
+        if !looping || frames_emitted_total == 0 || stop.load(Ordering::Acquire) {
             break 'main_loop;
         }
         match decode::open_file(&path, context.decode_options) {
@@ -889,9 +922,6 @@ fn music_decoder_thread_loop(
                 break 'main_loop;
             }
         }
-    }
-    if !stop.load(Ordering::Acquire) {
-        backpressure.finish_generation(writer, generation.load(Ordering::Acquire));
     }
     Ok(())
 }
@@ -936,9 +966,13 @@ pub fn load_and_resample_sfx(
         );
     }
     let mut reader = opened.reader;
-    resample_sfx(opened.channels, opened.sample_rate_hz, opened.frames_total_hint, output, |out| {
-        reader.read_dec_packet_into(out)
-    })
+    resample_sfx(
+        opened.channels,
+        opened.sample_rate_hz,
+        opened.frames_total_hint,
+        output,
+        |out| reader.read_dec_packet_into(out),
+    )
 }
 
 /// Decodes bundled WAV bytes at preparation time and maps them to the output format.
@@ -947,9 +981,13 @@ pub fn load_and_resample_wav_sfx(
     output: OutputFormat,
 ) -> Result<Arc<[i16]>, Box<dyn std::error::Error + Send + Sync>> {
     let mut reader = decode::wav::open_bytes(bytes)?;
-    resample_sfx(reader.channels(), reader.sample_rate_hz(), Some(reader.frames_total()), output, |out| {
-        reader.read_dec_packet_into(out)
-    })
+    resample_sfx(
+        reader.channels(),
+        reader.sample_rate_hz(),
+        Some(reader.frames_total()),
+        output,
+        |out| reader.read_dec_packet_into(out),
+    )
 }
 
 // Decode directly into the final shared allocation when the bounded length hint
@@ -1132,6 +1170,154 @@ mod tests {
             preserve_pitch: AtomicBool::new(false),
             generation: AtomicU64::new(generation),
             wake: DecoderWake::new(),
+        }
+    }
+
+    struct TerminalWav(std::path::PathBuf);
+
+    impl TerminalWav {
+        fn new(actual_frames: u32, declared_frames: u32) -> Self {
+            static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "deadlib-terminal-playback-{}-{id}.wav",
+                std::process::id()
+            ));
+            let size = declared_frames * 2;
+            let mut bytes = Vec::with_capacity(44 + actual_frames as usize * 2);
+            bytes.extend_from_slice(b"RIFF");
+            bytes.extend_from_slice(&(36 + size).to_le_bytes());
+            bytes.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+            bytes.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+            bytes.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+            bytes.extend_from_slice(b"\x02\0\x10\0data");
+            bytes.extend_from_slice(&size.to_le_bytes());
+            for _ in 0..actual_frames {
+                bytes.extend_from_slice(&12_000_i16.to_le_bytes());
+            }
+            std::fs::write(&path, bytes).expect("write terminal playback fixture");
+            Self(path)
+        }
+    }
+
+    impl Drop for TerminalWav {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn partial_prefill_finalization_preserves_the_decode_error() {
+        const GENERATION: u64 = 81;
+        let wav = TerminalWav::new(4_096, 8_192);
+        let (mut stream, _render) = music_transport(SAMPLE_RATE, 2);
+        let control = control(GENERATION);
+        let result = super::music_decoder_thread_loop(
+            wav.0.clone(),
+            super::Cut::default(),
+            false,
+            &control,
+            &mut stream.writer,
+            super::MusicDecodeContext {
+                decode_options: Default::default(),
+                output: OutputFormat {
+                    sample_rate_hz: SAMPLE_RATE,
+                    channels: 2,
+                },
+                generation: GENERATION,
+            },
+        );
+
+        let error = result.expect_err("finalizing a valid prefix must not hide its decode error");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::UnexpectedEof)
+        );
+        assert_eq!(
+            stream.writer.outstanding_blocks(),
+            4_096 / deadlib_audio_core::ring::MUSIC_BLOCK_FRAMES
+        );
+    }
+
+    #[test]
+    fn looping_empty_cuts_finish_without_cancellation() {
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        for (name, cut) in [
+            (
+                "zero length",
+                super::Cut {
+                    length_sec: 0.0,
+                    ..super::Cut::default()
+                },
+            ),
+            (
+                "start after EOF",
+                super::Cut {
+                    start_sec: 2.0,
+                    ..super::Cut::default()
+                },
+            ),
+        ] {
+            let wav = TerminalWav::new(32, 32);
+            let (stream, _render) = music_transport(SAMPLE_RATE, 2);
+            let control = Arc::new(control(82));
+            let worker_control = Arc::clone(&control);
+            let path = wav.0.clone();
+            let thread = std::thread::spawn(move || {
+                worker_control.wake.register_current();
+                let mut writer = stream.writer;
+                let result = super::music_decoder_thread_loop(
+                    path,
+                    cut,
+                    true,
+                    &worker_control,
+                    &mut writer,
+                    super::MusicDecodeContext {
+                        decode_options: Default::default(),
+                        output: OutputFormat {
+                            sample_rate_hz: SAMPLE_RATE,
+                            channels: 2,
+                        },
+                        generation: 82,
+                    },
+                );
+                (writer, result)
+            });
+
+            // Wall-clock time only bounds a broken no-progress loop. On a
+            // failure, cancel and reap the worker before making assertions.
+            let deadline = Instant::now() + TIMEOUT;
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let completed_without_cancel = thread.is_finished();
+            if !completed_without_cancel {
+                control.stop_signal.store(true, Ordering::Release);
+                control.wake.notify();
+                let cleanup_deadline = Instant::now() + TIMEOUT;
+                while !thread.is_finished() && Instant::now() < cleanup_deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if !thread.is_finished() {
+                    // Do not turn a second cancellation defect into an
+                    // unbounded join in the test process.
+                    drop(thread);
+                    panic!("{name}: decoder ignored cancellation after its completion deadline");
+                }
+            }
+            let (writer, result) = thread.join().expect("decoder worker panicked");
+            assert!(
+                completed_without_cancel,
+                "{name}: an empty looping segment required cancellation"
+            );
+            result.expect("an empty segment should terminate successfully");
+            assert_eq!(
+                writer.outstanding_blocks(),
+                0,
+                "{name}: queued unexpected audio"
+            );
         }
     }
 
