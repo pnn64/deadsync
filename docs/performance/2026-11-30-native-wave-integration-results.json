@@ -1,0 +1,2886 @@
+{
+  "date": "2026-11-30",
+  "scope": "Native WAVE integration and Lua Sound duration timeline policy",
+  "baseline_commit": "e5614689fa4cb2e6511fb9a6650647ea2d077ab1",
+  "baseline_adapter_blob": "0e4b1f582cbdd511b594fc6d446896bfa17f8cea",
+  "baseline_adapter_sha256": "52d0573848413ed8c6891eeacedb98295953ec6f8196be9d504f6df5538764f5",
+  "environment": {
+    "cpu": "Intel Xeon E5-2696 v4 @ 2.20 GHz; 22 physical cores, 44 logical processors",
+    "host": "Windows x86_64-pc-windows-msvc",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.0\nLLVM version: 23.1.5",
+    "affinity_mask": "0x10",
+    "build": "release opt-level=3, lto=true, codegen-units=1, panic=abort; inherited target-feature=+crt-static"
+  },
+  "method": {
+    "rounds": 5,
+    "warmups_per_metric_per_implementation": 3,
+    "duration_open_samples_per_round": 101,
+    "seek_samples_per_round": 31,
+    "full_samples_per_round": 31,
+    "full_pairing": "Alternate before/current order for every measured pair; also reverse starting order each round.",
+    "other_pairing": "Run each implementation block in alternating order by round.",
+    "aggregation": "Median of the five per-round medians for each implementation; percent = (current/before - 1)*100.",
+    "duration": "Open, native metadata duration probe, close.",
+    "open": "Open, validate and prime first 4096-frame packet (or entire shorter file), close.",
+    "seek": "Open and prime, seek halfway, read up to four packets, close.",
+    "full": "Open and prime, decode every packet into reusable PCM16 output, close.",
+    "fixtures": "Six generated stereo 48 kHz WAVs with deterministic varied samples. Short=960 frames (20 ms); long=1440000 frames (30 s)."
+  },
+  "summary": [
+    {
+      "file": "pcm16-short.wav",
+      "duration_ms": {
+        "before": 0.0852,
+        "current": 0.1047,
+        "change_percent": 22.887323943661976
+      },
+      "open_ms": {
+        "before": 0.0919,
+        "current": 0.1066,
+        "change_percent": 15.995647442872695
+      },
+      "seek_ms": {
+        "before": 0.0967,
+        "current": 0.1095,
+        "change_percent": 13.23681489141677
+      },
+      "full_ms": {
+        "before": 0.0923,
+        "current": 0.1054,
+        "change_percent": 14.192849404117002
+      }
+    },
+    {
+      "file": "pcm16-long.wav",
+      "duration_ms": {
+        "before": 0.0682,
+        "current": 0.0864,
+        "change_percent": 26.686217008797676
+      },
+      "open_ms": {
+        "before": 0.1302,
+        "current": 0.1597,
+        "change_percent": 22.657450076804906
+      },
+      "seek_ms": {
+        "before": 0.1615,
+        "current": 0.1693,
+        "change_percent": 4.8297213622291
+      },
+      "full_ms": {
+        "before": 2.3171,
+        "current": 2.4929,
+        "change_percent": 7.5870700444521155
+      }
+    },
+    {
+      "file": "pcm24-long.wav",
+      "duration_ms": {
+        "before": 0.0676,
+        "current": 0.0857,
+        "change_percent": 26.77514792899409
+      },
+      "open_ms": {
+        "before": 0.0849,
+        "current": 0.1013,
+        "change_percent": 19.3168433451119
+      },
+      "seek_ms": {
+        "before": 0.1308,
+        "current": 0.145,
+        "change_percent": 10.85626911314983
+      },
+      "full_ms": {
+        "before": 5.671,
+        "current": 5.7286,
+        "change_percent": 1.015693881149704
+      }
+    },
+    {
+      "file": "pcm32-long.wav",
+      "duration_ms": {
+        "before": 0.0681,
+        "current": 0.0857,
+        "change_percent": 25.844346549192366
+      },
+      "open_ms": {
+        "before": 0.0811,
+        "current": 0.0977,
+        "change_percent": 20.46855733662145
+      },
+      "seek_ms": {
+        "before": 0.1102,
+        "current": 0.126,
+        "change_percent": 14.337568058076222
+      },
+      "full_ms": {
+        "before": 4.693,
+        "current": 4.7401,
+        "change_percent": 1.0036224163648022
+      }
+    },
+    {
+      "file": "float32-long.wav",
+      "duration_ms": {
+        "before": 0.0678,
+        "current": 0.0844,
+        "change_percent": 24.48377581120944
+      },
+      "open_ms": {
+        "before": 0.0891,
+        "current": 0.1058,
+        "change_percent": 18.742985409652093
+      },
+      "seek_ms": {
+        "before": 0.1515,
+        "current": 0.1694,
+        "change_percent": 11.815181518151817
+      },
+      "full_ms": {
+        "before": 8.0136,
+        "current": 8.0221,
+        "change_percent": 0.10606968154136531
+      }
+    },
+    {
+      "file": "float64-long.wav",
+      "duration_ms": {
+        "before": 0.0677,
+        "current": 0.0854,
+        "change_percent": 26.144756277695723
+      },
+      "open_ms": {
+        "before": 0.0974,
+        "current": 0.1149,
+        "change_percent": 17.967145790554405
+      },
+      "seek_ms": {
+        "before": 0.1868,
+        "current": 0.2055,
+        "change_percent": 10.010706638115629
+      },
+      "full_ms": {
+        "before": 14.4487,
+        "current": 14.6595,
+        "change_percent": 1.4589547848595341
+      }
+    }
+  ],
+  "raw_rows": [
+    {
+      "file": "pcm16-short.wav",
+      "round": 0,
+      "implementation": "before",
+      "duration_ms": 0.0852,
+      "open_ms": 0.0935,
+      "seek_ms": 0.0967,
+      "full_ms": 0.0914
+    },
+    {
+      "file": "pcm16-short.wav",
+      "round": 0,
+      "implementation": "current",
+      "duration_ms": 0.1047,
+      "open_ms": 0.1064,
+      "seek_ms": 0.1095,
+      "full_ms": 0.1054
+    },
+    {
+      "file": "pcm16-short.wav",
+      "round": 1,
+      "implementation": "current",
+      "duration_ms": 0.1034,
+      "open_ms": 0.107,
+      "seek_ms": 0.1091,
+      "full_ms": 0.1044
+    },
+    {
+      "file": "pcm16-short.wav",
+      "round": 1,
+      "implementation": "before",
+      "duration_ms": 0.0855,
+      "open_ms": 0.0914,
+      "seek_ms": 0.0989,
+      "full_ms": 0.0923
+    },
+    {
+      "file": "pcm16-short.wav",
+      "round": 2,
+      "implementation": "before",
+      "duration_ms": 0.0861,
+      "open_ms": 0.0919,
+      "seek_ms": 0.0966,
+      "full_ms": 0.0934
+    },
+    {
+      "file": "pcm16-short.wav",
+      "round": 2,
+      "implementation": "current",
+      "duration_ms": 0.1061,
+      "open_ms": 0.1083,
+      "seek_ms": 0.1127,
+      "full_ms": 0.1061
+    },
+    {
+      "file": "pcm16-short.wav",
+      "round": 3,
+      "implementation": "current",
+      "duration_ms": 0.1049,
+      "open_ms": 0.1066,
+      "seek_ms": 0.1092,
+      "full_ms": 0.105
+    },
+    {
+      "file": "pcm16-short.wav",
+      "round": 3,
+      "implementation": "before",
+      "duration_ms": 0.0842,
+      "open_ms": 0.0924,
+      "seek_ms": 0.0968,
+      "full_ms": 0.0923
+    },
+    {
+      "file": "pcm16-short.wav",
+      "round": 4,
+      "implementation": "before",
+      "duration_ms": 0.083,
+      "open_ms": 0.0912,
+      "seek_ms": 0.096,
+      "full_ms": 0.094
+    },
+    {
+      "file": "pcm16-short.wav",
+      "round": 4,
+      "implementation": "current",
+      "duration_ms": 0.1044,
+      "open_ms": 0.1049,
+      "seek_ms": 0.1107,
+      "full_ms": 0.1072
+    },
+    {
+      "file": "pcm16-long.wav",
+      "round": 0,
+      "implementation": "before",
+      "duration_ms": 0.0676,
+      "open_ms": 0.1302,
+      "seek_ms": 0.164,
+      "full_ms": 2.3909
+    },
+    {
+      "file": "pcm16-long.wav",
+      "round": 0,
+      "implementation": "current",
+      "duration_ms": 0.0864,
+      "open_ms": 0.1634,
+      "seek_ms": 0.1822,
+      "full_ms": 2.5773
+    },
+    {
+      "file": "pcm16-long.wav",
+      "round": 1,
+      "implementation": "current",
+      "duration_ms": 0.0865,
+      "open_ms": 0.1597,
+      "seek_ms": 0.1693,
+      "full_ms": 2.5841
+    },
+    {
+      "file": "pcm16-long.wav",
+      "round": 1,
+      "implementation": "before",
+      "duration_ms": 0.0672,
+      "open_ms": 0.1358,
+      "seek_ms": 0.1615,
+      "full_ms": 2.3384
+    },
+    {
+      "file": "pcm16-long.wav",
+      "round": 2,
+      "implementation": "before",
+      "duration_ms": 0.069,
+      "open_ms": 0.1369,
+      "seek_ms": 0.1622,
+      "full_ms": 2.3169
+    },
+    {
+      "file": "pcm16-long.wav",
+      "round": 2,
+      "implementation": "current",
+      "duration_ms": 0.0854,
+      "open_ms": 0.1622,
+      "seek_ms": 0.1718,
+      "full_ms": 2.4929
+    },
+    {
+      "file": "pcm16-long.wav",
+      "round": 3,
+      "implementation": "current",
+      "duration_ms": 0.0856,
+      "open_ms": 0.1365,
+      "seek_ms": 0.1674,
+      "full_ms": 2.3274
+    },
+    {
+      "file": "pcm16-long.wav",
+      "round": 3,
+      "implementation": "before",
+      "duration_ms": 0.0682,
+      "open_ms": 0.1222,
+      "seek_ms": 0.0942,
+      "full_ms": 2.2698
+    },
+    {
+      "file": "pcm16-long.wav",
+      "round": 4,
+      "implementation": "before",
+      "duration_ms": 0.099,
+      "open_ms": 0.1148,
+      "seek_ms": 0.1414,
+      "full_ms": 2.3171
+    },
+    {
+      "file": "pcm16-long.wav",
+      "round": 4,
+      "implementation": "current",
+      "duration_ms": 0.1269,
+      "open_ms": 0.1044,
+      "seek_ms": 0.1142,
+      "full_ms": 2.389
+    },
+    {
+      "file": "pcm24-long.wav",
+      "round": 0,
+      "implementation": "before",
+      "duration_ms": 0.0672,
+      "open_ms": 0.0848,
+      "seek_ms": 0.1292,
+      "full_ms": 5.3766
+    },
+    {
+      "file": "pcm24-long.wav",
+      "round": 0,
+      "implementation": "current",
+      "duration_ms": 0.0847,
+      "open_ms": 0.1013,
+      "seek_ms": 0.1468,
+      "full_ms": 5.4318
+    },
+    {
+      "file": "pcm24-long.wav",
+      "round": 1,
+      "implementation": "current",
+      "duration_ms": 0.0853,
+      "open_ms": 0.1013,
+      "seek_ms": 0.145,
+      "full_ms": 5.9523
+    },
+    {
+      "file": "pcm24-long.wav",
+      "round": 1,
+      "implementation": "before",
+      "duration_ms": 0.0661,
+      "open_ms": 0.0849,
+      "seek_ms": 0.1308,
+      "full_ms": 5.8111
+    },
+    {
+      "file": "pcm24-long.wav",
+      "round": 2,
+      "implementation": "before",
+      "duration_ms": 0.0686,
+      "open_ms": 0.0847,
+      "seek_ms": 0.1461,
+      "full_ms": 5.671
+    },
+    {
+      "file": "pcm24-long.wav",
+      "round": 2,
+      "implementation": "current",
+      "duration_ms": 0.0857,
+      "open_ms": 0.1017,
+      "seek_ms": 0.1431,
+      "full_ms": 5.9538
+    },
+    {
+      "file": "pcm24-long.wav",
+      "round": 3,
+      "implementation": "current",
+      "duration_ms": 0.0862,
+      "open_ms": 0.1031,
+      "seek_ms": 0.1492,
+      "full_ms": 5.7286
+    },
+    {
+      "file": "pcm24-long.wav",
+      "round": 3,
+      "implementation": "before",
+      "duration_ms": 0.0685,
+      "open_ms": 0.0853,
+      "seek_ms": 0.1345,
+      "full_ms": 6.1337
+    },
+    {
+      "file": "pcm24-long.wav",
+      "round": 4,
+      "implementation": "before",
+      "duration_ms": 0.0676,
+      "open_ms": 0.0854,
+      "seek_ms": 0.1308,
+      "full_ms": 5.4301
+    },
+    {
+      "file": "pcm24-long.wav",
+      "round": 4,
+      "implementation": "current",
+      "duration_ms": 0.0858,
+      "open_ms": 0.1008,
+      "seek_ms": 0.145,
+      "full_ms": 5.4986
+    },
+    {
+      "file": "pcm32-long.wav",
+      "round": 0,
+      "implementation": "before",
+      "duration_ms": 0.0688,
+      "open_ms": 0.0828,
+      "seek_ms": 0.1107,
+      "full_ms": 5.4739
+    },
+    {
+      "file": "pcm32-long.wav",
+      "round": 0,
+      "implementation": "current",
+      "duration_ms": 0.0863,
+      "open_ms": 0.1006,
+      "seek_ms": 0.1267,
+      "full_ms": 5.4075
+    },
+    {
+      "file": "pcm32-long.wav",
+      "round": 1,
+      "implementation": "current",
+      "duration_ms": 0.0835,
+      "open_ms": 0.0959,
+      "seek_ms": 0.1241,
+      "full_ms": 4.7401
+    },
+    {
+      "file": "pcm32-long.wav",
+      "round": 1,
+      "implementation": "before",
+      "duration_ms": 0.0672,
+      "open_ms": 0.0791,
+      "seek_ms": 0.1102,
+      "full_ms": 4.6845
+    },
+    {
+      "file": "pcm32-long.wav",
+      "round": 2,
+      "implementation": "before",
+      "duration_ms": 0.0681,
+      "open_ms": 0.0811,
+      "seek_ms": 0.1073,
+      "full_ms": 4.693
+    },
+    {
+      "file": "pcm32-long.wav",
+      "round": 2,
+      "implementation": "current",
+      "duration_ms": 0.0848,
+      "open_ms": 0.0974,
+      "seek_ms": 0.1255,
+      "full_ms": 4.737
+    },
+    {
+      "file": "pcm32-long.wav",
+      "round": 3,
+      "implementation": "current",
+      "duration_ms": 0.0857,
+      "open_ms": 0.0977,
+      "seek_ms": 0.126,
+      "full_ms": 4.7056
+    },
+    {
+      "file": "pcm32-long.wav",
+      "round": 3,
+      "implementation": "before",
+      "duration_ms": 0.0688,
+      "open_ms": 0.0813,
+      "seek_ms": 0.1091,
+      "full_ms": 4.6409
+    },
+    {
+      "file": "pcm32-long.wav",
+      "round": 4,
+      "implementation": "before",
+      "duration_ms": 0.0679,
+      "open_ms": 0.0797,
+      "seek_ms": 0.1102,
+      "full_ms": 4.8201
+    },
+    {
+      "file": "pcm32-long.wav",
+      "round": 4,
+      "implementation": "current",
+      "duration_ms": 0.0903,
+      "open_ms": 0.1051,
+      "seek_ms": 0.1336,
+      "full_ms": 4.7884
+    },
+    {
+      "file": "float32-long.wav",
+      "round": 0,
+      "implementation": "before",
+      "duration_ms": 0.0681,
+      "open_ms": 0.0891,
+      "seek_ms": 0.1519,
+      "full_ms": 8.0136
+    },
+    {
+      "file": "float32-long.wav",
+      "round": 0,
+      "implementation": "current",
+      "duration_ms": 0.0861,
+      "open_ms": 0.1057,
+      "seek_ms": 0.1694,
+      "full_ms": 8.0612
+    },
+    {
+      "file": "float32-long.wav",
+      "round": 1,
+      "implementation": "current",
+      "duration_ms": 0.0844,
+      "open_ms": 0.1061,
+      "seek_ms": 0.1739,
+      "full_ms": 8.4252
+    },
+    {
+      "file": "float32-long.wav",
+      "round": 1,
+      "implementation": "before",
+      "duration_ms": 0.0671,
+      "open_ms": 0.0892,
+      "seek_ms": 0.1506,
+      "full_ms": 8.2762
+    },
+    {
+      "file": "float32-long.wav",
+      "round": 2,
+      "implementation": "before",
+      "duration_ms": 0.068,
+      "open_ms": 0.0889,
+      "seek_ms": 0.1512,
+      "full_ms": 8.0732
+    },
+    {
+      "file": "float32-long.wav",
+      "round": 2,
+      "implementation": "current",
+      "duration_ms": 0.0846,
+      "open_ms": 0.1063,
+      "seek_ms": 0.17,
+      "full_ms": 7.9929
+    },
+    {
+      "file": "float32-long.wav",
+      "round": 3,
+      "implementation": "current",
+      "duration_ms": 0.0844,
+      "open_ms": 0.1056,
+      "seek_ms": 0.1688,
+      "full_ms": 8.0221
+    },
+    {
+      "file": "float32-long.wav",
+      "round": 3,
+      "implementation": "before",
+      "duration_ms": 0.0678,
+      "open_ms": 0.0892,
+      "seek_ms": 0.1515,
+      "full_ms": 8.0133
+    },
+    {
+      "file": "float32-long.wav",
+      "round": 4,
+      "implementation": "before",
+      "duration_ms": 0.0673,
+      "open_ms": 0.0888,
+      "seek_ms": 0.1517,
+      "full_ms": 7.936
+    },
+    {
+      "file": "float32-long.wav",
+      "round": 4,
+      "implementation": "current",
+      "duration_ms": 0.0839,
+      "open_ms": 0.1058,
+      "seek_ms": 0.1667,
+      "full_ms": 7.9964
+    },
+    {
+      "file": "float64-long.wav",
+      "round": 0,
+      "implementation": "before",
+      "duration_ms": 0.0677,
+      "open_ms": 0.0969,
+      "seek_ms": 0.1868,
+      "full_ms": 14.4095
+    },
+    {
+      "file": "float64-long.wav",
+      "round": 0,
+      "implementation": "current",
+      "duration_ms": 0.0854,
+      "open_ms": 0.1154,
+      "seek_ms": 0.2044,
+      "full_ms": 14.3735
+    },
+    {
+      "file": "float64-long.wav",
+      "round": 1,
+      "implementation": "current",
+      "duration_ms": 0.0847,
+      "open_ms": 0.1146,
+      "seek_ms": 0.212,
+      "full_ms": 14.6595
+    },
+    {
+      "file": "float64-long.wav",
+      "round": 1,
+      "implementation": "before",
+      "duration_ms": 0.0672,
+      "open_ms": 0.0972,
+      "seek_ms": 0.1898,
+      "full_ms": 14.4466
+    },
+    {
+      "file": "float64-long.wav",
+      "round": 2,
+      "implementation": "before",
+      "duration_ms": 0.0686,
+      "open_ms": 0.0987,
+      "seek_ms": 0.1969,
+      "full_ms": 14.523
+    },
+    {
+      "file": "float64-long.wav",
+      "round": 2,
+      "implementation": "current",
+      "duration_ms": 0.0854,
+      "open_ms": 0.1159,
+      "seek_ms": 0.2079,
+      "full_ms": 14.6861
+    },
+    {
+      "file": "float64-long.wav",
+      "round": 3,
+      "implementation": "current",
+      "duration_ms": 0.0863,
+      "open_ms": 0.1147,
+      "seek_ms": 0.2053,
+      "full_ms": 14.992
+    },
+    {
+      "file": "float64-long.wav",
+      "round": 3,
+      "implementation": "before",
+      "duration_ms": 0.0674,
+      "open_ms": 0.0974,
+      "seek_ms": 0.1864,
+      "full_ms": 14.8635
+    },
+    {
+      "file": "float64-long.wav",
+      "round": 4,
+      "implementation": "before",
+      "duration_ms": 0.0689,
+      "open_ms": 0.0982,
+      "seek_ms": 0.1864,
+      "full_ms": 14.4487
+    },
+    {
+      "file": "float64-long.wav",
+      "round": 4,
+      "implementation": "current",
+      "duration_ms": 0.0855,
+      "open_ms": 0.1149,
+      "seek_ms": 0.2055,
+      "full_ms": 14.3991
+    }
+  ],
+  "diagnostic_runs": {
+    "initial": {
+      "rounds": 3,
+      "full_samples_per_round": 9,
+      "full_pairing": "Implementation blocks alternate by round, not every measured pair.",
+      "summary": [
+        {
+          "file": "pcm16-short.wav",
+          "duration_ms": {
+            "before": 0.0844,
+            "current": 0.1075,
+            "change_percent": 27.36966824644549
+          },
+          "open_ms": {
+            "before": 0.0922,
+            "current": 0.1151,
+            "change_percent": 24.837310195227747
+          },
+          "seek_ms": {
+            "before": 0.097,
+            "current": 0.1188,
+            "change_percent": 22.47422680412372
+          },
+          "full_ms": {
+            "before": 0.0953,
+            "current": 0.1148,
+            "change_percent": 20.461699895068207
+          }
+        },
+        {
+          "file": "pcm16-long.wav",
+          "duration_ms": {
+            "before": 0.0765,
+            "current": 0.1145,
+            "change_percent": 49.673202614379086
+          },
+          "open_ms": {
+            "before": 0.1344,
+            "current": 0.1928,
+            "change_percent": 43.452380952380956
+          },
+          "seek_ms": {
+            "before": 0.1671,
+            "current": 0.2063,
+            "change_percent": 23.459006582884513
+          },
+          "full_ms": {
+            "before": 2.1593,
+            "current": 2.7188,
+            "change_percent": 25.911174917797418
+          }
+        },
+        {
+          "file": "pcm24-long.wav",
+          "duration_ms": {
+            "before": 0.0682,
+            "current": 0.0908,
+            "change_percent": 33.13782991202348
+          },
+          "open_ms": {
+            "before": 0.0896,
+            "current": 0.1302,
+            "change_percent": 45.31250000000002
+          },
+          "seek_ms": {
+            "before": 0.1352,
+            "current": 0.1771,
+            "change_percent": 30.99112426035504
+          },
+          "full_ms": {
+            "before": 5.7075,
+            "current": 5.8797,
+            "change_percent": 3.017082785808145
+          }
+        },
+        {
+          "file": "pcm32-long.wav",
+          "duration_ms": {
+            "before": 0.0684,
+            "current": 0.0909,
+            "change_percent": 32.894736842105246
+          },
+          "open_ms": {
+            "before": 0.0826,
+            "current": 0.1134,
+            "change_percent": 37.28813559322033
+          },
+          "seek_ms": {
+            "before": 0.1117,
+            "current": 0.1403,
+            "change_percent": 25.60429722470905
+          },
+          "full_ms": {
+            "before": 4.3584,
+            "current": 4.426,
+            "change_percent": 1.5510279001468508
+          }
+        },
+        {
+          "file": "float32-long.wav",
+          "duration_ms": {
+            "before": 0.069,
+            "current": 0.0925,
+            "change_percent": 34.05797101449275
+          },
+          "open_ms": {
+            "before": 0.0911,
+            "current": 0.1217,
+            "change_percent": 33.589462129528
+          },
+          "seek_ms": {
+            "before": 0.1557,
+            "current": 0.1859,
+            "change_percent": 19.39627488760436
+          },
+          "full_ms": {
+            "before": 8.1485,
+            "current": 8.3371,
+            "change_percent": 2.314536417745594
+          }
+        },
+        {
+          "file": "float64-long.wav",
+          "duration_ms": {
+            "before": 0.0708,
+            "current": 0.0921,
+            "change_percent": 30.084745762711872
+          },
+          "open_ms": {
+            "before": 0.1012,
+            "current": 0.1301,
+            "change_percent": 28.55731225296443
+          },
+          "seek_ms": {
+            "before": 0.1947,
+            "current": 0.2231,
+            "change_percent": 14.586543400102702
+          },
+          "full_ms": {
+            "before": 13.6732,
+            "current": 14.0344,
+            "change_percent": 2.6416639850217916
+          }
+        }
+      ],
+      "raw_rows": [
+        {
+          "file": "pcm16-short.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0844,
+          "open_ms": 0.0938,
+          "seek_ms": 0.097,
+          "full_ms": 0.0953
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.1083,
+          "open_ms": 0.116,
+          "seek_ms": 0.12,
+          "full_ms": 0.1178
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.1075,
+          "open_ms": 0.1151,
+          "seek_ms": 0.1188,
+          "full_ms": 0.1109
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0826,
+          "open_ms": 0.0922,
+          "seek_ms": 0.0956,
+          "full_ms": 0.0902
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0845,
+          "open_ms": 0.0907,
+          "seek_ms": 0.098,
+          "full_ms": 0.0979
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.1059,
+          "open_ms": 0.1128,
+          "seek_ms": 0.1184,
+          "full_ms": 0.1148
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0972,
+          "open_ms": 0.145,
+          "seek_ms": 0.1671,
+          "full_ms": 2.4941
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.1145,
+          "open_ms": 0.1951,
+          "seek_ms": 0.2055,
+          "full_ms": 2.6795
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.1147,
+          "open_ms": 0.1928,
+          "seek_ms": 0.2102,
+          "full_ms": 2.7188
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0761,
+          "open_ms": 0.1328,
+          "seek_ms": 0.1657,
+          "full_ms": 2.1593
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0765,
+          "open_ms": 0.1344,
+          "seek_ms": 0.1927,
+          "full_ms": 2.1323
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0915,
+          "open_ms": 0.1849,
+          "seek_ms": 0.2063,
+          "full_ms": 2.7291
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0699,
+          "open_ms": 0.0898,
+          "seek_ms": 0.1352,
+          "full_ms": 5.7436
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0908,
+          "open_ms": 0.1335,
+          "seek_ms": 0.1782,
+          "full_ms": 6.1654
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0915,
+          "open_ms": 0.1302,
+          "seek_ms": 0.1771,
+          "full_ms": 5.8625
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0682,
+          "open_ms": 0.0896,
+          "seek_ms": 0.138,
+          "full_ms": 5.6881
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0678,
+          "open_ms": 0.088,
+          "seek_ms": 0.1335,
+          "full_ms": 5.7075
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0897,
+          "open_ms": 0.1166,
+          "seek_ms": 0.1635,
+          "full_ms": 5.8797
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0684,
+          "open_ms": 0.0826,
+          "seek_ms": 0.1105,
+          "full_ms": 4.3121
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0909,
+          "open_ms": 0.1134,
+          "seek_ms": 0.1394,
+          "full_ms": 4.426
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0891,
+          "open_ms": 0.1093,
+          "seek_ms": 0.1403,
+          "full_ms": 4.4673
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0681,
+          "open_ms": 0.0826,
+          "seek_ms": 0.1117,
+          "full_ms": 4.3584
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0699,
+          "open_ms": 0.0832,
+          "seek_ms": 0.112,
+          "full_ms": 4.897
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0956,
+          "open_ms": 0.1159,
+          "seek_ms": 0.1428,
+          "full_ms": 4.3737
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.069,
+          "open_ms": 0.0916,
+          "seek_ms": 0.1557,
+          "full_ms": 8.0564
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0915,
+          "open_ms": 0.1202,
+          "seek_ms": 0.1859,
+          "full_ms": 8.0582
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.093,
+          "open_ms": 0.1217,
+          "seek_ms": 0.1852,
+          "full_ms": 8.3371
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0694,
+          "open_ms": 0.0911,
+          "seek_ms": 0.1558,
+          "full_ms": 8.1485
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0678,
+          "open_ms": 0.0899,
+          "seek_ms": 0.154,
+          "full_ms": 8.243
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0925,
+          "open_ms": 0.1232,
+          "seek_ms": 0.1879,
+          "full_ms": 9.4186
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0708,
+          "open_ms": 0.0989,
+          "seek_ms": 0.1964,
+          "full_ms": 13.6732
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0916,
+          "open_ms": 0.1295,
+          "seek_ms": 0.2229,
+          "full_ms": 13.6705
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0968,
+          "open_ms": 0.1337,
+          "seek_ms": 0.226,
+          "full_ms": 14.0344
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0701,
+          "open_ms": 0.1012,
+          "seek_ms": 0.1939,
+          "full_ms": 13.4135
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0723,
+          "open_ms": 0.1022,
+          "seek_ms": 0.1947,
+          "full_ms": 14.5052
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0921,
+          "open_ms": 0.1301,
+          "seek_ms": 0.2231,
+          "full_ms": 15.7512
+        }
+      ]
+    },
+    "borrowed": {
+      "rounds": 3,
+      "full_samples_per_round": 9,
+      "full_pairing": "Implementation blocks alternate by round, not every measured pair.",
+      "summary": [
+        {
+          "file": "pcm16-short.wav",
+          "duration_ms": {
+            "before": 0.0832,
+            "current": 0.1027,
+            "change_percent": 23.4375
+          },
+          "open_ms": {
+            "before": 0.0925,
+            "current": 0.1039,
+            "change_percent": 12.324324324324332
+          },
+          "seek_ms": {
+            "before": 0.0957,
+            "current": 0.1109,
+            "change_percent": 15.882967607105547
+          },
+          "full_ms": {
+            "before": 0.091,
+            "current": 0.1063,
+            "change_percent": 16.81318681318682
+          }
+        },
+        {
+          "file": "pcm16-long.wav",
+          "duration_ms": {
+            "before": 0.0704,
+            "current": 0.0888,
+            "change_percent": 26.136363636363626
+          },
+          "open_ms": {
+            "before": 0.0896,
+            "current": 0.1295,
+            "change_percent": 44.53125
+          },
+          "seek_ms": {
+            "before": 0.1138,
+            "current": 0.1454,
+            "change_percent": 27.768014059753952
+          },
+          "full_ms": {
+            "before": 2.1635,
+            "current": 2.488,
+            "change_percent": 14.998844464987293
+          }
+        },
+        {
+          "file": "pcm24-long.wav",
+          "duration_ms": {
+            "before": 0.0689,
+            "current": 0.0875,
+            "change_percent": 26.995645863570374
+          },
+          "open_ms": {
+            "before": 0.0926,
+            "current": 0.1092,
+            "change_percent": 17.926565874730027
+          },
+          "seek_ms": {
+            "before": 0.1522,
+            "current": 0.1927,
+            "change_percent": 26.609724047306173
+          },
+          "full_ms": {
+            "before": 5.5877,
+            "current": 5.693,
+            "change_percent": 1.8844963043828322
+          }
+        },
+        {
+          "file": "pcm32-long.wav",
+          "duration_ms": {
+            "before": 0.0693,
+            "current": 0.0863,
+            "change_percent": 24.531024531024535
+          },
+          "open_ms": {
+            "before": 0.0822,
+            "current": 0.1132,
+            "change_percent": 37.712895377128966
+          },
+          "seek_ms": {
+            "before": 0.1118,
+            "current": 0.1455,
+            "change_percent": 30.143112701252228
+          },
+          "full_ms": {
+            "before": 5.3693,
+            "current": 6.4144,
+            "change_percent": 19.464362207364072
+          }
+        },
+        {
+          "file": "float32-long.wav",
+          "duration_ms": {
+            "before": 0.0688,
+            "current": 0.0868,
+            "change_percent": 26.16279069767442
+          },
+          "open_ms": {
+            "before": 0.0904,
+            "current": 0.1199,
+            "change_percent": 32.63274336283188
+          },
+          "seek_ms": {
+            "before": 0.1527,
+            "current": 0.1876,
+            "change_percent": 22.855271774721665
+          },
+          "full_ms": {
+            "before": 7.8834,
+            "current": 9.567,
+            "change_percent": 21.356267600274002
+          }
+        },
+        {
+          "file": "float64-long.wav",
+          "duration_ms": {
+            "before": 0.0691,
+            "current": 0.0864,
+            "change_percent": 25.03617945007237
+          },
+          "open_ms": {
+            "before": 0.0985,
+            "current": 0.1275,
+            "change_percent": 29.441624365482234
+          },
+          "seek_ms": {
+            "before": 0.1892,
+            "current": 0.2568,
+            "change_percent": 35.72938689217757
+          },
+          "full_ms": {
+            "before": 13.1478,
+            "current": 15.7094,
+            "change_percent": 19.483107440027993
+          }
+        }
+      ],
+      "raw_rows": [
+        {
+          "file": "pcm16-short.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0848,
+          "open_ms": 0.0928,
+          "seek_ms": 0.1,
+          "full_ms": 0.091
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.1027,
+          "open_ms": 0.1068,
+          "seek_ms": 0.1095,
+          "full_ms": 0.1138
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.1031,
+          "open_ms": 0.1033,
+          "seek_ms": 0.1109,
+          "full_ms": 0.1063
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0827,
+          "open_ms": 0.0925,
+          "seek_ms": 0.0921,
+          "full_ms": 0.0866
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0832,
+          "open_ms": 0.0899,
+          "seek_ms": 0.0957,
+          "full_ms": 0.1021
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.1012,
+          "open_ms": 0.1039,
+          "seek_ms": 0.1109,
+          "full_ms": 0.106
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0769,
+          "open_ms": 0.0833,
+          "seek_ms": 0.1068,
+          "full_ms": 2.508
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0914,
+          "open_ms": 0.1465,
+          "seek_ms": 0.1499,
+          "full_ms": 2.488
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0888,
+          "open_ms": 0.1295,
+          "seek_ms": 0.1454,
+          "full_ms": 2.5195
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0704,
+          "open_ms": 0.0896,
+          "seek_ms": 0.1186,
+          "full_ms": 2.141
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0697,
+          "open_ms": 0.0923,
+          "seek_ms": 0.1138,
+          "full_ms": 2.1635
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0883,
+          "open_ms": 0.1101,
+          "seek_ms": 0.1315,
+          "full_ms": 2.3917
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0676,
+          "open_ms": 0.0882,
+          "seek_ms": 0.1494,
+          "full_ms": 5.4267
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0875,
+          "open_ms": 0.1106,
+          "seek_ms": 0.2049,
+          "full_ms": 5.7511
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0882,
+          "open_ms": 0.1092,
+          "seek_ms": 0.1927,
+          "full_ms": 5.693
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.069,
+          "open_ms": 0.0926,
+          "seek_ms": 0.1531,
+          "full_ms": 5.5877
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0689,
+          "open_ms": 0.0942,
+          "seek_ms": 0.1522,
+          "full_ms": 5.6584
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0859,
+          "open_ms": 0.1007,
+          "seek_ms": 0.1554,
+          "full_ms": 5.682
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0696,
+          "open_ms": 0.0824,
+          "seek_ms": 0.1137,
+          "full_ms": 4.5002
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0861,
+          "open_ms": 0.1132,
+          "seek_ms": 0.1458,
+          "full_ms": 6.0018
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0874,
+          "open_ms": 0.116,
+          "seek_ms": 0.1455,
+          "full_ms": 6.8269
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0678,
+          "open_ms": 0.082,
+          "seek_ms": 0.1118,
+          "full_ms": 5.3693
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0693,
+          "open_ms": 0.0822,
+          "seek_ms": 0.1112,
+          "full_ms": 5.9853
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0863,
+          "open_ms": 0.1128,
+          "seek_ms": 0.139,
+          "full_ms": 6.4144
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0675,
+          "open_ms": 0.0898,
+          "seek_ms": 0.153,
+          "full_ms": 7.9617
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.087,
+          "open_ms": 0.1199,
+          "seek_ms": 0.1876,
+          "full_ms": 9.9323
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0868,
+          "open_ms": 0.1223,
+          "seek_ms": 0.1884,
+          "full_ms": 9.567
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0689,
+          "open_ms": 0.0905,
+          "seek_ms": 0.1523,
+          "full_ms": 7.8834
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0688,
+          "open_ms": 0.0904,
+          "seek_ms": 0.1527,
+          "full_ms": 7.8362
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0861,
+          "open_ms": 0.1166,
+          "seek_ms": 0.1807,
+          "full_ms": 8.8373
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0691,
+          "open_ms": 0.0985,
+          "seek_ms": 0.1885,
+          "full_ms": 13.7197
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0864,
+          "open_ms": 0.1275,
+          "seek_ms": 0.2568,
+          "full_ms": 15.7073
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0875,
+          "open_ms": 0.1286,
+          "seek_ms": 0.2614,
+          "full_ms": 16.0775
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0675,
+          "open_ms": 0.0984,
+          "seek_ms": 0.1921,
+          "full_ms": 13.0205
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0695,
+          "open_ms": 0.1004,
+          "seek_ms": 0.1892,
+          "full_ms": 13.1478
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0862,
+          "open_ms": 0.1264,
+          "seek_ms": 0.2392,
+          "full_ms": 15.7094
+        }
+      ]
+    },
+    "aligned": {
+      "rounds": 3,
+      "full_samples_per_round": 9,
+      "full_pairing": "Implementation blocks alternate by round, not every measured pair.",
+      "summary": [
+        {
+          "file": "pcm16-short.wav",
+          "duration_ms": {
+            "before": 0.0847,
+            "current": 0.1039,
+            "change_percent": 22.66824085005905
+          },
+          "open_ms": {
+            "before": 0.0929,
+            "current": 0.1065,
+            "change_percent": 14.639397201291704
+          },
+          "seek_ms": {
+            "before": 0.0962,
+            "current": 0.1105,
+            "change_percent": 14.864864864864868
+          },
+          "full_ms": {
+            "before": 0.0918,
+            "current": 0.1076,
+            "change_percent": 17.211328976034856
+          }
+        },
+        {
+          "file": "pcm16-long.wav",
+          "duration_ms": {
+            "before": 0.0676,
+            "current": 0.0891,
+            "change_percent": 31.804733727810653
+          },
+          "open_ms": {
+            "before": 0.1351,
+            "current": 0.1543,
+            "change_percent": 14.21169504071058
+          },
+          "seek_ms": {
+            "before": 0.1725,
+            "current": 0.1772,
+            "change_percent": 2.7246376811594253
+          },
+          "full_ms": {
+            "before": 2.493,
+            "current": 2.4062,
+            "change_percent": -3.481748896911341
+          }
+        },
+        {
+          "file": "pcm24-long.wav",
+          "duration_ms": {
+            "before": 0.0683,
+            "current": 0.0869,
+            "change_percent": 27.232796486090784
+          },
+          "open_ms": {
+            "before": 0.0886,
+            "current": 0.1031,
+            "change_percent": 16.36568848758464
+          },
+          "seek_ms": {
+            "before": 0.1489,
+            "current": 0.1473,
+            "change_percent": -1.0745466756212352
+          },
+          "full_ms": {
+            "before": 5.3568,
+            "current": 5.5035,
+            "change_percent": 2.7385752688172005
+          }
+        },
+        {
+          "file": "pcm32-long.wav",
+          "duration_ms": {
+            "before": 0.0688,
+            "current": 0.0858,
+            "change_percent": 24.709302325581394
+          },
+          "open_ms": {
+            "before": 0.0819,
+            "current": 0.1003,
+            "change_percent": 22.466422466422475
+          },
+          "seek_ms": {
+            "before": 0.1098,
+            "current": 0.1281,
+            "change_percent": 16.666666666666675
+          },
+          "full_ms": {
+            "before": 4.5,
+            "current": 4.5092,
+            "change_percent": 0.20444444444445153
+          }
+        },
+        {
+          "file": "float32-long.wav",
+          "duration_ms": {
+            "before": 0.0677,
+            "current": 0.0863,
+            "change_percent": 27.474150664697206
+          },
+          "open_ms": {
+            "before": 0.0906,
+            "current": 0.1092,
+            "change_percent": 20.529801324503328
+          },
+          "seek_ms": {
+            "before": 0.1531,
+            "current": 0.1716,
+            "change_percent": 12.08360548661005
+          },
+          "full_ms": {
+            "before": 8.0289,
+            "current": 7.8556,
+            "change_percent": -2.158452590018556
+          }
+        },
+        {
+          "file": "float64-long.wav",
+          "duration_ms": {
+            "before": 0.0689,
+            "current": 0.0849,
+            "change_percent": 23.222060957910017
+          },
+          "open_ms": {
+            "before": 0.1004,
+            "current": 0.1172,
+            "change_percent": 16.73306772908365
+          },
+          "seek_ms": {
+            "before": 0.1935,
+            "current": 0.2133,
+            "change_percent": 10.232558139534875
+          },
+          "full_ms": {
+            "before": 13.1591,
+            "current": 13.4607,
+            "change_percent": 2.2919500573747253
+          }
+        }
+      ],
+      "raw_rows": [
+        {
+          "file": "pcm16-short.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0847,
+          "open_ms": 0.0929,
+          "seek_ms": 0.0965,
+          "full_ms": 0.0918
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.105,
+          "open_ms": 0.1067,
+          "seek_ms": 0.1103,
+          "full_ms": 0.1086
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.1039,
+          "open_ms": 0.1061,
+          "seek_ms": 0.1105,
+          "full_ms": 0.1076
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.085,
+          "open_ms": 0.0934,
+          "seek_ms": 0.0959,
+          "full_ms": 0.0901
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0841,
+          "open_ms": 0.0922,
+          "seek_ms": 0.0962,
+          "full_ms": 0.0928
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.1032,
+          "open_ms": 0.1065,
+          "seek_ms": 0.1124,
+          "full_ms": 0.1066
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.095,
+          "open_ms": 0.1429,
+          "seek_ms": 0.1616,
+          "full_ms": 2.2861
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.1047,
+          "open_ms": 0.1796,
+          "seek_ms": 0.1918,
+          "full_ms": 2.4062
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0877,
+          "open_ms": 0.1524,
+          "seek_ms": 0.1772,
+          "full_ms": 2.2425
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0668,
+          "open_ms": 0.1351,
+          "seek_ms": 0.1725,
+          "full_ms": 2.493
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0676,
+          "open_ms": 0.1347,
+          "seek_ms": 0.1726,
+          "full_ms": 3.1945
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0891,
+          "open_ms": 0.1543,
+          "seek_ms": 0.1663,
+          "full_ms": 3.1507
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.067,
+          "open_ms": 0.0959,
+          "seek_ms": 0.1448,
+          "full_ms": 5.2281
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0869,
+          "open_ms": 0.1032,
+          "seek_ms": 0.1473,
+          "full_ms": 5.5035
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0873,
+          "open_ms": 0.1031,
+          "seek_ms": 0.147,
+          "full_ms": 5.4592
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0683,
+          "open_ms": 0.0867,
+          "seek_ms": 0.154,
+          "full_ms": 5.3793
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0693,
+          "open_ms": 0.0886,
+          "seek_ms": 0.1489,
+          "full_ms": 5.3568
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0851,
+          "open_ms": 0.099,
+          "seek_ms": 0.1564,
+          "full_ms": 5.8764
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0695,
+          "open_ms": 0.0824,
+          "seek_ms": 0.1088,
+          "full_ms": 4.5025
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0865,
+          "open_ms": 0.1003,
+          "seek_ms": 0.1284,
+          "full_ms": 4.4177
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0855,
+          "open_ms": 0.1,
+          "seek_ms": 0.1228,
+          "full_ms": 4.6879
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0688,
+          "open_ms": 0.0819,
+          "seek_ms": 0.1107,
+          "full_ms": 4.3981
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0684,
+          "open_ms": 0.0818,
+          "seek_ms": 0.1098,
+          "full_ms": 4.5
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0858,
+          "open_ms": 0.1012,
+          "seek_ms": 0.1281,
+          "full_ms": 4.5092
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0677,
+          "open_ms": 0.0898,
+          "seek_ms": 0.1536,
+          "full_ms": 7.9823
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0863,
+          "open_ms": 0.1091,
+          "seek_ms": 0.171,
+          "full_ms": 7.8556
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.086,
+          "open_ms": 0.1104,
+          "seek_ms": 0.1716,
+          "full_ms": 7.8732
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.069,
+          "open_ms": 0.0916,
+          "seek_ms": 0.1526,
+          "full_ms": 8.2672
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0669,
+          "open_ms": 0.0906,
+          "seek_ms": 0.1531,
+          "full_ms": 8.0289
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0882,
+          "open_ms": 0.1092,
+          "seek_ms": 0.1725,
+          "full_ms": 7.783
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0729,
+          "open_ms": 0.1028,
+          "seek_ms": 0.1935,
+          "full_ms": 13.1591
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0859,
+          "open_ms": 0.1172,
+          "seek_ms": 0.2068,
+          "full_ms": 13.5444
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0844,
+          "open_ms": 0.1141,
+          "seek_ms": 0.2133,
+          "full_ms": 13.3374
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0684,
+          "open_ms": 0.1004,
+          "seek_ms": 0.1883,
+          "full_ms": 14.0265
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0689,
+          "open_ms": 0.0991,
+          "seek_ms": 0.1993,
+          "full_ms": 12.4971
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0849,
+          "open_ms": 0.1177,
+          "seek_ms": 0.2162,
+          "full_ms": 13.4607
+        }
+      ]
+    },
+    "final": {
+      "rounds": 5,
+      "full_samples_per_round": 31,
+      "full_pairing": "Implementation blocks alternate by round, not every measured pair.",
+      "summary": [
+        {
+          "file": "pcm16-short.wav",
+          "duration_ms": {
+            "before": 0.0845,
+            "current": 0.1037,
+            "change_percent": 22.721893491124256
+          },
+          "open_ms": {
+            "before": 0.0912,
+            "current": 0.1053,
+            "change_percent": 15.460526315789469
+          },
+          "seek_ms": {
+            "before": 0.0966,
+            "current": 0.1111,
+            "change_percent": 15.010351966873703
+          },
+          "full_ms": {
+            "before": 0.0905,
+            "current": 0.1051,
+            "change_percent": 16.132596685082866
+          }
+        },
+        {
+          "file": "pcm16-long.wav",
+          "duration_ms": {
+            "before": 0.0689,
+            "current": 0.0869,
+            "change_percent": 26.124818577648767
+          },
+          "open_ms": {
+            "before": 0.1255,
+            "current": 0.1507,
+            "change_percent": 20.07968127490041
+          },
+          "seek_ms": {
+            "before": 0.1571,
+            "current": 0.1694,
+            "change_percent": 7.8294080203692
+          },
+          "full_ms": {
+            "before": 2.1385,
+            "current": 2.3609,
+            "change_percent": 10.399812953004428
+          }
+        },
+        {
+          "file": "pcm24-long.wav",
+          "duration_ms": {
+            "before": 0.0684,
+            "current": 0.0864,
+            "change_percent": 26.315789473684205
+          },
+          "open_ms": {
+            "before": 0.0855,
+            "current": 0.1029,
+            "change_percent": 20.350877192982452
+          },
+          "seek_ms": {
+            "before": 0.1331,
+            "current": 0.1475,
+            "change_percent": 10.818933132982721
+          },
+          "full_ms": {
+            "before": 5.4751,
+            "current": 5.5611,
+            "change_percent": 1.5707475662544823
+          }
+        },
+        {
+          "file": "pcm32-long.wav",
+          "duration_ms": {
+            "before": 0.0684,
+            "current": 0.0855,
+            "change_percent": 25.0
+          },
+          "open_ms": {
+            "before": 0.0802,
+            "current": 0.0993,
+            "change_percent": 23.815461346633416
+          },
+          "seek_ms": {
+            "before": 0.1094,
+            "current": 0.1277,
+            "change_percent": 16.727605118830002
+          },
+          "full_ms": {
+            "before": 4.4176,
+            "current": 4.51,
+            "change_percent": 2.0916334661354563
+          }
+        },
+        {
+          "file": "float32-long.wav",
+          "duration_ms": {
+            "before": 0.0684,
+            "current": 0.0859,
+            "change_percent": 25.584795321637422
+          },
+          "open_ms": {
+            "before": 0.09,
+            "current": 0.1077,
+            "change_percent": 19.66666666666668
+          },
+          "seek_ms": {
+            "before": 0.1548,
+            "current": 0.1721,
+            "change_percent": 11.175710594315259
+          },
+          "full_ms": {
+            "before": 8.1625,
+            "current": 8.9528,
+            "change_percent": 9.682082695252682
+          }
+        },
+        {
+          "file": "float64-long.wav",
+          "duration_ms": {
+            "before": 0.0686,
+            "current": 0.0864,
+            "change_percent": 25.94752186588922
+          },
+          "open_ms": {
+            "before": 0.0983,
+            "current": 0.1163,
+            "change_percent": 18.311291963377418
+          },
+          "seek_ms": {
+            "before": 0.1889,
+            "current": 0.2127,
+            "change_percent": 12.599258867125451
+          },
+          "full_ms": {
+            "before": 13.1229,
+            "current": 12.9109,
+            "change_percent": -1.6154965746900452
+          }
+        }
+      ],
+      "raw_rows": [
+        {
+          "file": "pcm16-short.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0903,
+          "open_ms": 0.0982,
+          "seek_ms": 0.1051,
+          "full_ms": 0.099
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.1045,
+          "open_ms": 0.1121,
+          "seek_ms": 0.1114,
+          "full_ms": 0.1051
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.1045,
+          "open_ms": 0.1058,
+          "seek_ms": 0.1111,
+          "full_ms": 0.106
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0845,
+          "open_ms": 0.0927,
+          "seek_ms": 0.0946,
+          "full_ms": 0.0889
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0846,
+          "open_ms": 0.0912,
+          "seek_ms": 0.0975,
+          "full_ms": 0.0905
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.1037,
+          "open_ms": 0.1053,
+          "seek_ms": 0.1113,
+          "full_ms": 0.1052
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 3,
+          "implementation": "current",
+          "duration_ms": 0.1032,
+          "open_ms": 0.1052,
+          "seek_ms": 0.11,
+          "full_ms": 0.1047
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 3,
+          "implementation": "before",
+          "duration_ms": 0.0828,
+          "open_ms": 0.0912,
+          "seek_ms": 0.0945,
+          "full_ms": 0.0902
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 4,
+          "implementation": "before",
+          "duration_ms": 0.0826,
+          "open_ms": 0.0907,
+          "seek_ms": 0.0966,
+          "full_ms": 0.0912
+        },
+        {
+          "file": "pcm16-short.wav",
+          "round": 4,
+          "implementation": "current",
+          "duration_ms": 0.1019,
+          "open_ms": 0.1039,
+          "seek_ms": 0.1107,
+          "full_ms": 0.1043
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0698,
+          "open_ms": 0.1255,
+          "seek_ms": 0.1609,
+          "full_ms": 2.2901
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0883,
+          "open_ms": 0.1701,
+          "seek_ms": 0.1691,
+          "full_ms": 2.4679
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0862,
+          "open_ms": 0.1507,
+          "seek_ms": 0.1912,
+          "full_ms": 2.3733
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.067,
+          "open_ms": 0.1358,
+          "seek_ms": 0.1714,
+          "full_ms": 2.1385
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0689,
+          "open_ms": 0.1333,
+          "seek_ms": 0.1571,
+          "full_ms": 2.11
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0865,
+          "open_ms": 0.1569,
+          "seek_ms": 0.1694,
+          "full_ms": 2.3544
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 3,
+          "implementation": "current",
+          "duration_ms": 0.0876,
+          "open_ms": 0.1372,
+          "seek_ms": 0.1742,
+          "full_ms": 2.3565
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 3,
+          "implementation": "before",
+          "duration_ms": 0.0977,
+          "open_ms": 0.1191,
+          "seek_ms": 0.1374,
+          "full_ms": 2.1257
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 4,
+          "implementation": "before",
+          "duration_ms": 0.0689,
+          "open_ms": 0.0795,
+          "seek_ms": 0.0973,
+          "full_ms": 2.2573
+        },
+        {
+          "file": "pcm16-long.wav",
+          "round": 4,
+          "implementation": "current",
+          "duration_ms": 0.0869,
+          "open_ms": 0.0986,
+          "seek_ms": 0.1132,
+          "full_ms": 2.3609
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0667,
+          "open_ms": 0.0836,
+          "seek_ms": 0.1331,
+          "full_ms": 5.3176
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0787,
+          "open_ms": 0.1018,
+          "seek_ms": 0.1321,
+          "full_ms": 5.5611
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0873,
+          "open_ms": 0.1028,
+          "seek_ms": 0.1483,
+          "full_ms": 5.5349
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0688,
+          "open_ms": 0.087,
+          "seek_ms": 0.1315,
+          "full_ms": 5.5289
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0681,
+          "open_ms": 0.0855,
+          "seek_ms": 0.1508,
+          "full_ms": 5.4928
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0864,
+          "open_ms": 0.1029,
+          "seek_ms": 0.1466,
+          "full_ms": 5.5562
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 3,
+          "implementation": "current",
+          "duration_ms": 0.0909,
+          "open_ms": 0.1085,
+          "seek_ms": 0.1549,
+          "full_ms": 5.6653
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 3,
+          "implementation": "before",
+          "duration_ms": 0.0692,
+          "open_ms": 0.0861,
+          "seek_ms": 0.1444,
+          "full_ms": 5.4751
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 4,
+          "implementation": "before",
+          "duration_ms": 0.0684,
+          "open_ms": 0.0838,
+          "seek_ms": 0.129,
+          "full_ms": 5.4341
+        },
+        {
+          "file": "pcm24-long.wav",
+          "round": 4,
+          "implementation": "current",
+          "duration_ms": 0.0849,
+          "open_ms": 0.1038,
+          "seek_ms": 0.1475,
+          "full_ms": 5.5723
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0684,
+          "open_ms": 0.0802,
+          "seek_ms": 0.1088,
+          "full_ms": 4.2044
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0836,
+          "open_ms": 0.0981,
+          "seek_ms": 0.1277,
+          "full_ms": 4.6098
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0855,
+          "open_ms": 0.1,
+          "seek_ms": 0.1271,
+          "full_ms": 4.51
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0684,
+          "open_ms": 0.08,
+          "seek_ms": 0.1094,
+          "full_ms": 4.4816
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.068,
+          "open_ms": 0.0808,
+          "seek_ms": 0.1086,
+          "full_ms": 4.5554
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0841,
+          "open_ms": 0.108,
+          "seek_ms": 0.1342,
+          "full_ms": 4.2919
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 3,
+          "implementation": "current",
+          "duration_ms": 0.087,
+          "open_ms": 0.0987,
+          "seek_ms": 0.1297,
+          "full_ms": 4.4919
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 3,
+          "implementation": "before",
+          "duration_ms": 0.0675,
+          "open_ms": 0.0799,
+          "seek_ms": 0.1096,
+          "full_ms": 4.3985
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 4,
+          "implementation": "before",
+          "duration_ms": 0.0687,
+          "open_ms": 0.0817,
+          "seek_ms": 0.112,
+          "full_ms": 4.4176
+        },
+        {
+          "file": "pcm32-long.wav",
+          "round": 4,
+          "implementation": "current",
+          "duration_ms": 0.0867,
+          "open_ms": 0.0993,
+          "seek_ms": 0.1265,
+          "full_ms": 4.6742
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0756,
+          "open_ms": 0.0897,
+          "seek_ms": 0.1599,
+          "full_ms": 8.1625
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0858,
+          "open_ms": 0.1077,
+          "seek_ms": 0.1721,
+          "full_ms": 8.1023
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0863,
+          "open_ms": 0.1073,
+          "seek_ms": 0.1741,
+          "full_ms": 9.2015
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0683,
+          "open_ms": 0.0895,
+          "seek_ms": 0.1522,
+          "full_ms": 7.9398
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0675,
+          "open_ms": 0.0906,
+          "seek_ms": 0.1548,
+          "full_ms": 7.8219
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.0859,
+          "open_ms": 0.1083,
+          "seek_ms": 0.1758,
+          "full_ms": 7.6056
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 3,
+          "implementation": "current",
+          "duration_ms": 0.087,
+          "open_ms": 0.1084,
+          "seek_ms": 0.1713,
+          "full_ms": 8.972
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 3,
+          "implementation": "before",
+          "duration_ms": 0.0689,
+          "open_ms": 0.09,
+          "seek_ms": 0.1588,
+          "full_ms": 8.6566
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 4,
+          "implementation": "before",
+          "duration_ms": 0.0684,
+          "open_ms": 0.0909,
+          "seek_ms": 0.1527,
+          "full_ms": 8.7139
+        },
+        {
+          "file": "float32-long.wav",
+          "round": 4,
+          "implementation": "current",
+          "duration_ms": 0.0777,
+          "open_ms": 0.1,
+          "seek_ms": 0.1566,
+          "full_ms": 8.9528
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 0,
+          "implementation": "before",
+          "duration_ms": 0.0686,
+          "open_ms": 0.0982,
+          "seek_ms": 0.1897,
+          "full_ms": 13.0155
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 0,
+          "implementation": "current",
+          "duration_ms": 0.0862,
+          "open_ms": 0.1163,
+          "seek_ms": 0.2137,
+          "full_ms": 12.9109
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 1,
+          "implementation": "current",
+          "duration_ms": 0.0914,
+          "open_ms": 0.1207,
+          "seek_ms": 0.2127,
+          "full_ms": 12.8679
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 1,
+          "implementation": "before",
+          "duration_ms": 0.0681,
+          "open_ms": 0.096,
+          "seek_ms": 0.1866,
+          "full_ms": 13.0443
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 2,
+          "implementation": "before",
+          "duration_ms": 0.0693,
+          "open_ms": 0.1137,
+          "seek_ms": 0.192,
+          "full_ms": 13.2341
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 2,
+          "implementation": "current",
+          "duration_ms": 0.086,
+          "open_ms": 0.1155,
+          "seek_ms": 0.2072,
+          "full_ms": 13.3613
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 3,
+          "implementation": "current",
+          "duration_ms": 0.0872,
+          "open_ms": 0.1164,
+          "seek_ms": 0.2249,
+          "full_ms": 13.3562
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 3,
+          "implementation": "before",
+          "duration_ms": 0.07,
+          "open_ms": 0.0984,
+          "seek_ms": 0.1889,
+          "full_ms": 13.3717
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 4,
+          "implementation": "before",
+          "duration_ms": 0.0686,
+          "open_ms": 0.0983,
+          "seek_ms": 0.1883,
+          "full_ms": 13.1229
+        },
+        {
+          "file": "float64-long.wav",
+          "round": 4,
+          "implementation": "current",
+          "duration_ms": 0.0864,
+          "open_ms": 0.1157,
+          "seek_ms": 0.2093,
+          "full_ms": 12.6897
+        }
+      ]
+    }
+  },
+  "validation": {
+    "affected_test_command": "cargo test --offline -q -p deadlib-audio-decode-wav -p deadlib-audio-decode -p deadlib-audio",
+    "affected_tests": {
+      "passed": 227,
+      "failed": 0,
+      "ignored": 1,
+      "suites": 38
+    },
+    "affected_test_output": "Command: cargo test --offline -q -p deadlib-audio-decode-wav -p deadlib-audio-decode -p deadlib-audio\nSession: 34199\nExit code: 0\n\n\nrunning 54 tests\n......................................................\ntest result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s\n\n\nrunning 40 tests\n.i......................................\ntest result: ok. 39 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.41s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s\n\n\nrunning 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s\n\n\nrunning 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n\n\nrunning 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n\n\nrunning 5 tests\n.....\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s\n\n\nrunning 10 tests\n..........\ntest result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 7 tests\n.......\ntest result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 5 tests\n.....\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 3 tests\n...\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 3 tests\n...\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 10 tests\n..........\ntest result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 3 tests\n...\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 8 tests\n........\ntest result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n\n\nrunning 7 tests\n.......\ntest result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 8 tests\n........\ntest result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 5 tests\n.....\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 5 tests\n.....\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 3 tests\n...\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 5 tests\n.....\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 10 tests\n..........\ntest result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\n\nrunning 5 tests\n.....\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n--- exit code 0 ---\n--- command 3/3 ---\n    Finished `release` profile [optimized] target(s) in 0.03s\n--- exit code 0 ---\n",
+    "lua_test_command": "cargo test --offline -p deadsync-shell --lib sound_length_matches_prepared_mp3_timeline -- --test-threads=1",
+    "lua_result": "1 passed, 0 failed, 479 filtered; executed before later internal WAVE buffering refinements.",
+    "lua_expected_frames": 108288,
+    "lua_sample_rate_hz": 44100,
+    "architecture": [
+      "audio_machinery_is_engine_owned_and_playback_policy_is_game_owned",
+      "mp3_timeline_policy_is_selected_by_the_game"
+    ],
+    "architecture_result": "Both passed. Original std-only tests/architecture_boundaries.rs compiled with rustc --test and repository CARGO_MANIFEST_DIR, then each test run with --exact.",
+    "pcm": {
+      "all_six_benchmark_fixtures": "Complete PCM16 vectors equal to frozen baseline before timing.",
+      "assets/sounds/tear.wav": {
+        "equal_samples": 37926
+      },
+      "target/audio-decoder-ab/corpus/full-pcm16.wav": {
+        "equal_samples": 5784278
+      }
+    },
+    "production_dependency_tree": "All six local native decoder/demux crates present. No Symphonia in normal dependencies; Rubato remains the resampler.",
+    "review": "Independent source review completed; its metadata recovery finding was fixed and regression-tested.",
+    "formatting": "All changed WAVE source/test files pass rustfmt --check. Whole-file song_lua.rs check reports two pre-existing wrapping differences in untouched code (movie_dimensions and theme_combo_font_directory); modified hunks are not flagged."
+  },
+  "source_sha256": {
+    "Cargo.toml": "727fcaa0d4e47bb98be08a1cd8b4d18785f0fd0f6959d08a6482b5c59bc14aa9",
+    "Cargo.lock": "4e0a75fdc5f1d5495c75ef706c6d1ead1e40610e43abebb30bc20a300636f4f7",
+    "crates/deadlib-audio-decode/Cargo.toml": "2429b01c27bd568351c66b883b0e8b3d0124e15aa48685352b654a74791c351a",
+    "crates/deadlib-audio-decode/src/wav.rs": "18b3b4a91ca5a02fd16bbaa147ec0153768b1cf0a8d761e0bf658ac50dc3b156",
+    "crates/deadlib-audio-decode/tests/wav_native.rs": "98937f02c44f917d3c1ea0d705fb02478bb9a1bec59c432ba3beb2893adc610a",
+    "crates/deadlib-audio/decode/wav/src/reader.rs": "f32c345176e12e3b4b5f180997293f57a7c9c97d7bb43f9dd8a8136a211435eb",
+    "crates/deadlib-audio/decode/wav/src/lib.rs": "2876e1ce762b16ab2db247aeb96bd17bf08005117dcb63a0262ea49ea3f7a577",
+    "crates/deadlib-audio/decode/wav/tests/playback.rs": "9104240898622b020336cc592bc67fdfc1c897e9fdfc868096e86d5f14d96aee",
+    "crates/deadlib-audio/decode/wav/tests/buffered.rs": "7c112b484d940a818f68f4d9fb0ed6bd25db43b2a1b71df6cb28b4bf7ded6047",
+    "crates/deadsync-shell/src/gameplay_entry/song_lua.rs": "a4546213b44c785a6d0561773a9b4ba31258196c5ed45b5587db8308c826dbd4"
+  },
+  "fixture_sha256": {
+    "target/native-wave-integration-20261130/fixtures/pcm16-short.wav": "546e4096acb7b394fcefd3ac14a8514a25f2032766d8ac9f9b85e88167587171",
+    "target/native-wave-integration-20261130/fixtures/pcm16-long.wav": "1df1969e39ea31ee5d85279680f136ea5f1e7824c0f7995311f046148bdef1ae",
+    "target/native-wave-integration-20261130/fixtures/pcm24-long.wav": "a1393d9217c9800a42076655d3ca1ad5922facc1638d97d029c19de78db504aa",
+    "target/native-wave-integration-20261130/fixtures/pcm32-long.wav": "8f75f7a2fee5d7125e8046baf9cfede18f2dd608917796938bd5a395a5e15fd8",
+    "target/native-wave-integration-20261130/fixtures/float32-long.wav": "5ad651b14e1622f40d206acd2c55f148db4034b0c4d3e652d72183635aadb632",
+    "target/native-wave-integration-20261130/fixtures/float64-long.wav": "57ca6d6b194284152d2cca60553fd1dfebed589ffdbf3ff02970d6791b93a79e",
+    "assets/sounds/tear.wav": "785f4b58456a51e19dfebfc00c29a50fb574fcaa1f672e0460c30c130cf04ca6",
+    "target/audio-decoder-ab/corpus/full-pcm16.wav": "d7739abc126e7fd2de85100f36cc772a13f1ce2215a1425af4134bf4700a6a0d"
+  },
+  "benchmark_exe_sha256": "d64044fae84256b7805381386ffb22f8b3f11b1a2b19d8e559199c37ceaf9514",
+  "reproduction": {
+    "directory": "target/native-wave-integration-20261130",
+    "files_utf8": {
+      "bench/Cargo.toml": "[package]\nname = \"native-wave-integration-check\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\ndeadlib-audio-decode-wav = { path = \"../../../crates/deadlib-audio/decode/wav\" }\n\n[profile.release]\nopt-level = 3\nlto = true\ncodegen-units = 1\npanic = \"abort\"\n",
+      "bench/Cargo.lock": "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"deadlib-audio-decode-wav\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"native-wave-integration-check\"\nversion = \"0.0.0\"\ndependencies = [\n \"deadlib-audio-decode-wav\",\n]\n",
+      "bench/src/main.rs": "#![allow(dead_code)]\n#[path = \"../before.rs\"]\nmod before;\n#[path = \"../../../../crates/deadlib-audio-decode/src/wav.rs\"]\nmod current;\n\nuse std::hint::black_box;\nuse std::io::Write;\nuse std::path::Path;\nuse std::time::Instant;\n\nfn median(count: usize, mut action: impl FnMut()) -> f64 {\n    for _ in 0..3 {\n        action();\n    }\n    let mut times = Vec::with_capacity(count);\n    for _ in 0..count {\n        let start = Instant::now();\n        action();\n        times.push(start.elapsed().as_secs_f64() * 1_000.0);\n    }\n    times.sort_by(f64::total_cmp);\n    times[count / 2]\n}\n\nfn paired_medians(\n    count: usize,\n    reverse: bool,\n    mut before: impl FnMut(),\n    mut current: impl FnMut(),\n) -> [f64; 2] {\n    for _ in 0..3 {\n        before();\n        current();\n    }\n    let mut times = [Vec::with_capacity(count), Vec::with_capacity(count)];\n    for iteration in 0..count {\n        for side in if (iteration % 2 == 1) ^ reverse {\n            [1, 0]\n        } else {\n            [0, 1]\n        } {\n            let start = Instant::now();\n            if side == 0 {\n                before();\n            } else {\n                current();\n            }\n            times[side].push(start.elapsed().as_secs_f64() * 1_000.0);\n        }\n    }\n    times.map(|mut samples| {\n        samples.sort_by(f64::total_cmp);\n        samples[count / 2]\n    })\n}\n\nmacro_rules! stats {\n    ($module:ident, $path:expr) => {{\n        let path = $path;\n        let open = median(101, || {\n            black_box($module::open_file(path).unwrap());\n        });\n        let duration = median(101, || {\n            black_box($module::file_length_seconds(path).unwrap());\n        });\n        let seek = median(31, || {\n            let mut reader = $module::open_file(path).unwrap().reader;\n            reader.seek_frame(reader.frames_total() / 2).unwrap();\n            let mut packet = Vec::new();\n            for _ in 0..4 {\n                reader.read_dec_packet_into(&mut packet).unwrap();\n                black_box(&packet);\n            }\n        });\n        [duration, open, seek]\n    }};\n}\n\nmacro_rules! full {\n    ($module:ident, $path:expr) => {{\n        let mut reader = $module::open_file($path).unwrap().reader;\n        let mut packet = Vec::new();\n        while reader.read_dec_packet_into(&mut packet).unwrap() {\n            black_box(&packet);\n        }\n    }};\n}\n\nmacro_rules! pcm {\n    ($module:ident, $path:expr) => {{\n        let mut reader = $module::open_file($path).unwrap().reader;\n        let mut result = Vec::new();\n        let mut packet = Vec::new();\n        while reader.read_dec_packet_into(&mut packet).unwrap() {\n            result.extend_from_slice(&packet);\n        }\n        result\n    }};\n}\n\nfn prepare(directory: &Path) {\n    std::fs::create_dir_all(directory).unwrap();\n    for (name, tag, bits, frames) in [\n        (\"pcm16-short.wav\", 1u16, 16u16, 960u32),\n        (\"pcm16-long.wav\", 1, 16, 1_440_000),\n        (\"pcm24-long.wav\", 1, 24, 1_440_000),\n        (\"pcm32-long.wav\", 1, 32, 1_440_000),\n        (\"float32-long.wav\", 3, 32, 1_440_000),\n        (\"float64-long.wav\", 3, 64, 1_440_000),\n    ] {\n        let align = 2 * bits / 8;\n        let data_bytes = frames * u32::from(align);\n        let mut file =\n            std::io::BufWriter::new(std::fs::File::create(directory.join(name)).unwrap());\n        file.write_all(b\"RIFF\").unwrap();\n        file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();\n        file.write_all(b\"WAVEfmt \").unwrap();\n        file.write_all(&16u32.to_le_bytes()).unwrap();\n        file.write_all(&tag.to_le_bytes()).unwrap();\n        file.write_all(&2u16.to_le_bytes()).unwrap();\n        file.write_all(&48_000u32.to_le_bytes()).unwrap();\n        file.write_all(&(48_000u32 * u32::from(align)).to_le_bytes())\n            .unwrap();\n        file.write_all(&align.to_le_bytes()).unwrap();\n        file.write_all(&bits.to_le_bytes()).unwrap();\n        file.write_all(b\"data\").unwrap();\n        file.write_all(&data_bytes.to_le_bytes()).unwrap();\n        for index in 0..frames * 2 {\n            let sample = ((index.wrapping_mul(73) & 0xffff) as i32 - 32768) as i16;\n            match (tag, bits) {\n                (1, 16) => file.write_all(&sample.to_le_bytes()).unwrap(),\n                (1, 24) => file\n                    .write_all(&(i32::from(sample) << 8).to_le_bytes()[..3])\n                    .unwrap(),\n                (1, 32) => file\n                    .write_all(&(i32::from(sample) << 16).to_le_bytes())\n                    .unwrap(),\n                (3, 32) => file\n                    .write_all(&(f32::from(sample) / 32768.0).to_le_bytes())\n                    .unwrap(),\n                (3, 64) => file\n                    .write_all(&(f64::from(sample) / 32768.0).to_le_bytes())\n                    .unwrap(),\n                _ => unreachable!(),\n            }\n        }\n        file.flush().unwrap();\n    }\n}\n\nfn main() {\n    let directory = std::env::args_os().nth(1).expect(\"fixture directory\");\n    let directory = Path::new(&directory);\n    if directory.as_os_str() == \"--compare\" {\n        for name in std::env::args_os().skip(2) {\n            let path = Path::new(&name);\n            let old = pcm!(before, path);\n            let new = pcm!(current, path);\n            assert_eq!(old, new, \"PCM mismatch for {}\", path.display());\n            println!(\"PCM equal: {} ({} samples)\", path.display(), old.len());\n        }\n        return;\n    }\n    if std::env::args_os()\n        .nth(2)\n        .is_some_and(|arg| arg == \"--prepare\")\n    {\n        prepare(directory);\n        return;\n    }\n    println!(\"file,round,implementation,duration_ms,open_ms,seek_ms,full_ms\");\n    for name in [\n        \"pcm16-short.wav\",\n        \"pcm16-long.wav\",\n        \"pcm24-long.wav\",\n        \"pcm32-long.wav\",\n        \"float32-long.wav\",\n        \"float64-long.wav\",\n    ] {\n        let path = directory.join(name);\n        let old = pcm!(before, &path);\n        let new = pcm!(current, &path);\n        assert_eq!(old, new, \"PCM mismatch for {name}\");\n        for round in 0..5 {\n            let metrics = if round % 2 == 0 {\n                [stats!(before, &path), stats!(current, &path)]\n            } else {\n                let current = stats!(current, &path);\n                [stats!(before, &path), current]\n            };\n            let full = paired_medians(\n                31,\n                round % 2 == 1,\n                || full!(before, &path),\n                || full!(current, &path),\n            );\n            for side in if round % 2 == 0 { [0, 1] } else { [1, 0] } {\n                let implementation = [\"before\", \"current\"][side];\n                let metrics = metrics[side];\n                println!(\n                    \"{name},{round},{implementation},{:.6},{:.6},{:.6},{:.6}\",\n                    metrics[0], metrics[1], metrics[2], full[side]\n                );\n            }\n        }\n    }\n}\n",
+      "measure.ps1": "param([string]$Label = 'initial')\n$ErrorActionPreference = 'Stop'\n$waveExe = Join-Path $PSScriptRoot 'bench/target/release/native-wave-integration-check.exe'\n$waveFixtures = Join-Path $PSScriptRoot 'fixtures'\nif (-not (Test-Path -LiteralPath $waveFixtures)) {\n    & $waveExe $waveFixtures --prepare\n    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n}\n$waveProcess = Get-Process -Id $PID\n$waveProcess.ProcessorAffinity = [IntPtr]0x10\n& $waveExe $waveFixtures | Tee-Object -FilePath (Join-Path $PSScriptRoot ($Label + '.csv'))\nexit $LASTEXITCODE\n",
+      "summarize.py": "import csv\nimport io\nimport json\nimport statistics\nimport sys\nfrom pathlib import Path\n\npath = Path(sys.argv[1])\nraw = path.read_bytes()\nencoding = 'utf-16' if raw.startswith((b'\\xff\\xfe', b'\\xfe\\xff')) else 'utf-8-sig'\nrows = list(csv.DictReader(io.StringIO(raw.decode(encoding))))\nresult = []\nfor name in dict.fromkeys(row['file'] for row in rows):\n    item = {'file': name}\n    for metric in ['duration_ms', 'open_ms', 'seek_ms', 'full_ms']:\n        values = {\n            side: statistics.median(float(row[metric]) for row in rows\n                                    if row['file'] == name and row['implementation'] == side)\n            for side in ['before', 'current']\n        }\n        item[metric] = {\n            **values,\n            'change_percent': (values['current'] / values['before'] - 1.0) * 100.0,\n        }\n    result.append(item)\noutput = json.dumps(result, indent=2)\npath.with_suffix('.summary.json').write_text(output + '\\n', encoding='utf-8')\nprint(output)\n"
+    },
+    "baseline_restore": "Write git show e5614689fa4cb2e6511fb9a6650647ea2d077ab1:crates/deadlib-audio-decode/src/wav.rs to bench/before.rs without line-number prefixes."
+  },
+  "limitations": [
+    "One Windows host, warmed files and synthetic timing fixtures; ordinary other host activity was not controlled.",
+    "This is a regression screen, not proof of statistical significance or an FFmpeg comparison.",
+    "Different diagnostic snapshots and final timing methods are retained separately; absolute times across runs are not directly paired.",
+    "Physical device-clock, audible latency, jitter and Linux/macOS playback were not tested.",
+    "Previous Vorbis oracle/corpus work was not repeated by this WAVE change.",
+    "Known Ogg missing-final-EOS and combined legacy-granule/page-damage recovery work remains separate."
+  ]
+}

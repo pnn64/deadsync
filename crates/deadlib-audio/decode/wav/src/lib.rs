@@ -32,7 +32,7 @@ pub use format::{Encoding, Endian, Format, SampleFormat};
 pub use forward::{ChunkPayload, ForwardReader};
 pub use mux::{DataLength, Muxer};
 pub use pcm::Pcm;
-pub use reader::Reader;
+pub use reader::{Reader, ReaderOptions};
 pub use stream::{ChunkInfo, Stream};
 pub use wavl_encode::WavlWriter;
 pub use wavl_mux::WavlMuxer;

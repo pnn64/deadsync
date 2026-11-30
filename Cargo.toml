@@ -219,6 +219,9 @@ opt-level = 3
 [profile.dev.package.deadlib-audio-decode-vorbis]
 opt-level = 3
 
+[profile.dev.package.deadlib-audio-decode-wav]
+opt-level = 3
+
 [profile.dev.package.rubato]
 opt-level = 3
 

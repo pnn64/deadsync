@@ -1,8 +1,9 @@
 # deadlib-audio-decode-wav
 
-Independent pure-Rust WAV implementation. No production dependencies, playback
-integration, or changes to the existing DeadSync decoder. Registered only as a
-Cargo workspace member. License follows the repository (GPL-3.0).
+Independent pure-Rust WAV implementation with no production dependencies. DeadSync
+uses it through its audio-decoder adapter for file and embedded audio, duration,
+and seeking. The adapter retains the game's PCM16 conversion and playback error
+policy. License follows the repository (GPL-3.0).
 
 `Wave::parse(&bytes)` validates a complete form while borrowing every payload.
 `wave.chunks()` exposes unknown chunks and original padding without copying;
@@ -31,6 +32,36 @@ and seeks over audio. `seek_frame` addresses native PCM/float frames exactly wit
 interleaved sample counts. `read_integers` explicitly expands packed U8/I16/I24/I32
 inside the caller's output storage. `read_metadata` preserves the audio position.
 After an I/O error a successful audio seek is required before reading again.
+
+`Reader::with_options` accepts `ReaderOptions`; its default keeps complete-file
+validation. Playback may explicitly enable `allow_truncated_final_data` to open
+a file whose physical EOF falls inside its final flat `data` payload. The complete
+data descriptor, including optional padding, must end at the declared form boundary,
+and the format and preceding metadata must be present. The advertised frame count
+is retained: complete prefix reads succeed and a read reaching missing bytes returns
+`Error::Truncated`, requiring a successful seek before reuse. This option does not
+accept truncated metadata, nonfinal data, wavl indexing, or missing padding alone.
+An `AdpcmReader` can reuse the parsed container through `AdpcmReader::from_reader`.
+
+For `BufRead + Seek` sources, `read_frames_with` lends a complete bounded packet
+to a synchronous callback when flat PCM/float bytes already fit in the input buffer.
+The borrowed slice cannot outlive the call. Short buffers and segmented wavl audio
+use caller-owned reusable scratch through `read_frames`; incomplete packets return
+an error without invoking the callback. EOF or a zero frame limit invokes it with
+an empty slice. The callback's result is returned unchanged after consuming the
+packet, so a consumer's `Result::Err` does not poison the reader as an I/O error.
+Opening a final flat data chunk preserves read-ahead: its advertised payload and
+padding extent is checked against the declared form and physical file length,
+without seeking over the payload and back or reading its final padding byte.
+Files with trailing chunks still scan and retain that metadata before seeking back.
+
+`Reader<BufReader<R>>::with_buffer_capacity` replaces the source buffer without
+reparsing or changing the frame cursor, metadata inventory, or failed-reader state.
+It first seeks to the buffered source's logical position, preserving unread audio,
+and starts the replacement buffer there even when the requested capacity is unchanged.
+Callers processing fixed packets can align a suitably sized buffer before decoding;
+short assets can keep their existing read-ahead instead. This operation does not
+recover a failed reader: a successful `seek_frame` is still required after an error.
 
 `Stream<R: Read>` is a forward-only chunk demuxer. `next_chunk` drains unread
 payload and padding; `read_chunk` fills caller-owned bytes. Call `finish` to

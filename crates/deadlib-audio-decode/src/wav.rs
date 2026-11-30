@@ -1,5 +1,6 @@
+use deadlib_audio_decode_wav as native;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 #[cfg(test)]
@@ -8,12 +9,8 @@ mod float_performance;
 
 const WAV_PACKET_FRAMES: usize = 4096;
 const WAV_FILE_BUFFER_BYTES: usize = 32 * 1024;
-const WAVE_FORMAT_PCM: u16 = 0x0001;
-const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
-const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
-const SUBFORMAT_TAIL: [u8; 14] = [
-    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
-];
+
+type DecodeError = Box<dyn std::error::Error + Send + Sync>;
 
 pub(crate) struct OpenFile {
     pub reader: Reader,
@@ -22,10 +19,20 @@ pub(crate) struct OpenFile {
     pub frames_total_hint: Option<u64>,
 }
 
+enum Decoder<R> {
+    Pcm {
+        reader: native::Reader<BufReader<R>>,
+        encoding: Encoding,
+        endian: native::Endian,
+    },
+    Adpcm(native::AdpcmReader<BufReader<R>>),
+}
+
 pub struct Reader<R = File> {
-    reader: BufReader<R>,
+    decoder: Decoder<R>,
     spec: Spec,
     packet_buf: Vec<u8>,
+    sample_buf: Vec<i16>,
     pending: Option<Vec<i16>>,
     cursor_frames: u64,
 }
@@ -34,9 +41,6 @@ pub struct Reader<R = File> {
 struct Spec {
     channels: usize,
     sample_rate_hz: u32,
-    block_align: usize,
-    encoding: Encoding,
-    data_offset: u64,
     frames_total: u64,
 }
 
@@ -51,6 +55,17 @@ enum Encoding {
 }
 
 impl Encoding {
+    const fn from_native(format: native::SampleFormat) -> Self {
+        match format {
+            native::SampleFormat::U8 => Self::Pcm8,
+            native::SampleFormat::I16 => Self::Pcm16,
+            native::SampleFormat::I24 => Self::Pcm24,
+            native::SampleFormat::I32 => Self::Pcm32,
+            native::SampleFormat::F32 => Self::Float32,
+            native::SampleFormat::F64 => Self::Float64,
+        }
+    }
+
     const fn sample_bytes(self) -> usize {
         match self {
             Self::Pcm8 => 1,
@@ -69,16 +84,8 @@ pub(crate) fn path_is_wav(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("wave"))
 }
 
-pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Error + Send + Sync>> {
-    let mut reader = open_buffered(BufReader::new(File::open(path)?), path.display())?;
-    if reader.spec.frames_total > WAV_PACKET_FRAMES as u64
-        && reader.reader.capacity() < WAV_FILE_BUFFER_BYTES
-        && reader.reader.buffer().is_empty()
-    {
-        // The validated first packet already used the small buffer. Group
-        // more of the remaining packets per read without losing input.
-        reader.reader = BufReader::with_capacity(WAV_FILE_BUFFER_BYTES, reader.reader.into_inner());
-    }
+pub(crate) fn open_file(path: &Path) -> Result<OpenFile, DecodeError> {
+    let reader = open_buffered(BufReader::new(File::open(path)?), path.display())?;
     Ok(OpenFile {
         channels: reader.channels(),
         sample_rate_hz: reader.sample_rate_hz(),
@@ -87,30 +94,98 @@ pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Err
     })
 }
 
-/// Opens an in-memory RIFF/WAVE buffer with the same decoder as a WAV file.
-pub fn open_bytes(
-    bytes: &[u8],
-) -> Result<Reader<Cursor<&[u8]>>, Box<dyn std::error::Error + Send + Sync>> {
+/// Opens embedded WAVE audio through the same native decoder as a file.
+pub fn open_bytes(bytes: &[u8]) -> Result<Reader<Cursor<&[u8]>>, DecodeError> {
     open_buffered(BufReader::new(Cursor::new(bytes)), "embedded audio")
 }
 
+// Keep the engine's I/O error contract at the adapter boundary. The native
+// container deliberately represents short reads with its own Truncated error.
+fn playback_error(error: native::Error) -> DecodeError {
+    match error {
+        native::Error::Truncated => std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "failed to fill whole buffer",
+        )
+        .into(),
+        native::Error::Io(error) => error.into(),
+        error => error.into(),
+    }
+}
+
+fn open_decoder<R: Read + Seek>(input: BufReader<R>) -> Result<(Decoder<R>, Spec), DecodeError> {
+    let reader = native::Reader::with_options(
+        input,
+        native::ReaderOptions {
+            allow_truncated_final_data: true,
+            ..Default::default()
+        },
+    )
+    .map_err(playback_error)?;
+    let format = reader.format();
+    let channels = usize::from(format.channels);
+    let sample_rate_hz = format.sample_rate;
+    let (decoder, frames_total) = match format.encoding {
+        native::Encoding::Pcm | native::Encoding::Float => {
+            let encoding = Encoding::from_native(format.sample_format().map_err(playback_error)?);
+            let endian = format.endian;
+            let frames_total = reader.frames().map_err(playback_error)?;
+            (
+                Decoder::Pcm {
+                    reader,
+                    encoding,
+                    endian,
+                },
+                frames_total,
+            )
+        }
+        native::Encoding::MsAdpcm | native::Encoding::ImaAdpcm => {
+            let reader = native::AdpcmReader::from_reader(reader).map_err(playback_error)?;
+            let frames_total = reader.frames();
+            (Decoder::Adpcm(reader), frames_total)
+        }
+        encoding => return Err(format!("unsupported WAV encoding {encoding:?}").into()),
+    };
+    Ok((
+        decoder,
+        Spec {
+            channels,
+            sample_rate_hz,
+            frames_total,
+        },
+    ))
+}
+
 fn open_buffered<R: Read + Seek>(
-    mut reader: BufReader<R>,
+    input: BufReader<R>,
     source: impl std::fmt::Display,
-) -> Result<Reader<R>, Box<dyn std::error::Error + Send + Sync>> {
-    let spec = parse_spec(&mut reader)?;
-    // parse_spec seeks to the data start, leaving no buffered bytes to lose.
-    // Decode whole packets from this buffer instead of keeping a second copy.
-    let packet_bytes = spec.frames_total.min(WAV_PACKET_FRAMES as u64) as usize * spec.block_align;
-    let reader = if packet_bytes > reader.capacity() {
-        BufReader::with_capacity(packet_bytes, reader.into_inner())
-    } else {
-        reader
+) -> Result<Reader<R>, DecodeError> {
+    let (decoder, spec) = open_decoder(input)?;
+    let decoder = match decoder {
+        Decoder::Pcm {
+            reader,
+            encoding,
+            endian,
+        } if spec.frames_total > WAV_PACKET_FRAMES as u64 => {
+            // Align the buffer at the audio cursor and hold a whole number of
+            // packets, so header read-ahead cannot force repeated packet copies.
+            let packet_bytes = WAV_PACKET_FRAMES * spec.channels * encoding.sample_bytes();
+            let capacity = packet_bytes * (WAV_FILE_BUFFER_BYTES / packet_bytes).max(1);
+            Decoder::Pcm {
+                reader: reader
+                    .with_buffer_capacity(capacity)
+                    .map_err(playback_error)?,
+                encoding,
+                endian,
+            }
+        }
+        decoder => decoder,
     };
     let mut reader = Reader {
-        reader,
+        decoder,
         spec,
         packet_buf: Vec::new(),
+        sample_buf: Vec::new(),
         pending: None,
         cursor_frames: 0,
     };
@@ -124,8 +199,7 @@ fn open_buffered<R: Read + Seek>(
 
 pub(crate) fn file_length_seconds(path: &Path) -> Result<f32, String> {
     let file = File::open(path).map_err(|e| format!("Cannot open WAV file: {e}"))?;
-    let mut reader = BufReader::new(file);
-    let spec = parse_spec(&mut reader).map_err(|e| e.to_string())?;
+    let (_, spec) = open_decoder(BufReader::new(file)).map_err(|e| e.to_string())?;
     Ok((spec.frames_total as f64 / f64::from(spec.sample_rate_hz)) as f32)
 }
 
@@ -142,10 +216,7 @@ impl<R: Read + Seek> Reader<R> {
         self.spec.frames_total
     }
 
-    pub fn read_dec_packet_into(
-        &mut self,
-        out: &mut Vec<i16>,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    pub fn read_dec_packet_into(&mut self, out: &mut Vec<i16>) -> Result<bool, DecodeError> {
         if let Some(mut packet) = self.pending.take() {
             self.cursor_frames = self
                 .cursor_frames
@@ -162,15 +233,13 @@ impl<R: Read + Seek> Reader<R> {
         Ok(true)
     }
 
-    pub(crate) fn seek_frame(
-        &mut self,
-        target_frame: u64,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub(crate) fn seek_frame(&mut self, target_frame: u64) -> Result<(), DecodeError> {
         let clamped = target_frame.min(self.spec.frames_total);
-        let byte_offset = clamped.saturating_mul(self.spec.block_align as u64);
-        self.reader.seek(SeekFrom::Start(
-            self.spec.data_offset.saturating_add(byte_offset),
-        ))?;
+        match &mut self.decoder {
+            Decoder::Pcm { reader, .. } => reader.seek_frame(clamped),
+            Decoder::Adpcm(reader) => reader.seek_frame(clamped),
+        }
+        .map_err(playback_error)?;
         self.pending = None;
         self.cursor_frames = clamped;
         Ok(())
@@ -181,194 +250,39 @@ impl<R: Read + Seek> Reader<R> {
         self.cursor_frames
     }
 
-    fn decode_next_packet_into(
-        &mut self,
-        out: &mut Vec<i16>,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    fn decode_next_packet_into(&mut self, out: &mut Vec<i16>) -> Result<bool, DecodeError> {
         let frames_left = self.spec.frames_total.saturating_sub(self.cursor_frames);
         if frames_left == 0 {
             out.clear();
             return Ok(false);
         }
         let frames = frames_left.min(WAV_PACKET_FRAMES as u64) as usize;
-        let bytes = frames.saturating_mul(self.spec.block_align);
-        let buffered = self.reader.fill_buf()?;
-        if buffered.len() >= bytes {
-            let decoded = decode_packet_into(&buffered[..bytes], self.spec.encoding, out);
-            self.reader.consume(bytes);
-            decoded?;
-        } else {
-            // Short reads may split a packet. Preserve the previous output on
-            // I/O failure by collecting the complete packet before decoding.
-            self.packet_buf.resize(bytes, 0);
-            self.reader.read_exact(&mut self.packet_buf)?;
-            decode_packet_into(&self.packet_buf, self.spec.encoding, out)?;
+        match &mut self.decoder {
+            Decoder::Pcm {
+                reader,
+                encoding,
+                endian,
+            } => {
+                // Convert only a complete successful packet. A failed native
+                // read may modify scratch, but never the caller's prior output.
+                // Contiguous buffered PCM is converted without copying it first.
+                reader
+                    .read_frames_with(frames, &mut self.packet_buf, |bytes| match endian {
+                        native::Endian::Little => decode_packet_into(bytes, *encoding, out),
+                        native::Endian::Big => decode_big_endian_packet_into(bytes, *encoding, out),
+                    })
+                    .map_err(playback_error)??;
+            }
+            Decoder::Adpcm(reader) => {
+                self.sample_buf.resize(frames * self.spec.channels, 0);
+                let samples = reader
+                    .read_i16(&mut self.sample_buf)
+                    .map_err(playback_error)?;
+                self.sample_buf.truncate(samples);
+                std::mem::swap(out, &mut self.sample_buf);
+            }
         }
-        Ok(true)
-    }
-}
-
-fn parse_spec(
-    reader: &mut BufReader<impl Read + Seek>,
-) -> Result<Spec, Box<dyn std::error::Error + Send + Sync>> {
-    let mut riff = [0u8; 12];
-    reader.read_exact(&mut riff)?;
-    if &riff[..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
-        return Err("unsupported WAV container (expected RIFF/WAVE)".into());
-    }
-
-    let mut format = None;
-    let mut data = None;
-    loop {
-        let Some((chunk_id, chunk_size)) = read_chunk_header(reader)? else {
-            break;
-        };
-        let payload_offset = reader.stream_position()?;
-        match &chunk_id {
-            b"fmt " => format = Some(parse_format_chunk(reader, chunk_size)?),
-            b"data" => data = Some((payload_offset, u64::from(chunk_size))),
-            _ => {}
-        }
-        if format.is_some() && data.is_some() {
-            break;
-        }
-        // Format parsing consumed its payload. Skip other chunks inside the
-        // existing buffer when possible, including their RIFF padding byte.
-        let skip = if chunk_id == *b"fmt " {
-            0
-        } else {
-            i64::from(chunk_size)
-        };
-        reader.seek_relative(skip + i64::from(chunk_size & 1))?;
-    }
-
-    let format = format.ok_or("WAV file is missing a fmt chunk")?;
-    let (data_offset, data_len) = data.ok_or("WAV file is missing a data chunk")?;
-    if format.block_align == 0 {
-        return Err("WAV block alignment is invalid (0)".into());
-    }
-    let frames_total = data_len / format.block_align as u64;
-    reader.seek(SeekFrom::Start(data_offset))?;
-    Ok(Spec {
-        data_offset,
-        frames_total,
-        ..format
-    })
-}
-
-fn read_chunk_header(
-    reader: &mut BufReader<impl Read + Seek>,
-) -> Result<Option<([u8; 4], u32)>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut chunk = [0u8; 8];
-    match reader.read_exact(&mut chunk) {
-        Ok(()) => Ok(Some((
-            [chunk[0], chunk[1], chunk[2], chunk[3]],
-            u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
-        ))),
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn parse_format_chunk(
-    reader: &mut BufReader<impl Read + Seek>,
-    chunk_size: u32,
-) -> Result<Spec, Box<dyn std::error::Error + Send + Sync>> {
-    if chunk_size < 16 {
-        return Err(format!("WAV fmt chunk is too small ({chunk_size} bytes)").into());
-    }
-    // Only the first 40 bytes contain format fields. Consume the entire tail
-    // before validation so truncated extensions retain their original error.
-    let mut fixed = [0u8; 40];
-    let header_len = (chunk_size as usize).min(fixed.len());
-    reader.read_exact(&mut fixed[..header_len])?;
-    let mut remaining = chunk_size as usize - header_len;
-    while remaining > 0 {
-        let buffered = remaining.min(reader.fill_buf()?.len());
-        if buffered == 0 {
-            // Use read_exact's standard EOF error rather than inventing one.
-            reader.read_exact(&mut [0])?;
-            remaining -= 1;
-        } else {
-            reader.consume(buffered);
-            remaining -= buffered;
-        }
-    }
-    let fmt = &fixed[..header_len];
-
-    let format_tag = le_u16(fmt, 0)?;
-    let channels = le_u16(fmt, 2)? as usize;
-    let sample_rate_hz = le_u32(fmt, 4)?;
-    let block_align = le_u16(fmt, 12)? as usize;
-    let bits_per_sample = le_u16(fmt, 14)?;
-    let bytes_per_sample = block_align
-        .checked_div(channels.max(1))
-        .ok_or("WAV block alignment is invalid")?;
-    if channels == 0 || sample_rate_hz == 0 || bytes_per_sample == 0 || block_align == 0 {
-        return Err("WAV format fields are invalid".into());
-    }
-
-    let encoding = match format_tag {
-        WAVE_FORMAT_PCM => parse_pcm_format(bytes_per_sample)?,
-        WAVE_FORMAT_IEEE_FLOAT => parse_float_format(bytes_per_sample)?,
-        WAVE_FORMAT_EXTENSIBLE => {
-            parse_extensible_encoding(fmt, bytes_per_sample, bits_per_sample)?
-        }
-        _ => return Err(format!("unsupported WAV format tag 0x{format_tag:04x}").into()),
-    };
-
-    Ok(Spec {
-        channels,
-        sample_rate_hz,
-        block_align,
-        encoding,
-        data_offset: 0,
-        frames_total: 0,
-    })
-}
-
-fn parse_pcm_format(
-    bytes_per_sample: usize,
-) -> Result<Encoding, Box<dyn std::error::Error + Send + Sync>> {
-    match bytes_per_sample {
-        1 => Ok(Encoding::Pcm8),
-        2 => Ok(Encoding::Pcm16),
-        3 => Ok(Encoding::Pcm24),
-        4 => Ok(Encoding::Pcm32),
-        _ => Err(format!("unsupported WAV PCM sample width ({bytes_per_sample} bytes)").into()),
-    }
-}
-
-fn parse_float_format(
-    bytes_per_sample: usize,
-) -> Result<Encoding, Box<dyn std::error::Error + Send + Sync>> {
-    match bytes_per_sample {
-        4 => Ok(Encoding::Float32),
-        8 => Ok(Encoding::Float64),
-        _ => Err(format!("unsupported WAV float sample width ({bytes_per_sample} bytes)").into()),
-    }
-}
-
-fn parse_extensible_encoding(
-    fmt: &[u8],
-    bytes_per_sample: usize,
-    bits_per_sample: u16,
-) -> Result<Encoding, Box<dyn std::error::Error + Send + Sync>> {
-    if fmt.len() < 40 || le_u16(fmt, 16)? < 22 {
-        return Err("unsupported WAV extensible fmt chunk".into());
-    }
-    let valid_bits = le_u16(fmt, 18)?;
-    if valid_bits == 0 || valid_bits > bits_per_sample {
-        return Err("WAV extensible valid-bits field is invalid".into());
-    }
-    let subformat = &fmt[24..40];
-    if subformat[2..] != SUBFORMAT_TAIL {
-        return Err("unsupported WAV extensible subformat GUID".into());
-    }
-    match u16::from_le_bytes([subformat[0], subformat[1]]) {
-        WAVE_FORMAT_PCM => parse_pcm_format(bytes_per_sample),
-        WAVE_FORMAT_IEEE_FLOAT => parse_float_format(bytes_per_sample),
-        other => Err(format!("unsupported WAV extensible format tag 0x{other:04x}").into()),
+        Ok(!out.is_empty())
     }
 }
 
@@ -400,6 +314,56 @@ fn decode_packet_into(
         ),
         Encoding::Float32 => decode_float32_packet(bytes, out),
         Encoding::Float64 => decode_float64_packet(bytes, out),
+    }
+    Ok(())
+}
+
+fn decode_big_endian_packet_into(
+    bytes: &[u8],
+    encoding: Encoding,
+    out: &mut Vec<i16>,
+) -> Result<(), &'static str> {
+    if !bytes.len().is_multiple_of(encoding.sample_bytes()) {
+        return Err("WAV packet ended mid-sample");
+    }
+    out.clear();
+    match encoding {
+        Encoding::Pcm8 => out.extend(bytes.iter().map(|sample| (i16::from(*sample) - 128) << 8)),
+        Encoding::Pcm16 => out.extend(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|sample| i16::from_be_bytes(*sample)),
+        ),
+        Encoding::Pcm24 => out.extend(
+            bytes
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|sample| i16::from_be_bytes([sample[0], sample[1]])),
+        ),
+        Encoding::Pcm32 => out.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|sample| (i32::from_be_bytes(*sample) >> 16) as i16),
+        ),
+        Encoding::Float32 => out.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|sample| float32_to_i16(f32::from_be_bytes(*sample))),
+        ),
+        Encoding::Float64 => out.extend(
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|sample| float_to_i16(f64::from_be_bytes(*sample))),
+        ),
     }
     Ok(())
 }
@@ -464,20 +428,6 @@ fn float32_to_i16(value: f32) -> i16 {
     // The 24-bit input times a 15-bit integer is exact in f64. Near the
     // i16 range, adding a signed half cannot cross a rounding boundary.
     bounded_i16(value * 32767.0 + 0.5f64.copysign(value))
-}
-
-fn le_u16(data: &[u8], offset: usize) -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
-    let bytes = data
-        .get(offset..offset + 2)
-        .ok_or("WAV chunk ended unexpectedly")?;
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-}
-
-fn le_u32(data: &[u8], offset: usize) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
-    let bytes = data
-        .get(offset..offset + 4)
-        .ok_or("WAV chunk ended unexpectedly")?;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 #[cfg(test)]

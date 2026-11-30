@@ -20,7 +20,7 @@ pub const SONG_LUA_MEDIA_PROBES: SongLuaMediaProbes = SongLuaMediaProbes {
 };
 
 fn song_lua_sound_length_seconds(path: &std::path::Path) -> Result<f32, String> {
-    deadlib_audio_decode::file_length_seconds(path, Default::default())
+    deadsync_audio_stream::music_length_seconds(path)
 }
 
 /// Build production Lua host inputs, chart timings and initial resources.
@@ -220,4 +220,34 @@ pub fn prepare_song_lua(
         progress.complete();
     }
     prepared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SONG_LUA_MEDIA_PROBES;
+    use deadlib_audio::stream::{OutputFormat, load_and_resample_sfx};
+    use std::path::Path;
+
+    #[test]
+    fn sound_length_matches_prepared_mp3_timeline() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../deadlib-audio-decode/tests/fixtures/timeline.mp3");
+        let output = OutputFormat {
+            sample_rate_hz: 44_100,
+            channels: 2,
+        };
+        let samples = load_and_resample_sfx(&path, output, deadsync_audio_stream::DECODE_OPTIONS)
+            .expect("prepare MP3 Sound");
+        let frames = samples.len() / output.channels;
+        // The 2.4-second fixture also plays 1,105 delay, 191 padding, and
+        // 1,152 silent Info-header frames on the game's source timeline.
+        assert_eq!(frames, 108_288);
+
+        let probe = SONG_LUA_MEDIA_PROBES
+            .sound_length_seconds
+            .expect("production Sound length probe");
+        let reported = probe(&path).expect("probe MP3 Sound length");
+        let played = (frames as f64 / f64::from(output.sample_rate_hz)) as f32;
+        assert_eq!(reported, played, "Sound length must match its emitted PCM");
+    }
 }
