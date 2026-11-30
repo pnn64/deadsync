@@ -56,7 +56,7 @@ fn zero_span_granule_is_explicit_and_never_updates_the_timeline() {
         demux(&bytes, options).unwrap(),
         CompatibilityStats {
             zero_span_granules: 1,
-            decreasing_eos_granules: 0
+            ..CompatibilityStats::default()
         }
     );
     assert!(demux(&fixture(7, 300, false), options).is_err());
@@ -158,6 +158,7 @@ fn capture_and_reset_preserve_the_selected_validation_flags() {
     let options = ValidationOptions {
         allow_zero_span_granules: true,
         allow_decreasing_eos_granule: true,
+        ..ValidationOptions::default()
     };
     let index = OggIndex::read(
         bytes.as_slice(),

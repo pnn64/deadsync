@@ -31,6 +31,7 @@ fn validation(control: u8) -> ogg::ValidationOptions {
     ogg::ValidationOptions {
         allow_zero_span_granules: control & 1 != 0,
         allow_decreasing_eos_granule: control & 2 != 0,
+        allow_missing_completed_granules: control & 4 != 0,
     }
 }
 

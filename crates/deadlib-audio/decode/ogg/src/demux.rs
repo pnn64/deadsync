@@ -32,7 +32,7 @@ pub struct PacketInfo {
     /// True only for the last completed packet on a nonempty EOS page.
     /// A nil EOS page has no packet; observe that page's EOS separately.
     pub last_in_stream: bool,
-    /// Only the last completed packet on a page receives its granule.
+    /// Only the last completed packet on a page receives its known granule.
     pub granule_position: Option<u64>,
     pub start_page_offset: u64,
     pub end_page_offset: u64,
@@ -504,7 +504,9 @@ impl<P: Assembly> Demux<P> {
                     number: stream.packets,
                     first_in_stream: stream.packets == 0,
                     last_in_stream: remaining == 0 && header.is_eos(),
-                    granule_position: if remaining == 0 {
+                    granule_position: if remaining == 0
+                        && header.granule_position != UNKNOWN_GRANULE_POSITION
+                    {
                         Some(header.granule_position)
                     } else {
                         None

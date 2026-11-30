@@ -1,6 +1,6 @@
 use crate::{
     AudioHeader, Error, Floor0Behavior, Floor1Behavior, Imdct, Limits, Residue2Layout, Setup,
-    bitpack::BitReader, floor, residue,
+    bitpack::BitReader, floor, residue, transform_reference::ReferenceImdct,
 };
 use core::f64::consts::FRAC_PI_2;
 
@@ -10,12 +10,44 @@ pub struct DecodeOptions {
     pub residue2_layout: Residue2Layout,
     pub floor0_behavior: Floor0Behavior,
     pub floor1_behavior: Floor1Behavior,
+    pub imdct_behavior: ImdctBehavior,
     /// Match libvorbis's IEEE propagation, including floor0's f32 products and
     /// channel-local floor concealment at EOF. May return NaN/infinity PCM.
     /// Disabled by default: require finite PCM. Published floor policies use
     /// all-channel EOF concealment from section 4.3.2; explicit reference floor
     /// policies retain their backend's nominal EOF reconstruction.
     pub allow_nonfinite: bool,
+}
+
+/// Arithmetic and rounding schedule for inverse synthesis.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ImdctBehavior {
+    /// Independently factorized transform with double-precision intermediates.
+    #[default]
+    Vorbis,
+    /// Libvorbis 1.3.7's single-precision butterfly schedule.
+    Libvorbis,
+}
+
+enum Inverse {
+    Vorbis(Imdct),
+    Libvorbis(ReferenceImdct),
+}
+
+impl Inverse {
+    fn new(size: usize, behavior: ImdctBehavior) -> Result<Self, Error> {
+        match behavior {
+            ImdctBehavior::Vorbis => Imdct::new(size).map(Self::Vorbis),
+            ImdctBehavior::Libvorbis => ReferenceImdct::new(size).map(Self::Libvorbis),
+        }
+    }
+
+    fn inverse(&mut self, spectrum: &[f32], output: &mut [f32]) -> Result<(), Error> {
+        match self {
+            Self::Vorbis(transform) => transform.inverse(spectrum, output),
+            Self::Libvorbis(transform) => transform.inverse(spectrum, output),
+        }
+    }
 }
 
 #[path = "synthesis.rs"]
@@ -70,8 +102,9 @@ pub struct PacketDecoder {
     floor0_behavior: Floor0Behavior,
     floor1_behavior: Floor1Behavior,
     allow_nonfinite: bool,
-    short: Imdct,
-    long: Option<Imdct>,
+    bounded_synthesis: bool,
+    short: Inverse,
+    long: Option<Inverse>,
     short_slope: Vec<f32>,
     long_slope: Vec<f32>,
     spectrum: Vec<f32>,
@@ -103,6 +136,7 @@ impl PacketDecoder {
             residue2_layout,
             floor0_behavior,
             floor1_behavior,
+            imdct_behavior,
             allow_nonfinite,
         } = options;
         let channels = setup.channels() as usize;
@@ -112,18 +146,37 @@ impl PacketDecoder {
         if storage > limits.max_decode_memory {
             return Err(Error::LimitExceeded("decode memory"));
         }
-        let short = Imdct::new(small)?;
+        let short = Inverse::new(small, imdct_behavior)?;
         let long = if large != small {
-            Some(Imdct::new(large)?)
+            Some(Inverse::new(large, imdct_behavior)?)
         } else {
             None
         };
-        let short_slope = slope(small / 2)?;
+        let short_slope = slope(small / 2, imdct_behavior)?;
         let long_slope = if large != small {
-            slope(half)?
+            slope(half, imdct_behavior)?
         } else {
             Vec::new()
         };
+        // Eight residue passes and up to 16 coupling steps each at most
+        // double the bound of 2^40, giving 2^64. Type-one floor gains are
+        // at most one. The reference IMDCT applies fewer than 32 successive
+        // sums or differences along any path and its rotations multiply by
+        // constants of magnitude at most one. Window gains are also at most
+        // one, so the final overlap is bounded by 2^97.
+        let bounded_synthesis = imdct_behavior == ImdctBehavior::Libvorbis
+            && setup
+                .codebooks()
+                .iter()
+                .all(|book| book.has_bounded_vectors())
+            && setup
+                .floors()
+                .iter()
+                .all(|floor| matches!(floor, crate::Floor::Type1(_)))
+            && setup
+                .mappings()
+                .iter()
+                .all(|mapping| mapping.coupling.len() <= 16);
         Ok(Self {
             setup,
             limits,
@@ -131,6 +184,7 @@ impl PacketDecoder {
             floor0_behavior,
             floor1_behavior,
             allow_nonfinite,
+            bounded_synthesis,
             short,
             long,
             short_slope,
@@ -192,14 +246,6 @@ impl PacketDecoder {
         let n = decoded.header.block_size;
         let bins = n / 2;
         let truncated = decoded.truncated;
-        let left = if n == small || self.previous_size != large {
-            &self.short_slope
-        } else {
-            &self.long_slope
-        };
-        for ch in 0..channels {
-            apply_left_window(&mut self.current[ch * large..ch * large + n], left);
-        }
         let frames = if self.previous_size == 0 {
             0
         } else {
@@ -210,45 +256,26 @@ impl PacketDecoder {
             .position
             .checked_add(frames as u64)
             .ok_or(Error::LimitExceeded("PCM frame position"))?;
-        let current_start = frames as isize - bins as isize;
-        let right = if self.previous_size == small || n == small {
+        let prior_bins = self.previous_size / 2;
+        let window = if self.previous_size == small || n == small {
             &self.short_slope
         } else {
             &self.long_slope
         };
-        for ch in 0..channels {
-            let current = &self.current[ch * large..ch * large + n];
-            let previous = &mut self.previous[ch * stride..ch * stride + stride];
-            let output = &mut self.pcm[ch * stride..ch * stride + frames];
-            if self.previous_size == n {
-                // Equal blocks overlap their full halves with no flat regions.
-                // Reject nonfinite results before committing overlap state;
-                // completing this private scratch plane allows vectorization.
-                if !overlap_equal_blocks(output, &previous[..frames], &current[..frames], right)
-                    && !self.allow_nonfinite
-                {
+        if prior_bins != 0 {
+            for ch in 0..channels {
+                let current = &self.current[ch * large..ch * large + bins];
+                let previous = &self.previous[ch * stride..ch * stride + prior_bins];
+                let output = &mut self.pcm[ch * stride..ch * stride + frames];
+                // Window against the last accepted block size. A discarded
+                // packet can make the encoded neighbor hints disagree.
+                let finite = if self.bounded_synthesis || self.allow_nonfinite {
+                    overlap_bounded(output, previous, current, window)
+                } else {
+                    overlap_blocks::<true>(output, previous, current, window)
+                };
+                if !finite {
                     return Err(Error::Invalid("nonfinite overlap output"));
-                }
-            } else {
-                for (i, value) in output.iter_mut().enumerate() {
-                    let prior = if i < self.previous_size / 2 {
-                        // Delay the previous block's right window until the next
-                        // accepted mode is known. Discarded packets can make the
-                        // encoded neighbor hints disagree with the actual overlap.
-                        right_window(previous[i], i, self.previous_size, right)
-                    } else {
-                        0.0
-                    };
-                    let index = i as isize - current_start;
-                    let next = if index >= 0 {
-                        current[index as usize]
-                    } else {
-                        0.0
-                    };
-                    *value = prior + next;
-                    if !value.is_finite() && !self.allow_nonfinite {
-                        return Err(Error::Invalid("nonfinite overlap output"));
-                    }
                 }
             }
         }
@@ -280,7 +307,6 @@ impl PacketDecoder {
         let bins = n / 2;
         let mapping =
             &self.setup.mappings()[self.setup.modes()[header.mode as usize].mapping as usize];
-        self.spectrum.fill(0.0);
         let mut nonzero = [false; 255];
         let mut truncated = false;
         for (ch, nonzero) in nonzero.iter_mut().enumerate().take(channels) {
@@ -314,6 +340,20 @@ impl PacketDecoder {
                 self.current[ch * large..ch * large + n].fill(0.0);
             }
         } else {
+            let stereo_submap = if channels == 2 && mapping.mux[0] == mapping.mux[1] {
+                let submap = mapping.mux[0] as usize;
+                let residue = &self.setup.residues()[mapping.submaps[submap].residue as usize];
+                (residue.kind == 2).then_some(submap)
+            } else {
+                None
+            };
+            // Stereo residue overwrites both active planes after decoding
+            // into its interleaved scratch.
+            if stereo_submap.is_none() {
+                for plane in self.spectrum.chunks_exact_mut(stride) {
+                    plane[..bins].fill(0.0);
+                }
+            }
             // The reference keeps earlier channel floors after a later floor
             // runs out of bits. Finite zero spectra still produce zero PCM,
             // but 0 * infinity must propagate when explicitly requested.
@@ -332,21 +372,42 @@ impl PacketDecoder {
                         count += 1;
                     }
                 }
-                let result = residue::decode(
-                    &self.setup.residues()[submap.residue as usize],
-                    self.setup.codebooks(),
-                    &mut bits,
-                    &mut residue::Output {
-                        behavior: self.setup.residue_behavior(),
-                        layout: self.residue2_layout,
-                        spectrum: &mut self.spectrum,
-                        stride,
-                        bins,
-                        bundle: &bundle[..count],
-                        nonzero: &nonzero,
-                        classes: &mut self.classes,
+                let config = &self.setup.residues()[submap.residue as usize];
+                let stereo = stereo_submap == Some(submap_number);
+                if stereo {
+                    // The time-domain scratch is unused until inverse MDCT.
+                    self.current[..n].fill(0.0);
+                }
+                let mut out = residue::Output {
+                    behavior: self.setup.residue_behavior(),
+                    layout: self.residue2_layout,
+                    spectrum: if stereo {
+                        &mut self.current[..n]
+                    } else {
+                        &mut self.spectrum
                     },
-                );
+                    stride,
+                    bins,
+                    bundle: &bundle[..count],
+                    nonzero: &nonzero,
+                    classes: &mut self.classes,
+                };
+                let result = if stereo {
+                    let result =
+                        residue::decode_stereo(config, self.setup.codebooks(), &mut bits, &mut out);
+                    let (left, right) = self.spectrum.split_at_mut(stride);
+                    for ((left, right), &[a, b]) in left[..bins]
+                        .iter_mut()
+                        .zip(&mut right[..bins])
+                        .zip(self.current[..n].as_chunks::<2>().0)
+                    {
+                        *left = a;
+                        *right = b;
+                    }
+                    result
+                } else {
+                    residue::decode(config, self.setup.codebooks(), &mut bits, &mut out)
+                };
                 match result {
                     Ok(()) => {}
                     Err(Error::EndOfPacket) => {
@@ -368,19 +429,21 @@ impl PacketDecoder {
             for ch in 0..channels {
                 let spectrum = &mut self.spectrum[ch * stride..ch * stride + bins];
                 let floor = &self.floors[ch * stride..ch * stride + bins];
-                for (value, &gain) in spectrum.iter_mut().zip(floor) {
-                    *value *= gain;
-                    if !value.is_finite() && !self.allow_nonfinite {
-                        return Err(Error::Invalid("nonfinite audio spectrum"));
-                    }
-                }
+                let finite = if self.bounded_synthesis {
+                    apply_floor_bounded(spectrum, floor)
+                } else {
+                    apply_floor::<true>(spectrum, floor)
+                };
                 let transform = if n == small {
                     &mut self.short
                 } else {
                     self.long.as_mut().unwrap()
                 };
                 let output = &mut self.current[ch * large..ch * large + n];
-                if self.allow_nonfinite && spectrum.iter().any(|v| !v.is_finite()) {
+                if !finite {
+                    if !self.allow_nonfinite {
+                        return Err(Error::Invalid("nonfinite audio spectrum"));
+                    }
                     // The reference's real butterfly transform spreads any
                     // nonfinite spectral input to NaN across the whole block.
                     // A different FFT factorization can retain infinities.
@@ -388,7 +451,14 @@ impl PacketDecoder {
                 } else {
                     transform.inverse(spectrum, output)?;
                 }
-                if !self.allow_nonfinite && output.iter().any(|value| !value.is_finite()) {
+                // Both transforms construct the outer quarters by mirroring
+                // the middle quarters, with at most a sign change.
+                if !self.bounded_synthesis
+                    && !self.allow_nonfinite
+                    && !output[n / 4..3 * n / 4]
+                        .iter()
+                        .fold(true, |finite, value| finite & value.is_finite())
+                {
                     return Err(Error::Invalid("nonfinite MDCT output"));
                 }
             }
@@ -411,16 +481,22 @@ pub(crate) fn declared_block_size(
     block_sizes: [usize; 2],
     packet: &[u8],
 ) -> Option<usize> {
+    declared_mode(modes, packet).map(|(long, _)| block_sizes[long as usize])
+}
+
+// The mode fits in the first byte. Only the window flags for a long mode
+// with six mode bits can extend into a second byte.
+pub(crate) fn declared_mode(modes: &[crate::Mode], packet: &[u8]) -> Option<(bool, u32)> {
     let &first = packet.first()?;
     if first & 1 != 0 || modes.is_empty() {
         return None;
     }
     let width = crate::bitpack::ilog(modes.len() as u32 - 1);
     let mode = ((first >> 1) & ((1u8 << width) - 1)) as usize;
-    modes.get(mode).map(|m| block_sizes[m.long_block as usize])
+    modes.get(mode).map(|m| (m.long_block, width))
 }
 
-pub(crate) fn packet_header_from_modes<'a>(
+fn packet_header_from_modes<'a>(
     modes: &[crate::Mode],
     block_sizes: [usize; 2],
     limits: &Limits,
@@ -450,14 +526,25 @@ fn zeroed<T: Default + Clone>(count: usize) -> Result<Vec<T>, Error> {
     out.resize(count, T::default());
     Ok(out)
 }
-fn slope(length: usize) -> Result<Vec<f32>, Error> {
+fn slope(length: usize, behavior: ImdctBehavior) -> Result<Vec<f32>, Error> {
     let mut out = zeroed(length)?;
+    if behavior == ImdctBehavior::Libvorbis {
+        // Xiph.Org 1.3.7 window.c stores rounded decimal constants. The
+        // generation script retains their exact f32 representations.
+        const WINDOWS: &[u8; 32_640] = include_bytes!("window_reference.f32le");
+        let start = (length - 32) * 4;
+        for (value, &bits) in out.iter_mut().zip(WINDOWS[start..].as_chunks::<4>().0) {
+            *value = f32::from_le_bytes(bits);
+        }
+        return Ok(out);
+    }
     for (i, value) in out.iter_mut().enumerate() {
         let sine = ((i as f64 + 0.5) / length as f64 * FRAC_PI_2).sin();
         *value = (FRAC_PI_2 * sine * sine).sin() as f32;
     }
     Ok(out)
 }
+#[cfg(test)]
 fn apply_left_window(output: &mut [f32], left: &[f32]) {
     let n = output.len();
     let left_start = n / 4 - left.len() / 2;
@@ -469,6 +556,7 @@ fn apply_left_window(output: &mut [f32], left: &[f32]) {
         *value *= gain;
     }
 }
+#[cfg(test)]
 fn right_window(value: f32, index: usize, size: usize, slope: &[f32]) -> f32 {
     let start = size / 4 - slope.len() / 2;
     if index < start {
@@ -479,21 +567,101 @@ fn right_window(value: f32, index: usize, size: usize, slope: &[f32]) -> f32 {
         0.0
     }
 }
-fn overlap_equal_blocks(
+#[allow(unsafe_code)]
+fn apply_floor_bounded(spectrum: &mut [f32], floor: &[f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support is checked once for this spectrum.
+        return unsafe { apply_floor_avx2(spectrum, floor) };
+    }
+    apply_floor::<false>(spectrum, floor)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn apply_floor_avx2(spectrum: &mut [f32], floor: &[f32]) -> bool {
+    apply_floor::<false>(spectrum, floor)
+}
+
+#[inline(always)]
+fn apply_floor<const CHECK: bool>(spectrum: &mut [f32], floor: &[f32]) -> bool {
+    let mut finite = true;
+    for (value, &gain) in spectrum.iter_mut().zip(floor) {
+        *value *= gain;
+        if CHECK {
+            finite &= value.is_finite();
+        }
+    }
+    finite
+}
+
+#[allow(unsafe_code)]
+fn overlap_bounded(output: &mut [f32], previous: &[f32], current: &[f32], window: &[f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support is checked once for this decoded plane.
+        return unsafe { overlap_avx2(output, previous, current, window) };
+    }
+    overlap_blocks::<false>(output, previous, current, window)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn overlap_avx2(output: &mut [f32], previous: &[f32], current: &[f32], window: &[f32]) -> bool {
+    overlap_blocks::<false>(output, previous, current, window)
+}
+
+#[inline(always)]
+fn overlap_blocks<const CHECK: bool>(
     output: &mut [f32],
     previous: &[f32],
     current: &[f32],
-    right: &[f32],
+    window: &[f32],
+) -> bool {
+    let preceding = previous.len().saturating_sub(current.len()) / 2;
+    let skip = current.len().saturating_sub(previous.len()) / 2;
+    let (leading, output) = output.split_at_mut(preceding);
+    let (lap, trailing) = output.split_at_mut(window.len());
+    let (upcoming, rest) = current[skip..].split_at(window.len());
+    let mut finite = true;
+    // Preserve the overlap addition where only one window contributes.
+    // Copying these samples would keep negative zero.
+    for (out, &value) in leading.iter_mut().zip(previous) {
+        *out = value + 0.0;
+        if CHECK {
+            finite &= out.is_finite();
+        }
+    }
+    for (out, &value) in trailing.iter_mut().zip(rest) {
+        *out = 0.0 + value;
+        if CHECK {
+            finite &= out.is_finite();
+        }
+    }
+    overlap_windows::<CHECK>(lap, &previous[preceding..], upcoming, window) & finite
+}
+
+#[inline(always)]
+fn overlap_windows<const CHECK: bool>(
+    output: &mut [f32],
+    previous: &[f32],
+    current: &[f32],
+    window: &[f32],
 ) -> bool {
     let mut all_finite = true;
-    for (((value, &prior), &gain), &next) in output
+    for ((((value, &prior), &down), &next), &up) in output
         .iter_mut()
         .zip(previous)
-        .zip(right.iter().rev())
+        .zip(window.iter().rev())
         .zip(current)
+        .zip(window)
     {
-        *value = prior * gain + next;
-        all_finite &= value.is_finite();
+        *value = prior * down + next * up;
+        if CHECK {
+            all_finite &= value.is_finite();
+        }
     }
     all_finite
 }
@@ -519,16 +687,16 @@ fn inverse_coupling(
     };
     for (m, a) in m.iter_mut().zip(a) {
         let (magnitude, angle) = (*m, *a);
-        (*m, *a) = if magnitude > 0.0 {
-            if angle > 0.0 {
-                (magnitude, magnitude - angle)
-            } else {
-                (magnitude + angle, magnitude)
-            }
-        } else if angle > 0.0 {
-            (magnitude, magnitude + angle)
+        let angle_positive = angle > 0.0;
+        let reconstructed = if (magnitude > 0.0) == angle_positive {
+            magnitude - angle
         } else {
-            (magnitude - angle, magnitude)
+            magnitude + angle
+        };
+        (*m, *a) = if angle_positive {
+            (magnitude, reconstructed)
+        } else {
+            (reconstructed, magnitude)
         };
     }
 }
@@ -537,7 +705,7 @@ fn inverse_coupling(
 mod tests {
     use super::*;
     #[test]
-    fn equal_block_overlap_matches_scalar_windows_and_nonfinite_detection() {
+    fn block_overlap_matches_scalar_windows_and_nonfinite_detection() {
         let special = [
             0.0,
             -0.0,
@@ -555,41 +723,68 @@ mod tests {
         ];
         let mut seed = 0x91e1_0da5u32;
         for n in [64, 128, 256, 512, 1024, 2048, 4096, 8192] {
-            let frames = n / 2;
-            let right = slope(frames).unwrap();
-            for exceptional in [false, true] {
-                let mut samples = || {
-                    (0..frames)
+            for (previous_size, current_size) in [(n, n), (n, 64), (64, n)] {
+                let window =
+                    slope(previous_size.min(current_size) / 2, ImdctBehavior::Vorbis).unwrap();
+                let frames = (previous_size + current_size) / 4;
+                for exceptional in [false, true] {
+                    let mut samples = |count| {
+                        (0..count)
+                            .map(|i| {
+                                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                                if exceptional {
+                                    special[(i + seed as usize % special.len()) % special.len()]
+                                } else {
+                                    seed as i32 as f32 / i32::MAX as f32
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let previous = samples(previous_size / 2);
+                    let current = samples(current_size);
+                    let mut windowed = current.clone();
+                    apply_left_window(&mut windowed, &window);
+                    let start = frames as isize - (current_size / 2) as isize;
+                    let expected: Vec<_> = (0..frames)
                         .map(|i| {
-                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                            if exceptional {
-                                special[(i + seed as usize % special.len()) % special.len()]
+                            let prior = previous.get(i).map_or(0.0, |&sample| {
+                                right_window(sample, i, previous_size, &window)
+                            });
+                            let index = i as isize - start;
+                            let next = if index >= 0 {
+                                windowed[index as usize]
                             } else {
-                                seed as i32 as f32 / i32::MAX as f32
-                            }
+                                0.0
+                            };
+                            prior + next
                         })
-                        .collect::<Vec<_>>()
-                };
-                let previous = samples();
-                let current = samples();
-                let expected: Vec<_> = previous
-                    .iter()
-                    .zip(&current)
-                    .enumerate()
-                    .map(|(i, (&prior, &next))| right_window(prior, i, n, &right) + next)
-                    .collect();
-                let mut actual = vec![0.0; frames];
-                assert_eq!(
-                    overlap_equal_blocks(&mut actual, &previous, &current, &right),
-                    expected.iter().all(|value| value.is_finite())
-                );
-                for (i, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
-                    assert_eq!(actual.to_bits(), expected.to_bits(), "n={n}, sample={i}");
+                        .collect();
+                    let mut actual = vec![0.0; frames];
+                    assert_eq!(
+                        overlap_blocks::<true>(
+                            &mut actual,
+                            &previous,
+                            &current[..current_size / 2],
+                            &window
+                        ),
+                        expected.iter().all(|value| value.is_finite())
+                    );
+                    for (i, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                        if expected.is_nan() {
+                            assert!(actual.is_nan());
+                        } else {
+                            assert_eq!(
+                                actual.to_bits(),
+                                expected.to_bits(),
+                                "blocks {previous_size}/{current_size}, sample {i}"
+                            );
+                        }
+                    }
                 }
             }
         }
         let mut output = [0.0; 32];
-        assert!(!overlap_equal_blocks(
+        assert!(!overlap_blocks::<true>(
             &mut output,
             &[f32::MAX; 32],
             &[f32::MAX; 32],
@@ -630,8 +825,8 @@ mod tests {
     }
     #[test]
     fn windows_obey_complementary_slopes_and_hybrid_bounds() {
-        let short = slope(32).unwrap();
-        let long = slope(256).unwrap();
+        let short = slope(32, ImdctBehavior::Vorbis).unwrap();
+        let long = slope(256, ImdctBehavior::Vorbis).unwrap();
         for slope in [&short, &long] {
             for (&a, &b) in slope.iter().zip(slope.iter().rev()) {
                 assert!((a * a + b * b - 1.0).abs() < 2.0e-7);

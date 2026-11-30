@@ -1,8 +1,8 @@
 //! Indexed, sample-accurate seeking with one-packet overlap pre-roll.
 use crate::{
-    CodebookBehavior, DecodeOptions, EosBehavior, Error, Floor0Behavior, Floor1Behavior, Limits,
-    Metadata, OggEvent, OggPcm, PacketDecoder, ParseOptions, Residue2Layout, ResidueBehavior,
-    Setup, StreamEnd, StreamId, StreamInfo,
+    CodebookBehavior, DecodeOptions, EosBehavior, Error, Floor0Behavior, Floor1Behavior,
+    ImdctBehavior, Limits, Metadata, OggEvent, OggPcm, PacketDecoder, ParseOptions, PcmBlock,
+    Residue2Layout, ResidueBehavior, Setup, StreamEnd, StreamId, StreamInfo,
     ogg::{Timing, granule, read_identification, read_metadata},
 };
 use core::ops::ControlFlow;
@@ -12,8 +12,12 @@ use deadlib_audio_decode_ogg::{
 };
 use std::io::{Read, Seek, SeekFrom};
 
+#[path = "seek_playback.rs"]
+mod playback;
 #[path = "seek_reference.rs"]
 mod reference;
+pub use playback::OggLinearReader;
+use playback::probe_boundaries;
 
 /// Indexed seek timeline and synthesis scheduling.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -33,10 +37,13 @@ pub struct SeekOptions {
     pub limits: Limits,
     pub container_limits: container::Limits,
     pub allow_zero_span_granules: bool,
+    /// Retain completed audio packets with an unknown page granule.
+    pub allow_missing_completed_granules: bool,
     pub eos_behavior: EosBehavior,
     pub residue2_layout: Residue2Layout,
     pub floor0_behavior: Floor0Behavior,
     pub floor1_behavior: Floor1Behavior,
+    pub imdct_behavior: ImdctBehavior,
     /// Retain custom-float interpretation through setup parsing and resets.
     pub codebook_behavior: CodebookBehavior,
     pub residue_behavior: ResidueBehavior,
@@ -68,10 +75,12 @@ impl Default for SeekOptions {
             limits: Limits::default(),
             container_limits: container::Limits::default(),
             allow_zero_span_granules: false,
+            allow_missing_completed_granules: false,
             eos_behavior: EosBehavior::Vorbis,
             residue2_layout: Residue2Layout::Interleaved,
             floor0_behavior: Floor0Behavior::Vorbis,
             floor1_behavior: Floor1Behavior::Vorbis,
+            imdct_behavior: ImdctBehavior::Vorbis,
             codebook_behavior: CodebookBehavior::Vorbis,
             residue_behavior: ResidueBehavior::Vorbis,
             allow_empty_codebooks: false,
@@ -85,11 +94,18 @@ impl Default for SeekOptions {
     }
 }
 impl SeekOptions {
+    fn decoder_limits(self) -> Limits {
+        let mut limits = self.limits;
+        limits.max_setup_memory = limits.max_setup_memory.min(self.max_stream_memory);
+        limits
+    }
+
     fn validation(self) -> container::ValidationOptions {
         container::ValidationOptions {
             allow_zero_span_granules: self.allow_zero_span_granules,
             allow_decreasing_eos_granule: self.trim_to_final_granule
                 || self.eos_behavior == EosBehavior::Libvorbis,
+            allow_missing_completed_granules: self.allow_missing_completed_granules,
         }
     }
 }
@@ -115,6 +131,63 @@ pub struct SeekStream {
     first_audio: Option<u64>,
 }
 impl SeekStream {
+    /// Half the first audio packet's block size. It establishes overlap
+    /// history and is discarded before PCM is returned.
+    pub fn priming_frames(&self) -> u64 {
+        self.first_audio
+            .and_then(|packet| self.packet_block_size(packet))
+            .map_or(0, |size| (size / 2) as u64)
+    }
+
+    /// First overlap packet start at or after the given retained frame.
+    /// A cut inside a packet moves forward. The stream end is excluded.
+    /// Requires an index with packet modes enabled.
+    pub fn packet_start_at_or_after(&self, frame: u64) -> Result<Option<u64>, Error> {
+        if frame >= self.end.emitted_frames {
+            return Ok(None);
+        }
+        if self.packet_modes.is_empty() {
+            return Err(Error::Invalid("packet starts require indexed packet modes"));
+        }
+        if frame == 0 {
+            return Ok(Some(0));
+        }
+        let target = self
+            .end
+            .emitted_start_granule
+            .checked_add(frame)
+            .ok_or(Error::LimitExceeded("packet start granule"))?;
+        let raw_target = target as i128 - self.origin;
+        let (packet, base) = self.preroll_landmark(target);
+        let (packet, base) = self.refine_preroll(packet, base, raw_target)?;
+        if base as i128 == raw_target {
+            return Ok(Some(frame));
+        }
+        let size = self
+            .packet_block_size(packet)
+            .ok_or(Error::Invalid("missing indexed pre-roll mode"))?;
+        let packet_max = self.packet_modes.len() as u64 * 4;
+        let Some(next_size) =
+            (packet + 1..packet_max).find_map(|next| self.packet_block_size(next))
+        else {
+            return Ok(None);
+        };
+        let start = base as i128 + ((size + next_size) / 4) as i128 + self.origin
+            - self.end.emitted_start_granule as i128;
+        let start = u64::try_from(start).map_err(|_| Error::Invalid("indexed packet start"))?;
+        Ok((start < self.end.emitted_frames).then_some(start))
+    }
+
+    fn preroll_landmark(&self, granule: u64) -> (u64, u64) {
+        let before = self.marks.partition_point(|mark| mark.granule <= granule);
+        before
+            .checked_sub(1)
+            .map(|n| self.marks[n])
+            .map_or((self.first_audio.unwrap_or(3), 0), |mark| {
+                (mark.packet, mark.raw_end)
+            })
+    }
+
     fn packet_block_size(&self, number: u64) -> Option<usize> {
         let byte = *self.packet_modes.get(usize::try_from(number / 4).ok()?)?;
         match (byte >> ((number & 3) * 2)) & 3 {
@@ -166,19 +239,73 @@ pub struct VorbisIndex {
     options: SeekOptions,
 }
 impl VorbisIndex {
+    /// Probe the first logical stream's duration from verified boundary pages.
+    /// An unusual layout returns `None` so the caller can build the full index.
+    /// Playback and seeks still validate the complete stream.
+    pub fn probe_duration<R: Read + Seek>(
+        reader: &mut R,
+        mut options: SeekOptions,
+    ) -> Result<Option<(u64, u32)>, Error> {
+        if options.trim_to_final_granule
+            || options.allow_missing_completed_granules
+            || options.eos_behavior != EosBehavior::Vorbis
+        {
+            return Ok(None);
+        }
+        options.packet_preroll = false;
+        Ok(probe_boundaries(reader, options, false, false)?
+            .map(|probe| (probe.frames(), probe.rate())))
+    }
+
+    /// Duration of a CRC-verified stream whose final continuation may have
+    /// lost its starting page. Use after the strict duration probe defers.
+    pub fn probe_recoverable_duration<R: Read + Seek>(
+        reader: &mut R,
+        mut options: SeekOptions,
+    ) -> Result<Option<(u64, u32)>, Error> {
+        if options.allow_missing_completed_granules
+            || options.trim_to_final_granule
+            || options.eos_behavior != EosBehavior::Vorbis
+        {
+            return Ok(None);
+        }
+        options.packet_preroll = false;
+        Ok(probe_boundaries(reader, options, false, true)?
+            .map(|probe| (probe.frames(), probe.rate())))
+    }
+
+    /// Probe a forward preview cut with the demuxer's priming-packet clock.
+    /// Outer None means the file needs a complete index.
+    pub fn probe_preview_start<R: Read + Seek>(
+        reader: &mut R,
+        start_sec: f64,
+        options: SeekOptions,
+    ) -> Result<Option<Option<f64>>, Error> {
+        if options.allow_missing_completed_granules
+            || options.trim_to_final_granule
+            || options.eos_behavior != EosBehavior::Vorbis
+        {
+            return Ok(None);
+        }
+        playback::probe_preview_start(reader, start_sec, options)
+    }
+
     pub fn read<R: Read + Seek>(reader: &mut R, options: SeekOptions) -> Result<Self, Error> {
+        Self::read_inner(reader, options, false).map(|(index, _)| index)
+    }
+
+    fn read_inner<R: Read + Seek>(
+        reader: &mut R,
+        options: SeekOptions,
+        retain_setup: bool,
+    ) -> Result<(Self, Option<Setup>), Error> {
         if options.trim_to_final_granule && options.eos_behavior == EosBehavior::Libvorbis {
             return Err(Error::Invalid("conflicting Vorbis end-trim policies"));
         }
         reader
             .seek(SeekFrom::Start(0))
             .map_err(container::Error::from)?;
-        let mut builder = IndexBuilder {
-            streams: Vec::new(),
-            active: Vec::new(),
-            memory: 0,
-            options,
-        };
+        let mut builder = IndexBuilder::new(options, retain_setup);
         let container = OggIndex::read_with_events(
             &mut *reader,
             container::IndexOptions {
@@ -191,12 +318,15 @@ impl VorbisIndex {
                 container::IndexEvent::Page { page, offset } => builder.page(page, offset),
             },
         )?;
-        Ok(Self {
-            container,
-            streams: builder.streams,
-            memory: builder.memory,
-            options,
-        })
+        Ok((
+            Self {
+                container,
+                streams: builder.streams,
+                memory: builder.memory,
+                options,
+            },
+            builder.first_setup,
+        ))
     }
     pub fn streams(&self) -> &[SeekStream] {
         &self.streams
@@ -213,9 +343,8 @@ impl VorbisIndex {
     }
 }
 
-// Only the small mode vector survives setup parsing. Full codebooks/floors and
-// residues are released immediately, keeping one parsed setup at a time even
-// when physical streams interleave their headers and audio.
+// Mode vectors survive setup parsing for each indexed stream. An opening
+// reader can also reuse the parsed setup when the source has just one stream.
 struct BuildingStream {
     stream: usize,
     modes: Vec<crate::Mode>,
@@ -229,8 +358,21 @@ struct IndexBuilder {
     active: Vec<BuildingStream>,
     memory: usize,
     options: SeekOptions,
+    retain_setup: bool,
+    first_setup: Option<Setup>,
 }
 impl IndexBuilder {
+    fn new(options: SeekOptions, retain_setup: bool) -> Self {
+        Self {
+            streams: Vec::new(),
+            active: Vec::new(),
+            memory: 0,
+            options,
+            retain_setup,
+            first_setup: None,
+        }
+    }
+
     fn packet(&mut self, page: Page<'_>, packet: container::Packet<'_>) -> Result<(), Error> {
         let options = self.options;
         let header = page.header();
@@ -241,6 +383,11 @@ impl IndexBuilder {
             else {
                 return Ok(());
             };
+            if !self.streams.is_empty() {
+                // Never retain a full setup while parsing a second one.
+                self.retain_setup = false;
+                self.first_setup = None;
+            }
             let id = StreamId {
                 serial: packet.info.serial,
                 chain: packet.info.chain,
@@ -317,17 +464,16 @@ impl IndexBuilder {
                         "setup header must finish its page at granule zero",
                     ));
                 }
-                let mut limits = options.limits;
-                limits.max_setup_memory = limits.max_setup_memory.min(options.max_stream_memory);
-                let setup = Setup::parse_with_options(
+                let setup = Setup::parse_with_playback_tables(
                     packet.data,
                     &stream.info.identification,
                     ParseOptions {
-                        limits,
+                        limits: options.decoder_limits(),
                         allow_empty_codebooks: options.allow_empty_codebooks,
                         codebook_behavior: options.codebook_behavior,
                         residue_behavior: options.residue_behavior,
                     },
+                    self.retain_setup,
                 )?;
                 check_decoder_memory(&setup, options)?;
                 reserve_index(
@@ -337,7 +483,13 @@ impl IndexBuilder {
                     options.max_index_memory,
                 )?;
                 stream.setup_packet.extend_from_slice(packet.data);
-                state.modes = setup.into_modes();
+                if self.retain_setup {
+                    crate::reserve(&mut state.modes, setup.modes().len())?;
+                    state.modes.extend_from_slice(setup.modes());
+                    self.first_setup = Some(setup);
+                } else {
+                    state.modes = setup.into_modes();
+                }
                 state.setup_page = Some(packet.info.end_page_offset);
             }
             _ => {
@@ -347,27 +499,25 @@ impl IndexBuilder {
                 if Some(packet.info.start_page_offset) == state.setup_page {
                     return Err(Error::Invalid("audio must begin on a fresh page"));
                 }
+                let block_sizes = stream.info.identification.block_sizes;
+                let mode = crate::decoder::declared_mode(&state.modes, packet.data);
                 state
                     .timing
-                    .observe_packet(crate::decoder::declared_block_size(
-                        &state.modes,
-                        stream.info.identification.block_sizes,
-                        packet.data,
-                    ))?;
-                let Some((audio, _)) = crate::decoder::packet_header_from_modes(
-                    &state.modes,
-                    stream.info.identification.block_sizes,
-                    &options.limits,
-                    packet.data,
-                )?
+                    .observe_packet(mode.map(|(long, _)| block_sizes[long as usize]))?;
+                if packet.data.len() > options.limits.max_packet_bytes {
+                    return Err(Error::LimitExceeded("audio packet bytes"));
+                }
+                let Some((long, _)) =
+                    mode.filter(|&(long, width)| !long || width < 6 || packet.data.len() >= 2)
                 else {
                     state.timing.discard_packet();
                     return Ok(());
                 };
+                let block_size = block_sizes[long as usize];
                 let frames = if state.previous_size == 0 {
                     0
                 } else {
-                    (state.previous_size + audio.block_size) / 4
+                    (state.previous_size + block_size) / 4
                 };
                 state.timing.advance(
                     state.timing.raw_end,
@@ -376,23 +526,24 @@ impl IndexBuilder {
                     header,
                     ends_packet,
                 )?;
-                state.previous_size = audio.block_size;
+                state.previous_size = block_size;
                 let number = packet.info.number;
                 if options.packet_preroll {
                     let byte = usize::try_from(number / 4)
                         .ok()
                         .and_then(|n| n.checked_add(1))
                         .ok_or(Error::LimitExceeded("packet-mode index"))?;
-                    let extra = byte.saturating_sub(stream.packet_modes.len());
-                    reserve_index(
-                        &mut stream.packet_modes,
-                        extra,
-                        &mut self.memory,
-                        options.max_index_memory,
-                    )?;
-                    stream.packet_modes.resize(byte, 0);
-                    let code =
-                        1 + u8::from(audio.block_size == stream.info.identification.block_sizes[1]);
+                    if byte > stream.packet_modes.len() {
+                        let extra = byte - stream.packet_modes.len();
+                        reserve_index(
+                            &mut stream.packet_modes,
+                            extra,
+                            &mut self.memory,
+                            options.max_index_memory,
+                        )?;
+                        stream.packet_modes.resize(byte, 0);
+                    }
+                    let code = 1 + u8::from(block_size == block_sizes[1]);
                     stream.packet_modes[byte - 1] |= code << ((number & 3) * 2);
                 }
                 stream.first_audio.get_or_insert(number);
@@ -412,6 +563,8 @@ impl IndexBuilder {
         };
         let state = &mut self.active[active];
         let stream = &mut self.streams[state.stream];
+        let completed = page.completed_packets();
+        let header = state.timing.completed_page_header(header, completed)?;
         if state.modes.is_empty() {
             if header.granule_position != 0 && header.granule_position != UNKNOWN_GRANULE_POSITION {
                 return Err(Error::Invalid("nonzero Vorbis header granule"));
@@ -420,7 +573,9 @@ impl IndexBuilder {
             if header.granule_position != 0 {
                 return Err(Error::Invalid("setup page granule"));
             }
-        } else if page.completed_packets() != 0 || header.is_eos() {
+        } else if (completed != 0 && header.granule_position != UNKNOWN_GRANULE_POSITION)
+            || header.is_eos()
+        {
             state.timing.check_page(header)?;
             let header = state.timing.resolve_eos_page(header);
             if let Some(packet) = state.last_audio
@@ -455,6 +610,54 @@ impl IndexBuilder {
         }
         Ok(())
     }
+}
+
+#[inline]
+fn emit_retained_block(
+    stream: &SeekStream,
+    origin: i128,
+    position: &mut u64,
+    block: PcmBlock<'_>,
+    emit: &mut impl FnMut(OggEvent<'_>),
+) -> Result<(), Error> {
+    let start = origin + block.start_frame as i128;
+    let emitted_start = stream.end.emitted_start_granule as i128;
+    let target = emitted_start + *position as i128;
+    let effective_end = emitted_start + stream.end.emitted_frames as i128;
+    let skip = (target - start).clamp(0, block.frames as i128) as usize;
+    let keep = (effective_end - start).clamp(0, block.frames as i128) as usize;
+    if skip > keep {
+        return Err(Error::Invalid("seek trim interval"));
+    }
+    if skip != keep {
+        if start + skip as i128 != target {
+            return Err(Error::Invalid("seek PCM discontinuity"));
+        }
+        let start_frame = *position;
+        *position += (keep - skip) as u64;
+        emit(OggEvent::Pcm(OggPcm {
+            stream: stream.info.id,
+            sample_rate: stream.info.identification.sample_rate,
+            start_frame,
+            start_granule: target as u64,
+            pcm: block.crop(skip, keep),
+        }));
+    }
+    Ok(())
+}
+
+fn packet_decoder(setup: Setup, options: SeekOptions) -> Result<PacketDecoder, Error> {
+    PacketDecoder::with_options(
+        setup,
+        DecodeOptions {
+            limits: options.decoder_limits(),
+            residue2_layout: options.residue2_layout,
+            floor0_behavior: options.floor0_behavior,
+            floor1_behavior: options.floor1_behavior,
+            imdct_behavior: options.imdct_behavior,
+            allow_nonfinite: options.allow_nonfinite,
+        },
+    )
 }
 
 fn check_decoder_memory(setup: &Setup, options: SeekOptions) -> Result<(), Error> {
@@ -555,25 +758,50 @@ impl<R: Read + Seek> OggSeekReader<R> {
     pub fn new(reader: R) -> Result<Self, Error> {
         Self::with_options(reader, SeekOptions::default())
     }
-    pub fn with_options(mut reader: R, options: SeekOptions) -> Result<Self, Error> {
-        let index = VorbisIndex::read(&mut reader, options)?;
-        Self::with_index(reader, index)
+    pub fn with_options(reader: R, options: SeekOptions) -> Result<Self, Error> {
+        Self::try_with_options(reader, options).map_err(|(_, error)| error)
+    }
+    /// Returns the original source when full indexing or setup fails. Its
+    /// position is unspecified after an unsuccessful open.
+    pub fn try_with_options(mut reader: R, options: SeekOptions) -> Result<Self, (R, Error)> {
+        let (index, setup) = match VorbisIndex::read_inner(
+            &mut reader,
+            options,
+            options.seek_behavior == SeekBehavior::Retained,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => return Err((reader, error)),
+        };
+        Self::try_with_index_and_setup(reader, index, setup)
     }
     /// The supplied source must be the immutable source used to build index.
     pub fn with_index(reader: R, index: VorbisIndex) -> Result<Self, Error> {
-        let id = index
-            .streams
-            .first()
-            .ok_or(Error::Invalid("no Vorbis streams"))?
-            .info
-            .id;
+        Self::try_with_index_and_setup(reader, index, None).map_err(|(_, error)| error)
+    }
+
+    fn try_with_index_and_setup(
+        reader: R,
+        index: VorbisIndex,
+        setup: Option<Setup>,
+    ) -> Result<Self, (R, Error)> {
+        let Some(stream) = index.streams.first() else {
+            return Err((reader, Error::Invalid("no Vorbis streams")));
+        };
+        let id = stream.info.id;
         let limits = index.options.container_limits;
         let validation = index.options.validation();
+        let decoder = match setup
+            .map(|setup| packet_decoder(setup, index.options))
+            .transpose()
+        {
+            Ok(decoder) => decoder,
+            Err(error) => return Err((reader, error)),
+        };
         let mut out = Self {
             pages: PageReader::new(reader),
             index,
-            selected: None,
-            decoder: None,
+            selected: decoder.as_ref().map(|_| 0),
+            decoder,
             reference: None,
             capture: PacketCapture::with_validation(id.serial, limits, validation),
             next_page: 0,
@@ -587,7 +815,9 @@ impl<R: Read + Seek> OggSeekReader<R> {
             end_seek: false,
             failed: false,
         };
-        out.seek(id, 0)?;
+        if let Err(error) = out.seek(id, 0) {
+            return Err((out.into_inner(), error));
+        }
         Ok(out)
     }
     pub fn index(&self) -> &VorbisIndex {
@@ -629,31 +859,18 @@ impl<R: Read + Seek> OggSeekReader<R> {
         let result = (|| {
             if self.selected != Some(stream_id) || self.decoder.is_none() {
                 self.decoder = None;
-                let mut limits = self.index.options.limits;
-                limits.max_setup_memory = limits
-                    .max_setup_memory
-                    .min(self.index.options.max_stream_memory);
                 let setup = Setup::parse_with_options(
                     &stream.setup_packet,
                     &stream.info.identification,
                     ParseOptions {
-                        limits,
+                        limits: self.index.options.decoder_limits(),
                         allow_empty_codebooks: self.index.options.allow_empty_codebooks,
                         codebook_behavior: self.index.options.codebook_behavior,
                         residue_behavior: self.index.options.residue_behavior,
                     },
                 )?;
                 check_decoder_memory(&setup, self.index.options)?;
-                self.decoder = Some(PacketDecoder::with_options(
-                    setup,
-                    DecodeOptions {
-                        limits,
-                        residue2_layout: self.index.options.residue2_layout,
-                        floor0_behavior: self.index.options.floor0_behavior,
-                        floor1_behavior: self.index.options.floor1_behavior,
-                        allow_nonfinite: self.index.options.allow_nonfinite,
-                    },
-                )?);
+                self.decoder = Some(packet_decoder(setup, self.index.options)?);
             }
             self.selected = Some(stream_id);
             let target = stream
@@ -661,12 +878,7 @@ impl<R: Read + Seek> OggSeekReader<R> {
                 .emitted_start_granule
                 .checked_add(frame)
                 .ok_or(Error::LimitExceeded("seek granule"))?;
-            let before = stream.marks.partition_point(|mark| mark.granule <= target);
-            let mark = before.checked_sub(1).map(|n| stream.marks[n]);
-            let (mut packet, mut base) = mark
-                .map_or((stream.first_audio.unwrap_or(3), 0), |mark| {
-                    (mark.packet, mark.raw_end)
-                });
+            let (mut packet, mut base) = stream.preroll_landmark(target);
             if self.index.options.packet_preroll && frame < stream.end.emitted_frames {
                 (packet, base) =
                     stream.refine_preroll(packet, base, target as i128 - stream.origin)?;
@@ -801,31 +1013,7 @@ impl<R: Read + Seek> OggSeekReader<R> {
                     return Ok(());
                 }
                 self.last_span = block.frames as u64;
-                let start = stream.origin + block.start_frame as i128;
-                let target = stream.end.emitted_start_granule as i128 + self.position as i128;
-                let skip = (target - start).clamp(0, block.frames as i128) as usize;
-                let effective_end =
-                    stream.end.emitted_start_granule as i128 + stream.end.emitted_frames as i128;
-                let keep = (effective_end - start).clamp(0, block.frames as i128) as usize;
-                if skip > keep {
-                    return Err(Error::Invalid("seek trim interval"));
-                }
-                if skip != keep {
-                    let granule = start + skip as i128;
-                    if granule != target {
-                        return Err(Error::Invalid("seek PCM discontinuity"));
-                    }
-                    let position = self.position;
-                    self.position += (keep - skip) as u64;
-                    emit(OggEvent::Pcm(OggPcm {
-                        stream: stream.info.id,
-                        sample_rate: stream.info.identification.sample_rate,
-                        start_frame: position,
-                        start_granule: granule as u64,
-                        pcm: block.crop(skip, keep),
-                    }));
-                }
-                Ok(())
+                emit_retained_block(stream, stream.origin, &mut self.position, block, emit)
             })();
             if let Err(error) = result {
                 failure = Some(error);
@@ -844,7 +1032,11 @@ impl<R: Read + Seek> OggSeekReader<R> {
             return Ok(true);
         }
         self.next_page += 1;
-        if self.primed && (page.completed_packets() != 0 || page.header().is_eos()) {
+        if self.primed
+            && ((page.completed_packets() != 0
+                && page.header().granule_position != UNKNOWN_GRANULE_POSITION)
+                || page.header().is_eos())
+        {
             // The first packet establishes overlap without emitting samples.
             // Its zero granule precedes any offset inferred from later output.
             let expected = if decoder.position() == 0 {

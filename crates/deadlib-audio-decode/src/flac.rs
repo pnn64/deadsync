@@ -1,21 +1,12 @@
+use deadlib_audio_decode_flac as native;
 use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
-use symphonia::core::codecs::audio::{
-    AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_FLAC,
-};
-use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::{Duration, Timestamp};
 
-// FLAC is lossless and decodes sample-accurately, so a seek that lands on an
-// earlier block and discards frames up to the target reproduces a linear decode
-// exactly. We still seek a little ahead of the target (one block of preroll) and
-// retry with a larger window so we always land before the target, mirroring the
-// Vorbis decoder for consistency.
-const SEEK_PREROLL_FRAMES: u64 = 1 << 14;
+mod ogg;
+
+type DecodeError = Box<dyn std::error::Error + Send + Sync>;
+type Source = BufReader<File>;
 
 pub(crate) struct OpenFile {
     pub reader: Reader,
@@ -24,302 +15,342 @@ pub(crate) struct OpenFile {
     pub frames_total_hint: Option<u64>,
 }
 
+enum Decoder {
+    Native(native::SeekReader<Source>),
+    Ogg(Box<ogg::Reader>),
+}
+
 pub struct Reader {
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
-    track_id: u32,
-    channels: usize,
-    // Absolute timestamp of the stream's first sample (codec params start_ts);
-    // used as the floor for seek positions.
-    start_ts: Timestamp,
-    // Absolute timestamp of the first *emitted* audio frame. Frame 0 in our
-    // cursor space maps to this timestamp, so seek arithmetic is independent of
-    // any encoder pre-skip.
-    base_ts: Timestamp,
+    decoder: Decoder,
+    info: native::StreamInfo,
+    total: Option<u64>,
     pending: Option<Vec<i16>>,
-    cursor_frames: u64,
+    cursor: u64,
+    at_end: bool,
 }
 
-enum SeekOutcome {
-    Landed,
-    Overshoot,
-}
-
-#[inline(always)]
 pub(crate) fn path_is_flac(path: &Path) -> bool {
     path.extension()
-        .and_then(|s| s.to_str())
+        .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
 }
 
-fn probe_format(
-    path: &Path,
-) -> Result<Box<dyn FormatReader>, Box<dyn std::error::Error + Send + Sync>> {
-    let file = File::open(path)?;
-    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let mut hint = Hint::new();
-    hint.with_extension("flac");
-    crate::probe_context::with_probe_log_scope(path, || {
-        symphonia::default::get_probe()
-            .probe(
-                &hint,
-                mss,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .map_err(|e| format!("Cannot probe FLAC '{}': {e}", path.display()).into())
-    })
-}
-
-fn flac_track(tracks: &[Track]) -> Option<(&Track, &AudioCodecParameters)> {
-    tracks.iter().find_map(|track| {
-        let params = track.codec_params.as_ref()?.audio()?;
-        (params.codec == CODEC_ID_FLAC).then_some((track, params))
-    })
-}
-
-pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Error + Send + Sync>> {
-    let format = probe_format(path)?;
-
-    let (track_id, channels, sample_rate_hz, frames_total_hint, start_ts, decoder) = {
-        let (track, cp) = flac_track(format.tracks())
-            .ok_or_else(|| format!("FLAC '{}' has no FLAC track", path.display()))?;
-        let channels = cp
-            .channels
-            .as_ref()
-            .map(symphonia::core::audio::Channels::count)
-            .unwrap_or(0);
-        if channels == 0 {
-            return Err(format!("FLAC '{}' has unknown channel layout", path.display()).into());
-        }
-        let sample_rate_hz = cp
-            .sample_rate
-            .ok_or_else(|| format!("FLAC '{}' has unknown sample rate", path.display()))?;
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(cp, &AudioDecoderOptions::default())
-            .map_err(|e| format!("Cannot create FLAC decoder for '{}': {e}", path.display()))?;
-        (
-            track.id,
-            channels,
-            sample_rate_hz,
-            track.num_frames,
-            track.start_ts,
-            decoder,
-        )
-    };
-
-    let mut reader = Reader {
-        format,
-        decoder,
-        track_id,
-        channels,
-        start_ts,
-        base_ts: start_ts,
-        pending: None,
-        cursor_frames: 0,
-    };
-
-    // Prime the first audio packet so linear reads start at the true first
-    // sample, and record its timestamp as the frame origin for seeks.
-    let mut first = Vec::new();
-    match reader.next_audio_packet(&mut first)? {
-        Some(ts) => {
-            reader.base_ts = ts;
-            reader.pending = Some(first);
-        }
-        None => {
-            return Err(format!(
-                "FLAC '{}' contained no decodable audio frames",
-                path.display()
-            )
-            .into());
-        }
+impl Reader {
+    fn new(path: &Path) -> Result<Self, DecodeError> {
+        crate::probe_context::with_probe_log_scope(path, || {
+            let mut file = BufReader::new(File::open(path)?);
+            // The playback reader checks frame CRCs. Like the previous
+            // decoder, it does not perform a whole-stream MD5 pass.
+            let decode = native::DecodeOptions {
+                verify_md5: false,
+                ..Default::default()
+            };
+            let offset = if file.fill_buf()?.starts_with(b"ID3") {
+                let offset = crate::mp3::skip_id3v2(file.get_mut())?;
+                file.seek(SeekFrom::Start(offset))?;
+                offset
+            } else {
+                0
+            };
+            let decoder = if file.fill_buf()?.starts_with(b"OggS") {
+                // The Ogg demuxer can locate pages on demand without scanning
+                // the full stream before returning its first audio packet.
+                Decoder::Ogg(Box::new(ogg::Reader::open(file.into_inner(), offset)?))
+            } else {
+                Decoder::Native(native::SeekReader::with_options(
+                    file,
+                    native::SeekOptions {
+                        decode,
+                        ..Default::default()
+                    },
+                )?)
+            };
+            let (info, total) = match &decoder {
+                Decoder::Native(reader) => {
+                    let info = reader.stream_info();
+                    (
+                        info,
+                        (info.total_samples != 0).then_some(info.total_samples),
+                    )
+                }
+                Decoder::Ogg(reader) => (reader.info, reader.total),
+            };
+            Ok(Self {
+                decoder,
+                info,
+                total,
+                pending: None,
+                cursor: 0,
+                at_end: false,
+            })
+        })
     }
 
+    fn next(&mut self, out: &mut Vec<i16>) -> Result<bool, DecodeError> {
+        out.clear();
+        match &mut self.decoder {
+            Decoder::Native(reader) => {
+                let Some(frame) = reader.read_next()? else {
+                    return Ok(false);
+                };
+                copy_pcm(self.info, frame.header, frame.pcm, out)?;
+                Ok(true)
+            }
+            Decoder::Ogg(reader) => Ok(reader.read(out)?.is_some()),
+        }
+    }
+}
+
+fn copy_pcm(
+    info: native::StreamInfo,
+    header: native::FrameHeader,
+    pcm: native::Pcm<'_>,
+    out: &mut Vec<i16>,
+) -> Result<(), native::Error> {
+    if pcm.channels() != info.channels || header.sample_rate != info.sample_rate {
+        return Err(native::Error::Invalid("FLAC playback format change"));
+    }
+    let shift = 32 - header.bits_per_sample;
+    let to_i16 = |sample: i32| ((sample << shift) >> 16) as i16;
+    match pcm.channels() {
+        1 => out.extend(pcm.plane(0).iter().copied().map(to_i16)),
+        2 => {
+            let left = pcm.plane(0);
+            let right = pcm.plane(1);
+            out.resize(pcm.samples() * 2, 0);
+            for ((frame, &l), &r) in out.as_chunks_mut::<2>().0.iter_mut().zip(left).zip(right) {
+                *frame = [to_i16(l), to_i16(r)];
+            }
+        }
+        channels => {
+            out.reserve(pcm.samples() * usize::from(channels));
+            let planes: [&[i32]; 8] = std::array::from_fn(|index| {
+                if index < usize::from(channels) {
+                    pcm.plane(index)
+                } else {
+                    &[]
+                }
+            });
+            for frame in 0..pcm.samples() {
+                for plane in &planes[..usize::from(channels)] {
+                    out.push(to_i16(plane[frame]));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Reader {
+    pub(crate) fn read_dec_packet_into(&mut self, out: &mut Vec<i16>) -> Result<bool, DecodeError> {
+        if self.at_end {
+            out.clear();
+            return Ok(false);
+        }
+        if let Some(mut packet) = self.pending.take() {
+            std::mem::swap(out, &mut packet);
+        } else if !self.next(out)? {
+            return Ok(false);
+        }
+        self.cursor += (out.len() / usize::from(self.info.channels)) as u64;
+        Ok(true)
+    }
+
+    pub(crate) fn seek_frame(&mut self, target: u64) -> Result<(), DecodeError> {
+        match &mut self.decoder {
+            Decoder::Native(reader) => {
+                let at_end = self.total.is_some_and(|total| target >= total);
+                if !at_end {
+                    reader.seek_with_byte_estimate(target)?;
+                }
+                self.at_end = at_end;
+                self.pending = None;
+            }
+            Decoder::Ogg(reader) => {
+                let mut packet = crate::resample::take_cleared_i16(&mut self.pending);
+                reader.seek(target, &mut packet)?;
+                self.pending = (!packet.is_empty()).then_some(packet);
+            }
+        }
+        self.cursor = target;
+        Ok(())
+    }
+
+    pub(crate) const fn current_frame(&self) -> u64 {
+        self.cursor
+    }
+}
+
+pub(crate) fn open_file(path: &Path) -> Result<OpenFile, DecodeError> {
+    let mut reader = Reader::new(path)?;
+    let mut first = Vec::new();
+    if !reader.next(&mut first)? {
+        return Err(format!(
+            "FLAC '{}' contained no decodable audio frames",
+            path.display()
+        )
+        .into());
+    }
+    reader.pending = Some(first);
     Ok(OpenFile {
+        channels: usize::from(reader.info.channels),
+        sample_rate_hz: reader.info.sample_rate,
+        frames_total_hint: reader.total,
         reader,
-        channels,
-        sample_rate_hz,
-        frames_total_hint,
     })
 }
 
 pub(crate) fn file_length_seconds(path: &Path) -> Result<f32, String> {
-    let mut format = probe_format(path).map_err(|e| format!("Cannot open FLAC file: {e}"))?;
-
-    let (track_id, sample_rate, start_ts, n_frames) = {
-        let (track, cp) =
-            flac_track(format.tracks()).ok_or_else(|| "FLAC file has no FLAC track".to_string())?;
-        let sample_rate = cp
-            .sample_rate
-            .ok_or_else(|| "FLAC sample rate is invalid".to_string())?;
-        (track.id, sample_rate, track.start_ts, track.num_frames)
-    };
-    if sample_rate == 0 {
-        return Err("FLAC sample rate is invalid (0)".to_string());
-    }
-
-    if let Some(n_frames) = n_frames {
-        return Ok((n_frames as f64 / f64::from(sample_rate)) as f32);
-    }
-
-    // Fallback: demux (without decoding) and track the maximum end timestamp.
-    let mut last_end = start_ts;
-    loop {
-        match format.next_packet() {
-            Ok(Some(packet)) => {
-                if packet.track_id == track_id {
-                    last_end = last_end.max(packet.pts.saturating_add(packet.dur));
-                }
+    let mut reader = Reader::new(path).map_err(|e| format!("Cannot open FLAC file: {e}"))?;
+    let frames = if let Some(total) = reader.total {
+        total
+    } else {
+        match &mut reader.decoder {
+            Decoder::Native(decoder) => {
+                while decoder
+                    .read_next()
+                    .map_err(|e| format!("FLAC decode failed: {e}"))?
+                    .is_some()
+                {}
+                decoder.position()
             }
-            Ok(None) => break,
-            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                break;
-            }
-            Err(SymphoniaError::ResetRequired) => break,
-            Err(e) => return Err(format!("FLAC decode failed: {e}")),
+            Decoder::Ogg(decoder) => decoder
+                .duration_frames()
+                .map_err(|e| format!("FLAC read failed: {e}"))?,
         }
-    }
-    let total = last_end.duration_from(start_ts).map_or(0, Duration::get);
-    Ok((total as f64 / f64::from(sample_rate)) as f32)
+    };
+    Ok((frames as f64 / f64::from(reader.info.sample_rate)) as f32)
 }
 
-impl Reader {
-    pub(crate) fn read_dec_packet_into(
-        &mut self,
-        out: &mut Vec<i16>,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(mut packet) = self.pending.take() {
-            std::mem::swap(out, &mut packet);
-            self.cursor_frames = self
-                .cursor_frames
-                .saturating_add((out.len() / self.channels) as u64);
-            return Ok(true);
-        }
-        match self.next_audio_packet(out)? {
-            Some(_ts) => {
-                self.cursor_frames = self
-                    .cursor_frames
-                    .saturating_add((out.len() / self.channels) as u64);
-                Ok(true)
-            }
-            None => {
-                out.clear();
-                Ok(false)
-            }
+#[cfg(test)]
+mod tests {
+    use super::native;
+    use crate::{DecodeOptions, file_length_seconds, open_file};
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn write(bytes: &[u8]) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("deadlib-flac-{}-{id}.flac", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            Self(path)
         }
     }
 
-    pub(crate) fn seek_frame(
-        &mut self,
-        target_frame: u64,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let target_ts = self.base_ts.saturating_add(Duration::new(target_frame));
-
-        // Try progressively larger prerolls; a larger window guarantees we land
-        // before the target so the post-seek audio reproduces a linear decode.
-        for preroll in [SEEK_PREROLL_FRAMES, SEEK_PREROLL_FRAMES * 4] {
-            let seek_ts = target_ts
-                .saturating_sub(Duration::new(preroll))
-                .max(self.start_ts);
-            match self.seek_and_collect(seek_ts, target_ts, target_frame)? {
-                SeekOutcome::Landed => return Ok(()),
-                SeekOutcome::Overshoot => continue,
-            }
-        }
-
-        // Final fallback: decode from the very start of the stream. The target
-        // is always >= base_ts, so decoding from start_ts can never overshoot.
-        self.seek_and_collect(self.start_ts, target_ts, target_frame)?;
-        Ok(())
-    }
-
-    #[inline(always)]
-    pub(crate) const fn current_frame(&self) -> u64 {
-        self.cursor_frames
-    }
-
-    fn seek_and_collect(
-        &mut self,
-        seek_ts: Timestamp,
-        target_ts: Timestamp,
-        target_frame: u64,
-    ) -> Result<SeekOutcome, Box<dyn std::error::Error + Send + Sync>> {
-        self.format
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Timestamp {
-                    ts: seek_ts,
-                    track_id: self.track_id,
-                },
-            )
-            .map_err(|e| format!("FLAC seek error: {e}"))?;
-        self.decoder.reset();
-        let mut scratch = crate::resample::take_cleared_i16(&mut self.pending);
-        loop {
-            let ts = match self.next_audio_packet(&mut scratch)? {
-                Some(ts) => ts,
-                None => {
-                    // Target is at or past the end of the stream; clamp.
-                    self.cursor_frames = target_frame;
-                    self.pending = None;
-                    return Ok(SeekOutcome::Landed);
-                }
-            };
-            let frames = (scratch.len() / self.channels) as u64;
-            if ts.saturating_add(Duration::new(frames)) <= target_ts {
-                continue; // Entirely before the target.
-            }
-            if ts > target_ts {
-                // Seek landed after the target; caller retries with more preroll.
-                return Ok(SeekOutcome::Overshoot);
-            }
-            let skip = target_ts.duration_from(ts).map_or(0, Duration::get) as usize;
-            let drop_samples = skip * self.channels;
-            crate::resample::drop_front_samples(&mut scratch, drop_samples);
-            self.pending = Some(scratch);
-            self.cursor_frames = target_frame;
-            return Ok(SeekOutcome::Landed);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
         }
     }
 
-    // Reads, decodes and interleaves the next non-empty audio packet for our
-    // track into `out`, returning its absolute timestamp. Returns `None` at end
-    // of stream. All field accesses are direct (no `&mut self` helper call while
-    // the decoded buffer borrows `self.decoder`) to satisfy the borrow checker.
-    fn next_audio_packet(
-        &mut self,
-        out: &mut Vec<i16>,
-    ) -> Result<Option<Timestamp>, Box<dyn std::error::Error + Send + Sync>> {
-        loop {
-            let packet = match self.format.next_packet() {
-                Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(None),
-                Err(SymphoniaError::IoError(e))
-                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
-                    return Ok(None);
-                }
-                Err(SymphoniaError::ResetRequired) => return Ok(None),
-                Err(e) => return Err(format!("FLAC read error: {e}").into()),
-            };
-            if packet.track_id != self.track_id {
-                continue;
+    #[test]
+    fn dispatch_preserves_pcm_duration_and_seeks_without_a_seektable() {
+        let format = native::EncodeOptions {
+            bits_per_sample: 24,
+            compression_level: 0,
+            block_size: 512,
+            ..Default::default()
+        };
+        let frames = 56_123;
+        let source: Vec<i32> = (0..frames * 2)
+            .map(|i| ((i as u32).wrapping_mul(2_654_435_761) as i32) >> 8)
+            .collect();
+        let mut encoder = native::Encoder::new(Cursor::new(Vec::new()), format).unwrap();
+        encoder.write_interleaved(&source).unwrap();
+        let bytes = encoder.finish_seekable().unwrap().output.into_inner();
+        assert!(
+            native::Metadata::parse(&bytes, native::Limits::default())
+                .unwrap()
+                .blocks
+                .iter()
+                .all(|block| block.kind != 3)
+        );
+
+        // Files with a leading ID3 tag were also accepted by the old probe.
+        let mut tagged = b"ID3\x04\0\0\0\0\0\x04\0\0\0\0".to_vec();
+        tagged.extend_from_slice(&bytes);
+        let fixture = Fixture::write(&tagged);
+        let options = DecodeOptions::default();
+        let mut opened = open_file(&fixture.0, options).unwrap();
+        assert_eq!(opened.channels, 2);
+        assert_eq!(opened.sample_rate_hz, 44_100);
+        assert_eq!(opened.frames_total_hint, Some(frames as u64));
+        assert_eq!(
+            file_length_seconds(&fixture.0, options).unwrap(),
+            (frames as f64 / 44_100.0) as f32
+        );
+        let mut packet = Vec::new();
+        for target in [40_013, frames - 1, frames, frames + 1, 5_011, 0] {
+            opened.reader.seek_frame(target as u64).unwrap();
+            assert_eq!(opened.reader.current_frame(), target as u64);
+            let mut sample = target.min(frames) * 2;
+            while opened.reader.read_dec_packet_into(&mut packet).unwrap() {
+                let end = sample + packet.len();
+                assert!(
+                    packet
+                        .iter()
+                        .copied()
+                        .eq(source[sample..end].iter().map(|&value| (value >> 8) as i16)),
+                    "seek target {target}, starting sample {sample}"
+                );
+                sample = end;
             }
-            let ts = packet.pts;
-            let audio = match self.decoder.decode(&packet) {
-                Ok(audio) => audio,
-                // Recoverable per symphonia's contract: skip and continue.
-                Err(SymphoniaError::DecodeError(_)) => continue,
-                Err(e) => return Err(format!("FLAC decode error: {e}").into()),
-            };
-            let frames = audio.frames() as u64;
-            if frames == 0 {
-                // Defensive: an empty decoded buffer produces no output frames.
-                continue;
-            }
-            audio.copy_to_vec_interleaved::<i16>(out);
-            return Ok(Some(ts));
+            assert_eq!(sample, source.len());
+            assert!(packet.is_empty());
         }
+
+        let mut unknown = bytes;
+        // STREAMINFO stores the total in the last 36 bits of this field.
+        unknown[21] &= 0xf0;
+        unknown[22..26].fill(0);
+        let unknown = Fixture::write(&unknown);
+        assert_eq!(
+            file_length_seconds(&unknown.0, options).unwrap(),
+            (frames as f64 / 44_100.0) as f32
+        );
+        let mut opened = open_file(&unknown.0, options).unwrap();
+        assert_eq!(opened.frames_total_hint, None);
+        let past_end = frames as u64 + 1;
+        opened.reader.seek_frame(past_end).unwrap();
+        assert_eq!(opened.reader.current_frame(), past_end);
+        assert!(!opened.reader.read_dec_packet_into(&mut packet).unwrap());
+        opened.reader.seek_frame(0).unwrap();
+        assert!(opened.reader.read_dec_packet_into(&mut packet).unwrap());
+        assert!(
+            packet.iter().copied().eq(source[..packet.len()]
+                .iter()
+                .map(|&value| (value >> 8) as i16))
+        );
+
+        let mut ogg = native::OggEncoder::new(Vec::new(), format, Default::default()).unwrap();
+        ogg.write_interleaved(&source).unwrap();
+        let ogg = Fixture::write(&ogg.finish().unwrap().output);
+        assert_eq!(
+            file_length_seconds(&ogg.0, options).unwrap(),
+            (frames as f64 / 44_100.0) as f32
+        );
+        let mut opened = open_file(&ogg.0, options).unwrap();
+        assert_eq!(opened.frames_total_hint, Some(frames as u64));
+        let target = 40_013;
+        opened.reader.seek_frame(target).unwrap();
+        assert_eq!(opened.reader.current_frame(), target);
+        let mut sample = target as usize * 2;
+        while opened.reader.read_dec_packet_into(&mut packet).unwrap() {
+            let end = sample + packet.len();
+            assert!(
+                packet
+                    .iter()
+                    .copied()
+                    .eq(source[sample..end].iter().map(|&value| (value >> 8) as i16))
+            );
+            sample = end;
+        }
+        assert_eq!(sample, source.len());
     }
 }

@@ -37,34 +37,27 @@ fn decode1(
     output: &mut [f32],
     behavior: Floor1Behavior,
 ) -> Result<bool, Error> {
-    let result = decode1_inner(config, books, bits, output, behavior);
-    if behavior == Floor1Behavior::Libvorbis && matches!(result, Err(Error::EndOfPacket)) {
-        Ok(false)
-    } else {
-        result
+    match behavior {
+        Floor1Behavior::Vorbis => decode1_inner::<false>(config, books, bits, output),
+        Floor1Behavior::Libvorbis => match decode1_inner::<true>(config, books, bits, output) {
+            Err(Error::EndOfPacket) => Ok(false),
+            result => result,
+        },
     }
 }
-fn scalar1(
-    book: &Codebook,
-    bits: &mut BitReader<'_>,
-    behavior: Floor1Behavior,
-) -> Result<u32, Error> {
+fn scalar1<const LIBVORBIS: bool>(book: &Codebook, bits: &mut BitReader<'_>) -> Result<u32, Error> {
     let exhausted = bits.is_exhausted();
     let result = book.decode_scalar(bits);
-    if behavior == Floor1Behavior::Libvorbis
-        && !exhausted
-        && matches!(result, Err(Error::EndOfPacket))
-    {
+    if LIBVORBIS && !exhausted && matches!(result, Err(Error::EndOfPacket)) {
         bits.clear_exhausted();
     }
     result
 }
-fn decode1_inner(
+fn decode1_inner<const LIBVORBIS: bool>(
     config: &Floor1,
     books: &[Codebook],
     bits: &mut BitReader<'_>,
     output: &mut [f32],
-    behavior: Floor1Behavior,
 ) -> Result<bool, Error> {
     if !bits.flag()? {
         return Ok(false);
@@ -76,7 +69,7 @@ fn decode1_inner(
     for value in &mut y[..2] {
         *value = match bits.read(width) {
             Ok(value) => value as i64,
-            Err(Error::EndOfPacket) if behavior == Floor1Behavior::Libvorbis => -1,
+            Err(Error::EndOfPacket) if LIBVORBIS => -1,
             Err(error) => return Err(error),
         };
     }
@@ -89,7 +82,7 @@ fn decode1_inner(
                 if book.is_empty() {
                     return Ok(false);
                 }
-                scalar1(book, bits, behavior)?
+                scalar1::<LIBVORBIS>(book, bits)?
             }
             None => 0,
         };
@@ -101,7 +94,7 @@ fn decode1_inner(
                     if book.is_empty() {
                         return Ok(false);
                     }
-                    scalar1(book, bits, behavior)? as i64
+                    scalar1::<LIBVORBIS>(book, bits)? as i64
                 }
                 None => 0,
             };
@@ -110,24 +103,27 @@ fn decode1_inner(
         offset += class.dimensions as usize;
     }
     active[0] = true;
-    active[1] = behavior == Floor1Behavior::Vorbis || y[1] >= 0;
+    active[1] = !LIBVORBIS || y[1] >= 0;
     for i in 2..config.x.len() {
         let [low, high] = config.neighbors[i].map(|n| n as usize);
-        let predicted = render_point(
-            config.x[low] as i64,
-            if behavior == Floor1Behavior::Libvorbis {
-                y[low] & 0x7fff
-            } else {
-                y[low]
-            },
-            config.x[high] as i64,
-            if behavior == Floor1Behavior::Libvorbis {
-                y[high] & 0x7fff
-            } else {
-                y[high]
-            },
-            config.x[i] as i64,
-        );
+        let predicted = if LIBVORBIS {
+            // The reference masks the endpoints to 15 bits. Even multiplied
+            // by the entire u16 X range, the difference fits in i32.
+            let low_y = (y[low] & 0x7fff) as i32;
+            let high_y = (y[high] & 0x7fff) as i32;
+            let x0 = i32::from(config.x[low]);
+            let x1 = i32::from(config.x[high]);
+            let x = i32::from(config.x[i]);
+            i64::from(low_y + (high_y - low_y) * (x - x0) / (x1 - x0))
+        } else {
+            render_point(
+                config.x[low].into(),
+                y[low],
+                config.x[high].into(),
+                y[high],
+                config.x[i].into(),
+            )
+        };
         let value = y[i];
         let high_room = range - predicted;
         let low_room = predicted;
@@ -150,21 +146,21 @@ fn decode1_inner(
                 predicted + value / 2
             }
         };
-        if behavior == Floor1Behavior::Libvorbis && value != 0 {
+        if LIBVORBIS && value != 0 {
             y[i] &= 0x7fff;
             y[low] &= 0x7fff;
             y[high] &= 0x7fff;
         }
     }
     // The spec explicitly recommends guarding abused setup/codebook values.
-    if behavior == Floor1Behavior::Vorbis {
+    if !LIBVORBIS {
         for value in &mut y[..config.x.len()] {
             *value = (*value).clamp(0, range - 1);
         }
     }
     let ordinate = |value: i64| {
         let value = value * config.multiplier as i64;
-        if behavior == Floor1Behavior::Libvorbis {
+        if LIBVORBIS {
             value.clamp(0, 255)
         } else {
             value
@@ -200,23 +196,44 @@ fn render_line(x0: usize, y0: i64, x1: usize, y1: i64, output: &mut [f32]) {
     if x0 >= output.len() {
         return;
     }
-    let dx = (x1 - x0) as i64;
-    let dy = y1 - y0;
+    let dx = (x1 - x0) as i32;
+    let y0 = y0 as i32;
+    let dy = y1 as i32 - y0;
+    let end = x1.min(output.len());
+    if dy == 0 {
+        output[x0..end].fill(INVERSE_DB[y0 as usize]);
+        return;
+    }
+    let rise = dy.abs();
+    let direction = if dy < 0 { -1 } else { 1 };
+    if rise <= dx / 4 {
+        let run = (dx / rise) as usize;
+        let remainder = dx % rise;
+        // The dB value changes at ceil(step * dx / rise).
+        let mut error = rise - 1;
+        let mut start = x0;
+        let mut y = y0;
+        while start < end {
+            error += remainder;
+            let carry = usize::from(error >= rise);
+            error -= rise * carry as i32;
+            let next = (start + run + carry).min(end);
+            output[start..next].fill(INVERSE_DB[y as usize]);
+            start = next;
+            y += direction;
+        }
+        return;
+    }
     let base = dy / dx;
-    let remainder = dy.abs() - base.abs() * dx;
-    let step = base + if dy < 0 { -1 } else { 1 };
+    let remainder = rise - base.abs() * dx;
     let mut error = 0;
     let mut y = y0;
-    let end = x1.min(output.len());
     for value in &mut output[x0..end] {
         *value = INVERSE_DB[y as usize];
         error += remainder;
-        if error >= dx {
-            error -= dx;
-            y += step;
-        } else {
-            y += base;
-        }
+        let carry = i32::from(error >= dx);
+        error -= dx * carry;
+        y += base + direction * carry;
     }
 }
 fn decode0(
@@ -687,6 +704,31 @@ mod tests {
         render_line(0, 10, 7, 0, &mut output);
         assert_eq!(output, [10, 9, 8, 6, 5, 3, 2].map(|n| INVERSE_DB[n]));
         assert_eq!(render_point(0, 10, 7, 0, 2), 8);
+    }
+    #[test]
+    fn shallow_floor_lines_keep_exact_run_boundaries_when_clipped() {
+        let x0 = 3;
+        for width in [4, 9, 23, 128] {
+            let x1 = x0 + width;
+            for delta in -(width as i64 / 4)..=width as i64 / 4 {
+                let y0 = 128;
+                let y1 = y0 + delta;
+                let mut output = [0.0; 133];
+                for end in [x0, x0 + 1, x1 / 2, x1 - 1, x1, x1 + 1] {
+                    output.fill(0.0);
+                    render_line(x0, y0, x1, y1, &mut output[..end]);
+                    for (x, &value) in output[..end].iter().enumerate() {
+                        let expected = if (x0..x1).contains(&x) {
+                            let y = render_point(x0 as i64, y0, x1 as i64, y1, x as i64);
+                            INVERSE_DB[y as usize]
+                        } else {
+                            0.0
+                        };
+                        assert_eq!(value, expected, "width {width}, delta {delta}, bin {x}");
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn floor0_odd_even_products_match_closed_form_at_dc() {

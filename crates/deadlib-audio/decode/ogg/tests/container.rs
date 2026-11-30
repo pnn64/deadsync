@@ -527,6 +527,57 @@ fn page_reader_keeps_reused_storage_out_of_truncated_pages() {
 }
 
 #[test]
+fn inspecting_the_page_source_keeps_current_and_next_pages() {
+    use std::io::Seek;
+
+    let (bytes, _) = fixture();
+    let mut expected = PageReader::new(Cursor::new(&bytes));
+    let mut reader = PageReader::new(Cursor::new(&bytes));
+    let first = reader.next_page().unwrap().unwrap().page.header();
+    expected.next_page().unwrap().unwrap();
+    let before = reader.position();
+    let tail = reader
+        .inspect_source(|input| {
+            input.seek(std::io::SeekFrom::End(-1)).unwrap();
+            let mut last = [0];
+            input.read_exact(&mut last).unwrap();
+            last[0]
+        })
+        .unwrap();
+    assert_eq!(Some(&tail), bytes.last());
+    assert_eq!(reader.position(), before);
+    assert_eq!(reader.current_page().unwrap().page.header(), first);
+    while let Some(page) = expected.next_page().unwrap() {
+        let actual = reader.next_page().unwrap().unwrap();
+        assert_eq!(actual.offset, page.offset);
+        assert_eq!(actual.page.bytes(), page.page.bytes());
+    }
+    assert!(reader.next_page().unwrap().is_none());
+}
+
+#[test]
+fn capture_alignment_checks_crc_before_resuming() {
+    let valid = page(BOS | EOS, 0, 8, 0, &[5], b"hello");
+    let mut corrupt = valid.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let mut bytes = b"prefix".to_vec();
+    bytes.extend(&valid);
+    bytes.extend(&corrupt);
+    bytes.extend(&valid);
+
+    let mut reader = PageReader::with_mode(Cursor::new(bytes), SyncMode::Capture);
+    let first = reader.next_page().unwrap().unwrap();
+    assert_eq!(first.offset, 6);
+    assert_eq!(first.page.bytes(), valid);
+    assert!(matches!(reader.next_page(), Err(Error::Checksum { .. })));
+    assert!(matches!(reader.next_page(), Err(Error::Failed)));
+
+    reader.seek((6 + 2 * valid.len()) as u64).unwrap();
+    assert_eq!(reader.next_page().unwrap().unwrap().page.bytes(), valid);
+    assert!(reader.next_page().unwrap().is_none());
+}
+
+#[test]
 fn recovery_finds_capture_inside_false_page_and_after_crc_error() {
     let valid = page(BOS | EOS, 0, 8, 0, &[5], b"hello");
     let mut false_page = page(BOS | EOS, 0, 7, 0, &[100], &[99; 100]);

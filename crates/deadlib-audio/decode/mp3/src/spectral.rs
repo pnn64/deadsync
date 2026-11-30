@@ -5,15 +5,23 @@ use crate::{
 const PRETAB: [u8; 22] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0,
 ];
+// The largest codeword magnitude is 15 plus the 13-bit extension.
+const MAX_CODED_VALUE: i32 = 15 + ((1 << 13) - 1);
+const REQUANT_POWERS: usize = (2 * MAX_CODED_VALUE + 1) as usize;
+
 struct RequantTables {
-    powers: [f64; 16],
+    powers: [f64; REQUANT_POWERS],
     amplitudes: [[u64; 2]; 4],
 }
 static REQUANT_TABLES: std::sync::LazyLock<RequantTables> = std::sync::LazyLock::new(|| {
     let half = std::hint::black_box(-0.5f64).exp2();
     RequantTables {
         // Keep the platform math rounding rather than constant-folding.
-        powers: std::array::from_fn(|n| std::hint::black_box(n as f64).powf(4.0 / 3.0)),
+        powers: std::array::from_fn(|i| {
+            let value = i as i32 - MAX_CODED_VALUE;
+            let value = std::hint::black_box(f64::from(value));
+            value.abs().powf(4.0 / 3.0).copysign(value)
+        }),
         amplitudes: std::array::from_fn(|n| {
             let gain = std::hint::black_box((n as f64 - 210.0) * 0.25).exp2();
             [gain.to_bits(), (gain * half).to_bits()]
@@ -44,10 +52,15 @@ pub fn quantized(
     }
     let (first, second) = if info.block_type == 2 {
         let first = if info.mixed_block {
-            // Mixed region zero has eight band entries. LSF uses six long
-            // bands, followed by short band 3 in the first two windows.
+            // Mixed region zero has eight band entries. Short bands have a
+            // separate entry for each of their three windows.
+            let entries = 8 - bands.mixed_long_bands();
+            let start = bands.mixed_short_start();
+            let stop = start + entries / 3;
+            let short = bands.short();
             bands.mixed_lines()
-                + (8 - bands.mixed_long_bands()) * (bands.short()[4] - bands.short()[3]) as usize
+                + 3 * usize::from(short[stop] - short[start])
+                + entries % 3 * usize::from(short[stop + 1] - short[stop])
         } else {
             3 * bands.short()[3] as usize
         };
@@ -77,28 +90,20 @@ pub fn quantized(
     };
     let mut cursor = *bits;
     output.fill(0);
-    let mut line = 0;
     let limit = (info.big_values as usize) * 2;
-    for (region, end) in [first.min(limit), second.min(limit), limit]
-        .into_iter()
-        .enumerate()
-    {
-        let book = info.table_select[region];
-        if book == 0 {
-            // The output is already zeroed; book zero consumes no bits.
-            line = end;
-            continue;
-        }
-        while line < end {
-            let pair = huffman::pair(&mut cursor, book)?;
-            output[line..line + 2].copy_from_slice(&pair);
-            line += 2;
-        }
+    let pairs = output.as_chunks_mut::<2>().0;
+    let boundaries = [0, first.min(limit), second.min(limit), limit];
+    for (&book, range) in info.table_select.iter().zip(boundaries.windows(2)) {
+        huffman::pair_region(&mut cursor, book, &mut pairs[range[0] / 2..range[1] / 2])?;
     }
-    while line + 4 <= 576 && cursor.remaining() != 0 {
+    let mut line = limit;
+    for quad in output[line..].as_chunks_mut::<4>().0 {
+        if cursor.remaining() == 0 {
+            break;
+        }
         match huffman::quad(&mut cursor, info.count1_table) {
-            Ok(quad) => {
-                output[line..line + 4].copy_from_slice(&quad);
+            Ok(value) => {
+                *quad = value;
                 line += 4;
             }
             Err(Error::Truncated) => break,
@@ -108,21 +113,14 @@ pub fn quantized(
     *bits = cursor;
     Ok(line)
 }
-fn power(value: i16, scale: f64, powers: &[f64; 16]) -> f64 {
-    match value {
-        0 => 0.0,
-        1 => scale,
-        -1 => -scale,
-        _ => {
-            let magnitude = value.unsigned_abs() as usize;
-            let power = if magnitude < powers.len() {
-                powers[magnitude]
-            } else {
-                (magnitude as f64).powf(4.0 / 3.0)
-            };
-            power.copysign(value as f64) * scale
-        }
-    }
+#[inline]
+fn power(value: i16, scale: f64, powers: &[f64; REQUANT_POWERS]) -> f64 {
+    let index = (i32::from(value) + MAX_CODED_VALUE) as usize;
+    let power = powers.get(index).copied().unwrap_or_else(|| {
+        let value = f64::from(value);
+        value.abs().powf(4.0 / 3.0).copysign(value)
+    });
+    power * scale
 }
 
 #[inline]
@@ -155,13 +153,24 @@ pub fn requantize(
     }
     let tables = &*REQUANT_TABLES;
     let powers = &tables.powers;
-    output.fill(0.0);
-    if input.iter().fold(0, |combined, &value| combined | value) == 0 {
+    let blocks = input.as_chunks::<16>().0;
+    let Some(last) = blocks
+        .iter()
+        .rposition(|block| block.iter().fold(0, |bits, &value| bits | value) != 0)
+    else {
+        output.fill(0.0);
         return Ok(());
-    }
+    };
+    let last_in_block = blocks[last].iter().rposition(|&value| value != 0).unwrap();
+    let active_end = last * 16 + last_in_block + 1;
     let gains = gain_products(info.global_gain, tables);
     let scale = 1 + i32::from(info.scalefac_scale);
     let short = info.block_type == 2;
+    if short {
+        output.fill(0.0);
+    } else {
+        output[active_end..].fill(0.0);
+    }
     let long_bands = if !short {
         22
     } else if info.mixed_block {
@@ -171,15 +180,15 @@ pub fn requantize(
     };
     for (band, &pre) in PRETAB.iter().enumerate().take(long_bands) {
         let start = bands.long()[band] as usize;
-        let end = bands.long()[band + 1] as usize;
-        if input[start..end].iter().all(|&value| value == 0) {
-            continue;
+        if start >= active_end {
+            break;
         }
+        let end = (bands.long()[band + 1] as usize).min(active_end);
         let exponent =
             scale * (factors.long[band] as i32 + if factors.preflag { pre as i32 } else { 0 });
         let amplitude = amplitude(exponent, &gains);
-        for line in start..end {
-            output[line] = power(input[line], amplitude, powers);
+        for (sample, &value) in output[start..end].iter_mut().zip(&input[start..end]) {
+            *sample = power(value, amplitude, powers);
         }
     }
     if short {

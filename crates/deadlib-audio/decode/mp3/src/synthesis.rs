@@ -1,8 +1,9 @@
-//! Stateful Layer III hybrid and polyphase reconstruction. Input/output uses
-//! normalized f64 values; the initial scalar implementation prioritizes parity.
+//! Stateful Layer III hybrid and polyphase reconstruction using normalized f64 values.
 use crate::Error;
 #[path = "dsp_tables.rs"]
 mod tables;
+#[path = "transform.rs"]
+mod transform;
 
 #[derive(Clone)]
 pub struct Hybrid {
@@ -77,24 +78,11 @@ impl Hybrid {
                     } else {
                         block_type as usize
                     };
-                    for (target, coefficients) in transformed
-                        .as_chunks_mut::<12>()
-                        .0
-                        .iter_mut()
-                        .zip(&tables::IMDCT_LONG)
-                    {
-                        let mut values = [0.0; 12];
-                        for (&sample, row) in samples.iter().zip(coefficients) {
-                            for (value, &coefficient) in values.iter_mut().zip(row) {
-                                *value += sample * coefficient;
-                            }
-                        }
-                        target.copy_from_slice(&values);
-                    }
-                    for (value, &weight) in transformed.iter_mut().zip(&tables::WINDOW_LONG[window])
-                    {
-                        *value *= weight;
-                    }
+                    transform::imdct_long(
+                        samples.try_into().unwrap(),
+                        &tables::WINDOW_LONG[window],
+                        &mut transformed,
+                    );
                 }
             }
             for n in 0..18 {
@@ -153,20 +141,96 @@ impl Synthesis {
     /// One time slot: 32 subband values produce 32 PCM samples. The ring retains
     /// sixteen 64-value matrix outputs, avoiding a full history copy per slot.
     pub fn process(&mut self, subbands: &[f64; 32], pcm: &mut [f64; 32]) {
+        self.push_slot(subbands);
+        self.window(pcm);
+    }
+
+    #[inline(always)]
+    fn push_slot(&mut self, subbands: &[f64; 32]) {
         // Every reachable offset is a multiple of 64. Exposing those zero bits
         // preserves aligned block accesses and proves the window spans fit.
         self.offset = (self.offset + 960) & 960;
-        let values = &mut self.values[self.offset..self.offset + 64];
-        values.fill(0.0);
-        // Contiguous output lanes let the compiler vectorize without changing
-        // the accumulation order of any sample.
-        for (&sample, coefficients) in subbands.iter().zip(&tables::SYNTHESIS.0) {
-            for (value, &coefficient) in values.iter_mut().zip(coefficients) {
-                *value += sample * coefficient;
+        let values = &mut self.values.as_chunks_mut::<64>().0[self.offset / 64];
+        transform::synthesis(subbands, values);
+        self.remaining = 16;
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn process_granule(
+        &mut self,
+        subbands: &[f64; 576],
+        silent: bool,
+        output: &mut [f32; 576],
+    ) {
+        let input = subbands.as_chunks::<32>().0;
+        let output = output.as_chunks_mut::<32>().0;
+        #[cfg(target_arch = "x86_64")]
+        if !silent && std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: AVX is available on this CPU and enabled by the OS.
+            unsafe { self.process_granule_avx(input, output) };
+            return;
+        }
+        for (bands, pcm) in input.iter().zip(output) {
+            let mut samples = [0.0; 32];
+            if silent {
+                self.process_silence(&mut samples);
+            } else {
+                self.process(bands, &mut samples);
+            }
+            for (sample, value) in pcm.iter_mut().zip(samples) {
+                *sample = value as f32;
             }
         }
-        self.window(pcm);
-        self.remaining = 16;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    #[target_feature(enable = "avx")]
+    fn process_granule_avx(&mut self, input: &[[f64; 32]], output: &mut [[f32; 32]]) {
+        for (bands, pcm) in input.iter().zip(output) {
+            self.push_slot(bands);
+            self.window_avx(pcm);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    #[inline]
+    #[target_feature(enable = "avx")]
+    fn window_avx(&self, output: &mut [f32; 32]) {
+        use std::arch::x86_64::{
+            _mm_storeu_ps, _mm256_add_pd, _mm256_cvtpd_ps, _mm256_loadu_pd, _mm256_mul_pd,
+            _mm256_setzero_pd,
+        };
+
+        let mut pcm = [_mm256_setzero_pd(); 8];
+        let blocks = self.values.as_chunks::<32>().0;
+        let weights = tables::DEWINDOW.as_chunks::<32>().0;
+        for (group, [a, b]) in weights.as_chunks::<2>().0.iter().enumerate() {
+            let block = self.offset / 32 + 4 * group;
+            let first = &blocks[block & 31];
+            let second = &blocks[(block + 3) & 31];
+            for (i, accumulator) in pcm.iter_mut().enumerate() {
+                let lane = i * 4;
+                // SAFETY: lane is at most 28 and each input has 32 elements.
+                // The loads have no alignment requirement.
+                unsafe {
+                    let product_a = _mm256_mul_pd(
+                        _mm256_loadu_pd(a.as_ptr().add(lane)),
+                        _mm256_loadu_pd(first.as_ptr().add(lane)),
+                    );
+                    let product_b = _mm256_mul_pd(
+                        _mm256_loadu_pd(b.as_ptr().add(lane)),
+                        _mm256_loadu_pd(second.as_ptr().add(lane)),
+                    );
+                    *accumulator = _mm256_add_pd(_mm256_add_pd(*accumulator, product_a), product_b);
+                }
+            }
+        }
+        for (chunk, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(pcm) {
+            // SAFETY: the unaligned store writes exactly four f32 values.
+            unsafe { _mm_storeu_ps(chunk.as_mut_ptr(), _mm256_cvtpd_ps(value)) };
+        }
     }
     /// Zero subbands still emit the previous sixteen slots' filter tail.
     pub(crate) fn process_silence(&mut self, pcm: &mut [f64; 32]) {
@@ -184,16 +248,17 @@ impl Synthesis {
     #[inline(always)]
     fn window(&self, pcm: &mut [f64; 32]) {
         pcm.fill(0.0);
-        for group in 0..8 {
+        let blocks = self.values.as_chunks::<32>().0;
+        let weights = tables::DEWINDOW.as_chunks::<32>().0;
+        for (group, [a, b]) in weights.as_chunks::<2>().0.iter().enumerate() {
             // Both 32-value spans are contiguous: the ring offset is a
             // multiple of 64, and the second span starts 96 values later.
-            let first = (self.offset + 128 * group) & 1023;
-            let second = (self.offset + 128 * group + 96) & 1023;
-            let first = &self.values[first..first + 32];
-            let second = &self.values[second..second + 32];
+            let block = self.offset / 32 + 4 * group;
+            let first = &blocks[block & 31];
+            let second = &blocks[(block + 3) & 31];
             for n in 0..32 {
-                pcm[n] += tables::DEWINDOW[64 * group + n] * first[n];
-                pcm[n] += tables::DEWINDOW[64 * group + 32 + n] * second[n];
+                pcm[n] += a[n] * first[n];
+                pcm[n] += b[n] * second[n];
             }
         }
     }
@@ -202,6 +267,45 @@ impl Synthesis {
 #[cfg(test)]
 mod tests {
     use super::{Hybrid, Synthesis};
+
+    #[test]
+    fn granule_synthesis_matches_the_portable_slot_path_bit_for_bit() {
+        let mut slots = Synthesis::new();
+        let mut granules = Synthesis::new();
+        for granule in 0..24 {
+            let silent = matches!(granule % 6, 2..=4);
+            let input = std::array::from_fn(|n| {
+                if silent {
+                    -0.0
+                } else if granule % 3 == 0 {
+                    f64::from_bits(1 + (n % 3) as u64)
+                } else {
+                    ((n * 27 + granule * 31) as f64 * 0.013).sin()
+                }
+            });
+            let mut actual = [0.0; 576];
+            granules.process_granule(&input, silent, &mut actual);
+            for (i, (slot, output)) in input
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .zip(actual.as_chunks::<32>().0)
+                .enumerate()
+            {
+                let mut expected = [0.0; 32];
+                if silent {
+                    slots.process_silence(&mut expected);
+                } else {
+                    slots.process(slot, &mut expected);
+                }
+                assert_eq!(
+                    output.map(f32::to_bits),
+                    expected.map(|sample| (sample as f32).to_bits()),
+                    "granule {granule}, slot {i}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn silent_hybrid_granules_preserve_tail_bits_and_resumption() {

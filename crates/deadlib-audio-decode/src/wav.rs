@@ -2,12 +2,12 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
-
 #[cfg(test)]
 #[path = "wav_float_performance.rs"]
 mod float_performance;
 
 const WAV_PACKET_FRAMES: usize = 4096;
+const WAV_FILE_BUFFER_BYTES: usize = 32 * 1024;
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
@@ -70,7 +70,15 @@ pub(crate) fn path_is_wav(path: &Path) -> bool {
 }
 
 pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Error + Send + Sync>> {
-    let reader = open_buffered(BufReader::new(File::open(path)?), path.display())?;
+    let mut reader = open_buffered(BufReader::new(File::open(path)?), path.display())?;
+    if reader.spec.frames_total > WAV_PACKET_FRAMES as u64
+        && reader.reader.capacity() < WAV_FILE_BUFFER_BYTES
+        && reader.reader.buffer().is_empty()
+    {
+        // The validated first packet already used the small buffer. Group
+        // more of the remaining packets per read without losing input.
+        reader.reader = BufReader::with_capacity(WAV_FILE_BUFFER_BYTES, reader.reader.into_inner());
+    }
     Ok(OpenFile {
         channels: reader.channels(),
         sample_rate_hz: reader.sample_rate_hz(),
@@ -80,7 +88,9 @@ pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Err
 }
 
 /// Opens an in-memory RIFF/WAVE buffer with the same decoder as a WAV file.
-pub fn open_bytes(bytes: &[u8]) -> Result<Reader<Cursor<&[u8]>>, Box<dyn std::error::Error + Send + Sync>> {
+pub fn open_bytes(
+    bytes: &[u8],
+) -> Result<Reader<Cursor<&[u8]>>, Box<dyn std::error::Error + Send + Sync>> {
     open_buffered(BufReader::new(Cursor::new(bytes)), "embedded audio")
 }
 
@@ -419,13 +429,7 @@ fn decode_float64_packet(bytes: &[u8], out: &mut Vec<i16>) {
 
 #[inline(always)]
 const fn pcm24_to_i16(sample: &[u8; 3]) -> i16 {
-    let signed = i32::from_le_bytes([
-        sample[0],
-        sample[1],
-        sample[2],
-        if sample[2] & 0x80 != 0 { 0xff } else { 0x00 },
-    ]);
-    (signed >> 8) as i16
+    i16::from_le_bytes([sample[1], sample[2]])
 }
 
 #[inline(always)]

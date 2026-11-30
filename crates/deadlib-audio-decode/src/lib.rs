@@ -4,6 +4,8 @@ pub mod flac;
 pub mod mp3;
 pub mod ogg_vorbis;
 pub mod opus;
+#[cfg(target_arch = "x86_64")]
+mod pcm;
 mod probe_context;
 pub mod resample;
 pub mod wav;
@@ -49,6 +51,15 @@ pub enum Reader {
 }
 
 impl Reader {
+    /// Attempt a whole-file load using an exact split at the original rate.
+    pub fn try_load_parallel(&self, options: DecodeOptions) -> Option<std::sync::Arc<[i16]>> {
+        match self {
+            Self::Mp3(reader) => reader.try_load_parallel(options),
+            Self::Ogg(reader) => reader.try_load_parallel(),
+            _ => None,
+        }
+    }
+
     pub fn read_dec_packet_into(
         &mut self,
         out: &mut Vec<i16>,
@@ -163,10 +174,11 @@ pub fn file_length_seconds(path: &Path, options: DecodeOptions) -> Result<f32, S
         return opus::file_length_seconds(path);
     }
     if ogg_vorbis::path_is_ogg_vorbis(path) {
-        if let Ok(sec) = opus::file_length_seconds(path) {
-            return Ok(sec);
-        }
-        return ogg_vorbis::file_length_seconds(path);
+        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        return match opus::probe_file_length_seconds(file) {
+            Ok(seconds) => Ok(seconds),
+            Err(file) => ogg_vorbis::file_length_seconds(path, file),
+        };
     }
     Err(format!("unsupported audio format for '{}'", path.display()))
 }

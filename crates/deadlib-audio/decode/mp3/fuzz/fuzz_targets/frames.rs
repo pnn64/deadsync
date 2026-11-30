@@ -14,6 +14,11 @@ fuzz_target!(|input: &[u8]| {
     }
     let options = DecodeOptions {
         verify_crc: input[0] & 1 != 0,
+        pcm_profile: if input[0] & 2 != 0 {
+            PcmProfile::Itgmania
+        } else {
+            PcmProfile::FloatingPoint
+        },
         ..Default::default()
     };
     let data = &input[1..];

@@ -105,66 +105,76 @@ impl FrameIndex {
     }
     fn scan<R: Read + Seek>(mut source: R, options: StreamOptions) -> Result<(R, Self), Error> {
         let origin = source.stream_position()?;
-        let mut packets = PacketReader::with_options(
-            source,
-            ReaderOptions {
-                limits: options.decode.limits,
-                truncated: options.truncated,
-                free_format: options.free_format,
-            },
-        );
-        let mut entries = Vec::new();
-        let mut raw_samples = 0u64;
-        while let Some(packet) = packets.next_packet()? {
-            if entries.len() >= options.decode.limits.index_frames {
+        let mut packets = PacketReader::with_options(source, reader_options(options));
+        let mut index = Self::empty(origin);
+        index.extend(&mut packets, options, u64::MAX)?;
+        let (source, metadata) = packets.into_scanned();
+        index.metadata = metadata;
+        Ok((source, index))
+    }
+    fn empty(origin: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            raw_samples: 0,
+            origin,
+            metadata: Metadata::default(),
+        }
+    }
+    /// Returns true at physical EOF. Otherwise the last frame covers `sample`.
+    fn extend<R: Read>(
+        &mut self,
+        packets: &mut PacketReader<R>,
+        options: StreamOptions,
+        sample: u64,
+    ) -> Result<bool, Error> {
+        while self.raw_samples <= sample {
+            let Some(packet) = packets.next_packet()? else {
+                return if self.entries.is_empty() {
+                    Err(Error::Invalid("no Layer III frames"))
+                } else {
+                    Ok(true)
+                };
+            };
+            if self.entries.len() >= options.decode.limits.index_frames {
                 return Err(Error::LimitExceeded("MP3 frame index"));
             }
             if !options.decode.allow_mpeg25 && packet.header.version() == crate::MpegVersion::Mpeg25
             {
                 return Err(Error::Unsupported("MPEG-2.5 disabled"));
             }
-            let reset = packet.skipped_bytes != 0 && !entries.is_empty();
+            let reset = packet.skipped_bytes != 0 && !self.entries.is_empty();
             if reset && options.recovery == Recovery::Strict {
                 return Err(Error::Invalid("lost stream synchronization"));
             }
-            if let Err(error) = Frame::parse(
-                packet.data,
-                packet.free_format,
-                options.decode.verify_crc,
-                options.decode.limits,
-            ) && !recoverable(&error, options.recovery)
-            {
-                return Err(error);
+            // In recovery mode the decoder handles side information and CRC
+            // errors on demand. Indexing only needs the physical packet layout.
+            if options.recovery == Recovery::Strict {
+                Frame::parse(
+                    packet.data,
+                    packet.free_format,
+                    options.decode.verify_crc,
+                    options.decode.limits,
+                )?;
             }
-            reserve(&mut entries, 1)?;
-            entries.push(IndexEntry {
-                byte_offset: origin
+            reserve(&mut self.entries, 1)?;
+            self.entries.push(IndexEntry {
+                byte_offset: self
+                    .origin
                     .checked_add(packet.byte_offset)
                     .ok_or(Error::LimitExceeded("index byte position"))?,
-                raw_position: raw_samples,
+                raw_position: self.raw_samples,
                 bytes: u32::try_from(packet.data.len())
                     .map_err(|_| Error::LimitExceeded("index frame bytes"))?,
                 header: packet.header.to_bytes(),
                 free: packet.free_format.map_or(0, |f| f.unpadded_bytes() as u32),
                 reset,
             });
-            raw_samples = raw_samples
+            self.raw_samples = self
+                .raw_samples
                 .checked_add(packet.header.samples() as u64)
                 .ok_or(Error::LimitExceeded("index sample position"))?;
         }
-        if entries.is_empty() {
-            return Err(Error::Invalid("no Layer III frames"));
-        }
-        let (source, metadata) = packets.into_scanned();
-        Ok((
-            source,
-            Self {
-                entries,
-                raw_samples,
-                origin,
-                metadata,
-            },
-        ))
+        Ok(false)
     }
     fn range(&self, mode: SampleMode) -> Result<SampleRange, Error> {
         if mode == SampleMode::Raw {
@@ -230,6 +240,13 @@ impl FrameIndex {
         })
     }
 }
+fn reader_options(options: StreamOptions) -> ReaderOptions {
+    ReaderOptions {
+        limits: options.decode.limits,
+        truncated: options.truncated,
+        free_format: options.free_format,
+    }
+}
 fn recoverable(error: &Error, recovery: Recovery) -> bool {
     recovery == Recovery::Conceal
         && matches!(
@@ -263,17 +280,32 @@ struct Ready {
 /// The source must remain unchanged after construction. Opening scans framing,
 /// side information and optional CRC; entropy errors are checked when decoded.
 pub struct IndexedDecoder<R> {
-    source: R,
+    source: IndexedSource<R>,
     index: FrameIndex,
     range: SampleRange,
     options: FileOptions,
     decoder: FrameDecoder,
     input: Vec<u8>,
+    input_position: Option<u64>,
     next: usize,
     position: u64,
     drained: bool,
     failed: bool,
 }
+enum IndexedSource<R> {
+    Complete(R),
+    Scanning {
+        packets: PacketReader<R>,
+        state: ScanState,
+    },
+}
+
+enum ScanState {
+    Ready,
+    End,
+    Failed(Error),
+}
+
 impl<R: Read + Seek> IndexedDecoder<R> {
     pub fn new(source: R) -> Result<Self, Error> {
         Self::with_options(source, FileOptions::default())
@@ -281,20 +313,29 @@ impl<R: Read + Seek> IndexedDecoder<R> {
     pub fn with_options(source: R, options: FileOptions) -> Result<Self, Error> {
         let (source, index) = FrameIndex::scan(source, options.stream)?;
         let range = index.range(options.samples)?;
-        let mut result = Self {
+        let mut result = Self::from_parts(IndexedSource::Complete(source), index, range, options);
+        result.seek_sample(0)?;
+        Ok(result)
+    }
+    fn from_parts(
+        source: IndexedSource<R>,
+        index: FrameIndex,
+        range: SampleRange,
+        options: FileOptions,
+    ) -> Self {
+        Self {
             source,
             index,
             range,
             options,
             decoder: FrameDecoder::with_options(options.stream.decode),
             input: Vec::new(),
+            input_position: None,
             next: 0,
             position: 0,
             drained: false,
             failed: false,
-        };
-        result.seek_sample(0)?;
-        Ok(result)
+        }
     }
     pub fn index(&self) -> &FrameIndex {
         &self.index
@@ -313,15 +354,24 @@ impl<R: Read + Seek> IndexedDecoder<R> {
         self.position
     }
     pub fn into_inner(self) -> R {
-        self.source
+        match self.source {
+            IndexedSource::Complete(source) => source,
+            IndexedSource::Scanning { packets, .. } => packets.into_scanned().0,
+        }
     }
     fn load(&mut self, n: usize) -> Result<IndexEntry, Error> {
         let entry = self.index.entries[n];
-        self.source.seek(SeekFrom::Start(entry.byte_offset))?;
+        let source = match &mut self.source {
+            IndexedSource::Complete(source) => source,
+            IndexedSource::Scanning { packets, .. } => packets.source_mut(),
+        };
+        if self.input_position.take() != Some(entry.byte_offset) {
+            source.seek(SeekFrom::Start(entry.byte_offset))?;
+        }
         self.input.clear();
         reserve(&mut self.input, entry.bytes())?;
         self.input.resize(entry.bytes(), 0);
-        self.source.read_exact(&mut self.input).map_err(|error| {
+        source.read_exact(&mut self.input).map_err(|error| {
             if error.kind() == ErrorKind::UnexpectedEof {
                 Error::Truncated
             } else {
@@ -331,7 +381,45 @@ impl<R: Read + Seek> IndexedDecoder<R> {
         if self.input[..4] != entry.header {
             return Err(Error::Invalid("source header changed after indexing"));
         }
+        self.input_position = entry.byte_offset.checked_add(entry.bytes() as u64);
         Ok(entry)
+    }
+    fn extend_index(&mut self, through: u64) -> Result<(), Error> {
+        let IndexedSource::Scanning { packets, state } = &mut self.source else {
+            return Ok(());
+        };
+        if through < self.index.raw_samples {
+            return Ok(());
+        }
+        match state {
+            ScanState::End => return Ok(()),
+            ScanState::Failed(error) => return Err(error.clone()),
+            ScanState::Ready => {}
+        }
+        let offset = packets
+            .read_ahead_position()
+            .and_then(|position| self.index.origin.checked_add(position))
+            .ok_or(Error::LimitExceeded("index byte position"))?;
+        // Indexed frame loads can move the same handle. Resume after the bytes
+        // already buffered by the packet reader, preserving its sync state.
+        self.input_position = None;
+        let scanned = packets
+            .source_mut()
+            .seek(SeekFrom::Start(offset))
+            .map_err(Error::from)
+            .and_then(|_| self.index.extend(packets, self.options.stream, through));
+        match scanned {
+            Ok(true) => {
+                *state = ScanState::End;
+                self.range.end = self.index.raw_samples;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                *state = ScanState::Failed(error.clone());
+                return Err(error);
+            }
+        }
+        Ok(())
     }
     fn decode(&mut self, n: usize) -> Result<FrameStatus, Error> {
         let entry = self.load(n)?;
@@ -413,6 +501,15 @@ impl<R: Read + Seek> IndexedDecoder<R> {
         }
     }
     fn advance(&mut self) -> Result<Option<Ready>, Error> {
+        if self.next == self.index.entries.len() {
+            let through = self.index.raw_samples.saturating_add(PLAYBACK_INDEX_BATCH);
+            let extension = self.extend_index(through);
+            // The scan may have already indexed usable frames before a later
+            // framing error. Read those frames before reporting the failure.
+            if self.next == self.index.entries.len() {
+                extension?;
+            }
+        }
         if self.position == self.samples() {
             return Ok(None);
         }
@@ -496,5 +593,60 @@ impl<R: Read + Seek> IndexedDecoder<R> {
                 Err(error)
             }
         }
+    }
+}
+
+// A preview usually needs a few packets immediately after seeking. Grow the
+// index in bounded batches so those packets can reuse the first prefix scan.
+const SEEK_LOOKAHEAD: u64 = 32 * 1152;
+// After the first packets, amortize moving the file handle between the index
+// scanner and frame reader over a larger group of frames.
+const PLAYBACK_INDEX_BATCH: u64 = 256 * 1152;
+
+/// A raw sample reader that scans framing up to the requested sample and
+/// extends its index as needed. The source must stay unchanged while open.
+/// Framing errors are reported as the index discovers them.
+pub struct RawSeekDecoder<R>(IndexedDecoder<R>);
+
+impl<R: Read + Seek> RawSeekDecoder<R> {
+    pub fn with_options(mut source: R, options: StreamOptions) -> Result<Self, Error> {
+        let origin = source.stream_position()?;
+        Ok(Self(IndexedDecoder::from_parts(
+            IndexedSource::Scanning {
+                packets: PacketReader::with_options(source, reader_options(options)),
+                state: ScanState::Ready,
+            },
+            FrameIndex::empty(origin),
+            SampleRange {
+                start: 0,
+                end: u64::MAX,
+            },
+            FileOptions {
+                stream: options,
+                samples: SampleMode::Raw,
+            },
+        )))
+    }
+
+    /// Rebuilds reservoir and synthesis history at `sample`. With `clamp`, a
+    /// position past physical EOF lands at EOF. Other out-of-range requests
+    /// leave the playback position unchanged.
+    pub fn seek_sample(&mut self, sample: u64, clamp: bool) -> Result<(), Error> {
+        if sample >= self.0.index.raw_samples {
+            let extension = self.0.extend_index(sample.saturating_add(SEEK_LOOKAHEAD));
+            if sample >= self.0.index.raw_samples {
+                extension?;
+            }
+        }
+        let target = if clamp {
+            sample.min(self.0.samples())
+        } else {
+            sample
+        };
+        self.0.seek_sample(target)
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<FileFrame<'_>>, Error> {
+        self.0.next_frame()
     }
 }

@@ -910,6 +910,31 @@ pub fn load_and_resample_sfx(
     options: decode::DecodeOptions,
 ) -> Result<Arc<[i16]>, Box<dyn std::error::Error + Send + Sync>> {
     let opened = decode::open_file(path, options)?;
+    if let Some(samples) = opened.reader.try_load_parallel(options) {
+        if opened.sample_rate_hz == output.sample_rate_hz {
+            if opened.channels == output.channels {
+                return Ok(samples);
+            }
+            let mut mapped = Vec::new();
+            append_channel_mapped_i16(&samples, opened.channels, output.channels, &mut mapped);
+            return Ok(Arc::from(mapped));
+        }
+        let mut chunks = samples.chunks(PLANAR_INPUT_CAP_FRAMES * opened.channels);
+        return resample_sfx(
+            opened.channels,
+            opened.sample_rate_hz,
+            opened.frames_total_hint,
+            output,
+            |packet| {
+                let Some(chunk) = chunks.next() else {
+                    return Ok(false);
+                };
+                packet.clear();
+                packet.extend_from_slice(chunk);
+                Ok(true)
+            },
+        );
+    }
     let mut reader = opened.reader;
     resample_sfx(opened.channels, opened.sample_rate_hz, opened.frames_total_hint, output, |out| {
         reader.read_dec_packet_into(out)

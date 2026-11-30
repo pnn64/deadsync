@@ -6,6 +6,8 @@ pub enum SyncMode {
     /// Every byte must belong to the next CRC-verified page.
     #[default]
     Strict,
+    /// Scan for the next capture pattern and require that page to validate.
+    Capture,
     /// Scan through noise/corrupt pages to the next CRC-verified capture.
     /// This is transport recovery, not a legacy codec compatibility policy.
     Recover,
@@ -69,6 +71,11 @@ impl<R: Read> PageReader<R> {
     /// The underlying reader can be ahead of `position()` after recovery.
     pub fn into_inner(self) -> R {
         self.inner
+    }
+
+    /// Inspect the underlying reader without changing its position.
+    pub fn get_ref(&self) -> &R {
+        &self.inner
     }
 
     fn discard(&mut self, count: usize) {
@@ -135,12 +142,18 @@ impl<R: Read> PageReader<R> {
             // Leave room for lacing and the first small packet.
             let _ = self.buffer.try_reserve(64);
         }
+        if self.mode == SyncMode::Capture
+            && let Err(error) = self.align_capture()
+        {
+            self.failed = true;
+            return Err(error);
+        }
         loop {
             let result = self.candidate();
             match result {
                 Ok(length) => return Ok(length),
                 Err(error) => {
-                    if self.mode == SyncMode::Strict
+                    if self.mode != SyncMode::Recover
                         || matches!(error, Error::Io(_) | Error::Allocation)
                     {
                         self.failed = true;
@@ -157,6 +170,12 @@ impl<R: Read> PageReader<R> {
                 }
             }
         }
+    }
+    fn align_capture(&mut self) -> Result<(), Error> {
+        if self.fill(4)? && self.buffer[self.start..].starts_with(b"OggS") {
+            return Ok(());
+        }
+        self.scan_capture()
     }
     // Scan noise in batches instead of moving a 27-byte header window and
     // issuing one underlying read per discarded byte. Keep three trailing
@@ -292,6 +311,27 @@ pub(crate) fn capture_pattern(bytes: &[u8]) -> Option<usize> {
 }
 
 impl<R: Read + Seek> PageReader<R> {
+    /// Inspect the same byte source without consuming the buffered page or
+    /// altering the cursor. A failure restoring the source is terminal until
+    /// the next successful seek.
+    pub fn inspect_source<T>(&mut self, inspect: impl FnOnce(&mut R) -> T) -> Result<T, Error> {
+        let original = self.inner.stream_position()?;
+        let result = inspect(&mut self.inner);
+        let restored = self
+            .inner
+            .seek(SeekFrom::Start(original))
+            .map_err(Error::from);
+        match restored {
+            Ok(position) if position == original => Ok(result),
+            other => {
+                self.failed = true;
+                Err(other
+                    .err()
+                    .unwrap_or(Error::Invalid("seek did not restore Ogg source")))
+            }
+        }
+    }
+
     /// Reset transport state at an absolute offset. Use recovery mode when
     /// the offset is not a known page boundary. Codec overlap is caller-owned.
     pub fn seek(&mut self, offset: u64) -> Result<(), Error> {

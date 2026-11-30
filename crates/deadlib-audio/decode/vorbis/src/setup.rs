@@ -95,6 +95,15 @@ impl Setup {
         identification: &Identification,
         options: ParseOptions,
     ) -> Result<Self, Error> {
+        Self::parse_with_playback_tables(packet, identification, options, true)
+    }
+
+    pub(crate) fn parse_with_playback_tables(
+        packet: &[u8],
+        identification: &Identification,
+        options: ParseOptions,
+        playback_tables: bool,
+    ) -> Result<Self, Error> {
         let limits = &options.limits;
         if packet.len() > limits.max_packet_bytes {
             return Err(Error::LimitExceeded("setup packet bytes"));
@@ -112,6 +121,7 @@ impl Setup {
                 &mut budget,
                 options.allow_empty_codebooks,
                 options.codebook_behavior,
+                playback_tables,
             )?);
         }
         let times = bits.read(6)? + 1;
@@ -174,8 +184,10 @@ impl Setup {
         }
         // Optional lookup tables use only the budget left after the complete
         // mandatory grammar, so acceleration cannot starve later setup fields.
-        for book in &mut codebooks {
-            book.accelerate(&mut budget)?;
+        if playback_tables {
+            for book in &mut codebooks {
+                book.accelerate(&mut budget)?;
+            }
         }
         Ok(Self {
             channels: identification.channels,

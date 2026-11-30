@@ -1,57 +1,17 @@
-use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
-use symphonia::core::codecs::audio::{
-    AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_VORBIS,
-};
-use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::{Duration, Timestamp};
+use std::path::Path;
 
-// Decode at least this many frames before a seek target so the Vorbis MDCT
-// overlap is primed and post-seek audio matches a linear decode. Vorbis blocks
-// are at most 8192 frames, so one block of preroll is sufficient; we still retry
-// with a larger window (and finally from the stream start) for safety.
-const SEEK_PREROLL_FRAMES: u64 = 1 << 14;
+mod native;
+
+pub use native::Reader;
+pub(crate) use native::{file_length_seconds, open_file, snap_start_forward_to_packet};
+
 const OGG_PAGE_HEADER_LEN: usize = 27;
 const OGG_CAPTURE_PATTERN: &[u8; 4] = b"OggS";
-// The affected legacy encoder exposes its missing-granule layout immediately
-// (Pandemonium's first bad page is sequence 3). Keep this compatibility probe
-// bounded so opening an ordinary preview never reads the whole song first.
+
+// The legacy encoder leaves completed audio pages unmarked in the opening
+// region. Keep the original bounded probe and its preview policy.
 const LEGACY_GRANULE_PROBE_LEN: usize = 64 * 1024;
-
-pub(crate) struct OpenFile {
-    pub reader: Reader,
-    pub channels: usize,
-    pub sample_rate_hz: u32,
-    pub frames_total_hint: Option<u64>,
-}
-
-pub struct Reader {
-    path: PathBuf,
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
-    track_id: u32,
-    channels: usize,
-    // Absolute timestamp of the stream's first sample (codec params start_ts);
-    // used as the floor for seek positions.
-    start_ts: Timestamp,
-    // Absolute timestamp of the first *emitted* audio frame. Frame 0 in our
-    // cursor space maps to this timestamp, so seek arithmetic is independent of
-    // any encoder pre-skip.
-    base_ts: Timestamp,
-    pending: Option<Vec<i16>>,
-    cursor_frames: u64,
-    legacy_missing_granules: bool,
-}
-
-enum SeekOutcome {
-    Landed,
-    Overshoot,
-}
 
 #[inline(always)]
 pub(crate) fn path_is_ogg_vorbis(path: &Path) -> bool {
@@ -60,32 +20,9 @@ pub(crate) fn path_is_ogg_vorbis(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga"))
 }
 
-fn probe_format(
-    path: &Path,
-) -> Result<Box<dyn FormatReader>, Box<dyn std::error::Error + Send + Sync>> {
-    let file = File::open(path)?;
-    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let mut hint = Hint::new();
-    hint.with_extension("ogg");
-    crate::probe_context::with_probe_log_scope(path, || {
-        symphonia::default::get_probe()
-            .probe(
-                &hint,
-                mss,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .map_err(|e| format!("Cannot probe OGG '{}': {e}", path.display()).into())
-    })
-}
-
-// Ogg requires a granule position of u64::MAX only when a page completes no
-// packets. Some old encoders also used it on pages that complete ordinary
-// audio packets. Symphonia maps that value to timestamp -1 and trims every
-// packet completed on the page to zero frames when gapless decoding is on.
-fn has_legacy_missing_granules_in_prefix(path: &Path) -> std::io::Result<bool> {
+fn has_legacy_missing_granules(input: impl Read) -> std::io::Result<bool> {
     let mut prefix = Vec::with_capacity(LEGACY_GRANULE_PROBE_LEN);
-    File::open(path)?
+    input
         .take(LEGACY_GRANULE_PROBE_LEN as u64)
         .read_to_end(&mut prefix)?;
 
@@ -124,402 +61,11 @@ fn has_legacy_missing_granules_in_prefix(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn vorbis_track(tracks: &[Track]) -> Option<(&Track, &AudioCodecParameters)> {
-    tracks.iter().find_map(|track| {
-        let params = track.codec_params.as_ref()?.audio()?;
-        (params.codec == CODEC_ID_VORBIS).then_some((track, params))
-    })
-}
-
-pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Error + Send + Sync>> {
-    let legacy_missing_granules = has_legacy_missing_granules_in_prefix(path)?;
-    let format = probe_format(path)?;
-
-    let (track_id, channels, sample_rate_hz, frames_total_hint, start_ts, decoder) = {
-        let (track, cp) = vorbis_track(format.tracks())
-            .ok_or_else(|| format!("OGG '{}' has no Vorbis track", path.display()))?;
-        let channels = cp
-            .channels
-            .as_ref()
-            .map(symphonia::core::audio::Channels::count)
-            .unwrap_or(0);
-        if channels == 0 {
-            return Err(format!("OGG '{}' has unknown channel layout", path.display()).into());
-        }
-        let sample_rate_hz = cp
-            .sample_rate
-            .ok_or_else(|| format!("OGG '{}' has unknown sample rate", path.display()))?;
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(cp, &AudioDecoderOptions::default())
-            .map_err(|e| format!("Cannot create Vorbis decoder for '{}': {e}", path.display()))?;
-        (
-            track.id,
-            channels,
-            sample_rate_hz,
-            track.num_frames,
-            track.start_ts,
-            decoder,
-        )
-    };
-
-    let mut reader = Reader {
-        path: path.to_owned(),
-        format,
-        decoder,
-        track_id,
-        channels,
-        start_ts,
-        base_ts: start_ts,
-        pending: None,
-        cursor_frames: 0,
-        legacy_missing_granules,
-    };
-
-    // Prime the first audio packet so linear reads start at the true first
-    // sample, and record its timestamp as the frame origin for seeks.
-    let mut first = Vec::new();
-    match reader.next_audio_packet(&mut first)? {
-        Some(ts) => {
-            reader.base_ts = ts;
-            reader.pending = Some(first);
-        }
-        None => {
-            return Err(format!(
-                "OGG '{}' contained no decodable audio frames",
-                path.display()
-            )
-            .into());
-        }
-    }
-
-    Ok(OpenFile {
-        reader,
-        channels,
-        sample_rate_hz,
-        frames_total_hint,
-    })
-}
-
-pub(crate) fn file_length_seconds(path: &Path) -> Result<f32, String> {
-    let mut format = probe_format(path).map_err(|e| format!("Cannot open OGG file: {e}"))?;
-
-    let (track_id, sample_rate, start_ts, n_frames) = {
-        let (track, cp) = vorbis_track(format.tracks())
-            .ok_or_else(|| "OGG file has no Vorbis track".to_string())?;
-        let sample_rate = cp
-            .sample_rate
-            .ok_or_else(|| "OGG sample rate is invalid".to_string())?;
-        (track.id, sample_rate, track.start_ts, track.num_frames)
-    };
-    if sample_rate == 0 {
-        return Err("OGG sample rate is invalid (0)".to_string());
-    }
-
-    if let Some(n_frames) = n_frames {
-        return Ok((n_frames as f64 / f64::from(sample_rate)) as f32);
-    }
-
-    // Fallback: demux (without decoding) and track the maximum end timestamp.
-    let mut last_end = start_ts;
-    loop {
-        match format.next_packet() {
-            Ok(Some(packet)) => {
-                if packet.track_id == track_id {
-                    last_end = last_end.max(packet.pts.saturating_add(packet.dur));
-                }
-            }
-            Ok(None) => break,
-            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                break;
-            }
-            Err(SymphoniaError::ResetRequired) => break,
-            Err(e) => return Err(format!("OGG decode failed: {e}")),
-        }
-    }
-    let total = last_end.duration_from(start_ts).map_or(0, Duration::get);
-    Ok((total as f64 / f64::from(sample_rate)) as f32)
-}
-
-pub(crate) fn snap_start_forward_to_packet(
-    path: &Path,
-    start_sec: f64,
-) -> Result<Option<f64>, String> {
-    if !start_sec.is_finite() || start_sec <= 0.0 {
-        return Ok(None);
-    }
-    if has_legacy_missing_granules_in_prefix(path)
-        .map_err(|e| format!("Cannot inspect OGG file: {e}"))?
-    {
-        // Packet timestamps are unreliable in these streams. The reader uses
-        // a frame-counted seek path instead, which does not need snapping.
-        return Ok(None);
-    }
-
-    let mut format = probe_format(path).map_err(|e| format!("Cannot open OGG file: {e}"))?;
-    let (track_id, sample_rate) = {
-        let (track, cp) = vorbis_track(format.tracks())
-            .ok_or_else(|| "OGG file has no Vorbis track".to_string())?;
-        let sample_rate = cp
-            .sample_rate
-            .ok_or_else(|| "OGG sample rate is invalid".to_string())?;
-        (track.id, sample_rate)
-    };
-    if sample_rate == 0 {
-        return Err("OGG sample rate is invalid (0)".to_string());
-    }
-
-    let target_frame = (start_sec * f64::from(sample_rate)).ceil().max(0.0) as u64;
-    let Some(base_ts) = next_packet_start_ts(&mut format, track_id)? else {
-        return Ok(None);
-    };
-    let target_ts = base_ts.saturating_add(Duration::new(target_frame));
-    let seeked = format.seek(
-        SeekMode::Accurate,
-        SeekTo::Timestamp {
-            ts: target_ts,
-            track_id,
-        },
-    );
-    if seeked.is_err() {
-        format = probe_format(path).map_err(|e| format!("Cannot reopen OGG file: {e}"))?;
-        let _ = next_packet_start_ts(&mut format, track_id)?;
-    }
-
-    loop {
-        let Some(ts) = next_packet_start_ts(&mut format, track_id)? else {
-            return Ok(None);
-        };
-        let Some(frame) = ts.duration_from(base_ts).map(Duration::get) else {
-            continue;
-        };
-        if frame >= target_frame {
-            return Ok(Some(frame as f64 / f64::from(sample_rate)));
-        }
-    }
-}
-
-fn next_packet_start_ts(
-    format: &mut Box<dyn FormatReader>,
-    track_id: u32,
-) -> Result<Option<Timestamp>, String> {
-    loop {
-        match format.next_packet() {
-            Ok(Some(packet)) if packet.track_id == track_id => return Ok(Some(packet.pts)),
-            Ok(Some(_)) => continue,
-            Ok(None) => return Ok(None),
-            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Ok(None);
-            }
-            Err(SymphoniaError::ResetRequired) => return Ok(None),
-            Err(e) => return Err(format!("OGG read failed: {e}")),
-        }
-    }
-}
-
-impl Reader {
-    pub(crate) fn read_dec_packet_into(
-        &mut self,
-        out: &mut Vec<i16>,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(mut packet) = self.pending.take() {
-            std::mem::swap(out, &mut packet);
-            self.cursor_frames = self
-                .cursor_frames
-                .saturating_add((out.len() / self.channels) as u64);
-            return Ok(true);
-        }
-        match self.next_audio_packet(out)? {
-            Some(_ts) => {
-                self.cursor_frames = self
-                    .cursor_frames
-                    .saturating_add((out.len() / self.channels) as u64);
-                Ok(true)
-            }
-            None => {
-                out.clear();
-                Ok(false)
-            }
-        }
-    }
-
-    pub(crate) fn seek_frame(
-        &mut self,
-        target_frame: u64,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let target_ts = self.base_ts.saturating_add(Duration::new(target_frame));
-
-        // Try progressively larger prerolls; a larger window guarantees we land
-        // before the target so the post-seek audio reproduces a linear decode.
-        for preroll in [SEEK_PREROLL_FRAMES, SEEK_PREROLL_FRAMES * 4] {
-            let seek_ts = target_ts
-                .saturating_sub(Duration::new(preroll))
-                .max(self.start_ts);
-            match self.seek_and_collect(seek_ts, target_ts, target_frame)? {
-                SeekOutcome::Landed => return Ok(()),
-                SeekOutcome::Overshoot => continue,
-            }
-        }
-
-        // Legacy streams can still seek quickly when Symphonia lands on a page
-        // with a valid granule. If both attempts overshoot, their timestamps are
-        // unreliable in this region, so retain the exact frame-counted fallback.
-        if self.legacy_missing_granules {
-            return self.seek_from_start_by_frame(target_frame);
-        }
-
-        // Final fallback for ordinary streams: decode from the stream start.
-        // The target is always >= base_ts, so this cannot overshoot.
-        self.seek_and_collect(self.start_ts, target_ts, target_frame)?;
-        Ok(())
-    }
-
-    #[inline(always)]
-    pub(crate) const fn current_frame(&self) -> u64 {
-        self.cursor_frames
-    }
-
-    fn seek_from_start_by_frame(
-        &mut self,
-        target_frame: u64,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let reopened = open_file(&self.path)?;
-        *self = reopened.reader;
-        let mut scratch = Vec::new();
-        let mut decoded_frames = 0_u64;
-
-        loop {
-            let has_packet = if let Some(mut pending) = self.pending.take() {
-                std::mem::swap(&mut scratch, &mut pending);
-                true
-            } else {
-                self.next_audio_packet(&mut scratch)?.is_some()
-            };
-            if !has_packet {
-                self.pending = None;
-                self.cursor_frames = target_frame;
-                return Ok(());
-            }
-            let frames = (scratch.len() / self.channels) as u64;
-            let packet_end = decoded_frames.saturating_add(frames);
-            if packet_end <= target_frame {
-                decoded_frames = packet_end;
-                continue;
-            }
-
-            let skip_frames = target_frame.saturating_sub(decoded_frames) as usize;
-            crate::resample::drop_front_samples(
-                &mut scratch,
-                skip_frames.saturating_mul(self.channels),
-            );
-            self.pending = Some(scratch);
-            self.cursor_frames = target_frame;
-            return Ok(());
-        }
-    }
-
-    fn seek_and_collect(
-        &mut self,
-        seek_ts: Timestamp,
-        target_ts: Timestamp,
-        target_frame: u64,
-    ) -> Result<SeekOutcome, Box<dyn std::error::Error + Send + Sync>> {
-        self.format
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Timestamp {
-                    ts: seek_ts,
-                    track_id: self.track_id,
-                },
-            )
-            .map_err(|e| format!("OGG seek error: {e}"))?;
-        self.decoder.reset();
-        let mut scratch = crate::resample::take_cleared_i16(&mut self.pending);
-        loop {
-            let ts = match self.next_audio_packet(&mut scratch)? {
-                Some(ts) => ts,
-                None => {
-                    // Target is at or past the end of the stream; clamp.
-                    self.cursor_frames = target_frame;
-                    self.pending = None;
-                    return Ok(SeekOutcome::Landed);
-                }
-            };
-            let frames = (scratch.len() / self.channels) as u64;
-            if ts.saturating_add(Duration::new(frames)) <= target_ts {
-                continue; // Entirely before the target.
-            }
-            if ts > target_ts {
-                // Seek landed after the target; caller retries with more preroll.
-                return Ok(SeekOutcome::Overshoot);
-            }
-            let skip = target_ts.duration_from(ts).map_or(0, Duration::get) as usize;
-            let drop_samples = skip * self.channels;
-            crate::resample::drop_front_samples(&mut scratch, drop_samples);
-            self.pending = Some(scratch);
-            self.cursor_frames = target_frame;
-            return Ok(SeekOutcome::Landed);
-        }
-    }
-
-    // Reads, decodes and interleaves the next non-empty audio packet for our
-    // track into `out`, returning its absolute timestamp. Returns `None` at end
-    // of stream. All field accesses are direct (no `&mut self` helper call while
-    // the decoded buffer borrows `self.decoder`) to satisfy the borrow checker.
-    fn next_audio_packet(
-        &mut self,
-        out: &mut Vec<i16>,
-    ) -> Result<Option<Timestamp>, Box<dyn std::error::Error + Send + Sync>> {
-        loop {
-            let mut packet = match self.format.next_packet() {
-                Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(None),
-                Err(SymphoniaError::IoError(e))
-                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
-                    return Ok(None);
-                }
-                // A chained/linked OGG stream needs a decoder reset; we treat the
-                // end of the first logical stream as end-of-audio (game music is
-                // single-stream).
-                Err(SymphoniaError::ResetRequired) => return Ok(None),
-                Err(e) => return Err(format!("OGG read error: {e}").into()),
-            };
-            if packet.track_id != self.track_id {
-                continue;
-            }
-            if self.legacy_missing_granules
-                && packet.dur == Duration::ZERO
-                && packet.trim_end > Duration::ZERO
-            {
-                // A completed packet on a legacy -1-granule page is valid
-                // audio, not end padding. Restore the duration Symphonia moved
-                // wholesale into trim_end so gapless decode keeps the frames.
-                packet.dur = packet.trim_end;
-                packet.trim_end = Duration::ZERO;
-            }
-            let ts = packet.pts;
-            let audio = match self.decoder.decode(&packet) {
-                Ok(audio) => audio,
-                // Recoverable per symphonia's contract: skip and continue.
-                Err(SymphoniaError::DecodeError(_)) => continue,
-                Err(e) => return Err(format!("OGG decode error: {e}").into()),
-            };
-            let frames = audio.frames() as u64;
-            if frames == 0 {
-                // Vorbis warmup / priming packet - produces no output frames.
-                continue;
-            }
-            audio.copy_to_vec_interleaved::<i16>(out);
-            return Ok(Some(ts));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        OGG_CAPTURE_PATTERN, OGG_PAGE_HEADER_LEN, Reader, has_legacy_missing_granules_in_prefix,
-        open_file, snap_start_forward_to_packet,
+        OGG_CAPTURE_PATTERN, OGG_PAGE_HEADER_LEN, Reader, has_legacy_missing_granules, open_file,
+        snap_start_forward_to_packet,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -546,6 +92,10 @@ mod tests {
 
     fn fixture_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/music/credits.ogg")
+    }
+
+    fn file_length_seconds(path: &Path) -> Result<f32, String> {
+        crate::file_length_seconds(path, crate::DecodeOptions::default())
     }
 
     fn read_frames(reader: &mut Reader, frames: usize) -> Vec<i16> {
@@ -657,6 +207,30 @@ mod tests {
     }
 
     #[test]
+    fn bounded_seek_keeps_the_already_open_input() {
+        let source = fixture_path();
+        let id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let name = format!("deadlib-vorbis-seek-{}-{id}", std::process::id());
+        let temporary = std::env::temp_dir();
+        let file = TempFixture(temporary.join(format!("{name}.ogg")));
+        let moved = TempFixture(temporary.join(format!("{name}-moved.ogg")));
+        fs::copy(&source, file.path()).expect("copy bundled track");
+        let mut active = open_file(file.path()).expect("open copied track").reader;
+        fs::rename(file.path(), moved.path()).expect("move the already-open copy");
+        fs::write(file.path(), b"replacement after open").expect("replace temporary path");
+
+        let target = 140_537;
+        let mut linear = open_file(&source).expect("open bundled track").reader;
+        let expected = read_frames(&mut linear, target + SEEK_COMPARE_FRAMES);
+        let expected = &expected[target * active.channels..];
+        active
+            .seek_frame(target as u64)
+            .expect("seek the already-open file");
+        assert_eq!(active.current_frame(), target as u64);
+        assert_eq!(read_frames(&mut active, SEEK_COMPARE_FRAMES), expected);
+    }
+
+    #[test]
     fn packet_snap_never_moves_start_earlier() {
         let path = fixture_path();
         assert!(
@@ -678,23 +252,125 @@ mod tests {
         }
     }
 
+    fn previous_demuxer(path: &Path) -> Box<dyn symphonia::core::formats::FormatReader> {
+        use symphonia::core::formats::{FormatOptions, probe::Hint};
+        use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+        use symphonia::core::meta::MetadataOptions;
+
+        let file = fs::File::open(path).unwrap();
+        let source = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+        let mut hint = Hint::new();
+        hint.with_extension("ogg");
+        symphonia::default::get_probe()
+            .probe(
+                &hint,
+                source,
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .unwrap()
+    }
+
+    fn previous_preview_start(path: &Path, seconds: f64, rate: f64) -> Option<f64> {
+        use symphonia::core::formats::{SeekMode, SeekTo};
+        use symphonia::core::units::Duration;
+
+        let mut format = previous_demuxer(path);
+        let track_id = format.tracks()[0].id;
+        let base = format.next_packet().unwrap()?.pts;
+        let target = (seconds * rate).ceil() as u64;
+        let ts = base.saturating_add(Duration::new(target));
+        if format
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts, track_id })
+            .is_err()
+        {
+            format = previous_demuxer(path);
+            format.next_packet().unwrap()?;
+        }
+        while let Some(packet) = format.next_packet().unwrap() {
+            if let Some(offset) = packet.pts.duration_from(base)
+                && offset.get() >= target
+            {
+                return Some(offset.get() as f64 / rate);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn preview_starts_and_duration_match_the_previous_demuxer() {
+        let assets = fixture_path()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        for path in [fixture_path(), assets.join("sounds/start.ogg")] {
+            let mut reference = previous_demuxer(&path);
+            let track = &reference.tracks()[0];
+            let track_id = track.id;
+            let rate = f64::from(
+                track
+                    .codec_params
+                    .as_ref()
+                    .unwrap()
+                    .audio()
+                    .unwrap()
+                    .sample_rate
+                    .unwrap(),
+            );
+            let frames = track.num_frames.unwrap();
+            let mut base = None;
+            let mut starts = Vec::new();
+            while let Some(packet) = reference.next_packet().unwrap() {
+                assert_eq!(packet.track_id, track_id);
+                if let Some(offset) = packet.pts.duration_from(*base.get_or_insert(packet.pts)) {
+                    starts.push(offset.get());
+                }
+            }
+            assert_eq!(
+                file_length_seconds(&path).unwrap().to_bits(),
+                ((frames as f64 / rate) as f32).to_bits()
+            );
+            for &frame in starts.iter().step_by((starts.len() / 12).max(1)) {
+                for target in [frame as f64 - 0.75, frame as f64 + 0.25] {
+                    if target <= 0.0 {
+                        continue;
+                    }
+                    let seconds = target / rate;
+                    let expected = previous_preview_start(&path, seconds, rate);
+                    assert_eq!(
+                        snap_start_forward_to_packet(&path, seconds).unwrap(),
+                        expected,
+                        "{} at {seconds}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn completed_packets_with_missing_granules_keep_audio_and_seek_exactly() {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/sounds/boom.ogg");
-        assert!(!has_legacy_missing_granules_in_prefix(&source).expect("inspect source fixture"));
+        let source_file = fs::File::open(&source).expect("open source fixture");
+        assert!(!has_legacy_missing_granules(source_file).expect("inspect source fixture"));
 
         let mut opened = open_file(&source).expect("open source fixture");
         let channels = opened.channels;
         let expected = read_all_samples(&mut opened.reader);
+        assert_eq!(expected.len() / channels, 17_152);
 
         let malformed = missing_granule_fixture();
-        assert!(
-            has_legacy_missing_granules_in_prefix(malformed.path())
-                .expect("inspect malformed fixture")
-        );
+        let malformed_file = fs::File::open(malformed.path()).expect("open legacy fixture");
+        assert!(has_legacy_missing_granules(malformed_file).expect("inspect malformed fixture"));
         assert_eq!(
             snap_start_forward_to_packet(malformed.path(), 0.1).expect("snap malformed fixture"),
             None
+        );
+        assert_eq!(
+            file_length_seconds(malformed.path()).unwrap().to_bits(),
+            file_length_seconds(&source).unwrap().to_bits()
         );
 
         let mut opened = open_file(malformed.path()).expect("open malformed fixture");
@@ -716,5 +392,37 @@ mod tests {
             actual,
             expected[target * channels..(target + frames) * channels]
         );
+    }
+
+    #[test]
+    #[ignore = "requires the pinned DEADLIB_LIBVORBIS_ORACLE executable"]
+    fn playback_pcm16_matches_libvorbis_at_source_rate() {
+        let oracle = std::env::var_os("DEADLIB_LIBVORBIS_ORACLE").expect("set oracle path");
+        let assets = fixture_path()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        for path in [fixture_path(), assets.join("sounds/start.ogg")] {
+            let expected = std::process::Command::new(&oracle)
+                .arg("oggpcm16")
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(expected.status.success(), "{:?}", expected.stderr);
+            let mut opened = open_file(&path).unwrap();
+            let parallel = opened.reader.try_load_parallel();
+            let pcm = read_all_samples(&mut opened.reader);
+            if let Some(parallel) = parallel {
+                assert!(parallel.as_ref() == pcm, "parallel PCM mismatch");
+            }
+            let actual: Vec<_> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+            assert!(
+                actual == expected.stdout,
+                "PCM mismatch for {}",
+                path.display()
+            );
+        }
     }
 }
