@@ -11,6 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const CREDITS: &str = "music/credits.ogg";
 const SRPG10: &str = "music/SRPG10-GameOver.ogg";
 const BOOM: &str = "sounds/boom.ogg";
+// The pinned libvorbis oracle reports an initial 256-sample synthesis block
+// with no returned PCM for each of the four seek fixtures below.
+const PREVIEW_PRIMING_FRAMES: u64 = 128;
 const SEEK_FIXTURES: [(&str, usize, usize); 4] = [
     (CREDITS, 512 * 1024, 64),
     (SRPG10, 1024 * 1024, 17),
@@ -551,6 +554,127 @@ fn seeks_into_page_loss_publish_the_first_decodable_clock_before_reading() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn damaged_preview_boundaries_use_the_surviving_source_clock() {
+    // Independent intact libvorbis packet endpoints, before the preview clock's
+    // priming offset. Training skips a leading incomplete continued packet.
+    for ((asset, minimum_bytes, lost), first_clean) in SEEK_FIXTURES
+        .into_iter()
+        .zip([304_832, 772_672, 218_432, 93_824])
+    {
+        let pages = closed_prefix(asset, minimum_bytes);
+        let lower = granule(&pages[lost - 1]);
+        let lost_end = granule(&pages[lost]);
+        let upper = granule(&pages[lost + 1]);
+        let original = TempOgg::new(&pages.concat());
+        let clean = decode(original.path());
+        assert_eq!(first_decodable_frame(&pages, lost, &clean), first_clean);
+        let rate = f64::from(clean.rate);
+        let first_boundary = first_clean + PREVIEW_PRIMING_FRAMES;
+        assert_eq!(
+            snap_start_forward_to_packet(original.path(), (first_boundary as f64 - 0.75) / rate)
+                .unwrap(),
+            Some(first_boundary as f64 / rate),
+            "intact priming-clock convention: {asset}"
+        );
+
+        for kind in [Damage::Checksum, Damage::Missing] {
+            let fixture = TempOgg::new(&damage(pages.clone(), lost, kind));
+            let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+            for requested in [
+                (lower + (lost_end - lower) / 2) as f64 + 0.25,
+                first_boundary as f64 - 0.75,
+                first_boundary as f64 + 0.25,
+                (first_clean + (upper - first_clean) / 2 + PREVIEW_PRIMING_FRAMES) as f64 + 0.25,
+            ] {
+                // Every intact packet end before EOF is the next packet's
+                // retained start. Only overlaps after surviving pre-roll qualify.
+                let expected = clean
+                    .packet_ends
+                    .iter()
+                    .copied()
+                    .filter(|&frame| frame >= first_clean && frame < clean.hint)
+                    .map(|frame| frame + PREVIEW_PRIMING_FRAMES)
+                    .find(|&frame| frame >= requested.ceil() as u64)
+                    .unwrap();
+                let context = format!("{asset}/{kind:?}/preview={requested}");
+                let snapped = snap_start_forward_to_packet(fixture.path(), requested / rate)
+                    .unwrap()
+                    .expect("known surviving granule supplies a preview boundary");
+                assert_eq!(snapped, expected as f64 / rate, "{context}");
+                assert!(snapped >= requested / rate, "{context}");
+
+                // The public adapter accepts retained-frame seeks. The returned
+                // preview time includes the preserved priming offset; playback
+                // therefore addresses this shifted frame, not the unshifted one.
+                opened.reader.seek_frame(expected).unwrap();
+                assert_eq!(opened.reader.current_frame(), expected, "{context}");
+                let actual = read_window(&mut opened.reader, opened.channels, 1024);
+                let begin = expected as usize * clean.channels;
+                assert_pcm(
+                    &actual,
+                    &clean.pcm[begin..begin + 1024 * clean.channels],
+                    &context,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_granules_and_eos_only_recovery_leave_previews_unsnapped() {
+    let pages = closed_prefix(CREDITS, 512 * 1024);
+    let lost = 64;
+    assert!(offset(&pages, 2) < 64 * 1024);
+    assert!(offset(&pages, lost + 1) > 64 * 1024);
+    let original = TempOgg::new(&pages.concat());
+    let rate = f64::from(
+        open_file(original.path(), DecodeOptions::default())
+            .unwrap()
+            .sample_rate_hz,
+    );
+    let lost_end = granule(&pages[lost]);
+    // The late-unknown case queries that page itself. An earlier known interval
+    // can still provide a valid bounded snap without visiting the unknown page.
+    let requested = (lost_end + (granule(&pages[lost + 1]) - lost_end) / 2) as f64 / rate;
+    let assert_unsnapped = |bytes: Vec<u8>, seconds: f64, context: &str| {
+        let fixture = TempOgg::new(&bytes);
+        assert!(
+            open_file(fixture.path(), DecodeOptions::default()).is_ok(),
+            "unsnapped recovery remains playable: {context}"
+        );
+        assert_eq!(
+            snap_start_forward_to_packet(fixture.path(), seconds).unwrap(),
+            None,
+            "{context}"
+        );
+    };
+
+    for unknown in [2, lost + 1] {
+        let mut legacy = pages.clone();
+        unknown_granule(&mut legacy, unknown);
+        assert_unsnapped(legacy.concat(), requested, "intact missing-granule policy");
+        for kind in [Damage::Checksum, Damage::Missing] {
+            assert_unsnapped(
+                damage(legacy.clone(), lost, kind),
+                requested,
+                &format!("unknown page {unknown}/{kind:?}"),
+            );
+        }
+    }
+
+    let eos_lost = pages.len() - 2;
+    let lower = granule(&pages[eos_lost - 1]);
+    let requested = (lower + (granule(&pages[eos_lost]) - lower) / 2) as f64 / rate;
+    for kind in [Damage::Checksum, Damage::Missing] {
+        assert_unsnapped(
+            damage(pages.clone(), eos_lost, kind),
+            requested,
+            &format!("only EOS remains after loss/{kind:?}"),
+        );
     }
 }
 
