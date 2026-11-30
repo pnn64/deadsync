@@ -68,7 +68,10 @@ impl<'a> BitReader<'a> {
         let input = &self.input[self.offset..];
         let room = (64 - self.available) / 8;
         if let Some(bytes) = input.first_chunk::<8>() {
-            let word = u64::from_le_bytes(*bytes) & (u64::MAX >> (64 - room * 8));
+            // Bits above the whole bytes credited below are lookahead from the
+            // same immutable input. The next refill ORs those identical bits
+            // again; only `available` decides which bits may be consumed.
+            let word = u64::from_le_bytes(*bytes);
             self.cache |= word << self.available;
             self.available += room * 8;
             self.offset += room as usize;
@@ -103,6 +106,30 @@ impl<'a> BitReader<'a> {
         debug_assert!(bits <= 32 && bits <= self.available && !self.exhausted);
         self.cache >>= bits;
         self.available -= bits;
+    }
+
+    /// Run a private kernel on a local copy of the currently buffered bits.
+    /// The closure may only consume low bits; it cannot refill or change EOF.
+    /// State is published once before the caller can enter a fallible fallback.
+    #[inline(always)]
+    pub(crate) fn with_cached_word<T>(
+        &mut self,
+        action: impl FnOnce(u64, u32) -> (u64, u32, T),
+    ) -> Option<T> {
+        if self.exhausted {
+            return None;
+        }
+        let (cache, available, result) = action(self.cache, self.available);
+        debug_assert!(available <= self.available);
+        debug_assert_eq!(
+            cache,
+            self.cache
+                .checked_shr(self.available - available)
+                .unwrap_or(0),
+        );
+        self.cache = cache;
+        self.available = available;
+        Some(result)
     }
 
     pub(crate) fn skip(&mut self, bits: usize) -> Result<(), Error> {
@@ -195,6 +222,39 @@ pub fn ilog(value: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::BitReader;
+
+    #[test]
+    fn refills_preserve_mixed_width_values_and_logical_packet_end() {
+        let bytes = std::array::from_fn::<_, 73, _>(|i| (i * 157 + 93) as u8);
+        for len in 0..=bytes.len() {
+            for offset in 0..8.min(len * 8 + 1) {
+                let mut reader = BitReader::new(&bytes[..len]);
+                reader.read(offset as u32).unwrap();
+                let mut position = offset;
+                for width in [11, 1, 32, 0, 9, 16, 3, 24, 7].into_iter().cycle() {
+                    let remaining = len * 8 - position;
+                    let expected = (remaining >= width).then(|| {
+                        (0..width).fold(0, |value, bit| {
+                            let at = position + bit;
+                            value | (u32::from((bytes[at / 8] >> (at % 8)) & 1) << bit)
+                        })
+                    });
+                    assert_eq!(reader.peek(width as u32), expected);
+                    assert_eq!(reader.position(), position);
+                    assert_eq!(reader.remaining(), remaining);
+                    assert!(!reader.is_exhausted());
+                    let Some(expected) = expected else {
+                        assert_eq!(reader.read(width as u32), Err(crate::Error::EndOfPacket));
+                        assert_eq!(reader.position(), position);
+                        assert!(reader.is_exhausted());
+                        break;
+                    };
+                    assert_eq!(reader.read(width as u32), Ok(expected));
+                    position += width;
+                }
+            }
+        }
+    }
 
     #[test]
     fn skipping_lookup_bits_preserves_the_next_field() {

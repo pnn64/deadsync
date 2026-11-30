@@ -166,6 +166,7 @@ fn stretched_worker_preserves_cuts_fades_channels_and_timing() {
     drop(wav);
 
     live_and_looped_playback();
+    early_decode_error_releases_its_valid_prefix();
 }
 
 fn live_and_looped_playback() {
@@ -302,4 +303,76 @@ fn live_and_looped_playback() {
     );
     assert!(output.iter().all(|&sample| sample == 0));
     drop(runtime);
+}
+
+fn early_decode_error_releases_its_valid_prefix() {
+    use deadlib_audio_core::bump_music_map_generation;
+
+    const HZ: u32 = 48_000;
+    const PREFIX_FRAMES: usize = 4_096;
+    // The first packet is valid; the second is advertised but missing. This
+    // reaches a decoder error after publishing less than the 100 ms prefill.
+    let wav = Wav::new(&vec![12_000; PREFIX_FRAMES * 2], HZ);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wav.0)
+        .unwrap()
+        .set_len((44 + PREFIX_FRAMES * 2) as u64)
+        .unwrap();
+
+    reset_music_stream_clock_state();
+    reset_music_target_gain();
+    let (mut stream, render) = music_transport(HZ, 2);
+    // Keep the renderer on the old generation, as an already-open device would
+    // be. Constructing it after the worker joins would hide missing readiness.
+    let mut renderer = RenderState::new(render, Arc::new(MixControls::new()), 2);
+    let generation = bump_music_map_generation();
+    activate_music_track();
+    let worker = spawn_music_decoder_thread(
+        wav.0.clone(),
+        Cut::default(),
+        false,
+        1.0,
+        false,
+        stream.writer,
+        MusicDecodeContext {
+            decode_options: Default::default(),
+            output: OutputFormat {
+                sample_rate_hz: HZ,
+                channels: 2,
+            },
+            generation,
+        },
+    );
+    // Only 4096 frames can be produced, below the high watermark; there is no
+    // consumer-dependent wait. The unit companion also checks the error Result.
+    let _writer = worker.thread.join().expect("decoder worker panicked");
+    let mut output = vec![123; (PREFIX_FRAMES + 256) * 2];
+    renderer.render(
+        OutputBufferMut::I16(&mut output),
+        CallbackInfo {
+            anchor_nanos: 3_000_000_000,
+            clock: CallbackClockSource::Instant,
+        },
+        std::iter::empty(),
+    );
+
+    assert_eq!(
+        &output[..PREFIX_FRAMES * 2],
+        &vec![12_000; PREFIX_FRAMES * 2]
+    );
+    assert!(
+        output[PREFIX_FRAMES * 2..]
+            .iter()
+            .all(|&sample| sample == 0)
+    );
+    let mut frames = 0_i64;
+    while let Some((tag, segment)) = stream.played_map.pop() {
+        assert_eq!(tag, generation);
+        assert!((segment.music_start_sec - frames as f64 / f64::from(HZ)).abs() < 1e-12);
+        assert_eq!(segment.music_sec_per_frame, 1.0 / f64::from(HZ));
+        frames += segment.frames;
+    }
+    assert_eq!(frames, PREFIX_FRAMES as i64);
+    deadlib_audio_core::stop_music_track();
 }
