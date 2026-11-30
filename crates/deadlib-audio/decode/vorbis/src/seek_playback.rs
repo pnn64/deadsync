@@ -81,6 +81,9 @@ pub(super) fn probe_preview_start<R: Read + Seek>(
     let mut at = base.header.granule_position;
     let mut next_sequence = base.header.sequence.wrapping_add(1);
     let mut reanchoring = false;
+    let mut clean_preroll = false;
+    let mut clean_span = 0_u64;
+    let mut clean_starts = Vec::new();
     for _ in 0..16 {
         let Some(located) = pages.next_page()? else {
             return Ok(None);
@@ -91,21 +94,53 @@ pub(super) fn probe_preview_start<R: Read + Seek>(
             return Ok(None);
         }
         if header.sequence != next_sequence {
+            forward_gap(header.serial, next_sequence, header.sequence)?;
             capture.reset();
             reanchoring = true;
+            clean_preroll = false;
+            clean_span = 0;
+            clean_starts.clear();
         }
         next_sequence = header.sequence.wrapping_add(1);
         let mut found = None;
         let mut last_span = 0;
         let mut bad = false;
+        let mut failure = None;
         capture.push_page(page, located.offset, |packet| {
+            if failure.is_some() {
+                return;
+            }
             let Some(size) = block_size(packet.data) else {
                 return;
             };
-            if at >= gp && found.is_none() {
+            last_span = ((previous + size) / 4) as u64;
+            if reanchoring {
+                if clean_preroll {
+                    // Completed unknown-granule pages are not enabled for
+                    // previews. The next known anchor therefore bounds this
+                    // exceptional scratch to one page of completed packets.
+                    if clean_starts.len() == 255 {
+                        failure = Some(Error::LimitExceeded("preview recovery packets"));
+                        return;
+                    }
+                    if let Err(error) = crate::reserve(&mut clean_starts, 1) {
+                        failure = Some(error);
+                        return;
+                    }
+                    clean_starts.push(clean_span);
+                    if let Some(next) = clean_span.checked_add(last_span) {
+                        clean_span = next;
+                    } else {
+                        bad = true;
+                    }
+                } else {
+                    // The first complete surviving packet supplies overlap;
+                    // its own predecessor is unavailable after this hole.
+                    clean_preroll = true;
+                }
+            } else if at >= gp && found.is_none() {
                 found = Some(at);
             }
-            last_span = ((previous + size) / 4) as u64;
             if let Some(next) = at.checked_add(last_span) {
                 at = next;
             } else {
@@ -113,6 +148,9 @@ pub(super) fn probe_preview_start<R: Read + Seek>(
             }
             previous = size;
         })?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
         if bad {
             return Ok(None);
         }
@@ -123,6 +161,11 @@ pub(super) fn probe_preview_start<R: Read + Seek>(
             {
                 return Ok(None);
             }
+            if reanchoring {
+                // EOS can trim its last overlap. With no intervening known
+                // page, it cannot locate the surviving packets before it.
+                return Ok(Some(None));
+            }
             return Ok(Some(
                 found
                     .filter(|&start| start < header.granule_position)
@@ -131,13 +174,30 @@ pub(super) fn probe_preview_start<R: Read + Seek>(
         }
         if page.completed_packets() != 0 && header.granule_position != UNKNOWN_GRANULE_POSITION {
             if reanchoring && header.granule_position >= at {
+                if clean_preroll {
+                    // Resolve the source clock before choosing a boundary.
+                    // Shifting a provisional choice could skip an earlier
+                    // surviving boundary that also meets the requested cut.
+                    let start = header
+                        .granule_position
+                        .checked_sub(clean_span)
+                        .ok_or(Error::Invalid("preview recovery overlap span"))?;
+                    found = clean_starts
+                        .iter()
+                        .map(|&offset| start + offset)
+                        .find(|&start| start >= gp);
+                    clean_starts.clear();
+                    reanchoring = false;
+                }
                 at = header.granule_position;
-                reanchoring = false;
             } else if header.granule_position != at {
                 return Ok(None);
             }
         }
         if let Some(start) = found {
+            if start >= stream.end.end_granule {
+                return Ok(None);
+            }
             return Ok(Some(Some(to_seconds(
                 start - stream.end.emitted_start_granule,
             ))));

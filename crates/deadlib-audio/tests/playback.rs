@@ -385,7 +385,8 @@ fn early_decode_error_releases_its_valid_prefix() {
 }
 
 fn damaged_ogg_seek_uses_the_recovered_frame_clock() {
-    use deadlib_audio_decode::{DecodeOptions, open_file};
+    use deadlib_audio::stream::snap_music_start_sec;
+    use deadlib_audio_decode::{DecodeOptions, open_file, snap_start_forward_to_packet};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct Ogg(PathBuf);
@@ -409,97 +410,144 @@ fn damaged_ogg_seek_uses_the_recovered_frame_clock() {
         u64::from_le_bytes(bytes[start + 6..start + 14].try_into().unwrap())
     }
 
-    const LOST_PAGE: usize = 64;
     const CUT_FRAMES: usize = 2_048;
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/music/credits.ogg");
-    let bytes = std::fs::read(&source).unwrap();
-    let mut lost_start = 0;
-    let mut lower = 0;
-    for _ in 0..LOST_PAGE {
-        lower = page_granule(&bytes, lost_start);
-        lost_start = page_end(&bytes, lost_start);
-    }
-    let lost_end = page_end(&bytes, lost_start);
-    let lost_granule = page_granule(&bytes, lost_start);
-    let upper = page_granule(&bytes, lost_end);
-    assert_eq!(
-        bytes[lost_end + 5] & 1,
-        0,
-        "survivor starts a complete packet"
-    );
-
-    // Decode the intact source to identify its first packet endpoint after the
-    // lost page. That surviving packet becomes pre-roll, so its endpoint is
-    // the first frame whose overlap can be decoded independently after the hole.
-    let mut clean = open_file(&source, DecodeOptions::default()).unwrap();
-    assert_eq!(clean.channels, 2);
-    let hz = clean.sample_rate_hz;
-    let mut pcm = Vec::new();
-    let mut packet = Vec::new();
-    let mut first_decodable = None;
-    loop {
-        assert!(clean.reader.read_dec_packet_into(&mut packet).unwrap());
-        assert!(!packet.is_empty());
-        pcm.extend_from_slice(&packet);
-        let end = (pcm.len() / clean.channels) as u64;
-        if first_decodable.is_none() && end > lost_granule {
-            first_decodable = Some(end);
+    // Pinned libvorbis reports first block size 256 with no emitted PCM for both
+    // sources. Its intact packet endpoints also establish the expected clamps.
+    const PRIMING_FRAMES: u64 = 128;
+    for (asset, lost_page, expected_first, accepts_snap) in [
+        ("music/credits.ogg", 64, 304_832, true),
+        ("music/SRPG10-GameOver.ogg", 17, 772_672, false),
+    ] {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets")
+            .join(asset);
+        let bytes = std::fs::read(&source).unwrap();
+        let mut lost_start = 0;
+        let mut lower = 0;
+        for _ in 0..lost_page {
+            lower = page_granule(&bytes, lost_start);
+            lost_start = page_end(&bytes, lost_start);
         }
-        if first_decodable.is_some_and(|start| end >= start + CUT_FRAMES as u64) {
-            break;
+        let lost_end = page_end(&bytes, lost_start);
+        let lost_granule = page_granule(&bytes, lost_start);
+        let upper = page_granule(&bytes, lost_end);
+        assert_eq!(
+            bytes[lost_end + 5] & 1,
+            0,
+            "survivor starts a complete packet"
+        );
+
+        // Decode the intact source to identify its first packet endpoint after the
+        // lost page. That surviving packet becomes pre-roll, so its endpoint is
+        // the first frame whose overlap can be decoded independently after the hole.
+        let mut clean = open_file(&source, DecodeOptions::default()).unwrap();
+        assert_eq!(clean.channels, 2);
+        let hz = clean.sample_rate_hz;
+        let mut pcm = Vec::new();
+        let mut packet = Vec::new();
+        let mut first_decodable = None;
+        loop {
+            assert!(clean.reader.read_dec_packet_into(&mut packet).unwrap());
+            assert!(!packet.is_empty());
+            pcm.extend_from_slice(&packet);
+            let end = (pcm.len() / clean.channels) as u64;
+            if first_decodable.is_none() && end > lost_granule {
+                first_decodable = Some(end);
+            }
+            if first_decodable
+                .is_some_and(|start| end >= start + PRIMING_FRAMES + CUT_FRAMES as u64 + 1)
+            {
+                break;
+            }
+        }
+        let first_decodable = first_decodable.unwrap();
+        assert_eq!(
+            first_decodable, expected_first,
+            "intact oracle endpoint: {asset}"
+        );
+        assert!(first_decodable + PRIMING_FRAMES + (CUT_FRAMES as u64) < upper);
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "deadsync-playback-clamp-{}-{stamp}.ogg",
+            std::process::id()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let fixture = Ogg(path);
+        file.write_all(&bytes[..lost_start]).unwrap();
+        file.write_all(&bytes[lost_end..]).unwrap();
+        drop(file);
+
+        let target = lower + (lost_granule - lower) / 2;
+        assert!(target > u64::from(hz)); // Exercise the worker's actual Ogg seek.
+        assert!(target - deadlib_audio_core::ring::PREROLL_IN_FRAMES > lower);
+        let requested_sec = target as f64 / f64::from(hz);
+        let boundary_sec = (first_decodable + PRIMING_FRAMES) as f64 / f64::from(hz);
+        assert_eq!(
+            snap_start_forward_to_packet(&fixture.0, requested_sec).unwrap(),
+            Some(boundary_sec),
+            "verified preview boundary: {asset}"
+        );
+        assert_eq!(boundary_sec - requested_sec <= 0.25, accepts_snap);
+        let snapped = snap_music_start_sec(&fixture.0, requested_sec);
+        assert_eq!(
+            snapped,
+            if accepts_snap {
+                boundary_sec
+            } else {
+                requested_sec
+            },
+            "practice keeps the requested start when the snap exceeds 250 ms: {asset}"
+        );
+
+        for (mode, start_sec) in [
+            ("direct", requested_sec),
+            ("practice preview", f64::from(snapped as f32)),
+        ] {
+            // Practice narrows the returned time to f32; the worker then floors source
+            // frames. Preserve that existing quantization instead of using the rounded
+            // metadata frame. A rejected long snap can still clamp during actual seek.
+            let requested_frame = (start_sec * f64::from(hz)).floor() as u64;
+            let audible_frame = requested_frame.max(first_decodable);
+            let begin = audible_frame as usize * clean.channels;
+            let expected = &pcm[begin..begin + CUT_FRAMES * clean.channels];
+            assert!(expected.iter().any(|&sample| sample != 0));
+            let (output, timing) = render_worker(
+                &fixture.0,
+                Cut {
+                    start_sec,
+                    length_sec: CUT_FRAMES as f64 / f64::from(hz),
+                    ..Cut::default()
+                },
+                1.0,
+                hz,
+            );
+
+            // A forward clamp starts recovered PCM immediately and preserves the
+            // requested output duration; only the source-clock origin moves forward.
+            assert_eq!(&output[..expected.len()], expected, "{asset}/{mode}");
+            assert!(output[expected.len()..].iter().all(|&sample| sample == 0));
+            let mut frames = 0_i64;
+            assert!(!timing.is_empty());
+            for segment in timing {
+                assert_eq!(segment.stream_frame_start, frames);
+                let expected_start = (audible_frame as f64 + frames as f64) / f64::from(hz);
+                assert!(
+                    (segment.music_start_sec - expected_start).abs() < 1e-12,
+                    "{asset}/{mode}"
+                );
+                assert_eq!(segment.music_sec_per_frame, 1.0 / f64::from(hz));
+                frames += segment.frames;
+            }
+            assert_eq!(frames, CUT_FRAMES as i64);
+            deadlib_audio_core::stop_music_track();
         }
     }
-    let first_decodable = first_decodable.unwrap();
-    assert!(first_decodable + (CUT_FRAMES as u64) < upper);
-    let begin = first_decodable as usize * clean.channels;
-    let expected = &pcm[begin..begin + CUT_FRAMES * clean.channels];
-    assert!(expected.iter().any(|&sample| sample != 0));
-
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "deadsync-playback-clamp-{}-{stamp}.ogg",
-        std::process::id()
-    ));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .unwrap();
-    let fixture = Ogg(path);
-    file.write_all(&bytes[..lost_start]).unwrap();
-    file.write_all(&bytes[lost_end..]).unwrap();
-    drop(file);
-
-    let target = lower + (lost_granule - lower) / 2;
-    assert!(target > u64::from(hz)); // Exercise the worker's actual Ogg seek.
-    assert!(target - deadlib_audio_core::ring::PREROLL_IN_FRAMES > lower);
-    let (output, timing) = render_worker(
-        &fixture.0,
-        Cut {
-            start_sec: target as f64 / f64::from(hz),
-            length_sec: CUT_FRAMES as f64 / f64::from(hz),
-            ..Cut::default()
-        },
-        1.0,
-        hz,
-    );
-
-    // A forward clamp starts recovered PCM immediately and preserves the
-    // requested output duration; only the source-clock origin moves forward.
-    assert_eq!(&output[..expected.len()], expected);
-    assert!(output[expected.len()..].iter().all(|&sample| sample == 0));
-    let mut frames = 0_i64;
-    assert!(!timing.is_empty());
-    for segment in timing {
-        assert_eq!(segment.stream_frame_start, frames);
-        let expected_start = (first_decodable as f64 + frames as f64) / f64::from(hz);
-        assert!((segment.music_start_sec - expected_start).abs() < 1e-12);
-        assert_eq!(segment.music_sec_per_frame, 1.0 / f64::from(hz));
-        frames += segment.frames;
-    }
-    assert_eq!(frames, CUT_FRAMES as i64);
-    deadlib_audio_core::stop_music_track();
 }
