@@ -273,7 +273,8 @@ impl Reader {
     pub(crate) fn seek_frame(&mut self, target: u64) -> Result<()> {
         if let Decoder::Linear(reader) = &mut self.decoder {
             if let Ok(true) = reader.try_seek(target) {
-                self.cursor = target;
+                // Publish a forward clamp before the engine computes preroll.
+                self.cursor = target.max(reader.position());
                 return Ok(());
             }
             // The clone shares the same file and OS cursor. Restore the

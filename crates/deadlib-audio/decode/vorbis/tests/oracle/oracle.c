@@ -529,8 +529,76 @@ static void ogg_seek(FILE *file, const char *requests_path) {
     }
     fclose(requests); ov_clear(&reader);
 }
+
+/* Seekable PCM16 audit: retain actual seek/read status and clocks as data.
+   There is no implicit initial seek; requests run in order on one reader. */
+static void ogg_seek16_recover(FILE *file, const char *requests_path) {
+    OggVorbis_File reader;
+    vorbis_info *info;
+    FILE *requests;
+    char output[32768];
+    uint64_t count, request;
+    size_t frame_bytes, capacity;
+    int channels;
+    long rate;
+    if (ov_open_callbacks(file, &reader, NULL, 0, OV_CALLBACKS_NOCLOSE)) fail("seek16 recovery open");
+    if (!ov_seekable(&reader) || ov_streams(&reader) != 1) fail("seek16 recovery requires one seekable stream");
+    info = ov_info(&reader, 0);
+    if (!info || info->channels <= 0 || info->channels > (int)(sizeof(output) / 2)
+        || info->rate <= 0 || (uint64_t)info->rate > UINT32_MAX) fail("seek16 recovery stream info");
+    channels = info->channels;
+    rate = info->rate;
+    frame_bytes = (size_t)channels * 2;
+    capacity = sizeof(output) / frame_bytes;
+    requests = fopen(requests_path, "rb");
+    if (!requests) fail("seek16 recovery requests");
+    count = get64(requests);
+    if (count > 1000000) fail("seek16 recovery request count");
+    put32(UINT32_C(0x314b5356)); /* VSK1 */
+    put32((uint32_t)channels);
+    put32((uint32_t)rate);
+    put64((uint64_t)ov_pcm_total(&reader, -1));
+    put64(count);
+    for (request = 0; request < count; ++request) {
+        uint64_t target = get64(requests), remaining = get64(requests), holes = 0;
+        int seek_status;
+        int32_t read_status = 0;
+        if (target > INT64_MAX || remaining > 100000000) fail("seek16 recovery request size");
+        seek_status = ov_pcm_seek(&reader, (ogg_int64_t)target);
+        put64(target);
+        put32((uint32_t)seek_status);
+        put64((uint64_t)ov_pcm_tell(&reader));
+        if (seek_status) {
+            read_status = 2;
+        } else while (remaining) {
+            size_t wanted = remaining < capacity ? (size_t)remaining : capacity;
+            int link;
+            long n = ov_read(&reader, output, (int)(wanted * frame_bytes), 0, 2, 1, &link);
+            if (n == OV_HOLE) { ++holes; continue; }
+            if (n < 0) { read_status = (int32_t)n; break; }
+            if (n == 0) { read_status = 1; break; }
+            info = ov_info(&reader, link);
+            if (link != 0 || !info || info->channels != channels || info->rate != rate)
+                fail("seek16 recovery stream changed");
+            if ((size_t)n > wanted * frame_bytes || (size_t)n % frame_bytes != 0)
+                fail("seek16 recovery PCM alignment");
+            put32((uint32_t)((size_t)n / frame_bytes));
+            put64((uint64_t)ov_pcm_tell(&reader));
+            putbytes(output, (size_t)n);
+            remaining -= (uint64_t)((size_t)n / frame_bytes);
+        }
+        put32(0);
+        put32((uint32_t)read_status);
+        put64(holes);
+        put64((uint64_t)ov_pcm_tell(&reader));
+    }
+    if (fgetc(requests) != EOF) fail("trailing seek16 recovery requests");
+    fclose(requests);
+    ov_clear(&reader);
+}
+
 int main(int argc, char **argv) {
-    FILE *file; if (argc < 3 || ((!strcmp(argv[1], "oggseek") || !strcmp(argv[1], "oggseekstates")) ? argc != 4 : argc != 3)) fail("usage: oracle headers|bookheaders|bookcases|floor0cases|floor1cases|floatcases|vqaddcases|books|pcm|pcm-cases|pcm-timed-cases|eos-state-cases|synthesis-ops|mdct-cases|mdct|mdctforward|oggpcm|oggpcm16|oggpcm16recover|oggpcmraw|oggstream input; oggseek|oggseekstates input requests");
+    FILE *file; if (argc < 3 || ((!strcmp(argv[1], "oggseek") || !strcmp(argv[1], "oggseekstates") || !strcmp(argv[1], "oggseek16recover")) ? argc != 4 : argc != 3)) fail("usage: oracle headers|bookheaders|bookcases|floor0cases|floor1cases|floatcases|vqaddcases|books|pcm|pcm-cases|pcm-timed-cases|eos-state-cases|synthesis-ops|mdct-cases|mdct|mdctforward|oggpcm|oggpcm16|oggpcm16recover|oggpcmraw|oggstream input; oggseek|oggseekstates|oggseek16recover input requests");
     file = fopen(argv[2], "rb"); if (!file) fail("open");
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
@@ -563,6 +631,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "oggstream")) ogg_stream(file);
     else if (!strcmp(argv[1], "oggseekstates")) ogg_seek_states(file, argv[3]);
     else if (!strcmp(argv[1], "oggseek")) ogg_seek(file, argv[3]);
+    else if (!strcmp(argv[1], "oggseek16recover")) ogg_seek16_recover(file, argv[3]);
     else fail("unknown mode");
     fclose(file); if (fflush(stdout)) fail("flush"); return 0;
 }

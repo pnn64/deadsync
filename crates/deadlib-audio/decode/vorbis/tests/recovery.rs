@@ -523,6 +523,151 @@ fn crc_recovery_scans_false_captures_before_later_verified_audio() {
     );
 }
 
+// Reuse real packet payloads in enough short pages to locate independent holes
+// and surviving overlap without requiring external song fixtures.
+fn seek_fixture() -> (Vec<u8>, Vec<u64>) {
+    let packets = vectors::packets(vectors::FILES[0]);
+    let identification = Identification::parse(&packets[0]).unwrap();
+    let setup = Setup::parse(&packets[2], &identification, &Limits::default()).unwrap();
+    let mut decoder = PacketDecoder::new(setup).unwrap();
+    let mut writer = ogg::PacketWriter::new(Vec::new(), 947);
+    for header in &packets[..3] {
+        writer.write_packet(header, 0, false).unwrap();
+    }
+    writer.flush_page().unwrap();
+    let mut ends = Vec::new();
+    for (number, packet) in packets[3..].iter().cycle().take(24).enumerate() {
+        let block = decoder.decode(packet).unwrap().unwrap();
+        let end = block.start_frame + block.frames as u64;
+        ends.push(end);
+        writer.write_packet(packet, end, number == 23).unwrap();
+        if (number + 1).is_multiple_of(4) {
+            writer.flush_page().unwrap();
+        }
+    }
+    (writer.into_inner(), ends)
+}
+
+fn recovered_seek_suffix(
+    reader: &mut OggLinearReader<Cursor<&[u8]>>,
+    expected: &[Vec<f32>],
+    target: u64,
+    effective: u64,
+) {
+    assert!(reader.try_seek(target).unwrap());
+    assert_eq!(reader.position(), effective, "seek target {target}");
+    let mut at = effective as usize;
+    while reader
+        .read_packet(|event| {
+            if let OggEvent::Pcm(block) = event {
+                assert_eq!(block.start_frame as usize, at);
+                assert_eq!(block.start_granule as usize, at);
+                for (expected, actual) in expected.iter().zip(block.pcm.planes()) {
+                    assert_eq!(&expected[at..at + block.pcm.frames], actual);
+                }
+                at += block.pcm.frames;
+            }
+        })
+        .unwrap()
+    {}
+    assert_eq!(at, expected[0].len());
+    assert_eq!(reader.position() as usize, at);
+}
+
+#[test]
+fn recovered_seeks_anchor_before_trimming_first_surviving_page() {
+    let (complete, ends) = seek_fixture();
+    let expected = decode(&complete, OggOptions::default()).0;
+    let layout = pages(&complete);
+    let audio_start = layout.len() - 6;
+    let lost = audio_start + 1;
+    let earliest = ends[8];
+    let upper = ends[11];
+    for crc_loss in [false, true] {
+        for unknown_prefix in [false, true] {
+            for unknown_survivor in [false, true] {
+                let mut bytes = Vec::new();
+                for (index, (_, original)) in layout.iter().enumerate() {
+                    if index == lost {
+                        if crc_loss {
+                            let mut corrupt = original.clone();
+                            corrupt[22] ^= 1;
+                            bytes.extend_from_slice(&corrupt);
+                        }
+                        continue;
+                    }
+                    let (page, _) = ogg::Page::parse(original).unwrap();
+                    let mut header = page.header();
+                    if (unknown_prefix && index >= audio_start && index < lost)
+                        || (unknown_survivor && index == lost + 1)
+                    {
+                        header.granule_position = ogg::UNKNOWN_GRANULE_POSITION;
+                    }
+                    bytes.extend(ogg::encode_page(header, page.lacing(), page.body()).unwrap());
+                }
+                let mut reader = OggLinearReader::try_open_recovering(
+                    Cursor::new(bytes.as_slice()),
+                    SeekOptions {
+                        allow_missing_completed_granules: true,
+                        ..SeekOptions::default()
+                    },
+                )
+                .map_err(|(_, error)| error)
+                .unwrap();
+                for target in [
+                    (ends[3] + ends[7]) / 2,
+                    earliest - 1,
+                    (earliest + upper) / 2,
+                    upper - 1,
+                    upper,
+                    upper + 1,
+                    earliest - 1,
+                ] {
+                    recovered_seek_suffix(&mut reader, &expected, target, target.max(earliest));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn recovered_seek_restarts_preroll_after_another_unanchored_hole() {
+    let (complete, ends) = seek_fixture();
+    let expected = decode(&complete, OggOptions::default()).0;
+    let layout = pages(&complete);
+    let audio_start = layout.len() - 6;
+    let mut bytes = Vec::new();
+    for (index, (_, original)) in layout.iter().enumerate() {
+        if [audio_start + 1, audio_start + 3].contains(&index) {
+            continue;
+        }
+        let (page, _) = ogg::Page::parse(original).unwrap();
+        let mut header = page.header();
+        if index == audio_start + 2 {
+            header.granule_position = ogg::UNKNOWN_GRANULE_POSITION;
+        }
+        bytes.extend(ogg::encode_page(header, page.lacing(), page.body()).unwrap());
+    }
+    let mut reader = OggLinearReader::try_open_recovering(
+        Cursor::new(bytes.as_slice()),
+        SeekOptions {
+            allow_missing_completed_granules: true,
+            ..SeekOptions::default()
+        },
+    )
+    .map_err(|(_, error)| error)
+    .unwrap();
+    let earliest = ends[16];
+    for target in [
+        (ends[3] + ends[7]) / 2,
+        ends[10],
+        earliest - 1,
+        ends[19] - 1,
+    ] {
+        recovered_seek_suffix(&mut reader, &expected, target, target.max(earliest));
+    }
+}
+
 #[test]
 fn recovered_playback_and_seeks_never_read_past_verified_terminal_page() {
     use std::{cell::Cell, rc::Rc};
