@@ -440,6 +440,24 @@ static void ogg_pcm16(FILE *file) {
     ov_clear(&reader);
 }
 
+/* Sequential PCM without a seek that can skip early unknown-granule pages. */
+static void ogg_pcm16_recover(FILE *file) {
+    OggVorbis_File reader;
+    char output[32768];
+    uint64_t holes = 0;
+    int link;
+    if (ov_open_callbacks(file, &reader, NULL, 0, OV_CALLBACKS_STREAMONLY_NOCLOSE)) fail("vorbisfile recovery open");
+    for (;;) {
+        long n = ov_read(&reader, output, sizeof(output), 0, 2, 1, &link);
+        if (n == 0) break;
+        if (n == OV_HOLE) { ++holes; continue; }
+        if (n < 0) fail("vorbisfile recovery decode");
+        if (fwrite(output, 1, (size_t)n, stdout) != (size_t)n) fail("write recovery PCM");
+    }
+    ov_clear(&reader);
+    fprintf(stderr, "holes\t%llu\n", (unsigned long long)holes);
+}
+
 /* Unseekable public vorbisfile API: no metadata scan, initial seek or zero-total shortcut. */
 static void ogg_stream(FILE *file) {
     OggVorbis_File reader; vorbis_info *info; int link;
@@ -512,7 +530,7 @@ static void ogg_seek(FILE *file, const char *requests_path) {
     fclose(requests); ov_clear(&reader);
 }
 int main(int argc, char **argv) {
-    FILE *file; if (argc < 3 || ((!strcmp(argv[1], "oggseek") || !strcmp(argv[1], "oggseekstates")) ? argc != 4 : argc != 3)) fail("usage: oracle headers|bookheaders|bookcases|floor0cases|floor1cases|floatcases|vqaddcases|books|pcm|pcm-cases|pcm-timed-cases|eos-state-cases|synthesis-ops|mdct-cases|mdct|mdctforward|oggpcm|oggpcm16|oggpcmraw|oggstream input; oggseek|oggseekstates input requests");
+    FILE *file; if (argc < 3 || ((!strcmp(argv[1], "oggseek") || !strcmp(argv[1], "oggseekstates")) ? argc != 4 : argc != 3)) fail("usage: oracle headers|bookheaders|bookcases|floor0cases|floor1cases|floatcases|vqaddcases|books|pcm|pcm-cases|pcm-timed-cases|eos-state-cases|synthesis-ops|mdct-cases|mdct|mdctforward|oggpcm|oggpcm16|oggpcm16recover|oggpcmraw|oggstream input; oggseek|oggseekstates input requests");
     file = fopen(argv[2], "rb"); if (!file) fail("open");
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
@@ -540,6 +558,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "mdctforward")) transform(file, 1);
     else if (!strcmp(argv[1], "oggpcm")) ogg_pcm(file, 0);
     else if (!strcmp(argv[1], "oggpcm16")) ogg_pcm16(file);
+    else if (!strcmp(argv[1], "oggpcm16recover")) ogg_pcm16_recover(file);
     else if (!strcmp(argv[1], "oggpcmraw")) ogg_pcm(file, 1);
     else if (!strcmp(argv[1], "oggstream")) ogg_stream(file);
     else if (!strcmp(argv[1], "oggseekstates")) ogg_seek_states(file, argv[3]);

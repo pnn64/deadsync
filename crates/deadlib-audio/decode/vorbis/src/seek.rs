@@ -263,15 +263,32 @@ impl VorbisIndex {
         reader: &mut R,
         mut options: SeekOptions,
     ) -> Result<Option<(u64, u32)>, Error> {
-        if options.allow_missing_completed_granules
-            || options.trim_to_final_granule
-            || options.eos_behavior != EosBehavior::Vorbis
-        {
+        if options.trim_to_final_granule || options.eos_behavior != EosBehavior::Vorbis {
             return Ok(None);
         }
         options.packet_preroll = false;
         Ok(probe_boundaries(reader, options, false, true)?
             .map(|probe| (probe.frames(), probe.rate())))
+    }
+
+    /// Scan a single stream's verified prefix for an application that accepts
+    /// a missing or physically truncated final EOS page and CRC/forward page
+    /// losses after validated headers. Surviving pages require valid framing,
+    /// forward sequence and codec timing. Incomplete final packets are discarded;
+    /// non-EOF IO errors remain errors. A complete EOS stream is accepted too.
+    /// No partial container index is returned. Known granules restore the source
+    /// clock, so lost pages shorten PCM without shortening their declared span.
+    ///
+    /// The duration uses the same source clock as
+    /// `OggLinearReader::try_open_recovering`, including explicitly enabled
+    /// missing-granule compatibility. This performs a forward scan, unlike
+    /// the bounded duration probes. The source position afterwards is unspecified.
+    pub fn probe_recovered_duration<R: Read + Seek>(
+        reader: &mut R,
+        options: SeekOptions,
+    ) -> Result<(u64, u32), Error> {
+        let probe = playback::probe_recovered(reader, options, false)?;
+        Ok((probe.frames(), probe.rate()))
     }
 
     /// Probe a forward preview cut with the demuxer's priming-packet clock.
@@ -374,8 +391,30 @@ impl IndexBuilder {
     }
 
     fn packet(&mut self, page: Page<'_>, packet: container::Packet<'_>) -> Result<(), Error> {
+        self.packet_inner(page, packet, false)
+    }
+
+    // Transport recovery validates the next known granule after all surviving
+    // packets on its page have contributed their overlap spans.
+    fn recovered_packet(
+        &mut self,
+        page: Page<'_>,
+        packet: container::Packet<'_>,
+    ) -> Result<(), Error> {
+        self.packet_inner(page, packet, true)
+    }
+
+    fn packet_inner(
+        &mut self,
+        page: Page<'_>,
+        packet: container::Packet<'_>,
+        defer_clock: bool,
+    ) -> Result<(), Error> {
         let options = self.options;
-        let header = page.header();
+        let mut header = page.header();
+        if defer_clock {
+            header.granule_position = UNKNOWN_GRANULE_POSITION;
+        }
         let ends_packet = page.lacing().last().is_none_or(|&n| n < 255);
         if packet.info.first_in_stream {
             let Some(identification) =
@@ -522,7 +561,7 @@ impl IndexBuilder {
                 state.timing.advance(
                     state.timing.raw_end,
                     frames,
-                    packet.info.granule_position.is_some(),
+                    packet.info.granule_position.is_some() && !defer_clock,
                     header,
                     ends_packet,
                 )?;

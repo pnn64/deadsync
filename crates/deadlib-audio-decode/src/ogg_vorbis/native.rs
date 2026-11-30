@@ -5,7 +5,7 @@ use deadlib_audio_decode_vorbis::{
     ResidueBehavior, SeekOptions, SeekStream, StreamId, VorbisIndex, channel_order,
 };
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Seek};
+use std::io::{BufReader, Cursor, Read};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -28,7 +28,6 @@ pub struct Reader {
     decoder: Decoder,
     order: Vec<usize>,
     cursor: u64,
-    legacy: bool,
 }
 
 enum Decoder {
@@ -55,9 +54,9 @@ impl Decoder {
     }
 }
 
-fn seek_options(legacy: bool) -> SeekOptions {
+fn seek_options(allow_missing_completed_granules: bool) -> SeekOptions {
     SeekOptions {
-        allow_missing_completed_granules: legacy,
+        allow_missing_completed_granules,
         allow_zero_span_granules: true,
         allow_empty_codebooks: true,
         codebook_behavior: CodebookBehavior::Libvorbis,
@@ -70,10 +69,10 @@ fn seek_options(legacy: bool) -> SeekOptions {
     }
 }
 
-fn stream_options(legacy: bool) -> OggOptions {
-    let options = seek_options(legacy);
+fn stream_options() -> OggOptions {
+    let options = seek_options(true);
     OggOptions {
-        allow_missing_completed_granules: legacy,
+        allow_missing_completed_granules: options.allow_missing_completed_granules,
         allow_zero_span_granules: options.allow_zero_span_granules,
         allow_empty_codebooks: options.allow_empty_codebooks,
         codebook_behavior: options.codebook_behavior,
@@ -91,29 +90,40 @@ pub(crate) fn open_file(path: &Path) -> Result<OpenFile> {
     let legacy = has_legacy_missing_granules(&mut file)?;
     let input = BufReader::with_capacity(64 * 1024, file);
     let decoder = crate::probe_context::with_probe_log_scope(path, || {
+        // Missing timestamps can occur beyond the legacy classification probe.
+        // They do not invalidate CRC-verified packets; later known granules
+        // still validate the accumulated timing.
+        let options = seek_options(true);
         let prefer_linear = !legacy
             && input
                 .get_ref()
                 .metadata()
                 .is_ok_and(|m| m.len() >= SPARSE_MIN_BYTES);
         let input = if prefer_linear {
-            match OggLinearReader::try_open(input, seek_options(false)) {
+            match OggLinearReader::try_open(input, options) {
                 Ok(decoder) => return Ok(Decoder::Linear(decoder)),
                 Err(input) => input,
             }
         } else {
             input
         };
-        match OggSeekReader::try_with_options(input, seek_options(legacy)) {
+        match OggSeekReader::try_with_options(input, options) {
             Ok(decoder) => Ok(Decoder::Indexed(decoder)),
-            Err((input, error)) if !legacy && !prefer_linear => {
-                // Small valid streams are quicker to index. If strict indexing
-                // hits a damaged data page, try bounded recovery on the same file.
-                OggLinearReader::try_open(input, seek_options(false))
+            Err((input, _)) => {
+                // Small valid streams are quicker to index. Keep the bounded
+                // recovery path before scanning an incomplete stream in full.
+                let input = if !prefer_linear {
+                    match OggLinearReader::try_open(input, options) {
+                        Ok(decoder) => return Ok(Decoder::Linear(decoder)),
+                        Err(input) => input,
+                    }
+                } else {
+                    input
+                };
+                OggLinearReader::try_open_recovering(input, options)
                     .map(Decoder::Linear)
-                    .map_err(|_| error)
+                    .map_err(|(_, error)| error)
             }
-            Err((_, error)) => Err(error),
         }
     })
     .map_err(|error| format!("Cannot open Vorbis '{}': {error}", path.display()))?;
@@ -135,7 +145,6 @@ pub(crate) fn open_file(path: &Path) -> Result<OpenFile> {
             order: playback_channel_order(channels),
             decoder,
             cursor: 0,
-            legacy,
         },
         channels,
         sample_rate_hz,
@@ -153,21 +162,25 @@ pub(crate) fn file_length_seconds(path: &Path, file: File) -> std::result::Resul
         if let Ok(Some((frames, rate))) = VorbisIndex::probe_duration(&mut source, options) {
             return Ok((frames as f64 / f64::from(rate)) as f32);
         }
-        source.rewind().map_err(|error| error.to_string())?;
-        options.allow_missing_completed_granules =
-            has_legacy_missing_granules(&mut source).map_err(|error| error.to_string())?;
-        if !options.allow_missing_completed_granules
-            && let Ok(Some((frames, rate))) =
-                VorbisIndex::probe_recoverable_duration(&mut source, options)
+        options.allow_missing_completed_granules = true;
+        if let Ok(Some((frames, rate))) =
+            VorbisIndex::probe_recoverable_duration(&mut source, options)
         {
             return Ok((frames as f64 / f64::from(rate)) as f32);
         }
-        let index = VorbisIndex::read(&mut source, options).map_err(|error| error.to_string())?;
-        let stream = index
-            .streams()
-            .first()
-            .ok_or("OGG file has no Vorbis track")?;
-        Ok((stream.end.frames as f64 / f64::from(stream.info.identification.sample_rate)) as f32)
+        if let Ok(index) = VorbisIndex::read(&mut source, options) {
+            let stream = index
+                .streams()
+                .first()
+                .ok_or("OGG file has no Vorbis track")?;
+            return Ok(
+                (stream.end.frames as f64 / f64::from(stream.info.identification.sample_rate))
+                    as f32,
+            );
+        }
+        let (frames, rate) = VorbisIndex::probe_recovered_duration(&mut source, options)
+            .map_err(|error| error.to_string())?;
+        Ok((frames as f64 / f64::from(rate)) as f32)
     })
 }
 
@@ -200,7 +213,16 @@ pub(crate) fn snap_start_forward_to_packet(
         {
             return Ok(start);
         }
-        let index = index.map_err(|error| error.to_string())?;
+        let index = match index {
+            Ok(index) => index,
+            Err(_) => {
+                // Recovery can establish a playable prefix without an exact
+                // packet index. Leave its preview cut at the requested time.
+                VorbisIndex::probe_recovered_duration(&mut source, seek_options(true))
+                    .map_err(|error| error.to_string())?;
+                return Ok(None);
+            }
+        };
         let stream = index
             .streams()
             .first()
@@ -257,7 +279,7 @@ impl Reader {
             // The clone shares the same file and OS cursor. Restore the
             // original cursor if building an index fails. On success the
             // indexed seek below establishes its own byte position.
-            let options = seek_options(self.legacy);
+            let options = seek_options(true);
             let indexed = reader.inspect_source(|source| {
                 let file = source
                     .get_ref()
@@ -319,8 +341,7 @@ impl Reader {
             let worker = thread::Builder::new()
                 .spawn_scoped(scope, || {
                     let mut decoder =
-                        OggSeekReader::with_options(Cursor::new(bytes), seek_options(self.legacy))
-                            .ok()?;
+                        OggSeekReader::with_options(Cursor::new(bytes), seek_options(true)).ok()?;
                     let selected = decoder.selected();
                     if selected.info.id != id
                         || selected.info.identification != stream.info.identification
@@ -334,7 +355,7 @@ impl Reader {
                     out.complete()
                 })
                 .ok()?;
-            let mut decoder = OggReader::with_options(bytes, stream_options(self.legacy));
+            let mut decoder = OggReader::with_options(bytes, stream_options());
             let mut out = BlockOutput::new(id, &self.order, head, 0);
             let leading = (|| {
                 while !out.done() && decoder.read_next(|event| out.write(event)).ok()? {}
