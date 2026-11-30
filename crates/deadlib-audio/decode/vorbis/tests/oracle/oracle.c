@@ -422,6 +422,24 @@ static void ogg_pcm(FILE *file, int raw_start) {
     }
     ov_clear(&reader);
 }
+
+/* The pinned vorbisfile decoder's signed, little-endian, interleaved PCM. */
+static void ogg_pcm16(FILE *file) {
+    OggVorbis_File reader;
+    char output[32768];
+    int link;
+    if (ov_open_callbacks(file, &reader, NULL, 0, OV_CALLBACKS_NOCLOSE)) fail("vorbisfile open");
+    if (ov_pcm_total(&reader, -1) == 0) { ov_clear(&reader); return; }
+    if (ov_pcm_seek(&reader, 0)) fail("vorbisfile initial seek");
+    for (;;) {
+        long n = ov_read(&reader, output, sizeof(output), 0, 2, 1, &link);
+        if (n == 0) break;
+        if (n < 0) fail("vorbisfile decode/hole");
+        if (fwrite(output, 1, (size_t)n, stdout) != (size_t)n) fail("write PCM");
+    }
+    ov_clear(&reader);
+}
+
 /* Unseekable public vorbisfile API: no metadata scan, initial seek or zero-total shortcut. */
 static void ogg_stream(FILE *file) {
     OggVorbis_File reader; vorbis_info *info; int link;
@@ -494,7 +512,7 @@ static void ogg_seek(FILE *file, const char *requests_path) {
     fclose(requests); ov_clear(&reader);
 }
 int main(int argc, char **argv) {
-    FILE *file; if (argc < 3 || ((!strcmp(argv[1], "oggseek") || !strcmp(argv[1], "oggseekstates")) ? argc != 4 : argc != 3)) fail("usage: oracle headers|bookheaders|bookcases|floor0cases|floor1cases|floatcases|vqaddcases|books|pcm|pcm-cases|pcm-timed-cases|eos-state-cases|synthesis-ops|mdct-cases|mdct|mdctforward|oggpcm|oggpcmraw|oggstream input; oggseek|oggseekstates input requests");
+    FILE *file; if (argc < 3 || ((!strcmp(argv[1], "oggseek") || !strcmp(argv[1], "oggseekstates")) ? argc != 4 : argc != 3)) fail("usage: oracle headers|bookheaders|bookcases|floor0cases|floor1cases|floatcases|vqaddcases|books|pcm|pcm-cases|pcm-timed-cases|eos-state-cases|synthesis-ops|mdct-cases|mdct|mdctforward|oggpcm|oggpcm16|oggpcmraw|oggstream input; oggseek|oggseekstates input requests");
     file = fopen(argv[2], "rb"); if (!file) fail("open");
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
@@ -521,6 +539,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "mdct")) transform(file, 0);
     else if (!strcmp(argv[1], "mdctforward")) transform(file, 1);
     else if (!strcmp(argv[1], "oggpcm")) ogg_pcm(file, 0);
+    else if (!strcmp(argv[1], "oggpcm16")) ogg_pcm16(file);
     else if (!strcmp(argv[1], "oggpcmraw")) ogg_pcm(file, 1);
     else if (!strcmp(argv[1], "oggstream")) ogg_stream(file);
     else if (!strcmp(argv[1], "oggseekstates")) ogg_seek_states(file, argv[3]);

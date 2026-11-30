@@ -1,6 +1,6 @@
 //! Native Vorbis I raw synthesis and Ogg streaming; see COVERAGE.md for status.
 //! Raw packet APIs have no dependency on a container or playback environment.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(test)]
 extern crate self as deadlib_audio_decode_vorbis;
@@ -20,9 +20,11 @@ mod residue;
 mod seek;
 mod setup;
 mod transform;
+mod transform_reference;
 
 pub use decoder::{
-    DecodeOptions, PacketDecoder, PacketTiming, PcmBlock, SynthesisDecoder, SynthesisState,
+    DecodeOptions, ImdctBehavior, PacketDecoder, PacketTiming, PcmBlock, SynthesisDecoder,
+    SynthesisState,
 };
 pub use encoder::{EncodeOptions, EncodedPacket, OggEncoder, PacketEncoder};
 pub use headers::{Channel, CommentField, Comments, Identification, Metadata, channel_order};
@@ -30,7 +32,9 @@ pub use ogg::{
     OggDecoder, OggEvent, OggOptions, OggPcm, OggReader, OggStreamDecoder, StreamEnd, StreamId,
     StreamInfo, decode_reader,
 };
-pub use seek::{OggSeekReader, SeekBehavior, SeekOptions, SeekStream, VorbisIndex};
+pub use seek::{
+    OggLinearReader, OggSeekReader, SeekBehavior, SeekOptions, SeekStream, VorbisIndex,
+};
 pub use setup::{
     AudioHeader, Floor, Floor0, Floor1, FloorClass, Mapping, Mode, Residue, Setup, Submap,
 };

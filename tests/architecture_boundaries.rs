@@ -14905,8 +14905,10 @@ fn mp3_timeline_policy_is_selected_by_the_game() {
             "engine MP3 still selects game policy: {forbidden}"
         );
     }
-    assert!(codec.contains(".gapless(options.mp3_gapless)"));
-    assert!(codec.contains("if !options.mp3_info_silence"));
+    assert!(codec.contains("if options.mp3_gapless"));
+    assert!(codec.contains("tag.cbr_info && options.mp3_info_silence"));
+    assert!(codec.contains("use deadlib_audio_decode_mp3"));
+    assert!(!codec.contains("symphonia"));
     let decode = production_source(&root.join("crates/deadlib-audio-decode/src/lib.rs"));
     assert!(decode.contains("mp3::open_file(path, options)"));
     assert!(decode.contains("mp3::file_length_seconds(path, options)"));

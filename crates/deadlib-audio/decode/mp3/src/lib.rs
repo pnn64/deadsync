@@ -1,12 +1,15 @@
 //! Independent MPEG Audio Layer III framing and stateful PCM decoding.
 //!
-//! No production codec dependencies and no DeadSync playback integration.
+//! The codec has no production dependencies.
 #![deny(unsafe_code)]
 
 pub mod bands;
 pub mod bits;
 pub mod checksum;
 pub mod decoder;
+mod fixed_hybrid;
+mod fixed_polyphase;
+mod fixed_spectral;
 pub mod frame;
 pub mod gapless;
 pub mod huffman;
@@ -20,12 +23,12 @@ pub mod stream;
 pub mod synthesis;
 pub mod tags;
 
-pub use decoder::{DecodeOptions, DecodedFrame, FrameDecoder, Pcm};
+pub use decoder::{DecodeOptions, DecodedFrame, FrameDecoder, Pcm, PcmProfile};
 pub use frame::{ChannelMode, Frame, FrameHeader, FreeFormat, MpegVersion};
 pub use gapless::{GaplessDecoder, GaplessFrame};
 pub use indexed::{
-    DECODER_DELAY, FileFrame, FileOptions, FrameIndex, IndexEntry, IndexedDecoder, SampleMode,
-    SampleRange,
+    DECODER_DELAY, FileFrame, FileOptions, FrameIndex, IndexEntry, IndexedDecoder, RawSeekDecoder,
+    SampleMode, SampleRange,
 };
 pub use reader::{Metadata, Packet, PacketReader, ReaderOptions, TruncatedPolicy};
 pub use reservoir::Reservoir;

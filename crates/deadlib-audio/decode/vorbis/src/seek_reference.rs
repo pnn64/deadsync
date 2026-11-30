@@ -76,6 +76,7 @@ impl<R: Read + Seek> OggSeekReader<R> {
                         residue2_layout: options.residue2_layout,
                         floor0_behavior: options.floor0_behavior,
                         floor1_behavior: options.floor1_behavior,
+                        imdct_behavior: options.imdct_behavior,
                         allow_nonfinite: options.allow_nonfinite,
                     },
                 )?,

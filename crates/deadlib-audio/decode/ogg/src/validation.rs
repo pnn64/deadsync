@@ -1,6 +1,6 @@
 use crate::{Error, Page, UNKNOWN_GRANULE_POSITION};
 
-/// Explicit compatibility exceptions. Both are disabled by default; CRC,
+/// Explicit compatibility exceptions. They are disabled by default; CRC,
 /// sequence, continuation, packet and physical-stream validation remain strict.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ValidationOptions {
@@ -12,16 +12,21 @@ pub struct ValidationOptions {
     /// alone neither retracts PCM nor determines its count.
     /// This never permits decreases on non-EOS pages.
     pub allow_decreasing_eos_granule: bool,
+    /// Keep completed packets on pages whose position is unknown. Such pages
+    /// do not provide landmarks. The codec remains responsible for timing.
+    pub allow_missing_completed_granules: bool,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CompatibilityStats {
     pub zero_span_granules: u64,
     pub decreasing_eos_granules: u64,
+    pub missing_completed_granules: u64,
 }
 pub(crate) enum GranuleException {
     None,
     ZeroSpan,
     DecreasingEos,
+    MissingCompleted,
 }
 
 impl CompatibilityStats {
@@ -30,6 +35,7 @@ impl CompatibilityStats {
             GranuleException::None => return Ok(()),
             GranuleException::ZeroSpan => &mut self.zero_span_granules,
             GranuleException::DecreasingEos => &mut self.decreasing_eos_granules,
+            GranuleException::MissingCompleted => &mut self.missing_completed_granules,
         };
         *count = count
             .checked_add(1)
@@ -53,6 +59,9 @@ pub(crate) fn granule(
     }
     if gp == UNKNOWN_GRANULE_POSITION {
         if complete != 0 {
+            if options.allow_missing_completed_granules {
+                return Ok((previous, GranuleException::MissingCompleted));
+            }
             return Err(Error::Invalid(
                 "unknown granule on page with completed packets",
             ));

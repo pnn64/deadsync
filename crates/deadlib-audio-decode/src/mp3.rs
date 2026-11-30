@@ -1,26 +1,17 @@
 use crate::DecodeOptions;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
-use symphonia::core::codecs::audio::{
-    AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_MP3,
+use deadlib_audio_decode_mp3::tags::VbrHeader;
+use deadlib_audio_decode_mp3::{
+    DECODER_DELAY, FrameHeader, IndexedDecoder, PacketReader, Pcm, PcmProfile, RawSeekDecoder,
+    ReaderOptions, Recovery, StreamDecoder, StreamOptions, TruncatedPolicy,
 };
-use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::{Duration, Timestamp};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
-// Decode at least this many frames before a seek target so the MP3 bit
-// reservoir and polyphase filterbank state are primed and post-seek audio
-// approximates a linear decode. MP3 granules are 576 frames and the bit
-// reservoir spans only a handful of frames, so this window is generous; we
-// still retry with a larger window (and finally from the stream start) for
-// safety.
-const SEEK_PREROLL_FRAMES: u64 = 1 << 14;
-// Bound the first-frame metadata probe to 25,000 non-ID3 bytes.
-const FIRST_FRAME_SCAN_BYTES: usize = 25_000;
+mod bulk;
+
+type Mp3Input = BufReader<File>;
+type Mp3Result<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub(crate) struct OpenFile {
     pub reader: Reader,
@@ -30,32 +21,27 @@ pub(crate) struct OpenFile {
 }
 
 pub struct Reader {
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
-    track_id: u32,
-    channels: usize,
-    // Timestamp of the first emitted audio sample, after optional gapless trimming.
-    base_ts: Timestamp,
-    gapless: bool,
-    // Optional silence representing an Info metadata frame removed by the demuxer.
-    info_lead_frames: u64,
-    info_lead_pending: u64,
+    source: Source<Mp3Input>,
+    path: PathBuf,
+    timeline: Timeline,
     pending: Option<Vec<i16>>,
     cursor_frames: u64,
 }
 
-#[derive(Clone, Copy)]
-struct Mpeg3Header {
-    version: u8,
-    sample_rate_index: u8,
-    frame_bytes: usize,
-    frame_samples: u64,
-    side_info_bytes: usize,
+enum Source<R> {
+    Streaming(Box<StreamDecoder<R>>),
+    Indexed(Box<IndexedDecoder<R>>),
+    Seekable(Box<RawSeekDecoder<R>>),
 }
 
-enum SeekOutcome {
-    Landed,
-    Overshoot,
+#[derive(PartialEq, Eq)]
+struct Timeline {
+    audio_offset: u64,
+    header: FrameHeader,
+    info_frames: u64,
+    raw_start: u64,
+    raw_end: u64,
+    frames_total: u64,
 }
 
 #[inline(always)]
@@ -65,119 +51,7 @@ pub(crate) fn path_is_mp3(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
 }
 
-fn probe_format(
-    path: &Path,
-) -> Result<Box<dyn FormatReader>, Box<dyn std::error::Error + Send + Sync>> {
-    let file = File::open(path)?;
-    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let mut hint = Hint::new();
-    hint.with_extension("mp3");
-    crate::probe_context::with_probe_log_scope(path, || {
-        symphonia::default::get_probe()
-            .probe(
-                &hint,
-                mss,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .map_err(|e| format!("Cannot probe MP3 '{}': {e}", path.display()).into())
-    })
-}
-
-fn parse_mpeg3_header(bytes: &[u8]) -> Option<Mpeg3Header> {
-    let header = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
-    if header >> 21 != 0x7ff {
-        return None;
-    }
-
-    let version = ((header >> 19) & 0x3) as u8;
-    let layer = ((header >> 17) & 0x3) as u8;
-    let bitrate_index = ((header >> 12) & 0xf) as usize;
-    let sample_rate_index = ((header >> 10) & 0x3) as usize;
-    if version == 1 || layer != 1 || matches!(bitrate_index, 0 | 15) || sample_rate_index == 3 {
-        return None;
-    }
-
-    const MPEG1_BITRATES: [u32; 16] = [
-        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
-    ];
-    const MPEG2_BITRATES: [u32; 16] = [
-        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
-    ];
-    const MPEG1_RATES: [u32; 3] = [44_100, 48_000, 32_000];
-
-    let mpeg1 = version == 3;
-    let bitrate_kbps =
-        [MPEG2_BITRATES[bitrate_index], MPEG1_BITRATES[bitrate_index]][mpeg1 as usize];
-    let rate_divisor = [4, 0, 2, 1][version as usize];
-    let sample_rate = MPEG1_RATES[sample_rate_index] / rate_divisor;
-    let factor = if mpeg1 { 144 } else { 72 };
-    let padding = (header >> 9) & 1;
-    let frame_bytes = (factor * bitrate_kbps * 1_000 / sample_rate + padding) as usize;
-    let mono = (header >> 6) & 0x3 == 3;
-    let side_info_bytes = match (mpeg1, mono) {
-        (true, true) => 17,
-        (true, false) => 32,
-        (false, true) => 9,
-        (false, false) => 17,
-    };
-
-    Some(Mpeg3Header {
-        version,
-        sample_rate_index: sample_rate_index as u8,
-        frame_bytes,
-        frame_samples: if mpeg1 { 1_152 } else { 576 },
-        side_info_bytes,
-    })
-}
-
-fn compatible_frame(first: Mpeg3Header, next: Mpeg3Header) -> bool {
-    first.version == next.version && first.sample_rate_index == next.sample_rate_index
-}
-
-fn info_frames_in_prefix(bytes: &[u8]) -> u64 {
-    let limit = bytes.len().saturating_sub(4);
-    let mut cursor = 0;
-    while cursor < limit {
-        // Search sparse sync bytes in packed blocks; dense candidates avoid a
-        // search call. Advance before validation so failed headers make progress.
-        let offset = if bytes[cursor] == 0xff {
-            cursor
-        } else {
-            let Some(skip) = memchr::memchr(0xff, &bytes[cursor..limit]) else {
-                break;
-            };
-            cursor + skip
-        };
-        cursor = offset + 1;
-        // The second byte must contain the remaining sync and Layer III bits.
-        if bytes[offset + 1] & 0xe6 != 0xe2 {
-            continue;
-        }
-        let Some(header) = parse_mpeg3_header(&bytes[offset..]) else {
-            continue;
-        };
-        let next_offset = offset.saturating_add(header.frame_bytes);
-        let Some(next) = bytes.get(next_offset..).and_then(parse_mpeg3_header) else {
-            continue;
-        };
-        if !compatible_frame(header, next) {
-            continue;
-        }
-
-        let info_offset = offset
-            .saturating_add(4)
-            .saturating_add(header.side_info_bytes);
-        return if bytes.get(info_offset..info_offset.saturating_add(4)) == Some(b"Info") {
-            header.frame_samples
-        } else {
-            0
-        };
-    }
-    0
-}
-
-fn skip_id3v2(file: &mut File) -> std::io::Result<u64> {
+pub(crate) fn skip_id3v2(file: &mut (impl Read + Seek)) -> std::io::Result<u64> {
     let mut offset = 0u64;
     loop {
         file.seek(SeekFrom::Start(offset))?;
@@ -206,106 +80,141 @@ fn skip_id3v2(file: &mut File) -> std::io::Result<u64> {
     }
 }
 
-fn info_lead_frames(path: &Path, options: DecodeOptions) -> std::io::Result<u64> {
-    if !options.mp3_info_silence {
-        return Ok(0);
+fn stream_options() -> StreamOptions {
+    StreamOptions {
+        decode: deadlib_audio_decode_mp3::DecodeOptions {
+            pcm_profile: PcmProfile::Itgmania,
+            ..Default::default()
+        },
+        recovery: Recovery::Conceal,
+        truncated: TruncatedPolicy::Discard,
+        ..StreamOptions::default()
     }
+}
+
+fn probe(path: &Path, options: DecodeOptions) -> Mp3Result<(Mp3Input, Timeline)> {
     let mut file = File::open(path)?;
-    let audio_start = skip_id3v2(&mut file)?;
-    file.seek(SeekFrom::Start(audio_start))?;
-    let mut prefix = vec![0u8; FIRST_FRAME_SCAN_BYTES];
-    let read = file.read(&mut prefix)?;
-    prefix.truncate(read);
-    Ok(info_frames_in_prefix(&prefix))
+    let start = skip_id3v2(&mut file)?;
+    file.seek(SeekFrom::Start(start))?;
+    probe_at(BufReader::new(file), start, options)
 }
 
-fn frames_hint(track: &Track, info_lead_frames: u64, options: DecodeOptions) -> Option<u64> {
-    track.num_frames.map(|frames| {
-        let frames = if options.mp3_gapless {
-            frames
-        } else {
-            frames
-                .saturating_add(u64::from(track.delay.unwrap_or(0)))
-                .saturating_add(u64::from(track.padding.unwrap_or(0)))
-        };
-        frames.saturating_add(info_lead_frames)
-    })
-}
-
-fn mp3_track(tracks: &[Track]) -> Option<(&Track, &AudioCodecParameters)> {
-    tracks.iter().find_map(|track| {
-        let params = track.codec_params.as_ref()?.audio()?;
-        (params.codec == CODEC_ID_MP3).then_some((track, params))
-    })
-}
-
-pub(crate) fn open_file(
-    path: &Path,
+fn probe_at<R: Read + Seek>(
+    mut input: R,
+    start: u64,
     options: DecodeOptions,
-) -> Result<OpenFile, Box<dyn std::error::Error + Send + Sync>> {
-    let info_lead_frames = info_lead_frames(path, options)?;
-    let format = probe_format(path)?;
+) -> Mp3Result<(R, Timeline)> {
+    let mut packets = PacketReader::with_options(
+        &mut input,
+        ReaderOptions {
+            truncated: TruncatedPolicy::Discard,
+            ..ReaderOptions::default()
+        },
+    );
 
-    let (track_id, channels, sample_rate_hz, frames_total_hint, decoder) = {
-        let (track, cp) = mp3_track(format.tracks())
-            .ok_or_else(|| format!("MP3 '{}' has no MP3 track", path.display()))?;
-        let channels = cp
-            .channels
-            .as_ref()
-            .map(symphonia::core::audio::Channels::count)
-            .unwrap_or(0);
-        if channels == 0 {
-            return Err(format!("MP3 '{}' has unknown channel layout", path.display()).into());
+    let first = packets
+        .next_packet()?
+        .ok_or("MP3 contains no Layer III frames")?;
+    let tag = VbrHeader::parse(first.header, first.data).ok().flatten();
+    let tagged = tag.is_some();
+    let mut info_frames = 0;
+    let mut trim = None;
+    let packet_samples = first.header.samples() as u64;
+    let declared_frames = match tag {
+        Some(VbrHeader::Xing(tag)) => {
+            if tag.cbr_info && options.mp3_info_silence {
+                info_frames = packet_samples;
+            }
+            if options.mp3_gapless && tag.encoder.is_some_and(|name| &name[..4] != b"GOGO") {
+                trim = tag.gapless;
+            }
+            tag.frames.map(|frames| u64::from(frames) * packet_samples)
         }
-        let sample_rate_hz = cp
-            .sample_rate
-            .ok_or_else(|| format!("MP3 '{}' has unknown sample rate", path.display()))?;
-        let frames_total_hint = frames_hint(track, info_lead_frames, options);
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(
-                cp,
-                &AudioDecoderOptions::default().gapless(options.mp3_gapless),
-            )
-            .map_err(|e| format!("Cannot create MP3 decoder for '{}': {e}", path.display()))?;
-        (
-            track.id,
-            channels,
-            sample_rate_hz,
-            frames_total_hint,
-            decoder,
-        )
+        Some(VbrHeader::Vbri(tag)) => Some(u64::from(tag.frames) * packet_samples),
+        None => None,
+    };
+    let audio = if tagged {
+        packets
+            .next_packet()?
+            .ok_or("MP3 contains only a metadata frame")?
+    } else {
+        first
+    };
+    let header = audio.header;
+    let audio_offset = start + audio.byte_offset;
+
+    let raw_frames = match declared_frames {
+        Some(frames) => frames,
+        None => {
+            let mut frames = header.samples() as u64;
+            while let Some(packet) = packets.next_packet()? {
+                if packet.header.channels() != header.channels()
+                    || packet.header.sample_rate() != header.sample_rate()
+                {
+                    break;
+                }
+                frames += packet.header.samples() as u64;
+            }
+            frames
+        }
     };
 
+    let (raw_start, tail) = trim.map_or((0, 0), |tag| {
+        (
+            u64::from(tag.encoder_delay) + DECODER_DELAY,
+            u64::from(tag.encoder_padding).saturating_sub(DECODER_DELAY),
+        )
+    });
+    let trimmed_end = raw_frames.saturating_sub(tail).max(raw_start);
+    let frames_total = info_frames + trimmed_end - raw_start;
+    input.seek(SeekFrom::Start(audio_offset))?;
+    Ok((
+        input,
+        Timeline {
+            audio_offset,
+            header,
+            info_frames,
+            raw_start,
+            // A count in an untrimmed file is a duration hint. Read through
+            // physical EOF even if an encoder or tagging tool left it stale.
+            raw_end: if options.mp3_gapless {
+                trimmed_end
+            } else {
+                u64::MAX
+            },
+            frames_total,
+        },
+    ))
+}
+
+pub(crate) fn open_file(path: &Path, options: DecodeOptions) -> Mp3Result<OpenFile> {
+    let (input, timeline) = probe(path, options)
+        .map_err(|error| format!("Cannot open MP3 '{}': {error}", path.display()))?;
+    let channels = timeline.header.channels();
+    let sample_rate_hz = timeline.header.sample_rate();
+    let frames_total_hint = Some(timeline.frames_total);
     let mut reader = Reader {
-        format,
-        decoder,
-        track_id,
-        channels,
-        base_ts: Timestamp::ZERO,
-        gapless: options.mp3_gapless,
-        info_lead_frames,
-        info_lead_pending: info_lead_frames,
+        source: Source::Streaming(Box::new(StreamDecoder::with_options(
+            input,
+            stream_options(),
+        ))),
+        path: path.to_owned(),
+        timeline,
         pending: None,
         cursor_frames: 0,
     };
-
-    // Prime the first decoded packet and record its emitted timestamp as the origin
-    // for seeks. A restored Info frame, if any, is emitted before this packet.
     let mut first = Vec::new();
-    match reader.next_audio_packet(&mut first)? {
-        Some(ts) => {
-            reader.base_ts = ts;
-            reader.pending = Some(first);
-        }
-        None => {
-            return Err(format!(
-                "MP3 '{}' contained no decodable audio frames",
-                path.display()
-            )
-            .into());
-        }
+    if !reader
+        .source
+        .read_audio_packet(&reader.timeline, &mut first)?
+    {
+        return Err(format!(
+            "MP3 '{}' contained no decodable audio frames",
+            path.display()
+        )
+        .into());
     }
-
+    reader.pending = Some(first);
     Ok(OpenFile {
         reader,
         channels,
@@ -315,237 +224,149 @@ pub(crate) fn open_file(
 }
 
 pub(crate) fn file_length_seconds(path: &Path, options: DecodeOptions) -> Result<f32, String> {
-    let info_lead_frames =
-        info_lead_frames(path, options).map_err(|e| format!("Cannot inspect MP3 file: {e}"))?;
-    let mut format = probe_format(path).map_err(|e| format!("Cannot open MP3 file: {e}"))?;
+    let (_, timeline) = probe(path, options)
+        .map_err(|error| format!("Cannot inspect MP3 '{}': {error}", path.display()))?;
+    Ok((timeline.frames_total as f64 / f64::from(timeline.header.sample_rate())) as f32)
+}
 
-    let (track_id, sample_rate, n_frames, decoder) = {
-        let (track, cp) =
-            mp3_track(format.tracks()).ok_or_else(|| "MP3 file has no MP3 track".to_string())?;
-        let sample_rate = cp
-            .sample_rate
-            .ok_or_else(|| "MP3 sample rate is invalid".to_string())?;
-        let n_frames = frames_hint(track, info_lead_frames, options);
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(
-                cp,
-                &AudioDecoderOptions::default().gapless(options.mp3_gapless),
-            )
-            .map_err(|e| format!("Cannot create MP3 decoder: {e}"))?;
-        (track.id, sample_rate, n_frames, decoder)
-    };
-    if sample_rate == 0 {
-        return Err("MP3 sample rate is invalid (0)".to_string());
+impl<R: Read + Seek> Source<R> {
+    fn next_frame(&mut self) -> Mp3Result<Option<(FrameHeader, Pcm<'_>, u64)>> {
+        Ok(match self {
+            Self::Streaming(decoder) => decoder
+                .next_frame()?
+                .map(|frame| (frame.header, frame.pcm, frame.position)),
+            Self::Indexed(decoder) => decoder
+                .next_frame()?
+                .map(|frame| (frame.header, frame.pcm, frame.raw_position)),
+            Self::Seekable(decoder) => decoder
+                .next_frame()?
+                .map(|frame| (frame.header, frame.pcm, frame.raw_position)),
+        })
     }
 
-    if let Some(n_frames) = n_frames {
-        return Ok((n_frames as f64 / f64::from(sample_rate)) as f32);
-    }
-
-    // Fallback: decode the whole stream and count the actual emitted frames.
-    // Headerless/VBR MP3 files may lack a frame-count hint, so we count decoded
-    // samples to match the duration the player will observe on playback.
-    let mut decoder = decoder;
-    let mut total_frames = info_lead_frames;
-    loop {
-        match format.next_packet() {
-            Ok(Some(packet)) => {
-                if packet.track_id != track_id {
-                    continue;
-                }
-                match decoder.decode(&packet) {
-                    Ok(audio) => {
-                        total_frames = total_frames.saturating_add(audio.frames() as u64);
-                    }
-                    Err(SymphoniaError::DecodeError(_)) => continue,
-                    Err(e) => return Err(format!("MP3 decode failed: {e}")),
-                }
+    fn read_audio_packet(&mut self, timeline: &Timeline, out: &mut Vec<i16>) -> Mp3Result<bool> {
+        while let Some((header, pcm, position)) = self.next_frame()? {
+            if header.channels() != timeline.header.channels()
+                || header.sample_rate() != timeline.header.sample_rate()
+                || position >= timeline.raw_end
+            {
+                return Ok(false);
             }
-            Ok(None) => break,
-            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                break;
+            let start = timeline.raw_start.saturating_sub(position) as usize;
+            let end = (pcm.samples() as u64).min(timeline.raw_end - position) as usize;
+            if start >= end {
+                continue;
             }
-            Err(SymphoniaError::ResetRequired) => break,
-            Err(e) => return Err(format!("MP3 decode failed: {e}")),
+            let left = &pcm.plane(0).unwrap()[start..end];
+            if let Some(right) = pcm.plane(1) {
+                out.resize(left.len() * 2, 0);
+                #[cfg(target_arch = "x86_64")]
+                crate::pcm::write_stereo_pcm16(
+                    left,
+                    &right[start..end],
+                    out,
+                    crate::pcm::StereoRounding::Truncate,
+                    pcm_to_i16,
+                );
+                #[cfg(not(target_arch = "x86_64"))]
+                for ((pair, &left), &right) in out
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(left)
+                    .zip(&right[start..end])
+                {
+                    *pair = [pcm_to_i16(left), pcm_to_i16(right)];
+                }
+            } else {
+                out.clear();
+                out.extend(left.iter().copied().map(pcm_to_i16));
+            }
+            return Ok(true);
         }
+        Ok(false)
     }
-    Ok((total_frames as f64 / f64::from(sample_rate)) as f32)
 }
 
 impl Reader {
-    pub(crate) fn read_dec_packet_into(
-        &mut self,
-        out: &mut Vec<i16>,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        if self.info_lead_pending != 0 {
-            let frames = self.info_lead_pending;
-            self.info_lead_pending = 0;
+    pub(crate) fn read_dec_packet_into(&mut self, out: &mut Vec<i16>) -> Mp3Result<bool> {
+        let channels = self.timeline.header.channels();
+        if self.cursor_frames < self.timeline.info_frames {
+            let frames = self.timeline.info_frames - self.cursor_frames;
             out.clear();
-            out.resize(frames as usize * self.channels, 0);
-            self.cursor_frames = self.cursor_frames.saturating_add(frames);
-            return Ok(true);
+            out.resize(frames as usize * channels, 0);
+        } else if let Some(mut first) = self.pending.take() {
+            std::mem::swap(out, &mut first);
+        } else if !self.source.read_audio_packet(&self.timeline, out)? {
+            out.clear();
+            return Ok(false);
         }
-        if let Some(mut packet) = self.pending.take() {
-            std::mem::swap(out, &mut packet);
-            self.cursor_frames = self
-                .cursor_frames
-                .saturating_add((out.len() / self.channels) as u64);
-            return Ok(true);
-        }
-        match self.next_audio_packet(out)? {
-            Some(_ts) => {
-                self.cursor_frames = self
-                    .cursor_frames
-                    .saturating_add((out.len() / self.channels) as u64);
-                Ok(true)
-            }
-            None => {
-                out.clear();
-                Ok(false)
-            }
-        }
+        self.cursor_frames += (out.len() / channels) as u64;
+        Ok(true)
     }
 
-    pub(crate) fn seek_frame(
-        &mut self,
-        target_frame: u64,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if target_frame < self.info_lead_frames {
-            self.info_lead_pending = 0;
-            match self.seek_and_collect(self.base_ts, self.base_ts, target_frame)? {
-                SeekOutcome::Landed => {
-                    self.info_lead_pending = self.info_lead_frames - target_frame;
-                    return Ok(());
-                }
-                SeekOutcome::Overshoot => {
-                    return Err("MP3 rewind overshot the first decoded frame".into());
-                }
+    pub(crate) fn seek_frame(&mut self, target_frame: u64) -> Mp3Result<()> {
+        if target_frame <= self.timeline.info_frames
+            && self.cursor_frames <= self.timeline.info_frames
+        {
+            // The source is still at the first audio sample.
+            self.cursor_frames = target_frame;
+            return Ok(());
+        }
+        if matches!(self.source, Source::Streaming(_))
+            && target_frame > self.cursor_frames
+            && target_frame - self.cursor_frames <= 2 * self.timeline.header.samples() as u64
+            && target_frame < self.timeline.frames_total
+        {
+            // Small forward seeks can reuse the current DSP history.
+            let mut packet = Vec::new();
+            while self.cursor_frames < target_frame && self.read_dec_packet_into(&mut packet)? {}
+            if self.cursor_frames > target_frame {
+                let channels = self.timeline.header.channels();
+                let keep = (self.cursor_frames - target_frame) as usize * channels;
+                let drop = packet.len() - keep;
+                crate::resample::drop_front_samples(&mut packet, drop);
+                self.pending = Some(packet);
             }
-        }
-
-        self.info_lead_pending = 0;
-        let decoded_target = target_frame - self.info_lead_frames;
-        let target_ts = self.base_ts.saturating_add(Duration::new(decoded_target));
-
-        // Try progressively larger prerolls; a larger window guarantees we land
-        // before the target so the post-seek audio reproduces a linear decode.
-        for preroll in [SEEK_PREROLL_FRAMES, SEEK_PREROLL_FRAMES * 4] {
-            let seek_ts = target_ts
-                .saturating_sub(Duration::new(preroll))
-                .max(self.base_ts);
-            match self.seek_and_collect(seek_ts, target_ts, target_frame)? {
-                SeekOutcome::Landed => return Ok(()),
-                SeekOutcome::Overshoot => continue,
+        } else if target_frame != self.cursor_frames {
+            // The virtual Info frame belongs to the output timeline only. Never
+            // feed it to the Layer III reservoir or DSP when decoding or seeking.
+            let audio_frame = target_frame.saturating_sub(self.timeline.info_frames);
+            let raw_target = self.timeline.raw_start.saturating_add(audio_frame);
+            let clamp = target_frame <= self.timeline.frames_total;
+            if !clamp && raw_target > self.timeline.raw_end {
+                return Err("MP3 seek exceeds sample count".into());
             }
+            let wanted = raw_target.min(self.timeline.raw_end);
+            if let Source::Seekable(decoder) = &mut self.source {
+                decoder.seek_sample(wanted, clamp)?;
+            } else {
+                let mut input = BufReader::with_capacity(128 * 1024, File::open(&self.path)?);
+                input.seek(SeekFrom::Start(self.timeline.audio_offset))?;
+                let mut decoder = RawSeekDecoder::with_options(input, stream_options())?;
+                decoder.seek_sample(wanted, clamp)?;
+                self.source = Source::Seekable(Box::new(decoder));
+            }
+            self.pending = None;
         }
-
-        // Final fallback: decode from the first retained audio frame.
-        match self.seek_and_collect(self.base_ts, target_ts, target_frame)? {
-            SeekOutcome::Landed => Ok(()),
-            SeekOutcome::Overshoot => Err("MP3 seek overshot after decoding from the start".into()),
-        }
+        self.cursor_frames = target_frame;
+        Ok(())
     }
 
     #[inline(always)]
     pub(crate) const fn current_frame(&self) -> u64 {
         self.cursor_frames
     }
+}
 
-    fn seek_and_collect(
-        &mut self,
-        seek_ts: Timestamp,
-        target_ts: Timestamp,
-        target_frame: u64,
-    ) -> Result<SeekOutcome, Box<dyn std::error::Error + Send + Sync>> {
-        self.format
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Timestamp {
-                    ts: seek_ts,
-                    track_id: self.track_id,
-                },
-            )
-            .map_err(|e| format!("MP3 seek error: {e}"))?;
-        self.decoder.reset();
-        let mut scratch = crate::resample::take_cleared_i16(&mut self.pending);
-        loop {
-            let ts = match self.next_audio_packet(&mut scratch)? {
-                Some(ts) => ts,
-                None => {
-                    // Target is at or past the end of the stream; clamp.
-                    self.cursor_frames = target_frame;
-                    self.pending = None;
-                    return Ok(SeekOutcome::Landed);
-                }
-            };
-            let frames = (scratch.len() / self.channels) as u64;
-            if ts.saturating_add(Duration::new(frames)) <= target_ts {
-                continue; // Entirely before the target.
-            }
-            if ts > target_ts {
-                // Seek landed after the target; caller retries with more preroll.
-                return Ok(SeekOutcome::Overshoot);
-            }
-            let skip = target_ts.duration_from(ts).map_or(0, Duration::get) as usize;
-            let drop_samples = skip * self.channels;
-            crate::resample::drop_front_samples(&mut scratch, drop_samples);
-            self.pending = Some(scratch);
-            self.cursor_frames = target_frame;
-            return Ok(SeekOutcome::Landed);
-        }
-    }
-
-    // Reads, decodes and interleaves the next non-empty audio packet for our
-    // track into `out`, returning its absolute timestamp. Returns `None` at end
-    // of stream. All field accesses are direct (no `&mut self` helper call while
-    // the decoded buffer borrows `self.decoder`) to satisfy the borrow checker.
-    fn next_audio_packet(
-        &mut self,
-        out: &mut Vec<i16>,
-    ) -> Result<Option<Timestamp>, Box<dyn std::error::Error + Send + Sync>> {
-        loop {
-            let packet = match self.format.next_packet() {
-                Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(None),
-                Err(SymphoniaError::IoError(e))
-                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
-                    return Ok(None);
-                }
-                // This reader handles one logical stream; a reset marks its end.
-                Err(SymphoniaError::ResetRequired) => return Ok(None),
-                Err(e) => return Err(format!("MP3 read error: {e}").into()),
-            };
-            if packet.track_id != self.track_id {
-                continue;
-            }
-            // The decoder removes trim_start samples only in gapless mode.
-            // Seeks must use the timestamp of the first sample actually emitted.
-            let ts = if self.gapless {
-                packet.pts.saturating_add(packet.trim_start)
-            } else {
-                packet.pts
-            };
-            let audio = match self.decoder.decode(&packet) {
-                Ok(audio) => audio,
-                // Recoverable per symphonia's contract: skip and continue.
-                Err(SymphoniaError::DecodeError(_)) => continue,
-                Err(e) => return Err(format!("MP3 decode error: {e}").into()),
-            };
-            let frames = audio.frames() as u64;
-            if frames == 0 {
-                // Empty / priming packet - produces no output frames.
-                continue;
-            }
-            audio.copy_to_vec_interleaved::<i16>(out);
-            return Ok(Some(ts));
-        }
-    }
+#[inline]
+fn pcm_to_i16(sample: f32) -> i16 {
+    (sample * 32_768.0) as i16
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{file_length_seconds, info_frames_in_prefix, open_file};
+    use super::{file_length_seconds, open_file, probe};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -557,6 +378,41 @@ mod tests {
     const MPEG_FRAME_BYTES: usize = 417;
     const MPEG_FRAME_SAMPLES: u64 = 1_152;
     const AUDIO_FRAMES: u32 = 8;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn stereo_packet_pcm_preserves_scalar_truncation_and_saturation() {
+        let left = [
+            f32::NEG_INFINITY,
+            -1.25,
+            -1.75 / 32_768.0,
+            2.75 / 32_768.0,
+            0.75,
+        ];
+        let right = [
+            f32::INFINITY,
+            f32::NAN,
+            -2.75 / 32_768.0,
+            1.75 / 32_768.0,
+            -0.75,
+        ];
+        let mut actual = [0; 10];
+        crate::pcm::write_stereo_pcm16(
+            &left,
+            &right,
+            &mut actual,
+            crate::pcm::StereoRounding::Truncate,
+            super::pcm_to_i16,
+        );
+        for (pair, (&left, &right)) in actual
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(left.iter().zip(&right))
+        {
+            assert_eq!(*pair, [super::pcm_to_i16(left), super::pcm_to_i16(right)]);
+        }
+    }
 
     struct TempMp3(PathBuf);
 
@@ -628,10 +484,12 @@ mod tests {
 
     #[test]
     fn info_header_restores_one_frame_but_xing_does_not() {
-        let info = tagged_mp3(b"Info", false);
-        let xing = tagged_mp3(b"Xing", false);
-        assert_eq!(info_frames_in_prefix(&info), MPEG_FRAME_SAMPLES);
-        assert_eq!(info_frames_in_prefix(&xing), 0);
+        let info = TempMp3::new(&tagged_mp3(b"Info", false));
+        let xing = TempMp3::new(&tagged_mp3(b"Xing", false));
+        let (_, info) = probe(info.path(), UNTRIMMED_INFO).expect("probe Info");
+        let (_, xing) = probe(xing.path(), UNTRIMMED_INFO).expect("probe Xing");
+        assert_eq!(info.info_frames, MPEG_FRAME_SAMPLES);
+        assert_eq!(xing.info_frames, 0);
     }
 
     #[test]
@@ -660,6 +518,30 @@ mod tests {
         assert_eq!(
             MPEG_FRAME_SAMPLES + remaining_frames(&mut opened.reader, opened.channels),
             expected
+        );
+    }
+
+    #[test]
+    fn untrimmed_playback_and_seeks_extend_past_an_underreported_info_count() {
+        let mut bytes = tagged_mp3(b"Info", false);
+        bytes[44..48].copy_from_slice(&1u32.to_be_bytes());
+        let fixture = TempMp3::new(&bytes);
+        let mut opened = open_file(fixture.path(), UNTRIMMED_INFO).expect("open MP3");
+        let actual = (u64::from(AUDIO_FRAMES) + 1) * MPEG_FRAME_SAMPLES;
+        let target = 3 * MPEG_FRAME_SAMPLES + 11;
+        assert_eq!(opened.frames_total_hint, Some(2 * MPEG_FRAME_SAMPLES));
+        assert_eq!(
+            remaining_frames(&mut opened.reader, opened.channels),
+            actual
+        );
+        opened
+            .reader
+            .seek_frame(target)
+            .expect("seek past the hint");
+        assert_eq!(opened.reader.current_frame(), target);
+        assert_eq!(
+            remaining_frames(&mut opened.reader, opened.channels),
+            actual - target
         );
     }
 
@@ -722,31 +604,31 @@ mod tests {
     }
 
     #[test]
-    fn untrimmed_pcm_duration_and_seeks_match_original_decoder() {
-        // Captured from the original decoder before introducing options.
+    fn untrimmed_pcm_and_seeks_match_itgmania() {
+        // Pinned libmad FPM_64BIT PCM with ITGmania's Info/Xing timeline.
         let info_hashes = [
-            15560969893992054619,
-            14983663084225290539,
-            2877442967195712795,
-            5854043011290087115,
-            10585874522369775451,
-            7922433964078692820,
-            15622118114292247424,
-            6677188889937414518,
-            3890426504494482371,
-            2210928693814431973,
+            14548136162421029862,
+            16892632616734940662,
+            11282553775495946918,
+            5427064756142068758,
+            9573040790798750694,
+            3059263640682013245,
+            14463162794953754707,
+            6229941370723692103,
+            10210996987700793394,
+            5120040219059192920,
         ];
         let audio_hashes = [
-            10585874522369775451,
-            724827192895732011,
-            8524194524827948315,
-            7085875132947688989,
-            7940950622967182410,
-            1314969034773985117,
-            5865137172014919503,
-            7660452509041732399,
-            7415682538886177335,
-            16757446904589955706,
+            9573040790798750694,
+            2633796725405382134,
+            16929305333128182438,
+            16034741857406200548,
+            4825269850521608939,
+            15695073526203456226,
+            4619935780874106230,
+            7778442597443398838,
+            11804785131467726669,
+            11709003199114353987,
         ];
         let info = include_bytes!("../tests/fixtures/timeline.mp3");
         let mut xing = info.to_vec();
@@ -773,7 +655,19 @@ mod tests {
             );
             let linear = decoded_samples(&mut opened.reader);
             assert_eq!(linear.len() as u64, frames * 2);
+            let silence_frames = frames - 107_136;
             assert_eq!(pcm_hash(&linear), hashes[0]);
+            assert!(
+                linear[..silence_frames as usize * 2]
+                    .iter()
+                    .all(|&sample| sample == 0)
+            );
+            let mut fresh =
+                crate::open_file(fixture.path(), UNTRIMMED_INFO).expect("reopen fixture");
+            let early_seek = silence_frames + 1;
+            fresh.reader.seek_frame(early_seek).expect("early seek");
+            assert_eq!(fresh.reader.current_frame(), early_seek);
+            assert!(decoded_samples(&mut fresh.reader) == linear[early_seek as usize * 2..]);
             for (target, expected_hash) in
                 [0, 1, 100, 1151, 1152, 2000, 16383, 40000, 80000, 100000]
                     .into_iter()
@@ -783,7 +677,12 @@ mod tests {
                 assert_eq!(opened.reader.current_frame(), target);
                 let samples = decoded_samples(&mut opened.reader);
                 assert_eq!(samples.len() as u64, (frames - target) * 2);
+                let start = target as usize * 2;
                 assert_eq!(pcm_hash(&samples), expected_hash, "target {target}");
+                assert!(
+                    samples == linear[start..],
+                    "native seek mismatch at {target}"
+                );
                 assert_eq!(opened.reader.current_frame(), frames);
             }
         }

@@ -1,9 +1,8 @@
 # deadlib-audio-decode-flac
 
-Independent pure-Rust FLAC implementation under development, based on
-[RFC 9639](https://www.rfc-editor.org/rfc/rfc9639.html). Registered in the Cargo
-workspace only; it is not used by DeadSync playback. No production codec
-dependencies; the only production dependency is the sibling Ogg container crate.
+Pure-Rust FLAC implementation based on [RFC 9639](https://www.rfc-editor.org/rfc/rfc9639.html).
+DeadSync playback uses this crate for FLAC files. Its only production
+dependency is the sibling Ogg container crate.
 
 Current APIs:
 

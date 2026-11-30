@@ -37,11 +37,22 @@ refer to that accessed document, not a complete 1998 published copy.
 
 ## Numeric tables, algorithms and independent references
 
-`tests/data/{huffman,bands,dsp}.json` pin the factual numeric sources and hashes.
-The implementation was written from syntax, numeric data and mathematical
-algorithms; public decoder APIs supply independent outputs. The Rust package
-has no production codec dependency. Symphonia is a pinned development reference;
-the C wrappers call libmad/mpg123 without translating their implementations.
+`tests/data/{huffman,bands,dsp}.json` pin the numeric sources and hashes for
+the independent floating-point decoder. The C test wrappers call libmad and
+mpg123, and Symphonia remains a development reference.
+
+Deadsync uses the Itgmania PCM profile for playback. Its fixed-point arithmetic
+and coefficients are adapted from `layer3.c`, `synth.c`, and `D.dat` in
+ITGmania's libmad at commit `a79aa5bc2956c6afcf741965bf8798740714a700`
+(Copyright 2000–2004 Underbit Technologies, Inc., GPL-2.0-or-later). The
+profile reproduces the x64 Release `FPM_64BIT` build's arithmetic and the
+MPEG-2.5 mixed-block band table. The Rust decoder has no production codec
+dependency.
+
+`src/requant.fpm-64bit.le` packs that revision's `extern/libmad/rq_table.dat`.
+Run `python scripts/generate_libmad_requant.py <path-to-rq_table.dat>` from the
+MP3 crate to regenerate it. The packed SHA-256 is
+`7429e18f59d5bcd6eec806946b76c6f4b76ee645b69199baa4c082f423f83ca3`.
 
 The 18 legacy bitstream/16-bit PCM pairs are hash-pinned in
 `tests/data/iso-vectors.json`; their mirror is not represented as an ISO-issued

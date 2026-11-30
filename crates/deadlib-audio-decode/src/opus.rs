@@ -1,7 +1,8 @@
+mod ogg;
+
+use deadlib_audio_decode_opus::{Error as OpusError, OpusDecoder, packet as opus_packet};
 use ogg::{Packet, PacketReader};
-use opusic_c::{Channels, Decoder as OpusDecoder, SampleRate};
 use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
 const OPUS_HEAD_MAGIC: &[u8; 8] = b"OpusHead";
@@ -20,11 +21,12 @@ pub(crate) struct OpenFile {
 }
 
 pub struct Reader {
-    reader: PacketReader<BufReader<File>>,
-    decoder: OpusDecoder,
+    reader: PacketReader,
+    decoder: Box<OpusDecoder>,
     stream_serial: u32,
     channels: usize,
     pre_skip_frames: usize,
+    encoded_packet: Vec<u8>,
     pending: Option<Vec<i16>>,
     skip_frames: usize,
     cursor_frames: u64,
@@ -49,15 +51,16 @@ pub(crate) fn path_is_opus(path: &Path) -> bool {
 
 pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Error + Send + Sync>> {
     let file = File::open(path)?;
-    let mut packet_reader = PacketReader::new(BufReader::new(file));
+    let mut packet_reader = PacketReader::new(file);
     let header = read_headers(&mut packet_reader)?;
-    let decoder = build_decoder(header)?;
+    let decoder = Box::new(build_decoder(header)?);
     let mut reader = Reader {
         reader: packet_reader,
         decoder,
         stream_serial: header.stream_serial,
         channels: header.channels,
         pre_skip_frames: header.pre_skip_frames,
+        encoded_packet: Vec::new(),
         pending: None,
         skip_frames: header.pre_skip_frames,
         cursor_frames: 0,
@@ -83,18 +86,26 @@ pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Err
 
 pub(crate) fn file_length_seconds(path: &Path) -> Result<f32, String> {
     let file = File::open(path).map_err(|e| format!("Cannot open Opus file: {e}"))?;
-    let mut reader = PacketReader::new(BufReader::new(file));
-    let header = read_headers(&mut reader)?;
+    read_duration(&mut PacketReader::new(file))
+}
+
+pub(crate) fn probe_file_length_seconds(file: File) -> Result<f32, File> {
+    let mut reader = PacketReader::new(file);
+    read_duration(&mut reader).map_err(|_| reader.into_file())
+}
+
+fn read_duration(reader: &mut PacketReader) -> Result<f32, String> {
+    let header = read_headers(reader)?;
     let mut last_granule = None;
     while let Some(packet) = reader
-        .read_packet()
+        .read_packet_info()
         .map_err(|e| format!("Opus packet read failed: {e}"))?
     {
-        if packet.stream_serial() != header.stream_serial {
+        if packet.serial != header.stream_serial {
             break;
         }
-        last_granule = Some(packet.absgp_page());
-        if packet.last_in_stream() {
+        last_granule = Some(packet.granule);
+        if packet.last_in_stream {
             break;
         }
     }
@@ -139,15 +150,12 @@ impl Reader {
         }
         let seek_frame = target_frame.saturating_sub(OPUS_SEEK_PREROLL_FRAMES);
         let seek_granule = seek_frame.saturating_add(self.pre_skip_frames as u64);
-        if !self
-            .reader
-            .seek_absgp(Some(self.stream_serial), seek_granule)?
-        {
+        if !self.reader.seek_granule(self.stream_serial, seek_granule)? {
             self.pending = None;
             self.ended = true;
             return Ok(());
         }
-        self.decoder.reset().map_err(opus_error)?;
+        self.decoder.reset_state().map_err(opus_error)?;
         self.pending = None;
         self.skip_frames = 0;
         self.ended = false;
@@ -165,7 +173,7 @@ impl Reader {
 
         let mut decoded = Vec::new();
         for packet in packets {
-            if !self.decode_packet_into(packet, &mut decoded)? {
+            if !self.decode_packet_into(&packet, &mut decoded)? {
                 continue;
             }
             if self.finish_seek_packet(&mut decoded, target_frame) {
@@ -190,12 +198,17 @@ impl Reader {
             return Ok(false);
         }
         loop {
-            let Some(packet) = self.reader.read_packet()? else {
+            let Some(packet) = self
+                .reader
+                .read_packet_reusing(std::mem::take(&mut self.encoded_packet))?
+            else {
                 self.ended = true;
                 out.clear();
                 return Ok(false);
             };
-            if self.decode_packet_into(packet, out)? {
+            let decoded = self.decode_packet_into(&packet, out);
+            self.encoded_packet = packet.data;
+            if decoded? {
                 return Ok(true);
             }
             if self.ended {
@@ -248,23 +261,22 @@ impl Reader {
             let Some(packet) = self.reader.read_packet()? else {
                 return Ok(None);
             };
-            if packet.stream_serial() != self.stream_serial {
+            if packet.serial != self.stream_serial {
                 return Err("chained Ogg Opus streams are unsupported".into());
             }
             if packet.data.is_empty() {
-                if packet.last_in_stream() {
+                if packet.last_in_stream {
                     self.ended = true;
                     return Ok(None);
                 }
                 continue;
             }
             total_frames = total_frames.saturating_add(
-                self.decoder
-                    .get_nb_samples(&packet.data)
+                opus_packet::samples(&packet.data, OPUS_DECODE_RATE_HZ as i32)
                     .map_err(opus_error)? as u64,
             );
-            let last_in_page = packet.last_in_page();
-            let page_granule = packet.absgp_page();
+            let last_in_page = packet.last_in_page;
+            let page_granule = packet.granule;
             packets.push(packet);
             if last_in_page {
                 return Ok(Some((packets, page_granule.saturating_sub(total_frames))));
@@ -274,34 +286,32 @@ impl Reader {
 
     fn decode_packet_into(
         &mut self,
-        packet: Packet,
+        packet: &Packet,
         out: &mut Vec<i16>,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        if packet.stream_serial() != self.stream_serial {
+        if packet.serial != self.stream_serial {
             return Err("chained Ogg Opus streams are unsupported".into());
         }
         if packet.data.is_empty() {
-            if packet.last_in_stream() {
+            if packet.last_in_stream {
                 self.ended = true;
             }
             out.clear();
             return Ok(false);
         }
-        let wanted_frames = self
-            .decoder
-            .get_nb_samples(&packet.data)
-            .map_err(opus_error)?;
+        let wanted_frames =
+            opus_packet::samples(&packet.data, OPUS_DECODE_RATE_HZ as i32).map_err(opus_error)?;
         let needed_samples = wanted_frames.saturating_mul(self.channels);
         resize_output(out, needed_samples);
         let decoded_before = self.decoded_frames;
         let decoded_frames = self
             .decoder
-            .decode_to_slice(&packet.data, signed_as_u16(out), false)
+            .decode_s16(&packet.data, wanted_frames, out)
             .map_err(opus_error)?;
         self.decoded_frames = self.decoded_frames.saturating_add(decoded_frames as u64);
         let mut valid_frames = decoded_frames;
-        if packet.last_in_stream() {
-            let allowed_frames = packet.absgp_page().saturating_sub(decoded_before) as usize;
+        if packet.last_in_stream {
+            let allowed_frames = packet.granule.saturating_sub(decoded_before) as usize;
             valid_frames = valid_frames.min(allowed_frames);
             self.ended = true;
         }
@@ -332,16 +342,7 @@ fn resize_output(out: &mut Vec<i16>, samples: usize) {
     }
 }
 
-#[inline(always)]
-const fn signed_as_u16(samples: &mut [i16]) -> &mut [u16] {
-    // SAFETY: `i16` and `u16` have identical size and alignment, every bit
-    // pattern is valid for both, and the returned slice keeps the input's
-    // length and exclusive lifetime. opusic-c immediately reinterprets its
-    // `u16` slice as signed PCM before passing it to libopus.
-    unsafe { std::slice::from_raw_parts_mut(samples.as_mut_ptr().cast(), samples.len()) }
-}
-
-fn read_headers(reader: &mut PacketReader<BufReader<File>>) -> Result<Header, String> {
+fn read_headers(reader: &mut PacketReader) -> Result<Header, String> {
     let head = reader
         .read_packet()
         .map_err(|e| format!("Opus header read failed: {e}"))?
@@ -357,32 +358,28 @@ fn read_headers(reader: &mut PacketReader<BufReader<File>>) -> Result<Header, St
 
 fn parse_head_packet(packet: &Packet) -> Result<Header, String> {
     Ok(Header {
-        stream_serial: packet.stream_serial(),
+        stream_serial: packet.serial,
         ..parse_head_data(&packet.data)?
     })
 }
 
 fn validate_tags_packet(packet: &Packet, stream_serial: u32) -> Result<(), String> {
-    if packet.stream_serial() != stream_serial {
+    if packet.serial != stream_serial {
         return Err("Opus tags packet switched logical streams".to_string());
     }
     validate_tags_data(&packet.data)
 }
 
 fn build_decoder(header: Header) -> Result<OpusDecoder, String> {
-    let channels = match header.channels {
-        1 => Channels::Mono,
-        2 => Channels::Stereo,
-        _ => unreachable!(),
-    };
-    let mut decoder = OpusDecoder::new(channels, SampleRate::Hz48000).map_err(opus_error)?;
-    decoder.set_gain(header.gain_q8_db).map_err(opus_error)?;
+    let mut decoder =
+        OpusDecoder::new(OPUS_DECODE_RATE_HZ as i32, header.channels).map_err(opus_error)?;
+    decoder.gain_q8 = header.gain_q8_db;
     Ok(decoder)
 }
 
 #[inline(always)]
-fn opus_error(err: opusic_c::ErrorCode) -> String {
-    format!("Opus decode failed: {}", err.message())
+fn opus_error(err: OpusError) -> String {
+    format!("Opus decode failed: {err}")
 }
 
 fn parse_head_data(data: &[u8]) -> Result<Header, String> {
@@ -420,19 +417,6 @@ fn validate_tags_data(data: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::signed_as_u16;
-
-    #[test]
-    fn signed_output_view_preserves_every_sample_bit() {
-        let mut signed = [i16::MIN, -1, 0, 1, i16::MAX];
-        let expected = signed.map(|sample| sample as u16);
-
-        assert_eq!(signed_as_u16(&mut signed), expected);
-
-        signed_as_u16(&mut signed).copy_from_slice(&[0, 1, 32_767, 32_768, 65_535]);
-        assert_eq!(signed, [0, 1, i16::MAX, i16::MIN, -1]);
-    }
-
     #[test]
     fn in_place_seek_tail_matches_allocated_tail() {
         let original = (0..257).map(|sample| sample as i16).collect::<Vec<_>>();

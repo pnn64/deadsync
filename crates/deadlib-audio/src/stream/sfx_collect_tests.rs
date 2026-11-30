@@ -1,4 +1,4 @@
-use super::collect_same_format_sfx;
+use super::{OutputFormat, collect_same_format_sfx, resample_sfx};
 use std::sync::Arc;
 
 type DecodeError = Box<dyn std::error::Error + Send + Sync>;
@@ -106,5 +106,39 @@ fn overflow_fallback_keeps_the_whole_triggering_packet_once() {
         let (actual, reads) = collect_packets(capacity, &packets, None);
         assert_eq!(&*actual.unwrap(), expected);
         assert_eq!(reads, 4);
+    }
+}
+
+#[test]
+fn resampling_has_identical_output_for_decoder_packets_and_bulk_chunks() {
+    let input: Vec<i16> = (0..19_998_usize)
+        .map(|index| index.wrapping_mul(25_173).wrapping_add(17) as i16)
+        .collect();
+    let channels = 2;
+    for (in_hz, out_hz) in [(44_100, 48_000), (48_000, 44_100)] {
+        let output = OutputFormat {
+            channels: 2,
+            sample_rate_hz: out_hz,
+        };
+        let resample = |packet_frames| {
+            let mut chunks = input.chunks(packet_frames * channels);
+            resample_sfx(
+                channels,
+                in_hz,
+                Some((input.len() / channels) as u64),
+                output,
+                |packet| {
+                    let Some(chunk) = chunks.next() else {
+                        return Ok(false);
+                    };
+                    packet.clear();
+                    packet.extend_from_slice(chunk);
+                    Ok(true)
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(resample(4096), resample(576));
+        assert_eq!(resample(4096), resample(1024));
     }
 }

@@ -123,23 +123,15 @@ fn captured_eos_and_broadcast_seeks_match_reference_positions_counts_and_pcm() {
     for (label, bytes, requests, response) in [
         (
             "eos-115",
-            include_bytes!("fixtures/seeking/eos-115-input.ogg")
-                .as_slice(),
-            include_bytes!("fixtures/seeking/eos-115-requests.bin")
-                .as_slice(),
-            include_bytes!("fixtures/seeking/eos-115-file.out")
-                .as_slice(),
+            include_bytes!("fixtures/seeking/eos-115-input.ogg").as_slice(),
+            include_bytes!("fixtures/seeking/eos-115-requests.bin").as_slice(),
+            include_bytes!("fixtures/seeking/eos-115-file.out").as_slice(),
         ),
         (
             "origin-900",
-            include_bytes!("fixtures/seeking/origin-900-input.ogg")
-                .as_slice(),
-            include_bytes!(
-                "fixtures/seeking/origin-900-requests.bin"
-            )
-            .as_slice(),
-            include_bytes!("fixtures/seeking/origin-900-file.out")
-                .as_slice(),
+            include_bytes!("fixtures/seeking/origin-900-input.ogg").as_slice(),
+            include_bytes!("fixtures/seeking/origin-900-requests.bin").as_slice(),
+            include_bytes!("fixtures/seeking/origin-900-file.out").as_slice(),
         ),
         (
             "truncated-first-long",
@@ -492,15 +484,43 @@ fn reference_seek_budgets_invalid_arguments_and_io_recovery() {
     let id = reader.selected().info.id;
     let frames = reader.selected().end.frames;
     let bytes = reader.decoder_storage_bytes();
+    // Optional Huffman lookup tables can shrink under a tighter budget.
+    let limit = bytes - 1;
+    let mut compact = OggSeekReader::with_options(
+        Cursor::new(BYTES),
+        SeekOptions {
+            max_stream_memory: limit,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert!(compact.decoder_storage_bytes() <= limit);
+    fn first_pcm<R: Read + Seek>(reader: &mut OggSeekReader<R>) -> Vec<u32> {
+        let mut samples = Vec::new();
+        while samples.is_empty()
+            && reader
+                .read_next(|event| {
+                    if let OggEvent::Pcm(data) = event {
+                        for plane in data.pcm.planes() {
+                            samples.extend(plane.iter().map(|value| value.to_bits()));
+                        }
+                    }
+                })
+                .unwrap()
+        {}
+        assert!(!samples.is_empty());
+        samples
+    }
+    assert_eq!(first_pcm(&mut compact), first_pcm(&mut reader));
     assert!(matches!(
         OggSeekReader::with_options(
             Cursor::new(BYTES),
             SeekOptions {
-                max_stream_memory: bytes - 1,
+                max_stream_memory: 1,
                 ..options()
             }
         ),
-        Err(Error::LimitExceeded("selected stream memory"))
+        Err(Error::LimitExceeded(_))
     ));
     assert!(matches!(
         OggSeekReader::with_options(

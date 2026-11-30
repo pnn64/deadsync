@@ -1,5 +1,6 @@
 mod support;
 use deadlib_audio_decode_mp3::*;
+use std::cell::Cell;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use support::{frame, info, protect};
 
@@ -96,6 +97,122 @@ fn indexed_seeks_match_linear_raw_pcm_with_exact_positions() {
             assert_eq!(reader.position(), before);
         }
     }
+}
+
+#[test]
+fn progressive_seeks_scan_a_prefix_and_extend_across_buffer_boundaries() {
+    struct ShortReads<'a> {
+        source: Cursor<&'a [u8]>,
+        bytes_read: &'a Cell<usize>,
+    }
+
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
+            let size = destination.len().min(253);
+            let count = self.source.read(&mut destination[..size])?;
+            self.bytes_read.set(self.bytes_read.get() + count);
+            Ok(count)
+        }
+    }
+
+    impl Seek for ShortReads<'_> {
+        fn seek(&mut self, request: SeekFrom) -> io::Result<u64> {
+            self.source.seek(request)
+        }
+    }
+
+    let options = StreamOptions {
+        recovery: Recovery::Conceal,
+        truncated: TruncatedPolicy::Discard,
+        ..StreamOptions::default()
+    };
+    let mut bytes = vec![0xff; 17];
+    for packet in 0..224 {
+        if packet == 79 {
+            bytes.extend_from_slice(b"junk before next frame");
+        }
+        bytes.extend(frame(3, 0, 2, 196 + (packet % 8) as u8, packet % 2 == 0, 0));
+    }
+    let mut input = Cursor::new(bytes.as_slice());
+    input.set_position(17);
+    let mut full = IndexedDecoder::with_options(
+        input.clone(),
+        FileOptions {
+            stream: options,
+            samples: SampleMode::Raw,
+        },
+    )
+    .unwrap();
+    let bytes_read = Cell::new(0);
+    let mut progressive = RawSeekDecoder::with_options(
+        ShortReads {
+            source: input,
+            bytes_read: &bytes_read,
+        },
+        options,
+    )
+    .unwrap();
+
+    for (target, packets) in [(17 * 1152 + 29, 113), (4, 4), (184 * 1152 + 7, 46), (0, 8)] {
+        progressive.seek_sample(target, false).unwrap();
+        full.seek_sample(target).unwrap();
+        if target == 17 * 1152 + 29 {
+            assert!(
+                bytes_read.get() < bytes.len() / 2,
+                "cold seek should only scan a prefix"
+            );
+        }
+        for _ in 0..packets {
+            let (expected, actual) = match (
+                full.next_frame().unwrap(),
+                progressive.next_frame().unwrap(),
+            ) {
+                (Some(expected), Some(actual)) => (expected, actual),
+                (None, None) => break,
+                _ => panic!("physical EOF differs"),
+            };
+            assert_eq!(actual.raw_position, expected.raw_position);
+            assert_eq!(actual.byte_offset, expected.byte_offset);
+            assert_eq!(actual.frame_index, expected.frame_index);
+            assert_eq!(actual.status, expected.status);
+            assert!(actual.pcm.planes().eq(expected.pcm.planes()));
+        }
+    }
+    assert!(progressive.seek_sample(full.samples() + 1, false).is_err());
+    assert_eq!(
+        progressive.next_frame().unwrap().unwrap().raw_position,
+        full.position()
+    );
+    progressive.seek_sample(full.samples() + 1, true).unwrap();
+    assert!(progressive.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn progressive_index_keeps_a_failed_extension_from_skipping_input() {
+    let mut bytes = Vec::new();
+    for _ in 0..70 {
+        bytes.extend(frame(3, 0, 2, 196, false, 0));
+    }
+    let mut options = StreamOptions::default();
+    options.decode.limits.index_frames = 45;
+    let mut reader = RawSeekDecoder::with_options(Cursor::new(bytes), options).unwrap();
+    reader.seek_sample(11, false).unwrap();
+    for frame in 0..45 {
+        let out = reader.next_frame().unwrap().unwrap();
+        assert_eq!(out.raw_position, if frame == 0 { 11 } else { frame * 1152 });
+    }
+    assert_eq!(
+        reader.next_frame().map(|_| ()),
+        Err(Error::LimitExceeded("MP3 frame index"))
+    );
+    let error = Err(Error::LimitExceeded("MP3 frame index"));
+    assert_eq!(reader.seek_sample(68 * 1152, false), error);
+    assert_eq!(reader.seek_sample(68 * 1152, false), error);
+    reader.seek_sample(2 * 1152 + 5, false).unwrap();
+    assert_eq!(
+        reader.next_frame().unwrap().unwrap().raw_position,
+        2 * 1152 + 5
+    );
 }
 
 #[test]

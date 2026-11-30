@@ -1,8 +1,8 @@
 //! Vorbis I Appendix A mapping on the independent Ogg container.
 use crate::{
     CodebookBehavior, Comments, DecodeOptions, EosBehavior, Error, Floor0Behavior, Floor1Behavior,
-    Identification, Limits, Metadata, PacketDecoder, ParseOptions, PcmBlock, Residue2Layout,
-    ResidueBehavior, Setup, reserve,
+    Identification, ImdctBehavior, Limits, Metadata, PacketDecoder, ParseOptions, PcmBlock,
+    Residue2Layout, ResidueBehavior, Setup, reserve,
 };
 use deadlib_audio_decode_ogg::{
     self as container, Demuxer, Packet, Page, PageDecoder, PageHeader, PageReader,
@@ -20,11 +20,14 @@ pub struct OggOptions {
     pub container_limits: container::Limits,
     /// Explicit legacy exception for granule zero on unfinished pages.
     pub allow_zero_span_granules: bool,
+    /// Retain completed audio packets with an unknown page granule.
+    pub allow_missing_completed_granules: bool,
     pub eos_behavior: EosBehavior,
     /// Explicit reference behavior for unaligned type-two residue ranges.
     pub residue2_layout: Residue2Layout,
     pub floor0_behavior: Floor0Behavior,
     pub floor1_behavior: Floor1Behavior,
+    pub imdct_behavior: ImdctBehavior,
     /// Retain custom-float interpretation through setup parsing and resets.
     pub codebook_behavior: CodebookBehavior,
     pub residue_behavior: ResidueBehavior,
@@ -43,10 +46,12 @@ impl Default for OggOptions {
             limits: Limits::default(),
             container_limits: container::Limits::default(),
             allow_zero_span_granules: false,
+            allow_missing_completed_granules: false,
             eos_behavior: EosBehavior::Vorbis,
             residue2_layout: Residue2Layout::Interleaved,
             floor0_behavior: Floor0Behavior::Vorbis,
             floor1_behavior: Floor1Behavior::Vorbis,
+            imdct_behavior: ImdctBehavior::Vorbis,
             codebook_behavior: CodebookBehavior::Vorbis,
             residue_behavior: ResidueBehavior::Vorbis,
             allow_empty_codebooks: false,
@@ -251,7 +256,7 @@ impl Timing {
         let skip = (-start).clamp(0, frames as i128) as usize;
         let keep = if self.eos_behavior == EosBehavior::Libvorbis {
             frames - padding
-        } else if page.is_eos() {
+        } else if page.is_eos() && page.granule_position != UNKNOWN_GRANULE_POSITION {
             (granule(page.granule_position)? as i128 - start).clamp(0, frames as i128) as usize
         } else {
             frames
@@ -280,9 +285,22 @@ impl Timing {
         self.last_granule = Some(granule(page.granule_position)?);
         Ok(())
     }
-    // Container validation rejects unknown granules on completed packets, so
-    // an unknown EOS reaching this point is an empty page. It introduces no
-    // samples or padding. Native timing inherits the last completed landmark;
+    // Legacy EOS pages containing packets have no signaled padding. Infer
+    // their endpoint from the overlap frames already accounted for on the page.
+    pub(crate) fn completed_page_header(
+        &self,
+        mut page: PageHeader,
+        completed: usize,
+    ) -> Result<PageHeader, Error> {
+        if page.is_eos() && page.granule_position == UNKNOWN_GRANULE_POSITION && completed != 0 {
+            page.granule_position = u64::try_from(self.origin.unwrap_or(0) + self.raw_end as i128)
+                .map_err(|_| Error::Invalid("inferred EOS granule out of range"))?;
+        }
+        Ok(page)
+    }
+
+    // An empty EOS introduces no samples or padding. Native timing inherits
+    // the last completed landmark;
     // vorbisfile's seekable duration scan instead clamps this sentinel to zero.
     pub(crate) fn resolve_eos_page(&self, mut page: PageHeader) -> PageHeader {
         if page.is_eos() && page.granule_position == container::UNKNOWN_GRANULE_POSITION {
@@ -395,6 +413,7 @@ impl OggDecoder {
                 container::ValidationOptions {
                     allow_zero_span_granules: options.allow_zero_span_granules,
                     allow_decreasing_eos_granule: options.eos_behavior == EosBehavior::Libvorbis,
+                    allow_missing_completed_granules: options.allow_missing_completed_granules,
                 },
             ),
             streams: Vec::new(),
@@ -475,6 +494,8 @@ impl OggDecoder {
             .position(|s| s.id.serial == header.serial)
             .ok_or(Error::Invalid("missing logical stream context"))?;
         let stream = &mut streams[index];
+        let completed = page.completed_packets();
+        let header = stream.timing.completed_page_header(header, completed)?;
         if stream.info.is_some() {
             if stream.phase != 3 {
                 if header.granule_position != 0
@@ -486,7 +507,9 @@ impl OggDecoder {
                 if header.granule_position != 0 {
                     return Err(Error::Invalid("setup page granule"));
                 }
-            } else if page.completed_packets() != 0 || header.is_eos() {
+            } else if (completed != 0 && header.granule_position != UNKNOWN_GRANULE_POSITION)
+                || header.is_eos()
+            {
                 stream.timing.check_page(header)?;
             }
         }
@@ -600,6 +623,7 @@ impl OggDecoder {
                         residue2_layout: options.residue2_layout,
                         floor0_behavior: options.floor0_behavior,
                         floor1_behavior: options.floor1_behavior,
+                        imdct_behavior: options.imdct_behavior,
                         allow_nonfinite: options.allow_nonfinite,
                     },
                 )?;

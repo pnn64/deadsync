@@ -633,17 +633,30 @@ impl<R: Read + Seek> SeekReader<R> {
     /// SEEKTABLE targets are discarded and a validated earlier frame is used.
     /// A successful explicit seek recovers the reader after a previous error.
     pub fn seek(&mut self, sample: u64) -> Result<(), Error> {
+        self.seek_to(sample, false)
+    }
+
+    /// Accelerate seeks in files with a known sample count and sparse or absent
+    /// SEEKTABLE entries. Estimate a byte position, validate a complete frame
+    /// there, then scan through the target as with a normal indexed seek.
+    /// If the total is unknown, reaching EOF before the target leaves the
+    /// reader at EOF.
+    pub fn seek_with_byte_estimate(&mut self, sample: u64) -> Result<(), Error> {
+        self.seek_to(sample, true)
+    }
+
+    fn seek_to(&mut self, sample: u64, estimate: bool) -> Result<(), Error> {
         if self.stream_info().total_samples != 0 && sample > self.stream_info().total_samples {
             return Err(Error::Invalid("seek beyond end"));
         }
         self.failed = true;
-        let result = self.seek_inner(sample);
+        let result = self.seek_inner(sample, estimate);
         if result.is_ok() {
             self.failed = false;
         }
         result
     }
-    fn seek_inner(&mut self, sample: u64) -> Result<(), Error> {
+    fn seek_inner(&mut self, sample: u64, estimate: bool) -> Result<(), Error> {
         let beginning = FileLandmark {
             offset: self.reader.metadata.len() as u64,
             sample: 0,
@@ -708,7 +721,7 @@ impl<R: Read + Seek> SeekReader<R> {
                         self.pending = Some((header, start, (sample - start) as usize));
                         return Ok(());
                     }
-                    return self.scan_to(sample);
+                    return self.scan_to(sample, estimate);
                 }
                 Err(error @ (Error::Io(_) | Error::Allocation | Error::LimitExceeded(_))) => {
                     return Err(error);
@@ -719,17 +732,98 @@ impl<R: Read + Seek> SeekReader<R> {
                 }
             }
         }
+        let landmark = if estimate {
+            self.estimate_landmark(landmark, sample)?
+        } else {
+            landmark
+        };
         self.restore(landmark, true)?;
-        self.scan_to(sample)
+        self.scan_to(sample, estimate)
     }
-    fn scan_to(&mut self, sample: u64) -> Result<(), Error> {
+
+    fn estimate_landmark(
+        &mut self,
+        mut lower: FileLandmark,
+        target: u64,
+    ) -> Result<FileLandmark, Error> {
+        let info = self.stream_info();
+        let nearby = u64::from(info.max_block_size) * 4;
+        if info.total_samples == 0 || target - lower.sample <= nearby {
+            return Ok(lower);
+        }
+        let basis = self
+            .basis
+            .expect("seek validates the first frame before estimating");
+        let variable = basis.variable_block_size || self.reader.sequence.legacy_variable;
+        let mut upper_offset = self
+            .reader
+            .source
+            .seek(SeekFrom::End(0))?
+            .saturating_sub(self.origin);
+        let mut upper_sample = info.total_samples;
+        let mut probe = Vec::new();
+        let goal = target.saturating_sub(u64::from(info.max_block_size));
+        for _ in 0..8 {
+            if upper_offset <= lower.offset + 1
+                || goal <= lower.sample
+                || target - lower.sample <= nearby
+            {
+                break;
+            }
+            let span = upper_offset - lower.offset;
+            let fraction = (goal - lower.sample) as u128 * u128::from(span)
+                / u128::from(upper_sample - lower.sample);
+            let guess = lower.offset + (fraction as u64).clamp(1, span - 1);
+            self.reader
+                .source
+                .seek(SeekFrom::Start(self.origin + guess))?;
+            probe.clear();
+            (&mut self.reader.source)
+                .take((upper_offset - guess).min(64 * 1024))
+                .read_to_end(&mut probe)?;
+            let Ok((skip, frame)) = self.reader.decoder.find_frame(&probe) else {
+                break;
+            };
+            let header = frame.header;
+            let sample = if variable {
+                header.number
+            } else {
+                header.number * basis.block_size as u64
+            };
+            if header.variable_block_size != basis.variable_block_size
+                || header.channels != info.channels
+                || header.sample_rate != info.sample_rate
+                || header.block_size > usize::from(info.max_block_size)
+                || sample <= lower.sample
+                || sample >= upper_sample
+                || sample + header.block_size as u64 > info.total_samples
+            {
+                break;
+            }
+            let offset = guess + skip as u64;
+            if sample <= target {
+                lower = FileLandmark {
+                    offset,
+                    sample,
+                    number: header.number,
+                };
+            } else {
+                upper_offset = offset;
+                upper_sample = sample;
+            }
+        }
+        Ok(lower)
+    }
+    fn scan_to(&mut self, sample: u64, clamp_unknown_end: bool) -> Result<(), Error> {
         while let Some((header, start)) = self.next_frame()? {
             if sample < self.reader.position() {
                 self.pending = Some((header, start, (sample - start) as usize));
                 return Ok(());
             }
         }
-        if self.reader.position() != sample {
+        if self.reader.position() != sample
+            && !(clamp_unknown_end && self.stream_info().total_samples == 0)
+        {
             return Err(Error::Invalid("seek beyond end"));
         }
         Ok(())

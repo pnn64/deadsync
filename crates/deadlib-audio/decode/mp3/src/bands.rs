@@ -27,6 +27,7 @@ pub struct Bands {
     short: &'static [u16; 14],
     long_mixed: usize,
     mixed_lines: usize,
+    mixed_short_start: usize,
 }
 impl Bands {
     pub fn for_rate(rate: u32) -> Result<Self, Error> {
@@ -46,7 +47,28 @@ impl Bands {
             short: &SHORT[s],
             long_mixed: if rate >= 32000 { 8 } else { 6 },
             mixed_lines: if rate == 8000 { 72 } else { 36 },
+            mixed_short_start: 3,
         })
+    }
+    pub(crate) fn itgmania_mixed(self) -> Self {
+        if self.mixed_lines == 72 {
+            // The pinned libmad uses its dedicated 8 kHz mixed-band table
+            // and switches from long to short processing at line 36.
+            const SHORT_MIXED: [u16; 14] =
+                [0, 12, 16, 24, 36, 52, 72, 96, 124, 160, 162, 164, 166, 192];
+            Self {
+                short: &SHORT_MIXED,
+                long_mixed: 3,
+                mixed_lines: 36,
+                mixed_short_start: 1,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+    pub(crate) fn mixed_short_start(self) -> usize {
+        self.mixed_short_start
     }
     pub fn long(self) -> &'static [u16; 23] {
         self.long

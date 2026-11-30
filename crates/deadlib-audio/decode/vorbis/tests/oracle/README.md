@@ -46,6 +46,9 @@ Zero-total files have no PCM seek target and produce no sample records. This
 mode verifies final counts, trimming and mixed-rate chains separately from raw
 synthesis. Symphonia's format-reader path checks timestamps, durations and PCM.
 
+`oggpcm16` calls `ov_read` and emits signed little-endian interleaved PCM
+without framing. This is the integer reference for Deadsync's Vorbis loader.
+
 `oggseek input.ogg requests.bin` opens libvorbisfile once, then performs repeated
 `ov_pcm_seek`/`ov_pcm_tell`/`ov_read_float` operations without reopening. Requests
 contain a little-endian u64 count followed by u64 global retained-frame positions

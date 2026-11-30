@@ -22,6 +22,7 @@ members = [
     "crates/deadlib-audio/decode/ogg",
     "crates/deadlib-audio/decode/flac",
     "crates/deadlib-audio/decode/mp3",
+    "crates/deadlib-audio/decode/opus",
     "crates/deadlib-audio/decode/vorbis",
     "crates/deadlib-audio/decode/wav",
     "crates/deadlib-audio-backend-pipewire",
@@ -207,6 +208,15 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.deadlib-audio-decode]
+opt-level = 3
+
+[profile.dev.package.deadlib-audio-decode-flac]
+opt-level = 3
+
+[profile.dev.package.deadlib-audio-decode-mp3]
+opt-level = 3
+
+[profile.dev.package.deadlib-audio-decode-vorbis]
 opt-level = 3
 
 [profile.dev.package.rubato]

@@ -50,20 +50,36 @@ impl<'a> BitReader<'a> {
         }
         Some((self.cache & ((1u64 << bits) - 1)) as u32)
     }
+    #[inline]
+    pub(crate) fn peek_prefix(&mut self, bits: u32, mask: u16) -> Option<u16> {
+        if self.exhausted {
+            return None;
+        }
+        if self.available < bits {
+            self.refill();
+        }
+        if self.available < bits {
+            return None;
+        }
+        Some(self.cache as u16 & mask)
+    }
     #[inline(never)]
     fn refill(&mut self) {
-        let count = (((64 - self.available) / 8) as usize).min(self.input.len() - self.offset);
-        if count == 8 {
-            self.cache =
-                u64::from_le_bytes(self.input[self.offset..self.offset + 8].try_into().unwrap());
-            self.available = 64;
+        let input = &self.input[self.offset..];
+        let room = (64 - self.available) / 8;
+        if let Some(bytes) = input.first_chunk::<8>() {
+            let word = u64::from_le_bytes(*bytes) & (u64::MAX >> (64 - room * 8));
+            self.cache |= word << self.available;
+            self.available += room * 8;
+            self.offset += room as usize;
         } else {
-            for &byte in &self.input[self.offset..self.offset + count] {
+            let count = (room as usize).min(input.len());
+            for &byte in &input[..count] {
                 self.cache |= (byte as u64) << self.available;
                 self.available += 8;
             }
+            self.offset += count;
         }
-        self.offset += count;
     }
     #[inline]
     pub fn read(&mut self, bits: u32) -> Result<u32, Error> {
@@ -87,6 +103,24 @@ impl<'a> BitReader<'a> {
         debug_assert!(bits <= 32 && bits <= self.available && !self.exhausted);
         self.cache >>= bits;
         self.available -= bits;
+    }
+
+    pub(crate) fn skip(&mut self, bits: usize) -> Result<(), Error> {
+        if self.exhausted || bits > self.remaining() {
+            self.exhausted = true;
+            return Err(Error::EndOfPacket);
+        }
+        if bits < self.available as usize {
+            self.cache >>= bits;
+            self.available -= bits as u32;
+        } else {
+            let uncached = bits - self.available as usize;
+            self.offset += uncached / 8;
+            self.cache = 0;
+            self.available = 0;
+            self.read((uncached % 8) as u32)?;
+        }
+        Ok(())
     }
     pub fn flag(&mut self) -> Result<bool, Error> {
         Ok(self.read(1)? != 0)
@@ -156,4 +190,28 @@ impl BitWriter {
 
 pub fn ilog(value: u32) -> u32 {
     32 - value.leading_zeros()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BitReader;
+
+    #[test]
+    fn skipping_lookup_bits_preserves_the_next_field() {
+        let bytes = std::array::from_fn::<_, 19, _>(|i| (i * 37 + 12) as u8);
+        for prefix in 0..16 {
+            for skipped in 0..=(bytes.len() * 8 - prefix) {
+                let mut actual = BitReader::new(&bytes);
+                actual.read(prefix as u32).unwrap();
+                let mut expected = actual.clone();
+                actual.skip(skipped).unwrap();
+                for _ in 0..skipped {
+                    expected.read(1).unwrap();
+                }
+                assert_eq!(actual.position(), expected.position());
+                assert_eq!(actual.remaining(), expected.remaining());
+                assert_eq!(actual.read(11), expected.read(11));
+            }
+        }
+    }
 }

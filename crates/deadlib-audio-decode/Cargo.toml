@@ -5,11 +5,15 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
-memchr = "2.8.3"
-ogg = "0.9.2"
-opusic-c = "1.6.1"
+deadlib-audio-decode-flac = { path = "../deadlib-audio/decode/flac" }
+deadlib-audio-decode-mp3 = { path = "../deadlib-audio/decode/mp3" }
+deadlib-audio-decode-ogg = { path = "../deadlib-audio/decode/ogg" }
+deadlib-audio-decode-opus = { path = "../deadlib-audio/decode/opus" }
+deadlib-audio-decode-vorbis = { path = "../deadlib-audio/decode/vorbis" }
 rubato = "5.1.0"
-symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis", "mp3", "flac"] }
+
+[dev-dependencies]
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "ogg", "vorbis"] }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

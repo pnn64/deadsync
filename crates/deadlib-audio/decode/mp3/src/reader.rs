@@ -127,6 +127,12 @@ impl<R: Read> PacketReader<R> {
     pub fn get_ref(&self) -> &R {
         &self.source
     }
+    pub(crate) fn source_mut(&mut self) -> &mut R {
+        &mut self.source
+    }
+    pub(crate) fn read_ahead_position(&self) -> Option<u64> {
+        self.position.checked_add(self.available().len() as u64)
+    }
     pub(crate) fn into_scanned(self) -> (R, Metadata) {
         (self.source, self.metadata)
     }
