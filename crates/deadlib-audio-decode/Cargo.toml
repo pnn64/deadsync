@@ -10,6 +10,7 @@ deadlib-audio-decode-mp3 = { path = "../deadlib-audio/decode/mp3" }
 deadlib-audio-decode-ogg = { path = "../deadlib-audio/decode/ogg" }
 deadlib-audio-decode-opus = { path = "../deadlib-audio/decode/opus" }
 deadlib-audio-decode-vorbis = { path = "../deadlib-audio/decode/vorbis" }
+deadlib-audio-decode-wav = { path = "../deadlib-audio/decode/wav" }
 rubato = "5.1.0"
 
 [dev-dependencies]
