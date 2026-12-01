@@ -86,6 +86,20 @@ impl Reader {
         }
     }
 
+    /// Seek before an audible target to retain up to `preroll` overlap frames.
+    /// Vorbis recovery validates the audible target as well as the earlier
+    /// starting position. Query `current_frame` after success for a forward clamp.
+    pub fn seek_frame_with_preroll(
+        &mut self,
+        target: u64,
+        preroll: u64,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match self {
+            Self::Ogg(reader) => reader.seek_frame_with_preroll(target, preroll),
+            _ => self.seek_frame(target.saturating_sub(preroll)),
+        }
+    }
+
     #[must_use]
     pub const fn current_frame(&self) -> u64 {
         match self {

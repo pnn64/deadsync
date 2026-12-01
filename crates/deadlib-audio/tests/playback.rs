@@ -37,6 +37,51 @@ impl Drop for Wav {
     }
 }
 
+struct Ogg(PathBuf);
+
+impl Ogg {
+    fn new(bytes: &[u8]) -> Self {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "deadsync-playback-ogg-{}-{stamp}.ogg",
+            std::process::id()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let fixture = Self(path);
+        file.write_all(bytes).unwrap();
+        fixture
+    }
+}
+
+impl Drop for Ogg {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn ogg_page_end(bytes: &[u8], start: usize) -> usize {
+    assert_eq!(&bytes[start..start + 4], b"OggS");
+    let table_end = start + 27 + usize::from(bytes[start + 26]);
+    table_end
+        + bytes[start + 27..table_end]
+            .iter()
+            .map(|&length| usize::from(length))
+            .sum::<usize>()
+}
+
+fn ogg_page_granule(bytes: &[u8], start: usize) -> u64 {
+    u64::from_le_bytes(bytes[start + 6..start + 14].try_into().unwrap())
+}
+
 fn decode(wav: &Wav, cut: Cut, rate: f32, hz: u32) -> (Vec<i16>, Vec<MusicMapSeg>) {
     let (mut output, timing) = render_worker(&wav.0, cut, rate, hz);
     let frames: i64 = timing.iter().map(|s| s.frames).sum();
@@ -173,7 +218,9 @@ fn stretched_worker_preserves_cuts_fades_channels_and_timing() {
 
     live_and_looped_playback();
     early_decode_error_releases_its_valid_prefix();
+    empty_replacement_discards_old_audio();
     damaged_ogg_seek_uses_the_recovered_frame_clock();
+    eos_only_cuts_finish_without_guessing_a_source_clock();
 }
 
 fn live_and_looped_playback() {
@@ -384,31 +431,143 @@ fn early_decode_error_releases_its_valid_prefix() {
     deadlib_audio_core::stop_music_track();
 }
 
+fn assert_empty_replacement(path: &Path, cut: Cut, hz: u32, looping: bool) {
+    use deadlib_audio_core::{MusicBlockTiming, bump_music_map_generation};
+
+    reset_music_stream_clock_state();
+    reset_music_target_gain();
+    activate_music_track();
+    let old_generation = music_map_generation();
+    let (mut stream, render) = music_transport(hz, 2);
+    let old = [12_000; deadlib_audio_core::ring::MUSIC_BLOCK_FRAMES * 2];
+    for frame in [0, deadlib_audio_core::ring::MUSIC_BLOCK_FRAMES] {
+        assert_eq!(
+            stream.writer.try_push(
+                &old,
+                MusicBlockTiming {
+                    generation: old_generation,
+                    music_start_sec: frame as f64 / f64::from(hz),
+                    music_sec_per_frame: 1.0 / f64::from(hz),
+                },
+            ),
+            old.len()
+        );
+    }
+    stream.writer.publish_generation_ready(old_generation);
+    let mut renderer = RenderState::new(render, Arc::new(MixControls::new()), 2);
+    let mut output = [0; 16 * 2];
+    renderer.render(
+        OutputBufferMut::I16(&mut output),
+        CallbackInfo {
+            anchor_nanos: 4_000_000_000,
+            clock: CallbackClockSource::Instant,
+        },
+        std::iter::empty(),
+    );
+    assert_eq!(output, [12_000; 16 * 2]);
+    let (tag, segment) = stream.played_map.pop().unwrap();
+    assert_eq!((tag, segment.frames), (old_generation, 16));
+    assert!(stream.played_map.pop().is_none());
+
+    // Match a replacement requested between device callbacks. The renderer has
+    // both active and queued old audio and never observes the brief stop/reset.
+    reset_music_stream_clock_state();
+    let generation = bump_music_map_generation();
+    activate_music_track();
+    let worker = spawn_music_decoder_thread(
+        path.to_owned(),
+        cut,
+        looping,
+        1.0,
+        false,
+        stream.writer,
+        MusicDecodeContext {
+            decode_options: Default::default(),
+            output: OutputFormat {
+                sample_rate_hz: hz,
+                channels: 2,
+            },
+            generation,
+        },
+    );
+    // The looping empty-WAV case must finish without waiting for a consumer or
+    // reopening indefinitely. EOS policy cases use a finite nonlooping cut, so
+    // accidentally emitted audio fails assertions instead of filling the queue.
+    let mut writer = worker
+        .thread
+        .join()
+        .expect("empty replacement worker panicked");
+    for callback in 1..=2 {
+        output.fill(123);
+        renderer.render(
+            OutputBufferMut::I16(&mut output),
+            CallbackInfo {
+                anchor_nanos: 4_000_000_000 + callback * 1_000_000,
+                clock: CallbackClockSource::Instant,
+            },
+            std::iter::empty(),
+        );
+        assert_eq!(output, [0; 16 * 2], "empty replacement replayed old music");
+        assert!(
+            stream.played_map.pop().is_none(),
+            "empty replacement published timing"
+        );
+    }
+    assert_eq!(
+        writer.outstanding_blocks(),
+        0,
+        "stale audio was not recycled"
+    );
+
+    // Completing an empty generation must leave the same transport usable by
+    // the next ordinary generation, with its own samples and source clock.
+    let next_generation = bump_music_map_generation();
+    let next = [-7_000; 16 * 2];
+    assert_eq!(
+        writer.try_push(
+            &next,
+            MusicBlockTiming {
+                generation: next_generation,
+                music_start_sec: 3.0,
+                music_sec_per_frame: 1.0 / f64::from(hz),
+            },
+        ),
+        next.len()
+    );
+    writer.publish_generation_ready(next_generation);
+    renderer.render(
+        OutputBufferMut::I16(&mut output),
+        CallbackInfo {
+            anchor_nanos: 4_003_000_000,
+            clock: CallbackClockSource::Instant,
+        },
+        std::iter::empty(),
+    );
+    assert_eq!(output, next);
+    let (tag, segment) = stream.played_map.pop().unwrap();
+    assert_eq!((tag, segment.frames), (next_generation, 16));
+    assert_eq!(segment.music_start_sec, 3.0);
+    assert!(stream.played_map.pop().is_none());
+    deadlib_audio_core::stop_music_track();
+}
+
+fn empty_replacement_discards_old_audio() {
+    let wav = Wav::new(&[12_000; 32], 48_000);
+    assert_empty_replacement(
+        &wav.0,
+        Cut {
+            start_sec: 2.0,
+            length_sec: 0.02,
+            ..Cut::default()
+        },
+        48_000,
+        true,
+    );
+}
+
 fn damaged_ogg_seek_uses_the_recovered_frame_clock() {
     use deadlib_audio::stream::snap_music_start_sec;
     use deadlib_audio_decode::{DecodeOptions, open_file, snap_start_forward_to_packet};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct Ogg(PathBuf);
-    impl Drop for Ogg {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    fn page_end(bytes: &[u8], start: usize) -> usize {
-        assert_eq!(&bytes[start..start + 4], b"OggS");
-        let table_end = start + 27 + usize::from(bytes[start + 26]);
-        table_end
-            + bytes[start + 27..table_end]
-                .iter()
-                .map(|&length| usize::from(length))
-                .sum::<usize>()
-    }
-
-    fn page_granule(bytes: &[u8], start: usize) -> u64 {
-        u64::from_le_bytes(bytes[start + 6..start + 14].try_into().unwrap())
-    }
 
     const CUT_FRAMES: usize = 2_048;
     // Pinned libvorbis reports first block size 256 with no emitted PCM for both
@@ -425,12 +584,12 @@ fn damaged_ogg_seek_uses_the_recovered_frame_clock() {
         let mut lost_start = 0;
         let mut lower = 0;
         for _ in 0..lost_page {
-            lower = page_granule(&bytes, lost_start);
-            lost_start = page_end(&bytes, lost_start);
+            lower = ogg_page_granule(&bytes, lost_start);
+            lost_start = ogg_page_end(&bytes, lost_start);
         }
-        let lost_end = page_end(&bytes, lost_start);
-        let lost_granule = page_granule(&bytes, lost_start);
-        let upper = page_granule(&bytes, lost_end);
+        let lost_end = ogg_page_end(&bytes, lost_start);
+        let lost_granule = ogg_page_granule(&bytes, lost_start);
+        let upper = ogg_page_granule(&bytes, lost_end);
         assert_eq!(
             bytes[lost_end + 5] & 1,
             0,
@@ -467,23 +626,9 @@ fn damaged_ogg_seek_uses_the_recovered_frame_clock() {
         );
         assert!(first_decodable + PRIMING_FRAMES + (CUT_FRAMES as u64) < upper);
 
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "deadsync-playback-clamp-{}-{stamp}.ogg",
-            std::process::id()
-        ));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .unwrap();
-        let fixture = Ogg(path);
-        file.write_all(&bytes[..lost_start]).unwrap();
-        file.write_all(&bytes[lost_end..]).unwrap();
-        drop(file);
+        let mut changed = bytes[..lost_start].to_vec();
+        changed.extend_from_slice(&bytes[lost_end..]);
+        let fixture = Ogg::new(&changed);
 
         let target = lower + (lost_granule - lower) / 2;
         assert!(target > u64::from(hz)); // Exercise the worker's actual Ogg seek.
@@ -548,6 +693,59 @@ fn damaged_ogg_seek_uses_the_recovered_frame_clock() {
             }
             assert_eq!(frames, CUT_FRAMES as i64);
             deadlib_audio_core::stop_music_track();
+        }
+    }
+}
+
+fn eos_only_cuts_finish_without_guessing_a_source_clock() {
+    use deadlib_audio_decode::{DecodeOptions, open_file};
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/music/credits.ogg");
+    let bytes = std::fs::read(&source).unwrap();
+    let mut pages = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        pages.push(offset);
+        offset = ogg_page_end(&bytes, offset);
+    }
+    assert_eq!(offset, bytes.len());
+    let lost = pages.len() - 2;
+    let lost_start = pages[lost];
+    let lost_end = pages[lost + 1];
+    let lower = ogg_page_granule(&bytes, pages[lost - 1]);
+    assert_ne!(bytes[lost_end + 5] & 4, 0, "the only survivor must be EOS");
+    let opened = open_file(&source, DecodeOptions::default()).unwrap();
+    assert_eq!(opened.channels, 2);
+    let hz = opened.sample_rate_hz;
+    assert!(lower > u64::from(hz));
+
+    for corrupt_checksum in [false, true] {
+        let mut changed = bytes.clone();
+        if corrupt_checksum {
+            changed[lost_start + 22] ^= 1;
+        } else {
+            drop(changed.drain(lost_start..lost_end));
+        }
+        let fixture = Ogg::new(&changed);
+        // The worker seeks eight frames before the audible cut. The first two
+        // cuts therefore begin pre-roll in healthy audio; both still need the
+        // audible target checked against the unresolved final hole.
+        for delta in [1, 7, 8, 9, 1] {
+            let target = lower + delta;
+            let start_sec = (target as f64 + 0.25) / f64::from(hz);
+            // Preserve the worker's floor convention while avoiding a division
+            // round-off that would move this specific boundary test backward.
+            assert_eq!((start_sec * f64::from(hz)).floor() as u64, target);
+            assert_empty_replacement(
+                &fixture.0,
+                Cut {
+                    start_sec,
+                    length_sec: 2_048.0 / f64::from(hz),
+                    ..Cut::default()
+                },
+                hz,
+                false,
+            );
         }
     }
 }

@@ -271,10 +271,15 @@ impl Reader {
     }
 
     pub(crate) fn seek_frame(&mut self, target: u64) -> Result<()> {
+        self.seek_frame_with_preroll(target, 0)
+    }
+
+    pub(crate) fn seek_frame_with_preroll(&mut self, target: u64, preroll: u64) -> Result<()> {
+        let start = target.saturating_sub(preroll);
         if let Decoder::Linear(reader) = &mut self.decoder {
-            if let Ok(true) = reader.try_seek(target) {
+            if let Ok(true) = reader.try_seek_with_preroll(target, preroll) {
                 // Publish a forward clamp before the engine computes preroll.
-                self.cursor = target.max(reader.position());
+                self.cursor = start.max(reader.position());
                 return Ok(());
             }
             // The clone shares the same file and OS cursor. Restore the
@@ -294,8 +299,8 @@ impl Reader {
             unreachable!();
         };
         let stream = decoder.selected();
-        decoder.seek(stream.info.id, target.min(stream.end.emitted_frames))?;
-        self.cursor = target;
+        decoder.seek(stream.info.id, start.min(stream.end.emitted_frames))?;
+        self.cursor = start;
         Ok(())
     }
 
