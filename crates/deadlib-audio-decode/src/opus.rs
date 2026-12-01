@@ -32,6 +32,7 @@ pub struct Reader {
     skip_frames: usize,
     cursor_frames: u64,
     decoded_frames: u64,
+    granule_origin: u64,
     ended: bool,
 }
 
@@ -52,9 +53,25 @@ pub(crate) fn path_is_opus(path: &Path) -> bool {
 
 pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Error + Send + Sync>> {
     let file = File::open(path)?;
+    open_file_from(path, file)
+}
+
+pub(crate) fn open_file_from(
+    path: &Path,
+    file: File,
+) -> Result<OpenFile, Box<dyn std::error::Error + Send + Sync>> {
     let mut packet_reader = PacketReader::new(file);
     let header = read_headers(&mut packet_reader)?;
     let decoder = Box::new(build_decoder(header)?);
+    let no_audio = || {
+        format!(
+            "Opus '{}' contained no decodable audio frames",
+            path.display()
+        )
+    };
+    let first_encoded = packet_reader.read_packet()?.ok_or_else(no_audio)?;
+    let granule_origin = packet_reader
+        .initial_granule_origin(&first_encoded, ogg::packet_duration(&first_encoded.data));
     let mut reader = Reader {
         reader: packet_reader,
         decoder,
@@ -66,16 +83,15 @@ pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Err
         pending: None,
         skip_frames: header.pre_skip_frames,
         cursor_frames: 0,
-        decoded_frames: 0,
+        decoded_frames: granule_origin,
+        granule_origin,
         ended: false,
     };
     let mut first_packet = Vec::new();
-    if !reader.decode_next_packet_into(&mut first_packet)? {
-        return Err(format!(
-            "Opus '{}' contained no decodable audio frames",
-            path.display()
-        )
-        .into());
+    let decoded = reader.decode_packet_into(&first_encoded, &mut first_packet);
+    reader.encoded_packet = first_encoded.data;
+    if !decoded? && !reader.decode_next_packet_into(&mut first_packet)? {
+        return Err(no_audio().into());
     }
     reader.pending = Some(first_packet);
     Ok(OpenFile {
@@ -88,6 +104,10 @@ pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Err
 
 pub(crate) fn file_length_seconds(path: &Path) -> Result<f32, String> {
     let file = File::open(path).map_err(|e| format!("Cannot open Opus file: {e}"))?;
+    file_length_seconds_from(file)
+}
+
+pub(crate) fn file_length_seconds_from(file: File) -> Result<f32, String> {
     read_duration(&mut PacketReader::new(file))
 }
 
@@ -98,21 +118,28 @@ pub(crate) fn probe_file_length_seconds(file: File) -> Result<f32, File> {
 
 fn read_duration(reader: &mut PacketReader) -> Result<f32, String> {
     let header = read_headers(reader)?;
-    let mut last_granule = None;
-    while let Some(packet) = reader
-        .read_packet_info()
+    let first = reader
+        .read_packet_duration()
         .map_err(|e| format!("Opus packet read failed: {e}"))?
-    {
+        .ok_or_else(|| "Opus contained no audio packets".to_string())?;
+    let origin = reader.initial_granule_origin(&first, first.data);
+    let mut last_granule = first.granule;
+    let mut ended = first.last_in_stream;
+    while !ended {
+        let Some(packet) = reader
+            .read_packet_info()
+            .map_err(|e| format!("Opus packet read failed: {e}"))?
+        else {
+            break;
+        };
         if packet.serial != header.stream_serial {
             break;
         }
-        last_granule = Some(packet.granule);
-        if packet.last_in_stream {
-            break;
-        }
+        last_granule = packet.granule;
+        ended = packet.last_in_stream;
     }
     let total_frames = last_granule
-        .ok_or_else(|| "Opus contained no audio packets".to_string())?
+        .saturating_sub(origin)
         .saturating_sub(header.pre_skip_frames as u64);
     Ok((total_frames as f64 / f64::from(OPUS_DECODE_RATE_HZ)) as f32)
 }
@@ -151,7 +178,15 @@ impl Reader {
             return self.seek_frame_linear(target_frame);
         }
         let seek_frame = target_frame.saturating_sub(OPUS_SEEK_PREROLL_FRAMES);
-        let seek_granule = seek_frame.saturating_add(self.pre_skip_frames as u64);
+        // A clipped preroll needs the complete beginning history, including
+        // pre-skip spread across several pages. Granule zero forces Beginning.
+        let seek_granule = if seek_frame == 0 {
+            0
+        } else {
+            seek_frame
+                .saturating_add(self.pre_skip_frames as u64)
+                .saturating_add(self.granule_origin)
+        };
         let start = self.reader.seek_granule(self.stream_serial, seek_granule)?;
         self.decoder.reset_state().map_err(opus_error)?;
         self.pending = None;
@@ -165,7 +200,7 @@ impl Reader {
                 if header.stream_serial != self.stream_serial {
                     return Err("Opus seek switched logical streams".into());
                 }
-                self.decoded_frames = 0;
+                self.decoded_frames = self.granule_origin;
                 self.cursor_frames = 0;
                 self.skip_frames = self.pre_skip_frames;
             }
@@ -175,11 +210,10 @@ impl Reader {
                     return Ok(());
                 };
                 self.decoded_frames = first_packet_granule;
-                self.skip_frames = self
-                    .pre_skip_frames
-                    .saturating_sub(first_packet_granule as usize);
-                self.cursor_frames =
-                    first_packet_granule.saturating_sub(self.pre_skip_frames as u64);
+                let first_frame = first_packet_granule.saturating_sub(self.granule_origin);
+                self.skip_frames =
+                    (self.pre_skip_frames as u64).saturating_sub(first_frame) as usize;
+                self.cursor_frames = first_frame.saturating_sub(self.pre_skip_frames as u64);
                 // Keep packets after the requested one for subsequent reads.
                 // Collecting a page establishes its clock, not its consumption.
                 self.seek_packets = packets.into_iter();

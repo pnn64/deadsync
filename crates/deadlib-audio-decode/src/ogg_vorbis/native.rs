@@ -95,7 +95,10 @@ fn stream_options() -> OggOptions {
 }
 
 pub(crate) fn open_file(path: &Path) -> Result<OpenFile> {
-    let mut file = File::open(path)?;
+    open_file_from(path, File::open(path)?)
+}
+
+pub(crate) fn open_file_from(path: &Path, mut file: File) -> Result<OpenFile> {
     let legacy = has_legacy_missing_granules(&mut file)?;
     let input = BufReader::with_capacity(64 * 1024, file);
     let decoder = crate::probe_context::with_probe_log_scope(path, || {
@@ -200,7 +203,15 @@ pub(crate) fn snap_start_forward_to_packet(
     if !start_sec.is_finite() || start_sec <= 0.0 {
         return Ok(None);
     }
-    let mut file = File::open(path).map_err(|error| error.to_string())?;
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    snap_start_forward_to_packet_from(path, start_sec, file)
+}
+
+pub(crate) fn snap_start_forward_to_packet_from(
+    path: &Path,
+    start_sec: f64,
+    mut file: File,
+) -> std::result::Result<Option<f64>, String> {
     if has_legacy_missing_granules(&mut file).map_err(|error| error.to_string())? {
         return Ok(None);
     }

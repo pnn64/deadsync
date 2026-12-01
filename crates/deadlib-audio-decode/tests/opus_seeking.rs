@@ -1,4 +1,5 @@
 use deadlib_audio_decode::{DecodeOptions, Reader, file_length_seconds, open_file};
+use deadlib_audio_decode_ogg::{IndexOptions, OggIndex};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,8 @@ const PACKET_FRAMES: u64 = 960;
 const PRE_SKIP: u64 = 312;
 const RAW_FRAMES: u64 = 26 * PACKET_FRAMES;
 const SIGNAL_START: u64 = 20 * PACKET_FRAMES - PRE_SKIP;
+const STREAM_SERIAL: u32 = 0x5345_454b;
+const FOREIGN_SERIAL: u32 = 0x464f_524e;
 const SILENCE_PACKET: &[u8] = &[0xf8, 0xff, 0xfe];
 
 // Encoded by libopus 1.6.1: 48 kHz mono, restricted-lowdelay CELT, fullband,
@@ -114,6 +117,16 @@ impl Drop for TempOpus {
 }
 
 fn page(sequence: u32, flags: u8, granule: u64, packets: &[&[u8]]) -> Vec<u8> {
+    page_for_serial(STREAM_SERIAL, sequence, flags, granule, packets)
+}
+
+fn page_for_serial(
+    serial: u32,
+    sequence: u32,
+    flags: u8,
+    granule: u64,
+    packets: &[&[u8]],
+) -> Vec<u8> {
     let mut lacing = Vec::new();
     let mut body = Vec::new();
     for packet in packets {
@@ -121,10 +134,21 @@ fn page(sequence: u32, flags: u8, granule: u64, packets: &[&[u8]]) -> Vec<u8> {
         lacing.push((packet.len() % 255) as u8);
         body.extend_from_slice(packet);
     }
-    page_with_lacing(sequence, flags, granule, &lacing, &body)
+    page_with_lacing_for_serial(serial, sequence, flags, granule, &lacing, &body)
 }
 
 fn page_with_lacing(sequence: u32, flags: u8, granule: u64, lacing: &[u8], body: &[u8]) -> Vec<u8> {
+    page_with_lacing_for_serial(STREAM_SERIAL, sequence, flags, granule, lacing, body)
+}
+
+fn page_with_lacing_for_serial(
+    serial: u32,
+    sequence: u32,
+    flags: u8,
+    granule: u64,
+    lacing: &[u8],
+    body: &[u8],
+) -> Vec<u8> {
     assert!(lacing.len() <= 255);
     assert_eq!(
         lacing.iter().map(|&size| usize::from(size)).sum::<usize>(),
@@ -133,7 +157,7 @@ fn page_with_lacing(sequence: u32, flags: u8, granule: u64, lacing: &[u8], body:
     let mut bytes = b"OggS".to_vec();
     bytes.extend([0, flags]);
     bytes.extend(granule.to_le_bytes());
-    bytes.extend(0x5345_454bu32.to_le_bytes());
+    bytes.extend(serial.to_le_bytes());
     bytes.extend(sequence.to_le_bytes());
     bytes.extend([0; 4]);
     bytes.push(lacing.len() as u8);
@@ -155,7 +179,7 @@ fn page_with_lacing(sequence: u32, flags: u8, granule: u64, lacing: &[u8], body:
     bytes
 }
 
-fn fixture_headers() -> Vec<u8> {
+fn header_packets() -> (Vec<u8>, Vec<u8>) {
     let mut head = b"OpusHead".to_vec();
     head.extend([1, CHANNELS as u8]);
     head.extend((PRE_SKIP as u16).to_le_bytes());
@@ -163,6 +187,11 @@ fn fixture_headers() -> Vec<u8> {
     head.extend([0, 0, 0]); // No gain; mapping family zero.
     let mut tags = b"OpusTags".to_vec();
     tags.extend([0; 8]); // Empty vendor and comment list.
+    (head, tags)
+}
+
+fn fixture_headers() -> Vec<u8> {
+    let (head, tags) = header_packets();
     let mut bytes = page(0, 2, 0, &[&head]);
     bytes.extend(page(1, 0, 0, &[&tags]));
     bytes
@@ -216,6 +245,98 @@ fn continued_fixture_bytes(trim: u64) -> Vec<u8> {
     final_packets.extend_from_slice(SIGNAL_PACKETS);
     bytes.extend(page(4, 4, RAW_FRAMES - trim, &final_packets));
     bytes
+}
+
+fn untrimmed_without_eos() -> Vec<u8> {
+    let mut bytes = fixture_headers();
+    bytes.extend(page(2, 0, 10 * PACKET_FRAMES, &[SILENCE_PACKET; 10]));
+    let mut packets = vec![SILENCE_PACKET; 10];
+    packets.extend_from_slice(SIGNAL_PACKETS);
+    bytes.extend(page(3, 0, RAW_FRAMES, &packets));
+    bytes
+}
+
+// These fixtures have separate sequence-0/1 headers. Rebuild only selected
+// audio granules and the ID header's pre-skip; encoded audio bytes stay intact.
+fn with_initial_clock(bytes: &[u8], origin: u64, pre_skip: u16) -> Vec<u8> {
+    let mut result = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        assert_eq!(&rest[..5], b"OggS\0");
+        let segments = usize::from(rest[26]);
+        let lacing = &rest[27..27 + segments];
+        let body_len = lacing.iter().map(|&size| usize::from(size)).sum::<usize>();
+        let end = 27 + segments + body_len;
+        let serial = u32::from_le_bytes(rest[14..18].try_into().unwrap());
+        let sequence = u32::from_le_bytes(rest[18..22].try_into().unwrap());
+        let mut granule = u64::from_le_bytes(rest[6..14].try_into().unwrap());
+        let mut body = rest[27 + segments..end].to_vec();
+        if serial == STREAM_SERIAL {
+            if sequence == 0 {
+                assert!(body.starts_with(b"OpusHead"));
+                body[10..12].copy_from_slice(&pre_skip.to_le_bytes());
+            } else if sequence >= 2 && granule != u64::MAX {
+                granule = granule.checked_add(origin).unwrap();
+            }
+        }
+        result.extend(page_with_lacing_for_serial(
+            serial, sequence, rest[5], granule, lacing, &body,
+        ));
+        rest = &rest[end..];
+    }
+    result
+}
+
+fn assert_normalized_pcm_and_seeks(bytes: &[u8], expected: &[i16], targets: &[u64], label: &str) {
+    let fixture = TempOpus::new(bytes);
+    let frames = (expected.len() / CHANNELS) as u64;
+    let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+    assert!(matches!(&opened.reader, Reader::Opus(_)), "{label}");
+    assert_eq!(opened.channels, CHANNELS);
+    assert_eq!(opened.sample_rate_hz, SAMPLE_RATE);
+    assert_eq!(opened.reader.current_frame(), 0, "{label}");
+    assert_same_pcm(&collect(&mut opened.reader), expected, label);
+    assert_eq!(opened.reader.current_frame(), frames, "{label}");
+    assert_eq!(
+        file_length_seconds(fixture.path(), DecodeOptions::default()).unwrap(),
+        (frames as f64 / f64::from(SAMPLE_RATE)) as f32,
+        "{label}"
+    );
+    for target in targets.iter().copied().chain([frames, u64::MAX, 0]) {
+        opened.reader.seek_frame(target).unwrap();
+        assert_eq!(
+            opened.reader.current_frame(),
+            target.min(frames),
+            "{label}, target={target}"
+        );
+        let actual = collect(&mut opened.reader);
+        assert_same_pcm(
+            &actual,
+            &expected[target.min(frames) as usize * CHANNELS..],
+            label,
+        );
+        assert_eq!(
+            opened.reader.current_frame(),
+            frames,
+            "{label}, target={target}"
+        );
+    }
+}
+
+fn assert_same_pcm(actual: &[i16], expected: &[i16], label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}");
+    let first_difference = actual.iter().zip(expected).position(|(a, b)| a != b);
+    assert!(
+        first_difference.is_none(),
+        "{label}: first different sample={first_difference:?}"
+    );
+}
+
+fn assert_selected_container(bytes: &[u8], trim: u64, expected: &[i16], label: &str) {
+    let fixture = TempOpus::new(bytes);
+    let actual = full_reference(fixture.path(), trim);
+    assert_same_pcm(&actual, expected, label);
+    assert_fixture_seek_windows(bytes, trim);
 }
 
 fn collect(reader: &mut Reader) -> Vec<i16> {
@@ -361,6 +482,424 @@ fn seeking_beyond_eof_does_not_poison_a_later_seek_to_zero() {
         assert!(
             actual.iter().zip(&expected).all(|(a, b)| a == b),
             "target={target}"
+        );
+    }
+}
+
+#[test]
+fn multiplexed_pages_preserve_selected_opus_pcm_and_seeks() {
+    let trim = 317;
+    let control = TempOpus::new(&fixture_bytes(trim, true));
+    let expected = full_reference(control.path(), trim);
+    let (head, tags) = header_packets();
+    let own_head = page(0, 2, 0, &[&head]);
+    let own_tags = page(1, 0, 0, &[&tags]);
+    let prefix = page(2, 0, 10 * PACKET_FRAMES, &[SILENCE_PACKET; 10]);
+    let mut tail_packets = vec![SILENCE_PACKET; 10];
+    tail_packets.extend_from_slice(SIGNAL_PACKETS);
+    let tail = page(3, 4, RAW_FRAMES - trim, &tail_packets);
+    let foreign_head = page_for_serial(FOREIGN_SERIAL, 0, 2, 0, &[b"future codec"]);
+    let foreign_end = page_for_serial(FOREIGN_SERIAL, 1, 4, 0, &[b"foreign payload"]);
+    let opus_first = [
+        &own_head[..],
+        &foreign_head,
+        &own_tags,
+        &prefix,
+        &foreign_end,
+        &tail,
+    ]
+    .concat();
+    let unknown_first = [
+        &foreign_head[..],
+        &own_head,
+        &own_tags,
+        &prefix,
+        &foreign_end,
+        &tail,
+    ]
+    .concat();
+
+    // The second Opus track is silent, so choosing or mixing it cannot satisfy
+    // the intact audible control's PCM comparison.
+    let second_head = page_for_serial(FOREIGN_SERIAL, 0, 2, 0, &[&head]);
+    let second_tags = page_for_serial(FOREIGN_SERIAL, 1, 0, 0, &[&tags]);
+    let second_audio = page_for_serial(
+        FOREIGN_SERIAL,
+        2,
+        4,
+        RAW_FRAMES - trim,
+        &[SILENCE_PACKET; 26],
+    );
+    let two_opus = [
+        &own_head[..],
+        &second_head,
+        &own_tags,
+        &second_tags,
+        &prefix,
+        &tail,
+        &second_audio,
+    ]
+    .concat();
+
+    let mut long_tags = b"OpusTags".to_vec();
+    long_tags.extend(284u32.to_le_bytes());
+    long_tags.extend(std::iter::repeat_n(b'v', 284));
+    long_tags.extend(0u32.to_le_bytes());
+    assert_eq!(long_tags.len(), 300);
+    let mut padded_silence = vec![0xfb, 0x41, 0xff, 40, 0xff, 0xfe];
+    padded_silence.resize(300, 0);
+    let mut split = [&own_head[..], &foreign_head].concat();
+    split.extend(page_with_lacing(1, 0, u64::MAX, &[255], &long_tags[..255]));
+    split.extend(page_for_serial(
+        FOREIGN_SERIAL,
+        1,
+        0,
+        0,
+        &[b"header interleave"],
+    ));
+    split.extend(page_with_lacing(2, 1, 0, &[45], &long_tags[255..]));
+    let mut lacing = vec![3; 10];
+    lacing.push(255);
+    let mut body = SILENCE_PACKET.repeat(10);
+    body.extend_from_slice(&padded_silence[..255]);
+    split.extend(page_with_lacing(3, 0, 10 * PACKET_FRAMES, &lacing, &body));
+    split.extend(page_for_serial(
+        FOREIGN_SERIAL,
+        2,
+        4,
+        0,
+        &[b"data interleave"],
+    ));
+    split.extend(page_with_lacing(
+        4,
+        1,
+        11 * PACKET_FRAMES,
+        &[45],
+        &padded_silence[255..],
+    ));
+    let mut final_packets = vec![SILENCE_PACKET; 9];
+    final_packets.extend_from_slice(SIGNAL_PACKETS);
+    split.extend(page(5, 4, RAW_FRAMES - trim, &final_packets));
+
+    for (name, bytes) in [
+        ("Opus BOS first", opus_first),
+        ("unknown BOS first", unknown_first),
+        ("two Opus tracks", two_opus),
+        ("foreign pages during Tags and audio assembly", split),
+    ] {
+        let index = OggIndex::read(bytes.as_slice(), IndexOptions::default()).unwrap();
+        assert_eq!(index.streams().len(), 2, "{name}");
+        assert_selected_container(&bytes, trim, &expected, name);
+    }
+}
+
+#[test]
+fn selected_nil_eos_stops_before_a_following_ignored_chain() {
+    let control = TempOpus::new(&fixture_bytes(0, true));
+    let expected = full_reference(control.path(), 0);
+    let mut nil_eos = untrimmed_without_eos();
+    nil_eos.extend(page(4, 4, RAW_FRAMES, &[]));
+    for following_chain in [false, true] {
+        let mut bytes = nil_eos.clone();
+        if following_chain {
+            bytes.extend(page_for_serial(FOREIGN_SERIAL, 0, 6, 0, &[b"future codec"]));
+        }
+        let index = OggIndex::read(bytes.as_slice(), IndexOptions::default()).unwrap();
+        assert_eq!(index.streams().len(), 1 + usize::from(following_chain));
+        assert_selected_container(&bytes, 0, &expected, "selected nil EOS");
+    }
+}
+
+#[test]
+fn missing_eos_preserves_the_complete_prefix_and_discards_only_unfinished_packet() {
+    let control = TempOpus::new(&fixture_bytes(0, true));
+    let expected = full_reference(control.path(), 0);
+    let complete = untrimmed_without_eos();
+    assert_selected_container(&complete, 0, &expected, "complete pages without EOS");
+
+    let last = SIGNAL_PACKETS[5];
+    let padding = 298 - last.len();
+    assert!(padding < 255);
+    let mut padded = vec![last[0] | 3, 0x41, padding as u8];
+    padded.extend_from_slice(&last[1..]);
+    padded.resize(300, 0);
+    let mut packets = vec![SILENCE_PACKET; 10];
+    packets.extend_from_slice(&SIGNAL_PACKETS[..5]);
+    let mut lacing = packets
+        .iter()
+        .map(|packet| packet.len() as u8)
+        .collect::<Vec<_>>();
+    lacing.push(255);
+    let mut body = packets.concat();
+    body.extend_from_slice(&padded[..255]);
+    let mut partial = fixture_headers();
+    partial.extend(page(2, 0, 10 * PACKET_FRAMES, &[SILENCE_PACKET; 10]));
+    partial.extend(page_with_lacing(3, 0, 25 * PACKET_FRAMES, &lacing, &body));
+    let kept_samples = ((25 * PACKET_FRAMES - PRE_SKIP) as usize) * CHANNELS;
+    assert_selected_container(
+        &partial,
+        PACKET_FRAMES,
+        &expected[..kept_samples],
+        "unfinished final packet",
+    );
+}
+
+#[test]
+fn incomplete_selected_tags_and_physical_tail_keep_existing_errors() {
+    let (head, _) = header_packets();
+    let mut tags = b"OpusTags".to_vec();
+    tags.extend(284u32.to_le_bytes());
+    tags.extend(std::iter::repeat_n(b'v', 284));
+    tags.extend(0u32.to_le_bytes());
+    let mut incomplete_tags = page(0, 2, 0, &[&head]);
+    incomplete_tags.extend(page_with_lacing(1, 0, u64::MAX, &[255], &tags[..255]));
+    let fixture = TempOpus::new(&incomplete_tags);
+    assert!(open_file(fixture.path(), DecodeOptions::default()).is_err());
+    assert!(file_length_seconds(fixture.path(), DecodeOptions::default()).is_err());
+
+    let control = TempOpus::new(&fixture_bytes(317, true));
+    let expected = full_reference(control.path(), 317);
+    let mut bytes = fixture_headers();
+    bytes.extend(page(2, 0, 10 * PACKET_FRAMES, &[SILENCE_PACKET; 10]));
+    bytes.extend_from_slice(&page(3, 4, RAW_FRAMES - 317, &[SILENCE_PACKET])[..13]);
+    let fixture = TempOpus::new(&bytes);
+    assert!(file_length_seconds(fixture.path(), DecodeOptions::default()).is_err());
+    let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+    let mut actual = Vec::new();
+    let mut packet = Vec::new();
+    let mut saw_error = false;
+    for _ in 0..64 {
+        match opened.reader.read_dec_packet_into(&mut packet) {
+            Ok(true) => actual.extend_from_slice(&packet),
+            Ok(false) => panic!("a partial physical page must retain its decode error"),
+            Err(error) => {
+                assert!(error.to_string().contains("truncated Ogg stream"));
+                saw_error = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_error);
+    let frames = 10 * PACKET_FRAMES - PRE_SKIP;
+    assert_eq!(opened.reader.current_frame(), frames);
+    assert_same_pcm(
+        &actual,
+        &expected[..frames as usize * CHANNELS],
+        "prefix before truncated physical page",
+    );
+}
+
+#[test]
+fn opus_selection_stays_within_the_initial_bos_group() {
+    let (head, tags) = header_packets();
+    // The old first-page path accepted a missing BOS bit. Selecting around
+    // unrelated streams must not impose a new header strictness policy here.
+    let mut legacy = page(0, 0, 0, &[&head]);
+    legacy.extend(page(1, 0, 0, &[&tags]));
+    legacy.extend(page(2, 0, 10 * PACKET_FRAMES, &[SILENCE_PACKET; 10]));
+    let mut packets = vec![SILENCE_PACKET; 10];
+    packets.extend_from_slice(SIGNAL_PACKETS);
+    legacy.extend(page(3, 4, RAW_FRAMES - 317, &packets));
+    let control = TempOpus::new(&fixture_bytes(317, true));
+    let expected = full_reference(control.path(), 317);
+    assert_selected_container(&legacy, 317, &expected, "existing first-page header path");
+
+    // Matching bytes in another stream's data are not an identification packet.
+    let mut data_only = page_for_serial(FOREIGN_SERIAL, 0, 2, 0, &[b"future codec"]);
+    data_only.extend(page_for_serial(FOREIGN_SERIAL, 1, 0, 0, &[&head]));
+    data_only.extend(page_for_serial(FOREIGN_SERIAL, 2, 4, 0, &[&tags]));
+    let fixture = TempOpus::new(&data_only);
+    assert!(open_file(fixture.path(), DecodeOptions::default()).is_err());
+    assert!(file_length_seconds(fixture.path(), DecodeOptions::default()).is_err());
+}
+
+#[test]
+fn positive_initial_granule_normalizes_pcm_duration_and_repeated_seeks() {
+    let bytes = fixture_bytes(317, true);
+    let control = TempOpus::new(&bytes);
+    let expected = full_reference(control.path(), 317);
+    for origin in [48_000, (1 << 40) + 48_000] {
+        let candidate = with_initial_clock(&bytes, origin, PRE_SKIP as u16);
+        assert_normalized_pcm_and_seeks(
+            &candidate,
+            &expected,
+            &[
+                0,
+                1,
+                9288,
+                SIGNAL_START + 37,
+                RAW_FRAMES - PRE_SKIP - 318,
+                0,
+            ],
+            &format!("initial origin {origin}"),
+        );
+    }
+
+    // Retain the existing permissive header co-location path. The already
+    // consumed Tags packet is not part of this page's completed audio span.
+    let (head, tags) = header_packets();
+    let origin = 48_000;
+    let mut shared_page = page(0, 2, 0, &[&head]);
+    let mut packets = vec![tags.as_slice()];
+    packets.extend([SILENCE_PACKET; 10]);
+    shared_page.extend(page(1, 0, origin + 10 * PACKET_FRAMES, &packets));
+    let mut tail = vec![SILENCE_PACKET; 10];
+    tail.extend_from_slice(SIGNAL_PACKETS);
+    shared_page.extend(page(2, 4, origin + RAW_FRAMES - 317, &tail));
+    let fixture = TempOpus::new(&shared_page);
+    let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+    assert_same_pcm(
+        &collect(&mut opened.reader),
+        &expected,
+        "audio after Tags on the same page",
+    );
+    assert_eq!(
+        opened.reader.current_frame(),
+        (expected.len() / CHANNELS) as u64
+    );
+    assert_eq!(
+        file_length_seconds(fixture.path(), DecodeOptions::default()).unwrap(),
+        ((expected.len() / CHANNELS) as f64 / f64::from(SAMPLE_RATE)) as f32,
+    );
+}
+
+#[test]
+fn initial_eos_granule_uses_its_packet_span_for_origin() {
+    for (trim, origin) in [(317, 0), (0, 0), (0, 48_000), (0, (1 << 40) + 48_000)] {
+        let bytes = fixture_bytes(trim, false);
+        let control = TempOpus::new(&bytes);
+        let expected = full_reference(control.path(), trim);
+        let candidate = with_initial_clock(&bytes, origin, PRE_SKIP as u16);
+        // A first EOS above the whole packet span proves a positive origin,
+        // not an additional independent final trim.
+        assert_normalized_pcm_and_seeks(
+            &candidate,
+            &expected,
+            &[0, 1, SIGNAL_START + 37, RAW_FRAMES - PRE_SKIP - trim - 1],
+            &format!("first EOS trim={trim}, origin={origin}"),
+        );
+    }
+}
+
+#[test]
+fn initial_origin_retains_preskip_and_decoder_history_across_pages() {
+    let trim = 317;
+    let pre_skip = 21 * PACKET_FRAMES + 37;
+    let control = TempOpus::new(&fixture_bytes(trim, true));
+    let ordinary = full_reference(control.path(), trim);
+    let expected = &ordinary[(pre_skip - PRE_SKIP) as usize * CHANNELS..];
+    let mut bytes = fixture_headers();
+    bytes.extend(page(2, 0, 20 * PACKET_FRAMES, &[SILENCE_PACKET; 20]));
+    bytes.extend(page(3, 0, 21 * PACKET_FRAMES, &SIGNAL_PACKETS[..1]));
+    bytes.extend(page(4, 0, 22 * PACKET_FRAMES, &SIGNAL_PACKETS[1..2]));
+    bytes.extend(page(5, 4, RAW_FRAMES - trim, &SIGNAL_PACKETS[2..]));
+    for origin in [0, 48_000] {
+        let candidate = with_initial_clock(&bytes, origin, pre_skip as u16);
+        // Backward near-start seeks need the beginning history. Starting at
+        // SIGNAL_PACKET_1 and skipping only 37 samples loses its overlap with
+        // SIGNAL_PACKET_0. Assert exact PCM only where preroll reaches start;
+        // finite preroll later in predictive audio has a separate contract.
+        assert_normalized_pcm_and_seeks(
+            &candidate,
+            expected,
+            &[0, 1, 37, 511, 3839, 3840, 0],
+            &format!("pre-skip spans nonconstant audio, origin={origin}"),
+        );
+    }
+}
+
+#[test]
+fn initial_origin_counts_a_continued_first_audio_packet_once() {
+    let control = TempOpus::new(&fixture_bytes(317, true));
+    let expected = full_reference(control.path(), 317);
+    let mut padded_silence = vec![0xfb, 0x41, 0xff, 40, 0xff, 0xfe];
+    padded_silence.resize(300, 0);
+    for interleaved in [false, true] {
+        let (head, tags) = header_packets();
+        let mut bytes = page(0, 2, 0, &[&head]);
+        if interleaved {
+            bytes.extend(page_for_serial(FOREIGN_SERIAL, 0, 2, 0, &[b"future codec"]));
+        }
+        bytes.extend(page(1, 0, 0, &[&tags]));
+        bytes.extend(page_with_lacing(
+            2,
+            0,
+            u64::MAX,
+            &[255],
+            &padded_silence[..255],
+        ));
+        if interleaved {
+            bytes.extend(page_for_serial(
+                FOREIGN_SERIAL,
+                1,
+                4,
+                0,
+                &[b"foreign payload"],
+            ));
+        }
+        let mut lacing = vec![45];
+        lacing.extend([3; 9]);
+        let mut body = padded_silence[255..].to_vec();
+        body.extend(SILENCE_PACKET.repeat(9));
+        bytes.extend(page_with_lacing(3, 1, 10 * PACKET_FRAMES, &lacing, &body));
+        let mut tail = vec![SILENCE_PACKET; 10];
+        tail.extend_from_slice(SIGNAL_PACKETS);
+        bytes.extend(page(4, 4, RAW_FRAMES - 317, &tail));
+        let candidate = with_initial_clock(&bytes, 48_000, PRE_SKIP as u16);
+        assert_normalized_pcm_and_seeks(
+            &candidate,
+            &expected,
+            &[0, 1, SIGNAL_START + 37],
+            &format!("continued first audio, foreign interleave={interleaved}"),
+        );
+    }
+}
+
+#[test]
+fn origin_probe_preserves_valid_prefix_before_later_toc_error() {
+    for origin in [0, 48_000] {
+        let mut bytes = fixture_headers();
+        // Code 3 without its frame-count byte. Inspecting its TOC while
+        // opening must not prevent the preceding two valid packets playing.
+        bytes.extend(page(
+            2,
+            0,
+            origin + 3 * PACKET_FRAMES,
+            &[SILENCE_PACKET, SILENCE_PACKET, &[0xfb]],
+        ));
+        let fixture = TempOpus::new(&bytes);
+        let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+        let mut packet = Vec::new();
+        for frames in [PACKET_FRAMES - PRE_SKIP, PACKET_FRAMES] {
+            assert!(opened.reader.read_dec_packet_into(&mut packet).unwrap());
+            assert_eq!(packet.len(), frames as usize * CHANNELS);
+        }
+        assert_eq!(opened.reader.current_frame(), 2 * PACKET_FRAMES - PRE_SKIP);
+        let error = opened.reader.read_dec_packet_into(&mut packet).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("code 3 packet has no frame count"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn positive_origin_preserves_missing_and_nil_eos_prefixes() {
+    let control = TempOpus::new(&fixture_bytes(0, true));
+    let expected = full_reference(control.path(), 0);
+    for nil_eos in [false, true] {
+        let mut bytes = untrimmed_without_eos();
+        if nil_eos {
+            bytes.extend(page(4, 4, RAW_FRAMES, &[]));
+        }
+        let candidate = with_initial_clock(&bytes, 48_000, PRE_SKIP as u16);
+        assert_normalized_pcm_and_seeks(
+            &candidate,
+            &expected,
+            &[0, 1, SIGNAL_START + 37, RAW_FRAMES - PRE_SKIP - 1],
+            &format!("positive origin, nil EOS={nil_eos}"),
         );
     }
 }

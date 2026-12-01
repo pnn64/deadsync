@@ -23,6 +23,7 @@ pub(super) struct PacketReader {
     pages: Pages,
     capture: Option<(u32, PacketCapture)>,
     pending_page: bool,
+    completed_in_page: usize,
 }
 
 impl PacketReader {
@@ -31,6 +32,7 @@ impl PacketReader {
             pages: PageReader::with_mode(BufReader::new(file), SyncMode::Capture),
             capture: None,
             pending_page: false,
+            completed_in_page: 0,
         }
     }
 
@@ -54,11 +56,62 @@ impl PacketReader {
         self.next_packet(|_| ())
     }
 
+    pub fn read_packet_duration(&mut self) -> Result<Option<Packet<Option<u64>>>, Error> {
+        self.next_packet(packet_duration)
+    }
+
+    /// Called immediately after the first audio packet. Count only metadata
+    /// from its already verified page; packets remain queued in capture order.
+    pub fn initial_granule_origin<T>(
+        &self,
+        packet: &Packet<T>,
+        first_duration: Option<u64>,
+    ) -> u64 {
+        let Some(mut frames) = first_duration else {
+            return 0;
+        };
+        let Some(page) = self.pages.current_page() else {
+            return 0;
+        };
+        if packet.granule == u64::MAX {
+            return 0;
+        }
+        for fragment in page
+            .page
+            .fragments()
+            .filter(|fragment| fragment.ends_packet)
+            .skip(self.completed_in_page)
+        {
+            // A malformed later TOC must still fail when that packet is
+            // decoded, after any valid prefix. Its origin is not provable.
+            let Some(duration) = packet_duration(fragment.data) else {
+                return 0;
+            };
+            frames += duration;
+        }
+        // RFC 7845 section 4.5: an initial EOS can trim below the packet
+        // span, but a larger granule still establishes a positive origin.
+        packet.granule.saturating_sub(frames)
+    }
+
     fn next_packet<T>(
         &mut self,
         mut data: impl FnMut(&[u8]) -> T,
     ) -> Result<Option<Packet<T>>, Error> {
+        let mut skipped_bos = false;
         loop {
+            // A nil EOS has no packet callback. Stop at the selected stream's
+            // page completion before looking at another logical stream.
+            if self
+                .capture
+                .as_ref()
+                .is_some_and(|(_, capture)| capture.is_ended())
+            {
+                return Ok(None);
+            }
+            if !self.pending_page {
+                self.completed_in_page = 0;
+            }
             let page = if self.pending_page {
                 self.pages.current_page()
             } else {
@@ -67,25 +120,36 @@ impl PacketReader {
             let Some(page) = page else { return Ok(None) };
             let header = page.page.header();
 
+            if self.capture.is_none() {
+                if header.is_bos() {
+                    let opus_head = page.page.fragments().next().is_some_and(|packet| {
+                        packet.starts_packet && packet.data.starts_with(super::OPUS_HEAD_MAGIC)
+                    });
+                    if !opus_head {
+                        skipped_bos = true;
+                        continue;
+                    }
+                } else if skipped_bos {
+                    // Identification packets belong to the initial BOS group;
+                    // an OpusHead-shaped later data packet cannot select it.
+                    return Ok(None);
+                }
+                // Retain the existing first-page header-validation path for a
+                // source whose first physical page lacks BOS.
+            }
             let (serial, capture) = self.capture.get_or_insert_with(|| {
                 (
                     header.serial,
                     PacketCapture::new(header.serial, Limits::default()),
                 )
             });
-            if header.serial != *serial && page.page.completed_packets() != 0 {
-                return Ok(Some(Packet {
-                    data: data(&[]),
-                    serial: header.serial,
-                    granule: header.granule_position,
-                    last_in_page: true,
-                    last_in_stream: header.is_eos(),
-                    page_is_eos: header.is_eos(),
-                }));
+            if header.serial != *serial {
+                continue;
             }
 
             let mut packet = None;
             self.pending_page = !capture.push_page_until(page.page, page.offset, |current| {
+                self.completed_in_page += 1;
                 packet = Some(Packet {
                     data: data(current.data),
                     serial: header.serial,
@@ -104,6 +168,7 @@ impl PacketReader {
 
     pub fn seek_granule(&mut self, serial: u32, target: u64) -> Result<SeekStart, Error> {
         self.pending_page = false;
+        self.completed_in_page = 0;
         let Some(offset) = self.find_start(serial, target)? else {
             self.pages.seek(0)?;
             self.capture = None;
@@ -178,6 +243,17 @@ impl PacketReader {
                 begin = page;
             }
         }
+    }
+}
+
+pub(super) fn packet_duration(data: &[u8]) -> Option<u64> {
+    if data.is_empty() {
+        // Preserve the existing ignored empty-packet behavior.
+        Some(0)
+    } else {
+        super::opus_packet::samples(data, super::OPUS_DECODE_RATE_HZ as i32)
+            .ok()
+            .map(|frames| frames as u64)
     }
 }
 
