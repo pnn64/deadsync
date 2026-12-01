@@ -810,6 +810,14 @@ struct SeekRecovery {
     clock: i128,
 }
 
+enum SeekResolution {
+    Counted,
+    Recovered(SeekRecovery),
+    // The endpoint is known, but final trim leaves the surviving tail's start
+    // uncertain. Decline that tail rather than publish a provisional clock.
+    UnanchoredEos,
+}
+
 /// Sequential playback with verified boundaries. Ordinary opening uses bounded
 /// prefix/tail probes; explicit recovery scans surviving pages before playback.
 /// Every returned audio page is verified again as it is read.
@@ -953,6 +961,8 @@ impl<R: Read + Seek> OggLinearReader<R> {
     /// Retained source-clock position. Seeking into unavailable audio can move
     /// forward to the first overlap that has both surviving packets. This is
     /// resolved before a successful seek returns, without inserting silence.
+    /// An EOS-only unresolved tail is deliberately declined by moving to the
+    /// known end; this does not establish that the tail contained no audio.
     pub fn position(&self) -> u64 {
         self.position
     }
@@ -968,16 +978,30 @@ impl<R: Read + Seek> OggLinearReader<R> {
     /// Recovered streams restart from zero when sparse pre-roll is unavailable.
     /// Missing audio can move the requested position forward; call `position`
     /// after success to obtain the effective start before reading PCM.
+    /// If only a trimmed EOS can anchor the requested interval after loss,
+    /// move to the declared end and return no ambiguously timed tail audio.
     /// A seek error is terminal until a successful seek.
     pub fn try_seek(&mut self, target: u64) -> Result<bool, Error> {
-        let result = self.seek_inner(target);
+        self.try_seek_with_preroll(target, 0)
+    }
+
+    /// Seek from `target.saturating_sub(preroll)`, resolving transport loss
+    /// through the audible `target` before returning. A recovered start can
+    /// provide fewer pre-roll frames; `position` reports the actual start.
+    /// Return and error semantics match `try_seek`.
+    ///
+    /// Loss encountered later while playing from known healthy audio retains
+    /// the sequential recovery policy; this method inspects through the cut,
+    /// not through all future playback.
+    pub fn try_seek_with_preroll(&mut self, target: u64, preroll: u64) -> Result<bool, Error> {
+        let result = self.seek_inner(target.saturating_sub(preroll), target);
         if result.is_err() {
             self.failed = true;
         }
         result
     }
 
-    fn seek_inner(&mut self, target: u64) -> Result<bool, Error> {
+    fn seek_inner(&mut self, target: u64, audible: u64) -> Result<bool, Error> {
         let stream = &self.stream;
         if target >= stream.end.emitted_frames {
             self.position = stream.end.emitted_frames;
@@ -990,6 +1014,11 @@ impl<R: Read + Seek> OggLinearReader<R> {
             .emitted_start_granule
             .checked_add(target)
             .ok_or(Error::LimitExceeded("seek granule"))?;
+        let audible_gp = stream
+            .end
+            .emitted_start_granule
+            .checked_add(audible.min(stream.end.emitted_frames))
+            .ok_or(Error::LimitExceeded("audible seek granule"))?;
         let serial = stream.info.id.serial;
         let mut capture = PacketCapture::with_validation(
             serial,
@@ -1074,7 +1103,7 @@ impl<R: Read + Seek> OggLinearReader<R> {
         self.timeline_origin = stream.origin;
         self.next_sequence = sequence;
         self.reanchoring = false;
-        self.resolve_seek_start(seek_base, target, gp)?;
+        self.resolve_seek_start(seek_base, target, audible_gp)?;
         Ok(true)
     }
 
@@ -1111,13 +1140,18 @@ impl<R: Read + Seek> OggLinearReader<R> {
                 return Ok(());
             }
         }
-        if let Some(recovery) = self.seek_recovery(base, gp)? {
-            self.prime_seek_recovery(recovery, target)?;
-        } else {
-            // No actual hole before the target, or no untrimmed anchor after
-            // it. Preserve counted timing and the existing EOS-only policy.
-            self.pages
-                .seek(base.map_or(0, |base| base.offset + u64::from(base.length)))?;
+        match self.seek_recovery(base, gp)? {
+            SeekResolution::Recovered(recovery) => self.prime_seek_recovery(recovery, target)?,
+            SeekResolution::Counted => {
+                self.pages
+                    .seek(base.map_or(0, |base| base.offset + u64::from(base.length)))?;
+            }
+            SeekResolution::UnanchoredEos => {
+                self.position = self.stream.end.emitted_frames;
+                self.finished = true;
+                self.pending_page = false;
+                self.capture.reset();
+            }
         }
         Ok(())
     }
@@ -1126,7 +1160,7 @@ impl<R: Read + Seek> OggLinearReader<R> {
         &mut self,
         base: Option<container::GranuleLocation>,
         target: u64,
-    ) -> Result<Option<SeekRecovery>, Error> {
+    ) -> Result<SeekResolution, Error> {
         self.pages.seek(base.map_or(0, |base| base.offset))?;
         let stream = &self.stream;
         let setup = self.decoder.setup();
@@ -1142,12 +1176,16 @@ impl<R: Read + Seek> OggLinearReader<R> {
         let mut has_overlap = base.is_some();
         let mut recovering = false;
         let mut recovery = None;
+        let mut resolved = None;
         let mut reset_start = 0;
         let mut packet_number = 0_u64;
         let mut span = 0_u64;
+        let mut last_span = 0_u64;
         for _ in 0..self.options.max_index_pages {
             if !next_playback_page(&mut self.pages, self.recovery_header_end, self.physical_len)? {
-                return Ok(None);
+                // A recovered prefix without EOS keeps its established counted
+                // endpoint policy. Only an observed EOS selects the tail rule.
+                return Ok(resolved.map_or(SeekResolution::Counted, SeekResolution::Recovered));
             }
             let located = self.pages.current_page().unwrap();
             let page = located.page;
@@ -1180,6 +1218,7 @@ impl<R: Read + Seek> OggLinearReader<R> {
                 from_start = false;
                 recovering = true;
                 recovery = None;
+                resolved = None;
                 reset_start = located.offset;
                 packet_number = 0;
                 span = 0;
@@ -1208,6 +1247,7 @@ impl<R: Read + Seek> OggLinearReader<R> {
                     if !is_base {
                         clock += frames as i128;
                         has_overlap |= frames != 0;
+                        last_span = frames;
                     }
                     if recovering {
                         if recovery.is_some() {
@@ -1238,9 +1278,35 @@ impl<R: Read + Seek> OggLinearReader<R> {
                 return Err(error);
             }
             if header.is_eos() {
-                // The final granule can trim the last overlap. It cannot locate
-                // the first surviving packet after loss without an earlier anchor.
-                return Ok(None);
+                capture.finish()?;
+                let expected = if has_overlap { clock } else { 0 };
+                let known = header.granule_position != UNKNOWN_GRANULE_POSITION;
+                let got = if !known && self.verified_end.is_some() {
+                    stream.end.end_granule as i128
+                } else {
+                    granule(header.granule_position)? as i128
+                };
+                if got != stream.end.end_granule as i128
+                    || (got > expected && !recovering)
+                    || got < expected - last_span as i128
+                    || (page.completed_packets() == 0 && got < expected)
+                {
+                    return Err(Error::Invalid("linear seek probe end granule"));
+                }
+                if recovering {
+                    // A known nil EOS adds no packet or final trim, so it can
+                    // locate surviving overlap just like a non-EOS landmark.
+                    // Completed empty/non-audio packets are not nil EOS.
+                    if known
+                        && page.completed_packets() == 0
+                        && let Some(mut found) = recovery
+                    {
+                        found.clock = got - span as i128;
+                        return Ok(SeekResolution::Recovered(found));
+                    }
+                    return Ok(SeekResolution::UnanchoredEos);
+                }
+                return Ok(resolved.map_or(SeekResolution::Counted, SeekResolution::Recovered));
             }
             if page.completed_packets() != 0 && header.granule_position != UNKNOWN_GRANULE_POSITION
             {
@@ -1253,11 +1319,10 @@ impl<R: Read + Seek> OggLinearReader<R> {
                     }
                     if let Some(mut found) = recovery.take() {
                         found.clock = got - span as i128;
-                        if got > target as i128 {
-                            return Ok(Some(found));
-                        }
-                        // This hole is entirely before the target. A later hole
-                        // can still require a different surviving pre-roll.
+                        // The anchor can lie between requested pre-roll and
+                        // the audible cut. Keep it until the cut is resolved;
+                        // replaying the old base would restore the stale clock.
+                        resolved = Some(found);
                         recovering = false;
                         clock = got;
                         has_overlap = true;
@@ -1268,8 +1333,12 @@ impl<R: Read + Seek> OggLinearReader<R> {
                     return Err(Error::Invalid("linear seek probe page granule"));
                 }
             }
-            if !recovering && has_overlap && clock > target as i128 {
-                return Ok(None);
+            // Completing the last allowed page at the verified physical end
+            // does not require one more iteration just to observe EOF.
+            if self.pages.position() >= self.physical_len
+                || (!recovering && has_overlap && clock > target as i128)
+            {
+                return Ok(resolved.map_or(SeekResolution::Counted, SeekResolution::Recovered));
             }
         }
         Err(Error::LimitExceeded("seek recovery pages"))

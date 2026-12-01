@@ -679,6 +679,160 @@ fn unknown_granules_and_eos_only_recovery_leave_previews_unsnapped() {
 }
 
 #[test]
+fn eos_only_seeks_decline_unanchored_tail_and_recover_earlier_positions() {
+    for (asset, _, _) in SEEK_FIXTURES {
+        let pages = asset_pages(asset);
+        let lost = pages.len() - 2;
+        let lower = granule(&pages[lost - 1]);
+        let end = granule(pages.last().unwrap());
+        let original = TempOgg::new(&pages.concat());
+        let clean = decode(original.path());
+        let first_clean = first_decodable_frame(&pages, lost, &clean);
+        assert!(
+            first_clean + 1 < end,
+            "intact tail contains surviving audio: {asset}"
+        );
+        for kind in [Damage::Checksum, Damage::Missing] {
+            let fixture = TempOgg::new(&damage(pages.clone(), lost, kind));
+            let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+            assert_eq!(opened.frames_total_hint, Some(end));
+            for target in [
+                lower,
+                lower + 1,
+                lower + 7,
+                lower + 8,
+                lower + 9,
+                first_clean + 1,
+                end - 1,
+                lower + 1,
+            ] {
+                for preroll in [0, 8] {
+                    let context = format!("{asset}/{kind:?}/target={target}/preroll={preroll}");
+                    opened
+                        .reader
+                        .seek_frame_with_preroll(target, preroll)
+                        .unwrap();
+                    // This is a conservative positioning policy: the intact
+                    // file has tail PCM, but the damaged input cannot locate it.
+                    assert_eq!(opened.reader.current_frame(), end, "{context}");
+                    for _ in 0..2 {
+                        let mut stale = vec![12_345, -12_345];
+                        assert!(
+                            !opened.reader.read_dec_packet_into(&mut stale).unwrap(),
+                            "{context}"
+                        );
+                        assert!(stale.is_empty(), "EOF clears old packet data: {context}");
+                        assert_eq!(opened.reader.current_frame(), end, "{context}");
+                    }
+                    opened.reader.seek_frame(0).unwrap();
+                    assert_eq!(opened.reader.current_frame(), 0);
+                    let actual = read_window(&mut opened.reader, opened.channels, 256);
+                    assert_pcm(&actual, &clean.pcm[..256 * clean.channels], &context);
+                }
+            }
+            for target in [end, end + 1] {
+                opened.reader.seek_frame(target).unwrap();
+                assert_eq!(opened.reader.current_frame(), target);
+                assert!(read_window(&mut opened.reader, opened.channels, 1).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn known_nil_eos_anchors_missing_granule_tail_after_page_loss() {
+    for ((asset, _, lost), first_clean) in SEEK_FIXTURES
+        .into_iter()
+        .zip([304_832, 772_672, 218_432, 93_824])
+    {
+        let mut pages = asset_pages(asset);
+        let last = (lost + 2..pages.len() - 1)
+            .find(|&index| {
+                let page = Page::parse(&pages[index]).unwrap().0;
+                page.completed_packets() > 0
+                    && page.lacing().last() != Some(&255)
+                    && page.header().granule_position != u64::MAX
+            })
+            .unwrap();
+        pages.truncate(last + 1);
+        let mut terminal = Page::parse(pages.last().unwrap()).unwrap().0.header();
+        let end = terminal.granule_position;
+        terminal.flags = EOS;
+        terminal.sequence = terminal.sequence.wrapping_add(1);
+        pages.push(encode_page(terminal, &[], &[]).unwrap());
+        let original = TempOgg::new(&pages.concat());
+        let clean = decode(original.path());
+        assert_eq!(clean.hint, end);
+        assert_eq!(first_decodable_frame(&pages, lost, &clean), first_clean);
+        let lower = granule(&pages[lost - 1]);
+        let pristine = pages.clone();
+        for index in lost + 1..=last {
+            unknown_granule(&mut pages, index);
+        }
+        for kind in [Damage::Checksum, Damage::Missing] {
+            let fixture = TempOgg::new(&damage(pages.clone(), lost, kind));
+            let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+            assert_eq!(opened.frames_total_hint, Some(end));
+            for target in [
+                lower,
+                lower + 1,
+                lower + 7,
+                lower + 8,
+                lower + 9,
+                first_clean - 1,
+                first_clean,
+                first_clean + 1,
+                end - 1,
+                first_clean,
+                0,
+            ] {
+                for preroll in [0, 8] {
+                    let context =
+                        format!("{asset}/{kind:?}/nil-EOS target={target}/preroll={preroll}");
+                    let requested = target.saturating_sub(preroll);
+                    let expected = if target < lower {
+                        requested
+                    } else {
+                        requested.max(first_clean)
+                    };
+                    opened
+                        .reader
+                        .seek_frame_with_preroll(target, preroll)
+                        .unwrap();
+                    assert_eq!(opened.reader.current_frame(), expected, "{context}");
+                    let frames = 1024.min((end - expected) as usize);
+                    let actual = read_window(&mut opened.reader, opened.channels, frames);
+                    let start = expected as usize * clean.channels;
+                    assert_pcm(
+                        &actual,
+                        &clean.pcm[start..start + frames * clean.channels],
+                        &context,
+                    );
+                }
+            }
+            opened.reader.seek_frame(end).unwrap();
+            assert_eq!(opened.reader.current_frame(), end);
+            assert!(read_window(&mut opened.reader, opened.channels, 1).is_empty());
+
+            // A nil EOS after losing the final audio page has an exact endpoint
+            // but no surviving overlap to play. Earlier healthy seeks still work.
+            let empty = TempOgg::new(&damage(pristine.clone(), last, kind));
+            let mut empty_reader = open_file(empty.path(), DecodeOptions::default()).unwrap();
+            let missing_start = granule(&pristine[last - 1]);
+            empty_reader
+                .reader
+                .seek_frame_with_preroll(missing_start + 1, 8)
+                .unwrap();
+            assert_eq!(empty_reader.reader.current_frame(), end);
+            assert!(read_window(&mut empty_reader.reader, empty_reader.channels, 1).is_empty());
+            empty_reader.reader.seek_frame(0).unwrap();
+            let actual = read_window(&mut empty_reader.reader, empty_reader.channels, 256);
+            assert_pcm(&actual, &clean.pcm[..256 * clean.channels], asset);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the rebuilt pinned DEADLIB_LIBVORBIS_ORACLE with oggpcm16recover"]
 fn recovery_pcm16_matches_pinned_libvorbis() {
     let oracle = std::env::var_os("DEADLIB_LIBVORBIS_ORACLE").expect("set oracle path");

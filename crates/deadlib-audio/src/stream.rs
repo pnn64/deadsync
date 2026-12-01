@@ -299,15 +299,12 @@ impl MusicBackpressure {
         }
     }
 
-    /// Releases a short initial/final stream that cannot reach the normal
-    /// transition prefill. A live generation transition still waits for its
-    /// render-side drain acknowledgement before entering steady pacing.
+    /// Completes a short or empty stream that cannot reach the normal prefill.
+    /// Empty replacements must also retire queued audio from the old generation.
+    /// A live transition still waits for its render-side drain acknowledgement
+    /// before entering steady pacing.
     fn finish_generation(&mut self, writer: &MusicBlockWriter, generation: u64) {
-        if self.transition
-            && !self.transition_ready
-            && self.transition_published > 0
-            && generation == self.generation
-        {
+        if self.transition && !self.transition_ready && generation == self.generation {
             writer.publish_generation_ready(generation);
             self.transition_ready = true;
             if !self.await_render_drain {
@@ -566,8 +563,8 @@ fn music_decoder_thread_loop(
         &mut backpressure,
     );
     // A decoder error can leave valid PCM below the normal transition prefill.
-    // Publish that prefix on completion while preserving the original error.
-    // finish_generation also checks that the current generation was produced.
+    // Publish completion even when the replacement is empty, while preserving
+    // the original error and checking ownership of the current generation.
     if !control.stop_signal.load(Ordering::Acquire) {
         backpressure.finish_generation(writer, control.generation.load(Ordering::Acquire));
     }
@@ -668,7 +665,11 @@ fn decode_music_segments(
         if start_floor > 0 && !bypass_seek {
             let seek_frame =
                 start_floor.saturating_sub(deadlib_audio_core::ring::PREROLL_IN_FRAMES);
-            match reader.seek_frame(seek_frame) {
+            // Validate the audible target too: pre-roll can begin before a hole
+            // even when the requested cut lies inside unavailable audio.
+            match reader
+                .seek_frame_with_preroll(start_floor, deadlib_audio_core::ring::PREROLL_IN_FRAMES)
+            {
                 Ok(()) => {
                     seek_ok = true;
                     seek_start_frame = reader.current_frame();
