@@ -6,9 +6,9 @@ use deadlib_audio_core::{
     SfxPan, activate_music_track, bump_music_map_generation, f32_to_i16, i16_to_f32,
     mark_music_track_started, mix_active_sfx, music_gain_snap_generation, music_map_generation,
     music_target_gain, music_total_frames, music_track_active_relaxed, music_track_has_started,
-    music_track_start_frame, note_timing_diag_callback_gap, publish_callback_window_end,
-    publish_callback_window_start_nanos, push_queued_sfx, reset_music_target_gain,
-    set_music_target_gain, snap_music_gain_generation, stop_music_track,
+    music_track_start_frame, note_timing_diag_callback_gap, position, publish_callback_window_end,
+    push_queued_sfx, reset_music_target_gain, set_music_target_gain, snap_music_gain_generation,
+    stop_music_track,
 };
 
 #[path = "../../../tests/support/allocations.rs"]
@@ -18,7 +18,6 @@ mod ring;
 
 mod mode_parser {
     use deadlib_audio_core::AudioOutputMode;
-
 
     #[test]
     fn modes_preserve_ascii_case_and_unicode_trimming() {
@@ -58,11 +57,9 @@ mod mode_parser {
             assert!(input.parse::<AudioOutputMode>().is_err());
         }
     }
-
 }
 
 mod quantization {
-
 
     #[test]
     fn pcm_conversion_preserves_saturation_truncation_and_nan() {
@@ -86,7 +83,6 @@ mod quantization {
             check(f32::from_bits(seed));
         }
     }
-
 }
 
 mod render {
@@ -99,7 +95,6 @@ mod render {
 
     mod kernels {
         use super::*;
-
 
         #[test]
         fn pcm_batches_preserve_samples_and_unmatched_output_tails() {
@@ -173,6 +168,5 @@ mod render {
                 }
             }
         }
-
     }
 }

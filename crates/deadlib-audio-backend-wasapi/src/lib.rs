@@ -2,7 +2,10 @@
 
 //! Event-driven WASAPI output with Windows 10 low-period shared streams and Windows 7 fallback.
 
+mod clock;
 mod init;
+
+use clock::SharedPlaybackClock;
 
 use deadlib_audio_core::{
     AudioOutputMode, CallbackClockSource, CallbackInfo, OutputBackendReady, OutputBufferMut,
@@ -467,6 +470,14 @@ fn render_thread_inner(
             .GetService::<Audio::IAudioClock>()
             .map_err(|e| format!("failed to acquire WASAPI audio clock: {e}"))?
     };
+    let mut shared_clock = if prep.mode == WasapiAccessMode::Shared {
+        // SAFETY: this clock belongs to the initialized client on this thread.
+        let frequency = unsafe { audio_clock.GetFrequency() }
+            .map_err(|e| format!("failed to query WASAPI audio clock frequency: {e}"))?;
+        Some(SharedPlaybackClock::new(prep.sample_rate_hz, frequency)?)
+    } else {
+        None
+    };
     let stream_latency_ns = match query_stream_latency_ns(&audio_client) {
         Ok(latency_ns) => latency_ns,
         Err(err) => {
@@ -520,6 +531,7 @@ fn render_thread_inner(
         prep,
         max_frames_in_buffer,
         playback_delay_ns,
+        &mut shared_clock,
     )?;
     publish_output_timing(
         prep.sample_rate_hz,
@@ -571,7 +583,7 @@ fn render_thread_inner(
             // Probe liveness without treating a timeout as a buffer-ready event.
             // In particular, exclusive streams may only submit complete packets
             // after the driver signals that a buffer is available.
-            playback_anchor_nanos_after_delay(&audio_clock, 0)?;
+            playback_anchor_nanos_after_delay(&audio_clock, 0, None)?;
             continue;
         }
         let (frames_available, padding) = match prep.mode {
@@ -607,6 +619,7 @@ fn render_thread_inner(
             prep,
             frames_available,
             playback_delay_ns,
+            &mut shared_clock,
         )?;
     }
 }
@@ -619,13 +632,15 @@ fn write_frames(
     prep: &WasapiOutputPrep,
     frames_available: u32,
     playback_delay_ns: u64,
+    shared_clock: &mut Option<SharedPlaybackClock>,
 ) -> Result<(), String> {
     if frames_available == 0 {
         return Ok(());
     }
     // Query the clock before acquiring the packet so a clock failure cannot
     // leave a successful GetBuffer without its matching ReleaseBuffer.
-    let anchor_nanos = playback_anchor_nanos_after_delay(audio_clock, playback_delay_ns)?;
+    let anchor =
+        playback_anchor_nanos_after_delay(audio_clock, playback_delay_ns, shared_clock.as_ref())?;
     // SAFETY: `render_client` owns the buffer returned by `GetBuffer` for exactly
     // `frames_available` frames. We reinterpret that memory according to the
     // negotiated sample format and release the same frame count before returning.
@@ -642,40 +657,64 @@ fn write_frames(
                 OutputBufferMut::F32(slice::from_raw_parts_mut(buffer as *mut f32, samples))
             }
         };
-        let result = render.render(
-            out,
-            CallbackInfo {
-                anchor_nanos,
-                clock: CallbackClockSource::Qpc,
-            },
-            sfx_receiver.try_iter(),
-        );
+        let callback = CallbackInfo {
+            anchor_nanos: anchor.nanos,
+            clock: CallbackClockSource::Qpc,
+        };
+        let result = if anchor.device_correlated {
+            render.render_with_device_clock(out, callback, sfx_receiver.try_iter())
+        } else {
+            render.render(out, callback, sfx_receiver.try_iter())
+        };
         report_audio_render_callback(result, log::log_enabled!(log::Level::Trace), now_nanos);
         render_client
             .ReleaseBuffer(frames_available, 0)
             .map_err(|e| format!("failed to release WASAPI output buffer: {e}"))?;
     }
+    if let Some(clock) = shared_clock {
+        clock.submitted(frames_available);
+    }
     Ok(())
+}
+
+struct PlaybackAnchor {
+    nanos: u64,
+    device_correlated: bool,
 }
 
 #[inline(always)]
 fn playback_anchor_nanos_after_delay(
     audio_clock: &Audio::IAudioClock,
     playback_delay_ns: u64,
-) -> Result<u64, String> {
-    let mut _position = 0u64;
+    shared_clock: Option<&SharedPlaybackClock>,
+) -> Result<PlaybackAnchor, String> {
+    let mut position = 0u64;
     let mut qpc_position = 0u64;
     // SAFETY: `audio_clock` is a live WASAPI clock interface, and both out
     // pointers reference writable stack locals for the duration of the call.
     unsafe {
         audio_clock
-            .GetPosition(&mut _position, Some(&mut qpc_position))
+            .GetPosition(&mut position, Some(&mut qpc_position))
             .map_err(|e| format!("failed to query WASAPI audio clock position: {e}"))?;
     }
-    Ok(qpc_position
-        .saturating_mul(100)
-        .saturating_add(playback_delay_ns)
-        .min(u64::MAX - 1))
+    if position != 0
+        && let Some(clock) = shared_clock
+    {
+        return Ok(PlaybackAnchor {
+            nanos: clock.anchor_nanos(position, qpc_position),
+            device_correlated: true,
+        });
+    }
+    // Before the device begins advancing, the zero-position timestamp cannot
+    // establish its playback origin. Retain the startup estimate; exclusive
+    // event streams also keep their existing alternating-buffer timing policy.
+    Ok(PlaybackAnchor {
+        nanos: qpc_position
+            .saturating_mul(100)
+            .saturating_add(playback_delay_ns)
+            .min(u64::MAX - 1),
+        device_correlated: false,
+    })
 }
 
 #[inline(always)]
