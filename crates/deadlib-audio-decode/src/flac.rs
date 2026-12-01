@@ -36,9 +36,9 @@ pub(crate) fn path_is_flac(path: &Path) -> bool {
 }
 
 impl Reader {
-    fn new(path: &Path) -> Result<Self, DecodeError> {
+    fn new(path: &Path, file: File) -> Result<Self, DecodeError> {
         crate::probe_context::with_probe_log_scope(path, || {
-            let mut file = BufReader::new(File::open(path)?);
+            let mut file = BufReader::new(file);
             // The playback reader checks frame CRCs. Like the previous
             // decoder, it does not perform a whole-stream MD5 pass.
             let decode = native::DecodeOptions {
@@ -182,7 +182,11 @@ impl Reader {
 }
 
 pub(crate) fn open_file(path: &Path) -> Result<OpenFile, DecodeError> {
-    let mut reader = Reader::new(path)?;
+    open_file_from(path, File::open(path)?)
+}
+
+pub(crate) fn open_file_from(path: &Path, file: File) -> Result<OpenFile, DecodeError> {
+    let mut reader = Reader::new(path, file)?;
     let mut first = Vec::new();
     if !reader.next(&mut first)? {
         return Err(format!(
@@ -201,7 +205,23 @@ pub(crate) fn open_file(path: &Path) -> Result<OpenFile, DecodeError> {
 }
 
 pub(crate) fn file_length_seconds(path: &Path) -> Result<f32, String> {
-    let mut reader = Reader::new(path).map_err(|e| format!("Cannot open FLAC file: {e}"))?;
+    let file = File::open(path).map_err(|e| format!("Cannot open FLAC file: {e}"))?;
+    file_length_seconds_from(path, file)
+}
+
+pub(crate) fn probe_file_length_seconds(path: &Path, file: File) -> Result<f32, String> {
+    // Generic Ogg files may include an ignored FLAC identification packet.
+    // Match playback's track selection before trusting that track's duration.
+    let opened = open_file_from(path, file).map_err(|error| error.to_string())?;
+    if let Some(frames) = opened.frames_total_hint {
+        return Ok((frames as f64 / f64::from(opened.sample_rate_hz)) as f32);
+    }
+    drop(opened);
+    file_length_seconds(path)
+}
+
+pub(crate) fn file_length_seconds_from(path: &Path, file: File) -> Result<f32, String> {
+    let mut reader = Reader::new(path, file).map_err(|e| format!("Cannot open FLAC file: {e}"))?;
     let frames = if let Some(total) = reader.total {
         total
     } else {

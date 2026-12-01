@@ -1,10 +1,12 @@
 use std::io::Read;
-use std::path::Path;
 
 mod native;
 
 pub use native::Reader;
-pub(crate) use native::{file_length_seconds, open_file, snap_start_forward_to_packet};
+pub(crate) use native::{
+    file_length_seconds, open_file, open_file_from, snap_start_forward_to_packet,
+    snap_start_forward_to_packet_from,
+};
 
 const OGG_PAGE_HEADER_LEN: usize = 27;
 const OGG_CAPTURE_PATTERN: &[u8; 4] = b"OggS";
@@ -12,13 +14,6 @@ const OGG_CAPTURE_PATTERN: &[u8; 4] = b"OggS";
 // The legacy encoder leaves completed audio pages unmarked in the opening
 // region. Keep the original bounded probe and its preview policy.
 const LEGACY_GRANULE_PROBE_LEN: usize = 64 * 1024;
-
-#[inline(always)]
-pub(crate) fn path_is_ogg_vorbis(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga"))
-}
 
 fn has_legacy_missing_granules(input: impl Read) -> std::io::Result<bool> {
     let mut prefix = Vec::with_capacity(LEGACY_GRANULE_PROBE_LEN);
