@@ -73,6 +73,29 @@ impl Reader {
         }
     }
 
+    /// Decode music playback PCM and return the packet's retained source frame.
+    /// `None` means EOF and clears `out`. Across damaged Vorbis pages, playback
+    /// skips the unavailable overlap and resumes only at a verified source time;
+    /// an ambiguously timed terminal tail is declined. No silence is inserted.
+    /// Other formats retain their ordinary packet and cursor behavior.
+    ///
+    /// Use one read method consistently between opens or successful seeks.
+    /// After a returned packet, `current_frame` is its source end; ordinary
+    /// `read_dec_packet_into` continues to count emitted PCM after recovery.
+    /// At EOF, a forward `current_frame` jump reports a declined terminal tail.
+    pub fn read_playback_packet_into(
+        &mut self,
+        out: &mut Vec<i16>,
+    ) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
+        if let Self::Ogg(reader) = self {
+            reader.read_playback_packet_into(out)
+        } else {
+            let start = self.current_frame();
+            self.read_dec_packet_into(out)
+                .map(|read| read.then_some(start))
+        }
+    }
+
     pub fn seek_frame(
         &mut self,
         frame: u64,

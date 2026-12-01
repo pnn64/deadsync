@@ -43,12 +43,21 @@ impl Decoder {
         }
     }
 
+    fn position(&self) -> u64 {
+        match self {
+            Self::Indexed(reader) => reader.position(),
+            Self::Linear(reader) => reader.position(),
+        }
+    }
+
     fn read_packet(
         &mut self,
+        timed: bool,
         emit: impl FnMut(OggEvent<'_>),
     ) -> std::result::Result<bool, deadlib_audio_decode_vorbis::Error> {
         match self {
             Self::Indexed(reader) => reader.read_packet(emit),
+            Self::Linear(reader) if timed => reader.read_packet_timed(emit),
             Self::Linear(reader) => reader.read_packet(emit),
         }
     }
@@ -241,10 +250,22 @@ pub(crate) fn snap_start_forward_to_packet(
 
 impl Reader {
     pub(crate) fn read_dec_packet_into(&mut self, output: &mut Vec<i16>) -> Result<bool> {
-        let mut received_pcm = false;
-        while self.decoder.read_packet(|event| {
+        Ok(self.read_packet_into(output, false)?.is_some())
+    }
+
+    pub(crate) fn read_playback_packet_into(
+        &mut self,
+        output: &mut Vec<i16>,
+    ) -> Result<Option<u64>> {
+        self.read_packet_into(output, true)
+    }
+
+    fn read_packet_into(&mut self, output: &mut Vec<i16>, timed: bool) -> Result<Option<u64>> {
+        let mut received_start = None;
+        while self.decoder.read_packet(timed, |event| {
             if let OggEvent::Pcm(data) = event {
                 output.resize(data.pcm.frames * self.channels, 0);
+                received_start = (!output.is_empty()).then_some(data.start_frame);
                 #[cfg(target_arch = "x86_64")]
                 if self.channels == 2 {
                     crate::pcm::write_stereo_pcm16(
@@ -254,20 +275,25 @@ impl Reader {
                         crate::pcm::StereoRounding::Nearest,
                         pcm_to_i16,
                     );
-                    received_pcm = !output.is_empty();
                     return;
                 }
                 write_interleaved(&data.pcm, &self.order, output, std::convert::identity);
-                received_pcm = !output.is_empty();
             }
         })? {
-            if received_pcm {
-                self.cursor += (output.len() / self.channels) as u64;
-                return Ok(true);
+            if let Some(start) = received_start {
+                self.cursor =
+                    if timed { start } else { self.cursor } + (output.len() / self.channels) as u64;
+                return Ok(Some(start));
             }
         }
         output.clear();
-        Ok(false)
+        if timed {
+            // A declined tail can reach the known endpoint without returning
+            // PCM. Preserve that forward clamp so playback can retire its
+            // buffered healthy tail without assigning it time inside the hole.
+            self.cursor = self.cursor.max(self.decoder.position());
+        }
+        Ok(None)
     }
 
     pub(crate) fn seek_frame(&mut self, target: u64) -> Result<()> {

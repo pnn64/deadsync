@@ -212,6 +212,10 @@ impl PacketDecoder {
     pub fn position(&self) -> u64 {
         self.position
     }
+    /// Last accepted synthesis size, retained for metadata-only gap bounds.
+    pub(crate) fn previous_block_size(&self) -> Option<usize> {
+        (self.previous_size != 0).then_some(self.previous_size)
+    }
     /// Buffer/table elements excluding setup, allocator and struct metadata.
     pub fn storage_bytes(&self) -> usize {
         self.storage
