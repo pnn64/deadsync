@@ -247,6 +247,76 @@ fn assert_duration(decoded: &Decoded, frames: u64) {
 }
 
 #[test]
+fn nested_eos_in_ignored_chain_keeps_original_duration_and_pcm() {
+    use deadlib_audio_decode_ogg::{BOS, PacketWriter};
+
+    let pages = asset_pages(CREDITS);
+    let original_bytes = pages.concat();
+    // Exercise the adapter's bounded linear opening preference, as well as
+    // its bounded duration probe. The physical container is fully valid.
+    assert!(original_bytes.len() >= 1024 * 1024);
+    let original = TempOgg::new(&original_bytes);
+    let expected = decode(original.path());
+    assert_duration(&expected, granule(pages.last().unwrap()));
+
+    let mut nested_header = Page::parse(pages.last().unwrap()).unwrap().0.header();
+    nested_header.flags = EOS;
+    nested_header.sequence = nested_header.sequence.checked_add(1).unwrap();
+    nested_header.granule_position = nested_header.granule_position.checked_add(1024).unwrap();
+    let nested = encode_page(nested_header, &[1], &[0]).unwrap();
+    let foreign_serial = nested_header.serial ^ 0xa5a5_a5a5;
+
+    for separate_eos in [false, true] {
+        let mut writer = PacketWriter::new(Vec::new(), foreign_serial);
+        if separate_eos {
+            writer.write_packet(b"future codec", 0, false).unwrap();
+            writer.flush_page().unwrap();
+            writer.write_packet(&nested, 0, true).unwrap();
+        } else {
+            let mut payload = b"future codec".to_vec();
+            payload.extend_from_slice(&nested);
+            writer.write_packet(&payload, 0, true).unwrap();
+        }
+        let ignored_chain = writer.into_inner();
+        let (first, first_length) = Page::parse(&ignored_chain).unwrap();
+        assert!(first.header().is_bos());
+        let final_offset = if separate_eos { first_length } else { 0 };
+        let (outer, final_length) = Page::parse(&ignored_chain[final_offset..]).unwrap();
+        assert_eq!(final_offset + final_length, ignored_chain.len());
+        assert_eq!(outer.header().serial, foreign_serial);
+        assert_eq!(
+            outer.header().flags,
+            if separate_eos { EOS } else { BOS | EOS }
+        );
+        assert!(outer.body().ends_with(&nested));
+
+        // A BOS|EOS outer page competes on shape; a separate foreign EOS page
+        // competes on serial. Neither may be hidden by filtering to the nested
+        // matching-serial capture, whose checksum and EOF alignment also pass.
+        let mut bytes = original_bytes.clone();
+        bytes.extend_from_slice(&ignored_chain);
+        assert!(bytes.ends_with(&nested));
+        let fixture = TempOgg::new(&bytes);
+        let context = format!("nested EOS, separate outer EOS={separate_eos}");
+        assert_eq!(
+            file_length_seconds(fixture.path(), DecodeOptions::default())
+                .unwrap()
+                .to_bits(),
+            expected.seconds.to_bits(),
+            "duration used a nested packet body: {context}"
+        );
+        let actual = decode(fixture.path());
+        assert_eq!(actual.channels, expected.channels);
+        assert_eq!(actual.rate, expected.rate);
+        assert_duration(&actual, expected.hint);
+        assert_pcm(&actual.pcm, &expected.pcm, &context);
+        assert_eq!(actual.reader.current_frame(), expected.hint);
+        // decode/collect also require normal EOF, an emptied caller buffer,
+        // and a second successful EOF read after all original PCM is emitted.
+    }
+}
+
+#[test]
 fn missing_or_partial_final_page_retains_verified_pcm_and_exact_seeks() {
     for (asset, pages) in [
         (BOOM, asset_pages(BOOM)),

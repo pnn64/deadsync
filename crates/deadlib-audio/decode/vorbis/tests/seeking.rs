@@ -433,6 +433,85 @@ fn duration_probe_defers_chains_and_legacy_granules() {
 }
 
 #[test]
+fn bounded_probes_defer_nested_eos_bytes_in_an_ignored_chain() {
+    use deadlib_audio_decode_ogg::{BOS, EOS, MAX_PAGE_SIZE};
+
+    let original = repack(STEREO, 533, 0, 29, 4096, false, false);
+    assert!(original.len() > 2 * MAX_PAGE_SIZE);
+    let options = SeekOptions::default();
+    let index = VorbisIndex::read(&mut Cursor::new(&original), options).unwrap();
+    let expected_end = index.streams()[0].end;
+    let expected_rate = index.streams()[0].info.identification.sample_rate;
+    assert_eq!(
+        VorbisIndex::probe_duration(&mut Cursor::new(&original), options).unwrap(),
+        Some((expected_end.frames, expected_rate))
+    );
+    assert!(OggLinearReader::try_open(Cursor::new(&original), options).is_ok());
+
+    let mut pages = PageReader::new(original.as_slice());
+    let mut terminal = None;
+    while let Some(page) = pages.next_page().unwrap() {
+        terminal = Some(page.page.header());
+    }
+    let mut misleading = terminal.unwrap();
+    assert!(misleading.is_eos());
+    misleading.flags = EOS;
+    misleading.sequence += 1;
+    misleading.granule_position += 1_024;
+    let nested = encode_page(misleading, &[1], &[0]).unwrap();
+
+    for single_page in [true, false] {
+        let mut ignored = PacketWriter::new(Vec::new(), 534);
+        if single_page {
+            // The real terminal page has BOS|EOS. Its unknown codec payload
+            // ends in independently CRC-valid bytes with the Vorbis serial.
+            let mut payload = b"future codec".to_vec();
+            payload.extend_from_slice(&nested);
+            ignored.write_packet(&payload, 0, true).unwrap();
+        } else {
+            // PacketWriter isolates the first packet on its BOS page. The real
+            // terminal page now has EOS alone, but belongs to another serial.
+            ignored.write_packet(b"future codec", 0, false).unwrap();
+            ignored.write_packet(&nested, 0, true).unwrap();
+        }
+        let chain = ignored.into_inner();
+        let mut pages = PageReader::new(chain.as_slice());
+        let mut terminal = None;
+        while let Some(page) = pages.next_page().unwrap() {
+            terminal = Some(page.page.header());
+        }
+        assert_eq!(
+            terminal.unwrap().flags,
+            EOS | if single_page { BOS } else { 0 }
+        );
+        let mut bytes = original.clone();
+        bytes.extend_from_slice(&chain);
+        assert!(bytes.ends_with(&nested));
+
+        // Full framing sees one unchanged Vorbis stream and an ignored chain.
+        // A bounded scan must defer instead of treating its payload as a page.
+        let index = VorbisIndex::read(&mut Cursor::new(&bytes), options).unwrap();
+        assert_eq!(index.streams().len(), 1);
+        assert_eq!(index.container().streams().len(), 2);
+        assert_eq!(index.streams()[0].end, expected_end);
+        assert_eq!(
+            VorbisIndex::probe_duration(&mut Cursor::new(&bytes), options).unwrap(),
+            None,
+            "nested EOS in ignored chain, single_page={single_page}"
+        );
+        assert_eq!(
+            VorbisIndex::probe_recoverable_duration(&mut Cursor::new(&bytes), options).unwrap(),
+            None,
+            "recoverable duration accepted nested EOS, single_page={single_page}"
+        );
+        assert!(
+            OggLinearReader::try_open(Cursor::new(&bytes), options).is_err(),
+            "linear opener accepted nested EOS, single_page={single_page}"
+        );
+    }
+}
+
+#[test]
 fn indexed_packet_starts_match_sequential_overlap_boundaries() {
     for bytes in [
         STEREO.to_vec(),
