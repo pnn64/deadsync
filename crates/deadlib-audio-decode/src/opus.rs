@@ -10,6 +10,9 @@ const OPUS_TAGS_MAGIC: &[u8; 8] = b"OpusTags";
 // Opus decode/sample time is always expressed on a 48 kHz timeline.
 const OPUS_DECODE_RATE_HZ: u32 = 48_000;
 const OPUS_MAX_PACKET_FRAMES: usize = 5760;
+// RFC 7845 section 4.6 recommends at least 80 ms for decoder convergence.
+// This does not guarantee PCM identical to uninterrupted decoding. Starting at
+// an earlier Ogg page can require more work than the nominal preroll duration.
 const OPUS_SEEK_PREROLL_FRAMES: u64 = (OPUS_DECODE_RATE_HZ as u64 * 80) / 1000;
 const OPUS_LINEAR_SEEK_FRAMES: u64 = OPUS_MAX_PACKET_FRAMES as u64;
 
