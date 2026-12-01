@@ -9,9 +9,15 @@ pub(super) struct Packet<T = Vec<u8>> {
     pub granule: u64,
     pub last_in_page: bool,
     pub last_in_stream: bool,
+    pub page_is_eos: bool,
 }
 
 type Pages = PageReader<BufReader<File>>;
+
+pub(super) enum SeekStart {
+    Beginning,
+    Page,
+}
 
 pub(super) struct PacketReader {
     pages: Pages,
@@ -74,6 +80,7 @@ impl PacketReader {
                     granule: header.granule_position,
                     last_in_page: true,
                     last_in_stream: header.is_eos(),
+                    page_is_eos: header.is_eos(),
                 }));
             }
 
@@ -85,6 +92,7 @@ impl PacketReader {
                     granule: header.granule_position,
                     last_in_page: current.info.granule_position.is_some(),
                     last_in_stream: current.info.last_in_stream,
+                    page_is_eos: header.is_eos(),
                 });
                 ControlFlow::Break(())
             })?;
@@ -94,14 +102,16 @@ impl PacketReader {
         }
     }
 
-    pub fn seek_granule(&mut self, serial: u32, target: u64) -> Result<bool, Error> {
+    pub fn seek_granule(&mut self, serial: u32, target: u64) -> Result<SeekStart, Error> {
         self.pending_page = false;
         let Some(offset) = self.find_start(serial, target)? else {
-            return Ok(false);
+            self.pages.seek(0)?;
+            self.capture = None;
+            return Ok(SeekStart::Beginning);
         };
         self.pages.seek(offset)?;
         self.capture = Some((serial, PacketCapture::new(serial, Limits::default())));
-        Ok(true)
+        Ok(SeekStart::Page)
     }
 
     fn find_start(&mut self, serial: u32, target: u64) -> Result<Option<u64>, Error> {
@@ -110,7 +120,7 @@ impl PacketReader {
             return Ok(None);
         };
         if target == 0 {
-            return Ok(Some(begin.offset));
+            return Ok(None);
         }
 
         let file_size = self.pages.get_ref().get_ref().metadata()?.len();
@@ -119,23 +129,25 @@ impl PacketReader {
             let Some(page) = next_boundary(&mut self.pages, serial)? else {
                 return Ok(None);
             };
-            if page.header.granule_position == target {
+            if page.header.granule_position == target && !page.header.is_eos() {
                 return Ok(Some(page.offset));
             }
-            if page.header.granule_position > target {
+            if page.header.granule_position > target || page.header.is_eos() {
                 break page;
-            }
-            if page.header.is_eos() {
-                return Ok(None);
             }
         };
 
         // Preserve the established Opus pre-roll page selection. A target
         // bracketed by adjacent pages uses the later page. If scanning from a
         // midpoint skips directly to a known boundary, use the previous page
-        // with a completed packet instead.
+        // with a completed packet instead. An EOS granule may trim the final
+        // packet, so it cannot establish that page's starting clock. Decode
+        // from the preceding non-EOS boundary, or the stream beginning.
         loop {
             if end.header.sequence.wrapping_sub(begin.header.sequence) <= 1 {
+                if end.header.is_eos() {
+                    return Ok((begin.header.granule_position != 0).then_some(begin.offset));
+                }
                 return Ok(Some(end.offset));
             }
             let middle = begin.cursor.midpoint(end.cursor);
@@ -147,22 +159,20 @@ impl PacketReader {
                 || page.header.sequence == end.header.sequence
             {
                 self.pages.seek(begin.cursor)?;
-                let mut offset = begin.offset;
-                while let Some(page) = self.pages.next_page()? {
-                    let header = page.page.header();
-                    if header.serial != serial || header.granule_position == u64::MAX {
+                let mut offset = (begin.header.granule_position != 0).then_some(begin.offset);
+                while let Some(page) = next_boundary(&mut self.pages, serial)? {
+                    let header = page.header;
+                    if header.granule_position == u64::MAX {
                         continue;
                     }
-                    if header.granule_position >= target {
-                        return Ok(Some(offset));
+                    if header.granule_position >= target || header.is_eos() {
+                        return Ok(offset);
                     }
-                    if page.page.completed_packets() != 0 {
-                        offset = page.offset;
-                    }
+                    offset = (header.granule_position != 0).then_some(page.offset);
                 }
                 return Ok(None);
             }
-            if page.header.granule_position >= target {
+            if page.header.granule_position >= target || page.header.is_eos() {
                 end = page;
             } else {
                 begin = page;

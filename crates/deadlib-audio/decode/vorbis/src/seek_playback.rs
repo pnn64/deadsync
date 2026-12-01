@@ -318,43 +318,46 @@ pub(super) fn probe_boundaries<R: Read + Seek>(
     if tail.len() as u64 != length - tail_start {
         return Ok(None);
     }
-    let mut final_gp = None;
+    let mut final_page = None;
     for (offset, capture) in tail.windows(4).enumerate() {
-        if capture != b"OggS"
-            || tail
-                .get(offset + 5)
-                .is_none_or(|&flags| flags & !container::CONTINUED != container::EOS)
-        {
+        if capture != b"OggS" {
             continue;
         }
         let Ok((page, size)) = Page::parse(&tail[offset..]) else {
             continue;
         };
-        let header = page.header();
-        if offset + size != tail.len()
-            || header.serial != first_audio.header.serial
-            || header.sequence <= first_audio.header.sequence
-            || header.sequence as usize >= options.max_index_pages
-            || page.completed_packets() == 0
-            || page.lacing().last() == Some(&255)
-            || header.granule_position < first_audio.header.granule_position
-            || (header.is_continued()
-                && !allow_missing_eos_prefix
-                && !has_packet_prefix(&tail[..offset], header))
-        {
+        if offset + size != tail.len() {
             continue;
         }
-        if final_gp.is_some() {
+        // Packet bodies may contain independently CRC-valid pages. Count every
+        // terminal candidate before filtering its codec or flags, so a foreign
+        // outer page cannot hide a matching nested EOS at the same physical end.
+        if final_page.is_some() {
             return Ok(None);
         }
-        if granule(header.granule_position)? < origin.max(0) as u64 {
-            return Ok(None);
-        }
-        final_gp = Some(header.granule_position);
+        final_page = Some((offset, page));
     }
-    let Some(end_granule) = final_gp else {
+    let Some((offset, page)) = final_page else {
         return Ok(None);
     };
+    let header = page.header();
+    if header.flags & !container::CONTINUED != container::EOS
+        || header.serial != first_audio.header.serial
+        || header.sequence <= first_audio.header.sequence
+        || header.sequence as usize >= options.max_index_pages
+        || page.completed_packets() == 0
+        || page.lacing().last() == Some(&255)
+        || header.granule_position < first_audio.header.granule_position
+        || (header.is_continued()
+            && !allow_missing_eos_prefix
+            && !has_packet_prefix(&tail[..offset], header))
+    {
+        return Ok(None);
+    }
+    let end_granule = granule(header.granule_position)?;
+    if end_granule < origin.max(0) as u64 {
+        return Ok(None);
+    }
     let mut stream = builder.streams.pop().unwrap();
     let start_granule = origin.max(0) as u64;
     let frames = end_granule - start_granule;

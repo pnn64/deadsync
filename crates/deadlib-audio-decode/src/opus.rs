@@ -1,7 +1,7 @@
 mod ogg;
 
 use deadlib_audio_decode_opus::{Error as OpusError, OpusDecoder, packet as opus_packet};
-use ogg::{Packet, PacketReader};
+use ogg::{Packet, PacketReader, SeekStart};
 use std::fs::File;
 use std::path::Path;
 
@@ -27,6 +27,7 @@ pub struct Reader {
     channels: usize,
     pre_skip_frames: usize,
     encoded_packet: Vec<u8>,
+    seek_packets: std::vec::IntoIter<Packet>,
     pending: Option<Vec<i16>>,
     skip_frames: usize,
     cursor_frames: u64,
@@ -61,6 +62,7 @@ pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Err
         channels: header.channels,
         pre_skip_frames: header.pre_skip_frames,
         encoded_packet: Vec::new(),
+        seek_packets: Vec::new().into_iter(),
         pending: None,
         skip_frames: header.pre_skip_frames,
         cursor_frames: 0,
@@ -150,37 +152,39 @@ impl Reader {
         }
         let seek_frame = target_frame.saturating_sub(OPUS_SEEK_PREROLL_FRAMES);
         let seek_granule = seek_frame.saturating_add(self.pre_skip_frames as u64);
-        if !self.reader.seek_granule(self.stream_serial, seek_granule)? {
-            self.pending = None;
-            self.ended = true;
-            return Ok(());
-        }
+        let start = self.reader.seek_granule(self.stream_serial, seek_granule)?;
         self.decoder.reset_state().map_err(opus_error)?;
         self.pending = None;
+        self.seek_packets = Vec::new().into_iter();
         self.skip_frames = 0;
         self.ended = false;
 
-        let Some((packets, first_packet_granule)) = self.collect_seek_page()? else {
-            self.ended = true;
-            return Ok(());
-        };
-
-        self.decoded_frames = first_packet_granule;
-        self.skip_frames = self
-            .pre_skip_frames
-            .saturating_sub(first_packet_granule as usize);
-        self.cursor_frames = first_packet_granule.saturating_sub(self.pre_skip_frames as u64);
-
-        let mut decoded = Vec::new();
-        for packet in packets {
-            if !self.decode_packet_into(&packet, &mut decoded)? {
-                continue;
+        match start {
+            SeekStart::Beginning => {
+                let header = read_headers(&mut self.reader)?;
+                if header.stream_serial != self.stream_serial {
+                    return Err("Opus seek switched logical streams".into());
+                }
+                self.decoded_frames = 0;
+                self.cursor_frames = 0;
+                self.skip_frames = self.pre_skip_frames;
             }
-            if self.finish_seek_packet(&mut decoded, target_frame) {
-                return Ok(());
+            SeekStart::Page => {
+                let Some((packets, first_packet_granule)) = self.collect_seek_page()? else {
+                    self.ended = true;
+                    return Ok(());
+                };
+                self.decoded_frames = first_packet_granule;
+                self.skip_frames = self
+                    .pre_skip_frames
+                    .saturating_sub(first_packet_granule as usize);
+                self.cursor_frames =
+                    first_packet_granule.saturating_sub(self.pre_skip_frames as u64);
+                // Keep packets after the requested one for subsequent reads.
+                // Collecting a page establishes its clock, not its consumption.
+                self.seek_packets = packets.into_iter();
             }
         }
-
         self.seek_frame_linear(target_frame)
     }
 
@@ -198,13 +202,18 @@ impl Reader {
             return Ok(false);
         }
         loop {
-            let Some(packet) = self
-                .reader
-                .read_packet_reusing(std::mem::take(&mut self.encoded_packet))?
-            else {
-                self.ended = true;
-                out.clear();
-                return Ok(false);
+            let packet = if let Some(packet) = self.seek_packets.next() {
+                packet
+            } else {
+                let Some(packet) = self
+                    .reader
+                    .read_packet_reusing(std::mem::take(&mut self.encoded_packet))?
+                else {
+                    self.ended = true;
+                    out.clear();
+                    return Ok(false);
+                };
+                packet
             };
             let decoded = self.decode_packet_into(&packet, out);
             self.encoded_packet = packet.data;
@@ -240,12 +249,12 @@ impl Reader {
 
     fn finish_seek_packet(&mut self, packet: &mut Vec<i16>, target_frame: u64) -> bool {
         let packet_frames = packet.len() / self.channels;
-        let remaining = target_frame.saturating_sub(self.cursor_frames) as usize;
-        if remaining >= packet_frames {
+        let remaining = target_frame.saturating_sub(self.cursor_frames);
+        if remaining >= packet_frames as u64 {
             self.cursor_frames = self.cursor_frames.saturating_add(packet_frames as u64);
             return false;
         }
-        let drop_samples = remaining * self.channels;
+        let drop_samples = remaining as usize * self.channels;
         crate::resample::drop_front_samples(packet, drop_samples);
         self.pending = Some(std::mem::take(packet));
         self.cursor_frames = target_frame;
@@ -310,9 +319,13 @@ impl Reader {
             .map_err(opus_error)?;
         self.decoded_frames = self.decoded_frames.saturating_add(decoded_frames as u64);
         let mut valid_frames = decoded_frames;
+        if packet.page_is_eos {
+            // The final granule can discard more than the last packet. Apply
+            // it to all packets on that page, while still consuming the page.
+            let allowed_frames = packet.granule.saturating_sub(decoded_before);
+            valid_frames = (valid_frames as u64).min(allowed_frames) as usize;
+        }
         if packet.last_in_stream {
-            let allowed_frames = packet.granule.saturating_sub(decoded_before) as usize;
-            valid_frames = valid_frames.min(allowed_frames);
             self.ended = true;
         }
         if valid_frames == 0 {
