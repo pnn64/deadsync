@@ -149,7 +149,21 @@ struct MusicControl {
     rate_bits: AtomicU32,
     preserve_pitch: AtomicBool,
     generation: AtomicU64,
+    completed: AtomicBool,
     wake: DecoderWake,
+}
+
+impl MusicControl {
+    fn complete(&self, writer: &MusicBlockWriter) {
+        // Pair this store/load with runtime's generation store/completed load.
+        // SeqCst prevents both sides from missing each other's publication:
+        // either this load sees the command, or the manager sees completion
+        // and joins before publishing readiness with the returned writer.
+        self.completed.store(true, Ordering::SeqCst);
+        if !self.stop_signal.load(Ordering::Acquire) {
+            writer.publish_generation_ready(self.generation.load(Ordering::SeqCst));
+        }
+    }
 }
 
 struct DecoderWake {
@@ -291,20 +305,6 @@ impl MusicBackpressure {
         }
         self.transition_published = self.transition_published.saturating_add(1);
         if !self.transition_ready && self.transition_published >= self.transition_prefill_blocks {
-            writer.publish_generation_ready(generation);
-            self.transition_ready = true;
-            if !self.await_render_drain {
-                self.transition = false;
-            }
-        }
-    }
-
-    /// Completes a short or empty stream that cannot reach the normal prefill.
-    /// Empty replacements must also retire queued audio from the old generation.
-    /// A live transition still waits for its render-side drain acknowledgement
-    /// before entering steady pacing.
-    fn finish_generation(&mut self, writer: &MusicBlockWriter, generation: u64) {
-        if self.transition && !self.transition_ready && generation == self.generation {
             writer.publish_generation_ready(generation);
             self.transition_ready = true;
             if !self.await_render_drain {
@@ -466,6 +466,7 @@ pub fn spawn_music_decoder_thread(
         rate_bits: AtomicU32::new(rate.to_bits()),
         preserve_pitch: AtomicBool::new(preserve_pitch),
         generation: AtomicU64::new(context.generation),
+        completed: AtomicBool::new(false),
         wake: DecoderWake::new(),
     });
     let decoder_control = Arc::clone(&control);
@@ -483,7 +484,10 @@ pub fn spawn_music_decoder_thread(
         match result {
             Ok(Ok(())) => {}
             Ok(Err(err)) => error!("Music decoder thread failed: {err}"),
-            Err(_) => error!("Music decoder thread panicked; transport writer recovered."),
+            Err(_) => {
+                decoder_control.complete(&writer);
+                error!("Music decoder thread panicked; transport writer recovered.");
+            }
         }
         writer
     });
@@ -562,12 +566,9 @@ fn music_decoder_thread_loop(
         context,
         &mut backpressure,
     );
-    // A decoder error can leave valid PCM below the normal transition prefill.
-    // Publish completion even when the replacement is empty, while preserving
-    // the original error and checking ownership of the current generation.
-    if !control.stop_signal.load(Ordering::Acquire) {
-        backpressure.finish_generation(writer, control.generation.load(Ordering::Acquire));
-    }
+    // Completion releases a short prefix or an empty pending generation even
+    // if no output block adopted its rate/pitch change. Preserve decode errors.
+    control.complete(writer);
     result
 }
 
@@ -586,6 +587,7 @@ fn decode_music_segments(
         rate_bits,
         preserve_pitch,
         generation,
+        completed: _,
         wake: _,
     } = control;
     let opened = decode::open_file(&path, context.decode_options)?;
@@ -1151,6 +1153,9 @@ fn resample_sfx(
 }
 
 #[cfg(test)]
+static MUSIC_CLOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::{
         DecoderWake, MAX_SFX_PREALLOC_SAMPLES, MusicBackpressure, MusicControl, OutputFormat,
@@ -1164,20 +1169,21 @@ mod tests {
 
     const SAMPLE_RATE: u32 = 48_000;
 
-    fn control(generation: u64) -> MusicControl {
+    pub(super) fn control(generation: u64) -> MusicControl {
         MusicControl {
             stop_signal: AtomicBool::new(false),
             rate_bits: AtomicU32::new(1.0f32.to_bits()),
             preserve_pitch: AtomicBool::new(false),
             generation: AtomicU64::new(generation),
+            completed: AtomicBool::new(false),
             wake: DecoderWake::new(),
         }
     }
 
-    struct TerminalWav(std::path::PathBuf);
+    pub(super) struct TerminalWav(pub(super) std::path::PathBuf);
 
     impl TerminalWav {
-        fn new(actual_frames: u32, declared_frames: u32) -> Self {
+        pub(super) fn new(actual_frames: u32, declared_frames: u32) -> Self {
             static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
             let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
@@ -1518,36 +1524,6 @@ mod tests {
             backpressure.high_blocks + 1
         );
         assert!(next > 1.0);
-    }
-
-    #[test]
-    fn short_initial_stream_publishes_its_partial_prefill_at_eof() {
-        const CHANNELS: usize = 2;
-        const GENERATION: u64 = 21;
-        let (mut stream, _render) = music_transport(SAMPLE_RATE, CHANNELS);
-        let control = control(GENERATION);
-        let mut backpressure =
-            MusicBackpressure::new(SAMPLE_RATE, stream.writer.capacity_blocks(), GENERATION);
-        let samples = [1, -1];
-        push_music_block(
-            &mut stream.writer,
-            &samples,
-            CHANNELS,
-            MusicBlockTiming {
-                generation: GENERATION,
-                music_start_sec: 0.0,
-                music_sec_per_frame: 1.0 / f64::from(SAMPLE_RATE),
-            },
-            &control,
-            &mut backpressure,
-        )
-        .expect("short stream block publishes");
-
-        assert!(backpressure.transition);
-        assert!(!backpressure.transition_ready);
-        backpressure.finish_generation(&stream.writer, GENERATION);
-        assert!(backpressure.transition_ready);
-        assert!(!backpressure.transition);
     }
 
     #[test]
