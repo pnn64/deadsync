@@ -514,3 +514,224 @@ fn preroll_at_recovered_end_uses_the_last_allowed_page() {
         .is_err()
     );
 }
+
+fn assert_timed_ranges(
+    reader: &mut OggLinearReader<Cursor<&[u8]>>,
+    intact: &[Vec<f32>],
+    ranges: &[(u64, u64)],
+) {
+    let mut range = 0;
+    let mut next = ranges.first().map_or(0, |&(start, _)| start);
+    for _ in 0..128 {
+        let more = reader
+            .read_packet_timed(|event| {
+                if let OggEvent::Pcm(block) = event {
+                    while range < ranges.len() && next == ranges[range].1 {
+                        range += 1;
+                        if let Some(&(start, _)) = ranges.get(range) {
+                            next = start;
+                        }
+                    }
+                    assert!(range < ranges.len(), "unexpected timed tail PCM");
+                    assert_eq!(block.start_frame, next, "wrong source clock after loss");
+                    assert!(block.pcm.frames != 0);
+                    let end = next + block.pcm.frames as u64;
+                    assert!(
+                        end <= ranges[range].1,
+                        "packet crossed an unavailable interval"
+                    );
+                    for (plane, expected) in block.pcm.planes().zip(intact) {
+                        assert_eq!(plane, &expected[next as usize..end as usize]);
+                    }
+                    next = end;
+                }
+            })
+            .unwrap();
+        if !more {
+            while range < ranges.len() && next == ranges[range].1 {
+                range += 1;
+                if let Some(&(start, _)) = ranges.get(range) {
+                    next = start;
+                }
+            }
+            assert_eq!(
+                range,
+                ranges.len(),
+                "timed playback lost a verified interval"
+            );
+            assert_eq!(reader.position(), reader.selected().end.emitted_frames);
+            return;
+        }
+    }
+    panic!("timed playback failed to make progress through the bounded fixture");
+}
+
+#[test]
+fn timed_playback_reanchors_known_and_delayed_survivors() {
+    let bank = Bank::new();
+    let span = (bank.sizes[1] / 2) as u64;
+    for continued in [false, true] {
+        let fixture = fixture(
+            &bank,
+            vec![
+                bank.longs(3),
+                bank.longs(2),
+                bank.longs(3),
+                bank.longs(2),
+                bank.longs(2),
+            ],
+            End::Audio(1),
+            continued.then_some(2),
+        );
+        let intact = full(&fixture);
+        let prefix_end = fixture.page_ends[0];
+        // A continued leading packet cannot be assembled. The next complete
+        // packet supplies pre-roll, so that variant skips two packet endpoints.
+        let first_clean = fixture.page_ends[1] + span * if continued { 2 } else { 1 };
+        for crc in [false, true] {
+            for unknown in [&[][..], &[2][..]] {
+                let bytes = damage(&fixture, &[1], unknown, crc);
+                for start in [0, prefix_end - 257] {
+                    let mut reader = open(&bytes);
+                    if start != 0 {
+                        assert!(reader.try_seek(start).unwrap());
+                    }
+                    assert_timed_ranges(
+                        &mut reader,
+                        &intact,
+                        &[(start, prefix_end), (first_clean, fixture.end)],
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn timed_playback_uses_known_nil_eos_for_unknown_survivors() {
+    let bank = Bank::new();
+    let span = (bank.sizes[1] / 2) as u64;
+    for surviving in [0, 1, 3] {
+        let mut groups = vec![bank.longs(3), bank.longs(2)];
+        if surviving != 0 {
+            groups.push(bank.longs(surviving));
+        }
+        let fixture = fixture(&bank, groups, End::Nil, None);
+        let intact = full(&fixture);
+        let mut ranges = vec![(0, fixture.page_ends[0])];
+        if surviving > 1 {
+            ranges.push((fixture.page_ends[1] + span, fixture.end));
+        }
+        for crc in [false, true] {
+            let bytes = damage(&fixture, &[1], if surviving == 0 { &[] } else { &[2] }, crc);
+            assert_timed_ranges(&mut open(&bytes), &intact, &ranges);
+        }
+    }
+}
+
+#[test]
+fn timed_playback_declines_unanchored_eos_and_physical_tails() {
+    let bank = Bank::new();
+    for ending in [End::Audio(0), End::Audio(1), End::Empty, End::NonAudio] {
+        let fixture = fixture(
+            &bank,
+            vec![bank.longs(3), bank.longs(2), bank.longs(3)],
+            ending,
+            None,
+        );
+        let intact = full(&fixture);
+        for crc in [false, true] {
+            for unknown in [&[][..], &[2][..]] {
+                if unknown.is_empty() && !matches!(ending, End::Audio(_)) {
+                    continue;
+                }
+                let bytes = damage(&fixture, &[1], unknown, crc);
+                let mut reader = open(&bytes);
+                assert_timed_ranges(&mut reader, &intact, &[(0, fixture.page_ends[0])]);
+                assert!(reader.try_seek(1).unwrap());
+                for (got, expected) in window(&mut reader, 32).iter().zip(&intact) {
+                    assert_eq!(got, &expected[1..33]);
+                }
+            }
+        }
+    }
+
+    let fixture = fixture(
+        &bank,
+        vec![bank.longs(3), bank.longs(2), bank.longs(3)],
+        End::Nil,
+        None,
+    );
+    let intact = full(&fixture);
+    for unknown in [&[][..], &[2][..]] {
+        let mut layout = pages(&damage(&fixture, &[1], unknown, false));
+        layout.pop(); // The verified non-EOS prefix is now the physical end.
+        let bytes = layout.concat();
+        let mut ranges = vec![(0, fixture.page_ends[0])];
+        if unknown.is_empty() {
+            ranges.push((
+                fixture.page_ends[1] + (bank.sizes[1] / 2) as u64,
+                fixture.end,
+            ));
+        }
+        let mut reader = open(&bytes);
+        assert_timed_ranges(&mut reader, &intact, &ranges);
+    }
+}
+
+#[test]
+fn timed_playback_restarts_recovery_after_a_second_gap() {
+    let bank = Bank::new();
+    let span = (bank.sizes[1] / 2) as u64;
+    let fixture = fixture(
+        &bank,
+        vec![
+            bank.longs(3),
+            bank.longs(2),
+            bank.longs(2),
+            bank.longs(2),
+            bank.longs(3),
+            bank.longs(2),
+        ],
+        End::Audio(1),
+        None,
+    );
+    let intact = full(&fixture);
+    for crc in [false, true] {
+        for unknown in [&[][..], &[2][..]] {
+            let bytes = damage(&fixture, &[1, 3], unknown, crc);
+            let mut ranges = vec![(0, fixture.page_ends[0])];
+            if unknown.is_empty() {
+                ranges.push((fixture.page_ends[1] + span, fixture.page_ends[2]));
+            }
+            ranges.push((fixture.page_ends[3] + span, fixture.end));
+            assert_timed_ranges(&mut open(&bytes), &intact, &ranges);
+        }
+    }
+}
+
+#[test]
+fn timed_and_sequential_policies_require_a_seek_between_them() {
+    let bank = Bank::new();
+    let fixture = fixture(
+        &bank,
+        vec![bank.longs(3), bank.longs(3)],
+        End::Audio(1),
+        None,
+    );
+    let intact = full(&fixture);
+    let mut reader = open(&fixture.bytes);
+    assert!(reader.read_packet(|_| {}).unwrap());
+    assert!(matches!(
+        reader.read_packet_timed(|_| {}),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(reader.read_packet(|_| {}), Err(Error::Failed)));
+    assert!(reader.try_seek(0).unwrap());
+    assert_timed_ranges(&mut reader, &intact, &[(0, fixture.end)]);
+    assert!(matches!(reader.read_packet(|_| {}), Err(Error::Invalid(_))));
+    assert!(reader.try_seek(1).unwrap());
+    for (got, expected) in window(&mut reader, 32).iter().zip(&intact) {
+        assert_eq!(got, &expected[1..33]);
+    }
+}

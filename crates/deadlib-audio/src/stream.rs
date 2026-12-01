@@ -694,7 +694,11 @@ fn decode_music_segments(
         } else {
             0
         };
-        let mut to_drop_in: u64 = if seek_ok { 0 } else { start_floor };
+        let first_input_frame = if seek_ok {
+            seek_start_frame
+        } else {
+            start_floor
+        };
         let fade_in_frames = secs_to_frames(cut.fade_in_sec, out_hz);
         let fade_out_frames = secs_to_frames(cut.fade_out_sec, out_hz);
         let mut frames_left_out: Option<u64> = if cut.length_sec.is_finite() {
@@ -725,54 +729,72 @@ fn decode_music_segments(
         let mut next_music_output_sec =
             music_output_start_sec(seek_ok, seek_start_frame, cut.start_sec, in_hz);
 
-        #[inline(always)]
-        fn cap_out_frames(
-            out_tmp: &mut Vec<i16>,
-            out_ch: usize,
-            frames_left_out: &mut Option<u64>,
-        ) -> bool {
-            if let Some(left) = frames_left_out {
-                let frames = out_tmp.len() / out_ch;
-                if *left == 0 {
-                    out_tmp.clear();
-                    return true;
-                }
-                if (frames as u64) > *left {
-                    out_tmp.truncate((*left as usize) * out_ch);
-                    *left = 0;
-                    return true;
-                }
-                *left -= frames as u64;
-            }
-            false
-        }
-
         out_tmp.clear();
         pkt_buf.clear();
+        let mut next_input_frame = if seek_ok { seek_start_frame } else { 0 };
+        let mut pending_packet_start = None;
+        // Only the unconfirmed remainder of one produced chunk is held in
+        // out_tmp. Keep its original timing when later input makes it playable.
+        let mut pending_output: Option<(f64, u64)> = None;
+        let mut stages_have_input = false;
 
         loop {
             if stop.load(Ordering::Acquire) {
                 break 'main_loop;
             }
-            let eof = !reader.read_dec_packet_into(&mut pkt_buf)?;
-            if eof {
-                pkt_buf.clear();
-                stages.finish();
+            let packet_start = if let Some(start) = pending_packet_start.take() {
+                // The old interval has drained. Recovered audio has its own
+                // overlap/filter history and starts at its verified source time.
+                stages.reset();
+                stages_have_input = false;
+                preroll_out_frames = 0;
+                next_music_output_sec = first_input_frame.max(start) as f64 / f64::from(in_hz);
+                Some(start)
+            } else {
+                reader.read_playback_packet_into(&mut pkt_buf)?
+            };
+            let eof = packet_start.is_none();
+            let boundary = packet_start
+                .filter(|&start| start != next_input_frame)
+                .map(|start| {
+                    // Retain the new packet while flushing only the healthy
+                    // interval. Its timestamp must not label buffered old PCM.
+                    pending_packet_start = Some(start);
+                    let end = next_input_frame;
+                    next_input_frame = start;
+                    end as f64 / f64::from(in_hz)
+                })
+                .or_else(|| {
+                    // A terminal tail may be declined without yielding a new
+                    // packet. Drain only through the last actual source PCM.
+                    (eof && reader.current_frame() > next_input_frame)
+                        .then_some(next_input_frame as f64 / f64::from(in_hz))
+                });
+            let draining = eof || boundary.is_some();
+            if draining {
+                // A seek can clamp directly to EOF. With no source input,
+                // resampler padding would invent both audio and a timing map.
+                if stages_have_input {
+                    stages.finish();
+                }
             } else if pkt_buf.is_empty() {
                 continue;
+            } else {
+                next_input_frame = packet_start.unwrap() + (pkt_buf.len() / in_ch) as u64;
             }
-            let mut slice = &pkt_buf[..];
-            if !eof && to_drop_in > 0 {
+            let mut slice = if draining { &[][..] } else { &pkt_buf[..] };
+            if !draining {
                 let pkt_frames = (pkt_buf.len() / in_ch) as u64;
+                // A source-clock jump can pass a cut which was being reached
+                // by decoding from zero. Drop by source position, not PCM count.
+                let to_drop_in = first_input_frame.saturating_sub(packet_start.unwrap());
                 if to_drop_in >= pkt_frames {
-                    to_drop_in -= pkt_frames;
                     continue;
                 }
                 let drop_samples = (to_drop_in as usize) * in_ch;
                 slice = &pkt_buf[drop_samples..];
-                to_drop_in = 0;
             }
-            if !eof {
+            if !draining {
                 // Load the generation before the settings it tags — see note above.
                 output_generation = generation.load(Ordering::Acquire);
                 let desired_rate = f32::from_bits(rate_bits.load(Ordering::Acquire));
@@ -783,15 +805,48 @@ fn decode_music_segments(
                 };
                 desired_rate = desired_rate.clamp(MIN_MUSIC_RATE, MAX_MUSIC_RATE);
                 let desired_pp = preserve_pitch.load(Ordering::Acquire);
-                if (desired_rate - current_rate_f32).abs() > RATE_EPS || desired_pp != current_pp {
+                let settings_changed =
+                    (desired_rate - current_rate_f32).abs() > RATE_EPS || desired_pp != current_pp;
+                if let Some((step, produced_generation)) = pending_output
+                    && (produced_generation != output_generation || settings_changed)
+                {
+                    // A control can replace this stage with the direct path.
+                    // Retire its held output with the same cut/source accounting
+                    // as a superseded queued block, using the producing step.
+                    let frames =
+                        ((out_tmp.len() / out_ch) as u64).min(frames_left_out.unwrap_or(u64::MAX));
+                    if let Some(left) = &mut frames_left_out {
+                        *left -= frames;
+                    }
+                    frames_emitted_total = frames_emitted_total.saturating_add(frames);
+                    next_music_output_sec = (frames as f64).mul_add(step, next_music_output_sec);
+                    out_tmp.clear();
+                    pending_output = None;
+                    if matches!(frames_left_out, Some(0)) {
+                        break;
+                    }
+                }
+                if settings_changed {
+                    let was_direct = stages.is_direct();
                     current_rate_f32 = desired_rate;
                     current_pp = desired_pp;
                     stages.set_rate(current_rate_f32, current_pp)?;
+                    if !was_direct && stages.is_direct() {
+                        // Retired buffered output can run ahead of this packet.
+                        // Start direct PCM at its actual input position while
+                        // preserving the initial cut's existing clock convention.
+                        let slice_start =
+                            packet_start.unwrap() + ((pkt_buf.len() - slice.len()) / in_ch) as u64;
+                        next_music_output_sec = slice_start as f64 / f64::from(in_hz);
+                    }
                 }
             }
             if stages.is_direct() {
-                if eof {
-                    break;
+                if draining {
+                    if eof {
+                        break;
+                    }
+                    continue;
                 }
                 let music_sec_per_frame = 1.0 / f64::from(out_hz.max(1));
                 let mut direct = slice;
@@ -866,12 +921,21 @@ fn decode_music_segments(
                 }
                 continue;
             }
-            if !eof {
+            if !draining {
                 stages.push(slice);
+                stages_have_input = true;
             }
-            while let Some(music_sec_per_frame) = stages.pull(&mut out_tmp, out_ch)? {
+            loop {
+                let (music_sec_per_frame, block_generation, held) =
+                    if let Some((step, tag)) = pending_output.take() {
+                        (step, tag, true)
+                    } else if let Some(step) = stages.pull(&mut out_tmp, out_ch)? {
+                        (step, output_generation, false)
+                    } else {
+                        break;
+                    };
                 let produced_frames = out_tmp.len() / out_ch;
-                if preroll_out_frames > 0 {
+                if !held && preroll_out_frames > 0 {
                     let drop_frames = (preroll_out_frames as usize).min(produced_frames);
                     let drop_samples = drop_frames * out_ch;
                     if drop_samples > 0 {
@@ -881,19 +945,47 @@ fn decode_music_segments(
                             .mul_add(music_sec_per_frame, next_music_output_sec);
                     }
                 }
-                let finished = cap_out_frames(&mut out_tmp, out_ch, &mut frames_left_out);
-                if !out_tmp.is_empty() {
-                    if let Some(fade) = fade_spec {
-                        apply_fade_envelope(&mut out_tmp, out_ch, frames_emitted_total, fade);
-                    }
+                let available = out_tmp.len() / out_ch;
+                let requested =
+                    (available as u64).min(frames_left_out.unwrap_or(u64::MAX)) as usize;
+                if !held && let Some(fade) = fade_spec {
+                    // The envelope interpolates across the produced chunk.
+                    // Apply it once before a timing hold splits that chunk.
+                    apply_fade_envelope(
+                        &mut out_tmp[..requested * out_ch],
+                        out_ch,
+                        frames_emitted_total,
+                        fade,
+                    );
+                }
+                let confirmed_end = boundary.or_else(|| {
+                    (!draining && is_ogg_stream)
+                        .then_some(next_input_frame as f64 / f64::from(in_hz))
+                });
+                let publish_frames = if let Some(end) = confirmed_end {
+                    // A short SOLA onset can run ahead of received source time.
+                    // Publish only whole confirmed intervals; later contiguous
+                    // input releases the held remainder without changing PCM.
+                    let confirmed = ((end - next_music_output_sec) / music_sec_per_frame)
+                        .floor()
+                        .max(0.0) as usize;
+                    requested.min(confirmed)
+                } else {
+                    requested
+                };
+                let publish_samples = publish_frames * out_ch;
+                if let Some(left) = &mut frames_left_out {
+                    *left -= publish_frames as u64;
+                }
+                if publish_frames != 0 {
                     frames_emitted_total =
-                        frames_emitted_total.saturating_add((out_tmp.len() / out_ch) as u64);
+                        frames_emitted_total.saturating_add(publish_frames as u64);
                     next_music_output_sec = push_music_block(
                         writer,
-                        &out_tmp,
+                        &out_tmp[..publish_samples],
                         out_ch,
                         MusicBlockTiming {
-                            generation: output_generation,
+                            generation: block_generation,
                             music_start_sec: next_music_output_sec,
                             music_sec_per_frame,
                         },
@@ -901,7 +993,18 @@ fn decode_music_segments(
                         backpressure,
                     )?;
                 }
-                if finished {
+                if matches!(frames_left_out, Some(0)) {
+                    break;
+                }
+                if publish_frames < available {
+                    if !draining {
+                        drop_front_samples(&mut out_tmp, publish_samples);
+                        pending_output = Some((music_sec_per_frame, block_generation));
+                    } else {
+                        // The remaining mapped interval is unavailable. No old
+                        // filter/window state crosses into the recovered input.
+                        out_tmp.clear();
+                    }
                     break;
                 }
             }

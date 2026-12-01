@@ -832,6 +832,123 @@ fn known_nil_eos_anchors_missing_granule_tail_after_page_loss() {
     }
 }
 
+fn playback_window(
+    reader: &mut Reader,
+    channels: usize,
+    wanted: usize,
+) -> (Vec<i16>, Vec<(u64, usize)>) {
+    let mut pcm = Vec::new();
+    let mut spans = Vec::new();
+    let mut packet = vec![12_345, -12_345];
+    while pcm.len() / channels < wanted {
+        let Some(start) = reader.read_playback_packet_into(&mut packet).unwrap() else {
+            assert!(packet.is_empty(), "playback EOF clears the packet");
+            break;
+        };
+        let frames = packet.len() / channels;
+        assert!(frames > 0);
+        assert_eq!(reader.current_frame(), start + frames as u64);
+        let keep = frames.min(wanted - pcm.len() / channels);
+        spans.push((start, keep));
+        pcm.extend_from_slice(&packet[..keep * channels]);
+    }
+    (pcm, spans)
+}
+
+#[test]
+fn playback_packets_recover_source_time_after_a_healthy_prefix() {
+    for (asset, _, lost) in SEEK_FIXTURES {
+        let pages = asset_pages(asset);
+        let original = TempOgg::new(&pages.concat());
+        let clean = decode(original.path());
+        let lower = granule(&pages[lost - 1]);
+        let first = first_decodable_frame(&pages, lost, &clean);
+        for unknown in [false, true] {
+            let mut changed = pages.clone();
+            if unknown {
+                unknown_granule(&mut changed, lost + 1);
+            }
+            for kind in [Damage::Checksum, Damage::Missing] {
+                let fixture = TempOgg::new(&damage(changed.clone(), lost, kind));
+                let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+                // Fresh playback proves the mode is selected without a seek.
+                // Repeated/earlier seeks exercise reset after timed reading.
+                for start in [0, lower - 257, lower - 1, lower - 257] {
+                    if start != 0 {
+                        opened.reader.seek_frame(start).unwrap();
+                    }
+                    let prefix = (lower - start) as usize;
+                    let wanted = prefix + 1024;
+                    let (actual, spans) =
+                        playback_window(&mut opened.reader, clean.channels, wanted);
+                    let mut expected = clean.pcm
+                        [start as usize * clean.channels..lower as usize * clean.channels]
+                        .to_vec();
+                    expected.extend_from_slice(
+                        &clean.pcm[first as usize * clean.channels
+                            ..(first as usize + 1024) * clean.channels],
+                    );
+                    let context = format!("{asset}/{kind:?}/unknown={unknown}/start={start}");
+                    assert_pcm(&actual, &expected, &context);
+                    let mut written = 0;
+                    let mut jumped = false;
+                    for (at, frames) in spans {
+                        let source = if written < prefix {
+                            assert!(written + frames <= prefix, "packet crosses loss: {context}");
+                            start + written as u64
+                        } else {
+                            jumped |= written == prefix;
+                            first + (written - prefix) as u64
+                        };
+                        assert_eq!(at, source, "packet timestamp: {context}");
+                        written += frames;
+                    }
+                    assert!(jumped, "no recovered packet: {context}");
+                    assert_eq!(written, wanted);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn playback_eof_reports_a_declined_tail_without_returning_its_pcm() {
+    for (asset, _, _) in SEEK_FIXTURES {
+        let pages = asset_pages(asset);
+        let lost = pages.len() - 2;
+        let lower = granule(&pages[lost - 1]);
+        let end = granule(pages.last().unwrap());
+        let original = TempOgg::new(&pages.concat());
+        let clean = decode(original.path());
+        for kind in [Damage::Checksum, Damage::Missing] {
+            let fixture = TempOgg::new(&damage(pages.clone(), lost, kind));
+            let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+            opened.reader.seek_frame(lower - 257).unwrap();
+            let (pcm, spans) = playback_window(&mut opened.reader, clean.channels, 2048);
+            assert_pcm(
+                &pcm,
+                &clean.pcm
+                    [(lower as usize - 257) * clean.channels..lower as usize * clean.channels],
+                asset,
+            );
+            assert_eq!(spans.iter().map(|(_, frames)| *frames).sum::<usize>(), 257);
+            assert_eq!(opened.reader.current_frame(), end, "declined tail endpoint");
+            let mut stale = vec![123; 32];
+            assert_eq!(
+                opened.reader.read_playback_packet_into(&mut stale).unwrap(),
+                None
+            );
+            assert!(stale.is_empty());
+            // A successful seek resets the read policy and terminal state.
+            opened.reader.seek_frame(0).unwrap();
+            assert_eq!(
+                read_window(&mut opened.reader, clean.channels, 256),
+                clean.pcm[..256 * clean.channels]
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires the rebuilt pinned DEADLIB_LIBVORBIS_ORACLE with oggpcm16recover"]
 fn recovery_pcm16_matches_pinned_libvorbis() {
