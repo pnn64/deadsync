@@ -217,6 +217,7 @@ fn stretched_worker_preserves_cuts_fades_channels_and_timing() {
     drop(wav);
 
     live_and_looped_playback();
+    live_changes_after_eof_retire_queued_audio();
     early_decode_error_releases_its_valid_prefix();
     empty_replacement_discards_old_audio();
     damaged_ogg_seek_uses_the_recovered_frame_clock();
@@ -357,6 +358,214 @@ fn live_and_looped_playback() {
     );
     assert!(output.iter().all(|&sample| sample == 0));
     drop(runtime);
+}
+
+fn live_changes_after_eof_retire_queued_audio() {
+    use deadlib_audio::stream::{MusicStreamRuntime, StreamCommand};
+    use deadlib_audio_core::{PlayedMapReader, bump_music_map_generation, music_total_frames};
+    use std::time::{Duration, Instant};
+
+    const HZ: u32 = 48_000;
+    const CALLBACK_FRAMES: usize = 16;
+
+    fn callback(renderer: &mut RenderState, output: &mut [i16]) {
+        output.fill(123);
+        renderer.render(
+            OutputBufferMut::I16(output),
+            CallbackInfo {
+                anchor_nanos: 5_000_000_000 + music_total_frames() * 1_000_000_000 / u64::from(HZ),
+                clock: CallbackClockSource::Instant,
+            },
+            std::iter::empty(),
+        );
+    }
+
+    fn wait_for_paused_generation(
+        renderer: &mut RenderState,
+        maps: &mut PlayedMapReader,
+        generation: u64,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut output = [0; CALLBACK_FRAMES * 2];
+        loop {
+            callback(renderer, &mut output);
+            assert_eq!(output, [0; CALLBACK_FRAMES * 2]);
+            let mut observed = false;
+            while let Some((tag, segment)) = maps.pop() {
+                assert_eq!(tag, generation);
+                assert_eq!(segment.frames, CALLBACK_FRAMES as i64);
+                assert_eq!(segment.music_sec_per_frame, 0.0);
+                observed = true;
+            }
+            if observed {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "short decoder never became ready"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    for mode in ["rate", "pitch", "rapid"] {
+        // Less than the 100 ms prefill, with three output blocks. Readiness can
+        // only be published by completion, while paused callbacks preserve the
+        // whole queue. A later cut has distinct PCM and an independent origin.
+        let mut source = vec![12_000; 731];
+        source[512..].fill(-7_000);
+        let wav = Wav::new(&source, HZ);
+        reset_music_stream_clock_state();
+        reset_music_target_gain();
+        let (mut stream, render) = music_transport(HZ, 2);
+        let controls = Arc::new(MixControls::new());
+        controls.set_stream_paused(true);
+        let mut renderer = RenderState::new(render, Arc::clone(&controls), 2);
+        let mut runtime = MusicStreamRuntime::new(
+            stream.writer,
+            OutputFormat {
+                sample_rate_hz: HZ,
+                channels: 2,
+            },
+        );
+        let old_generation = bump_music_map_generation();
+        let initial_rate = if mode == "rate" { 1.0 } else { 1.2 };
+        runtime.handle(StreamCommand::PlayMusic {
+            decode_options: Default::default(),
+            path: wav.0.clone(),
+            cut: Cut::default(),
+            looping: false,
+            rate: initial_rate,
+            preserve_pitch: true,
+            generation: old_generation,
+        });
+        wait_for_paused_generation(&mut renderer, &mut stream.played_map, old_generation);
+
+        controls.set_stream_paused(false);
+        let mut output = [0; CALLBACK_FRAMES * 2];
+        callback(&mut renderer, &mut output);
+        assert_eq!(output, [12_000; CALLBACK_FRAMES * 2], "{mode}");
+        let (tag, segment) = stream.played_map.pop().unwrap();
+        assert_eq!(
+            (tag, segment.frames),
+            (old_generation, CALLBACK_FRAMES as i64)
+        );
+        assert_eq!(segment.music_start_sec, 0.0);
+        assert!(
+            (segment.music_sec_per_frame - f64::from(initial_rate) / f64::from(HZ)).abs() < 1e-12
+        );
+        assert!(stream.played_map.pop().is_none());
+
+        // Commands arrive after terminal readiness, with the old first block
+        // still active and two blocks queued. Pause again so a stalled handoff
+        // cannot appear to succeed simply by consuming all stale samples.
+        controls.set_stream_paused(true);
+        let generation = bump_music_map_generation();
+        match mode {
+            "rate" => runtime.handle(StreamCommand::SetMusicRate {
+                rate: 1.2,
+                generation,
+            }),
+            "pitch" => runtime.handle(StreamCommand::SetPreservePitch {
+                enabled: false,
+                generation,
+            }),
+            "rapid" => {
+                runtime.handle(StreamCommand::SetMusicRate {
+                    rate: 0.8,
+                    generation,
+                });
+                let generation = bump_music_map_generation();
+                runtime.handle(StreamCommand::SetPreservePitch {
+                    enabled: false,
+                    generation,
+                });
+                let generation = bump_music_map_generation();
+                runtime.handle(StreamCommand::SetMusicRate {
+                    rate: 1.0,
+                    generation,
+                });
+                for _ in 0..2 {
+                    runtime.handle(StreamCommand::SetPreservePitch {
+                        enabled: true,
+                        generation,
+                    });
+                }
+            }
+            _ => unreachable!(),
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            callback(&mut renderer, &mut output);
+            assert_eq!(output, [0; CALLBACK_FRAMES * 2]);
+            let mut stale = false;
+            while let Some((tag, segment)) = stream.played_map.pop() {
+                assert_eq!(
+                    tag, old_generation,
+                    "completed worker invented replacement PCM: {mode}"
+                );
+                assert_eq!(segment.music_sec_per_frame, 0.0);
+                stale = true;
+            }
+            if !stale {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{mode} change after EOF retained old audio and timing"
+            );
+            std::thread::yield_now();
+        }
+        controls.set_stream_paused(false);
+        for _ in 0..2 {
+            callback(&mut renderer, &mut output);
+            assert_eq!(
+                output,
+                [0; CALLBACK_FRAMES * 2],
+                "{mode} replayed old music"
+            );
+            assert!(
+                stream.played_map.pop().is_none(),
+                "{mode} retained stale timing"
+            );
+        }
+
+        // Reusing the same runtime must still produce a new generation, with
+        // its own samples and source origin, after the empty live handoff.
+        controls.set_stream_paused(true);
+        let next_generation = bump_music_map_generation();
+        runtime.handle(StreamCommand::PlayMusic {
+            decode_options: Default::default(),
+            path: wav.0.clone(),
+            cut: Cut {
+                start_sec: 512.25 / f64::from(HZ),
+                length_sec: 32.0 / f64::from(HZ),
+                ..Cut::default()
+            },
+            looping: false,
+            rate: 1.0,
+            preserve_pitch: false,
+            generation: next_generation,
+        });
+        wait_for_paused_generation(&mut renderer, &mut stream.played_map, next_generation);
+        controls.set_stream_paused(false);
+        for start in [512, 528] {
+            callback(&mut renderer, &mut output);
+            assert_eq!(output, [-7_000; CALLBACK_FRAMES * 2], "{mode}");
+            let (tag, segment) = stream.played_map.pop().unwrap();
+            assert_eq!(
+                (tag, segment.frames),
+                (next_generation, CALLBACK_FRAMES as i64)
+            );
+            assert!((segment.music_start_sec - f64::from(start) / f64::from(HZ)).abs() < 1e-12);
+            assert_eq!(segment.music_sec_per_frame, 1.0 / f64::from(HZ));
+            assert!(stream.played_map.pop().is_none());
+        }
+        callback(&mut renderer, &mut output);
+        assert_eq!(output, [0; CALLBACK_FRAMES * 2]);
+        assert!(stream.played_map.pop().is_none());
+        runtime.handle(StreamCommand::StopMusic);
+    }
 }
 
 fn early_decode_error_releases_its_valid_prefix() {

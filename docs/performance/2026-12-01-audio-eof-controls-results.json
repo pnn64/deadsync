@@ -1,0 +1,212 @@
+{
+  "date": "2026-12-01",
+  "timezone": "Europe/Paris",
+  "baseline_commit": "58e11ddfea3e025d132f2a232dfaa6dae99405a4",
+  "baseline_description": "Committed production implementation with the new regression tests added before any production change. Baseline executables were not retained; exact failures and commands are retained below.",
+  "candidate_description": "Working tree identified by the four source hashes before committing this report.",
+  "source_sha256": {
+    "crates/deadlib-audio/src/stream.rs": "64a0997911e4093fdfc324605e300bcdb2404d0d6b56ac63c0eee57a498397ce",
+    "crates/deadlib-audio/src/stream/runtime.rs": "659fa9a445168ebfa8e6b0a733e176aa1ac4bc5316abb0fee51af471e8b010cc",
+    "crates/deadlib-audio/src/stream/silence_perf_tests.rs": "5a0bb0a83e80aa2746f89a4ae17b7bd4a36b15cdf985d2782701df2cf612cbe7",
+    "crates/deadlib-audio/tests/playback.rs": "f050be5b31e395fc3cdba14d1e8b81df5b2d5392e7f92331f36b03f93c8013b0"
+  },
+  "environment": {
+    "platform": "Windows-11-10.0.26100-SP0",
+    "machine": "AMD64",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.0\nLLVM version: 23.1.5\n"
+  },
+  "baseline_tests": {
+    "runtime": {
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "-p",
+        "deadlib-audio",
+        "--lib",
+        "stream::runtime::tests"
+      ],
+      "exit": 101,
+      "totals": {
+        "passed": 0,
+        "failed": 2,
+        "ignored": 0,
+        "measured": 0,
+        "filtered_out": 54
+      },
+      "summaries": [
+        "test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 54 filtered out; finished in 0.01s"
+      ],
+      "warnings": []
+    },
+    "playback": {
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "-p",
+        "deadlib-audio",
+        "--test",
+        "playback"
+      ],
+      "exit": 101,
+      "totals": {
+        "passed": 0,
+        "failed": 1,
+        "ignored": 0,
+        "measured": 0,
+        "filtered_out": 0
+      },
+      "summaries": [
+        "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.07s"
+      ],
+      "warnings": []
+    }
+  },
+  "candidate_tests": {
+    "runtime": {
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "-p",
+        "deadlib-audio",
+        "--lib",
+        "stream::runtime::tests"
+      ],
+      "exit": 0,
+      "totals": {
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0,
+        "measured": 0,
+        "filtered_out": 53
+      },
+      "summaries": [
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 0.02s"
+      ],
+      "warnings": []
+    },
+    "playback": {
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "-p",
+        "deadlib-audio",
+        "--test",
+        "playback"
+      ],
+      "exit": 0,
+      "totals": {
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0,
+        "measured": 0,
+        "filtered_out": 0
+      },
+      "summaries": [
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s"
+      ],
+      "warnings": []
+    },
+    "suite": {
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "-p",
+        "deadlib-audio",
+        "-p",
+        "deadlib-audio-core",
+        "-p",
+        "deadsync-audio-stream"
+      ],
+      "exit": 0,
+      "totals": {
+        "passed": 189,
+        "failed": 0,
+        "ignored": 0,
+        "measured": 0,
+        "filtered_out": 0
+      },
+      "summaries": [
+        "test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s",
+        "test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s",
+        "test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.00s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 134.60s",
+        "test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.74s",
+        "test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      ],
+      "warnings": []
+    }
+  },
+  "failure_evidence": {
+    "after_thread_exit": "The next callback returned 32 samples of 12000 instead of 32 zeros after a rate command.",
+    "pending_before_empty_completion": "A command delivered before a gated empty cut completed also returned 32 old samples instead of silence.",
+    "public_runtime": "A paused rate change after terminal readiness retained old audio and timing until the five-second failure watchdog."
+  },
+  "implementation": {
+    "completion": "Worker completion stores completed=true SeqCst, then publishes its control generation loaded SeqCst unless cancelled.",
+    "commands": "Manager stores the requested generation SeqCst and checks completed SeqCst. Completed workers are joined before readiness is published with the reclaimed writer.",
+    "repeated_controls": "The runtime retains completed-track state while it owns the writer, allowing successive terminal controls. Stop and Play clear that state.",
+    "ownership": "Worker and manager use their owned control/command generation rather than reading a later global generation.",
+    "steady_state": "Per-packet generation loads, DSP arithmetic, ordinary prefill/drain pacing and render callback code are unchanged. No production lock or dependency is added."
+  },
+  "coverage": [
+    "Actual JoinHandle exit before rate-only, pitch-only and successive distinct-generation commands.",
+    "Channel-gated empty completion with a pending rate or pitch command and original decoder context; cancellation variants suppress readiness.",
+    "Held older terminal readiness snapshot released only after the manager publishes the requested generation and sets stop before join.",
+    "Public runtime controls after terminal readiness while paused, with active and queued old samples; repeated controls require the final requested generation.",
+    "Two silent callbacks without stale timing followed by a new play request with exact -7000 PCM and source origins 512/528.",
+    "Existing active loop/rate/pitch transitions, partial valid output after decode errors, empty replacements and damaged Vorbis playback remain covered by the playback integration test."
+  ],
+  "qualifications": [
+    "The 189-test full suite ran on the final production code. Afterwards only the held-snapshot test gate was strengthened; the final three runtime tests were rerun successfully.",
+    "Focused tests are included in the full-suite count and are not additional unique tests.",
+    "The public playback test synchronizes on terminal readiness; the internal runtime test separately waits for actual thread exit.",
+    "The held-snapshot test uses a controlled worker fixture to schedule the terminal publication interleaving. It is not an exhaustive interleaving model checker.",
+    "A completed generation retires queued old audio and returns silence; already decoded samples are not regenerated with new rate or pitch settings.",
+    "Normal success and error paths are tested. Caught-panic completion was reviewed but no decoder panic was injected; shipped abort profiles do not recover from panics.",
+    "No physical audio device, fresh decoder oracle corpus or throughput benchmark was run for this control-path change."
+  ],
+  "artifacts": {
+    "target/audio-decoder-ab/eof-controls-20261201/baseline-runtime.log": {
+      "sha256": "812bbcd0f0b32783f170f0743bac838971e59ee9ae65acc7df65194ce01d692b",
+      "text": "\nrunning 2 tests\ntest stream::runtime::tests::controls_after_worker_exit_retire_active_and_queued_audio ... FAILED\ntest stream::runtime::tests::pending_control_before_empty_completion_retires_old_audio ... FAILED\n\nfailures:\n\n---- stream::runtime::tests::controls_after_worker_exit_retire_active_and_queued_audio stdout ----\n\nthread 'stream::runtime::tests::controls_after_worker_exit_retire_active_and_queued_audio' (15892) panicked at crates\\deadlib-audio\\src\\stream\\runtime.rs:329:13:\nassertion `left == right` failed: controls after worker exit replayed old music\n  left: [12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000]\n right: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n---- stream::runtime::tests::pending_control_before_empty_completion_retires_old_audio stdout ----\n\nthread 'stream::runtime::tests::pending_control_before_empty_completion_retires_old_audio' (53956) panicked at crates\\deadlib-audio\\src\\stream\\runtime.rs:407:13:\nassertion `left == right` failed: pending EOF control never published its empty generation\n  left: [12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000]\n right: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\n\n\nfailures:\n    stream::runtime::tests::controls_after_worker_exit_retire_active_and_queued_audio\n    stream::runtime::tests::pending_control_before_empty_completion_retires_old_audio\n\ntest result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 54 filtered out; finished in 0.01s\n\n\n   Compiling deadlib-audio v0.1.0 (C:\\GitHub\\deadsync\\crates\\deadlib-audio)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.78s\n     Running unittests src\\lib.rs (target\\debug\\build\\deadlib-audio/dd98053579631077\\out\\deadlib_audio-dd98053579631077.exe)\nerror: test failed, to rerun pass `-p deadlib-audio --lib`\n"
+    },
+    "target/audio-decoder-ab/eof-controls-20261201/baseline-playback.log": {
+      "sha256": "da7e887f32a10372dccb8027f0319c0602ec72b3ee7a70d0cefc4d9f7a301220",
+      "text": "\nrunning 1 test\ntest stretched_worker_preserves_cuts_fades_channels_and_timing ... FAILED\n\nfailures:\n\n---- stretched_worker_preserves_cuts_fades_channels_and_timing stdout ----\n\nthread 'stretched_worker_preserves_cuts_fades_channels_and_timing' (56908) panicked at crates\\deadlib-audio\\tests\\playback.rs:513:13:\nrate change after EOF retained old audio and timing\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    stretched_worker_preserves_cuts_fades_channels_and_timing\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.07s\n\n\n   Compiling deadlib-audio v0.1.0 (C:\\GitHub\\deadsync\\crates\\deadlib-audio)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.86s\n     Running tests\\playback.rs (target\\debug\\build\\deadlib-audio/deecbc67c7d57c4e\\out\\playback-deecbc67c7d57c4e.exe)\nerror: test failed, to rerun pass `-p deadlib-audio --test playback`\n"
+    },
+    "target/audio-decoder-ab/eof-controls-20261201/runtime.log": {
+      "sha256": "2b0e19c30593fd51347663c0b41f49aa000ce0580b05435ec41a6c806422cbcd",
+      "text": "\nrunning 3 tests\ntest stream::runtime::tests::controls_after_worker_exit_retire_active_and_queued_audio ... ok\ntest stream::runtime::tests::manager_joins_before_publishing_a_completed_control ... ok\ntest stream::runtime::tests::pending_control_before_empty_completion_retires_old_audio ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 0.02s\n\n\n   Compiling deadlib-audio v0.1.0 (C:\\GitHub\\deadsync\\crates\\deadlib-audio)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.26s\n     Running unittests src\\lib.rs (target\\debug\\build\\deadlib-audio/dd98053579631077\\out\\deadlib_audio-dd98053579631077.exe)\n"
+    },
+    "target/audio-decoder-ab/eof-controls-20261201/playback.log": {
+      "sha256": "d683f4c6e4f8f8a6160beeb4804a84c65f6e0dbe287cb77c13515ec1423b6081",
+      "text": "\nrunning 1 test\ntest stretched_worker_preserves_cuts_fades_channels_and_timing ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s\n\n\n   Compiling deadlib-audio v0.1.0 (C:\\GitHub\\deadsync\\crates\\deadlib-audio)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.29s\n     Running tests\\playback.rs (target\\debug\\build\\deadlib-audio/deecbc67c7d57c4e\\out\\playback-deecbc67c7d57c4e.exe)\n"
+    },
+    "target/audio-decoder-ab/eof-controls-20261201/suite.log": {
+      "sha256": "61f3e0a3a825ffbda8f423930d527d687434790a6c9f90ab534b0248c6276a82",
+      "text": "\nrunning 56 tests\ntest stream::sfx_collect_tests::empty_input_never_exposes_uninitialized_samples ... ok\ntest stream::sfx_collect_tests::empty_packets_and_partial_frames_remain_lossless ... ok\ntest stream::processing::tests::short_stretched_stream_has_no_filtering_or_padded_tail ... ok\ntest stream::sfx_collect_tests::reaching_the_hint_still_reads_later_packets_and_errors ... ok\ntest stream::stretch::perf_tests::fixed_layout_unpacking_handles_block_boundaries_and_reused_buffers ... ok\ntest stream::stretch::tests::correlation_returns_earliest_exact_match ... ok\ntest stream::stretch::tests::cached_crossfade_weights_match_per_sample_formula ... ok\ntest stream::stretch::tests::silence_in_silence_out ... ok\ntest stream::stretch::tests::finish_on_empty_is_noop ... ok\ntest stream::stretch::tests::identity_crossfade_copies_source_samples_bit_for_bit ... ok\ntest stream::stretch::tests::stereo_correlation_matches_scalar_oracle ... ok\ntest stream::stretch::tests::source_prefix_reclaimed_without_growing ... ok\ntest stream::stretch::tests::correlation_checks_final_valid_position ... ok\ntest stream::stretch::tests::sub_window_push_does_not_panic ... ok\ntest stream::stretch::tests::rate_one_is_near_identity_for_sine ... ok\ntest stream::processing::tests::live_stretch_changes_keep_buffered_audio_and_rate_timestamps ... ok\ntest stream::stretch::tests::stereo_channels_produce_independent_output ... ok\ntest stream::sfx_collect_tests::overflow_fallback_keeps_the_whole_triggering_packet_once ... ok\ntest stream::stretch::perf_tests::dispatched_crossfade_matches_scalar_bits ... ok\ntest stream::stretch::tests::rate_one_does_not_stall ... ok\ntest stream::tests::negative_lead_in_silence_scales_with_music_rate ... ok\ntest stream::stretch::perf_tests::crossfade_preserves_original_float_formula_across_pcm_range ... ok\ntest stream::tests::preroll_drop_uses_actual_seek_distance ... ok\ntest stream::tests::live_transition_waits_for_render_drain_before_steady_pacing ... ok\ntest stream::tests::seeked_map_starts_at_decoder_frame ... ok\ntest stream::tests::sfx_capacity_rejects_missing_or_unbounded_hints ... ok\ntest stream::stretch::tests::reset_clears_state ... ok\ntest stream::tests::sfx_capacity_scales_frame_hint_to_output_format ... ok\ntest stream::stretch::tests::mid_stream_rate_change_continues_producing ... ok\ntest stream::tests::generation_transition_can_use_reserved_pool_blocks ... ok\ntest stream::tests::generation_change_cancels_a_backpressured_block ... ok\ntest stream::stretch::tests::cached_cursor_extrema_follow_incremental_streaming ... ok\ntest stream::stretch::tests::finish_flushes_tail ... ok\ntest stream::tests::watermarks_leave_at_least_190_ms_transition_reserve ... ok\ntest stream::stretch::perf_tests::grouped_pcm_scores_preserve_rounding_and_rejection ... ok\ntest stream::tests::common_lead_in_layouts_submit_without_allocator_work ... ok\ntest stream::sfx_collect_tests::exact_and_inaccurate_hints_preserve_all_packet_samples ... ok\ntest stream::stretch::tests::output_length_tracks_speed_ratio ... ok\ntest stream::processing::tests::stretch_keeps_onset_pitch_and_duration_without_a_converter ... ok\ntest stream::perf_tests::warmed_music_tail_needs_no_allocator_work ... ok\ntest stream::stretch::tests::incremental_capped_feed_tracks_speed_ratio ... ok\ntest stream::stretch::perf_tests::correlation_preserves_winners_at_the_exact_float_limit ... ok\ntest stream::tests::partial_prefill_finalization_preserves_the_decode_error ... ok\ntest stream::tests::looping_empty_cuts_finish_without_cancellation ... ok\ntest stream::stretch::perf_tests::retiring_and_refilling_preserves_live_pcm_with_packet_size_changes ... ok\ntest stream::stretch::perf_tests::correlation_matches_scalar_oracle ... ok\ntest stream::processing::tests::stage_switches_and_loop_resets_keep_current_ratio ... ok\ntest stream::stretch::perf_tests::deinterleaving_preserves_every_i16_value_and_channel ... ok\ntest stream::sfx_collect_tests::resampling_has_identical_output_for_decoder_packets_and_bulk_chunks ... ok\ntest stream::perf_tests::silence::silence_preserves_samples_block_boundaries_and_exact_timing ... ok\ntest stream::runtime::tests::controls_after_worker_exit_retire_active_and_queued_audio ... ok\ntest stream::runtime::tests::manager_joins_before_publishing_a_completed_control ... ok\ntest stream::processing::tests::real_conversion_and_pitch_changing_rates_still_resample ... ok\ntest stream::runtime::tests::pending_control_before_empty_completion_retires_old_audio ... ok\ntest stream::stretch::tests::mono_pitch_is_preserved_under_stretch ... ok\ntest stream::stretch::tests::sine_pitch_is_preserved_under_stretch ... ok\n\ntest result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s\n\n\nrunning 1 test\ntest stretched_worker_preserves_cuts_fades_channels_and_timing ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s\n\n\nrunning 56 tests\ntest mixer::tests::f32_to_i16_clamps_full_scale ... ok\ntest mixer::tests::f32_to_i16_maps_midpoint_samples ... ok\ntest mixer::tests::mine_retrigger_works_when_32_voice_pool_is_full ... ok\ntest mixer::tests::menu_sounds_keep_independent_overlapping_voices ... ok\ntest mixer::tests::mine_retrigger_rewinds_one_player_without_stopping_other_players ... ok\ntest mixer::tests::i16_to_f32_maps_full_range ... ok\ntest mixer::tests::stopping_one_bus_only_invalidates_that_bus ... ok\ntest output::tests::linux_backend_names_and_aliases_round_trip ... ok\ntest mixer::tests::reset_bus_reclaims_stale_voices_before_accepting_new_sfx ... ok\ntest mixer::tests::scheduled_onset_drops_when_implausibly_far_ahead ... ok\ntest mixer::tests::scheduled_onset_fires_when_target_already_passed ... ok\ntest position::tests::normalized_music_rate_uses_unity_for_invalid_rate ... ok\ntest mixer::tests::scheduled_onset_pending_when_beyond_buffer ... ok\ntest position::tests::playback_pos_map_invert_round_trips_within_segment ... ok\ntest mixer::tests::mix_controls_keep_bus_policy_outside_the_mixer ... ok\ntest mixer::tests::two_player_mines_pan_to_separate_sides_using_native_balance ... ok\ntest position::tests::fallback_music_position_rate_scales_negative_lead_in ... ok\ntest position::tests::fallback_music_position_sanitizes_invalid_inputs ... ok\ntest render::tests::first_played_span_starts_at_zero_after_decode_delay ... ok\ntest position::tests::fallback_music_position_uses_positive_cut_origin ... ok\ntest render::tests::silent_i16_fast_path_matches_sample_conversion ... ok\ntest render::tests::music_pause_handles_empty_queue_startup_and_generation_changes ... ok\ntest mixer::tests::scheduled_onset_immediate_when_target_zero ... ok\ntest position::tests::playback_pos_map_invert_extrapolates_past_last_segment ... ok\ntest position::tests::playback_pos_map_invert_rejects_empty_and_non_finite ... ok\ntest position::tests::playback_pos_map_validates_slopes_on_insert ... ok\ntest render::tests::sfx_in_later_chunk_clamps_the_whole_f32_callback ... ok\ntest position::tests::playback_pos_map_trims_large_segment_without_emptying ... ok\ntest position::tests::stream_clock_extrapolates_back_before_future_callback_anchor ... ok\ntest render::tests::underrun_zeroes_whole_frames_and_unaligned_tail ... ok\ntest render::tests::target_block_is_retained_while_transition_batch_is_primed ... ok\ntest position::tests::music_clock_seed_is_enabled_for_nonzero_cuts ... ok\ntest ring::tests::partial_pushes_preserve_samples_and_timing ... ok\ntest position::tests::music_nanos_from_seconds_rounds_saturates_and_rejects_non_finite ... ok\ntest position::tests::playback_pos_map_extrapolates_past_last_segment ... ok\ntest render::tests::callback_larger_than_scratch_buffer_is_chunked_without_data_loss ... ok\ntest mixer::tests::scheduled_onset_starts_at_offset_within_buffer ... ok\ntest render::tests::silent_i16_callback_overwrites_the_whole_device_buffer ... ok\ntest position::tests::callback_position_preserves_boundary_arithmetic ... ok\ntest render::tests::reset_reaches_current_audio_behind_a_full_stale_backlog ... ok\ntest ring::tests::pool_survives_saturation_and_recycling ... ok\ntest sfx_ring::tests::sfx_transport_preserves_fifo_and_reuses_capacity ... ok\ntest telemetry::tests::backend_diagnostic_ids_round_trip_on_every_target ... ok\ntest render::tests::mixes_across_callback_and_block_boundaries ... ok\ntest telemetry::tests::clean_callbacks_do_not_read_the_host_clock ... ok\ntest telemetry::tests::diagnostics_read_the_host_clock_at_most_once_per_callback ... ok\ntest telemetry::tests::untraced_underruns_do_not_read_the_host_clock ... ok\ntest ring::tests::saturated_played_map_counts_dropped_records ... ok\ntest render::tests::underrun_reporting_counts_only_complete_frames ... ok\ntest render::tests::stopped_track_does_not_render_an_unpublished_stale_generation ... ok\ntest render::tests::music_pause_retains_samples_and_maps_silence_while_sfx_continue ... ok\ntest render::tests::generation_reset_keeps_old_audio_until_replacement_is_published ... ok\ntest render::tests::gain_ramp_still_advances_once_per_device_frame ... ok\ntest render::tests::generation_reset_discards_active_and_queued_old_audio ... ok\ntest ring::tests::pool_duration_does_not_shrink_with_channel_count ... ok\ntest ring::tests::concurrent_transfer_preserves_order_and_checksum ... ok\n\ntest result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\n\nrunning 6 tests\ntest transport::tests::pool_survives_saturation_and_recycling ... ok\ntest transport::tests::partial_pushes_preserve_samples_and_timing ... ok\ntest transport::tests::saturated_played_map_counts_dropped_records ... ok\ntest transport::tests::pool_duration_does_not_shrink_with_channel_count ... ok\ntest transport::tests::concurrent_transfer_preserves_order_and_checksum ... ok\ntest pushes_preserve_complete_frames_samples_and_timing ... ok\n\ntest result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s\n\n\nrunning 26 tests\ntest render::tests::first_played_span_starts_at_zero_after_decode_delay ... ok\ntest render::tests::silent_i16_fast_path_matches_sample_conversion ... ok\ntest render::tests::callback_larger_than_scratch_buffer_is_chunked_without_data_loss ... ok\ntest ring::tests::pool_survives_saturation_and_recycling ... ok\ntest render::tests::stopped_track_does_not_render_an_unpublished_stale_generation ... ok\ntest render::tests::sfx_in_later_chunk_clamps_the_whole_f32_callback ... ok\ntest mode_parser::modes_preserve_ascii_case_and_unicode_trimming ... ok\ntest ring::tests::saturated_played_map_counts_dropped_records ... ok\ntest ring::tests::partial_pushes_preserve_samples_and_timing ... ok\ntest render::tests::generation_reset_discards_active_and_queued_old_audio ... ok\ntest render::tests::reset_reaches_current_audio_behind_a_full_stale_backlog ... ok\ntest render::tests::target_block_is_retained_while_transition_batch_is_primed ... ok\ntest render::tests::gain_ramp_still_advances_once_per_device_frame ... ok\ntest render::tests::generation_reset_keeps_old_audio_until_replacement_is_published ... ok\ntest render::tests::underrun_zeroes_whole_frames_and_unaligned_tail ... ok\ntest render::tests::mixes_across_callback_and_block_boundaries ... ok\ntest render::tests::music_pause_handles_empty_queue_startup_and_generation_changes ... ok\ntest render::tests::music_pause_retains_samples_and_maps_silence_while_sfx_continue ... ok\ntest render::tests::underrun_reporting_counts_only_complete_frames ... ok\ntest render::tests::silent_i16_callback_overwrites_the_whole_device_buffer ... ok\ntest ring::tests::pool_duration_does_not_shrink_with_channel_count ... ok\ntest render::kernels::pcm_batches_preserve_samples_and_unmatched_output_tails ... ok\ntest ring::tests::concurrent_transfer_preserves_order_and_checksum ... ok\ntest quantization::pcm_conversion_preserves_saturation_truncation_and_nan ... ok\ntest render::kernels::gain_steps_preserve_fused_reference_bits ... ok\ntest render::kernels::steady_conversion_preserves_bits_at_every_gain_exponent ... ok\n\ntest result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.00s\n\n\nrunning 1 test\ntest panning_matches_fused_reference_bits_and_voice_progress has been running for over 60 seconds\ntest panning_matches_fused_reference_bits_and_voice_progress ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 134.60s\n\n\nrunning 16 tests\ntest mixer::tests::f32_to_i16_clamps_full_scale ... ok\ntest mixer::tests::mine_retrigger_rewinds_one_player_without_stopping_other_players ... ok\ntest mixer::tests::mix_controls_keep_bus_policy_outside_the_mixer ... ok\ntest mixer::tests::menu_sounds_keep_independent_overlapping_voices ... ok\ntest mixer::tests::scheduled_onset_immediate_when_target_zero ... ok\ntest mixer::tests::scheduled_onset_starts_at_offset_within_buffer ... ok\ntest mixer::tests::stopping_one_bus_only_invalidates_that_bus ... ok\ntest mixer::tests::f32_to_i16_maps_midpoint_samples ... ok\ntest mixer::tests::scheduled_onset_drops_when_implausibly_far_ahead ... ok\ntest mixer::tests::scheduled_onset_fires_when_target_already_passed ... ok\ntest mixer::tests::mine_retrigger_works_when_32_voice_pool_is_full ... ok\ntest mixer::tests::scheduled_onset_pending_when_beyond_buffer ... ok\ntest mixer::tests::i16_to_f32_maps_full_range ... ok\ntest mixer::tests::reset_bus_reclaims_stale_voices_before_accepting_new_sfx ... ok\ntest mixer::tests::two_player_mines_pan_to_separate_sides_using_native_balance ... ok\ntest mixer::kernel::panned_mixing_preserves_every_sample_and_exceptional_float_bits ... ok\n\ntest result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.74s\n\n\nrunning 21 tests\ntest output::tests::linux_backend_names_and_aliases_round_trip ... ok\ntest position::tests::fallback_music_position_sanitizes_invalid_inputs ... ok\ntest position::tests::music_clock_seed_is_enabled_for_nonzero_cuts ... ok\ntest position::tests::music_nanos_from_seconds_rounds_saturates_and_rejects_non_finite ... ok\ntest position::tests::fallback_music_position_uses_positive_cut_origin ... ok\ntest position::tests::playback_pos_map_invert_round_trips_within_segment ... ok\ntest position::tests::playback_pos_map_validates_slopes_on_insert ... ok\ntest telemetry::tests::backend_diagnostic_ids_round_trip_on_every_target ... ok\ntest position::tests::playback_pos_map_extrapolates_past_last_segment ... ok\ntest position::tests::playback_pos_map_invert_extrapolates_past_last_segment ... ok\ntest position::tests::playback_pos_map_invert_rejects_empty_and_non_finite ... ok\ntest position::tests::fallback_music_position_rate_scales_negative_lead_in ... ok\ntest position::tests::normalized_music_rate_uses_unity_for_invalid_rate ... ok\ntest telemetry::tests::diagnostics_read_the_host_clock_at_most_once_per_callback ... ok\ntest telemetry::tests::untraced_underruns_do_not_read_the_host_clock ... ok\ntest position::tests::playback_pos_map_trims_large_segment_without_emptying ... ok\ntest position::tests::stream_clock_extrapolates_back_before_future_callback_anchor ... ok\ntest telemetry::tests::clean_callbacks_do_not_read_the_host_clock ... ok\ntest position::tests::callback_position_preserves_boundary_arithmetic ... ok\ntest telemetry::probes::collection_preserves_append_order_versions_and_time_boundaries ... ok\ntest telemetry::probes::collection_keeps_correlated_payloads_during_ring_wraps ... ok\n\ntest result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\n\nrunning 1 test\ntest unity_render_round_trips_every_pcm_value ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n\nrunning 5 tests\ntest sfx_cache::tests::actor_sound_stop_pause_and_overlapping_play_are_independent ... ok\ntest mix::tests::startup_and_live_levels_apply_to_mixer_buses ... ok\ntest clock::tests::snapshots_preserve_precision_across_playback_states ... ok\ntest runtime::tests::playback_uses_host_gain_for_the_current_track ... ok\ntest sfx_cache::tests::prepared_sfx_survives_source_removal_and_bus_stop ... ok\n\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\n   Compiling deadsync-audio-stream v0.1.0 (C:\\GitHub\\deadsync\\crates\\deadsync-audio-stream)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.77s\n     Running unittests src\\lib.rs (target\\debug\\build\\deadlib-audio/dd98053579631077\\out\\deadlib_audio-dd98053579631077.exe)\n     Running tests\\playback.rs (target\\debug\\build\\deadlib-audio/deecbc67c7d57c4e\\out\\playback-deecbc67c7d57c4e.exe)\n     Running unittests src\\lib.rs (target\\debug\\build\\deadlib-audio-core/46e34f3cfaf26129\\out\\deadlib_audio_core-46e34f3cfaf26129.exe)\n     Running tests\\block_alignment.rs (target\\debug\\build\\deadlib-audio-core/cc4fe3a0076b85e1\\out\\block_alignment-cc4fe3a0076b85e1.exe)\n     Running tests\\callback_kernels.rs (target\\debug\\build\\deadlib-audio-core/ada5456cb3310f49\\out\\callback_kernels-ada5456cb3310f49.exe)\n     Running tests\\panned_kernel.rs (target\\debug\\build\\deadlib-audio-core/2eba226b56da6b2c\\out\\panned_kernel-2eba226b56da6b2c.exe)\n     Running tests\\panned_mixer.rs (target\\debug\\build\\deadlib-audio-core/36458eca71af68de\\out\\panned_mixer-36458eca71af68de.exe)\n     Running tests\\query_kernels.rs (target\\debug\\build\\deadlib-audio-core/bc0140a2e62f849a\\out\\query_kernels-bc0140a2e62f849a.exe)\n     Running tests\\rendering_kernels.rs (target\\debug\\build\\deadlib-audio-core/6b18c971e511c013\\out\\rendering_kernels-6b18c971e511c013.exe)\n     Running unittests src\\lib.rs (target\\debug\\build\\deadsync-audio-stream/950b3e6b07278221\\out\\deadsync_audio_stream-950b3e6b07278221.exe)\n   Doc-tests deadlib_audio\n   Doc-tests deadlib_audio_core\n   Doc-tests deadsync_audio_stream\n"
+    }
+  },
+  "reproduction_sources": {
+    "target/audio-decoder-ab/eof-controls-20261201/validate.py": {
+      "sha256": "2a2ce5eec47bf7e2314b4d0d5bf26d1e0f770135539035be58b0a677662394eb",
+      "text": "from pathlib import Path\nimport json\nimport re\nimport subprocess\nimport sys\n\nBASE = Path(__file__).resolve().parent\nmode = sys.argv[1]\ncommands = {\n    'baseline-playback': ['cargo', 'test', '--offline', '-p', 'deadlib-audio', '--test', 'playback'],\n    'baseline-runtime': ['cargo', 'test', '--offline', '-p', 'deadlib-audio', '--lib', 'stream::runtime::tests'],\n    'playback': ['cargo', 'test', '--offline', '-p', 'deadlib-audio', '--test', 'playback'],\n    'runtime': ['cargo', 'test', '--offline', '-p', 'deadlib-audio', '--lib', 'stream::runtime::tests'],\n    'suite': ['cargo', 'test', '--offline', '-p', 'deadlib-audio', '-p', 'deadlib-audio-core', '-p', 'deadsync-audio-stream'],\n}\ncommand = commands[mode]\nresult = subprocess.run(command, capture_output=True, text=True, timeout=600)\nlog = result.stdout + '\\n' + result.stderr\n(BASE / f'{mode}.log').write_text(log, encoding='utf-8')\ntotals = {'passed': 0, 'failed': 0, 'ignored': 0, 'measured': 0, 'filtered_out': 0}\nsummaries = re.findall(r'test result: .*', log)\nfor line in summaries:\n    values = re.search(r'(\\d+) passed; (\\d+) failed; (\\d+) ignored; (\\d+) measured; (\\d+) filtered out', line)\n    if values:\n        for key, value in zip(totals, values.groups()):\n            totals[key] += int(value)\nreport = {'command': command, 'exit': result.returncode, 'totals': totals,\n          'summaries': summaries, 'warnings': [line for line in log.splitlines() if line.startswith('warning:')]}\n(BASE / f'{mode}.json').write_text(json.dumps(report, indent=2) + '\\n', encoding='utf-8')\nprint(json.dumps(report), flush=True)\nif result.returncode:\n    print(log[-6000:], flush=True)\nif mode.startswith('baseline-'):\n    sys.exit(0 if result.returncode == 101 and totals['failed'] > 0 else 1)\nsys.exit(result.returncode)\n"
+    },
+    "target/audio-decoder-ab/eof-controls-20261201/package-results.py": {
+      "sha256": "90c31638804172928a9484bda94347dc49d632a1ac3300d626e923e9325ffd34",
+      "text": "from pathlib import Path\nimport hashlib\nimport json\nimport platform\nimport subprocess\n\nROOT = Path.cwd()\nBASE = Path(__file__).resolve().parent\nOUTPUT = ROOT / 'docs/performance/2026-12-01-audio-eof-controls-results.json'\nSOURCES = [\n    'crates/deadlib-audio/src/stream.rs',\n    'crates/deadlib-audio/src/stream/runtime.rs',\n    'crates/deadlib-audio/src/stream/silence_perf_tests.rs',\n    'crates/deadlib-audio/tests/playback.rs',\n]\n\ndef sha(path):\n    return hashlib.sha256(path.read_bytes()).hexdigest()\n\ndef load(name):\n    return json.loads((BASE / f'{name}.json').read_text(encoding='utf-8'))\n\ndef artifact(path):\n    return {'sha256': sha(path), 'text': path.read_text(encoding='utf-8-sig')}\n\nbefore = {name: load(f'baseline-{name}') for name in ['runtime', 'playback']}\nafter = {name: load(name) for name in ['runtime', 'playback', 'suite']}\nassert before['runtime']['exit'] == before['playback']['exit'] == 101\nassert before['runtime']['totals']['failed'] == 2\nassert before['playback']['totals']['failed'] == 1\nassert all(item['exit'] == item['totals']['failed'] == 0 for item in after.values())\nassert after['suite']['totals']['passed'] == 189\nassert after['runtime']['totals']['passed'] == 3\nlogs = ['baseline-runtime', 'baseline-playback', 'runtime', 'playback', 'suite']\nreport = {\n    'date': '2026-12-01', 'timezone': 'Europe/Paris',\n    'baseline_commit': subprocess.check_output(['git', 'rev-parse', '58e11ddfe'], text=True).strip(),\n    'baseline_description': 'Committed production implementation with the new regression tests added before any production change. Baseline executables were not retained; exact failures and commands are retained below.',\n    'candidate_description': 'Working tree identified by the four source hashes before committing this report.',\n    'source_sha256': {name: sha(ROOT / name) for name in SOURCES},\n    'environment': {'platform': platform.platform(), 'machine': platform.machine(),\n                    'rustc': subprocess.check_output(['rustc', '-Vv'], text=True)},\n    'baseline_tests': before, 'candidate_tests': after,\n    'failure_evidence': {\n        'after_thread_exit': 'The next callback returned 32 samples of 12000 instead of 32 zeros after a rate command.',\n        'pending_before_empty_completion': 'A command delivered before a gated empty cut completed also returned 32 old samples instead of silence.',\n        'public_runtime': 'A paused rate change after terminal readiness retained old audio and timing until the five-second failure watchdog.',\n    },\n    'implementation': {\n        'completion': 'Worker completion stores completed=true SeqCst, then publishes its control generation loaded SeqCst unless cancelled.',\n        'commands': 'Manager stores the requested generation SeqCst and checks completed SeqCst. Completed workers are joined before readiness is published with the reclaimed writer.',\n        'repeated_controls': 'The runtime retains completed-track state while it owns the writer, allowing successive terminal controls. Stop and Play clear that state.',\n        'ownership': 'Worker and manager use their owned control/command generation rather than reading a later global generation.',\n        'steady_state': 'Per-packet generation loads, DSP arithmetic, ordinary prefill/drain pacing and render callback code are unchanged. No production lock or dependency is added.',\n    },\n    'coverage': [\n        'Actual JoinHandle exit before rate-only, pitch-only and successive distinct-generation commands.',\n        'Channel-gated empty completion with a pending rate or pitch command and original decoder context; cancellation variants suppress readiness.',\n        'Held older terminal readiness snapshot released only after the manager publishes the requested generation and sets stop before join.',\n        'Public runtime controls after terminal readiness while paused, with active and queued old samples; repeated controls require the final requested generation.',\n        'Two silent callbacks without stale timing followed by a new play request with exact -7000 PCM and source origins 512/528.',\n        'Existing active loop/rate/pitch transitions, partial valid output after decode errors, empty replacements and damaged Vorbis playback remain covered by the playback integration test.',\n    ],\n    'qualifications': [\n        'The 189-test full suite ran on the final production code. Afterwards only the held-snapshot test gate was strengthened; the final three runtime tests were rerun successfully.',\n        'Focused tests are included in the full-suite count and are not additional unique tests.',\n        'The public playback test synchronizes on terminal readiness; the internal runtime test separately waits for actual thread exit.',\n        'The held-snapshot test uses a controlled worker fixture to schedule the terminal publication interleaving. It is not an exhaustive interleaving model checker.',\n        'A completed generation retires queued old audio and returns silence; already decoded samples are not regenerated with new rate or pitch settings.',\n        'Normal success and error paths are tested. Caught-panic completion was reviewed but no decoder panic was injected; shipped abort profiles do not recover from panics.',\n        'No physical audio device, fresh decoder oracle corpus or throughput benchmark was run for this control-path change.',\n    ],\n    'artifacts': {str((BASE / f'{name}.log').relative_to(ROOT)).replace('\\\\', '/'): artifact(BASE / f'{name}.log') for name in logs},\n    'reproduction_sources': {str((BASE / name).relative_to(ROOT)).replace('\\\\', '/'): artifact(BASE / name) for name in ['validate.py', 'package-results.py']},\n}\nOUTPUT.write_text(json.dumps(report, indent=2) + '\\n', encoding='utf-8')\nprint(json.dumps({'output': str(OUTPUT.relative_to(ROOT)), 'bytes': OUTPUT.stat().st_size,\n                  'baseline_commit': report['baseline_commit'], 'tests_passed':189,\n                  'tests_failed':0, 'baseline_runtime_failures':2, 'baseline_playback_failures':1}, indent=2))\n"
+    }
+  }
+}

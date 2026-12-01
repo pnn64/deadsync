@@ -28,6 +28,7 @@ impl Fixture {
                 rate_bits: AtomicU32::new(1.0f32.to_bits()),
                 preserve_pitch: AtomicBool::new(false),
                 generation: AtomicU64::new(generation),
+                completed: AtomicBool::new(false),
                 wake: DecoderWake::new(),
             },
         }
@@ -48,9 +49,7 @@ impl Fixture {
     }
 
     fn capture(mut self, frames: usize) -> (Vec<i16>, Vec<(u64, MusicMapSeg)>) {
-        let generation = self.control.generation.load(Ordering::Acquire);
-        self.backpressure
-            .finish_generation(&self.stream.writer, generation);
+        self.control.complete(&self.stream.writer);
         let channels = self.stream.writer.channels();
         let mut render = RenderState::new(self.render, Arc::new(MixControls::new()), channels);
         let mut output = vec![123; frames.max(1) * channels];
@@ -72,6 +71,9 @@ impl Fixture {
 
 #[test]
 fn silence_preserves_samples_block_boundaries_and_exact_timing() {
+    let _clock = MUSIC_CLOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reset_music_stream_clock_state();
     reset_music_target_gain();
     activate_music_track();
