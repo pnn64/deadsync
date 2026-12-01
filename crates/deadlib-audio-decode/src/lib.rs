@@ -97,6 +97,10 @@ impl Reader {
         }
     }
 
+    /// Seek to a position measured in decoded source frames.
+    ///
+    /// Opus can reset its predictive state and decode earlier packets as preroll.
+    /// Its PCM can differ from uninterrupted decoding at the same frame.
     pub fn seek_frame(
         &mut self,
         frame: u64,
@@ -113,6 +117,7 @@ impl Reader {
     /// Seek before an audible target to retain up to `preroll` overlap frames.
     /// Vorbis recovery validates the audible target as well as the earlier
     /// starting position. Query `current_frame` after success for a forward clamp.
+    /// See [`Self::seek_frame`] for Opus PCM behavior after seeking.
     pub fn seek_frame_with_preroll(
         &mut self,
         target: u64,
