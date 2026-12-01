@@ -175,10 +175,15 @@ impl Reader {
         if target_frame == self.cursor_frames {
             return Ok(());
         }
-        if target_frame > self.cursor_frames
-            && target_frame - self.cursor_frames <= OPUS_LINEAR_SEEK_FRAMES
-        {
-            return self.seek_frame_linear(target_frame);
+        if target_frame > self.cursor_frames {
+            let forward = target_frame - self.cursor_frames;
+            if forward <= OPUS_LINEAR_SEEK_FRAMES
+                || self
+                    .buffered_forward_frames()
+                    .is_some_and(|frames| forward <= frames)
+            {
+                return self.seek_frame_linear(target_frame);
+            }
         }
         let seek_frame = target_frame.saturating_sub(OPUS_SEEK_PREROLL_FRAMES);
         // A clipped preroll needs the complete beginning history, including
@@ -223,6 +228,31 @@ impl Reader {
             }
         }
         self.seek_frame_linear(target_frame)
+    }
+
+    /// Preserve live decoder history when the target needs only already
+    /// buffered audio. Count complete packet durations rather than trusting a
+    /// page granule, and exclude EOS packets whose duration may be trimmed.
+    fn buffered_forward_frames(&self) -> Option<u64> {
+        let pending_frames = self
+            .pending
+            .as_ref()
+            .map_or(0, |pcm| (pcm.len() / self.channels) as u64);
+        let queued_frames =
+            self.seek_packets
+                .as_slice()
+                .iter()
+                .try_fold(0_u64, |frames, packet| {
+                    if packet.serial != self.stream_serial || packet.page_is_eos {
+                        return None;
+                    }
+                    frames.checked_add(ogg::packet_duration(&packet.data)?)
+                })?;
+        let encoded_frames =
+            queued_frames.checked_add(self.reader.buffered_page_frames(self.stream_serial)?)?;
+        // Pending PCM has already had pre-skip removed; only encoded packets
+        // still need it. A rewind to zero can leave the entire pre-skip pending.
+        pending_frames.checked_add(encoded_frames.saturating_sub(self.skip_frames as u64))
     }
 
     #[inline(always)]

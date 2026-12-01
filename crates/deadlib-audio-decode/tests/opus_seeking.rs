@@ -340,21 +340,151 @@ fn assert_selected_container(bytes: &[u8], trim: u64, expected: &[i16], label: &
 }
 
 fn collect(reader: &mut Reader) -> Vec<i16> {
+    collect_channels(reader, CHANNELS, 64)
+}
+
+fn collect_channels(reader: &mut Reader, channels: usize, packet_limit: usize) -> Vec<i16> {
     let mut result = Vec::new();
     let mut packet = vec![12_345, -12_345];
     let mut cursor = reader.current_frame();
-    for _ in 0..64 {
+    for _ in 0..packet_limit {
         if !reader.read_dec_packet_into(&mut packet).unwrap() {
             assert!(packet.is_empty(), "EOF clears the caller's packet");
             return result;
         }
         assert!(!packet.is_empty());
-        assert_eq!(packet.len() % CHANNELS, 0);
-        cursor += (packet.len() / CHANNELS) as u64;
+        assert_eq!(packet.len() % channels, 0);
+        cursor += (packet.len() / channels) as u64;
         assert_eq!(reader.current_frame(), cursor);
         result.extend_from_slice(&packet);
     }
     panic!("the bounded fixture must reach EOF");
+}
+
+#[test]
+fn buffered_forward_seek_preserves_live_silk_history() {
+    let fixture = TempOpus::new(include_bytes!("fixtures/silk-history.opus"));
+    let mut reference = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+    assert_eq!(reference.channels, 1);
+    let expected = collect_channels(&mut reference.reader, 1, 512);
+    assert_eq!(expected.len(), 287_657);
+
+    // The current non-EOS page spans raw frames 96_000..144_000. Each
+    // forward target is more than 120 ms away, but already buffered. Include
+    // a partially consumed PCM packet and the exact end of the buffered page.
+    for (partial, target) in [(false, 129_325), (true, 129_325), (true, 143_688)] {
+        let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+        let mut packet = Vec::new();
+        for _ in 0..115 {
+            assert!(opened.reader.read_dec_packet_into(&mut packet).unwrap());
+        }
+        assert_eq!(opened.reader.current_frame(), 110_088);
+        if partial {
+            opened.reader.seek_frame(110_125).unwrap();
+        }
+        assert!(target - opened.reader.current_frame() > 5_760);
+        opened.reader.seek_frame(target).unwrap();
+        assert_eq!(opened.reader.current_frame(), target);
+        let actual = collect_channels(&mut opened.reader, 1, 512);
+        assert_same_pcm(
+            &actual,
+            &expected[target as usize..],
+            &format!("live SILK history, partial={partial}, target={target}"),
+        );
+        assert_eq!(opened.reader.current_frame(), expected.len() as u64);
+    }
+}
+
+#[test]
+fn buffered_forward_seek_preserves_packets_queued_by_a_cold_seek() {
+    let fixture = TempOpus::new(include_bytes!("fixtures/silk-history.opus"));
+    let start = 100_037;
+    let mut reference = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+    reference.reader.seek_frame(start).unwrap();
+    // Compare with this cold seek's live continuation. Preserving its history
+    // does not recover the history already discarded by the initial seek.
+    let expected = collect_channels(&mut reference.reader, 1, 512);
+    assert_eq!(expected.len(), (287_657 - start) as usize);
+
+    for target in [129_325, 143_688] {
+        let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+        opened.reader.seek_frame(start).unwrap();
+        opened.reader.seek_frame(target).unwrap();
+        assert_eq!(opened.reader.current_frame(), target);
+        assert_same_pcm(
+            &collect_channels(&mut opened.reader, 1, 512),
+            &expected[(target - start) as usize..],
+            &format!("queued SILK packets, target={target}"),
+        );
+        assert_eq!(opened.reader.current_frame(), 287_657);
+    }
+}
+
+#[test]
+fn buffered_forward_seek_after_rewind_applies_preskip_once() {
+    let control = TempOpus::new(&fixture_bytes(317, true));
+    let ordinary = full_reference(control.path(), 317);
+    for pre_skip in [PRE_SKIP, 6_000] {
+        let (mut head, tags) = header_packets();
+        head[10..12].copy_from_slice(&(pre_skip as u16).to_le_bytes());
+        let mut bytes = page(0, 2, 0, &[&head]);
+        // This is the existing permissive, nonconforming header co-location
+        // path. Normal Ogg Opus streams end the Tags page before audio begins.
+        let mut packets = vec![tags.as_slice()];
+        packets.extend([SILENCE_PACKET; 20]);
+        bytes.extend(page(1, 0, 20 * PACKET_FRAMES, &packets));
+        bytes.extend(page(2, 4, RAW_FRAMES - 317, SIGNAL_PACKETS));
+        let fixture = TempOpus::new(&bytes);
+        let expected = &ordinary[(pre_skip - PRE_SKIP) as usize * CHANNELS..];
+        let boundary = 20 * PACKET_FRAMES - pre_skip;
+        let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+        assert_same_pcm(&collect(&mut opened.reader), expected, "shared Tags page");
+        for target in [boundary - 1, boundary] {
+            // After rewind, Tags has been consumed on the buffered audio page,
+            // but no audio has been decoded and all pre-skip is still pending.
+            opened.reader.seek_frame(0).unwrap();
+            opened.reader.seek_frame(target).unwrap();
+            assert_eq!(opened.reader.current_frame(), target);
+            assert_same_pcm(
+                &collect(&mut opened.reader),
+                &expected[target as usize * CHANNELS..],
+                &format!("rewind pre-skip={pre_skip}, target={target}"),
+            );
+            assert_eq!(
+                opened.reader.current_frame(),
+                (expected.len() / CHANNELS) as u64
+            );
+        }
+    }
+}
+
+#[test]
+fn buffered_forward_seek_stops_before_a_corrupt_next_page() {
+    let mut bytes = fixture_headers();
+    bytes.extend(page(2, 0, 20 * PACKET_FRAMES, &[SILENCE_PACKET; 20]));
+    let mut damaged = page(3, 4, RAW_FRAMES, SIGNAL_PACKETS);
+    damaged[22] ^= 1;
+    bytes.extend(damaged);
+    let fixture = TempOpus::new(&bytes);
+    let boundary = 20 * PACKET_FRAMES - PRE_SKIP;
+
+    for target in [boundary - 37, boundary] {
+        let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+        opened.reader.seek_frame(target).unwrap();
+        assert_eq!(opened.reader.current_frame(), target);
+        let mut packet = Vec::new();
+        if target < boundary {
+            assert!(opened.reader.read_dec_packet_into(&mut packet).unwrap());
+            assert_eq!(packet, vec![0; (boundary - target) as usize * CHANNELS]);
+            assert_eq!(opened.reader.current_frame(), boundary);
+        }
+        let error = opened.reader.read_dec_packet_into(&mut packet).unwrap_err();
+        assert!(error.to_string().contains("Ogg CRC mismatch"), "{error}");
+        assert_eq!(opened.reader.current_frame(), boundary);
+    }
+    let mut opened = open_file(fixture.path(), DecodeOptions::default()).unwrap();
+    let error = opened.reader.seek_frame(boundary + 1).unwrap_err();
+    assert!(error.to_string().contains("Ogg CRC mismatch"), "{error}");
 }
 
 fn full_reference(path: &Path, trim: u64) -> Vec<i16> {

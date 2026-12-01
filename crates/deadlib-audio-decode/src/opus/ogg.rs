@@ -94,6 +94,29 @@ impl PacketReader {
         packet.granule.saturating_sub(frames)
     }
 
+    /// Complete packets still available on the verified current page, without
+    /// advancing capture or reading the file. Continued pages are excluded:
+    /// capture may have discarded an unavailable leading packet fragment.
+    pub fn buffered_page_frames(&self, serial: u32) -> Option<u64> {
+        if !self.pending_page {
+            return Some(0);
+        }
+        let page = self.pages.current_page()?;
+        let header = page.page.header();
+        // EOS can trim several packets; their TOC durations are not an audible
+        // frame budget. Leave those seeks to the existing preroll path.
+        if header.serial != serial || header.is_eos() || header.is_continued() {
+            return None;
+        }
+        page.page
+            .fragments()
+            .filter(|fragment| fragment.ends_packet)
+            .skip(self.completed_in_page)
+            .try_fold(0_u64, |frames, fragment| {
+                frames.checked_add(packet_duration(fragment.data)?)
+            })
+    }
+
     fn next_packet<T>(
         &mut self,
         mut data: impl FnMut(&[u8]) -> T,
