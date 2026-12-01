@@ -86,6 +86,9 @@ pub struct CallbackClockWindow {
     pub last_nanos: u64,
     pub last_base_frames: u64,
     pub last_callback_frames: u64,
+    /// The latest anchor derives from a current device-position observation.
+    /// Use that observation's nominal slope instead of older buffer estimates.
+    pub device_correlated: bool,
     pub prev_nanos: u64,
     pub prev_base_frames: u64,
     pub prev_callback_frames: u64,
@@ -124,6 +127,7 @@ static CALLBACK_CLOCK_SOURCE: AtomicU8 = AtomicU8::new(CallbackClockSource::Inst
 static LAST_CALLBACK_ELAPSED_NANOS: AtomicU64 = AtomicU64::new(0);
 static LAST_CALLBACK_BASE_FRAMES: AtomicU64 = AtomicU64::new(0);
 static LAST_CALLBACK_FRAMES: AtomicU64 = AtomicU64::new(0);
+static LAST_CALLBACK_DEVICE_CORRELATED: AtomicBool = AtomicBool::new(false);
 static PREV_CALLBACK_ELAPSED_NANOS: AtomicU64 = AtomicU64::new(0);
 static PREV_CALLBACK_BASE_FRAMES: AtomicU64 = AtomicU64::new(0);
 static PREV_CALLBACK_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -315,6 +319,21 @@ pub fn publish_callback_window_start_nanos(
     anchor_nanos: u64,
     source: CallbackClockSource,
 ) {
+    publish_callback_window_start_nanos_with_device_clock(
+        total_before,
+        anchor_nanos,
+        source,
+        false,
+    );
+}
+
+#[inline(always)]
+pub fn publish_callback_window_start_nanos_with_device_clock(
+    total_before: u64,
+    anchor_nanos: u64,
+    source: CallbackClockSource,
+    device_correlated: bool,
+) {
     begin_callback_clock_write();
     CALLBACK_CLOCK_SOURCE.store(source as u8, Ordering::Relaxed);
     PREV_CALLBACK_BASE_FRAMES.store(
@@ -331,6 +350,7 @@ pub fn publish_callback_window_start_nanos(
     );
     LAST_CALLBACK_BASE_FRAMES.store(total_before, Ordering::Relaxed);
     LAST_CALLBACK_FRAMES.store(0, Ordering::Relaxed);
+    LAST_CALLBACK_DEVICE_CORRELATED.store(device_correlated, Ordering::Relaxed);
     LAST_CALLBACK_ELAPSED_NANOS.store(anchor_nanos.saturating_add(1), Ordering::Relaxed);
     end_callback_clock_write();
 }
@@ -363,6 +383,7 @@ where
             last_nanos: LAST_CALLBACK_ELAPSED_NANOS.load(Ordering::Relaxed),
             last_base_frames: LAST_CALLBACK_BASE_FRAMES.load(Ordering::Relaxed),
             last_callback_frames: LAST_CALLBACK_FRAMES.load(Ordering::Relaxed),
+            device_correlated: LAST_CALLBACK_DEVICE_CORRELATED.load(Ordering::Relaxed),
             prev_nanos: PREV_CALLBACK_ELAPSED_NANOS.load(Ordering::Relaxed),
             prev_base_frames: PREV_CALLBACK_BASE_FRAMES.load(Ordering::Relaxed),
             prev_callback_frames: PREV_CALLBACK_FRAMES.load(Ordering::Relaxed),
@@ -431,6 +452,29 @@ pub fn stream_position_frames_from_window(
     at_nanos: u64,
     window: CallbackClockWindow,
 ) -> Option<f64> {
+    if window.device_correlated {
+        if window.last_nanos == 0 {
+            return None;
+        }
+        let anchor = window.last_nanos - 1;
+        // A new device observation already encodes the current played frame.
+        // Older estimates of future buffer starts can move during a refill;
+        // their separation must not be interpreted as the device's sample rate.
+        let delta_frames = if at_nanos >= anchor {
+            ((at_nanos - anchor) as f64 * 1e-9 * f64::from(sample_rate))
+                .min(window.last_callback_frames as f64)
+        } else {
+            -((anchor - at_nanos) as f64 * 1e-9 * f64::from(sample_rate))
+        };
+        // Subtract integer origins before conversion to retain small differences
+        // after long host uptime or a large global emitted-frame count.
+        let base_frames = if window.last_base_frames >= start_frame {
+            (window.last_base_frames - start_frame) as f64
+        } else {
+            -((start_frame - window.last_base_frames) as f64)
+        };
+        return Some((base_frames + delta_frames).max(0.0));
+    }
     stream_position_frames_from_callback(
         sample_rate,
         start_frame,
@@ -814,6 +858,7 @@ mod tests {
                 last_nanos: 15_000_001,
                 last_base_frames: 1_480,
                 last_callback_frames: 240,
+                device_correlated: false,
                 prev_nanos: 10_000_001,
                 prev_base_frames: 1_240,
                 prev_callback_frames: 240,
@@ -822,6 +867,67 @@ mod tests {
         .unwrap();
 
         assert!((frames - 96.0).abs() <= 1e-6, "frames={frames}");
+    }
+
+    #[test]
+    fn device_clock_uses_the_latest_position_during_buffer_refill() {
+        for (base, previous_base, anchor, previous_anchor, played) in [
+            (24_880, 24_752, 1_008_500_000, 1_003_333_333, 24_472),
+            (26_304, 26_176, 1_024_666_666, 1_019_500_000, 25_120),
+        ] {
+            for previous_anchor in [previous_anchor, 999_000_000] {
+                let window = CallbackClockWindow {
+                    total_frames: base + 128,
+                    last_nanos: anchor + 1,
+                    last_base_frames: base,
+                    last_callback_frames: 128,
+                    device_correlated: true,
+                    prev_nanos: previous_anchor + 1,
+                    prev_base_frames: previous_base,
+                    prev_callback_frames: 128,
+                };
+                let actual =
+                    stream_position_frames_from_window(48_000, 1_000, 1_000_000_000, window)
+                        .unwrap();
+                assert!((actual - (played - 1_000) as f64).abs() < 0.000_1);
+            }
+        }
+    }
+
+    #[test]
+    fn device_clock_preserves_small_deltas_and_bounds_the_emitted_interval() {
+        let epoch = 1 << 60;
+        let start = (1 << 53) + 123;
+        let window = CallbackClockWindow {
+            total_frames: start + 608,
+            last_nanos: epoch + 1,
+            last_base_frames: start + 480,
+            last_callback_frames: 128,
+            device_correlated: true,
+            ..Default::default()
+        };
+        for (at, expected) in [
+            (epoch - 20_000_000, 0.0),
+            (epoch - 5_000_000, 240.0),
+            (epoch, 480.0),
+            (epoch + 1_000_000, 528.0),
+            (epoch + 1_000_000_000, 608.0),
+        ] {
+            let actual = stream_position_frames_from_window(48_000, start, at, window).unwrap();
+            assert!((actual - expected).abs() < 1e-9);
+        }
+        assert_eq!(
+            stream_position_frames_from_window(
+                48_000,
+                start,
+                epoch,
+                CallbackClockWindow {
+                    last_nanos: 0,
+                    ..window
+                }
+            ),
+            None
+        );
     }
 
     #[test]

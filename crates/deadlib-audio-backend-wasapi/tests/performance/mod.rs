@@ -2,7 +2,7 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use windows::core::{GUID, HRESULT, Interface, Result, implement};
 
 #[path = "../../../../tests/support/allocations.rs"]
@@ -205,7 +205,6 @@ fn com_task_free_accepts_null_and_owned_memory_without_rust_allocations() {
     }
 }
 
-
 #[test]
 fn frame_time_matches_integer_division_across_rates_and_frame_counts() {
     for rate in [
@@ -259,7 +258,6 @@ fn frame_time_matches_integer_division_across_rates_and_frame_counts() {
     }
 }
 
-
 #[test]
 fn reciprocal_setup_matches_wide_precision() {
     let check = |rate: u32| {
@@ -288,9 +286,8 @@ fn reciprocal_setup_matches_wide_precision() {
     }
 }
 
-
 #[implement(Audio::IAudioClock)]
-struct FixedClock(u64);
+struct FixedClock(u64, u64);
 
 impl Audio::IAudioClock_Impl for FixedClock_Impl {
     fn GetFrequency(&self) -> Result<u64> {
@@ -300,7 +297,7 @@ impl Audio::IAudioClock_Impl for FixedClock_Impl {
         // SAFETY: the production caller supplies writable out parameters. The
         // optional QPC pointer is checked, as required by the COM signature.
         unsafe {
-            *position = 0;
+            *position = self.1;
             if !qpc.is_null() {
                 *qpc = self.0;
             }
@@ -322,18 +319,36 @@ fn playback_anchor_matches_wide_arithmetic_at_saturation_boundaries() {
         u64::MAX / 100 + 1,
         u64::MAX,
     ] {
-        let clock: Audio::IAudioClock = FixedClock(qpc).into();
+        let clock: Audio::IAudioClock = FixedClock(qpc, 0).into();
         for delay in [0, 1, 99, 100, u64::MAX - 1, u64::MAX] {
             let expected =
                 (u128::from(qpc) * 100 + u128::from(delay)).min(u128::from(u64::MAX - 1)) as u64;
             assert_eq!(
-                playback_anchor_nanos_after_delay(&clock, delay).unwrap(),
+                playback_anchor_nanos_after_delay(&clock, delay, None)
+                    .unwrap()
+                    .nanos,
                 expected
             );
         }
     }
 }
 
+#[test]
+fn shared_anchor_uses_device_position_after_startup() {
+    let mut shared = SharedPlaybackClock::new(48_000, 10_000_000).unwrap();
+    shared.submitted(960);
+    let startup: Audio::IAudioClock = FixedClock(10_000_000, 0).into();
+    let running: Audio::IAudioClock = FixedClock(10_000_000, 100_000).into();
+    let startup = playback_anchor_nanos_after_delay(&startup, 3_000_000, Some(&shared)).unwrap();
+    let shared = playback_anchor_nanos_after_delay(&running, 3_000_000, Some(&shared)).unwrap();
+    let exclusive = playback_anchor_nanos_after_delay(&running, 3_000_000, None).unwrap();
+    assert_eq!(startup.nanos, 1_003_000_000);
+    assert_eq!(shared.nanos, 1_010_000_000);
+    assert_eq!(exclusive.nanos, 1_003_000_000);
+    assert!(!startup.device_correlated);
+    assert!(shared.device_correlated);
+    assert!(!exclusive.device_correlated);
+}
 
 struct Packet {
     words: RefCell<Vec<u32>>,
@@ -341,6 +356,7 @@ struct Packet {
     acquired: Cell<bool>,
     gets: Cell<usize>,
     releases: Cell<usize>,
+    release_error: Cell<Option<HRESULT>>,
 }
 
 #[implement(Audio::IAudioRenderClient)]
@@ -362,15 +378,23 @@ impl Audio::IAudioRenderClient_Impl for PacketRenderer_Impl {
             return Err(Foundation::E_INVALIDARG.into());
         }
         self.0.releases.set(self.0.releases.get() + 1);
+        if let Some(error) = self.0.release_error.get() {
+            return Err(error.into());
+        }
         Ok(())
     }
 }
+
+// RenderState publishes a process-wide callback clock; these tests must share
+// its single-writer contract even when the test runner uses multiple threads.
+static RENDER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct RenderFixture {
     prep: WasapiOutputPrep,
     render: RenderState,
     receiver: SfxReceiver,
     clock: Audio::IAudioClock,
+    shared_clock: Option<SharedPlaybackClock>,
     renderer: Audio::IAudioRenderClient,
     packet: Rc<Packet>,
     _stream: deadlib_audio_core::AudioStreamHandle,
@@ -386,6 +410,7 @@ impl RenderFixture {
             acquired: Cell::new(false),
             gets: Cell::new(0),
             releases: Cell::new(0),
+            release_error: Cell::new(None),
         });
         let renderer = PacketRenderer(Rc::clone(&packet)).into();
         let (stream, handle) = deadlib_audio_core::music_transport(48_000, 2);
@@ -405,7 +430,8 @@ impl RenderFixture {
             },
             render,
             receiver,
-            clock: FixedClock(123_456_789_012).into(),
+            clock: FixedClock(123_456_789_012, 8_000).into(),
+            shared_clock: Some(SharedPlaybackClock::new(48_000, 10_000_000).unwrap()),
             renderer,
             packet,
             _stream: stream,
@@ -414,6 +440,10 @@ impl RenderFixture {
     }
 
     fn write(&mut self, frames: u32) {
+        self.try_write(frames).unwrap();
+    }
+
+    fn try_write(&mut self, frames: u32) -> std::result::Result<(), String> {
         write_frames(
             &self.clock,
             &self.renderer,
@@ -422,13 +452,14 @@ impl RenderFixture {
             &self.prep,
             frames,
             2_666_666,
+            &mut self.shared_clock,
         )
-        .unwrap();
     }
 }
 
 #[test]
 fn write_frames_overwrites_one_packet_without_allocating_or_touching_guards() {
+    let _guard = RENDER_TEST_LOCK.lock().unwrap();
     for format in [WasapiSampleFormat::I16, WasapiSampleFormat::F32] {
         for frames in [0, 1, 127, 128, 129, 480] {
             let mut fixture = RenderFixture::new(format, frames);
@@ -449,6 +480,24 @@ fn write_frames_overwrites_one_packet_without_allocating_or_touching_guards() {
     }
 }
 
+#[test]
+fn shared_frame_count_advances_only_after_a_successful_release() {
+    let _guard = RENDER_TEST_LOCK.lock().unwrap();
+    let mut fixture = RenderFixture::new(WasapiSampleFormat::F32, 128);
+    fixture.write(0);
+    assert!(fixture.try_write(129).is_err());
+    assert_eq!(fixture.shared_clock.as_ref().unwrap().anchor_nanos(0, 0), 0);
+    fixture.packet.release_error.set(Some(Foundation::E_FAIL));
+    assert!(fixture.try_write(128).is_err());
+    assert!(!fixture.packet.acquired.get());
+    assert_eq!(fixture.shared_clock.as_ref().unwrap().anchor_nanos(0, 0), 0);
+    fixture.packet.release_error.set(None);
+    fixture.write(128);
+    assert_eq!(
+        fixture.shared_clock.as_ref().unwrap().anchor_nanos(0, 0),
+        2_666_666
+    );
+}
 
 const MISSING_ENDPOINT: &str = "deadsync-perf-missing-endpoint";
 
@@ -529,7 +578,6 @@ fn startup_failure_forwards_the_error_and_handles_a_closed_ready_channel() {
     );
 }
 
-
 fn format_bytes(tag: u16, bits: u16, subtype: u16) -> Vec<u8> {
     let mut bytes = vec![0; 40];
     let wave = waveformat_mut(&mut bytes);
@@ -560,7 +608,6 @@ fn format_bytes(tag: u16, bits: u16, subtype: u16) -> Vec<u8> {
     ]);
     bytes
 }
-
 
 #[test]
 fn format_recognition_accepts_only_pcm16_and_float32() {
@@ -619,7 +666,6 @@ fn format_recognition_checks_the_complete_guid_and_handles_short_buffers() {
         }
     }
 }
-
 
 #[test]
 #[ignore = "requires an available Windows audio endpoint"]
