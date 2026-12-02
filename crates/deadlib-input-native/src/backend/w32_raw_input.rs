@@ -389,7 +389,7 @@ fn read_device_serial(device_path: &str) -> Option<String> {
     // SAFETY: `handle` was opened above and is not used after being closed.
     let _ = unsafe { CloseHandle(handle) };
 
-    if !ok {
+    if ok == 0 {
         return None;
     }
     let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
@@ -551,7 +551,7 @@ fn hat_logical_range(preparsed: &[u8]) -> Option<(i32, i32)> {
             if cap.UsagePage != USAGE_PAGE_GENERIC {
                 continue;
             }
-            let has_hat = if cap.IsRange {
+            let has_hat = if cap.IsRange != 0 {
                 let r = { cap.Anonymous.Range };
                 r.UsageMin <= USAGE_HAT_SWITCH && USAGE_HAT_SWITCH <= r.UsageMax
             } else {
