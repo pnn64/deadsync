@@ -24,7 +24,7 @@ pub mod iohid;
 mod iohid_filter;
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 mod poll_registration;
-#[cfg(any(unix, test))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 mod unix_time;
 #[cfg(windows)]
 pub mod w32_raw_input;
@@ -36,7 +36,6 @@ pub struct BackendHost {
     pad_index_for_uuid: fn(PadOrderBackend, [u8; 16]) -> u32,
     device_claimed: fn(Option<u16>, Option<u16>) -> bool,
     now_nanos: fn() -> u64,
-    instant_nanos: fn(Instant) -> u64,
     qpc_ticks_to_nanos: fn(u64) -> Option<u64>,
     boost_input_thread: fn() -> InputThreadPolicy,
     axis_fix: bool,
@@ -48,7 +47,6 @@ impl BackendHost {
         pad_index_for_uuid: fn(PadOrderBackend, [u8; 16]) -> u32,
         device_claimed: fn(Option<u16>, Option<u16>) -> bool,
         now_nanos: fn() -> u64,
-        instant_nanos: fn(Instant) -> u64,
         qpc_ticks_to_nanos: fn(u64) -> Option<u64>,
         boost_input_thread: fn() -> InputThreadPolicy,
     ) -> Self {
@@ -56,7 +54,6 @@ impl BackendHost {
             pad_index_for_uuid,
             device_claimed,
             now_nanos,
-            instant_nanos,
             qpc_ticks_to_nanos,
             boost_input_thread,
             axis_fix: false,
@@ -97,19 +94,11 @@ impl BackendHost {
         (self.now_nanos)()
     }
 
-    #[inline(always)]
-    #[must_use]
-    pub fn instant_nanos(self, at: Instant) -> u64 {
-        (self.instant_nanos)(at)
-    }
-
+    /// Now, as an `Instant` for UI/debounce and in authoritative host nanoseconds.
     #[inline(always)]
     #[must_use]
     pub fn sample_time(self) -> (Instant, u64) {
-        let timestamp = Instant::now();
-        // Audio snapshots use the authoritative host clock; `instant_nanos` may
-        // have a different epoch (notably process-relative `Instant` vs QPC on Windows).
-        (timestamp, self.now_nanos())
+        (Instant::now(), self.now_nanos())
     }
 
     #[inline(always)]
@@ -134,7 +123,6 @@ pub fn backend_host(
         pad_index_for_uuid,
         device_claimed,
         deadlib_platform::host_time::now_nanos,
-        deadlib_platform::host_time::instant_nanos,
         qpc_ticks_to_nanos,
         boost_input_thread,
     )
@@ -276,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn host_time_sample_uses_authoritative_host_clock() {
+    fn host_time_sample_uses_the_host_clock() {
         fn pad_idx(_: PadOrderBackend, _: [u8; 16]) -> u32 {
             0
         }
@@ -286,9 +274,6 @@ mod tests {
         fn now() -> u64 {
             9_876_543_210
         }
-        fn instant_nanos(_: Instant) -> u64 {
-            123
-        }
         fn qpc(_: u64) -> Option<u64> {
             None
         }
@@ -296,14 +281,13 @@ mod tests {
             InputThreadPolicy::none()
         }
 
-        let host = BackendHost::new(pad_idx, device_claimed, now, instant_nanos, qpc, boost);
+        let host = BackendHost::new(pad_idx, device_claimed, now, qpc, boost);
         let before = Instant::now();
         let (timestamp, host_nanos) = host.sample_time();
         let after = Instant::now();
 
         assert!((before..=after).contains(&timestamp));
         assert_eq!(host_nanos, now());
-        assert_ne!(host_nanos, instant_nanos(timestamp));
     }
 
     #[test]

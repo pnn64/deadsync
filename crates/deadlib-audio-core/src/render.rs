@@ -1,7 +1,7 @@
 use crate::position::publish_callback_window_start_nanos_with_device_clock;
 use crate::ring::{AudioRenderHandle, MusicBlock};
 use crate::{
-    ActiveSfx, CallbackClockSource, MAX_ACTIVE_SFX, MixControls, MusicMapSeg, QueuedSfx,
+    ActiveSfx, MAX_ACTIVE_SFX, MixControls, MusicMapSeg, QueuedSfx,
     f32_to_i16, i16_to_f32, mark_music_track_started, mix_active_sfx, music_gain_snap_generation,
     music_map_generation, music_target_gain, music_total_frames, music_track_active_relaxed,
     music_track_has_started, music_track_start_frame, note_timing_diag_callback_gap,
@@ -17,8 +17,10 @@ pub struct RenderReport {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallbackInfo {
+    /// Native monotonic host time at which this buffer's first frame is played.
+    /// Backends that cannot observe playback directly supply an estimated time.
+    /// Zero means no playback timestamp is available for this buffer yet.
     pub anchor_nanos: u64,
-    pub clock: CallbackClockSource,
 }
 
 pub enum OutputBufferMut<'a> {
@@ -192,7 +194,6 @@ impl RenderState {
     fn begin_callback_nanos(
         &mut self,
         anchor_nanos: u64,
-        source: CallbackClockSource,
         device_correlated: bool,
     ) -> (u64, u64) {
         self.stale_blocks_left = self.transport.capacity_blocks();
@@ -203,11 +204,10 @@ impl RenderState {
         }
         let total_before = music_total_frames();
         let callback_gap_ns =
-            note_timing_diag_callback_gap(anchor_nanos, source).unwrap_or_default();
+            note_timing_diag_callback_gap(anchor_nanos).unwrap_or_default();
         publish_callback_window_start_nanos_with_device_clock(
             total_before,
             anchor_nanos,
-            source,
             device_correlated,
         );
         (total_before, callback_gap_ns)
@@ -608,7 +608,7 @@ impl RenderState {
         I: IntoIterator<Item = QueuedSfx>,
     {
         let (total_before, callback_gap_ns) =
-            self.begin_callback_nanos(callback.anchor_nanos, callback.clock, device_correlated);
+            self.begin_callback_nanos(callback.anchor_nanos, device_correlated);
         let (emitted_samples, popped_samples) = match output {
             OutputBufferMut::I16(out) => {
                 let len = out.len();
@@ -639,7 +639,7 @@ mod tests {
         AudioRenderHandle, MusicBlockTiming, MusicBlockWriter, PlayedMapReader, music_transport,
     };
     use crate::{
-        CallbackClockSource, MixBus, MixControls, QueuedSfx, activate_music_track,
+        MixBus, MixControls, QueuedSfx, activate_music_track,
         bump_music_map_generation, i16_to_f32, music_map_generation, music_track_start_frame,
         reset_music_target_gain, set_music_target_gain, snap_music_gain_generation,
         stop_music_track,
@@ -691,7 +691,6 @@ mod tests {
         let mut output = [0i16; 2_048];
         let callback = |anchor_nanos| super::CallbackInfo {
             anchor_nanos,
-            clock: CallbackClockSource::Instant,
         };
         render.render(
             super::OutputBufferMut::I16(&mut output),
@@ -705,8 +704,8 @@ mod tests {
             callback(1_008_500_000),
             std::iter::empty::<QueuedSfx>(),
         );
-        let (_, _, _, window) =
-            crate::position::load_callback_clock_snapshot_now(|_, _| Some(1_000_000_000));
+        let (_, window) =
+            crate::position::load_callback_clock_snapshot_now(|| 1_000_000_000);
         assert!(window.device_correlated);
         assert_eq!(window.total_frames, before + 128);
         let position = crate::position::stream_position_frames_from_window(
@@ -723,8 +722,8 @@ mod tests {
             callback(1_020_000_000),
             std::iter::empty::<QueuedSfx>(),
         );
-        let (_, _, _, window) =
-            crate::position::load_callback_clock_snapshot_now(|_, _| Some(1_000_000_000));
+        let (_, window) =
+            crate::position::load_callback_clock_snapshot_now(|| 1_000_000_000);
         assert!(!window.device_correlated);
         assert_eq!(window.total_frames, before + 256);
         let position = crate::position::stream_position_frames_from_window(
@@ -1097,7 +1096,7 @@ mod tests {
 
         bump_music_map_generation();
         stop_music_track();
-        let (total_before, _) = render.begin_callback_nanos(0, CallbackClockSource::Instant, false);
+        let (total_before, _) = render.begin_callback_nanos(0, false);
         let (popped, _) = render.mix_f32_buffer(total_before, CHANNELS);
 
         assert_eq!(popped, 0);

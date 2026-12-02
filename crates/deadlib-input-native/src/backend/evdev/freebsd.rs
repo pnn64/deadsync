@@ -55,14 +55,12 @@ const EV_BITS_LEN: usize = (EV_MAX as usize + 8) / 8;
 const KEY_BITS_LEN: usize = (KEY_MAX as usize + 8) / 8;
 const ABS_BITS_LEN: usize = (ABS_MAX as usize + 8) / 8;
 
-const IOC_NRBITS: u32 = 8;
-const IOC_TYPEBITS: u32 = 8;
-const IOC_SIZEBITS: u32 = 14;
-const IOC_NRSHIFT: u32 = 0;
-const IOC_TYPESHIFT: u32 = IOC_NRSHIFT + IOC_NRBITS;
-const IOC_SIZESHIFT: u32 = IOC_TYPESHIFT + IOC_TYPEBITS;
-const IOC_DIRSHIFT: u32 = IOC_SIZESHIFT + IOC_SIZEBITS;
-const IOC_READ: u32 = 2;
+// <sys/ioccom.h>. FreeBSD keeps Linux's evdev request numbers but not its
+// encoding: a read is IOC_OUT (Linux's read bit means IOC_IN here) and the
+// length is 13 bits. A Linux-encoded request fails on FreeBSD.
+const IOC_OUT: u32 = 0x4000_0000;
+const IOC_IN: u32 = 0x8000_0000;
+const IOCPARM_MASK: u32 = (1 << 13) - 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -225,37 +223,47 @@ impl CapabilityBits {
     }
 }
 
-const fn ioc(dir: u32, type_: u32, nr: u32, size: u32) -> libc::c_ulong {
-    ((dir << IOC_DIRSHIFT)
-        | (type_ << IOC_TYPESHIFT)
-        | (nr << IOC_NRSHIFT)
-        | (size << IOC_SIZESHIFT)) as libc::c_ulong
+/// `_IOC(inout, 'E', num, len)` for an evdev request.
+const fn ioc(inout: u32, num: u32, len: usize) -> libc::c_ulong {
+    (inout | (((len as u32) & IOCPARM_MASK) << 16) | ((b'E' as u32) << 8) | num) as libc::c_ulong
 }
 
-const fn ior(type_: u8, nr: u8, size: usize) -> libc::c_ulong {
-    ioc(IOC_READ, type_ as u32, nr as u32, size as u32)
-}
-
-const EVIOCGID: libc::c_ulong = ior(b'E', 0x02, size_of::<InputId>());
+const EVIOCGID: libc::c_ulong = ioc(IOC_OUT, 0x02, size_of::<InputId>());
+const EVIOCSCLOCKID: libc::c_ulong = ioc(IOC_IN, 0xa0, size_of::<libc::c_int>());
 
 #[inline(always)]
 const fn eviocgname(len: usize) -> libc::c_ulong {
-    ioc(IOC_READ, b'E' as u32, 0x06, len as u32)
+    ioc(IOC_OUT, 0x06, len)
 }
 
 #[inline(always)]
 const fn eviocgphys(len: usize) -> libc::c_ulong {
-    ioc(IOC_READ, b'E' as u32, 0x07, len as u32)
+    ioc(IOC_OUT, 0x07, len)
 }
 
 #[inline(always)]
 const fn eviocguniq(len: usize) -> libc::c_ulong {
-    ioc(IOC_READ, b'E' as u32, 0x08, len as u32)
+    ioc(IOC_OUT, 0x08, len)
 }
 
 #[inline(always)]
 const fn eviocgbit(ev: u8, len: usize) -> libc::c_ulong {
-    ioc(IOC_READ, b'E' as u32, 0x20 + ev as u32, len as u32)
+    ioc(IOC_OUT, 0x20 + ev as u32, len)
+}
+
+/// Stamps the device's events with `CLOCK_MONOTONIC`, the host clock, in
+/// place of the default `CLOCK_REALTIME`.
+fn configure_evdev_clock(file: &std::fs::File) {
+    let mut clock_id: libc::c_int = libc::CLOCK_MONOTONIC;
+    // SAFETY: `file` is a live evdev descriptor and `EVIOCSCLOCKID` reads one
+    // `int` from the pointer.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSCLOCKID, &mut clock_id) };
+    if rc < 0 {
+        debug!(
+            "freebsd evdev could not switch fd {} to CLOCK_MONOTONIC timestamps",
+            file.as_raw_fd()
+        );
+    }
 }
 
 #[inline(always)]
@@ -557,6 +565,7 @@ fn open_dev(
             return None;
         }
     };
+    configure_evdev_clock(&file);
     emit_sys(GpSystemEvent::Connected {
         name: spec.name.clone(),
         id,
@@ -586,6 +595,7 @@ fn open_key_dev(spec: DevSpec) -> Option<KeyDev> {
             return None;
         }
     };
+    configure_evdev_clock(&file);
     Some(KeyDev {
         path: spec.path,
         file,
@@ -979,5 +989,21 @@ fn run_inner(
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The values FreeBSD 14.3's <dev/evdev/input.h> macros expand to.
+    #[test]
+    fn ioctl_requests_use_the_freebsd_encoding() {
+        assert_eq!(EVIOCGID, 0x4008_4502);
+        assert_eq!(EVIOCSCLOCKID, 0x8004_45a0);
+        assert_eq!(eviocgname(256), 0x4100_4506);
+        assert_eq!(eviocgphys(256), 0x4100_4507);
+        assert_eq!(eviocguniq(256), 0x4100_4508);
+        assert_eq!(eviocgbit(0x03, 8), 0x4008_4523);
     }
 }

@@ -5503,7 +5503,6 @@ return Def.ActorFrame{
                                 music_nanos: music_ns,
                                 music_seconds_per_second: 1.0,
                                 has_music_mapping: true,
-                                valid_at: epoch + Duration::from_nanos(music_ns as u64),
                                 valid_at_host_nanos: host_ns,
                                 ..Default::default()
                             },

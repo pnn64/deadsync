@@ -269,7 +269,7 @@ mod tests {
     use crate::stream::tests::{TerminalWav, control};
     use crate::stream::{MUSIC_CLOCK_TEST_LOCK, music_decoder_thread_loop};
     use deadlib_audio_core::{
-        CallbackClockSource, CallbackInfo, MixControls, MusicBlockTiming, OutputBufferMut,
+        CallbackInfo, MixControls, MusicBlockTiming, OutputBufferMut,
         PlayedMapReader, RenderState, bump_music_map_generation, music_map_generation,
         music_total_frames, music_transport, reset_music_stream_clock_state,
         reset_music_target_gain,
@@ -289,7 +289,6 @@ mod tests {
             OutputBufferMut::I16(&mut output),
             CallbackInfo {
                 anchor_nanos: 6_000_000_000 + music_total_frames() * 1_000_000_000 / u64::from(HZ),
-                clock: CallbackClockSource::Instant,
             },
             std::iter::empty(),
         );

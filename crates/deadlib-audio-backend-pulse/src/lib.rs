@@ -1,14 +1,14 @@
 #![cfg(target_os = "linux")]
 
+use deadlib_audio_core::diag::Level;
 use deadlib_audio_core::{
-    AudioOutputMode, CallbackClockSource, CallbackInfo, OutputBackendReady, OutputBufferMut,
-    OutputTelemetryClock, OutputTimingQuality, RenderState, SfxReceiver,
-    note_output_clock_fallback, publish_output_timing, publish_output_timing_quality,
-    report_audio_render_callback,
+    AudioOutputMode, CallbackInfo, OutputBackendReady, OutputBufferMut, OutputTelemetryClock,
+    OutputTimingQuality, RenderState, SfxReceiver, note_output_clock_fallback,
+    publish_output_timing, publish_output_timing_quality, report_audio_render_callback,
 };
-use deadlib_platform::host_time::now_nanos;
-use libloading::Library;
-use log::{info, warn};
+use deadlib_audio_core::{info, log_enabled, warn};
+use deadlib_os::dylib::Library;
+use deadlib_os::host_time::now_nanos;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
@@ -122,31 +122,14 @@ fn load_pulse_api() -> Result<PulseApi, String> {
 }
 
 fn load_library(names: &[&str]) -> Result<Library, String> {
-    let mut last_err = None;
-    for name in names {
-        // SAFETY: loading a shared object is the intended `libloading` API here;
-        // we keep the returned handle alive for the full lifetime of any symbols
-        // resolved from it.
-        match unsafe { Library::new(*name) } {
-            Ok(lib) => return Ok(lib),
-            Err(err) => last_err = Some(format!("{name}: {err}")),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| "no candidate library names were provided".to_string()))
+    Library::open(names)
 }
 
 // SAFETY: The caller must choose `T` to match the actual symbol signature exported by `lib`.
 unsafe fn load_symbol<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
     // SAFETY: the caller chooses `T` to match the actual symbol signature, and
     // `lib` remains alive after the copied function pointer is returned.
-    unsafe { lib.get::<T>(name) }
-        .map(|sym| *sym)
-        .map_err(|err| {
-            format!(
-                "{}: {err}",
-                String::from_utf8_lossy(name).trim_end_matches('\0')
-            )
-        })
+    unsafe { lib.function::<T>(name) }
 }
 
 pub struct PulseOutputPrep {
@@ -404,11 +387,10 @@ fn render_thread_inner(
             OutputBufferMut::I16(&mut mix),
             CallbackInfo {
                 anchor_nanos: timing_before.playback_host_nanos,
-                clock: CallbackClockSource::Instant,
             },
             sfx_receiver.try_iter(),
         );
-        report_audio_render_callback(result, log::log_enabled!(log::Level::Trace), now_nanos);
+        report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
         stream.write_i16(&mix)?;
         let timing_after = playback_timing(&stream, prep.sample_rate_hz, &mut clock_health);
         publish_output_timing_quality(worst_quality(
@@ -437,7 +419,7 @@ fn playback_timing(
 ) -> PulseTiming {
     let now = now_nanos();
     let Ok(latency_ns) = stream.latency_nanos() else {
-        note_output_clock_fallback(now_nanos(), log::log_enabled!(log::Level::Trace));
+        note_output_clock_fallback(now, log_enabled!(Level::Trace));
         if !clock_health.warned_fallback {
             warn!("PulseAudio latency query failed; falling back to host-time anchors.");
             clock_health.warned_fallback = true;
@@ -450,11 +432,27 @@ fn playback_timing(
         };
     };
     clock_health.warned_fallback = false;
+    if now == 0 {
+        note_output_clock_fallback(now, log_enabled!(Level::Trace));
+    }
+    latency_timing(now, latency_ns, sample_rate_hz)
+}
+
+#[inline(always)]
+fn latency_timing(now: u64, latency_ns: u64, sample_rate_hz: u32) -> PulseTiming {
     PulseTiming {
-        playback_host_nanos: now.saturating_add(latency_ns),
+        playback_host_nanos: if now == 0 {
+            0
+        } else {
+            now.saturating_add(latency_ns)
+        },
         latency_frames: nanos_to_frames(sample_rate_hz, latency_ns),
         latency_ns,
-        timing_quality: OutputTimingQuality::Trusted,
+        timing_quality: if now == 0 {
+            OutputTimingQuality::Fallback
+        } else {
+            OutputTimingQuality::Trusted
+        },
     }
 }
 
@@ -512,4 +510,20 @@ const fn worst_quality(a: OutputTimingQuality, b: OutputTimingQuality) -> Output
 fn suggested_period_frames(sample_rate_hz: u32) -> u32 {
     let frames = sample_rate_hz.max(1) / 200;
     frames.clamp(128, PULSE_FALLBACK_BUFFER_FRAMES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latency_does_not_replace_a_missing_host_timestamp() {
+        let missing = latency_timing(0, 10_000_000, 48_000);
+        assert_eq!(missing.playback_host_nanos, 0);
+        assert_eq!(missing.timing_quality, OutputTimingQuality::Fallback);
+        assert_eq!(missing.latency_frames, 480);
+        let available = latency_timing(1_000_000_000, 10_000_000, 48_000);
+        assert_eq!(available.playback_host_nanos, 1_010_000_000);
+        assert_eq!(available.timing_quality, OutputTimingQuality::Trusted);
+    }
 }

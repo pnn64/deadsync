@@ -83,7 +83,6 @@ impl App {
                     stream_clock: deadsync_gameplay::GameplayStreamClockSnapshot {
                         music_nanos: (demo.elapsed * 1_000_000_000.0) as i64,
                         music_seconds_per_second: 1.0,
-                        valid_at: std::time::Instant::now(),
                         valid_at_host_nanos: deadlib_platform::host_time::now_nanos(),
                         has_music_mapping: true,
                         ..Default::default()

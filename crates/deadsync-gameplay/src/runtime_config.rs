@@ -807,7 +807,7 @@ pub struct GameplayStreamClockSnapshot {
     pub music_nanos: SongTimeNs,
     pub music_seconds_per_second: f32,
     pub has_music_mapping: bool,
-    pub valid_at: Instant,
+    /// Native monotonic host nanoseconds at which these positions are valid.
     pub valid_at_host_nanos: u64,
 }
 
@@ -818,7 +818,6 @@ impl Default for GameplayStreamClockSnapshot {
             music_nanos: 0,
             music_seconds_per_second: 1.0,
             has_music_mapping: false,
-            valid_at: Instant::now(),
             valid_at_host_nanos: 0,
         }
     }
@@ -838,7 +837,7 @@ pub struct SongClockSnapshot {
     pub song_time_ns: SongTimeNs,
     pub seconds_per_second: f32,
     pub mapped_audio: bool,
-    pub valid_at: Instant,
+    /// Native monotonic host nanoseconds at which `song_time_ns` is valid.
     pub valid_at_host_nanos: u64,
     pub timing_diag_enabled: bool,
     pub timing_diag_callback_gap_ns: u64,
@@ -879,7 +878,6 @@ pub fn current_song_clock_snapshot(
                 normalized_song_rate(music_rate)
             },
             mapped_audio: true,
-            valid_at: stream_clock.valid_at,
             valid_at_host_nanos: stream_clock.valid_at_host_nanos,
             timing_diag_enabled: audio_snapshot.timing_diag_enabled,
             timing_diag_callback_gap_ns: audio_snapshot.timing_diag_callback_gap_ns,
@@ -896,63 +894,40 @@ pub fn current_song_clock_snapshot(
         song_time_ns: song_time_ns_from_seconds(song_time),
         seconds_per_second: fallback_rate,
         mapped_audio: false,
-        valid_at: stream_clock.valid_at,
         valid_at_host_nanos: stream_clock.valid_at_host_nanos,
         timing_diag_enabled: audio_snapshot.timing_diag_enabled,
         timing_diag_callback_gap_ns: audio_snapshot.timing_diag_callback_gap_ns,
     }
 }
 
+/// Song time at a host time, extrapolated from the snapshot at its rate.
+///
+/// Zero marks a missing host timestamp. Such a timestamp cannot be mapped and
+/// returns `INVALID_SONG_TIME_NS`; it is never interpreted as the host epoch.
+/// Replay and synthetic inputs with a precomputed song time bypass this mapping.
 #[inline(always)]
 #[must_use]
-pub fn song_clock_music_time_ns(
-    snapshot: SongClockSnapshot,
-    captured_at: Instant,
-    captured_host_nanos: u64,
-) -> SongTimeNs {
-    if snapshot.valid_at_host_nanos != 0 && captured_host_nanos != 0 {
-        let dt_nanos = i128::from(captured_host_nanos) - i128::from(snapshot.valid_at_host_nanos);
-        return clamp_song_time_ns(
-            i128::from(snapshot.song_time_ns)
-                + scaled_song_delta_ns(dt_nanos, snapshot.seconds_per_second),
-        );
+pub fn song_clock_music_time_ns(snapshot: SongClockSnapshot, at_host_nanos: u64) -> SongTimeNs {
+    if snapshot.valid_at_host_nanos == 0 || at_host_nanos == 0 {
+        return INVALID_SONG_TIME_NS;
     }
-    let delta_host_nanos = if let Some(age) = snapshot.valid_at.checked_duration_since(captured_at)
-    {
-        -(age.as_nanos() as i128)
-    } else if let Some(lead) = captured_at.checked_duration_since(snapshot.valid_at) {
-        lead.as_nanos() as i128
-    } else {
-        0
-    };
+    let dt_nanos = i128::from(at_host_nanos) - i128::from(snapshot.valid_at_host_nanos);
     clamp_song_time_ns(
         i128::from(snapshot.song_time_ns)
-            + scaled_song_delta_ns(delta_host_nanos, snapshot.seconds_per_second),
+            + scaled_song_delta_ns(dt_nanos, snapshot.seconds_per_second),
     )
 }
 
 #[must_use]
 pub fn music_time_ns_from_song_clock(
     snapshot: SongClockSnapshot,
-    captured_at: Instant,
     captured_host_nanos: u64,
 ) -> SongTimeNs {
     if snapshot.timing_diag_enabled {
-        let use_host_clock = snapshot.valid_at_host_nanos != 0 && captured_host_nanos != 0;
+        let dt_nanos = i128::from(captured_host_nanos) - i128::from(snapshot.valid_at_host_nanos);
         log::debug!(
-            "AUDIO_DIAG snap_age_ms={:.3} path={} callback_gap_ms={:.3} snapshot_song_time={:.6} slope={:.6} snapshot_host_nanos={} captured_host_nanos={}",
-            if use_host_clock {
-                let dt_nanos =
-                    i128::from(captured_host_nanos) - i128::from(snapshot.valid_at_host_nanos);
-                dt_nanos as f64 * 1e-6
-            } else if let Some(age) = snapshot.valid_at.checked_duration_since(captured_at) {
-                -(age.as_secs_f64() * 1000.0)
-            } else if let Some(lead) = captured_at.checked_duration_since(snapshot.valid_at) {
-                lead.as_secs_f64() * 1000.0
-            } else {
-                0.0
-            },
-            if use_host_clock { "host" } else { "instant" },
+            "AUDIO_DIAG snap_age_ms={:.3} callback_gap_ms={:.3} snapshot_song_time={:.6} slope={:.6} snapshot_host_nanos={} captured_host_nanos={}",
+            dt_nanos as f64 * 1e-6,
             snapshot.timing_diag_callback_gap_ns as f64 * 1e-6,
             song_time_ns_to_seconds(snapshot.song_time_ns),
             normalized_song_rate(snapshot.seconds_per_second),
@@ -960,7 +935,7 @@ pub fn music_time_ns_from_song_clock(
             captured_host_nanos,
         );
     }
-    song_clock_music_time_ns(snapshot, captured_at, captured_host_nanos)
+    song_clock_music_time_ns(snapshot, captured_host_nanos)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

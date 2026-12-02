@@ -214,9 +214,6 @@ mod tests {
             CLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
             42
         }
-        fn instant_nanos(_: Instant) -> u64 {
-            7
-        }
         fn qpc(_: u64) -> Option<u64> {
             None
         }
@@ -225,7 +222,7 @@ mod tests {
         }
 
         CLOCK_CALLS.store(0, Ordering::Relaxed);
-        let host = BackendHost::new(pad_idx, smx_owns, now, instant_nanos, qpc, boost);
+        let host = BackendHost::new(pad_idx, smx_owns, now, qpc, boost);
         let mut time = HidReportTime::new();
         assert_eq!(CLOCK_CALLS.load(Ordering::Relaxed), 0);
 

@@ -30,7 +30,7 @@ impl ReceiptTime {
     ) -> (std::time::Instant, u64) {
         let sample = self
             .sample
-            .get_or_init(|| unix_time::receipt_time(|instant| host.instant_nanos(instant)));
+            .get_or_init(|| unix_time::receipt_time(|| host.now_nanos()));
         self.cache.event_time(sample, sec, usec)
     }
 }

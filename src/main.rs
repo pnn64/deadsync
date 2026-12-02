@@ -162,7 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         live_case.as_ref().map(|case| case.data_dir().to_path_buf()),
     )?;
     deadlib_platform::runtime_dir::set_current_dir_to_exe_dir()?;
-    deadlib_platform::host_time::init();
+    deadlib_platform::uptime::init();
     dirs.ensure_dirs_exist();
     app::init_paths(&dirs).map_err(std::io::Error::other)?;
 

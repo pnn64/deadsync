@@ -932,16 +932,13 @@ mod reading_clock_tests {
         fn now() -> u64 {
             0
         }
-        fn inst(_: Instant) -> u64 {
-            0
-        }
         fn qpc(t: u64) -> Option<u64> {
             Some(t.saturating_mul(100))
         } // 10 MHz QPC
         fn boost() -> super::super::InputThreadPolicy {
             super::super::InputThreadPolicy::none()
         }
-        BackendHost::new(pad_idx, smx_owns, now, inst, qpc, boost)
+        BackendHost::new(pad_idx, smx_owns, now, qpc, boost)
     }
 
     /// Verifies that `ReadingClock` correctly identifies a device whose hardware

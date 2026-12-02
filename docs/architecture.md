@@ -250,7 +250,33 @@ theme to describe an input or store a setting:
   `deadsync-core`.
 - `deadlib-audio-core` defines the saved Linux backend and output mode choices.
   `deadlib-audio` owns backend discovery, startup, fallback, and sampling the
-  callback's host clock. `deadsync-audio-stream` maps that timing to song position.
+  callback's host clock. `deadsync-audio-stream` retains the playback-position
+  mapping from device frames to decoded music and song time, including playback
+  rates, seeks, and cuts.
+- All seven native audio backends have a Rust dependency graph containing only
+  `deadlib-audio-core`, `deadlib-os`, and `deadlib-spsc`. Their system audio
+  libraries and frameworks remain runtime requirements. `deadlib-os` provides
+  native calls, runtime library loading, Windows error formatting, and MMCSS
+  scheduling. The core retains `forbid(unsafe_code)` and uses `deadlib-spsc` for
+  its transport queues. `deadlib-audio-core::diag` accepts a diagnostics sink;
+  `deadlib-audio` installs the adapter to the application's `log` logger.
+- `deadlib-os::host_time` is the authoritative host timestamp domain: integer
+  nanoseconds from QPC on Windows, `CLOCK_MONOTONIC` on Linux and FreeBSD, and
+  `mach_absolute_time` on macOS. `deadlib-platform::host_time` reexports it.
+  Backends convert native timestamps into this domain before publishing them.
+  `CallbackInfo::anchor_nanos` describes when the buffer's first frame is played;
+  zero denotes an unavailable anchor. `CallbackClockWindow::device_correlated`
+  retains the distinction between an anchor derived from a current device
+  observation and an ordinary buffer estimate. The current WASAPI shared-clock
+  correlation and its nominal-rate interpolation are preserved.
+- Audio snapshots and captured gameplay edges meet in the same host domain;
+  song-clock conversion uses integer timestamp differences. The existing
+  callback-window estimator and song mapping remain in place. Process-relative
+  animation time uses `deadlib-platform::uptime`, and `Instant` still serves
+  input debounce, UI, and elapsed-time measurements. This host-clock refactor
+  does not add the experimental device-clock fit or presentation predictor.
+  [Native audio backends](native-audio-backends.md) documents the contracts and
+  repeatable checks in more detail.
 - Song and course scans receive additional song roots from the shell. Scan,
   reload, and stage callers supply the cache preferences, pack exclusions,
   and timing offsets needed for each operation. The shell supplies the music

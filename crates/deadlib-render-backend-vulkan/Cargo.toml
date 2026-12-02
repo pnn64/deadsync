@@ -15,9 +15,6 @@ deadlib-image = { path = "../deadlib-image" }
 log = "0.4.35"
 winit = "0.30.13"
 
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_System_Performance"] }
-
 [target.'cfg(not(all(target_os = "windows", target_env = "msvc")))'.build-dependencies]
 shaderc = "0.10.1"
 

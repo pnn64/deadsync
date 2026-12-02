@@ -1,7 +1,6 @@
 use crate::MusicMapSeg;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 pub const MUSIC_POS_MAP_BACKLOG_FRAMES: i64 = 80_000;
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
@@ -55,29 +54,8 @@ pub struct MusicStreamClockSnapshot {
     pub music_nanos: i64,
     pub music_seconds_per_second: f32,
     pub has_music_mapping: bool,
-    pub valid_at: Instant,
-    // Host/QPC clock for `valid_at` when the backend publishes one; 0 means
-    // the snapshot only has a local `Instant` anchor.
+    /// Native monotonic host nanoseconds at which this music position is valid.
     pub valid_at_host_nanos: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum CallbackClockSource {
-    Instant = 1,
-    #[cfg(windows)]
-    Qpc = 2,
-}
-
-impl CallbackClockSource {
-    #[inline(always)]
-    fn load() -> Self {
-        match CALLBACK_CLOCK_SOURCE.load(Ordering::Relaxed) {
-            #[cfg(windows)]
-            2 => Self::Qpc,
-            _ => Self::Instant,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -121,9 +99,7 @@ static MUSIC_MAP_GEN: AtomicU64 = AtomicU64::new(1);
 // Last audio callback timing, used to interpolate playback position between
 // callback invocations so reported stream time advances continuously.
 static CALLBACK_CLOCK_SEQ: AtomicU64 = AtomicU64::new(0);
-static CALLBACK_CLOCK_SOURCE: AtomicU8 = AtomicU8::new(CallbackClockSource::Instant as u8);
-// Stored as elapsed nanos + 1 from the shared process host-clock epoch; 0 means
-// "no callback yet".
+// Stored as native monotonic host nanos + 1; 0 means "no callback yet".
 static LAST_CALLBACK_ELAPSED_NANOS: AtomicU64 = AtomicU64::new(0);
 static LAST_CALLBACK_BASE_FRAMES: AtomicU64 = AtomicU64::new(0);
 static LAST_CALLBACK_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -131,7 +107,6 @@ static LAST_CALLBACK_DEVICE_CORRELATED: AtomicBool = AtomicBool::new(false);
 static PREV_CALLBACK_ELAPSED_NANOS: AtomicU64 = AtomicU64::new(0);
 static PREV_CALLBACK_BASE_FRAMES: AtomicU64 = AtomicU64::new(0);
 static PREV_CALLBACK_FRAMES: AtomicU64 = AtomicU64::new(0);
-static AUDIO_TIMING_DIAG_LAST_SOURCE: AtomicU8 = AtomicU8::new(0);
 static AUDIO_TIMING_DIAG_LAST_NANOS: AtomicU64 = AtomicU64::new(0);
 static AUDIO_TIMING_DIAG_LAST_GAP_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -280,21 +255,11 @@ pub fn timing_diag_last_callback_gap_ns() -> u64 {
 }
 
 #[inline(always)]
-pub fn note_timing_diag_callback_gap(
-    anchor_nanos: u64,
-    source: CallbackClockSource,
-) -> Option<u64> {
+pub fn note_timing_diag_callback_gap(anchor_nanos: u64) -> Option<u64> {
     if anchor_nanos == 0 {
         return None;
     }
-    let source_id = source as u8;
-    let prev_source = AUDIO_TIMING_DIAG_LAST_SOURCE.swap(source_id, Ordering::Relaxed);
-    let prev_nanos = if prev_source == source_id {
-        AUDIO_TIMING_DIAG_LAST_NANOS.swap(anchor_nanos, Ordering::Relaxed)
-    } else {
-        AUDIO_TIMING_DIAG_LAST_NANOS.store(anchor_nanos, Ordering::Relaxed);
-        0
-    };
+    let prev_nanos = AUDIO_TIMING_DIAG_LAST_NANOS.swap(anchor_nanos, Ordering::Relaxed);
     if prev_nanos == 0 || anchor_nanos < prev_nanos {
         return None;
     }
@@ -305,7 +270,10 @@ pub fn note_timing_diag_callback_gap(
 
 #[inline(always)]
 fn begin_callback_clock_write() {
-    CALLBACK_CLOCK_SEQ.fetch_add(1, Ordering::AcqRel);
+    CALLBACK_CLOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    // Pair with the reader's acquire fence through the relaxed payload stores.
+    // A reader that sees a new payload must also see the odd/new sequence.
+    fence(Ordering::Release);
 }
 
 #[inline(always)]
@@ -317,12 +285,10 @@ fn end_callback_clock_write() {
 pub fn publish_callback_window_start_nanos(
     total_before: u64,
     anchor_nanos: u64,
-    source: CallbackClockSource,
 ) {
     publish_callback_window_start_nanos_with_device_clock(
         total_before,
         anchor_nanos,
-        source,
         false,
     );
 }
@@ -331,11 +297,9 @@ pub fn publish_callback_window_start_nanos(
 pub fn publish_callback_window_start_nanos_with_device_clock(
     total_before: u64,
     anchor_nanos: u64,
-    source: CallbackClockSource,
     device_correlated: bool,
 ) {
     begin_callback_clock_write();
-    CALLBACK_CLOCK_SOURCE.store(source as u8, Ordering::Relaxed);
     PREV_CALLBACK_BASE_FRAMES.store(
         LAST_CALLBACK_BASE_FRAMES.load(Ordering::Relaxed),
         Ordering::Relaxed,
@@ -351,7 +315,10 @@ pub fn publish_callback_window_start_nanos_with_device_clock(
     LAST_CALLBACK_BASE_FRAMES.store(total_before, Ordering::Relaxed);
     LAST_CALLBACK_FRAMES.store(0, Ordering::Relaxed);
     LAST_CALLBACK_DEVICE_CORRELATED.store(device_correlated, Ordering::Relaxed);
-    LAST_CALLBACK_ELAPSED_NANOS.store(anchor_nanos.saturating_add(1), Ordering::Relaxed);
+    LAST_CALLBACK_ELAPSED_NANOS.store(
+        if anchor_nanos == 0 { 0 } else { anchor_nanos.saturating_add(1) },
+        Ordering::Relaxed,
+    );
     end_callback_clock_write();
 }
 
@@ -363,11 +330,11 @@ pub fn publish_callback_window_end(total_before: u64, frames: u64) {
     end_callback_clock_write();
 }
 
-pub fn load_callback_clock_snapshot_now<F>(
-    mut clock_nanos: F,
-) -> (Instant, u64, CallbackClockSource, CallbackClockWindow)
+/// Reads a coherent callback window and samples the same native host clock as
+/// its anchors. The clock callback may be retried if publication overlaps it.
+pub fn load_callback_clock_snapshot_now<F>(mut clock_nanos: F) -> (u64, CallbackClockWindow)
 where
-    F: FnMut(Instant, CallbackClockSource) -> Option<u64>,
+    F: FnMut() -> u64,
 {
     loop {
         let seq_start = CALLBACK_CLOCK_SEQ.load(Ordering::Acquire);
@@ -375,9 +342,7 @@ where
             std::hint::spin_loop();
             continue;
         }
-        let source = CallbackClockSource::load();
-        let valid_at = Instant::now();
-        let at_nanos = clock_nanos(valid_at, source);
+        let at_nanos = clock_nanos();
         let window = CallbackClockWindow {
             total_frames: MUSIC_TOTAL_FRAMES.load(Ordering::Relaxed),
             last_nanos: LAST_CALLBACK_ELAPSED_NANOS.load(Ordering::Relaxed),
@@ -388,10 +353,10 @@ where
             prev_base_frames: PREV_CALLBACK_BASE_FRAMES.load(Ordering::Relaxed),
             prev_callback_frames: PREV_CALLBACK_FRAMES.load(Ordering::Relaxed),
         };
-        let seq_end = CALLBACK_CLOCK_SEQ.load(Ordering::Acquire);
+        fence(Ordering::Acquire);
+        let seq_end = CALLBACK_CLOCK_SEQ.load(Ordering::Relaxed);
         if seq_start == seq_end {
-            let at_nanos = at_nanos.unwrap_or_else(|| window.last_nanos.saturating_sub(1));
-            return (valid_at, at_nanos, source, window);
+            return (at_nanos, window);
         }
     }
 }
@@ -415,8 +380,8 @@ fn stream_position_frames_from_callback(
     let dt = ((at_nanos - cb_nanos) as f64) * 1e-9;
     // Guarded unsigned differences and integer rates produce finite, nonnegative frames.
     let frames_since_cb = (dt * f64::from(sample_rate)).min(buf_frames as f64);
-    let frames_now = base_frames as f64 + frames_since_cb;
-    Some(frames_now.max(start_frame as f64) - start_frame as f64)
+    let base_frames = (i128::from(base_frames) - i128::from(start_frame)) as f64;
+    Some((base_frames + frames_since_cb).max(0.0))
 }
 
 #[inline(always)]
@@ -439,9 +404,9 @@ fn stream_position_frames_from_anchor_pair(
     // Ordered u64 anchors guarantee positive, finite spans and slope.
     let nanos_span = (later_nanos - earlier_nanos) as f64;
     let frames_per_ns = (later_base_frames - earlier_base_frames) as f64 / nanos_span;
-    let dt_ns = at_nanos as f64 - later_nanos as f64;
-    let frames_now = later_base_frames as f64 + dt_ns * frames_per_ns;
-    Some(frames_now.max(start_frame as f64) - start_frame as f64)
+    let dt_ns = (i128::from(at_nanos) - i128::from(later_nanos)) as f64;
+    let base_frames = (i128::from(later_base_frames) - i128::from(start_frame)) as f64;
+    Some((base_frames + dt_ns * frames_per_ns).max(0.0))
 }
 
 #[inline(always)]
@@ -805,42 +770,66 @@ mod tests {
     }
 
     #[test]
-    fn callback_position_preserves_boundary_arithmetic() {
-        let values = [0, 1, 256, (1 << 53) - 1, 1 << 53, (1 << 53) + 1, u64::MAX];
-        for sample_rate in [0, 1, 44_100, 48_000, u32::MAX] {
-            for at_nanos in values {
-                for encoded_nanos in values {
-                    for base_frames in values {
-                        for start_frame in values {
-                            for buf_frames in [0, 1, 256, u64::MAX] {
-                                let expected = if encoded_nanos == 0 {
-                                    None
-                                } else {
-                                    let nanos = encoded_nanos.saturating_sub(1);
-                                    if at_nanos < nanos {
-                                        None
-                                    } else {
-                                        let dt = (at_nanos.saturating_sub(nanos) as f64) * 1e-9;
-                                        let elapsed = (dt * f64::from(sample_rate))
-                                            .clamp(0.0, buf_frames as f64);
-                                        let now = base_frames as f64 + elapsed;
-                                        Some(
-                                            (now.max(start_frame as f64) - start_frame as f64)
-                                                .max(0.0),
-                                        )
-                                    }
-                                };
-                                let actual = super::stream_position_frames_from_callback(
-                                    sample_rate,
-                                    start_frame,
-                                    at_nanos,
-                                    encoded_nanos,
-                                    base_frames,
-                                    buf_frames,
-                                );
-                                assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
-                            }
-                        }
+    fn callback_position_bounds_playback_and_retains_small_frame_differences() {
+        for start in [1_000, (1 << 53) + 123, u64::MAX - 1_000] {
+            let anchor = 1 << 60;
+            for (base, elapsed_ns, expected) in [
+                (start, 0, 0.0),
+                (start, 1_000_000, 48.0),
+                (start, 100_000_000, 128.0),
+                (start - 64, 0, 0.0),
+                (start - 64, 1_000_000, 0.0),
+                (start - 64, 2_000_000, 32.0),
+                (start + 64, 0, 64.0),
+            ] {
+                let actual = super::stream_position_frames_from_callback(
+                    48_000, start, anchor + elapsed_ns, anchor + 1, base, 128,
+                ).unwrap();
+                assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+            }
+            assert_eq!(super::stream_position_frames_from_callback(
+                48_000, start, anchor - 1, anchor + 1, start, 128,
+            ), None);
+            assert_eq!(super::stream_position_frames_from_callback(
+                48_000, start, anchor, 0, start, 128,
+            ), None);
+        }
+    }
+
+    #[test]
+    fn stream_position_is_invariant_under_host_and_frame_origin_changes() {
+        let window = CallbackClockWindow {
+            total_frames: 10_256,
+            last_nanos: 1_002_666_668,
+            last_base_frames: 10_128,
+            last_callback_frames: 128,
+            prev_nanos: 1_000_000_001,
+            prev_base_frames: 10_000,
+            prev_callback_frames: 128,
+            ..Default::default()
+        };
+        for device_correlated in [false, true] {
+            let window = CallbackClockWindow { device_correlated, ..window };
+            // Before both future anchors, in the previous callback, in the new
+            // callback, and beyond rendered audio exercise every evaluation path.
+            for at in [999_500_123, 1_000_000_000, 1_001_333_333,
+                       1_002_666_667, 1_003_666_668, 1_100_000_000] {
+                let expected = stream_position_frames_from_window(48_000, 9_000, at, window);
+                for host_origin in [0, (1 << 53) + 137, 1 << 60] {
+                    for frame_origin in [0, (1 << 53) + 99] {
+                        let shifted = CallbackClockWindow {
+                            total_frames: window.total_frames + frame_origin,
+                            last_nanos: window.last_nanos + host_origin,
+                            last_base_frames: window.last_base_frames + frame_origin,
+                            prev_nanos: window.prev_nanos + host_origin,
+                            prev_base_frames: window.prev_base_frames + frame_origin,
+                            ..window
+                        };
+                        let actual = stream_position_frames_from_window(
+                            48_000, 9_000 + frame_origin, at + host_origin, shifted,
+                        );
+                        assert_eq!(actual, expected,
+                            "at={at} host_origin={host_origin} frame_origin={frame_origin} correlated={device_correlated}");
                     }
                 }
             }

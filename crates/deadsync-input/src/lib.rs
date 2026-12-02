@@ -625,8 +625,9 @@ pub struct InputEvent {
     pub source: InputSource,
     // Timestamp of the raw input edge before debounce filtering.
     pub timestamp: Instant,
-    // Host/QPC clock for `timestamp` when the backend can provide one; 0 means
-    // the event only has a local `Instant` anchor.
+    // Raw edge time in the shared native host clock, before debounce or queuing.
+    // Live gameplay requires a nonzero timestamp; 0 means no host stamp exists.
+    // `timestamp` remains the corresponding Instant for UI and debounce timing.
     pub timestamp_host_nanos: u64,
     // Timestamp at which the edge entered the debounce store on the main input path.
     pub stored_at: Instant,

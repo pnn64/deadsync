@@ -2,9 +2,9 @@ use super::iohid_filter::{AxisCache, HostInstantMap, PadValueKind, classify_pad_
 use super::{
     BackendHost, GpSystemEvent, PadBackend, PadOrderBackend, emit_dir_edges, uuid_from_bytes,
 };
+use deadlib_platform::host_time::mach_ticks_to_nanos;
 use deadlib_platform::input::{PadCode, PadEvent, PadId, RawKeyboardEvent};
 use log::debug;
-use mach2::mach_time::{mach_absolute_time, mach_timebase_info, mach_timebase_info_data_t};
 use rustc_hash::FxHashMap;
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::{c_char, c_void};
@@ -167,56 +167,6 @@ enum DevClass {
     Keyboard,
 }
 
-#[derive(Clone, Copy)]
-struct HostClock {
-    numer: u32,
-    denom: u32,
-    offset_nanos: i128,
-    instant_map: HostInstantMap,
-}
-
-impl HostClock {
-    fn calibrate(host: BackendHost) -> Option<Self> {
-        let mut info = mach_timebase_info_data_t { numer: 0, denom: 0 };
-        // SAFETY: `mach_timebase_info` writes into the provided stack local and
-        // does not retain the pointer after returning.
-        let status = unsafe { mach_timebase_info(&mut info) };
-        if status != 0 || info.denom == 0 {
-            return None;
-        }
-        let host_before = host.now_nanos();
-        // SAFETY: `mach_absolute_time` reads the current monotonic host clock and
-        // takes no pointers or borrowed Rust data.
-        let mach_now = unsafe { mach_absolute_time() };
-        let host_after = host.now_nanos();
-        let host_mid =
-            host_before / 2 + host_after / 2 + ((host_before & 1) + (host_after & 1)) / 2;
-        let mach_nanos = scale_mach_time(mach_now, info.numer, info.denom);
-        let anchor = Instant::now();
-        Some(Self {
-            numer: info.numer,
-            denom: info.denom,
-            offset_nanos: i128::from(mach_nanos) - i128::from(host_mid),
-            instant_map: HostInstantMap::new(anchor, host.instant_nanos(anchor)),
-        })
-    }
-
-    #[inline(always)]
-    fn host_nanos(self, mach_time: u64) -> Option<u64> {
-        if mach_time == 0 {
-            return None;
-        }
-        let mach_nanos = scale_mach_time(mach_time, self.numer, self.denom);
-        Some((i128::from(mach_nanos) - self.offset_nanos).clamp(0, i128::from(u64::MAX)) as u64)
-    }
-
-    #[inline(always)]
-    fn event_time(self, mach_time: u64) -> Option<(Instant, u64)> {
-        let host_nanos = self.host_nanos(mach_time)?;
-        Some((self.instant_map.instant(host_nanos), host_nanos))
-    }
-}
-
 struct Ctx {
     host: BackendHost,
     emit_pad: Box<dyn FnMut(PadEvent) + Send>,
@@ -225,7 +175,8 @@ struct Ctx {
     id_by_uuid: HashMap<[u8; 16], PadId>,
     devices: FxHashMap<usize, InputDev>,
     pads: Vec<PadDev>,
-    host_clock: Option<HostClock>,
+    /// Places event host times on the `Instant` timeline used by UI/debounce.
+    instant_map: HostInstantMap,
     startup_complete_sent: bool,
 
     // CF strings (owned; we intentionally leak ctx).
@@ -256,20 +207,23 @@ fn keyboard_capture_active() -> bool {
         && KEYBOARD_CAPTURE_ENABLED.load(Ordering::Relaxed)
 }
 
+/// The value's host time and its UI/debounce `Instant`. IOHID stamps values in
+/// `mach_absolute_time` ticks, the host clock; a value without a stamp gets
+/// the receipt time.
 #[inline(always)]
 fn event_time(
     host: BackendHost,
-    host_clock: Option<HostClock>,
+    instant_map: HostInstantMap,
     value: IOHIDValueRef,
 ) -> (Instant, u64) {
     // SAFETY: `value` is the live IOHID value delivered by the callback for this
     // call frame, so querying its timestamp is valid here.
     let mach_time = unsafe { IOHIDValueGetTimeStamp(value) };
-    if let Some(mapped) = host_clock.and_then(|clock| clock.event_time(mach_time)) {
-        return mapped;
+    if mach_time == 0 {
+        return host.sample_time();
     }
-    let sample = Instant::now();
-    (sample, host.instant_nanos(sample))
+    let host_nanos = mach_ticks_to_nanos(mach_time);
+    (instant_map.instant(host_nanos), host_nanos)
 }
 
 #[inline(always)]
@@ -631,7 +585,7 @@ extern "C" fn on_input(
             {
                 return;
             }
-            let (timestamp, host_nanos) = event_time(ctx.host, ctx.host_clock, value);
+            let (timestamp, host_nanos) = event_time(ctx.host, ctx.instant_map, value);
             match kind {
                 PadValueKind::Directions(want) => {
                     emit_dir_edges(
@@ -681,7 +635,7 @@ extern "C" fn on_input(
         if key_code.is_none() && !debug_enabled {
             return;
         }
-        let (timestamp, host_nanos) = event_time(ctx.host, ctx.host_clock, value);
+        let (timestamp, host_nanos) = event_time(ctx.host, ctx.instant_map, value);
         if debug_enabled {
             debug_log_keyboard_value(key, usage_page, usage, v, host_nanos, capture_active);
         }
@@ -723,7 +677,10 @@ pub fn run(
             id_by_uuid: HashMap::new(),
             devices: FxHashMap::default(),
             pads: Vec::new(),
-            host_clock: HostClock::calibrate(host),
+            instant_map: {
+                let (instant, host_nanos) = host.sample_time();
+                HostInstantMap::new(instant, host_nanos)
+            },
             startup_complete_sent: false,
             key_primary_usage_page: cfstr("PrimaryUsagePage"),
             key_primary_usage: cfstr("PrimaryUsage"),
@@ -767,10 +724,4 @@ pub fn run(
         // Keep ctx alive forever (run loop runs until process exit).
         std::mem::forget(ctx);
     }
-}
-
-#[inline(always)]
-fn scale_mach_time(mach_time: u64, numer: u32, denom: u32) -> u64 {
-    ((u128::from(mach_time) * u128::from(numer)) / u128::from(denom)).min(u128::from(u64::MAX))
-        as u64
 }

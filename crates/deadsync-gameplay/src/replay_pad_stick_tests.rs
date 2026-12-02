@@ -27,7 +27,6 @@ fn replay_pad_stick_frame(
         song_time_ns: now,
         seconds_per_second: state.music_rate(),
         mapped_audio: true,
-        valid_at: Instant::now(),
         valid_at_host_nanos: 0,
         timing_diag_enabled: false,
         timing_diag_callback_gap_ns: 0,

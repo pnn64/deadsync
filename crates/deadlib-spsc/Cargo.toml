@@ -1,0 +1,11 @@
+[package]
+name = "deadlib-spsc"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0"
+description = "A bounded, wait-free single-producer single-consumer queue"
+
+[dependencies]
+
+[lints.clippy]
+perf = { level = "warn", priority = -1 }

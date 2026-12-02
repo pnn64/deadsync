@@ -1,5 +1,5 @@
 use crate::QueuedSfx;
-use rtrb::{Consumer, Producer, PushError, RingBuffer};
+use deadlib_spsc::{Consumer, Producer, PushError, queue};
 
 /// Sole-producer endpoint for the bounded sound-effect command queue.
 ///
@@ -59,7 +59,7 @@ impl Iterator for SfxDrain<'_> {
 /// Panics if the function's input or state invariants are violated.
 pub fn sfx_transport(capacity: usize) -> (SfxSender, SfxReceiver) {
     assert!(capacity > 0, "SFX queue capacity must be nonzero");
-    let (producer, consumer) = RingBuffer::new(capacity);
+    let (producer, consumer) = queue(capacity);
     (SfxSender { producer }, SfxReceiver { consumer })
 }
 

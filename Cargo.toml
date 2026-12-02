@@ -59,6 +59,7 @@ members = [
     "crates/deadlib-image/jpeg",
     "crates/deadlib-image/bmp",
     "crates/deadlib-lua",
+    "crates/deadlib-os",
     "crates/deadlib-platform",
     "crates/deadlib-present",
     "crates/deadsync-profile",
@@ -70,6 +71,7 @@ members = [
     "crates/deadlib-render-backend-vulkan",
     "crates/deadlib-render-backend-wgpu",
     "crates/deadlib-render",
+    "crates/deadlib-spsc",
     "crates/deadsync-rules",
     "crates/deadsync-score",
     "crates/deadsync-shell",
@@ -88,6 +90,7 @@ members = [
     "crates/deadlib-video-mpeg2",
     "crates/deadlib-video-mpeg4",
     "crates/deadlib-video-vp9",
+    "tools/audio-backend-probe",
 ]
 resolver = "3"
 

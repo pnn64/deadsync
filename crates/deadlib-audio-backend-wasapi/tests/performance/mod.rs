@@ -1,126 +1,104 @@
 //! Setup-path regression checks for production functions.
 use super::*;
+use crate::com::{
+    Guid, IAudioClientVtbl, IAudioClockVtbl, IAudioRenderClientVtbl, IMMDeviceVtbl, Interface,
+    PropVariant,
+};
+use crate::mock::{self, not_implemented};
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-use windows::core::{GUID, HRESULT, Interface, Result, implement};
+use std::sync::Mutex;
 
 #[path = "../../../../tests/support/allocations.rs"]
 mod perf;
 
-#[implement(Audio::IMMDevice)]
-struct MixDevice(Audio::IAudioClient);
+/// An endpoint whose activation hands out its one audio client.
+struct MixDevice(Com<IAudioClient>);
 
-impl Audio::IMMDevice_Impl for MixDevice_Impl {
-    fn Activate(
-        &self,
-        iid: *const GUID,
-        _: Com::CLSCTX,
-        _: *const StructuredStorage::PROPVARIANT,
-        out: *mut *mut c_void,
-    ) -> Result<()> {
-        // SAFETY: Activate's caller provides the IID and writable interface output;
-        // QueryInterface transfers an owned reference on success.
-        unsafe { self.0.query(iid, out).ok() }
-    }
-    fn OpenPropertyStore(
-        &self,
-        _: Com::STGM,
-    ) -> Result<windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetId(&self) -> Result<PWSTR> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetState(&self) -> Result<Audio::DEVICE_STATE> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
+static MIX_DEVICE: IMMDeviceVtbl = IMMDeviceVtbl {
+    base: mock::unknown::<MixDevice>(),
+    Activate: mix_device_activate,
+    OpenPropertyStore: not_implemented!(u32, *mut *mut c_void),
+    GetId: not_implemented!(*mut *mut u16),
+};
+
+static MIX_DEVICE_IIDS: [Guid; 1] = [IMMDevice::IID];
+
+unsafe extern "system" fn mix_device_activate(
+    this: *mut c_void,
+    iid: *const Guid,
+    _: u32,
+    _: *const PropVariant,
+    out: *mut *mut c_void,
+) -> HResult {
+    // SAFETY: Activate's caller provides the IID and writable interface output;
+    // QueryInterface transfers an owned reference on success.
+    unsafe { mock::state::<MixDevice>(this).0.query(iid, out) }
 }
 
-#[implement(Audio::IAudioClient)]
 struct MixClient {
     format: Vec<u8>,
-    failure: Option<HRESULT>,
+    failure: Option<HResult>,
 }
 
-impl Audio::IAudioClient_Impl for MixClient_Impl {
-    fn GetMixFormat(&self) -> Result<*mut Audio::WAVEFORMATEX> {
-        if let Some(error) = self.failure {
-            return Err(error.into());
+static MIX_CLIENT: IAudioClientVtbl = IAudioClientVtbl {
+    base: mock::unknown::<MixClient>(),
+    Initialize: not_implemented!(i32, u32, i64, i64, *const WaveFormatEx, *const Guid),
+    GetBufferSize: not_implemented!(*mut u32),
+    GetStreamLatency: not_implemented!(*mut i64),
+    GetCurrentPadding: not_implemented!(*mut u32),
+    IsFormatSupported: not_implemented!(i32, *const WaveFormatEx, *mut *mut WaveFormatEx),
+    GetMixFormat: mix_client_format,
+    GetDevicePeriod: not_implemented!(*mut i64, *mut i64),
+    Start: not_implemented!(),
+    Stop: not_implemented!(),
+    Reset: 0,
+    SetEventHandle: not_implemented!(*mut c_void),
+    GetService: not_implemented!(*const Guid, *mut *mut c_void),
+};
+
+static MIX_CLIENT_IIDS: [Guid; 1] = [IAudioClient::IID];
+
+unsafe extern "system" fn mix_client_format(
+    this: *mut c_void,
+    out: *mut *mut WaveFormatEx,
+) -> HResult {
+    // SAFETY: COM passes the object this vtable belongs to.
+    let client = unsafe { mock::state::<MixClient>(this) };
+    if let Some(error) = client.failure {
+        return error;
+    }
+    // SAFETY: copy initialized bytes into a fresh COM-task allocation. Ownership
+    // passes to the production caller, just as with the real GetMixFormat API.
+    unsafe {
+        let copy = com::CoTaskMemAlloc(client.format.len()).cast::<u8>();
+        if copy.is_null() {
+            return HResult::E_OUTOFMEMORY;
         }
-        // SAFETY: copy initialized bytes into a fresh COM-task allocation. Ownership
-        // passes to the production caller, just as with the real GetMixFormat API.
-        unsafe {
-            let out = Com::CoTaskMemAlloc(self.format.len()).cast::<u8>();
-            if out.is_null() {
-                return Err(Foundation::E_OUTOFMEMORY.into());
-            }
-            out.copy_from_nonoverlapping(self.format.as_ptr(), self.format.len());
-            Ok(out.cast())
-        }
+        copy.copy_from_nonoverlapping(client.format.as_ptr(), client.format.len());
+        *out = copy.cast();
     }
-    fn Initialize(
-        &self,
-        _: Audio::AUDCLNT_SHAREMODE,
-        _: u32,
-        _: i64,
-        _: i64,
-        _: *const Audio::WAVEFORMATEX,
-        _: *const GUID,
-    ) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetBufferSize(&self) -> Result<u32> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetDevicePeriod(&self, _: *mut i64, _: *mut i64) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetStreamLatency(&self) -> Result<i64> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetCurrentPadding(&self) -> Result<u32> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn IsFormatSupported(
-        &self,
-        _: Audio::AUDCLNT_SHAREMODE,
-        _: *const Audio::WAVEFORMATEX,
-        _: *mut *mut Audio::WAVEFORMATEX,
-    ) -> HRESULT {
-        Foundation::E_NOTIMPL
-    }
-    fn Start(&self) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn Stop(&self) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn Reset(&self) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn SetEventHandle(&self, _: HANDLE) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetService(&self, _: *const GUID, _: *mut *mut c_void) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
+    HResult::S_OK
 }
 
 fn mix_device(
     rate: u32,
     channels: u16,
     extension: usize,
-    failure: Option<HRESULT>,
-) -> Audio::IMMDevice {
+    failure: Option<HResult>,
+) -> Com<IMMDevice> {
     // All bytes, including any format-specific extension, are initialized.
-    let mut format = vec![0; size_of::<Audio::WAVEFORMATEX>() + extension];
+    let mut format = vec![0; size_of::<WaveFormatEx>() + extension];
     let wave = waveformat_mut(&mut format);
     wave.nSamplesPerSec = rate;
     wave.nChannels = channels;
     wave.cbSize = extension as u16;
-    let client: Audio::IAudioClient = MixClient { format, failure }.into();
-    MixDevice(client).into()
+    // SAFETY: each vtable matches its interface and state type.
+    unsafe {
+        let client = mock::object(MixClient { format, failure }, &MIX_CLIENT, &MIX_CLIENT_IIDS);
+        mock::object(MixDevice(client), &MIX_DEVICE, &MIX_DEVICE_IIDS)
+    }
 }
 
 #[test]
@@ -136,13 +114,13 @@ fn mix_probe_preserves_rates_channels_extensions_and_errors() {
             }
         }
     }
-    let error = device_mix_format(&mix_device(48_000, 2, 22, Some(Foundation::E_ACCESSDENIED)))
-        .unwrap_err();
+    let error =
+        device_mix_format(&mix_device(48_000, 2, 22, Some(HResult::E_ACCESSDENIED))).unwrap_err();
     assert_eq!(
         error,
         format!(
-            "failed to query WASAPI mix format: {}",
-            windows::core::Error::from(Foundation::E_ACCESSDENIED)
+            "failed to query WASAPI mix format: {} (0x80070005)",
+            HResult::E_ACCESSDENIED.message()
         )
     );
 }
@@ -196,11 +174,11 @@ fn com_task_free_accepts_null_and_owned_memory_without_rust_allocations() {
     // SAFETY: null is accepted by CoTaskMemFree, and each non-null pointer comes
     // from CoTaskMemAlloc and is freed exactly once.
     unsafe {
-        free_com_task_mem(std::ptr::null());
+        com::CoTaskMemFree(std::ptr::null());
         for size in [1, 18, 40, 4096, 65535] {
-            let ptr = Com::CoTaskMemAlloc(size);
+            let ptr = com::CoTaskMemAlloc(size);
             assert!(!ptr.is_null());
-            perf::assert_no_churn(|| free_com_task_mem(ptr));
+            perf::assert_no_churn(|| com::CoTaskMemFree(ptr));
         }
     }
 }
@@ -286,27 +264,52 @@ fn reciprocal_setup_matches_wide_precision() {
     }
 }
 
-#[implement(Audio::IAudioClock)]
-struct FixedClock(u64, u64);
+/// Reports a fixed device position (in clock units) and its QPC time (100 ns).
+struct FixedClock {
+    frequency: u64,
+    position: u64,
+    qpc: u64,
+}
 
-impl Audio::IAudioClock_Impl for FixedClock_Impl {
-    fn GetFrequency(&self) -> Result<u64> {
-        Ok(10_000_000)
-    }
-    fn GetPosition(&self, position: *mut u64, qpc: *mut u64) -> Result<()> {
-        // SAFETY: the production caller supplies writable out parameters. The
-        // optional QPC pointer is checked, as required by the COM signature.
-        unsafe {
-            *position = self.1;
-            if !qpc.is_null() {
-                *qpc = self.0;
-            }
+static FIXED_CLOCK: IAudioClockVtbl = IAudioClockVtbl {
+    base: mock::unknown::<FixedClock>(),
+    GetFrequency: fixed_clock_frequency,
+    GetPosition: fixed_clock_position,
+};
+
+static FIXED_CLOCK_IIDS: [Guid; 1] = [IAudioClock::IID];
+
+unsafe extern "system" fn fixed_clock_frequency(this: *mut c_void, frequency: *mut u64) -> HResult {
+    // SAFETY: COM passes the object and a writable output.
+    unsafe { *frequency = mock::state::<FixedClock>(this).frequency };
+    HResult::S_OK
+}
+
+unsafe extern "system" fn fixed_clock_position(
+    this: *mut c_void,
+    position: *mut u64,
+    qpc: *mut u64,
+) -> HResult {
+    // SAFETY: the production caller supplies writable out parameters. The
+    // optional QPC pointer is checked, as required by the COM signature.
+    unsafe {
+        let clock = mock::state::<FixedClock>(this);
+        *position = clock.position;
+        if !qpc.is_null() {
+            *qpc = clock.qpc;
         }
-        Ok(())
     }
-    fn GetCharacteristics(&self) -> Result<u32> {
-        Ok(0)
-    }
+    HResult::S_OK
+}
+
+fn fixed_clock(frequency: u64, position: u64, qpc: u64) -> Com<IAudioClock> {
+    let clock = FixedClock {
+        frequency,
+        position,
+        qpc,
+    };
+    // SAFETY: `FIXED_CLOCK` is an IAudioClock vtable for `FixedClock`.
+    unsafe { mock::object(clock, &FIXED_CLOCK, &FIXED_CLOCK_IIDS) }
 }
 
 #[test]
@@ -319,10 +322,13 @@ fn playback_anchor_matches_wide_arithmetic_at_saturation_boundaries() {
         u64::MAX / 100 + 1,
         u64::MAX,
     ] {
-        let clock: Audio::IAudioClock = FixedClock(qpc, 0).into();
+        let clock = fixed_clock(10_000_000, 0, qpc);
         for delay in [0, 1, 99, 100, u64::MAX - 1, u64::MAX] {
-            let expected =
-                (u128::from(qpc) * 100 + u128::from(delay)).min(u128::from(u64::MAX - 1)) as u64;
+            let expected = if qpc == 0 {
+                0
+            } else {
+                (u128::from(qpc) * 100 + u128::from(delay)).min(u128::from(u64::MAX - 1)) as u64
+            };
             assert_eq!(
                 playback_anchor_nanos_after_delay(&clock, delay, None)
                     .unwrap()
@@ -337,8 +343,8 @@ fn playback_anchor_matches_wide_arithmetic_at_saturation_boundaries() {
 fn shared_anchor_uses_device_position_after_startup() {
     let mut shared = SharedPlaybackClock::new(48_000, 10_000_000).unwrap();
     shared.submitted(960);
-    let startup: Audio::IAudioClock = FixedClock(10_000_000, 0).into();
-    let running: Audio::IAudioClock = FixedClock(10_000_000, 100_000).into();
+    let startup = fixed_clock(10_000_000, 0, 10_000_000);
+    let running = fixed_clock(10_000_000, 100_000, 10_000_000);
     let startup = playback_anchor_nanos_after_delay(&startup, 3_000_000, Some(&shared)).unwrap();
     let shared = playback_anchor_nanos_after_delay(&running, 3_000_000, Some(&shared)).unwrap();
     let exclusive = playback_anchor_nanos_after_delay(&running, 3_000_000, None).unwrap();
@@ -350,52 +356,78 @@ fn shared_anchor_uses_device_position_after_startup() {
     assert!(!exclusive.device_correlated);
 }
 
+#[test]
+fn missing_qpc_cannot_publish_a_delay_only_or_device_only_anchor() {
+    let mut shared = SharedPlaybackClock::new(48_000, 10_000_000).unwrap();
+    shared.submitted(960);
+    for position in [0, 100_000] {
+        let clock = fixed_clock(10_000_000, position, 0);
+        for state in [None, Some(&shared)] {
+            let anchor = playback_anchor_nanos_after_delay(&clock, 3_000_000, state).unwrap();
+            assert_eq!(anchor.nanos, 0);
+            assert!(!anchor.device_correlated);
+        }
+    }
+}
+
 struct Packet {
     words: RefCell<Vec<u32>>,
     frames: u32,
     acquired: Cell<bool>,
     gets: Cell<usize>,
     releases: Cell<usize>,
-    release_error: Cell<Option<HRESULT>>,
+    release_error: Cell<Option<HResult>>,
 }
 
-#[implement(Audio::IAudioRenderClient)]
 struct PacketRenderer(Rc<Packet>);
 
-impl Audio::IAudioRenderClient_Impl for PacketRenderer_Impl {
-    fn GetBuffer(&self, frames: u32) -> Result<*mut u8> {
-        if frames != self.0.frames || self.0.acquired.replace(true) {
-            return Err(Foundation::E_INVALIDARG.into());
-        }
-        self.0.gets.set(self.0.gets.get() + 1);
-        // SAFETY: the initialized allocation has one leading guard word, enough
-        // stereo samples for the negotiated format, and a trailing guard. The
-        // fixture retains it throughout the packet; no Vec resize is performed.
-        Ok(unsafe { self.0.words.borrow_mut().as_mut_ptr().add(1).cast() })
+static PACKET_RENDERER: IAudioRenderClientVtbl = IAudioRenderClientVtbl {
+    base: mock::unknown::<PacketRenderer>(),
+    GetBuffer: packet_buffer,
+    ReleaseBuffer: packet_release,
+};
+
+static PACKET_RENDERER_IIDS: [Guid; 1] = [IAudioRenderClient::IID];
+
+unsafe extern "system" fn packet_buffer(
+    this: *mut c_void,
+    frames: u32,
+    out: *mut *mut u8,
+) -> HResult {
+    // SAFETY: COM passes the object this vtable belongs to.
+    let packet = unsafe { &mock::state::<PacketRenderer>(this).0 };
+    if frames != packet.frames || packet.acquired.replace(true) {
+        return HResult::E_INVALIDARG;
     }
-    fn ReleaseBuffer(&self, frames: u32, flags: u32) -> Result<()> {
-        if frames != self.0.frames || flags != 0 || !self.0.acquired.replace(false) {
-            return Err(Foundation::E_INVALIDARG.into());
-        }
-        self.0.releases.set(self.0.releases.get() + 1);
-        if let Some(error) = self.0.release_error.get() {
-            return Err(error.into());
-        }
-        Ok(())
-    }
+    packet.gets.set(packet.gets.get() + 1);
+    // SAFETY: the initialized allocation has one leading guard word, enough
+    // stereo samples for the negotiated format, and a trailing guard. The
+    // fixture retains it throughout the packet; no Vec resize is performed.
+    unsafe { *out = packet.words.borrow_mut().as_mut_ptr().add(1).cast() };
+    HResult::S_OK
 }
 
-// RenderState publishes a process-wide callback clock; these tests must share
-// its single-writer contract even when the test runner uses multiple threads.
+unsafe extern "system" fn packet_release(this: *mut c_void, frames: u32, flags: u32) -> HResult {
+    // SAFETY: COM passes the object this vtable belongs to.
+    let packet = unsafe { &mock::state::<PacketRenderer>(this).0 };
+    if frames != packet.frames || flags != 0 || !packet.acquired.replace(false) {
+        return HResult::E_INVALIDARG;
+    }
+    packet.releases.set(packet.releases.get() + 1);
+    packet.release_error.get().unwrap_or(HResult::S_OK)
+}
+
+// RenderState publishes a process-wide callback clock; these tests honor its
+// single-writer contract even when the test runner uses multiple threads.
 static RENDER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct RenderFixture {
     prep: WasapiOutputPrep,
     render: RenderState,
     receiver: SfxReceiver,
-    clock: Audio::IAudioClock,
+    clock: Com<IAudioClock>,
     shared_clock: Option<SharedPlaybackClock>,
-    renderer: Audio::IAudioRenderClient,
+    renderer: Com<IAudioRenderClient>,
     packet: Rc<Packet>,
     _stream: deadlib_audio_core::AudioStreamHandle,
     _sender: deadlib_audio_core::SfxSender,
@@ -412,7 +444,14 @@ impl RenderFixture {
             releases: Cell::new(0),
             release_error: Cell::new(None),
         });
-        let renderer = PacketRenderer(Rc::clone(&packet)).into();
+        // SAFETY: `PACKET_RENDERER` is an IAudioRenderClient vtable for `PacketRenderer`.
+        let renderer = unsafe {
+            mock::object(
+                PacketRenderer(Rc::clone(&packet)),
+                &PACKET_RENDERER,
+                &PACKET_RENDERER_IIDS,
+            )
+        };
         let (stream, handle) = deadlib_audio_core::music_transport(48_000, 2);
         let render = RenderState::new(handle, Arc::new(deadlib_audio_core::MixControls::new()), 2);
         let (sender, receiver) = deadlib_audio_core::sfx_transport(16);
@@ -430,7 +469,7 @@ impl RenderFixture {
             },
             render,
             receiver,
-            clock: FixedClock(123_456_789_012, 8_000).into(),
+            clock: fixed_clock(10_000_000, 8_000, 123_456_789_012),
             shared_clock: Some(SharedPlaybackClock::new(48_000, 10_000_000).unwrap()),
             renderer,
             packet,
@@ -443,7 +482,7 @@ impl RenderFixture {
         self.try_write(frames).unwrap();
     }
 
-    fn try_write(&mut self, frames: u32) -> std::result::Result<(), String> {
+    fn try_write(&mut self, frames: u32) -> Result<(), String> {
         write_frames(
             &self.clock,
             &self.renderer,
@@ -487,7 +526,7 @@ fn shared_frame_count_advances_only_after_a_successful_release() {
     fixture.write(0);
     assert!(fixture.try_write(129).is_err());
     assert_eq!(fixture.shared_clock.as_ref().unwrap().anchor_nanos(0, 0), 0);
-    fixture.packet.release_error.set(Some(Foundation::E_FAIL));
+    fixture.packet.release_error.set(Some(HResult::E_FAIL));
     assert!(fixture.try_write(128).is_err());
     assert!(!fixture.packet.acquired.get());
     assert_eq!(fixture.shared_clock.as_ref().unwrap().anchor_nanos(0, 0), 0);
@@ -519,12 +558,11 @@ fn startup_attempt() -> impl FnOnce(Sender<std::result::Result<(), String>>) {
         sample_format: WasapiSampleFormat::F32,
         mode: WasapiAccessMode::Shared,
     };
-    // SAFETY: the guard owns this event. It is pre-signaled so even an unexpected
-    // successful endpoint open cannot leave the test waiting in the render loop.
-    let stop =
-        WasapiEvent(unsafe { Threading::CreateEventW(None, true, true, PCWSTR::null()) }.unwrap());
+    // The event is pre-signaled (manual reset) so even an unexpected successful
+    // endpoint open cannot leave the test waiting in the render loop.
+    let stop = Event::new(true, true).unwrap();
     move |ready| {
-        render_thread(prep, render, receiver, stop.0, ready);
+        render_thread(prep, render, receiver, &stop, ready);
         drop((stream, sender, stop));
     }
 }
@@ -532,22 +570,19 @@ fn startup_attempt() -> impl FnOnce(Sender<std::result::Result<(), String>>) {
 #[test]
 #[ignore = "requires Windows WASAPI access to exercise failed startup"]
 fn startup_failure_forwards_the_error_and_handles_a_closed_ready_channel() {
-    struct Errors(std::sync::Mutex<Vec<String>>);
-    impl log::Log for Errors {
-        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.level() == log::Level::Error
-        }
-        fn log(&self, record: &log::Record<'_>) {
-            if self.enabled(record.metadata()) {
-                self.0.lock().unwrap().push(record.args().to_string());
-            }
-        }
-        fn flush(&self) {}
+    static ERRORS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn enabled(level: Level, _: &str) -> bool {
+        level == Level::Error
     }
-    static ERRORS: Errors = Errors(std::sync::Mutex::new(Vec::new()));
-    log::set_logger(&ERRORS).unwrap();
-    log::set_max_level(log::LevelFilter::Error);
-    let _com = ComGuard::new().unwrap();
+    fn write(level: Level, _: &str, message: std::fmt::Arguments<'_>) {
+        if enabled(level, "") {
+            ERRORS.lock().unwrap().push(message.to_string());
+        }
+    }
+    assert!(deadlib_audio_core::diag::install_log_sink(
+        deadlib_audio_core::diag::LogSink { enabled, write }
+    ));
+    let _com = com_apartment().unwrap();
     let expected = open_output_device(Some(MISSING_ENDPOINT)).unwrap_err();
     assert!(expected.contains(MISSING_ENDPOINT));
     let attempt = startup_attempt();
@@ -571,7 +606,7 @@ fn startup_failure_forwards_the_error_and_handles_a_closed_ready_channel() {
     drop(receiver);
     attempt(sender);
     assert_eq!(
-        *ERRORS.0.lock().unwrap(),
+        *ERRORS.lock().unwrap(),
         [format!(
             "WASAPI render thread failed during startup: {expected}"
         )]
@@ -661,7 +696,7 @@ fn format_recognition_checks_the_complete_guid_and_handles_short_buffers() {
         for len in 0..=40 {
             assert_eq!(
                 sample_format_from_waveformat(&plain[..len]).is_some(),
-                len >= size_of::<Audio::WAVEFORMATEX>()
+                len >= size_of::<WaveFormatEx>()
             );
         }
     }
@@ -670,7 +705,7 @@ fn format_recognition_checks_the_complete_guid_and_handles_short_buffers() {
 #[test]
 #[ignore = "requires an available Windows audio endpoint"]
 fn preparation_keeps_mix_bytes_on_rejected_rate_and_changes_only_rate_fields() {
-    let _com = ComGuard::new().unwrap();
+    let _com = com_apartment().unwrap();
     let device = open_output_device(None).unwrap();
     let client = build_audio_client(&device).unwrap();
     let mix = get_mix_format_bytes(&client).unwrap();

@@ -71,29 +71,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
-name = "alsa"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3f93573e7ddb15145d27c58c0fa0a452faad9f5452ac17ed4554ea035ea9b71"
-dependencies = [
- "alsa-sys",
- "bitflags 2.13.2",
- "cfg-if",
- "libc",
-]
-
-[[package]]
-name = "alsa-sys"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0320138053ef93099f168102c37b46ac0b9c53affc56ef7696633ad5477e2be"
-dependencies = [
- "cc",
- "libc",
- "pkg-config",
-]
-
-[[package]]
 name = "android-activity"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -233,7 +210,7 @@ version = "0.38.0+1.3.281"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
 dependencies = [
- "libloading 0.8.9",
+ "libloading",
 ]
 
 [[package]]
@@ -316,6 +293,21 @@ name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+
+[[package]]
+name = "audio-backend-probe"
+version = "0.1.0"
+dependencies = [
+ "deadlib-audio-backend-alsa",
+ "deadlib-audio-backend-coreaudio",
+ "deadlib-audio-backend-freebsd-pcm",
+ "deadlib-audio-backend-jack",
+ "deadlib-audio-backend-pipewire",
+ "deadlib-audio-backend-pulse",
+ "deadlib-audio-backend-wasapi",
+ "deadlib-audio-core",
+ "deadlib-os",
+]
 
 [[package]]
 name = "audio-codec-algorithms"
@@ -863,20 +855,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "coreaudio-rs"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d5d7dca3ebcf65a035582c9ad4385371a9d9ee6537474d2a278f4e1e475bb58"
-dependencies = [
- "bitflags 2.13.2",
- "libc",
- "objc2-audio-toolbox",
- "objc2-core-audio",
- "objc2-core-audio-types",
- "objc2-core-foundation",
-]
-
-[[package]]
 name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1057,24 +1035,16 @@ dependencies = [
 name = "deadlib-audio-backend-alsa"
 version = "0.1.0"
 dependencies = [
- "alsa",
  "deadlib-audio-core",
- "deadlib-platform",
- "libc",
- "log",
+ "deadlib-os",
 ]
 
 [[package]]
 name = "deadlib-audio-backend-coreaudio"
 version = "0.1.0"
 dependencies = [
- "coreaudio-rs",
  "deadlib-audio-core",
- "deadlib-platform",
- "log",
- "mach2 0.7.0",
- "objc2-core-audio",
- "objc2-core-foundation",
+ "deadlib-os",
 ]
 
 [[package]]
@@ -1082,9 +1052,7 @@ name = "deadlib-audio-backend-freebsd-pcm"
 version = "0.1.0"
 dependencies = [
  "deadlib-audio-core",
- "deadlib-platform",
- "libc",
- "log",
+ "deadlib-os",
 ]
 
 [[package]]
@@ -1092,22 +1060,15 @@ name = "deadlib-audio-backend-jack"
 version = "0.1.0"
 dependencies = [
  "deadlib-audio-core",
- "deadlib-platform",
- "libc",
- "libloading 0.9.1",
- "log",
+ "deadlib-os",
 ]
 
 [[package]]
 name = "deadlib-audio-backend-pipewire"
 version = "0.1.0"
 dependencies = [
- "cc",
  "deadlib-audio-core",
- "deadlib-platform",
- "libloading 0.9.1",
- "log",
- "pkg-config",
+ "deadlib-os",
 ]
 
 [[package]]
@@ -1115,9 +1076,7 @@ name = "deadlib-audio-backend-pulse"
 version = "0.1.0"
 dependencies = [
  "deadlib-audio-core",
- "deadlib-platform",
- "libloading 0.9.1",
- "log",
+ "deadlib-os",
 ]
 
 [[package]]
@@ -1125,17 +1084,14 @@ name = "deadlib-audio-backend-wasapi"
 version = "0.1.0"
 dependencies = [
  "deadlib-audio-core",
- "deadlib-platform",
- "log",
- "windows",
- "windows-core",
+ "deadlib-os",
 ]
 
 [[package]]
 name = "deadlib-audio-core"
 version = "0.1.0"
 dependencies = [
- "rtrb",
+ "deadlib-spsc",
 ]
 
 [[package]]
@@ -1279,7 +1235,6 @@ dependencies = [
  "hidparser",
  "libc",
  "log",
- "mach2 0.7.0",
  "rustc-hash 2.1.3",
  "smallvec",
  "windows",
@@ -1300,12 +1255,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "deadlib-os"
+version = "0.1.0"
+
+[[package]]
 name = "deadlib-platform"
 version = "0.1.0"
 dependencies = [
  "arrayvec",
  "chrono",
  "dbus",
+ "deadlib-os",
  "directories",
  "dispatch2",
  "env_logger",
@@ -1411,7 +1371,6 @@ dependencies = [
  "glam",
  "log",
  "shaderc",
- "windows",
  "winit",
 ]
 
@@ -1441,6 +1400,10 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
 ]
+
+[[package]]
+name = "deadlib-spsc"
+version = "0.1.0"
 
 [[package]]
 name = "deadlib-video"
@@ -2159,7 +2122,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.8.9",
+ "libloading",
 ]
 
 [[package]]
@@ -2634,7 +2597,7 @@ dependencies = [
  "glutin_egl_sys",
  "glutin_glx_sys",
  "glutin_wgl_sys",
- "libloading 0.8.9",
+ "libloading",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -2988,7 +2951,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "617ee6cf8e3f66f3b4ea67a4058564628cde41901316e19f559e14c7c72c5e7b"
 dependencies = [
  "core-foundation-sys",
- "mach2 0.4.3",
+ "mach2",
 ]
 
 [[package]]
@@ -3142,7 +3105,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6aae1df220ece3c0ada96b8153459b67eebe9ae9212258bb0134ae60416fdf76"
 dependencies = [
  "libc",
- "libloading 0.8.9",
+ "libloading",
  "pkg-config",
 ]
 
@@ -3194,16 +3157,6 @@ name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
-
-[[package]]
-name = "libloading"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
 dependencies = [
  "cfg-if",
  "windows-link",
@@ -3298,12 +3251,6 @@ checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "mach2"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0d28e293f2b8c9d2b2d1c0193bd3c1cbdc0d2cf396888dc01162f7cf9d6c3f3"
 
 [[package]]
 name = "malloc_buf"
@@ -3707,21 +3654,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-audio-toolbox"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6948501a91121d6399b79abaa33a8aa4ea7857fe019f341b8c23ad6e81b79b08"
-dependencies = [
- "bitflags 2.13.2",
- "libc",
- "objc2 0.6.5",
- "objc2-core-audio",
- "objc2-core-audio-types",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
 name = "objc2-cloud-kit"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3754,31 +3686,6 @@ dependencies = [
  "block2 0.5.1",
  "objc2 0.5.3",
  "objc2-foundation 0.2.2",
-]
-
-[[package]]
-name = "objc2-core-audio"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
-dependencies = [
- "block2 0.6.2",
- "dispatch2",
- "libc",
- "objc2 0.6.5",
- "objc2-core-audio-types",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
-name = "objc2-core-audio-types"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a89f2ec274a0cf4a32642b2991e8b351a404d290da87bb6a9a9d8632490bd1c"
-dependencies = [
- "bitflags 2.13.2",
- "objc2 0.6.5",
 ]
 
 [[package]]
@@ -4668,12 +4575,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rtrb"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
-
-[[package]]
 name = "rubato"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4912,7 +4813,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "io-kit-sys",
- "mach2 0.4.3",
+ "mach2",
  "nix 0.26.4",
  "scopeguard",
  "unescaper",
@@ -5452,7 +5353,7 @@ checksum = "a90a0ca3ee6a69f2ad28fd11621a4c3f03b371f366be500b64df260c4ffbafb4"
 dependencies = [
  "as-raw-xcb-connection",
  "ctor",
- "libloading 0.8.9",
+ "libloading",
  "pkg-config",
  "tracing",
 ]
@@ -6154,7 +6055,7 @@ dependencies = [
  "js-sys",
  "khronos-egl",
  "libc",
- "libloading 0.8.9",
+ "libloading",
  "log",
  "naga",
  "naga-types",
@@ -6535,7 +6436,7 @@ dependencies = [
  "as-raw-xcb-connection",
  "gethostname",
  "libc",
- "libloading 0.8.9",
+ "libloading",
  "once_cell",
  "rustix 1.1.6",
  "x11rb-protocol",
