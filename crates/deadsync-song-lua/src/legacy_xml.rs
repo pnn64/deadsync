@@ -75,22 +75,19 @@ fn read_tree(input: &str) -> Result<Node, String> {
 }
 
 fn read_element(start: &BytesStart<'_>) -> Result<Node, String> {
-    let name = start.name();
-    let name = std::str::from_utf8(name.as_ref()).map_err(|error| error.to_string())?;
     let attributes = start
         .attributes()
         .map(|attribute| {
             let attribute = attribute.map_err(|error| error.to_string())?;
-            let name =
-                std::str::from_utf8(attribute.key.as_ref()).map_err(|error| error.to_string())?;
+            let name = attribute.key.as_ref();
             // The legacy parser preserves line breaks in command values.
-            let value = std::str::from_utf8(&attribute.value).map_err(|error| error.to_string())?;
-            let value = quick_xml::escape::unescape(value).map_err(|error| error.to_string())?;
+            let value =
+                quick_xml::escape::unescape(&attribute.value).map_err(|error| error.to_string())?;
             Ok((name.to_string(), value.into_owned()))
         })
         .collect::<Result<_, String>>()?;
     Ok(Node {
-        tag: name.to_string(),
+        tag: start.name().as_ref().to_string(),
         attributes,
         children: Vec::new(),
     })
