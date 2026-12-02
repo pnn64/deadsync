@@ -17,9 +17,6 @@ libc = "0.2.191"
 [target.'cfg(target_os = "freebsd")'.dependencies]
 hidparser = "1.0.4"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-mach2 = "0.7.0"
-
 [target.'cfg(all(windows, target_vendor = "win7"))'.dependencies]
 windows = { version = "0.62.2", features = [
     "Win32_Devices_HumanInterfaceDevice",

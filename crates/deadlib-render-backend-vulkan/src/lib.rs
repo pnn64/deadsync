@@ -4,6 +4,7 @@ use ash::{
     khr::{calibrated_timestamps, surface, swapchain},
     vk,
 };
+use deadlib_image::RgbaImage;
 use deadlib_render_core::{
     BlendMode, CameraUploadCache, ClockDomainTrace, DenseSlotMap, DrawOp, DrawStats, MeshSampler,
     MeshVertex, PresentModePolicy, PresentModeTrace, PresentStats, RenderFrame, RenderTargetFrame,
@@ -14,11 +15,8 @@ use deadlib_render_core::{
     render_target_base_handle, resolve_textured_mesh_geometries, texture_sampler_desc,
 };
 use glam::Mat4 as Matrix4;
-use deadlib_image::RgbaImage;
 use log::{debug, error, info, warn};
 use std::{error::Error, ffi, mem, sync::Arc, time::Instant};
-#[cfg(windows)]
-use windows::Win32::System::Performance;
 use winit::{
     dpi::PhysicalSize,
     raw_window_handle::{HasDisplayHandle, HasWindowHandle},
@@ -41,8 +39,6 @@ const PROJECTION_PUSH_BYTES: u32 = mem::size_of::<[f32; 16]>() as u32;
 mod perf;
 #[cfg(test)]
 mod staging_tests;
-#[cfg(windows)]
-static QPC_FREQ_HZ: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(qpc_freq_hz);
 
 // --- Structs ---
 // Vulkan consumes the shared draw-prep raw layouts directly so the dynamic
@@ -4117,30 +4113,6 @@ fn log_selected_device(instance: &Instance, pdevice: vk::PhysicalDevice) {
     );
 }
 
-#[cfg(windows)]
-fn qpc_freq_hz() -> Option<u64> {
-    let mut hz = 0i64;
-    // SAFETY: Windows writes the performance-counter frequency into the provided out pointer.
-    unsafe {
-        Performance::QueryPerformanceFrequency(&mut hz).ok()?;
-    }
-    (hz > 0).then_some(hz as u64)
-}
-
-#[cfg(windows)]
-#[inline(always)]
-fn qpc_ticks_to_nanos(ticks: u64) -> Option<u64> {
-    let hz = (*QPC_FREQ_HZ)?;
-    Some((u128::from(ticks) * 1_000_000_000u128 / u128::from(hz)).min(u128::from(u64::MAX)) as u64)
-}
-
-#[cfg(target_os = "windows")]
-#[inline(always)]
-fn current_host_nanos() -> u64 {
-    deadlib_platform::windows_rt::current_host_nanos()
-}
-
-#[cfg(not(target_os = "windows"))]
 #[inline(always)]
 fn current_host_nanos() -> u64 {
     deadlib_platform::host_time::now_nanos()
@@ -4175,7 +4147,7 @@ fn time_domain_to_nanos(domain: vk::TimeDomainKHR, raw: u64) -> Option<u64> {
         vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER => {
             #[cfg(windows)]
             {
-                qpc_ticks_to_nanos(raw)
+                deadlib_platform::windows_rt::qpc_ticks_to_nanos(raw)
             }
             #[cfg(not(windows))]
             {
@@ -4191,29 +4163,34 @@ fn has_time_domain(domains: &[vk::TimeDomainKHR], want: vk::TimeDomainKHR) -> bo
     domains.contains(&want)
 }
 
+/// The calibrateable domain that is the host clock (`deadlib_os::host_time`):
+/// QPC on Windows and `CLOCK_MONOTONIC` on Linux/FreeBSD. MoltenVK's advertised
+/// `CLOCK_MONOTONIC_RAW` uses mach_continuous_time, which includes sleep, while
+/// the macOS host clock uses mach_absolute_time. No matching Vulkan domain is
+/// available on macOS, so display-to-host calibration remains unavailable.
 fn pick_host_clock(domains: &[vk::TimeDomainKHR]) -> Option<vk::TimeDomainKHR> {
     #[cfg(windows)]
-    if has_time_domain(domains, vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER) {
-        return Some(vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER);
-    }
-    if has_time_domain(domains, vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW) {
-        return Some(vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW);
-    }
-    if has_time_domain(domains, vk::TimeDomainKHR::CLOCK_MONOTONIC) {
-        return Some(vk::TimeDomainKHR::CLOCK_MONOTONIC);
-    }
-    None
+    let host = Some(vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER);
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let host = Some(vk::TimeDomainKHR::CLOCK_MONOTONIC);
+    #[cfg(target_os = "macos")]
+    let host = None;
+    host.filter(|&host| has_time_domain(domains, host))
 }
 
+/// A candidate Vulkan domain for `VK_GOOGLE_display_timing` calibration. Mesa
+/// reports `CLOCK_MONOTONIC`, so no offset applies there. Host mapping also
+/// requires `pick_host_clock` to find the native host domain; MoltenVK's Mach
+/// presentation clock is not represented by these Vulkan domains.
 fn pick_display_clock(
     domains: &[vk::TimeDomainKHR],
     host_clock: Option<vk::TimeDomainKHR>,
 ) -> Option<vk::TimeDomainKHR> {
-    if has_time_domain(domains, vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW) {
-        return Some(vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW);
-    }
     if has_time_domain(domains, vk::TimeDomainKHR::CLOCK_MONOTONIC) {
         return Some(vk::TimeDomainKHR::CLOCK_MONOTONIC);
+    }
+    if has_time_domain(domains, vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW) {
+        return Some(vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW);
     }
     host_clock.filter(|domain| *domain != vk::TimeDomainKHR::DEVICE)
 }
@@ -4972,15 +4949,15 @@ fn create_pass_pipelines(
             let mut variants = Vec::with_capacity(6);
             for depth_mode in deadlib_render_core::DepthMode::ALL {
                 variants.push(build_blend_pipelines(|blend| {
-                create_textured_mesh_pipeline(
-                    device,
-                    render_pass,
-                    descriptor_layout,
-                    blend,
-                    write_alpha,
+                    create_textured_mesh_pipeline(
+                        device,
+                        render_pass,
+                        descriptor_layout,
+                        blend,
+                        write_alpha,
                         depth_mode,
-                )
-            })?);
+                    )
+                })?);
             }
             Some(variants.try_into().ok().expect("six depth modes"))
         } else {

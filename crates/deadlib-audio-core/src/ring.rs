@@ -1,5 +1,5 @@
 use crate::MusicMapSeg;
-use rtrb::{Consumer, Producer, PushError, RingBuffer};
+use deadlib_spsc::{Consumer, Producer, PushError, queue};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -237,8 +237,8 @@ pub fn music_transport(
     let block_count = pool_frames
         .div_ceil(MUSIC_BLOCK_FRAMES)
         .max(MIN_MUSIC_BLOCKS);
-    let (ready, ready_consumer) = RingBuffer::new(block_count);
-    let (mut recycle_producer, recycled) = RingBuffer::new(block_count);
+    let (ready, ready_consumer) = queue(block_count);
+    let (mut recycle_producer, recycled) = queue(block_count);
     let published_generation = Arc::new(AtomicU64::new(0));
     let render_drained_generation = Arc::new(AtomicU64::new(u64::MAX));
     for _ in 0..block_count {
@@ -251,7 +251,7 @@ pub fn music_transport(
             .push(block)
             .expect("fresh recycle queue has one slot per block");
     }
-    let (played, played_consumer) = RingBuffer::new(MUSIC_SEG_RING_CAP);
+    let (played, played_consumer) = queue(MUSIC_SEG_RING_CAP);
     (
         AudioStreamHandle {
             writer: MusicBlockWriter {

@@ -52,8 +52,6 @@ apt-get install --no-install-recommends -y \
   ninja-build \
   libclang-dev \
   libdbus-1-dev \
-  libasound2-dev \
-  libpipewire-0.3-dev \
   libx11-dev \
   libx11-xcb-dev \
   libxi-dev \
@@ -103,8 +101,6 @@ apt-get install --no-install-recommends -y \
   gcc-aarch64-linux-gnu \
   libc6-dev-arm64-cross \
   libdbus-1-dev:arm64 \
-  libasound2-dev:arm64 \
-  libpipewire-0.3-dev:arm64 \
   libx11-dev:arm64 \
   libx11-xcb-dev:arm64 \
   libxi-dev:arm64 \

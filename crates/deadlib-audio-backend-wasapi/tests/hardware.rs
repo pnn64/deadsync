@@ -41,9 +41,9 @@ fn shared_and_exclusive_render_and_release_endpoint() {
         // Require progress throughout playback; mere Start success misses the
         // partial-exclusive-packet failure that used to occur on the first event.
         for _ in 0..5 {
-            let before = load_callback_clock_snapshot_now(|_, _| None).3;
+            let before = load_callback_clock_snapshot_now(deadlib_os::host_time::now_nanos).1;
             thread::sleep(Duration::from_millis(100));
-            let after = load_callback_clock_snapshot_now(|_, _| None).3;
+            let after = load_callback_clock_snapshot_now(deadlib_os::host_time::now_nanos).1;
             assert!(
                 after.total_frames > before.total_frames,
                 "render stalled in {mode:?}"

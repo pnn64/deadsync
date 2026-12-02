@@ -748,7 +748,6 @@ fn complete_stage(app: &mut App, event_loop: &ActiveEventLoop) {
                 stream_clock: GameplayStreamClockSnapshot {
                     music_nanos,
                     music_seconds_per_second: 1.0,
-                    valid_at: epoch + Duration::from_nanos(music_nanos as u64),
                     valid_at_host_nanos: host,
                     has_music_mapping: true,
                     ..Default::default()

@@ -15402,7 +15402,6 @@ mod tests {
 
     #[test]
     fn current_song_clock_snapshot_prefers_mapped_audio_time() {
-        let now = Instant::now();
         let snapshot = current_song_clock_snapshot(
             GameplayAudioSnapshot {
                 stream_clock: GameplayStreamClockSnapshot {
@@ -15410,7 +15409,6 @@ mod tests {
                     music_nanos: song_time_ns_from_seconds(4.25),
                     music_seconds_per_second: 1.5,
                     has_music_mapping: true,
-                    valid_at: now,
                     valid_at_host_nanos: 99,
                 },
                 timing_diag_enabled: true,
@@ -15640,63 +15638,93 @@ mod tests {
 
     #[test]
     fn song_clock_music_time_reconstructs_past_edge_time() {
-        let base = Instant::now();
         let snapshot = SongClockSnapshot {
-            song_time_ns: song_time_ns_from_seconds(120.0),
+            song_time_ns: 120_000_000_000,
             seconds_per_second: 1.5,
             mapped_audio: true,
-            valid_at: base + Duration::from_millis(24),
-            valid_at_host_nanos: 0,
+            valid_at_host_nanos: 5_024_000_000,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
         };
 
-        let edge_time = song_time_ns_to_seconds(song_clock_music_time_ns(snapshot, base, 0));
-
-        assert!((edge_time - 119.964).abs() < 0.000_5);
+        // 24 ms of host time before the snapshot is 36 ms of song time.
+        assert_eq!(
+            song_clock_music_time_ns(snapshot, 5_000_000_000),
+            119_964_000_000
+        );
     }
 
     #[test]
     fn song_clock_music_time_handles_future_edge_time() {
-        let base = Instant::now();
         let snapshot = SongClockSnapshot {
-            song_time_ns: song_time_ns_from_seconds(64.0),
+            song_time_ns: 64_000_000_000,
             seconds_per_second: 2.0,
             mapped_audio: true,
-            valid_at: base,
-            valid_at_host_nanos: 0,
+            valid_at_host_nanos: 5_000_000_000,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
         };
 
-        let edge_time = song_time_ns_to_seconds(song_clock_music_time_ns(
-            snapshot,
-            base + Duration::from_millis(5),
-            0,
-        ));
-
-        assert!((edge_time - 64.01).abs() < 0.000_5);
+        assert_eq!(
+            song_clock_music_time_ns(snapshot, 5_005_000_000),
+            64_010_000_000
+        );
     }
 
     #[test]
-    fn song_clock_music_time_prefers_host_clock_when_available() {
+    fn song_clock_music_time_is_exact_in_host_nanoseconds() {
         let snapshot = SongClockSnapshot {
-            song_time_ns: song_time_ns_from_seconds(32.0),
+            song_time_ns: 32_000_000_000,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: Instant::now(),
             valid_at_host_nanos: 2_000_000_000,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
         };
 
-        let edge_time = song_time_ns_to_seconds(song_clock_music_time_ns(
-            snapshot,
-            Instant::now(),
-            1_997_000_000,
-        ));
+        assert_eq!(
+            song_clock_music_time_ns(snapshot, 1_997_000_001),
+            31_997_000_001
+        );
+        assert_eq!(song_clock_music_time_ns(snapshot, 2_000_000_000), 32_000_000_000);
+    }
 
-        assert!((edge_time - 31.997).abs() < 0.000_5);
+    #[test]
+    fn song_clock_mapping_rejects_missing_host_timestamps() {
+        let snapshot = SongClockSnapshot {
+            song_time_ns: 64_000_000_000,
+            seconds_per_second: 1.0,
+            mapped_audio: true,
+            valid_at_host_nanos: 7_000_000_000,
+            timing_diag_enabled: false,
+            timing_diag_callback_gap_ns: 0,
+        };
+        assert_eq!(song_clock_music_time_ns(snapshot, 0), INVALID_SONG_TIME_NS);
+        let missing = SongClockSnapshot { valid_at_host_nanos: 0, ..snapshot };
+        assert_eq!(song_clock_music_time_ns(missing, 7_000_000_000), INVALID_SONG_TIME_NS);
+        assert_eq!(song_clock_music_time_ns(missing, 0), INVALID_SONG_TIME_NS);
+    }
+
+    #[test]
+    fn song_clock_mapping_preserves_small_deltas_at_large_host_epochs() {
+        for host_epoch in [7_000_000_000, 31_536_000_000_000_000, u64::MAX - 1_000_000_000] {
+            let snapshot = SongClockSnapshot {
+                song_time_ns: 64_000_000_000,
+                seconds_per_second: 1.5,
+                mapped_audio: true,
+                valid_at_host_nanos: host_epoch,
+                timing_diag_enabled: false,
+                timing_diag_callback_gap_ns: 0,
+            };
+            assert_eq!(
+                song_clock_music_time_ns(snapshot, host_epoch - 24_000_002),
+                63_963_999_997,
+            );
+            assert_eq!(
+                song_clock_music_time_ns(snapshot, host_epoch + 5_000_002),
+                64_007_500_003,
+            );
+        }
     }
 
     #[test]

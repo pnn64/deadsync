@@ -42,7 +42,7 @@ fn device_clock_tracks_rendered_frames() {
         .map(|value| value.parse::<u64>().expect("invalid clock stall duration"))
         .unwrap_or(0)
         .min(1_000);
-    let _com = ComGuard::new().unwrap();
+    let _com = com_apartment().unwrap();
     let endpoint = enumerate_output_devices()
         .unwrap()
         .into_iter()
@@ -59,10 +59,7 @@ fn device_clock_tracks_rendered_frames() {
         .unwrap();
         let device = open_output_device(prep.device_id.as_deref()).unwrap();
         // Declare the event before every client/service which can use it.
-        // SAFETY: this unnamed event is exclusively owned by its guard.
-        let event = WasapiEvent(
-            unsafe { Threading::CreateEventW(None, false, false, PCWSTR::null()) }.unwrap(),
-        );
+        let event = Event::new(false, false).unwrap();
         let initialized = if legacy {
             let client = build_audio_client(&device).unwrap();
             initialize_shared(&client, &prep.format).unwrap();
@@ -75,15 +72,11 @@ fn device_clock_tracks_rendered_frames() {
             init::initialize_client(&device, &prep).unwrap()
         };
         let client = initialized.client;
-        // SAFETY: all interfaces and out parameters are live on this COM thread.
-        let (renderer, clock, capacity, frequency) = unsafe {
-            client.SetEventHandle(event.0).unwrap();
-            let renderer = client.GetService::<Audio::IAudioRenderClient>().unwrap();
-            let clock = client.GetService::<Audio::IAudioClock>().unwrap();
-            let capacity = client.GetBufferSize().unwrap();
-            let frequency = clock.GetFrequency().unwrap();
-            (renderer, clock, capacity, frequency)
-        };
+        client.set_event_handle(&event).unwrap();
+        let renderer = client.service::<IAudioRenderClient>().unwrap();
+        let clock = client.service::<IAudioClock>().unwrap();
+        let capacity = client.buffer_size().unwrap();
+        let frequency = clock.frequency().unwrap();
         assert_ne!(frequency, 0);
         let mut shared_clock =
             Some(SharedPlaybackClock::new(prep.sample_rate_hz, frequency).unwrap());
@@ -104,8 +97,7 @@ fn device_clock_tracks_rendered_frames() {
             &mut shared_clock,
         )
         .unwrap();
-        // SAFETY: the initialized client has one full silent packet queued.
-        unsafe { client.Start().unwrap() };
+        client.start().unwrap();
         let started = StartedAudioClient(&client);
         let start = Instant::now();
         let mut stalled = false;
@@ -114,13 +106,12 @@ fn device_clock_tracks_rendered_frames() {
                 std::thread::sleep(Duration::from_millis(stall_ms));
                 stalled = true;
             }
-            // SAFETY: the event and client remain live throughout this loop.
             assert_eq!(
-                unsafe { Threading::WaitForSingleObject(event.0, 1_000) },
-                Foundation::WAIT_OBJECT_0,
+                event.wait(1_000),
+                com::WAIT_OBJECT_0,
                 "shared output callback stalled"
             );
-            let padding = unsafe { client.GetCurrentPadding().unwrap() };
+            let padding = client.current_padding().unwrap();
             let available = capacity.saturating_sub(padding);
             if available == 0 {
                 continue;
@@ -137,12 +128,9 @@ fn device_clock_tracks_rendered_frames() {
                 &mut shared_clock,
             )
             .unwrap();
-            let (mut position, mut qpc) = (0, 0);
             // Read a fresh independent clock pair after the production write.
-            // SAFETY: both out pointers are writable locals; the clock is live.
-            unsafe { clock.GetPosition(&mut position, Some(&mut qpc)).unwrap() };
-            let (_, _, _, window) =
-                load_callback_clock_snapshot_now(|_, _| Some(qpc.saturating_mul(100)));
+            let (position, qpc) = clock.position().unwrap();
+            let (_, window) = load_callback_clock_snapshot_now(|| qpc.saturating_mul(100));
             let inferred = stream_position_frames_from_window(
                 prep.sample_rate_hz,
                 session_start_frame,

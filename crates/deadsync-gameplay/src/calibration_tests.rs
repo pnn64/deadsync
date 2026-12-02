@@ -164,7 +164,6 @@ fn calibration_preserves_real_time_offsets_for_both_players_and_clock_sources() 
             let mut state = calibration_state(rate, machine_offset, [15, -10]);
             assert_calibrated_caches(&state);
             for mapped in [false, true] {
-                let now = Instant::now();
                 let clock = current_song_clock_snapshot(
                     GameplayAudioSnapshot {
                         stream_clock: GameplayStreamClockSnapshot {
@@ -172,7 +171,6 @@ fn calibration_preserves_real_time_offsets_for_both_players_and_clock_sources() 
                             music_nanos: 500_000_000,
                             music_seconds_per_second: rate,
                             has_music_mapping: mapped,
-                            valid_at: now,
                             valid_at_host_nanos: 2_000_000_000,
                         },
                         ..Default::default()
@@ -180,8 +178,7 @@ fn calibration_preserves_real_time_offsets_for_both_players_and_clock_sources() 
                     rate,
                     2.0,
                 );
-                let event_time =
-                    song_clock_music_time_ns(clock, now + Duration::from_millis(5), 2_005_000_000);
+                let event_time = song_clock_music_time_ns(clock, 2_005_000_000);
                 for player in 0..MAX_PLAYERS {
                     let index = state
                         .chart_runtime

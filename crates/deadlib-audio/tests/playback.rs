@@ -1,6 +1,6 @@
 use deadlib_audio::stream::{Cut, MusicDecodeContext, OutputFormat, spawn_music_decoder_thread};
 use deadlib_audio_core::{
-    CallbackClockSource, CallbackInfo, MixControls, MusicMapSeg, OutputBufferMut, RenderState,
+    CallbackInfo, MixControls, MusicMapSeg, OutputBufferMut, RenderState,
     activate_music_track, music_map_generation, music_transport, reset_music_stream_clock_state,
     reset_music_target_gain,
 };
@@ -128,7 +128,6 @@ fn render_worker(path: &Path, cut: Cut, rate: f32, hz: u32) -> (Vec<i16>, Vec<Mu
         OutputBufferMut::I16(&mut output),
         CallbackInfo {
             anchor_nanos: 1_000_000_000,
-            clock: CallbackClockSource::Instant,
         },
         std::iter::empty(),
     );
@@ -297,7 +296,6 @@ fn live_and_looped_playback() {
                 OutputBufferMut::I16(&mut output),
                 CallbackInfo {
                     anchor_nanos: 1_000_000_000 + start * 1_000_000_000 / 48_000,
-                    clock: CallbackClockSource::Instant,
                 },
                 std::iter::empty(),
             );
@@ -363,7 +361,6 @@ fn live_and_looped_playback() {
         OutputBufferMut::I16(&mut output),
         CallbackInfo {
             anchor_nanos: 2_000_000_000,
-            clock: CallbackClockSource::Instant,
         },
         std::iter::empty(),
     );
@@ -388,7 +385,6 @@ fn live_processed_to_direct_reports_source_clock() {
             OutputBufferMut::I16(output),
             CallbackInfo {
                 anchor_nanos: 6_000_000_000 + music_total_frames() * 1_000_000_000 / u64::from(HZ),
-                clock: CallbackClockSource::Instant,
             },
             std::iter::empty(),
         );
@@ -558,7 +554,6 @@ fn live_changes_after_eof_retire_queued_audio() {
             OutputBufferMut::I16(output),
             CallbackInfo {
                 anchor_nanos: 5_000_000_000 + music_total_frames() * 1_000_000_000 / u64::from(HZ),
-                clock: CallbackClockSource::Instant,
             },
             std::iter::empty(),
         );
@@ -799,7 +794,6 @@ fn early_decode_error_releases_its_valid_prefix() {
         OutputBufferMut::I16(&mut output),
         CallbackInfo {
             anchor_nanos: 3_000_000_000,
-            clock: CallbackClockSource::Instant,
         },
         std::iter::empty(),
     );
@@ -853,7 +847,6 @@ fn assert_empty_replacement(path: &Path, cut: Cut, hz: u32, looping: bool) {
         OutputBufferMut::I16(&mut output),
         CallbackInfo {
             anchor_nanos: 4_000_000_000,
-            clock: CallbackClockSource::Instant,
         },
         std::iter::empty(),
     );
@@ -896,7 +889,6 @@ fn assert_empty_replacement(path: &Path, cut: Cut, hz: u32, looping: bool) {
             OutputBufferMut::I16(&mut output),
             CallbackInfo {
                 anchor_nanos: 4_000_000_000 + callback * 1_000_000,
-                clock: CallbackClockSource::Instant,
             },
             std::iter::empty(),
         );
@@ -932,7 +924,6 @@ fn assert_empty_replacement(path: &Path, cut: Cut, hz: u32, looping: bool) {
         OutputBufferMut::I16(&mut output),
         CallbackInfo {
             anchor_nanos: 4_003_000_000,
-            clock: CallbackClockSource::Instant,
         },
         std::iter::empty(),
     );

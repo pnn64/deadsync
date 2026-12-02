@@ -1,13 +1,17 @@
 use super::*;
+use crate::com::{
+    Guid, IAudioClient2, IAudioClient2Vtbl, IAudioClient3Vtbl, IAudioClientVtbl, Interface,
+    WaveFormatEx,
+};
+use crate::mock::{self, not_implemented};
 use std::{cell::RefCell, ffi::c_void, rc::Rc};
-use windows::core::{BOOL, GUID, HRESULT, Result, implement};
 
 mod legacy;
 
 fn float_format(channels: u16, rate: u32) -> Vec<u8> {
     // Explicit bytes avoid reading padding in a Rust test fixture.
     let mut bytes = Vec::with_capacity(40);
-    bytes.extend_from_slice(&(KernelStreaming::WAVE_FORMAT_EXTENSIBLE as u16).to_le_bytes());
+    bytes.extend_from_slice(&com::WAVE_FORMAT_EXTENSIBLE.to_le_bytes());
     bytes.extend_from_slice(&channels.to_le_bytes());
     bytes.extend_from_slice(&rate.to_le_bytes());
     bytes.extend_from_slice(&(rate * u32::from(channels) * 4).to_le_bytes());
@@ -65,7 +69,6 @@ fn legal_period_matches_wide_rounding_at_integer_boundaries() {
     }
 }
 
-
 #[test]
 fn aligned_duration_round_trips_to_driver_frame_count() {
     for rate in [44_100u32, 48_000, 96_000, 192_000] {
@@ -84,7 +87,7 @@ fn integer_only_stereo_driver_gets_pcm_without_changing_rate() {
     let mut queries = Vec::new();
     let chosen = select_exclusive_format(float_format(2, 44_100), |bytes| {
         queries.push(bytes.to_vec());
-        Ok(u32::from(waveformat(bytes).wFormatTag) == Audio::WAVE_FORMAT_PCM)
+        Ok(waveformat(bytes).wFormatTag == com::WAVE_FORMAT_PCM)
     })
     .unwrap()
     .unwrap();
@@ -98,7 +101,7 @@ fn integer_only_stereo_driver_gets_pcm_without_changing_rate() {
         (wave.nBlockAlign, wave.nAvgBytesPerSec, wave.cbSize),
         (4, 176_400, 0)
     );
-    assert_eq!(chosen.len(), size_of::<Audio::WAVEFORMATEX>());
+    assert_eq!(chosen.len(), size_of::<WaveFormatEx>());
     assert_eq!(&queries[1][18..24], &[16, 0, 3, 0, 0, 0]);
     assert_eq!(&queries[1][24..28], &[1, 0, 0, 0]);
 }
@@ -149,10 +152,23 @@ enum Call {
 }
 type Calls = Rc<RefCell<Vec<Call>>>;
 
-#[implement(Audio::IAudioClient3)]
 struct MockClient {
     calls: Calls,
-    failure: Option<HRESULT>,
+    failure: Option<HResult>,
+}
+
+impl MockClient {
+    /// # Safety
+    ///
+    /// `this` is a live object made by `mock`.
+    unsafe fn of<'a>(this: *mut c_void) -> &'a Self {
+        // SAFETY: as the caller guarantees.
+        unsafe { mock::state(this) }
+    }
+
+    fn result(&self) -> HResult {
+        self.failure.unwrap_or(HResult::S_OK)
+    }
 }
 
 impl Drop for MockClient {
@@ -161,142 +177,146 @@ impl Drop for MockClient {
     }
 }
 
-fn mock(calls: &Calls, failure: Option<HRESULT>) -> Audio::IAudioClient {
-    let client: Audio::IAudioClient3 = MockClient {
+static MOCK_CLIENT: IAudioClient3Vtbl = IAudioClient3Vtbl {
+    base: IAudioClient2Vtbl {
+        base: IAudioClientVtbl {
+            base: mock::unknown::<MockClient>(),
+            Initialize: mock_initialize,
+            GetBufferSize: mock_buffer_size,
+            GetStreamLatency: not_implemented!(*mut i64),
+            GetCurrentPadding: not_implemented!(*mut u32),
+            IsFormatSupported: mock_is_format_supported,
+            GetMixFormat: not_implemented!(*mut *mut WaveFormatEx),
+            GetDevicePeriod: mock_device_period,
+            Start: not_implemented!(),
+            Stop: not_implemented!(),
+            Reset: 0,
+            SetEventHandle: not_implemented!(*mut c_void),
+            GetService: not_implemented!(*const Guid, *mut *mut c_void),
+        },
+        IsOffloadCapable: 0,
+        SetClientProperties: mock_set_client_properties,
+        GetBufferSizeLimits: 0,
+    },
+    GetSharedModeEnginePeriod: mock_engine_period,
+    GetCurrentSharedModeEnginePeriod: 0,
+    InitializeSharedAudioStream: mock_initialize_shared,
+};
+
+static MOCK_CLIENT_IIDS: [Guid; 3] = [IAudioClient::IID, IAudioClient2::IID, IAudioClient3::IID];
+
+fn mock(calls: &Calls, failure: Option<HResult>) -> Com<IAudioClient> {
+    let client = MockClient {
         calls: Rc::clone(calls),
         failure,
-    }
-    .into();
-    client.cast().unwrap()
+    };
+    // SAFETY: `MOCK_CLIENT` is an IAudioClient3 vtable for `MockClient` objects.
+    unsafe { mock::object(client, &MOCK_CLIENT, &MOCK_CLIENT_IIDS) }
 }
 
-impl Audio::IAudioClient_Impl for MockClient_Impl {
-    fn Initialize(
-        &self,
-        mode: Audio::AUDCLNT_SHAREMODE,
-        flags: u32,
-        duration: i64,
-        period: i64,
-        _: *const Audio::WAVEFORMATEX,
-        _: *const GUID,
-    ) -> Result<()> {
-        self.calls
+unsafe extern "system" fn mock_initialize(
+    this: *mut c_void,
+    mode: i32,
+    flags: u32,
+    duration: i64,
+    period: i64,
+    _: *const WaveFormatEx,
+    _: *const Guid,
+) -> HResult {
+    // SAFETY: COM passes the object this vtable belongs to.
+    let client = unsafe { MockClient::of(this) };
+    client
+        .calls
+        .borrow_mut()
+        .push(Call::Legacy(mode, flags, duration, period));
+    client.result()
+}
+
+unsafe extern "system" fn mock_buffer_size(this: *mut c_void, frames: *mut u32) -> HResult {
+    // SAFETY: COM passes the object and a writable output.
+    unsafe {
+        MockClient::of(this)
+            .calls
             .borrow_mut()
-            .push(Call::Legacy(mode.0, flags, duration, period));
-        self.failure.unwrap_or(Foundation::S_OK).ok()
+            .push(Call::BufferSize);
+        *frames = 448;
     }
-    fn GetBufferSize(&self) -> Result<u32> {
-        self.calls.borrow_mut().push(Call::BufferSize);
-        Ok(448)
-    }
-    fn GetDevicePeriod(&self, default: *mut i64, min: *mut i64) -> Result<()> {
-        // SAFETY: the production caller supplies two writable stack locals.
-        unsafe {
-            *default = 100_000;
-            *min = 30_000;
-        }
-        Ok(())
-    }
-    fn GetStreamLatency(&self) -> Result<i64> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetCurrentPadding(&self) -> Result<u32> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn IsFormatSupported(
-        &self,
-        _: Audio::AUDCLNT_SHAREMODE,
-        _: *const Audio::WAVEFORMATEX,
-        closest: *mut *mut Audio::WAVEFORMATEX,
-    ) -> HRESULT {
-        self.calls.borrow_mut().push(Call::FormatQuery);
-        if !closest.is_null() {
-            // SAFETY: shared-format queries supply a writable pointer local.
-            unsafe { *closest = std::ptr::null_mut() };
-        }
-        self.failure.unwrap_or(Foundation::S_OK)
-    }
-    fn GetMixFormat(&self) -> Result<*mut Audio::WAVEFORMATEX> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn Start(&self) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn Stop(&self) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn Reset(&self) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn SetEventHandle(&self, _: Foundation::HANDLE) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
-    fn GetService(&self, _: *const GUID, _: *mut *mut c_void) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
+    HResult::S_OK
 }
 
-impl Audio::IAudioClient2_Impl for MockClient_Impl {
-    fn IsOffloadCapable(&self, _: Audio::AUDIO_STREAM_CATEGORY) -> Result<BOOL> {
-        Err(Foundation::E_NOTIMPL.into())
+unsafe extern "system" fn mock_device_period(
+    _: *mut c_void,
+    default: *mut i64,
+    min: *mut i64,
+) -> HResult {
+    // SAFETY: the production caller supplies two writable stack locals.
+    unsafe {
+        *default = 100_000;
+        *min = 30_000;
     }
-    fn SetClientProperties(&self, properties: *const Audio::AudioClientProperties) -> Result<()> {
-        // SAFETY: the production caller supplies a live AudioClientProperties.
-        let properties = unsafe { &*properties };
-        self.calls.borrow_mut().push(Call::Properties(
-            properties.eCategory.0,
-            properties.bIsOffload.as_bool(),
-            properties.Options.0,
-        ));
-        Ok(())
-    }
-    fn GetBufferSizeLimits(
-        &self,
-        _: *const Audio::WAVEFORMATEX,
-        _: BOOL,
-        _: *mut i64,
-        _: *mut i64,
-    ) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
-    }
+    HResult::S_OK
 }
 
-impl Audio::IAudioClient3_Impl for MockClient_Impl {
-    fn GetSharedModeEnginePeriod(
-        &self,
-        _: *const Audio::WAVEFORMATEX,
-        default: *mut u32,
-        fundamental: *mut u32,
-        min: *mut u32,
-        max: *mut u32,
-    ) -> Result<()> {
-        self.calls.borrow_mut().push(Call::Periods);
-        // SAFETY: the production caller supplies four writable stack locals.
-        unsafe {
-            *default = 448;
-            *fundamental = 4;
-            *min = 48;
-            *max = 448;
-        }
-        Ok(())
+unsafe extern "system" fn mock_is_format_supported(
+    this: *mut c_void,
+    _: i32,
+    _: *const WaveFormatEx,
+    closest: *mut *mut WaveFormatEx,
+) -> HResult {
+    // SAFETY: COM passes the object this vtable belongs to.
+    let client = unsafe { MockClient::of(this) };
+    client.calls.borrow_mut().push(Call::FormatQuery);
+    if !closest.is_null() {
+        // SAFETY: shared-format queries supply a writable pointer local.
+        unsafe { *closest = std::ptr::null_mut() };
     }
-    fn GetCurrentSharedModeEnginePeriod(
-        &self,
-        _: *mut *mut Audio::WAVEFORMATEX,
-        _: *mut u32,
-    ) -> Result<()> {
-        Err(Foundation::E_NOTIMPL.into())
+    client.result()
+}
+
+unsafe extern "system" fn mock_set_client_properties(
+    this: *mut c_void,
+    properties: *const com::AudioClientProperties,
+) -> HResult {
+    // SAFETY: the production caller supplies live AudioClientProperties.
+    let (client, properties) = unsafe { (MockClient::of(this), &*properties) };
+    client.calls.borrow_mut().push(Call::Properties(
+        properties.eCategory,
+        properties.bIsOffload != 0,
+        properties.Options,
+    ));
+    HResult::S_OK
+}
+
+unsafe extern "system" fn mock_engine_period(
+    this: *mut c_void,
+    _: *const WaveFormatEx,
+    default: *mut u32,
+    fundamental: *mut u32,
+    min: *mut u32,
+    max: *mut u32,
+) -> HResult {
+    // SAFETY: the production caller supplies four writable stack locals.
+    unsafe {
+        MockClient::of(this).calls.borrow_mut().push(Call::Periods);
+        *default = 448;
+        *fundamental = 4;
+        *min = 48;
+        *max = 448;
     }
-    fn InitializeSharedAudioStream(
-        &self,
-        flags: u32,
-        period: u32,
-        _: *const Audio::WAVEFORMATEX,
-        _: *const GUID,
-    ) -> Result<()> {
-        self.calls.borrow_mut().push(Call::Shared(flags, period));
-        self.failure.unwrap_or(Foundation::S_OK).ok()
-    }
+    HResult::S_OK
+}
+
+unsafe extern "system" fn mock_initialize_shared(
+    this: *mut c_void,
+    flags: u32,
+    period: u32,
+    _: *const WaveFormatEx,
+    _: *const Guid,
+) -> HResult {
+    // SAFETY: COM passes the object this vtable belongs to.
+    let client = unsafe { MockClient::of(this) };
+    client.calls.borrow_mut().push(Call::Shared(flags, period));
+    client.result()
 }
 
 #[test]
@@ -310,9 +330,9 @@ fn modern_shared_uses_negotiated_minimum_without_legacy_initialization() {
     assert_eq!(
         *calls.borrow(),
         [
-            Call::Properties(Audio::AudioCategory_GameMedia.0, false, 0),
+            Call::Properties(com::AUDIO_CATEGORY_GAME_MEDIA, false, 0),
             Call::Periods,
-            Call::Shared(Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 48),
+            Call::Shared(com::AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 48),
         ]
     );
 }
@@ -320,9 +340,9 @@ fn modern_shared_uses_negotiated_minimum_without_legacy_initialization() {
 #[test]
 fn locked_or_unsupported_modern_stream_releases_client_before_legacy_fallback() {
     for failure in [
-        Audio::AUDCLNT_E_ENGINE_PERIODICITY_LOCKED,
-        Audio::AUDCLNT_E_UNSUPPORTED_FORMAT,
-        Foundation::E_NOTIMPL,
+        com::AUDCLNT_E_ENGINE_PERIODICITY_LOCKED,
+        com::AUDCLNT_E_UNSUPPORTED_FORMAT,
+        HResult::E_NOTIMPL,
     ] {
         let calls = Calls::default();
         let opened = initialize_shared_client(
@@ -341,8 +361,8 @@ fn locked_or_unsupported_modern_stream_releases_client_before_legacy_fallback() 
                 Call::Drop,
                 Call::Activate,
                 Call::Legacy(
-                    Audio::AUDCLNT_SHAREMODE_SHARED.0,
-                    Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    com::AUDCLNT_SHAREMODE_SHARED,
+                    com::AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                     0,
                     0
                 ),
@@ -355,7 +375,7 @@ fn locked_or_unsupported_modern_stream_releases_client_before_legacy_fallback() 
 fn exclusive_alignment_releases_client_and_retries_exact_driver_frame_count() {
     let calls = Calls::default();
     let _opened = initialize_exclusive(
-        mock(&calls, Some(Audio::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED)),
+        mock(&calls, Some(com::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED)),
         &float_format(2, 44_100),
         || {
             calls.borrow_mut().push(Call::Activate);
@@ -367,8 +387,8 @@ fn exclusive_alignment_releases_client_and_retries_exact_driver_frame_count() {
         *calls.borrow(),
         [
             Call::Legacy(
-                Audio::AUDCLNT_SHAREMODE_EXCLUSIVE.0,
-                Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                com::AUDCLNT_SHAREMODE_EXCLUSIVE,
+                com::AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                 30_000,
                 30_000
             ),
@@ -376,8 +396,8 @@ fn exclusive_alignment_releases_client_and_retries_exact_driver_frame_count() {
             Call::Drop,
             Call::Activate,
             Call::Legacy(
-                Audio::AUDCLNT_SHAREMODE_EXCLUSIVE.0,
-                Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                com::AUDCLNT_SHAREMODE_EXCLUSIVE,
+                com::AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                 101_587,
                 101_587
             ),
@@ -390,7 +410,7 @@ fn exclusive_access_failure_is_reported_without_shared_fallback() {
     let calls = Calls::default();
     assert!(
         initialize_exclusive(
-            mock(&calls, Some(Audio::AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED)),
+            mock(&calls, Some(com::AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED)),
             &float_format(2, 48_000),
             || panic!("unexpected retry")
         )
@@ -405,11 +425,11 @@ fn repeated_alignment_failure_does_not_loop() {
     let mut activations = 0;
     assert!(
         initialize_exclusive(
-            mock(&calls, Some(Audio::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED)),
+            mock(&calls, Some(com::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED)),
             &float_format(2, 44_100),
             || {
                 activations += 1;
-                Ok(mock(&calls, Some(Audio::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED)))
+                Ok(mock(&calls, Some(com::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED)))
             }
         )
         .is_err()
@@ -420,15 +440,15 @@ fn repeated_alignment_failure_does_not_loop() {
 #[test]
 fn shared_rate_probe_requires_exact_support_without_initializing_stream() {
     for status in [
-        Foundation::S_OK,
-        Foundation::S_FALSE,
-        Audio::AUDCLNT_E_UNSUPPORTED_FORMAT,
+        HResult::S_OK,
+        HResult::S_FALSE,
+        com::AUDCLNT_E_UNSUPPORTED_FORMAT,
     ] {
         let calls = Calls::default();
         let client = mock(&calls, Some(status));
         assert_eq!(
             validate_shared_format(&client, &float_format(2, 44_100)).is_ok(),
-            status == Foundation::S_OK
+            status == HResult::S_OK
         );
         assert_eq!(*calls.borrow(), [Call::FormatQuery]);
     }

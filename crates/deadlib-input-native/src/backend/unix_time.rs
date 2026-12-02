@@ -1,13 +1,19 @@
+//! Kernel input timestamps. evdev stamps events in `CLOCK_MONOTONIC`, the host
+//! clock, so an event's host time is its `timeval` as is. The receipt sample
+//! only rejects implausible stamps, such as `CLOCK_REALTIME` ones from a device
+//! that kept the default clock, and places the UI `Instant`.
+
+use deadlib_platform::host_time::timeval_nanos;
 use std::time::{Duration, Instant};
 
 const EVENT_STALE_TOLERANCE_NS: u64 = 5_000_000_000;
 const EVENT_FUTURE_TOLERANCE_NS: u64 = 50_000_000;
 
+/// When a batch of events was read, in both clocks.
 #[derive(Clone, Copy, Debug)]
 pub struct EventTimeSample {
     pub instant: Instant,
     pub host_nanos: u64,
-    pub clock_nanos: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -50,199 +56,156 @@ impl Default for EventTimeCache {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[inline(always)]
-fn monotonic_nanos_now() -> Option<u64> {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `clock_gettime` writes into the provided stack `timespec`, and
-    // `CLOCK_MONOTONIC` is a valid clock id on supported Unix targets.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    if rc < 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
-        return None;
-    }
-    Some((ts.tv_sec as u64).saturating_mul(1_000_000_000) + ts.tv_nsec as u64)
-}
-
-#[cfg(unix)]
-#[inline(always)]
-pub fn receipt_time(instant_nanos: impl FnOnce(Instant) -> u64) -> EventTimeSample {
+pub fn receipt_time(now_nanos: impl FnOnce() -> u64) -> EventTimeSample {
     let instant = Instant::now();
     EventTimeSample {
         instant,
-        host_nanos: instant_nanos(instant),
-        clock_nanos: monotonic_nanos_now(),
+        host_nanos: now_nanos(),
     }
 }
 
-#[inline(always)]
-fn event_clock_nanos(sec: i64, usec: i64) -> Option<u64> {
-    if sec < 0 || !(0..1_000_000).contains(&usec) {
-        return None;
-    }
-    Some((sec as u64).saturating_mul(1_000_000_000) + (usec as u64).saturating_mul(1_000))
-}
-
-#[inline(always)]
-fn map_event_time(
-    sample: EventTimeSample,
-    event_clock_nanos: u64,
-    sample_clock_nanos: u64,
-) -> Option<(Instant, u64)> {
-    if event_clock_nanos >= sample_clock_nanos {
-        let delta = event_clock_nanos - sample_clock_nanos;
-        if delta > EVENT_FUTURE_TOLERANCE_NS {
-            return None;
-        }
-        return Some((
-            sample.instant.checked_add(Duration::from_nanos(delta))?,
-            sample.host_nanos.saturating_add(delta),
-        ));
-    }
-    let delta = sample_clock_nanos - event_clock_nanos;
-    if delta > EVENT_STALE_TOLERANCE_NS {
-        return None;
-    }
-    Some((
-        sample.instant.checked_sub(Duration::from_nanos(delta))?,
-        sample.host_nanos.saturating_sub(delta),
-    ))
-}
-
+/// The event's host time, and its `Instant` for UI tracing. Falls back to
+/// the receipt time when the stamp is malformed or implausibly far from it.
 #[inline(always)]
 #[must_use]
 pub fn event_time(sample: EventTimeSample, sec: i64, usec: i64) -> (Instant, u64) {
-    let Some(sample_clock_nanos) = sample.clock_nanos else {
-        return (sample.instant, sample.host_nanos);
+    let receipt = (sample.instant, sample.host_nanos);
+    if !(0..1_000_000).contains(&usec) {
+        return receipt;
+    }
+    let Some(event_nanos) = timeval_nanos(sec, usec) else {
+        return receipt;
     };
-    let Some(event_clock_nanos) = event_clock_nanos(sec, usec) else {
-        return (sample.instant, sample.host_nanos);
+    let instant = if event_nanos >= sample.host_nanos {
+        let lead = event_nanos - sample.host_nanos;
+        if lead > EVENT_FUTURE_TOLERANCE_NS {
+            return receipt;
+        }
+        sample.instant.checked_add(Duration::from_nanos(lead))
+    } else {
+        let age = sample.host_nanos - event_nanos;
+        if age > EVENT_STALE_TOLERANCE_NS {
+            return receipt;
+        }
+        sample.instant.checked_sub(Duration::from_nanos(age))
     };
-    map_event_time(sample, event_clock_nanos, sample_clock_nanos)
-        .unwrap_or((sample.instant, sample.host_nanos))
+    instant.map_or(receipt, |instant| (instant, event_nanos))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn event_time_maps_earlier_kernel_timestamp() {
-        let base = Instant::now();
-        let sample = EventTimeSample {
-            instant: base,
-            host_nanos: 9_000_000_000,
-            clock_nanos: Some(42_000_000_000),
-        };
-        let (timestamp, host_nanos) = event_time(sample, 41, 997_500);
-        assert_eq!(host_nanos, 8_997_500_000);
-        assert_eq!(timestamp, base - Duration::from_micros(2_500));
+    const RECEIPT_NANOS: u64 = 42_000_000_000;
+
+    fn sample(instant: Instant) -> EventTimeSample {
+        EventTimeSample {
+            instant,
+            host_nanos: RECEIPT_NANOS,
+        }
     }
 
     #[test]
-    fn event_time_maps_small_future_kernel_timestamp() {
+    fn event_time_is_the_kernel_timestamp() {
         let base = Instant::now();
-        let sample = EventTimeSample {
-            instant: base,
-            host_nanos: 5_000_000,
-            clock_nanos: Some(100_000_000),
-        };
-        let (timestamp, host_nanos) = event_time(sample, 0, 100_800);
-        assert_eq!(host_nanos, 5_800_000);
+        let (timestamp, host_nanos) = event_time(sample(base), 41, 997_500);
+        assert_eq!(host_nanos, 41_997_500_000);
+        assert_eq!(timestamp, base - Duration::from_micros(2_500));
+        let (timestamp, host_nanos) = event_time(sample(base), 42, 800);
+        assert_eq!(host_nanos, 42_000_800_000);
         assert_eq!(timestamp, base + Duration::from_micros(800));
+    }
+
+    #[test]
+    fn queued_event_keeps_its_kernel_time_across_receipt_delays() {
+        let captured = Instant::now();
+        let event_nanos = 41_997_500_000;
+        for delay_ns in [0, 2_500_000, 40_000_000, 250_000_000] {
+            let receipt = EventTimeSample {
+                instant: captured + Duration::from_nanos(delay_ns),
+                host_nanos: event_nanos + delay_ns,
+            };
+            assert_eq!(event_time(receipt, 41, 997_500), (captured, event_nanos));
+        }
     }
 
     #[test]
     fn event_time_falls_back_when_kernel_time_is_implausible() {
         let base = Instant::now();
-        let sample = EventTimeSample {
-            instant: base,
-            host_nanos: 100,
-            clock_nanos: Some(5_000_000_000),
-        };
-        let (timestamp, host_nanos) = event_time(sample, 15, 0);
-        assert_eq!(host_nanos, 100);
-        assert_eq!(timestamp, base);
+        // A `CLOCK_REALTIME` stamp is decades ahead of the monotonic clock.
+        assert_eq!(
+            event_time(sample(base), 1_764_000_000, 0),
+            (base, RECEIPT_NANOS)
+        );
     }
 
     #[test]
     fn event_time_preserves_tolerance_boundaries() {
         let base = Instant::now();
-        let sample = EventTimeSample {
-            instant: base,
-            host_nanos: 9_000_000_000,
-            clock_nanos: Some(42_000_000_000),
-        };
         for (sec, usec, expected_delta_us) in [
-            (36, 999_999, 0), // More than five seconds stale: receipt time.
-            (37, 0, -5_000_000),
-            (37, 1, -4_999_999),
-            (41, 999_999, -1),
-            (42, 0, 0),
-            (42, 1, 1),
-            (42, 49_999, 49_999),
-            (42, 50_000, 50_000),
-            (42, 50_001, 0), // More than 50 milliseconds future: receipt time.
-            (-1, 0, 0),
-            (42, -1, 0),
-            (42, 1_000_000, 0),
+            (36, 999_999, None), // More than five seconds stale: receipt time.
+            (37, 0, Some(-5_000_000)),
+            (37, 1, Some(-4_999_999)),
+            (41, 999_999, Some(-1)),
+            (42, 0, Some(0)),
+            (42, 1, Some(1)),
+            (42, 49_999, Some(49_999)),
+            (42, 50_000, Some(50_000)),
+            (42, 50_001, None), // More than 50 milliseconds future: receipt time.
+            (-1, 0, None),
+            (42, -1, None),
+            (42, 1_000_000, None),
         ] {
-            let expected_delta_us: i64 = expected_delta_us;
-            let duration = Duration::from_micros(expected_delta_us.unsigned_abs());
-            let expected_timestamp = if expected_delta_us < 0 {
-                base - duration
-            } else {
-                base + duration
-            };
-            let expected_host_nanos =
-                (i128::from(sample.host_nanos) + i128::from(expected_delta_us) * 1_000) as u64;
+            let expected = expected_delta_us.map_or((base, RECEIPT_NANOS), |delta_us: i64| {
+                let duration = Duration::from_micros(delta_us.unsigned_abs());
+                let instant = if delta_us < 0 {
+                    base - duration
+                } else {
+                    base + duration
+                };
+                let nanos = i128::from(RECEIPT_NANOS) + i128::from(delta_us) * 1_000;
+                (instant, nanos as u64)
+            });
             assert_eq!(
-                event_time(sample, sec, usec),
-                (expected_timestamp, expected_host_nanos),
+                event_time(sample(base), sec, usec),
+                expected,
                 "kernel timestamp {sec}:{usec}"
             );
         }
     }
 
     #[test]
-    fn event_time_preserves_saturating_clock_boundaries() {
+    fn event_time_handles_extreme_clock_values() {
         let base = Instant::now();
-        let event_clock = u64::MAX / 1_000 * 1_000;
-        let sec = (event_clock / 1_000_000_000) as i64;
-        let usec = (event_clock % 1_000_000_000 / 1_000) as i64;
-        let sample = EventTimeSample {
+        let event_nanos = u64::MAX / 1_000 * 1_000;
+        let sec = (event_nanos / 1_000_000_000) as i64;
+        let usec = (event_nanos % 1_000_000_000 / 1_000) as i64;
+        let late = EventTimeSample {
             instant: base,
-            host_nanos: u64::MAX - 5_000_000,
-            clock_nanos: Some(event_clock - 20_000_000),
-        };
-        // The old future bound saturated at u64::MAX; this timestamp still fits.
-        assert_eq!(
-            event_time(sample, sec, usec),
-            (base + Duration::from_millis(20), u64::MAX)
-        );
-        let sample = EventTimeSample {
-            instant: base,
-            host_nanos: 100,
-            clock_nanos: Some(u64::MAX),
+            host_nanos: event_nanos - 20_000_000,
         };
         assert_eq!(
-            event_time(sample, sec, usec),
-            (base - Duration::from_nanos(u64::MAX - event_clock), 0)
+            event_time(late, sec, usec),
+            (base + Duration::from_millis(20), event_nanos)
         );
+        let early = EventTimeSample {
+            instant: base,
+            host_nanos: u64::MAX,
+        };
+        assert_eq!(
+            event_time(early, sec, usec),
+            (base - Duration::from_nanos(u64::MAX - event_nanos), event_nanos)
+        );
+        // Past `u64` nanoseconds: receipt time.
+        assert_eq!(event_time(early, i64::MAX, 0), (base, u64::MAX));
     }
 
     #[test]
     fn event_time_cache_matches_uncached_mapping() {
         let base = Instant::now();
-        let sample = EventTimeSample {
-            instant: base,
-            host_nanos: 9_000_000_000,
-            clock_nanos: Some(42_000_000_000),
-        };
         let mut cache = EventTimeCache::new();
-
         for (sec, usec) in [
             (41, 997_500),
             (41, 997_500),
@@ -254,8 +217,8 @@ mod tests {
             (42, 1_000_000),
         ] {
             assert_eq!(
-                cache.event_time(sample, sec, usec),
-                event_time(sample, sec, usec)
+                cache.event_time(sample(base), sec, usec),
+                event_time(sample(base), sec, usec)
             );
         }
     }

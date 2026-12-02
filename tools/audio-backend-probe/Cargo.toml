@@ -1,0 +1,26 @@
+[package]
+name = "audio-backend-probe"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0"
+publish = false
+description = "Native silence and timestamp checks for individual audio backends"
+
+[dependencies]
+deadlib-audio-core = { path = "../../crates/deadlib-audio-core" }
+deadlib-os = { path = "../../crates/deadlib-os" }
+
+[target.'cfg(windows)'.dependencies]
+deadlib-audio-backend-wasapi = { path = "../../crates/deadlib-audio-backend-wasapi" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+deadlib-audio-backend-alsa = { path = "../../crates/deadlib-audio-backend-alsa" }
+deadlib-audio-backend-pipewire = { path = "../../crates/deadlib-audio-backend-pipewire" }
+deadlib-audio-backend-pulse = { path = "../../crates/deadlib-audio-backend-pulse" }
+deadlib-audio-backend-jack = { path = "../../crates/deadlib-audio-backend-jack" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+deadlib-audio-backend-coreaudio = { path = "../../crates/deadlib-audio-backend-coreaudio" }
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+deadlib-audio-backend-freebsd-pcm = { path = "../../crates/deadlib-audio-backend-freebsd-pcm" }
