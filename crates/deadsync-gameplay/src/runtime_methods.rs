@@ -1669,6 +1669,50 @@ where
         )
     }
 
+    /// Music time whose automatic misses and mine avoids can be finalized.
+    /// A live queue without a correlated drain boundary is not settled yet.
+    pub fn settled_music_time_ns(&self, music_time_ns: SongTimeNs) -> Option<SongTimeNs> {
+        if song_time_ns_invalid(music_time_ns) {
+            return None;
+        }
+        self.input_resolution_delay_ns()
+            .map(|delay| clamp_song_time_ns(i128::from(music_time_ns) - i128::from(delay)))
+    }
+
+    fn input_resolution_delay_ns(&self) -> Option<SongTimeNs> {
+        if self.progress.replay.mode
+            || self.live_autoplay_enabled()
+            || self.control.input_state.drain == GameplayInputDrain::Direct
+        {
+            return Some(0);
+        }
+        let drain_timing = self.control.input_state.drain_timing?;
+        let players = self.setup.num_players.min(MAX_PLAYERS);
+        let press_reach_ns = self.timing_runtime.player_judgment_timing[..players]
+            .iter()
+            .map(|timing| {
+                timing.largest_tap_window_music_ns
+                    .max(timing.profile_music_ns.mine_window_ns)
+            })
+            .max()
+            .unwrap_or(0);
+        // Tap misses and mine avoids share ITG's late-resolution distance,
+        // which ordinarily leaves ample time for a debounced press to arrive.
+        let margin_ns = self.timing_runtime.step_resolution_distance_ns
+            .saturating_sub(press_reach_ns);
+        let debounce = Duration::try_from_secs_f32(clamp_input_debounce_seconds(
+            self.setup.config.input_debounce_seconds,
+        ))
+        .unwrap_or_default();
+        // Buffered audio can retain the previous rate after a requested rate
+        // change. Use the same snapshot rate that maps arriving input events.
+        let debounce_music_ns = clamp_song_time_ns(scaled_song_delta_ns(
+            debounce.as_nanos() as i128,
+            drain_timing.seconds_per_second,
+        ));
+        Some(drain_timing.lag_music_ns.saturating_add(debounce_music_ns).saturating_sub(margin_ns).max(0))
+    }
+
     fn next_note_aging_rows(&self) -> [Option<usize>; MAX_PLAYERS] {
         let active_players = self.setup.num_players.min(MAX_PLAYERS);
         let GameplayChartRuntimeState {
@@ -2451,9 +2495,11 @@ where
         } else {
             None
         };
-        let cutoff_rows = self.note_aging_cutoff_rows_when_due(music_time_ns);
-        if let Some(rows) = &cutoff_rows {
-            self.apply_time_based_mine_avoidance_with_cutoff(music_time_ns, rows);
+        let note_aging = self.settled_music_time_ns(music_time_ns).and_then(|settled| {
+            self.note_aging_cutoff_rows_when_due(settled).map(|rows| (settled, rows))
+        });
+        if let Some((settled, rows)) = &note_aging {
+            self.apply_time_based_mine_avoidance_with_cutoff(*settled, rows);
         }
         if let Some(started) = mine_avoid_started {
             phase_timings.mine_avoid_us = elapsed_us_since(started);
@@ -2464,12 +2510,12 @@ where
         } else {
             None
         };
-        if let Some(rows) = &cutoff_rows {
-            self.apply_time_based_tap_misses_with_cutoff(music_time_ns, rows);
+        if let Some((settled, rows)) = &note_aging {
+            self.apply_time_based_tap_misses_with_cutoff(*settled, rows);
         }
         self.resolve_pending_pump_hold_tails();
-        if cutoff_rows.is_some() {
-            self.schedule_next_note_aging_deadline(music_time_ns);
+        if let Some((settled, _)) = note_aging {
+            self.schedule_next_note_aging_deadline(settled);
         }
         if let Some(started) = tap_miss_started {
             phase_timings.tap_miss_us = elapsed_us_since(started);

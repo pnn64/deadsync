@@ -22,6 +22,18 @@ where
         }
     }
 
+    /// Track live input drained through this raw host time before the frame.
+    /// Debounce is accounted for separately. `None` or zero means that live
+    /// input is still pending; callers delivering input directly omit this call.
+    pub fn set_input_drained_host_nanos(&mut self, host_nanos: Option<u64>) {
+        let input = &mut self.control.input_state;
+        input.drain = match host_nanos.filter(|host| *host != 0) {
+            Some(host) => GameplayInputDrain::Drained(host),
+            None => GameplayInputDrain::Pending,
+        };
+        input.drain_timing = None;
+    }
+
     /// Install InputFilter's pressed state together with its transition ages.
     pub fn set_input_snapshot(&mut self, ages: [f32; 32], pressed_actions: u32) {
         self.set_input_age_by_action(ages);

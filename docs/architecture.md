@@ -536,6 +536,19 @@ game code; other names are validated by the presentation adapter before End.
 Normal gameplay setup also selects music fade/end timing in the game-owned
 session constructor.
 
+`deadsync-input::InputState` debounces ordered raw transitions using their event
+timestamps. Logical report deadlines are independent of receipt and emission
+times, and changing the debounce setting reschedules pending edges immediately.
+The shell tracks input already posted to its event loop and advances a paired
+`Instant`/host-time boundary only after that queue drains. Timer-driven debounce
+uses this boundary, so a delayed frame cannot flush past queued chatter.
+Gameplay converts the corresponding host-time lag and configured debounce
+duration with the audio snapshot's rate, including during playback-rate changes,
+to defer automatic tap misses, mine avoidance, and natural completion beyond
+the existing late-resolution margin when necessary. This tracks the application's
+published input backlog; it does not assert that native drivers have delivered
+every older event. Replay and autoplay retain their direct timing behavior.
+
 `deadsync-input::CallbackInputState` owns physical callback deduplication, held
 input ages, repeats, synthetic releases, and held-input transfer during reload.
 Repeat callbacks do not replay scoring. Their complete batch is collected before

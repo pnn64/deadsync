@@ -23,6 +23,10 @@ impl App {
         event_loop: &ActiveEventLoop,
         between_snapshots: bool,
     ) -> Result<bool, Box<dyn Error>> {
+        // Capture before inspecting the queue, including when debounce is idle.
+        // Queued raw edges keep both clocks at the previous settled boundary.
+        let candidate = crate::input_delivery::InputBoundary::capture();
+        self.settled_input.advance_if_drained(&self.pending_inputs, candidate);
         let Some(plan) = queued_input_flush_plan(
             self.state.screens.current_screen,
             &self.state.shell.transition,
@@ -35,13 +39,14 @@ impl App {
             return Ok(false);
         }
         let mut batch = QueuedInputBatchState::new();
-        let now = std::time::Instant::now();
+        let settled_at = self.settled_input.instant;
+        let emitted_at = std::time::Instant::now();
         if between_snapshots {
-            while let Some(events) = self.input.next_due_between_snapshots(now) {
+            while let Some(events) = self.input.next_due_between_snapshots(settled_at, emitted_at) {
                 self.dispatch_input_batch(event_loop, plan, &mut batch, events)?;
             }
         } else {
-            while let Some(events) = self.input.next_due(now) {
+            while let Some(events) = self.input.next_due(settled_at, emitted_at) {
                 self.dispatch_input_batch(event_loop, plan, &mut batch, events)?;
             }
         }

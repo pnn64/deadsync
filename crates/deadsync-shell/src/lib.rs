@@ -20,6 +20,7 @@ mod graphics;
 mod heart_rate;
 mod input;
 mod input_backend;
+mod input_delivery;
 mod input_trace;
 mod interaction;
 mod latest_worker_value;

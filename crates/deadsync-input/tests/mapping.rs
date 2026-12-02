@@ -28,7 +28,7 @@ fn held_state_tracks_releases_while_a_replacement_screen_loads() {
     assert_eq!(input.map_key(input.key_event(raw(false, release)), || release).count(), 0);
     assert!(input.is_down(&press), "pending debounce is still held");
     let due = start + Duration::from_millis(8);
-    let events = input.next_due(due).unwrap().collect::<Vec<_>>();
+    let events = input.next_due(due, due).unwrap().collect::<Vec<_>>();
     assert!(!events[0].pressed);
     assert!(!input.is_down(&press), "release survives the absence of a screen recipient");
     let next = start + Duration::from_millis(16);
@@ -692,7 +692,7 @@ fn combined_debounce_drain_flushes_due_keyboard_and_pad_releases() {
 
     let now = timestamp + Duration::from_millis(3);
     let mut delayed = Vec::new();
-    while let Some(events) = input.next_due(now) {
+    while let Some(events) = input.next_due(now, now) {
         delayed.extend(events);
     }
     assert_eq!(
@@ -707,7 +707,7 @@ fn combined_debounce_drain_flushes_due_keyboard_and_pad_releases() {
             (InputSource::Gamepad, VirtualAction::p1_menu_left, false),
         ]
     );
-    assert!(input.next_due(now).is_none());
+    assert!(input.next_due(now, now).is_none());
 }
 
 #[test]
@@ -760,7 +760,7 @@ fn raw_system_controls_bypass_repeat_and_debounce() {
     assert_eq!(released.system_mask, system_mask);
     assert_eq!(input.map_key(released, || timestamp).count(), 0);
     let due: Vec<_> = input
-        .next_due(timestamp + Duration::from_millis(20))
+        .next_due(timestamp + Duration::from_millis(20), timestamp + Duration::from_millis(20))
         .expect("delayed release")
         .collect();
     assert_eq!(
@@ -813,10 +813,11 @@ fn delayed_edges_preserve_raw_and_receipt_timestamps_at_boundary() {
         input.map_key(input.key_event(release), || stored).count(),
         0
     );
-    let due = receipt + Duration::from_micros(20_000);
-    assert!(input.next_due(due - Duration::from_nanos(1)).is_none());
+    let due = raw_time + Duration::from_micros(20_000);
+    let emitted_at = receipt + Duration::from_millis(500);
+    assert!(input.next_due(due - Duration::from_nanos(1), emitted_at).is_none());
     let events: Vec<_> = input
-        .next_due(due)
+        .next_due(due, emitted_at)
         .expect("release at exact window")
         .collect();
     assert_eq!(events.len(), 2);
@@ -825,7 +826,77 @@ fn delayed_edges_preserve_raw_and_receipt_timestamps_at_boundary() {
         assert_eq!(ev.timestamp, release.timestamp);
         assert_eq!(ev.timestamp_host_nanos, 234_567);
         assert_eq!(ev.stored_at, stored);
-        assert_eq!(ev.emitted_at, due);
+        assert_eq!(ev.emitted_at, emitted_at);
+    }
+}
+
+#[test]
+fn changing_debounce_reschedules_pending_keyboard_and_pad_edges() {
+    let mut km = Keymap::default();
+    km.bind(
+        VirtualAction::p1_left,
+        &[InputBinding::Key(KeyCode::ArrowLeft), InputBinding::PadDir(PadDir::Left)],
+    );
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    let feed = |input: &mut InputState, source, pressed, millis, receipt| -> Vec<InputEvent> {
+        let timestamp = at(millis);
+        let host_nanos = 1_000_000_000 + millis * 1_000_000;
+        match source {
+            InputSource::Keyboard => {
+                let raw = RawKeyboardEvent {
+                    code: KeyCode::ArrowLeft,
+                    pressed,
+                    repeat: false,
+                    timestamp,
+                    host_nanos,
+                };
+                input.map_key(input.key_event(raw), || at(receipt)).collect()
+            }
+            InputSource::Gamepad => input.map_pad(
+                &PadEvent::Dir {
+                    id: PadId(0),
+                    dir: PadDir::Left,
+                    pressed,
+                    timestamp,
+                    host_nanos,
+                },
+                || at(receipt),
+            ).collect(),
+        }
+    };
+    for source in [InputSource::Keyboard, InputSource::Gamepad] {
+        let mut input = InputState::new(&km, 0.2);
+        assert!(!feed(&mut input, source, true, 0, 0).is_empty());
+        assert!(!feed(&mut input, source, false, 250, 500).is_empty());
+        assert!(feed(&mut input, source, true, 275, 501).is_empty());
+        input.set_debounce_seconds(0.0);
+
+        let raw_press = at(275);
+        let emitted_at = at(600);
+        assert!(input.next_due(raw_press - Duration::from_nanos(1), emitted_at).is_none());
+        let events: Vec<_> = input.next_due(raw_press, emitted_at)
+            .expect("a shorter window must not retain the old 450 ms deadline")
+            .collect();
+        assert!(events.iter().any(|event| event.action == VirtualAction::p1_left));
+        assert!(events.iter().all(|event| {
+            event.pressed && event.timestamp == raw_press && event.emitted_at == emitted_at
+        }));
+        assert!(!input.has_pending());
+
+        let mut input = InputState::new(&km, 0.02);
+        assert!(!feed(&mut input, source, true, 0, 0).is_empty());
+        assert!(feed(&mut input, source, false, 1, 1).is_empty());
+        input.set_debounce_seconds(0.2);
+        assert!(input.next_due(at(20), emitted_at).is_none());
+        let due = start + Duration::from_secs_f32(0.2);
+        assert!(input.next_due(due - Duration::from_nanos(1), emitted_at).is_none());
+        let events: Vec<_> = input.next_due(due, emitted_at)
+            .expect("a longer window reports at its new deadline")
+            .collect();
+        assert!(events.iter().all(|event| !event.pressed && event.timestamp == at(1)));
+        assert!(input.next_due(due + Duration::from_secs_f32(0.2), emitted_at).is_none());
+        assert!(!input.has_pending());
     }
 }
 
@@ -850,7 +921,7 @@ fn consumed_keys_and_independent_streams_do_not_change_debounce_state() {
     let _consumed = first.key_event(raw);
     assert!(
         first
-            .next_due(timestamp + Duration::from_millis(20))
+            .next_due(timestamp + Duration::from_millis(20), timestamp + Duration::from_millis(20))
             .is_none()
     );
     assert_eq!(first.map_key(first.key_event(raw), || timestamp).count(), 1);
@@ -928,7 +999,7 @@ fn rebind_replaces_system_actions_and_discards_pending_edges() {
     input.set_keymap(&replacement);
     assert!(
         input
-            .next_due(timestamp + Duration::from_millis(20))
+            .next_due(timestamp + Duration::from_millis(20), timestamp + Duration::from_millis(20))
             .is_none()
     );
     let key = input.key_event(raw);

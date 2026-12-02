@@ -245,7 +245,7 @@ fn configured_input_pipeline_is_allocation_free() {
     input
         .map_pad(&pad_axis, || timestamp)
         .for_each(|_| emitted += 1);
-    while let Some(events) = input.next_due(timestamp) {
+    while let Some(events) = input.next_due(timestamp, timestamp) {
         emitted += events.count() as u64;
     }
     input.clear();
@@ -266,7 +266,7 @@ fn configured_input_pipeline_is_allocation_free() {
     let now = timestamp + std::time::Duration::from_millis(210);
     let before = ALLOC.begin();
     let mut flushed = false;
-    while let Some(events) = input.next_due_between_snapshots(now) {
+    while let Some(events) = input.next_due_between_snapshots(now, now) {
         flushed = true;
         events.for_each(|event| {
             black_box(event);

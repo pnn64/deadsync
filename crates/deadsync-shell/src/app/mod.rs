@@ -74,6 +74,7 @@ use crate::input::{
     raw_key_screen_route, raw_key_text_route, raw_pad_screen_route, smx_panel_press_feedback_plan,
 };
 use crate::input_backend::{InputBackendConfig, launch_input_backends};
+use crate::input_delivery::{InputBoundary, PendingInputs};
 use crate::interaction::ProcessExitRequest;
 use crate::lighting::{
     GameplayLightSyncTarget, LightInputRoute, OperatorMenuButtonRoute, SmxAnimationSyncKey,
@@ -1701,6 +1702,8 @@ pub struct App {
     practice_gameplay_presentation: GameplayPresentationMount,
     screenshots_dir: PathBuf,
     input: logical_input::keymap::InputState,
+    pending_inputs: PendingInputs,
+    settled_input: InputBoundary,
     window: Option<Arc<Window>>,
     backend: Option<renderer_backend::Backend>,
     backend_type: BackendType,
@@ -4795,6 +4798,7 @@ impl App {
             if state.progress.replay.mode {
                 continue;
             }
+            state.set_input_drained_host_nanos(Some(self.settled_input.host_nanos));
             let pressed_actions = self.input.pressed_action_mask();
             // A live chart can enable a positive PAD Stick in a frame callback.
             if state.pad_stick_seconds() > 0.0 || state.song_lua.is_some() {
@@ -5696,6 +5700,10 @@ impl App {
             input: logical_input::with_keymap(|km| {
                 logical_input::keymap::InputState::new(km, config.input_debounce_seconds)
             }),
+            pending_inputs: PendingInputs::default(),
+            // App construction precedes every input publisher. A first redraw
+            // with queued events must retain this boundary, not sample past them.
+            settled_input: InputBoundary::capture(),
             window: None,
             backend: None,
             backend_type,
@@ -11139,7 +11147,7 @@ impl ApplicationHandler<UserEvent> for App {
                         .show_message(message, Instant::now());
                 }
             }
-            UserEvent::Pad(ev) => {
+            UserEvent::Pad(ev, _delivery) => {
                 if !self.accepts_live_input() {
                     return;
                 }
@@ -11199,7 +11207,7 @@ impl ApplicationHandler<UserEvent> for App {
                         .note_pad_handler(gameplay_screen, elapsed_us_since(handled_started));
                 }
             }
-            UserEvent::Key(ev) => {
+            UserEvent::Key(ev, _delivery) => {
                 if !self.accepts_live_input() {
                     return;
                 }
@@ -11496,6 +11504,7 @@ pub fn run(
     if app.live_case.is_none() {
         launch_input_backends(
             proxy,
+            app.pending_inputs.clone(),
             InputBackendConfig {
                 data_dir: app.dirs.data_dir.clone(),
                 #[cfg(target_os = "windows")]
