@@ -54,7 +54,7 @@ impl HidDevice {
         let handle = open_device_handle(&wide_path)?;
         let raw = handle.as_raw_handle();
         // SAFETY: raw is a live HID handle.
-        if !unsafe { HidD_SetNumInputBuffers(raw, 64) } {
+        if unsafe { HidD_SetNumInputBuffers(raw, 64) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
         let caps = PreparsedData::load(raw)?.caps()?;
@@ -147,7 +147,7 @@ impl HidDevice {
                 state.buffer.len() as u32,
             )
         };
-        if !ok {
+        if ok == 0 {
             return Err(io::Error::last_os_error().into());
         }
         Ok(())
