@@ -51,7 +51,9 @@
 //!   touches the network or the disk on the caller's thread.
 
 use crate::network;
-use crate::pack_archive::{self, ArchiveError, PackIndex, SimfileTags, SongMatch};
+use crate::pack_archive::{
+    self, AUDIO_EXTENSIONS, ArchiveError, PackIndex, SimfileTags, SongMatch,
+};
 use crate::song_preview;
 use crate::stepmaniaonline::{self, StepManiaOnlineError};
 use deadsync_chart::song::ITG_SYNC_OFFSET_SECONDS;
@@ -101,8 +103,6 @@ const SONG_DOWNLOAD_PREFIX: &str = ".deadsync-song-";
 /// skips that prefix: a half-extracted song is never found by a rescan that
 /// happens to run meanwhile.
 const SONG_STAGING_PREFIX: &str = "._deadsync-song-";
-/// What the game can play, by extension.
-const AUDIO_EXTENSIONS: [&str; 6] = ["ogg", "mp3", "wav", "flac", "opus", "oga"];
 
 /// Where every single song lands. All of it null-synced: a song from a pack
 /// taken to be ITG-synced has its offsets moved to NULL as it installs, so it
@@ -1675,6 +1675,28 @@ mod tests {
         );
         let silent = one_song_pack(&["song.ssc", "bg.png"]);
         assert_eq!(audio_entry(&silent, 0, &song_data("song.ogg", "")), None);
+    }
+
+    #[test]
+    fn wave_aliases_select_named_music_and_preview_before_fallback_audio() {
+        let index = one_song_pack(&[
+            "song.ssc",
+            "fallback.ogg",
+            "music.wave",
+            "clips/preview.WaVe",
+        ]);
+        assert_eq!(
+            audio_entry(&index, 0, &song_data("MUSIC.WAVE", "clips\\PREVIEW.wave")),
+            Some((3, true)),
+        );
+        assert_eq!(
+            audio_entry(&index, 0, &song_data("MUSIC.WAVE", "missing.wave")),
+            Some((2, false)),
+        );
+        assert_eq!(
+            audio_entry(&index, 0, &song_data("missing.wave", "")),
+            Some((1, false)),
+        );
     }
 
     #[test]

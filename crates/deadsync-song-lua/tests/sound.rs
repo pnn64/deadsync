@@ -100,9 +100,8 @@ impl Pair {
             files.source()
         );
         let mut context = SongLuaCompileContext::new(&files.dir, "sound migration");
-        context.media_probes.sound_length_seconds = Some(|path| {
-            deadlib_audio_decode::file_length_seconds(path, Default::default())
-        });
+        context.media_probes.sound_length_seconds =
+            Some(|path| deadlib_audio_decode::file_length_seconds(path, Default::default()));
         context.live = live;
         let mut rust = SongRuntime::new(&context).unwrap();
         let definition = execute(&mut rust, &source)[0];
@@ -164,6 +163,94 @@ impl Pair {
     }
     fn capture(&mut self, queued: bool) {
         self.rust.begin_actor_capture(queued);
+    }
+}
+
+#[test]
+fn native_audio_aliases_load_and_play_as_sounds() {
+    // Sound getters retain the existing truncation to whole milliseconds.
+    for (extension, expected_seconds) in [
+        ("oga", 5.992_f32),
+        ("OgA", 5.992_f32),
+        ("wave", 0.123_f32),
+        ("WaVe", 0.123_f32),
+    ] {
+        let files = Files::new();
+        let path = files._temp.path().join(format!("music.{extension}"));
+        if extension.eq_ignore_ascii_case("oga") {
+            std::fs::write(
+                &path,
+                include_bytes!("../../deadlib-audio-decode/tests/fixtures/silk-history.opus"),
+            )
+            .unwrap();
+        } else {
+            std::fs::copy(&files.a, &path).unwrap();
+        }
+        assert_eq!(
+            song::song_music_path(files._temp.path()),
+            Some(path.clone())
+        );
+
+        let mut context = SongLuaCompileContext::new(&files.dir, "native audio aliases");
+        context.live = true;
+        context.media_probes.sound_length_seconds =
+            Some(|path| deadlib_audio_decode::file_length_seconds(path, Default::default()));
+        let mut runtime = SongRuntime::new(&context).unwrap();
+        let source = format!(
+            r#"
+            sound_path={path:?}
+            local loaded=LoadActor(sound_path)
+            assert(loaded.Class=='Sound')
+            return Def.ActorFrame{{loaded,Def.Sound{{File=sound_path}}}}
+            "#,
+            path = song::file_path_string(&path),
+        );
+        let definition = execute(&mut runtime, &source)[0];
+        let scene = runtime.instantiate_actor(definition).unwrap();
+        let root = runtime.actor_scene_root(scene).unwrap();
+        runtime.vm_mut().set_global(b"root", root).unwrap();
+        let lengths = execute(
+            &mut runtime,
+            "return root[1]:get():get_length(),root[2]:get():get_length()",
+        );
+        let expected = Value::Number(f64::from(expected_seconds));
+        assert_eq!(lengths, vec![expected, expected], "{extension}");
+
+        execute(&mut runtime, "root[1]:play(); root[2]:play()");
+        let emitted = runtime.take_actor_sounds();
+        assert_eq!(emitted.len(), 2, "{extension}");
+        for event in emitted {
+            let SongLuaActorSound::Play { path: actual, .. } = event else {
+                panic!("expected a play event for {extension}");
+            };
+            assert_eq!(
+                song::file_path_string(&actual),
+                song::file_path_string(&path)
+            );
+        }
+
+        runtime.begin_actor_capture(false);
+        execute(
+            &mut runtime,
+            r#"
+            __songlua_sound_calls={}; __songlua_sound_paths={}
+            SOUND:PlayOnce(sound_path)
+            assert(#__songlua_sound_calls==1 and #__songlua_sound_paths==1)
+            assert(__songlua_sound_calls[1]==__songlua_sound_paths[1])
+            local captured=__songlua_sound_calls[1]
+            __songlua_sound_paths={}
+            SOUND:PlayMusicPart(sound_path)
+            assert(#__songlua_sound_paths==1 and __songlua_sound_paths[1]==captured)
+            assert(#__songlua_sound_calls==1)
+            "#,
+        );
+        runtime.end_actor_capture();
+        let prepared = runtime.take_prepared_sounds();
+        assert_eq!(prepared.len(), 1, "{extension}");
+        assert_eq!(
+            song::file_path_string(&prepared[0].path),
+            song::file_path_string(&path),
+        );
     }
 }
 

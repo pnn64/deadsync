@@ -21,9 +21,27 @@ struct ClockSample {
 
 // This opt-in diagnostic writes only silence. The reference is the endpoint's
 // reported stream clock, not a physical loopback or an acoustic measurement.
+// Set DEADLIB_WASAPI_CLOCK_DURATION_SECS to run each shared path for 1–600 seconds.
 #[test]
 #[ignore = "requires a Windows output endpoint; records silent device-clock validation"]
 fn device_clock_tracks_rendered_frames() {
+    let duration_secs = std::env::var("DEADLIB_WASAPI_CLOCK_DURATION_SECS")
+        .ok()
+        .map(|value| value.parse::<u64>().expect("invalid clock run duration"))
+        .unwrap_or(2);
+    assert!(
+        (1..=600).contains(&duration_secs),
+        "clock run duration must be between 1 and 600 seconds"
+    );
+    let duration = Duration::from_secs(duration_secs);
+    // Keep storage bounded and allocated before starting playback. A faster
+    // endpoint must fail the duration check rather than silently shorten a run.
+    let sample_limit = duration_secs as usize * 1_024;
+    let stall_ms = std::env::var("DEADLIB_WASAPI_CLOCK_STALL_MS")
+        .ok()
+        .map(|value| value.parse::<u64>().expect("invalid clock stall duration"))
+        .unwrap_or(0)
+        .min(1_000);
     let _com = ComGuard::new().unwrap();
     let endpoint = enumerate_output_devices()
         .unwrap()
@@ -74,6 +92,7 @@ fn device_clock_tracks_rendered_frames() {
         let mut render = RenderState::new(handle, Arc::new(MixControls::new()), prep.channels);
         let (sender, mut receiver) = sfx_transport(16);
         let session_start_frame = music_total_frames();
+        let mut samples = Vec::with_capacity(sample_limit);
         write_frames(
             &clock,
             &renderer,
@@ -89,14 +108,8 @@ fn device_clock_tracks_rendered_frames() {
         unsafe { client.Start().unwrap() };
         let started = StartedAudioClient(&client);
         let start = Instant::now();
-        let stall_ms = std::env::var("DEADLIB_WASAPI_CLOCK_STALL_MS")
-            .ok()
-            .map(|value| value.parse::<u64>().expect("invalid clock stall duration"))
-            .unwrap_or(0)
-            .min(1_000);
         let mut stalled = false;
-        let mut samples = Vec::with_capacity(2_048);
-        while start.elapsed() < Duration::from_secs(2) && samples.len() < 2_048 {
+        while start.elapsed() < duration && samples.len() < sample_limit {
             if stall_ms != 0 && !stalled && start.elapsed() >= Duration::from_millis(500) {
                 std::thread::sleep(Duration::from_millis(stall_ms));
                 stalled = true;
@@ -150,10 +163,28 @@ fn device_clock_tracks_rendered_frames() {
                 reference,
             });
         }
+        let elapsed = start.elapsed();
         drop(started);
         drop(sender);
         drop(stream);
+        println!(
+            "clock_run_columns\tpath\trequested_duration_s\telapsed_ns\tsample_limit\tstall_ms\tstall_performed"
+        );
+        println!(
+            "clock_run\t{}\t{}\t{}\t{}\t{}\t{}",
+            initialized.path,
+            duration_secs,
+            elapsed.as_nanos(),
+            sample_limit,
+            stall_ms,
+            stalled,
+        );
         assert!(samples.len() >= 10, "too few callbacks: {}", samples.len());
+        let counters_monotonic = samples.windows(2).all(|pair| {
+            pair[1].submitted > pair[0].submitted
+                && pair[1].device_position >= pair[0].device_position
+                && pair[1].device_qpc >= pair[0].device_qpc
+        });
         let steady: Vec<_> = samples
             .iter()
             .filter(|sample| {
@@ -201,6 +232,16 @@ fn device_clock_tracks_rendered_frames() {
                 sample.reference,
             );
         }
+        assert!(
+            elapsed >= duration,
+            "{} reached the {sample_limit}-sample limit after {elapsed:?}, before the requested {duration:?}",
+            initialized.path
+        );
+        assert!(
+            counters_monotonic,
+            "{} submitted, device-position or QPC counters moved backward",
+            initialized.path
+        );
         assert!(
             median.abs() < f64::from(prep.sample_rate_hz) / 1_000.0,
             "{} median clock error exceeds 1 ms: {median} frames",

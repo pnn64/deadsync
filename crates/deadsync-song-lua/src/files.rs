@@ -438,7 +438,12 @@ pub fn is_song_lua_video_path(path: &Path) -> bool {
 #[inline(always)]
 #[must_use]
 pub fn is_song_lua_audio_path(path: &Path) -> bool {
-    path_has_extension(path, &["ogg", "mp3", "wav", "flac", "opus", "m4a", "aac"])
+    path_has_extension(
+        path,
+        &[
+            "ogg", "oga", "mp3", "wav", "wave", "flac", "opus", "m4a", "aac",
+        ],
+    )
 }
 
 #[inline(always)]

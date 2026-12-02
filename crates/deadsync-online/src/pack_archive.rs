@@ -43,8 +43,8 @@
 //!
 //! Everything here blocks on the network or the disk. Worker threads only.
 
-use crate::stepmaniaonline as smo;
 use crate::network;
+use crate::stepmaniaonline as smo;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -113,7 +113,8 @@ const COPY_CHUNK_BYTES: usize = 64 * 1024;
 /// bound; the buffer grows to what actually arrives.
 const MAX_RESERVE_BYTES: usize = 8 * 1024 * 1024;
 const CANCELLED: &str = "cancelled";
-const AUDIO_EXTENSIONS: [&str; 6] = ["ogg", "mp3", "wav", "flac", "opus", "oga"];
+/// Audio extensions accepted by pack indexing and preview selection/downloads.
+pub(crate) const AUDIO_EXTENSIONS: [&str; 7] = ["ogg", "mp3", "wav", "wave", "flac", "opus", "oga"];
 /// The most an entry read alongside a song folder may weigh, either way. A
 /// `Pack.ini` is a few hundred bytes; this is the relay's bound on one.
 const MAX_ALSO_BYTES: u64 = 64 * 1024;
@@ -4012,6 +4013,52 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
             receive_all(multipart_reply(kind, none), 10, &mut 100),
             Err(ArchiveError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn wave_aliases_are_indexed_and_fetched() {
+        let wave = include_bytes!("../../../assets/sounds/tear.wav");
+        let bytes = build_zip(&[
+            Item::Stored(
+                "Pack/Song/song.ssc",
+                b"#TITLE:Wave;#MUSIC:music.wave;#PREVIEW:clips/preview.WaVe;",
+            ),
+            Item::Stored("Pack/Song/music.wave", wave),
+            Item::Deflated("Pack/Song/clips/preview.WaVe", wave),
+            Item::Stored("Pack/Song/._ignored.wave", b"resource fork"),
+        ]);
+        let mut server = FakeServer::new(bytes);
+        let index = fetch_index_with(&mut server, 1, 1).expect("index");
+        let audio = &index.folders[0].audio;
+        assert_eq!(
+            audio
+                .iter()
+                .map(|&entry| index.entries[entry].name.as_str())
+                .collect::<Vec<_>>(),
+            ["Pack/Song/music.wave", "Pack/Song/clips/preview.WaVe"],
+        );
+        let restored = index_from_bytes(&index_to_bytes(&index)).expect("cached index");
+        assert_eq!(restored.folders[0].audio, *audio);
+
+        let dir = temp_dir("wave-aliases");
+        for (&entry, name) in audio.iter().zip(["music.wave", "preview.WaVe"]) {
+            let destination = dir.join(name);
+            let written = fetch_entry_to_file_with(
+                &mut server,
+                &index,
+                entry,
+                &destination,
+                MAX,
+                &mut accept_all(),
+            )
+            .expect("WAVE audio");
+            assert_eq!(written, wave.len() as u64);
+            assert_eq!(
+                fs::read(destination).expect("extracted WAVE"),
+                wave.as_slice()
+            );
+        }
+        fs::remove_dir_all(dir).expect("clean fixture root");
     }
 
     #[test]

@@ -5,7 +5,9 @@ audio. The crate has no Cargo dependencies, native build step, or C bindings.
 Decode successive packets with the same `OpusDecoder` to preserve overlap,
 loss concealment and resampler state across packet boundaries.
 
-Playback uses this decoder through the in-tree Ogg reader.
+Playback uses this decoder through the in-tree Ogg reader. The engine's Ogg Opus
+adapter currently accepts mono/stereo mapping-family-zero streams; the packet
+crate's multistream API does not expand that container-level support.
 
 ## Source
 
