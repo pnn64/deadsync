@@ -310,7 +310,7 @@ impl PreparsedData {
     pub(super) fn load(handle: HANDLE) -> io::Result<Self> {
         let mut data = 0;
         // SAFETY: handle is live and data is the out parameter for an owned allocation.
-        if !unsafe { HidD_GetPreparsedData(handle, &mut data) } {
+        if unsafe { HidD_GetPreparsedData(handle, &mut data) } == 0 {
             return Err(io::Error::last_os_error());
         }
         if data == 0 {
@@ -345,7 +345,7 @@ impl Drop for PreparsedData {
 
 fn read_string(
     handle: HANDLE,
-    get: unsafe extern "system" fn(HANDLE, *mut c_void, u32) -> bool,
+    get: unsafe extern "system" fn(HANDLE, *mut c_void, u32) -> u8,
 ) -> Option<String> {
     let mut buffer = [0u16; 256];
     // SAFETY: the handle is live and the length is the size of the writable buffer in bytes.
@@ -356,7 +356,7 @@ fn read_string(
             size_of_val(&buffer) as u32,
         )
     };
-    Some(if ok {
+    Some(if ok != 0 {
         wide_string(&buffer)
     } else {
         String::new()
