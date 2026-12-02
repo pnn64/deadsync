@@ -18,7 +18,7 @@ libc = "0.2.191"
 hidparser = "1.0.4"
 
 [target.'cfg(all(windows, target_vendor = "win7"))'.dependencies]
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -30,7 +30,7 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [target.'cfg(all(windows, not(target_vendor = "win7")))'.dependencies]
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Foundation",
     "Foundation_Collections",
     "Gaming",
