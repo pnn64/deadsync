@@ -12,7 +12,6 @@ fn samples(frames: usize, channels: usize) -> Vec<i16> {
         .collect()
 }
 
-
 #[test]
 fn warmed_music_tail_needs_no_allocator_work() {
     for channels in [1, 2, 8] {
@@ -28,4 +27,34 @@ fn warmed_music_tail_needs_no_allocator_work() {
             }
         });
     }
+}
+
+#[test]
+fn warmed_stretch_stream_needs_no_allocator_work() {
+    let input = samples(48_000, 2);
+    let mut stretch = stretch::SolaStretcher::new(2, 48_000);
+    stretch.set_speed_ratio(1.25);
+    let mut output = vec![Vec::with_capacity(256); 2];
+    let mut run = || {
+        stretch.reset();
+        let mut drain = |stretch: &mut stretch::SolaStretcher| {
+            loop {
+                for channel in &mut output {
+                    channel.clear();
+                }
+                if stretch.pull(&mut output, 256) == 0 {
+                    break;
+                }
+                black_box(&output);
+            }
+        };
+        for packet in input.chunks(1152) {
+            stretch.push_interleaved_i16(packet);
+            drain(&mut stretch);
+        }
+        stretch.finish();
+        drain(&mut stretch);
+    };
+    run();
+    allocations::assert_no_churn(run);
 }
