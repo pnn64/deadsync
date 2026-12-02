@@ -714,6 +714,7 @@ where
     stage.update(
         delta_time,
         snapshot(music_clock),
+        deadlib_platform::uptime::since_start(std::time::Instant::now()).as_secs_f64(),
         deadlib_platform::host_time::now_nanos,
         crate::navigation::song_lua_presentation_screen,
         |effect| effects.push(GameplayFrameEffect::Session(effect)),

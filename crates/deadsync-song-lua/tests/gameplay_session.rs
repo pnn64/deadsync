@@ -116,6 +116,7 @@ struct Host {
     game: Game,
     session: SongLuaGameplaySession,
     visual_updates: usize,
+    uptime_seconds: f64,
     _dir: tempfile::TempDir,
 }
 
@@ -213,6 +214,7 @@ impl Host {
             game,
             session,
             visual_updates: 0,
+            uptime_seconds: 0.0,
             _dir: dir,
         };
         let output = host.take_output();
@@ -253,10 +255,13 @@ impl Host {
             ..Default::default()
         };
         let mut effects = Vec::new();
+        self.uptime_seconds += f64::from(delta.max(0.0));
+        let uptime_seconds = self.uptime_seconds;
         session::update(
             self,
             delta,
             snapshot,
+            uptime_seconds,
             || host_nanos,
             &mut effects,
             after_input,
@@ -289,6 +294,72 @@ fn event(action: VirtualAction, input_slot: u32, pressed: bool, music_nanos: i64
 
 fn no_errors(output: &song::SongLuaLiveOutput) {
     assert!(output.errors.is_empty(), "Lua errors: {:?}", output.errors);
+}
+
+#[test]
+fn live_uptime_is_independent_of_audio_host_epoch() {
+    for direct_stage in [false, true] {
+        let mut host = Host::new(
+            r#"
+Updates, Draws = {}, {}
+return Def.ActorFrame {
+ OnCommand=function(self)
+  self:sleep(30)
+  self:SetUpdateFunction(function() Updates[#Updates + 1] = GetTimeSinceStart() end)
+  self:SetDrawFunction(function() Draws[#Draws + 1] = GetTimeSinceStart() end)
+ end,
+}
+"#,
+        );
+        for (host_nanos, music_nanos, uptime_seconds) in [
+            (1_000_000_000_000_000, 100_000_000, 7.25),
+            (2_000_000_000_000_000, 200_000_000, 7.5),
+            // Uptime still advances while audio has no timestamp or stops advancing.
+            (0, 200_000_000, 7.75),
+        ] {
+            let snapshot = game::GameplayAudioSnapshot {
+                stream_clock: game::GameplayStreamClockSnapshot {
+                    music_nanos,
+                    has_music_mapping: true,
+                    valid_at_host_nanos: host_nanos,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            if direct_stage {
+                let mut stage = session::GameplayStage::new(host.game, host.session);
+                stage.update(
+                    0.25,
+                    snapshot,
+                    uptime_seconds,
+                    || 2_000_000_250_000_000,
+                    |_| -> Result<(), String> { panic!("the stage must remain active") },
+                    |_| {},
+                    |_, _| {},
+                );
+                no_errors(&stage.take_output());
+                host.game = stage.gameplay;
+                host.session = stage.song_lua;
+            } else {
+                session::update(
+                    &mut host,
+                    0.25,
+                    snapshot,
+                    uptime_seconds,
+                    || 2_000_000_250_000_000,
+                    &mut Vec::new(),
+                    |_| {},
+                );
+                no_errors(&host.take_output());
+            }
+            host.lua(&format!(
+                "assert(Updates[#Updates] == {uptime_seconds}); \
+                 assert(Draws[#Draws] == {uptime_seconds}); \
+                 assert(GetTimeSinceStart() == {uptime_seconds})"
+            ));
+        }
+        host.lua("assert(#Updates == 3 and #Draws == 3)");
+    }
 }
 
 #[test]
@@ -443,6 +514,7 @@ return Def.ActorFrame {
     stage.update(
         0.01,
         game::GameplayAudioSnapshot::default(),
+        0.01,
         || HOST_ORIGIN as u64,
         |_| -> Result<(), String> { panic!("core cancellation must use the game action") },
         |effect| effects.push(effect),
@@ -483,6 +555,7 @@ fn direct_stage_resolves_gameplay_exits_and_checks_presentation_before_end() {
         stage.update(
             0.125,
             game::GameplayAudioSnapshot::default(),
+            0.125,
             || HOST_ORIGIN as u64,
             |name| match name {
                 "ScreenUnknown" => Err(format!("unsupported gameplay destination: {name}")),
@@ -742,6 +815,7 @@ fn a_frame_without_lua_still_updates_presentation_before_the_input_hook() {
         game: game_for_style(dir.path(), game::GameplayInputPlayStyle::Single, LATE_NOTES),
         session: SongLuaGameplaySession::new(),
         visual_updates: 0,
+        uptime_seconds: 0.0,
         _dir: dir,
     };
     let mut input_calls = 0;

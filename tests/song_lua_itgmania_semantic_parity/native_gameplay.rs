@@ -1387,7 +1387,7 @@ end }
                 GameplayAudioSnapshot { stream_clock: GameplayStreamClockSnapshot {
                     music_nanos: -6_000_000_000 + index as i64 * 16_666_667,
                     has_music_mapping: true, valid_at_host_nanos: host, ..Default::default()
-                }, ..Default::default() }, || host, &mut Vec::new());
+                }, ..Default::default() }, host as f64 / 1e9, || host, &mut Vec::new());
             let output = state.stage.take_output();
             assert!(output.errors.is_empty(), "native update {}: {:?}", index + 1, output.errors);
         }
@@ -2330,7 +2330,7 @@ end }}
                 stream_clock: GameplayStreamClockSnapshot { music_nanos: at,
                     has_music_mapping: true, valid_at_host_nanos: host, ..Default::default() },
                 ..Default::default()
-            }, || host, &mut effects);
+            }, host as f64 / 1e9, || host, &mut effects);
             let output = state.stage.take_output();
             assert!(output.errors.is_empty() && output.source_broadcasts.is_empty(), "{:?}", output.errors);
             if effects.iter().any(|effect| matches!(effect,
@@ -2433,7 +2433,7 @@ return Def.ActorFrame {
                 json!([{"player":0,"column":0,"music_seconds":seconds,"music_rate":1,
                     "last_beat_update_ago":0,"step_ago":0.03,"search_seconds":seconds-0.03}])
             };
-            gameplay::update_with_input(state, delta, snapshot, ||host, &mut Vec::new(), |state| {
+            gameplay::update_with_input(state, delta, snapshot, host as f64 / 1e9, ||host, &mut Vec::new(), |state| {
                 input_replay.dispatch(state, &json!({"event":event,"step_clock_inputs":clocks}), snapshot).unwrap();
             });
             assert!(state.stage.take_output().errors.is_empty());
@@ -2511,17 +2511,17 @@ return Def.ActorFrame {
             .find_map(|a|if let deadsync_assets::song_lua::SongLuaOverlayKind::BitmapText {text,..}=&a.kind {Some(text.to_string())} else {None}).unwrap();
         edge(&mut state,true);
         assert_eq!(find_text(&state),"0:0:0","physical callbacks wait for the post-update input phase");
-        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),||1_000_001,&mut Vec::new());
+        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),0.0,||1_000_001,&mut Vec::new());
         assert_eq!(find_text(&state),"1:0:0");
-        gameplay::update(&mut state,0.4,GameplayAudioSnapshot::default(),||2_000_000,&mut Vec::new());
+        gameplay::update(&mut state,0.4,GameplayAudioSnapshot::default(),0.4,||2_000_000,&mut Vec::new());
         assert_eq!(find_text(&state),"1:1:0");
         edge(&mut state,false);
-        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),||2_000_001,&mut Vec::new());
+        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),0.4,||2_000_001,&mut Vec::new());
         assert_eq!(find_text(&state),"1:1:1");
-        gameplay::update(&mut state,0.5,GameplayAudioSnapshot::default(),||3_000_000,&mut Vec::new());
+        gameplay::update(&mut state,0.5,GameplayAudioSnapshot::default(),0.9,||3_000_000,&mut Vec::new());
         assert_eq!(find_text(&state),"1:1:1","release stops repeats and does not call back twice for a menu alias");
         edge(&mut state,true);
-        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),||3_000_001,&mut Vec::new());
+        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),0.9,||3_000_001,&mut Vec::new());
         state.clear_song_lua_inputs();
         assert_eq!(find_text(&state),"2:1:2","focus loss releases held callback buttons");
         assert!(state.stage.take_output().errors.is_empty());
@@ -2546,7 +2546,7 @@ return Def.ActorFrame {
                     stream_clock: GameplayStreamClockSnapshot { music_nanos: -250_000_000 + index as i64 * 2_000_000,
                         has_music_mapping: true, valid_at_host_nanos: host, ..Default::default() },
                     ..Default::default()
-                }, || host, &mut effects);
+                }, host as f64 / 1e9, || host, &mut effects);
                 let output = state.stage.take_output();
                 assert!(output.errors.is_empty(), "{:?}", output.errors);
                 assert!(effects.iter().all(|effect| !matches!(effect,
@@ -2563,7 +2563,7 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: nanos,
                 has_music_mapping: true, valid_at_host_nanos: host, ..Default::default() },
             ..Default::default()
-        }, || host, &mut Vec::new());
+        }, host as f64 / 1e9, || host, &mut Vec::new());
         let output = state.stage.take_output();
         assert!(output.errors.is_empty(), "{:?}", output.errors);
         output
@@ -2607,7 +2607,7 @@ return Def.ActorFrame {{
                     stream_clock: GameplayStreamClockSnapshot { music_nanos: nanos,
                         has_music_mapping: true, valid_at_host_nanos: nanos as u64 + 1_000_000_000,
                         ..Default::default() }, ..Default::default()
-                }, || nanos as u64 + 1_000_000_000, &mut effects);
+                }, (nanos as u64 + 1_000_000_000) as f64 / 1e9, || nanos as u64 + 1_000_000_000, &mut effects);
                 let output = state.stage.take_output();
                 assert!(output.errors.is_empty(), "{:?}", output.errors);
                 lifecycle.extend(output.source_broadcasts.iter()
@@ -2628,7 +2628,7 @@ return Def.ActorFrame {{
             };
             assert!(matches_target, "explicit target must select completed transition destination: {effects:?}");
             let mut effects = Vec::new();
-            gameplay::update(&mut state, 1.0, GameplayAudioSnapshot::default(), || 100_000_000_000, &mut effects);
+            gameplay::update(&mut state, 1.0, GameplayAudioSnapshot::default(), 100.0, || 100_000_000_000, &mut effects);
             assert!(effects.is_empty() && state.stage.take_output().source_broadcasts.is_empty(),
                 "completed transition is consumed once");
         }
@@ -2816,7 +2816,7 @@ return Def.ActorFrame {
                 stream_clock: GameplayStreamClockSnapshot { music_nanos: time,
                     has_music_mapping: true, valid_at_host_nanos: host, ..Default::default() },
                 ..Default::default()
-            }, || host, &mut effects);
+            }, host as f64 / 1e9, || host, &mut effects);
             let output = state.stage.take_output();
             assert!(output.errors.is_empty(), "{:?}", output.errors);
             let names: Vec<_> = output.source_broadcasts.iter().map(|event| event.name.as_str()).collect();
@@ -3034,7 +3034,7 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: -250_000_000,
                 has_music_mapping: true, valid_at_host_nanos: 1_000_000_000, ..Default::default() },
             ..Default::default()
-        }, || 1_000_000_000, &mut Vec::new());
+        }, 1.0, || 1_000_000_000, &mut Vec::new());
         let scene = state.song_lua.as_ref().unwrap();
         let screen = [scene.context().screen_width, scene.context().screen_height];
         let mut checks = super::interactive::DrawChecks::default();
@@ -3152,7 +3152,7 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: -250_000_000,
                 has_music_mapping: true, valid_at_host_nanos: 1_000_000_000, ..Default::default() },
             ..Default::default()
-        }, || 1_000_000_000, &mut Vec::new());
+        }, 1.0, || 1_000_000_000, &mut Vec::new());
         assert_eq!(state.stage.song_lua.draw_frames().len(), 1);
         assert_eq!(state.stage.song_lua.draw_frames()[0].ops.len(), 3, "native nil-target proxy adds no submission");
         let scene = state.song_lua.as_ref().unwrap();
@@ -3234,7 +3234,7 @@ return Def.Actor {
                 stream_clock: GameplayStreamClockSnapshot { music_nanos:now,
                     has_music_mapping:true, valid_at_host_nanos:(now+5_000_000_000) as u64,
                     ..Default::default() }, ..Default::default()
-            }, || (now+5_000_000_000) as u64, &mut effects);
+            }, (now+5_000_000_000) as f64 / 1e9, || (now+5_000_000_000) as u64, &mut effects);
             let output=state.stage.take_output();
             assert!(output.errors.is_empty(), "{:?}", output.errors);
             judgments.extend(output.source_broadcasts.into_iter().filter(|event| event.name=="FinalMineJudgment"));
@@ -3261,7 +3261,7 @@ return Def.Actor {
                 stream_clock: GameplayStreamClockSnapshot { music_nanos:now,
                     has_music_mapping:true, valid_at_host_nanos:(now+5_000_000_000) as u64,
                     ..Default::default() }, ..Default::default()
-            }, || (now+5_000_000_000) as u64, &mut effects);
+            }, (now+5_000_000_000) as f64 / 1e9, || (now+5_000_000_000) as u64, &mut effects);
             if effects.iter().any(|effect| matches!(effect,
                 deadsync_theme_simply_love::SimplyLoveEffect::Navigate(_))) {
                 handed_off=true;
@@ -3354,7 +3354,7 @@ return Def.ActorFrame {
                 stream_clock: GameplayStreamClockSnapshot { music_nanos: at,
                     has_music_mapping: true, valid_at_host_nanos: at as u64 + 1_000_000_000,
                     ..Default::default() }, ..Default::default()
-            }, || at as u64 + 1_000_000_000, &mut effects);
+            }, (at as u64 + 1_000_000_000) as f64 / 1e9, || at as u64 + 1_000_000_000, &mut effects);
             let output = state.stage.take_output();
             assert!(output.errors.is_empty(), "{:?}", output.errors);
             for event in &output.source_broadcasts {
@@ -3381,7 +3381,7 @@ return Def.ActorFrame {
         assert_eq!(state.gameplay.players()[0].life, 0.375, "End player writes reach the owned gameplay state");
         assert_eq!(after_end, 0, "screen End does not advance queues it creates");
         effects.clear();
-        gameplay::update(&mut state, 1.0, GameplayAudioSnapshot::default(), || 100_000_000_000, &mut effects);
+        gameplay::update(&mut state, 1.0, GameplayAudioSnapshot::default(), 100.0, || 100_000_000_000, &mut effects);
         let output = state.stage.take_output();
         assert!(output.source_broadcasts.is_empty() && effects.is_empty(), "screen End and draw run only once");
     }
@@ -3499,7 +3499,7 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: -250_000_000,
                 has_music_mapping: true, valid_at_host_nanos: 800_000_000, ..Default::default() },
             ..Default::default()
-        }, || 800_000_000, &mut effects);
+        }, 0.8, || 800_000_000, &mut effects);
         let first = state.stage.take_output();
         assert!(first.errors.is_empty(), "{:?}", first.errors);
         let initial = first.source_broadcasts.iter().find(|event| event.name == "EngineStartup")
@@ -3512,7 +3512,7 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: tap_time - 100_000_000,
                 has_music_mapping: true, valid_at_host_nanos: 900_000_000, ..Default::default() },
             ..Default::default()
-        }, || 900_000_000, &mut effects);
+        }, 0.9, || 900_000_000, &mut effects);
         let startup = state.stage.take_output();
         assert!(startup.errors.is_empty(), "{:?}", startup.errors);
         let expected_beat = context.song_timing.as_ref().unwrap()
@@ -3521,7 +3521,7 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: tap_time,
                 has_music_mapping: true, valid_at_host_nanos: 1_000_000_000, ..Default::default() },
             ..Default::default()
-        }, || 1_000_000_000, &mut effects);
+        }, 1.0, || 1_000_000_000, &mut effects);
         let output = state.stage.take_output();
         assert!(output.errors.is_empty(), "{:?}", output.errors);
         assert_eq!(state.gameplay.players_runtime.players[0].life, 0.125,
@@ -3558,7 +3558,7 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: tap_time + 100_000_000,
                 has_music_mapping: true, valid_at_host_nanos: 1_100_000_000, ..Default::default() },
             ..Default::default()
-        }, || 1_100_000_000, &mut effects);
+        }, 1.1, || 1_100_000_000, &mut effects);
         let next = state.stage.take_output();
         assert!(next.errors.is_empty(), "{:?}", next.errors);
         assert!(!next.source_broadcasts.iter().any(|event| event.name == "EngineJudgment"));
@@ -3570,7 +3570,7 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: hold_time,
                 has_music_mapping: true, valid_at_host_nanos: 1_500_000_000, ..Default::default() },
             ..Default::default()
-        }, || 1_500_000_000, &mut effects);
+        }, 1.5, || 1_500_000_000, &mut effects);
         let held = state.stage.take_output();
         assert!(held.errors.is_empty(), "{:?}", held.errors);
         assert_eq!(held.source_broadcasts.iter().filter(|event| event.name == "EngineHold").count(), 1);
@@ -3585,7 +3585,7 @@ return Def.ActorFrame {
                 stream_clock: GameplayStreamClockSnapshot { music_nanos: music,
                     has_music_mapping: true, valid_at_host_nanos: 2_000_000_000 + index as u64 * 100_000_000,
                     ..Default::default() }, ..Default::default()
-            }, || 2_000_000_000, &mut effects);
+            }, 2.0 + index as f64 * 0.1, || 2_000_000_000, &mut effects);
             let output = state.stage.take_output();
             assert!(output.errors.is_empty(), "{:?}", output.errors);
             let offs: Vec<_> = output.source_broadcasts.iter().filter(|event| event.name == "EngineOff").collect();
@@ -6079,7 +6079,7 @@ fn replay_mode(
             scene.runtime().set_stage_getter_observation(stage_getter_frames.contains(&index))
                 .map_err(|error| error.to_string())?;
         }
-        gameplay::update_with_input(&mut state, delta as f32, snapshot, || host, &mut effects, |state| {
+        gameplay::update_with_input(&mut state, delta as f32, snapshot, host as f64 / 1e9, || host, &mut effects, |state| {
         while let Some(event) = input_events.get(input_cursor) {
             if event["before_update_sequence"].as_u64() != Some(index as u64+2) { break; }
             if let Err(error)=input_replay.dispatch(state, event, snapshot) { input_error=Some(error); break; }

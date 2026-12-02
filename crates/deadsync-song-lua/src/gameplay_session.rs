@@ -315,10 +315,12 @@ impl<P: GameplayProfileData, O, C, D, N> GameplayStage<GameplayRuntimeState<P, O
 where
     GameplayRuntimeState<P, O, C, D>: SongLuaGameplayVisualState,
 {
+    /// Advance gameplay with process uptime supplied separately from audio host time.
     pub fn update<S>(
         &mut self,
         delta_time: f32,
         audio_snapshot: GameplayAudioSnapshot,
+        uptime_seconds: f64,
         fallback_host_nanos: impl FnOnce() -> u64,
         resolve_presentation: impl FnOnce(&str) -> Result<S, String>,
         emit: impl FnMut(SongLuaGameplayEffect<S>),
@@ -329,6 +331,7 @@ where
             |stage| (&mut stage.gameplay, &mut stage.song_lua),
             delta_time,
             audio_snapshot,
+            uptime_seconds,
             fallback_host_nanos,
             |name| match name.unwrap_or_default() {
                 "" | "ScreenEvaluationStage" => Ok(SongLuaGameplayEffect::Action(
@@ -886,7 +889,7 @@ impl SongLuaGameplaySession {
         &mut self,
         game: &mut GameplayRuntimeState<P, O, C, D>,
         delta: f32,
-        uptime_seconds: Option<f64>,
+        uptime_seconds: f64,
         next_screen_effect: impl FnOnce(Option<&str>) -> Result<SongLuaGameplayEffect<S>, String>,
         emit: &mut impl FnMut(SongLuaGameplayEffect<S>),
         frame_actions: &mut FrameActions,
@@ -900,7 +903,7 @@ impl SongLuaGameplaySession {
         scene.apply_pending_player_writes(game);
         scene.runtime_mut().publish_gameplay_life_records(game);
         let mut frame = SongLuaLiveFrame::from_gameplay(game, delta);
-        frame.uptime_seconds = uptime_seconds;
+        frame.uptime_seconds = Some(uptime_seconds);
         let outro_before_actors = frame.gameplay_outro;
         let output = scene.update(frame).map_err(|error| error.to_string())?;
         scene.apply_output_player_writes(&output, game);
@@ -977,10 +980,12 @@ impl SongLuaGameplaySession {
 }
 
 /// Advance a frame and convert its output using the host's effect adapter.
+/// `uptime_seconds` is time since process start, independent of the audio host epoch.
 pub fn update<H: SongLuaGameplayHost>(
     host: &mut H,
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
+    uptime_seconds: f64,
     fallback_host_nanos: impl FnOnce() -> u64,
     effects: &mut Vec<H::Effect>,
     after_update_input: impl FnOnce(&mut H),
@@ -991,6 +996,7 @@ pub fn update<H: SongLuaGameplayHost>(
         host,
         delta_time,
         audio_snapshot,
+        uptime_seconds,
         fallback_host_nanos,
         H::next_screen_effect,
         |effect| {
@@ -1010,6 +1016,7 @@ pub fn update_with_effects<H: SongLuaGameplayHost, S>(
     host: &mut H,
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
+    uptime_seconds: f64,
     fallback_host_nanos: impl FnOnce() -> u64,
     resolve_screen: impl FnOnce(Option<&str>) -> Result<S, String>,
     emit: impl FnMut(SongLuaGameplayEffect<S>),
@@ -1022,6 +1029,7 @@ pub fn update_with_effects<H: SongLuaGameplayHost, S>(
         H::gameplay_parts,
         delta_time,
         audio_snapshot,
+        uptime_seconds,
         fallback_host_nanos,
         |name| resolve_screen(name).map(SongLuaGameplayEffect::Navigate),
         emit,
@@ -1040,6 +1048,7 @@ fn drive_frame<H, P: GameplayProfileData, O, C, D, S>(
     ),
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
+    uptime_seconds: f64,
     fallback_host_nanos: impl FnOnce() -> u64,
     next_screen_effect: impl FnOnce(Option<&str>) -> Result<SongLuaGameplayEffect<S>, String>,
     mut emit: impl FnMut(SongLuaGameplayEffect<S>),
@@ -1059,12 +1068,6 @@ fn drive_frame<H, P: GameplayProfileData, O, C, D, S>(
         {
             session.output.errors.push(error.to_string());
         }
-        let host_nanos = audio_snapshot.stream_clock.valid_at_host_nanos;
-        let uptime_seconds = if session.scene.is_some() && host_nanos != 0 {
-            Some(host_nanos as f64 / 1_000_000_000.0)
-        } else {
-            None
-        };
         let action = if let Some(scene) = &mut session.scene {
             let errors = &mut session.output.errors;
             update_core_with_pre_player(
@@ -1074,7 +1077,7 @@ fn drive_frame<H, P: GameplayProfileData, O, C, D, S>(
                 fallback_host_nanos,
                 |game| {
                     let mut frame = SongLuaLiveFrame::from_gameplay(game, delta_time);
-                    frame.uptime_seconds = uptime_seconds;
+                    frame.uptime_seconds = Some(uptime_seconds);
                     if let Err(error) = scene.prepare_gameplay_frame(frame) {
                         errors.push(error.to_string());
                     }
