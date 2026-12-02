@@ -771,9 +771,14 @@ impl InputState {
 
     /// Updates the debounce window while preserving held and pending edges.
     pub fn set_debounce_seconds(&mut self, seconds: f32) {
-        self.windows = DebounceWindows::uniform(Duration::from_secs_f32(
+        let windows = DebounceWindows::uniform(Duration::from_secs_f32(
             clamp_input_debounce_seconds(seconds),
         ));
+        if self.windows != windows {
+            self.windows = windows;
+            self.keyboard.reschedule_deadlines(windows);
+            self.pad.reschedule_deadlines(windows);
+        }
     }
 
     /// Clears held and pending input, retaining preallocated debounce storage.
@@ -977,24 +982,32 @@ impl InputState {
         self.keyboard.has_scheduled_work() || self.pad.has_scheduled_work()
     }
 
-    /// Removes the next due edge and returns its owned logical events.
+    /// Removes the next edge due by `settled_at` and returns its logical events.
     ///
     /// Keyboard edges drain before pad edges, preserving source and alias order.
-    /// Delayed edges retain their raw timestamps and record `now` as emission time.
-    pub fn next_due(&mut self, now: Instant) -> Option<impl Iterator<Item = InputEvent> + use<>> {
-        next_due_edge(&mut self.keyboard, now, self.windows)
-            .or_else(|| next_due_edge(&mut self.pad, now, self.windows))
+    /// The caller first processes queued raw events through that boundary. Delayed
+    /// edges retain their raw timestamps; `emitted_at` records delivery only.
+    pub fn next_due(
+        &mut self,
+        settled_at: Instant,
+        emitted_at: Instant,
+    ) -> Option<impl Iterator<Item = InputEvent> + use<>> {
+        next_due_edge(&mut self.keyboard, settled_at, emitted_at, self.windows)
+            .or_else(|| next_due_edge(&mut self.pad, settled_at, emitted_at, self.windows))
             .map(input_events)
     }
 
-    /// Drains timer-driven input between Player updates. Cleanup still runs at
-    /// its usual deadline, but its last timestamp survives the next snapshot.
+    /// Drains timer-driven input between Player updates using the same settled
+    /// boundary as `next_due`. Cleanup's last timestamp survives the next snapshot.
     pub fn next_due_between_snapshots(
         &mut self,
-        now: Instant,
+        settled_at: Instant,
+        emitted_at: Instant,
     ) -> Option<impl Iterator<Item = InputEvent> + use<>> {
-        next_due_edge_between_snapshots(&mut self.keyboard, now, self.windows)
-            .or_else(|| next_due_edge_between_snapshots(&mut self.pad, now, self.windows))
+        next_due_edge_between_snapshots(&mut self.keyboard, settled_at, emitted_at, self.windows)
+            .or_else(|| {
+                next_due_edge_between_snapshots(&mut self.pad, settled_at, emitted_at, self.windows)
+            })
             .map(input_events)
     }
 }
@@ -1067,7 +1080,7 @@ mod tests {
 
         input.begin_input_snapshot();
         let due = start + Duration::from_millis(20);
-        let events: Vec<_> = input.next_due(due).unwrap().collect();
+        let events: Vec<_> = input.next_due(due, due).unwrap().collect();
         assert_eq!(events.iter().map(|event| event.action).collect::<Vec<_>>(), [
             VirtualAction::p1_left,
             VirtualAction::p1_menu_left,
@@ -1075,11 +1088,11 @@ mod tests {
         assert!(events.iter().all(|event| !event.pressed && event.timestamp == release));
         assert_eq!(input.input_age_by_action(due)[VirtualAction::p1_left.ix()], 0.019);
         assert_eq!(input.pressed_action_mask(), 0);
-        assert!(input.next_due(due).is_none());
+        assert!(input.next_due(due, due).is_none());
 
         input.begin_input_snapshot();
         let cleanup = start + Duration::from_millis(41);
-        assert!(input.next_due(cleanup).is_none());
+        assert!(input.next_due(cleanup, cleanup).is_none());
         assert!(!input.has_pending());
         assert_eq!(input.input_age_by_action(cleanup)[VirtualAction::p1_left.ix()], 0.04);
         assert_eq!(input.pressed_action_mask(), 0);
@@ -1105,7 +1118,7 @@ mod tests {
         assert_eq!(input.pressed_action_mask(), action.bit());
 
         let due = start + Duration::from_millis(20);
-        input.next_due(due).unwrap().for_each(drop);
+        input.next_due(due, due).unwrap().for_each(drop);
         assert_eq!(input.pressed_action_mask(), action.bit());
 
         report_age_test_key(&mut input, KeyCode::ArrowRight, false, due, due);
@@ -1155,7 +1168,7 @@ mod tests {
         report_age_test_key(&mut input, KeyCode::ArrowLeft, false, release, release);
         input.begin_input_snapshot();
         let cleanup = start + Duration::from_millis(51);
-        assert!(input.next_due(cleanup).is_none());
+        assert!(input.next_due(cleanup, cleanup).is_none());
         assert_eq!(input.input_age_by_action(cleanup)[VirtualAction::p1_left.ix()], 0.021);
 
         input.map_pad(&PadEvent::Dir {
@@ -1180,13 +1193,16 @@ mod tests {
             let release = start + Duration::from_millis(30);
             report_age_test_key(&mut input, KeyCode::ArrowLeft, false, release, release);
             input.begin_input_snapshot();
-            assert!(input.next_due(start + Duration::from_millis(40)).is_none());
+            let before_cleanup = start + Duration::from_millis(40);
+            assert!(input.next_due(before_cleanup, before_cleanup).is_none());
 
-            assert!(input.next_due_between_snapshots(start + Duration::from_millis(51)).is_none());
-            assert!(input.next_due_between_snapshots(start + Duration::from_millis(52)).is_none());
+            let cleanup = start + Duration::from_millis(51);
+            assert!(input.next_due_between_snapshots(cleanup, cleanup).is_none());
+            let after_cleanup = start + Duration::from_millis(52);
+            assert!(input.next_due_between_snapshots(after_cleanup, after_cleanup).is_none());
             input.begin_input_snapshot();
             let next_frame = start + Duration::from_millis(60);
-            assert!(input.next_due(next_frame).is_none());
+            assert!(input.next_due(next_frame, next_frame).is_none());
             assert_eq!(input.input_age_by_action(next_frame)[VirtualAction::p1_left.ix()], 0.03);
 
             if clear_with_raw_input {
@@ -1209,7 +1225,7 @@ mod tests {
         report_age_test_key(&mut input, KeyCode::ArrowLeft, false, release, release);
         let now = release + Duration::from_millis(20);
         input.begin_input_snapshot();
-        assert!(input.next_due(now).is_none());
+        assert!(input.next_due(now, now).is_none());
         assert_eq!(input.input_age_by_action(now)[VirtualAction::p1_left.ix()], 0.02);
         input.begin_input_snapshot();
         assert_eq!(input.input_age_by_action(now)[VirtualAction::p1_left.ix()], 0.0);
@@ -1235,7 +1251,7 @@ mod tests {
         report_age_test_key(&mut input, KeyCode::ArrowLeft, false, release, release);
         let boundary = start + Duration::from_millis(50);
         input.begin_input_snapshot();
-        assert!(input.next_due(boundary).is_none());
+        assert!(input.next_due(boundary, boundary).is_none());
         assert_eq!(input.input_age_by_action(boundary)[VirtualAction::p1_left.ix()], 0.02);
         input.begin_input_snapshot();
         assert_eq!(input.input_age_by_action(boundary + Duration::from_millis(1))[VirtualAction::p1_left.ix()], 0.021);
@@ -1254,17 +1270,18 @@ mod tests {
         report_age_test_key(&mut input, KeyCode::ArrowLeft, false, release, release);
         input.set_debounce_seconds(0.0);
         input.begin_input_snapshot();
-        // The existing due schedule is only revisited at its old deadline.
-        let flush = start + Duration::from_millis(20);
-        let events: Vec<_> = input.next_due(flush).unwrap().collect();
+        // Disabling debounce makes the release due immediately, before its old
+        // 20 ms deadline, while preserving the native snapshot lifetime.
+        let flush = start + Duration::from_millis(10);
+        let events: Vec<_> = input.next_due(flush, flush).unwrap().collect();
         assert_eq!(events.iter().map(|event| event.action).collect::<Vec<_>>(), [
             VirtualAction::p1_left,
             VirtualAction::p1_menu_left,
         ]);
         assert!(events.iter().all(|event| !event.pressed && event.timestamp == release));
-        assert_eq!(input.input_age_by_action(flush)[VirtualAction::p1_left.ix()], 0.019);
+        assert_eq!(input.input_age_by_action(flush)[VirtualAction::p1_left.ix()], 0.009);
         input.begin_input_snapshot();
-        assert_eq!(input.input_age_by_action(flush + Duration::from_millis(1))[VirtualAction::p1_left.ix()], 0.02);
+        assert_eq!(input.input_age_by_action(flush + Duration::from_millis(1))[VirtualAction::p1_left.ix()], 0.01);
         input.begin_input_snapshot();
         assert_eq!(input.input_age_by_action(flush + Duration::from_millis(2))[VirtualAction::p1_left.ix()], 0.0);
     }

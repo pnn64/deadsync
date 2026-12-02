@@ -13,6 +13,23 @@ pub struct LaneInputUpdate {
     pub slot_table_full: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GameplayInputDrain {
+    /// Deterministic callers deliver input directly, without a live queue.
+    #[default]
+    Direct,
+    /// Live input is tracked, but no usable drain boundary is available.
+    Pending,
+    /// The raw host time through which the shell has drained live input.
+    Drained(u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GameplayInputDrainTiming {
+    lag_music_ns: SongTimeNs,
+    seconds_per_second: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct GameplayInputState {
     pub prev_inputs: [bool; MAX_COLS],
@@ -23,6 +40,9 @@ pub struct GameplayInputState {
     pub input_age_seconds: [f32; MAX_COLS],
     /// Current InputFilter down state, including input held before Player load.
     pub physical_pressed_lane_mask: Option<LaneMask>,
+    drain: GameplayInputDrain,
+    /// Transport lag and rate from the same song-clock snapshot.
+    drain_timing: Option<GameplayInputDrainTiming>,
     replay_input_ages: ReplayInputAgeState,
     active_slots: ActiveInputSlots,
     lane_counts: [u16; MAX_COLS],
@@ -38,6 +58,8 @@ impl Default for GameplayInputState {
             held_miss_press_changes: 0,
             input_age_seconds: [0.0; MAX_COLS],
             physical_pressed_lane_mask: None,
+            drain: GameplayInputDrain::Direct,
+            drain_timing: None,
             replay_input_ages: ReplayInputAgeState::default(),
             active_slots: ActiveInputSlots::default(),
             lane_counts: [0; MAX_COLS],
@@ -149,6 +171,10 @@ impl GameplayInputState {
         self.held_miss_press_changes = 0;
         self.input_age_seconds.fill(0.0);
         self.physical_pressed_lane_mask = None;
+        if self.drain != GameplayInputDrain::Direct {
+            self.drain = GameplayInputDrain::Pending;
+        }
+        self.drain_timing = None;
         self.replay_input_ages.clear();
         self.active_slots.clear();
         self.lane_counts.fill(0);

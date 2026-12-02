@@ -1,4 +1,5 @@
 use crate::UserEvent;
+use crate::input_delivery::PendingInputs;
 #[cfg(windows)]
 use deadlib_platform::input::WindowsPadBackend;
 use deadsync_input::devices::GamepadBackend;
@@ -30,19 +31,25 @@ fn native_input_host() -> deadlib_input_native::BackendHost {
 }
 
 /// Launch input workers and connect their events to the application loop.
-pub fn launch_input_backends(proxy: EventLoopProxy<UserEvent>, config: InputBackendConfig) {
+pub fn launch_input_backends(
+    proxy: EventLoopProxy<UserEvent>,
+    pending: PendingInputs,
+    config: InputBackendConfig,
+) {
     #[cfg(windows)]
     {
         let windows_pad_backend = config.windows_pad_backend;
         let proxy_pad = proxy.clone();
+        let pending_pad = pending.clone();
         let proxy_sys = proxy.clone();
         let proxy_key = proxy.clone();
+        let pending_key = pending.clone();
         let input_host = native_input_host();
         std::thread::spawn(move || {
             deadlib_input_native::run_windows_backend(
                 windows_pad_backend,
                 move |event| {
-                    let _ = proxy_pad.send_event(UserEvent::Pad(event));
+                    let _ = proxy_pad.send_event(UserEvent::Pad(event, pending_pad.track()));
                 },
                 move |event| {
                     let _ = proxy_sys.send_event(UserEvent::GamepadSystem(
@@ -50,7 +57,7 @@ pub fn launch_input_backends(proxy: EventLoopProxy<UserEvent>, config: InputBack
                     ));
                 },
                 move |event| {
-                    let _ = proxy_key.send_event(UserEvent::Key(event));
+                    let _ = proxy_key.send_event(UserEvent::Key(event, pending_key.track()));
                 },
                 input_host,
             );
@@ -59,13 +66,15 @@ pub fn launch_input_backends(proxy: EventLoopProxy<UserEvent>, config: InputBack
     #[cfg(target_os = "linux")]
     {
         let proxy_pad = proxy.clone();
+        let pending_pad = pending.clone();
         let proxy_sys = proxy.clone();
         let proxy_key = proxy.clone();
+        let pending_key = pending.clone();
         let input_host = native_input_host();
         std::thread::spawn(move || {
             deadlib_input_native::run_linux_backend(
                 move |event| {
-                    let _ = proxy_pad.send_event(UserEvent::Pad(event));
+                    let _ = proxy_pad.send_event(UserEvent::Pad(event, pending_pad.track()));
                 },
                 move |event| {
                     let _ = proxy_sys.send_event(UserEvent::GamepadSystem(
@@ -73,7 +82,7 @@ pub fn launch_input_backends(proxy: EventLoopProxy<UserEvent>, config: InputBack
                     ));
                 },
                 move |event| {
-                    let _ = proxy_key.send_event(UserEvent::Key(event));
+                    let _ = proxy_key.send_event(UserEvent::Key(event, pending_key.track()));
                 },
                 input_host,
             );
@@ -82,13 +91,15 @@ pub fn launch_input_backends(proxy: EventLoopProxy<UserEvent>, config: InputBack
     #[cfg(target_os = "freebsd")]
     {
         let proxy_pad = proxy.clone();
+        let pending_pad = pending.clone();
         let proxy_sys = proxy.clone();
         let proxy_key = proxy.clone();
+        let pending_key = pending.clone();
         let input_host = native_input_host();
         std::thread::spawn(move || {
             deadlib_input_native::run_freebsd_backend(
                 move |event| {
-                    let _ = proxy_pad.send_event(UserEvent::Pad(event));
+                    let _ = proxy_pad.send_event(UserEvent::Pad(event, pending_pad.track()));
                 },
                 move |event| {
                     let _ = proxy_sys.send_event(UserEvent::GamepadSystem(
@@ -96,7 +107,7 @@ pub fn launch_input_backends(proxy: EventLoopProxy<UserEvent>, config: InputBack
                     ));
                 },
                 move |event| {
-                    let _ = proxy_key.send_event(UserEvent::Key(event));
+                    let _ = proxy_key.send_event(UserEvent::Key(event, pending_key.track()));
                 },
                 input_host,
             );
@@ -105,13 +116,15 @@ pub fn launch_input_backends(proxy: EventLoopProxy<UserEvent>, config: InputBack
     #[cfg(target_os = "macos")]
     {
         let proxy_pad = proxy.clone();
+        let pending_pad = pending.clone();
         let proxy_sys = proxy.clone();
         let proxy_key = proxy.clone();
+        let pending_key = pending.clone();
         let input_host = native_input_host();
         std::thread::spawn(move || {
             deadlib_input_native::run_macos_backend(
                 move |event| {
-                    let _ = proxy_pad.send_event(UserEvent::Pad(event));
+                    let _ = proxy_pad.send_event(UserEvent::Pad(event, pending_pad.track()));
                 },
                 move |event| {
                     let _ = proxy_sys.send_event(UserEvent::GamepadSystem(
@@ -119,7 +132,7 @@ pub fn launch_input_backends(proxy: EventLoopProxy<UserEvent>, config: InputBack
                     ));
                 },
                 move |event| {
-                    let _ = proxy_key.send_event(UserEvent::Key(event));
+                    let _ = proxy_key.send_event(UserEvent::Key(event, pending_key.track()));
                 },
                 input_host,
             );
@@ -130,11 +143,12 @@ pub fn launch_input_backends(proxy: EventLoopProxy<UserEvent>, config: InputBack
         deadsync_reflex::trigger_label(id, code).or_else(|| deadsync_smx::trigger_label(id, code))
     });
     let reflex_pad = proxy.clone();
+    let pending_reflex = pending.clone();
     let reflex_sys = proxy.clone();
     deadsync_reflex::start(
         &config.data_dir,
         move |event| {
-            let _ = reflex_pad.send_event(UserEvent::Pad(event));
+            let _ = reflex_pad.send_event(UserEvent::Pad(event, pending_reflex.track()));
         },
         move |event| {
             let _ = reflex_sys.send_event(UserEvent::GamepadSystem(
@@ -150,8 +164,9 @@ pub fn launch_input_backends(proxy: EventLoopProxy<UserEvent>, config: InputBack
         })
     {
         let proxy_pad = proxy.clone();
+        let pending_pad = pending.clone();
         deadsync_smx::add_input_listener(Box::new(move |event| {
-            let _ = proxy_pad.send_event(UserEvent::Pad(event));
+            let _ = proxy_pad.send_event(UserEvent::Pad(event, pending_pad.track()));
         }));
         deadsync_smx::add_sys_listener(Box::new(move |event| {
             let _ = proxy.send_event(UserEvent::GamepadSystem(

@@ -63,6 +63,22 @@ where
         }
         let music_time_sec = song_time_ns_to_seconds(music_time_ns);
         self.clock.song_position.current_music_time_ns = music_time_ns;
+        self.control.input_state.drain_timing = match self.control.input_state.drain {
+            GameplayInputDrain::Drained(host)
+                if song_clock.valid_at_host_nanos != 0
+                    && !song_time_ns_invalid(song_clock.song_time_ns) =>
+            {
+                let lag = song_clock.valid_at_host_nanos.saturating_sub(host);
+                Some(GameplayInputDrainTiming {
+                    lag_music_ns: clamp_song_time_ns(scaled_song_delta_ns(
+                        i128::from(lag),
+                        song_clock.seconds_per_second,
+                    )),
+                    seconds_per_second: song_clock.seconds_per_second,
+                })
+            }
+            _ => None,
+        };
 
         let frame_host_nanos = if song_clock.valid_at_host_nanos != 0 {
             song_clock.valid_at_host_nanos
@@ -123,7 +139,10 @@ where
         if start_time.elapsed().as_secs_f32() < hold_to_exit_seconds(key) {
             return false;
         }
-        if key == HoldToExitKey::Start && music_time_ns >= self.notes_end_time_ns() {
+        if key == HoldToExitKey::Start
+            && self.settled_music_time_ns(music_time_ns)
+                .is_some_and(|settled| settled >= self.notes_end_time_ns())
+        {
             self.progress.stage.song_completed_naturally = true;
             self.finalize_completed_mines();
         }
@@ -160,7 +179,9 @@ where
         let all_failed = player_count > 0 && self.players_runtime.players[..player_count].iter()
             .all(|player| player.stage_failed || player.fail_time.is_some());
         let end = self.music_end_time_ns().saturating_add(if all_failed { 1_000_000_000 } else { 0 });
-        if self.clock.song_position.current_music_time_ns >= end {
+        if self.settled_music_time_ns(self.clock.song_position.current_music_time_ns)
+            .is_some_and(|settled| settled >= end)
+        {
             if !self.settle_completion_rows() && trace_enabled {
                 log::trace!("Music end time reached with pending score rows; completing gameplay.");
             }

@@ -13,7 +13,7 @@ use deadsync_core::song_time::{
 use deadsync_core::timing::{ROWS_PER_BEAT, beat_to_note_row, note_row_to_beat};
 use deadsync_input::{
     INPUT_SLOT_INVALID, InputEdge as GameplayInputEdge, InputEvent, VirtualAction,
-    lane_from_action, lane_from_column,
+    clamp_input_debounce_seconds, lane_from_action, lane_from_column,
 };
 use deadsync_rules::combo::{self, ComboState, ComboUpdate};
 use deadsync_rules::judgment::{self, JudgeGrade, Judgment, TimingWindow};

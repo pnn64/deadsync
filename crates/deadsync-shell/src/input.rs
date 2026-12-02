@@ -1,4 +1,5 @@
 use crate::TransitionState;
+use crate::input_delivery::InputDeliveryGuard;
 use deadlib_platform::input::{PadEvent, RawKeyboardEvent};
 use deadsync_gameplay::{
     GameplayOffsetAdjustKey, GameplayRawKeyInput, GameplayRawModifierKey, RawKeyAction,
@@ -14,8 +15,8 @@ use winit::keyboard::KeyCode;
 /// Events forwarded from platform input backends into the application loop.
 #[derive(Debug, Clone)]
 pub enum UserEvent {
-    Pad(PadEvent),
-    Key(RawKeyboardEvent),
+    Pad(PadEvent, InputDeliveryGuard),
+    Key(RawKeyboardEvent, InputDeliveryGuard),
     GamepadSystem(GamepadSystemEvent),
 }
 
