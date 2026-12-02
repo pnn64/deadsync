@@ -1,7 +1,6 @@
 //! Production SOLA kernels, scalar oracle, and full-stream PCM fingerprints.
 use super::*;
 
-
 fn noise(len: usize, mut seed: u32) -> Vec<i16> {
     (0..len)
         .map(|_| {
@@ -110,6 +109,88 @@ fn correlation_preserves_winners_at_the_exact_float_limit() {
 }
 
 #[test]
+fn flat_correlation_preserves_exact_winners_and_float_boundary() {
+    for len in [31, 32, 360, 720, 1440] {
+        for sample in [i16::MIN, -17, 0, 123, i16::MAX] {
+            let pattern = vec![sample; len];
+            for seed in 0..8 {
+                let mut buffer = noise(len + 97, seed);
+                if seed % 2 == 0 {
+                    buffer[97..].fill(sample);
+                }
+                assert_eq!(
+                    find_closest_match(&buffer, &pattern),
+                    reference(&buffer, &pattern),
+                    "len={len} sample={sample} seed={seed}"
+                );
+            }
+        }
+    }
+    // At 512 the float score can hide extra quanta; the rolling sum must
+    // never start with this rounded score as if it were the true PCM sum.
+    let pattern = vec![i16::MIN; 360];
+    for extra in [255, 256, 257, 258, 259] {
+        let mut buffer = vec![i16::MIN; 457];
+        buffer[..256].fill(i16::MAX);
+        buffer[256] = i16::MIN + extra;
+        buffer[360] = i16::MAX;
+        assert_eq!(
+            find_closest_match(&buffer, &pattern),
+            reference(&buffer, &pattern)
+        );
+    }
+}
+
+#[test]
+fn correlation_enters_exact_range_after_first_offset() {
+    for seed in 0..16 {
+        let pattern: Vec<_> = noise(720, seed)
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let amplitude = 20_000 + (value.unsigned_abs() / 4) as i16;
+                if i % 2 == 0 { amplitude } else { -amplitude }
+            })
+            .collect();
+        let mut buffer = noise(1440, seed + 100);
+        for (dst, &src) in buffer[1..721].iter_mut().zip(&pattern) {
+            *dst = src / 2;
+        }
+        assert!(correlation_score(&buffer[..720], &pattern, f32::INFINITY) > 512.0);
+        assert!(correlation_score(&buffer[1..721], &pattern, f32::INFINITY) < 512.0);
+        assert_eq!(
+            find_closest_match(&buffer, &pattern),
+            reference(&buffer, &pattern)
+        );
+    }
+}
+
+#[test]
+fn tight_correlation_bound_keeps_ties_and_later_exact_matches() {
+    for len in [1, 7, 32, 360, 720] {
+        for seed in 0..8 {
+            let pattern = noise(len, seed);
+            let mut buffer = noise(3 * len + 30, seed + 200);
+            let first = 7;
+            let last = buffer.len() - len;
+            buffer[first..first + len].copy_from_slice(&pattern);
+            buffer[first] ^= 1;
+            buffer[last..].copy_from_slice(&pattern);
+            buffer[last] ^= 1;
+            assert_eq!(
+                find_closest_match(&buffer, &pattern),
+                reference(&buffer, &pattern)
+            );
+            buffer[last] ^= 1;
+            assert_eq!(
+                find_closest_match(&buffer, &pattern),
+                reference(&buffer, &pattern)
+            );
+        }
+    }
+}
+
+#[test]
 fn retiring_and_refilling_preserves_live_pcm_with_packet_size_changes() {
     for channels in [1, 2, 6, 16] {
         let mut stretch = SolaStretcher::new(channels, 48_000);
@@ -200,7 +281,6 @@ fn grouped_pcm_scores_preserve_rounding_and_rejection() {
         }
     }
 }
-
 
 #[test]
 fn deinterleaving_preserves_every_i16_value_and_channel() {
