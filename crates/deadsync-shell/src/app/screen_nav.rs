@@ -5,7 +5,8 @@ use crate::interaction::ProcessExitRequest;
 use crate::navigation::{
     FadeCompletionEffect, NavigationTransitionStart, ProcessExitNavigationEffect,
     apply_actor_entry_transition, apply_actor_fade_out_transition, apply_global_entry_transition,
-    apply_global_fade_out_transition, course_plan_required, fade_completion_plan,
+    apply_global_fade_out_transition, course_plan_required, current_screen_file_name,
+    fade_completion_plan,
     navigation_transition_effect_plan, practice_music_rate_on_screen_change, process_exit_navigation_plan,
     screen_change_plan, stage_entry_duration, stage_exit_duration, write_current_screen_file,
 };
@@ -264,7 +265,7 @@ impl App {
         self.state.screens.current_screen = target;
         self.sync_gameplay_input_capture();
         write_current_screen_file(
-            target.current_screen_file_name(),
+            current_screen_file_name(target, profile::get_session_play_style().player_count()),
             &self.dirs.current_screen_path(),
         );
         if plan.clear_text_layout_cache {
