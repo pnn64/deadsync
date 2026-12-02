@@ -13,7 +13,7 @@ use windows::{
             IFileOpenDialog, SIGDN_FILESYSPATH,
         },
     },
-    core::{HRESULT, PCWSTR},
+    core::PCWSTR,
 };
 
 struct Apartment;
@@ -49,7 +49,7 @@ pub(super) fn pick_folder(title: &str) -> Result<Option<PathBuf>, DialogError> {
             .SetTitle(PCWSTR(title.as_ptr()))
             .map_err(DialogError::new)?;
         if let Err(error) = dialog.Show(None) {
-            return if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+            return if error.code() == ERROR_CANCELLED.to_hresult() {
                 Ok(None)
             } else {
                 Err(DialogError::new(error))
