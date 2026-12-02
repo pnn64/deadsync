@@ -658,9 +658,9 @@ fn decode_music_segments(
 
         let start_frame_f = (cut.start_sec * f64::from(in_hz)).max(0.0);
         let start_floor = start_frame_f.floor() as u64;
-        // Lewton can fail on seeks that land inside the first few OGG pages.
-        // Decoding and dropping <1s from the start is cheap and avoids those
-        // false preview failures.
+        // Keep short Vorbis cuts on the sequential path from the stream start.
+        // This preserves the initial overlap history while bounding the extra
+        // preview decoding to less than one second.
         let bypass_seek = is_ogg_stream && start_floor < u64::from(in_hz);
         let mut seek_ok = false;
         let mut seek_start_frame = 0u64;
