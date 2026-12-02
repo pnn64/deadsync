@@ -67,6 +67,17 @@ boundary. For example, JACK pairs its microsecond clock with host time, and WGI
 input retains its reading-clock conversion. A common representation does not
 make those physical clocks identical.
 
+WGI's mapped gamepads and raw controllers share one reading-clock mapper. It
+learns the minimum host-time-minus-reading-time difference from fresh readings,
+so occasional delayed polls do not pull subsequent input timestamps toward the
+poll time. Repeated readings do not update calibration, and zero is a valid
+offset. Changing timestamp units requires three consecutive supporting readings;
+eight consecutive fresh readings more than 4 ms beyond the current offset trigger
+upward recalibration. Missing timestamps break those evidence sequences while retaining
+the established calibration. The estimate still includes the smallest observed
+delivery delay; it cannot establish that fixed driver latency is zero. Existing
+future/stale checks retain their poll-time fallback.
+
 Vulkan calibration selects QPC on Windows and `CLOCK_MONOTONIC` on
 Linux/FreeBSD. macOS has no selected calibration domain: MoltenVK's advertised
 `CLOCK_MONOTONIC_RAW` uses continuous time, whereas the application's host
