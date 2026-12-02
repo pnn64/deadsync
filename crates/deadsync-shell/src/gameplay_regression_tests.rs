@@ -858,7 +858,7 @@ pub(crate) mod tests {
                     has_music_mapping: true, valid_at_host_nanos: 1_000_000,
                     ..Default::default()
                 }, ..Default::default()
-            }, || 1_000_000, &mut Vec::new());
+            }, 0.001, || 1_000_000, &mut Vec::new());
             let output = state.stage.take_output();
             assert!(output.errors.is_empty(), "fixture Lua frame failed: {:?}", output.errors);
         }
@@ -1578,7 +1578,7 @@ return Def.ActorFrame { Name = 'Foreground',
                     music_nanos: 0, has_music_mapping: true,
                     valid_at_host_nanos: 1_000_000, ..Default::default()
                 }, ..Default::default()
-            }, || 1_000_000, &mut Vec::new());
+            }, 0.001, || 1_000_000, &mut Vec::new());
             let activation = state.stage.take_output();
             assert!(activation.errors.is_empty(), "{:?}", activation.errors);
             assert_eq!(activation.broadcasts.iter().filter(|event| event.1 == "LiveEntry").count(), 1,
@@ -1604,7 +1604,7 @@ return Def.ActorFrame { Name = 'Foreground',
                     }, ..Default::default()
                 };
                 let mut effects = Vec::new();
-                screen_gameplay::update(&mut state, 0.1, snapshot, || 1_000_000, &mut effects);
+                screen_gameplay::update(&mut state, 0.1, snapshot, 0.001, || 1_000_000, &mut effects);
                 let output = state.stage.take_output();
                 assert!(output.errors.is_empty(), "{:?}", output.errors);
                 assert_eq!(output.broadcasts.iter().filter(|event| event.1 == "LiveFrame").count(), 1);
@@ -1741,7 +1741,7 @@ end
                                         has_music_mapping: true, valid_at_host_nanos: host_nanos,
                                         ..Default::default()
                                     }, ..Default::default()
-                                }, || host_nanos, &mut Vec::new());
+                                }, host_nanos as f64 / 1e9, || host_nanos, &mut Vec::new());
                             let output = state.stage.take_output();
                             assert!(output.errors.is_empty(), "tick {tick}: {:?}", output.errors);
                             if ![30, 300, 540].contains(&tick) { continue; }
@@ -1967,6 +1967,7 @@ end
                             },
                             ..Default::default()
                         },
+                        0.001,
                         || 1_000_000,
                         &mut effects,
                         |_| input_phases += 1,
@@ -5281,6 +5282,7 @@ return Def.ActorFrame{
                 },
                 ..Default::default()
             },
+            0.001,
             || 1_000_000,
             crate::navigation::song_lua_presentation_screen,
             |_| {},
@@ -5525,7 +5527,7 @@ return Def.ActorFrame{
                                 };
                                 screen_gameplay::handle_input(state, &event, &mut effects);
                             }
-                            screen_gameplay::update(state, dt, audio, || host_ns, &mut effects);
+                            screen_gameplay::update(state, dt, audio, host_ns as f64 / 1e9, || host_ns, &mut effects);
                             completion[theme] = effects.iter().any(|effect| {
                                 matches!(
                                     effect,
@@ -9073,7 +9075,7 @@ return Def.ActorFrame{}
                             ..Default::default()
                         },
                         ..Default::default()
-                    }, || host, &mut Vec::new());
+                    }, host as f64 / 1e9, || host, &mut Vec::new());
                     let output = state.stage.take_output();
                     assert!(output.errors.is_empty(), "Lua frame failed: {:?}", output.errors);
                 };
@@ -9365,6 +9367,7 @@ return Def.ActorFrame{}
                                     },
                                     ..Default::default()
                                 },
+                                host as f64 / 1e9,
                                 || host,
                                 &mut Vec::new(),
                             );
@@ -10322,7 +10325,7 @@ return Def.ActorFrame{}
                             ..Default::default()
                         },
                         ..Default::default()
-                    }, || host, &mut Vec::new());
+                    }, host as f64 / 1e9, || host, &mut Vec::new());
                     // Pin presentation after the normal update. Resetting it
                     // before update makes the display smoother add this frame's
                     // delta twice. This setter leaves attack approach history
@@ -10609,7 +10612,7 @@ return Def.ActorFrame{}
                                 ..Default::default()
                             },
                             ..Default::default()
-                        }, || host, &mut Vec::new());
+                        }, host as f64 / 1e9, || host, &mut Vec::new());
                         state.set_current_music_time_ns(music);
                         let output = state.stage.take_output();
                         assert!(output.errors.is_empty(), "production Baked Lua at {at}s: {:?}", output.errors);

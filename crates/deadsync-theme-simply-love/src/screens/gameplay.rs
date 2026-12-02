@@ -1882,9 +1882,9 @@ pub(crate) fn song_lua_transition_screen(
 /// Runtime audio commands remain queued until the shell executes them.
 pub fn update(
     state: &mut State, delta_time: f32, audio_snapshot: GameplayAudioSnapshot,
-    fallback_host_nanos: impl FnOnce() -> u64, effects: &mut Vec<ThemeEffect>,
+    uptime_seconds: f64, fallback_host_nanos: impl FnOnce() -> u64, effects: &mut Vec<ThemeEffect>,
 ) {
-    update_with_input(state, delta_time, audio_snapshot, fallback_host_nanos, effects, |_| {});
+    update_with_input(state, delta_time, audio_snapshot, uptime_seconds, fallback_host_nanos, effects, |_| {});
 }
 
 /// Deliver frame-owned input after Update and before authored Draw, matching
@@ -1893,6 +1893,7 @@ pub fn update_with_input(
     state: &mut State,
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
+    uptime_seconds: f64,
     fallback_host_nanos: impl FnOnce() -> u64,
     effects: &mut Vec<ThemeEffect>,
     after_update_input: impl FnOnce(&mut State),
@@ -1901,6 +1902,7 @@ pub fn update_with_input(
         &mut GameplayEffects(state),
         delta_time,
         audio_snapshot,
+        uptime_seconds,
         fallback_host_nanos,
         effects,
         |host| after_update_input(host.0),

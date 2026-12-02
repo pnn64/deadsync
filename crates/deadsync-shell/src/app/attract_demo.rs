@@ -93,6 +93,7 @@ impl App {
             stage.stage.update(
                 delta_time,
                 audio,
+                deadlib_platform::uptime::since_start(std::time::Instant::now()).as_secs_f64(),
                 deadlib_platform::host_time::now_nanos,
                 crate::navigation::song_lua_presentation_screen,
                 |effect| {

@@ -754,6 +754,7 @@ fn complete_stage(app: &mut App, event_loop: &ActiveEventLoop) {
                 },
                 ..Default::default()
             },
+            host as f64 / 1e9,
             || host,
             crate::navigation::song_lua_presentation_screen,
             |effect| {
