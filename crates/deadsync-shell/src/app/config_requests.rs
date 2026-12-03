@@ -268,6 +268,7 @@ pub(super) fn execute_machine(request: MachineConfigRequest) {
             config::runtime_update::update_machine_show_eval_summary(enabled);
         }
         Request::EasterEggs(enabled) => config::runtime_update::update_machine_easter_eggs(enabled),
+        Request::ChristmasMode(enabled) => config::runtime_update::update_christmas_mode(enabled),
         Request::NiceSound(enabled) => config::runtime_update::update_machine_nice_sound(enabled),
         Request::ShowNameEntry(enabled) => {
             config::runtime_update::update_machine_show_name_entry(enabled)

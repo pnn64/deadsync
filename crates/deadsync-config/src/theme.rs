@@ -1,6 +1,6 @@
 use crate::bools::{parse_bool_str, parse_loose_bool_str};
 use crate::defaults::{
-    DEFAULT_ALLOW_SWITCH_PROFILE_IN_MENU, DEFAULT_KEYBOARD_FEATURES,
+    DEFAULT_ALLOW_SWITCH_PROFILE_IN_MENU, DEFAULT_CHRISTMAS_MODE, DEFAULT_KEYBOARD_FEATURES,
     DEFAULT_MACHINE_ALLOW_PER_PLAYER_GLOBAL_OFFSETS, DEFAULT_MACHINE_EASTER_EGGS,
     DEFAULT_MACHINE_ENABLE_HEART_RATE_MONITORS, DEFAULT_MACHINE_ENABLE_REPLAYS,
     DEFAULT_MACHINE_NICE_SOUND, DEFAULT_MACHINE_PACK_INI_OFFSETS,
@@ -8,8 +8,8 @@ use crate::defaults::{
     DEFAULT_MACHINE_SHOW_NAME_ENTRY, DEFAULT_MACHINE_SHOW_SELECT_COLOR,
     DEFAULT_MACHINE_SHOW_SELECT_PLAY_MODE, DEFAULT_MACHINE_SHOW_SELECT_PROFILE,
     DEFAULT_MACHINE_SHOW_SELECT_STYLE, DEFAULT_SHOW_BPM_DECIMAL,
-    DEFAULT_SHOW_SELECT_MUSIC_GAMEPLAY_TIMER, DEFAULT_SHOW_VIDEO_BACKGROUNDS,
-    DEFAULT_THEME_COLOR, DEFAULT_ZMOD_RATING_BOX_TEXT,
+    DEFAULT_SHOW_SELECT_MUSIC_GAMEPLAY_TIMER, DEFAULT_SHOW_VIDEO_BACKGROUNDS, DEFAULT_THEME_COLOR,
+    DEFAULT_ZMOD_RATING_BOX_TEXT,
 };
 use crate::ini::SimpleIni;
 use crate::writer::{push_bool, push_line};
@@ -1763,6 +1763,7 @@ pub fn load_theme_presentation_options(
 pub struct MachineFlowOptions {
     pub machine_show_eval_summary: bool,
     pub machine_easter_eggs: bool,
+    pub christmas_mode: bool,
     pub machine_nice_sound: bool,
     pub machine_show_name_entry: bool,
     pub machine_show_gameover: bool,
@@ -1788,6 +1789,7 @@ impl Default for MachineFlowOptions {
         Self {
             machine_show_eval_summary: DEFAULT_MACHINE_SHOW_EVAL_SUMMARY,
             machine_easter_eggs: DEFAULT_MACHINE_EASTER_EGGS,
+            christmas_mode: DEFAULT_CHRISTMAS_MODE,
             machine_nice_sound: DEFAULT_MACHINE_NICE_SOUND,
             machine_show_name_entry: DEFAULT_MACHINE_SHOW_NAME_ENTRY,
             machine_show_gameover: DEFAULT_MACHINE_SHOW_GAMEOVER,
@@ -1829,6 +1831,10 @@ pub fn load_machine_flow_options(
             .get("Theme", "MachineEasterEggs")
             .and_then(parse_loose_bool_str)
             .unwrap_or(default.machine_easter_eggs),
+        christmas_mode: conf
+            .get("Theme", "ChristmasMode")
+            .and_then(parse_loose_bool_str)
+            .unwrap_or(default.christmas_mode),
         machine_nice_sound: conf
             .get("Theme", "MachineNiceSound")
             .and_then(parse_loose_bool_str)
@@ -1995,6 +2001,7 @@ pub fn push_theme_option_lines(
         machine.machine_show_eval_summary,
     );
     push_bool(content, "MachineEasterEggs", machine.machine_easter_eggs);
+    push_bool(content, "ChristmasMode", machine.christmas_mode);
     push_bool(content, "MachineNiceSound", machine.machine_nice_sound);
     push_bool(
         content,
@@ -2209,6 +2216,7 @@ mod tests {
         MachineFlowOptions {
             machine_show_eval_summary: true,
             machine_easter_eggs: true,
+            christmas_mode: true,
             machine_nice_sound: false,
             machine_show_name_entry: true,
             machine_show_gameover: true,
@@ -2259,6 +2267,7 @@ StepStats=Hide\n\
 EnforceNoCmod=0\n\
 MachineShowEvalSummary=1\n\
 MachineEasterEggs=1\n\
+ChristmasMode=1\n\
 MachineNiceSound=0\n\
 MachineShowGameOver=1\n\
 MachineShowNameEntry=1\n\
@@ -2962,6 +2971,7 @@ MachineEvaluationStyle=Default\n\
             [Theme]
             MachineShowEvalSummary=false
             MachineEasterEggs=0
+            ChristmasMode=0
             MachineNiceSound=0
             MachineShowNameEntry=0
             MachineShowGameOver=0
@@ -2987,6 +2997,7 @@ MachineEvaluationStyle=Default\n\
 
         assert!(!loaded.machine_show_eval_summary);
         assert!(!loaded.machine_easter_eggs);
+        assert!(!loaded.christmas_mode);
         assert!(!loaded.machine_nice_sound);
         assert!(!loaded.machine_show_name_entry);
         assert!(!loaded.machine_show_gameover);
@@ -3025,6 +3036,7 @@ MachineEvaluationStyle=Default\n\
             [Theme]
             MachineShowEvalSummary=bad
             MachineEasterEggs=bad
+            ChristmasMode=bad
             MachineNiceSound=bad
             MachineShowNameEntry=bad
             MachineShowGameOver=bad
@@ -3053,6 +3065,7 @@ MachineEvaluationStyle=Default\n\
             default.machine_show_eval_summary
         );
         assert_eq!(loaded.machine_easter_eggs, default.machine_easter_eggs);
+        assert_eq!(loaded.christmas_mode, default.christmas_mode);
         assert_eq!(loaded.machine_nice_sound, default.machine_nice_sound);
         assert_eq!(
             loaded.machine_show_name_entry,

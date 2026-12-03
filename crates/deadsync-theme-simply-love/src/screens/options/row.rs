@@ -118,6 +118,7 @@ pub enum SubRowId {
     EvaluationStyle,
     EvalSummary,
     EasterEggs,
+    ChristmasMode,
     NiceSound,
     NameEntry,
     GameoverScreen,

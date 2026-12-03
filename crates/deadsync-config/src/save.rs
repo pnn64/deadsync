@@ -584,6 +584,7 @@ const fn machine_flow_options(cfg: &Config) -> MachineFlowOptions {
     MachineFlowOptions {
         machine_show_eval_summary: cfg.machine_show_eval_summary,
         machine_easter_eggs: cfg.machine_easter_eggs,
+        christmas_mode: cfg.christmas_mode,
         machine_nice_sound: cfg.machine_nice_sound,
         machine_show_name_entry: cfg.machine_show_name_entry,
         machine_show_gameover: cfg.machine_show_gameover,
@@ -758,6 +759,59 @@ mod tests {
                 expected,
                 "{value}",
             );
+        }
+    }
+
+    #[test]
+    fn christmas_mode_defaults_on_and_round_trips_independently_of_easter_eggs() {
+        assert!(Config::default().christmas_mode);
+        let mut ini = SimpleIni::new();
+        ini.load_str(&build_default_app_config_file());
+        assert_eq!(ini.get("Theme", "ChristmasMode"), Some("1"));
+
+        for easter_eggs in [false, true] {
+            for (value, expected) in [
+                ("", true),
+                ("ChristmasMode=invalid", true),
+                ("ChristmasMode=0", false),
+                ("ChristmasMode=1", true),
+                ("ChristmasMode=Off", false),
+                ("ChristmasMode=on", true),
+            ] {
+                let mut ini = SimpleIni::new();
+                ini.load_str(&format!(
+                    "[Theme]\nMachineEasterEggs={}\n{value}\n",
+                    u8::from(easter_eggs)
+                ));
+                let mut cfg = crate::load::load_app_config(&ini, Config::default());
+                assert_eq!(cfg.christmas_mode, expected, "{value}");
+                assert_eq!(cfg.machine_easter_eggs, easter_eggs);
+                assert!(!crate::app_update::set_christmas_mode(&mut cfg, expected));
+                assert!(crate::app_update::set_christmas_mode(&mut cfg, !expected));
+                assert!(crate::app_update::set_christmas_mode(&mut cfg, expected));
+
+                let content = build_saved_app_config_file(
+                    &cfg,
+                    &Keymap::default(),
+                    "",
+                    &[],
+                    &[],
+                    "",
+                    "",
+                    "",
+                    "",
+                );
+                let mut saved = SimpleIni::new();
+                saved.load_str(&content);
+                assert_eq!(
+                    saved.get("Theme", "ChristmasMode"),
+                    Some(if expected { "1" } else { "0" }),
+                    "{value}",
+                );
+                let loaded = crate::load::load_app_config(&saved, Config::default());
+                assert_eq!(loaded.christmas_mode, expected, "{value}");
+                assert_eq!(loaded.machine_easter_eggs, easter_eggs);
+            }
         }
     }
 

@@ -581,6 +581,7 @@ pub enum MachineConfigRequest {
     EvaluationStyle(MachineEvaluationStyle),
     ShowEvaluationSummary(bool),
     EasterEggs(bool),
+    ChristmasMode(bool),
     NiceSound(bool),
     ShowNameEntry(bool),
     ShowGameover(bool),

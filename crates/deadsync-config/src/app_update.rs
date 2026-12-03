@@ -444,6 +444,10 @@ pub fn set_machine_easter_eggs(cfg: &mut Config, enabled: bool) -> bool {
     set_if_changed(&mut cfg.machine_easter_eggs, enabled)
 }
 
+pub fn set_christmas_mode(cfg: &mut Config, enabled: bool) -> bool {
+    set_if_changed(&mut cfg.christmas_mode, enabled)
+}
+
 pub fn set_machine_nice_sound(cfg: &mut Config, enabled: bool) -> bool {
     set_if_changed(&mut cfg.machine_nice_sound, enabled)
 }
