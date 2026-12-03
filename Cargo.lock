@@ -1028,6 +1028,7 @@ name = "deadlib-audio-analysis"
 version = "0.1.0"
 dependencies = [
  "deadlib-audio-decode",
+ "deadlib-audio-loudness",
  "ebur128",
 ]
 
@@ -1147,6 +1148,13 @@ name = "deadlib-audio-decode-wav"
 version = "0.1.0"
 dependencies = [
  "hound",
+]
+
+[[package]]
+name = "deadlib-audio-loudness"
+version = "0.1.0"
+dependencies = [
+ "ebur128",
 ]
 
 [[package]]

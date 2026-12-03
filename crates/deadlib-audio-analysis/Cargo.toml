@@ -6,7 +6,10 @@ license = "GPL-3.0"
 
 [dependencies]
 deadlib-audio-decode = { path = "../deadlib-audio-decode" }
-ebur128 = "0.1.11"
+deadlib-audio-loudness = { path = "../deadlib-audio-loudness" }
+
+[dev-dependencies]
+ebur128 = "=0.1.11"
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
