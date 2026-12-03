@@ -13,6 +13,7 @@ rust-version = "1.100"
 members = [
     ".",
     "crates/deadlib-audio-core",
+    "crates/deadlib-audio-resample",
     "crates/deadlib-audio-backend-alsa",
     "crates/deadlib-audio-backend-coreaudio",
     "crates/deadlib-audio-backend-freebsd-pcm",
@@ -211,6 +212,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.deadlib-audio-decode]
+opt-level = 3
+
+[profile.dev.package.deadlib-audio-resample]
 opt-level = 3
 
 [profile.dev.package.deadlib-audio-decode-flac]

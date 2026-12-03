@@ -1,6 +1,3 @@
-use rubato::{SincInterpolationParameters, SincInterpolationType, WindowFunction};
-
-pub const OUT_FRAMES_PER_CALL: usize = 256;
 pub const PLANAR_INPUT_CAP_FRAMES: usize = 4096;
 
 pub struct PlanarAccum {
@@ -121,18 +118,6 @@ fn push_planar_channel<const CHANNELS: usize>(input: &[i16], index: usize, outpu
             .iter()
             .map(|frame| f32::from(frame[index]) / 32768.0),
     );
-}
-
-#[inline(always)]
-#[must_use]
-pub const fn resampler_params() -> SincInterpolationParameters {
-    SincInterpolationParameters {
-        sinc_len: 256,
-        f_cutoff: Some(0.95),
-        interpolation: SincInterpolationType::Linear,
-        oversampling_factor: 128,
-        window: WindowFunction::BlackmanHarris2,
-    }
 }
 
 #[inline]

@@ -3,13 +3,12 @@
 use super::stretch::SolaStretcher;
 use super::{
     OUT_FRAMES_PER_CALL, PLANAR_INPUT_CAP_FRAMES, PlanarAccum, RATE_EPS,
-    RESAMPLE_MAX_RELATIVE_RATIO, compat_lead_frames, new_resampler, process_resampler,
-    trim_resampler_lead, write_resampler_output,
+    RESAMPLE_MAX_RELATIVE_RATIO, compat_lead_frames, trim_resampler_lead, write_resampler_output,
 };
-use rubato::{Adjustable, Async, ResampleError, Resampler, ResamplerConstructionError};
+use deadlib_audio_resample::{ConstructionError, ResampleError, Resampler};
 
 struct RateConverter {
-    resampler: Async<f32>,
+    resampler: Resampler,
     input: PlanarAccum,
     output: Vec<Vec<f32>>,
     ratio: f64,
@@ -18,8 +17,8 @@ struct RateConverter {
 }
 
 impl RateConverter {
-    fn new(channels: usize, ratio: f64) -> Result<Self, ResamplerConstructionError> {
-        let resampler = new_resampler(ratio, RESAMPLE_MAX_RELATIVE_RATIO, channels)?;
+    fn new(channels: usize, ratio: f64) -> Result<Self, ConstructionError> {
+        let resampler = Resampler::new(ratio, RESAMPLE_MAX_RELATIVE_RATIO, channels)?;
         Ok(Self {
             output: vec![vec![0.0; resampler.output_frames_max()]; channels],
             input: PlanarAccum::new(channels, PLANAR_INPUT_CAP_FRAMES),
@@ -74,7 +73,7 @@ impl MusicStages {
         &mut self,
         rate: f32,
         preserve_pitch: bool,
-    ) -> Result<(), ResamplerConstructionError> {
+    ) -> Result<(), ConstructionError> {
         let changing_speed = (rate - 1.0).abs() > RATE_EPS;
         let needs_stretch = preserve_pitch && changing_speed;
         let needs_conversion =
@@ -189,12 +188,10 @@ impl MusicStages {
                 channel.resize(start + need, 0.0);
             }
         }
-        let result = process_resampler(
-            &mut converter.resampler,
-            &converter.input.channels,
-            start,
-            &mut converter.output,
-        );
+        let result =
+            converter
+                .resampler
+                .process(&converter.input.channels, start, &mut converter.output);
         // Padding is temporary: retain only real input, including after errors.
         if consumed < need {
             for channel in &mut converter.input.channels {
@@ -213,6 +210,10 @@ impl MusicStages {
         Ok(Some(step))
     }
 }
+
+#[cfg(test)]
+#[path = "processing_audit_tests.rs"]
+mod audit_tests;
 
 #[cfg(test)]
 mod tests {

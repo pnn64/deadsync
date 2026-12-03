@@ -1018,9 +1018,9 @@ dependencies = [
  "deadlib-audio-backend-wasapi",
  "deadlib-audio-core",
  "deadlib-audio-decode",
+ "deadlib-audio-resample",
  "deadlib-platform",
  "log",
- "rubato",
 ]
 
 [[package]]
@@ -1104,7 +1104,6 @@ dependencies = [
  "deadlib-audio-decode-opus",
  "deadlib-audio-decode-vorbis",
  "deadlib-audio-decode-wav",
- "rubato",
  "symphonia",
 ]
 
@@ -1148,6 +1147,13 @@ name = "deadlib-audio-decode-wav"
 version = "0.1.0"
 dependencies = [
  "hound",
+]
+
+[[package]]
+name = "deadlib-audio-resample"
+version = "0.1.0"
+dependencies = [
+ "rubato",
 ]
 
 [[package]]
@@ -4440,15 +4446,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "realfft"
-version = "3.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
-dependencies = [
- "rustfft",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4583,10 +4580,8 @@ checksum = "6b4da228e06632d025557f798114057cf27a4c6a71d40024c84d6db82fa5ef4a"
 dependencies = [
  "audioadapter",
  "audioadapter-buffers",
- "num-complex",
  "num-integer",
  "num-traits",
- "realfft",
  "visibility",
  "windowfunctions",
 ]
