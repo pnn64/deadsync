@@ -519,6 +519,47 @@ fn axis_fix_choice_tracks_saved_state_and_emits_both_toggle_values() {
 }
 
 #[test]
+fn christmas_mode_choice_initializes_and_emits_independent_machine_request() {
+    let asset_manager = AssetManager::new();
+    for initial in [false, true] {
+        for easter_eggs in [false, true] {
+            let mut state = init_with_config(config::app_config::Config {
+                christmas_mode: initial,
+                machine_easter_eggs: easter_eggs,
+                ..Default::default()
+            });
+            let kind = SubmenuKind::Machine;
+            state.view = OptionsView::Submenu(kind);
+            let row = select_visible_row(&mut state, kind, SubRowId::ChristmasMode);
+            let easter_row = row_position(MACHINE_OPTIONS_ROWS, SubRowId::EasterEggs).unwrap();
+            assert_eq!(state.sub[kind].choice_indices[row], usize::from(initial));
+            assert_eq!(state.sub[kind].cursor_indices[row], usize::from(initial));
+
+            for enabled in [!initial, initial] {
+                let delta = if enabled { 1 } else { -1 };
+                let effect =
+                    apply_submenu_choice_delta(&mut state, &asset_manager, delta, NavWrap::Clamp)
+                        .expect("Christmas Mode choice should emit shell config work");
+                assert_eq!(state.sub[kind].choice_indices[row], usize::from(enabled));
+                assert_eq!(state.sub[kind].cursor_indices[row], usize::from(enabled));
+                assert_eq!(
+                    state.sub[kind].choice_indices[easter_row],
+                    usize::from(easter_eggs)
+                );
+                assert!(matches!(
+                    effect,
+                    ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::Config(
+                        crate::SimplyLoveConfigRequest::Machine(
+                            crate::SimplyLoveMachineConfigRequest::ChristmasMode(value)
+                        )
+                    )) if value == enabled
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn show_local_ip_choice_emits_machine_config_request() {
     let asset_manager = AssetManager::new();
     let mut state = init();

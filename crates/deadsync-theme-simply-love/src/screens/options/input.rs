@@ -675,6 +675,9 @@ pub(super) fn apply_submenu_choice_delta(
                     SubRowId::EasterEggs => {
                         crate::SimplyLoveMachineConfigRequest::EasterEggs(enabled)
                     }
+                    SubRowId::ChristmasMode => {
+                        crate::SimplyLoveMachineConfigRequest::ChristmasMode(enabled)
+                    }
                     SubRowId::NiceSound => {
                         crate::SimplyLoveMachineConfigRequest::NiceSound(enabled)
                     }

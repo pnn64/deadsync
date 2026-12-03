@@ -251,6 +251,8 @@ pub struct Config {
     pub machine_show_eval_summary: bool,
     /// Enable Simply Love's evaluation easter eggs, including grade-flag taunts.
     pub machine_easter_eggs: bool,
+    /// Enable seasonal snow, Santa hat and music during December.
+    pub christmas_mode: bool,
     /// Evaluation easter egg: show and play "nice" when a score contains 69.
     pub machine_nice_sound: bool,
     /// Post-session flow from Select Music/Course: show Name Entry.
@@ -521,6 +523,7 @@ impl Default for Config {
             machine_default_sync_offset: machine.machine_default_sync_offset,
             machine_show_eval_summary: machine.machine_show_eval_summary,
             machine_easter_eggs: machine.machine_easter_eggs,
+            christmas_mode: machine.christmas_mode,
             machine_nice_sound: machine.machine_nice_sound,
             machine_show_name_entry: machine.machine_show_name_entry,
             machine_show_gameover: machine.machine_show_gameover,
@@ -644,6 +647,7 @@ mod tests {
             Config::default().machine_easter_eggs,
             DEFAULT_MACHINE_EASTER_EGGS
         );
+        assert!(Config::default().christmas_mode);
         assert_eq!(
             Config::default().machine_nice_sound,
             DEFAULT_MACHINE_NICE_SOUND

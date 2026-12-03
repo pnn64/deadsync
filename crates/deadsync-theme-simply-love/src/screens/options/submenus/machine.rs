@@ -123,6 +123,15 @@ pub(in crate::screens::options) const MACHINE_OPTIONS_ROWS: &[SubRow] = &[
         inline: true,
     },
     SubRow {
+        id: SubRowId::ChristmasMode,
+        label: lookup_key("OptionsMachine", "ChristmasMode"),
+        choices: &[
+            localized_choice("Common", "Off"),
+            localized_choice("Common", "On"),
+        ],
+        inline: true,
+    },
+    SubRow {
         id: SubRowId::NiceSound,
         label: lookup_key("OptionsMachine", "NiceSound"),
         choices: &[
@@ -379,6 +388,14 @@ pub(in crate::screens::options) const MACHINE_OPTIONS_ITEMS: &[Item] = &[
         help: &[HelpEntry::Paragraph(lookup_key(
             "OptionsMachineHelp",
             "EasterEggsHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::MchChristmasMode,
+        name: lookup_key("OptionsMachine", "ChristmasMode"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsMachineHelp",
+            "ChristmasModeHelp",
         ))],
     },
     Item {
