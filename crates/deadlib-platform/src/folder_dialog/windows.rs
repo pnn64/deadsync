@@ -198,6 +198,11 @@ mod tests {
             check_hresult((vtable.get_options)(dialog.0, &mut options)).unwrap();
             assert_eq!(options, expected);
             check_hresult((vtable.set_title)(dialog.0, w!("Choose folder"))).unwrap();
+            // Before a selection has been confirmed, GetResult must fail.
+            let mut raw = null_mut();
+            let hr = (vtable.get_result)(dialog.0, &mut raw);
+            assert!(hr < 0);
+            assert!(raw.is_null());
 
             let directory = std::env::current_dir().unwrap();
             let wide: Vec<u16> = directory.as_os_str().encode_wide().chain(Some(0)).collect();

@@ -627,7 +627,7 @@ mod platform {
             info.monitorInfo.cbSize = mem::size_of::<MONITORINFOEXW>() as u32;
             // SAFETY: The monitor handle comes from winit; info is a properly
             // sized MONITORINFOEXW and remains writable throughout the call.
-            if unsafe { GetMonitorInfoW(monitor.hmonitor() as HMONITOR, &mut info.monitorInfo) }
+            if unsafe { GetMonitorInfoW(monitor.hmonitor() as HMONITOR, (&raw mut info).cast()) }
                 == 0
             {
                 return Err(DisplayError::MonitorQuery);
