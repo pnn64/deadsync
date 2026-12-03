@@ -37,7 +37,7 @@ pub fn native_dirs(identity: AppIdentity<'_>) -> Option<NativeDirs> {
 #[cfg(windows)]
 pub fn native_dirs(identity: AppIdentity<'_>) -> Option<NativeDirs> {
     use crate::windows_shell_path::ComTaskAllocator;
-    use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
+    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
 
     let allocator = ComTaskAllocator::new().ok()?;
     let project_path = PathBuf::from_iter([identity.organization, identity.application]);
@@ -52,21 +52,18 @@ pub fn native_dirs(identity: AppIdentity<'_>) -> Option<NativeDirs> {
 
 #[cfg(windows)]
 fn known_folder(
-    id: &windows::core::GUID,
+    id: &windows_sys::core::GUID,
     allocator: &crate::windows_shell_path::ComTaskAllocator,
 ) -> Option<PathBuf> {
     use crate::windows_shell_path::ShellPath;
-    use windows::Win32::Foundation::{HANDLE, S_OK};
-    use windows::core::{GUID, HRESULT, PWSTR};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::S_OK;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
 
-    // Keep the out pointer on failure so it can still be freed.
-    windows::core::link!("shell32.dll" "system" fn SHGetKnownFolderPath(
-        id: *const GUID, flags: u32, token: HANDLE, path: *mut PWSTR
-    ) -> HRESULT);
-    let mut path = PWSTR::null();
+    let mut path = null_mut();
     // SAFETY: the ID and out pointer are valid. A null token selects the
     // current user and zero flags request the current known-folder location.
-    let result = unsafe { SHGetKnownFolderPath(id, 0, HANDLE::default(), &mut path) };
+    let result = unsafe { SHGetKnownFolderPath(id, 0, null_mut(), &mut path) };
     if result != S_OK {
         // SAFETY: the API requires freeing its out pointer even on failure.
         unsafe { allocator.free(path) };
@@ -125,7 +122,7 @@ mod tests {
     #[test]
     fn windows_native_roots_preserve_app_data_layout() {
         use crate::windows_shell_path::ComTaskAllocator;
-        use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
+        use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
 
         let allocator = ComTaskAllocator::new().expect("the COM task allocator is available");
         let local =
