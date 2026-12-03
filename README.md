@@ -51,8 +51,9 @@ Before building, ensure you have the following installed on your system:
 
 ### Windows build dependencies
 
--   **CMake**: Install from [cmake.org](https://cmake.org/download/).
--   **Ninja**: Install from [ninja-build.org](https://ninja-build.org/).
+Install the MSVC C++ build tools for the Rust linker and native platform
+libraries. Vulkan shaders are precompiled; ordinary builds do not need CMake,
+Ninja, or a shader compiler.
 
 #### Windows 7 builds
 
@@ -75,7 +76,7 @@ Windows backend requires Windows 10 or later.
 ### Linux build dependencies (Ubuntu/Debian)
 ```bash
 sudo apt update
-sudo apt install --no-install-recommends build-essential clang cmake pkg-config libclang-dev libdbus-1-dev libudev-dev libvulkan-dev libgl1-mesa-dev libshaderc-dev
+sudo apt install --no-install-recommends build-essential clang pkg-config libclang-dev libdbus-1-dev libudev-dev libvulkan-dev libgl1-mesa-dev
 ```
 
 The selected audio backend needs its runtime library and, where applicable, a
@@ -89,15 +90,13 @@ boundary, shared host clock, and standalone silence/reopen checks on each platfo
 
 Install the toolchain and native libraries:
 ```bash
-xcode-select --install          # C/C++ toolchain, Git, Python (needed by shaderc-sys)
-brew install cmake vulkan-loader molten-vk
+xcode-select --install          # C/C++ toolchain and linker
+brew install vulkan-loader molten-vk
 ```
 
-- **CMake** — required to build `shaderc-sys` (the shader compiler) from source.
 - **vulkan-loader** — the `libvulkan` the engine links against and loads at runtime.
 - **molten-vk** — the Vulkan-to-Metal driver that makes Vulkan actually run on Apple GPUs.
-- The **Xcode Command Line Tools** provide the compiler/linker plus the Git and
-  Python that `shaderc-sys` invokes during its build.
+- The **Xcode Command Line Tools** provide the compiler and linker.
 
 DeadSync also includes a direct native **Metal** renderer that does not use
 wgpu. Choose `Metal` under Graphics > Video Renderer to use it, or choose
@@ -135,7 +134,7 @@ export RUSTFLAGS="-L native=$brew_prefix/lib -L native=$brew_prefix/opt/vulkan-l
 
 ### BSD build dependencies (FreeBSD)
 ```bash
-pkg install cmake python3 pkgconf alsa-lib alsa-plugins vulkan-validation-layers hidapi dbus
+pkg install python3 pkgconf alsa-lib alsa-plugins vulkan-validation-layers hidapi dbus
 ```
 
 Native folder browsing on Linux and FreeBSD uses the desktop's XDG FileChooser
@@ -143,6 +142,14 @@ portal, with `zenity` as a fallback when the portal is unavailable. FreeBSD
 installations also need the `dbus` runtime package. To smoke-test selection and
 cancellation independently of profile importing, run
 `cargo run -p deadlib-platform --example pick_folder` on a desktop session.
+
+### Editing Vulkan shaders
+
+The renderer embeds checked-in SPIR-V generated from its GLSL sources, with
+separate debug and release variants. If you change a shader, regenerate both
+variants with the pinned developer tool and include the updated binaries in
+the same commit. See [shader development](tools/vulkan-shaders/README.md) for
+the optional compiler prerequisites and regeneration/check commands.
 
 ## Test fixtures
 

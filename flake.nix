@@ -40,7 +40,6 @@
               libxcursor
               libxi
               libxkbcommon
-              shaderc # NB: this should be in nativeBuildInputs, but otherwise shaderc-sys builds its own copy of shaderc
               udev
               vulkan-loader
               wayland

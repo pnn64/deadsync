@@ -789,6 +789,20 @@ fn grow_descriptor_pool(state: &mut State) -> Result<vk::DescriptorPool, vk::Res
     Ok(pool)
 }
 
+// The standalone tools/vulkan-shaders compiler generates and validates both
+// Cargo profile variants. rustc tracks these embedded files as inputs.
+macro_rules! shader_bytes {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            "shaders/spirv/",
+            env!("DEADLIB_VULKAN_SHADER_PROFILE"),
+            "/",
+            $name,
+            ".spv"
+        ))
+    };
+}
+
 fn create_sprite_pipeline(
     device: &Device,
     render_pass: vk::RenderPass,
@@ -797,12 +811,11 @@ fn create_sprite_pipeline(
     yuv420: bool,
     write_alpha: bool,
 ) -> Result<PipelinePair, Box<dyn Error>> {
-    // Shaders (recompiled SPIR-V with compact instance layout)
-    let vert_shader_code = include_bytes!(concat!(env!("OUT_DIR"), "/vulkan_shader.vert.spv"));
+    let vert_shader_code = shader_bytes!("vulkan_shader.vert");
     let frag_shader_code = if yuv420 {
-        include_bytes!(concat!(env!("OUT_DIR"), "/vulkan_yuv.frag.spv")).as_slice()
+        shader_bytes!("vulkan_yuv.frag").as_slice()
     } else {
-        include_bytes!(concat!(env!("OUT_DIR"), "/vulkan_shader.frag.spv")).as_slice()
+        shader_bytes!("vulkan_shader.frag").as_slice()
     };
     let vert_module = create_shader_module(device, vert_shader_code)?;
     let frag_module = create_shader_module(device, frag_shader_code)?;
@@ -900,9 +913,8 @@ fn create_mesh_pipeline(
     mode: BlendMode,
     write_alpha: bool,
 ) -> Result<PipelinePair, Box<dyn Error>> {
-    // Shaders (recompiled SPIR-V)
-    let vert_shader_code = include_bytes!(concat!(env!("OUT_DIR"), "/vulkan_mesh.vert.spv"));
-    let frag_shader_code = include_bytes!(concat!(env!("OUT_DIR"), "/vulkan_mesh.frag.spv"));
+    let vert_shader_code = shader_bytes!("vulkan_mesh.vert");
+    let frag_shader_code = shader_bytes!("vulkan_mesh.frag");
     let vert_module = create_shader_module(device, vert_shader_code)?;
     let frag_module = create_shader_module(device, frag_shader_code)?;
     let main_name = c"main";
@@ -997,8 +1009,8 @@ fn create_textured_mesh_pipeline(
     write_alpha: bool,
     depth_mode: deadlib_render_core::DepthMode,
 ) -> Result<PipelinePair, Box<dyn Error>> {
-    let vert_shader_code = include_bytes!(concat!(env!("OUT_DIR"), "/vulkan_tmesh.vert.spv"));
-    let frag_shader_code = include_bytes!(concat!(env!("OUT_DIR"), "/vulkan_tmesh.frag.spv"));
+    let vert_shader_code = shader_bytes!("vulkan_tmesh.vert");
+    let frag_shader_code = shader_bytes!("vulkan_tmesh.frag");
     let vert_module = create_shader_module(device, vert_shader_code)?;
     let frag_module = create_shader_module(device, frag_shader_code)?;
     let main_name = c"main";

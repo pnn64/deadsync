@@ -94,6 +94,8 @@ members = [
     "crates/deadlib-video-vp9",
     "tools/audio-backend-probe",
 ]
+# Shader generation is an opt-in developer tool with its own locked compiler.
+exclude = ["tools/vulkan-shaders"]
 resolver = "3"
 
 # Single source of truth for the application version. The root `deadsync`

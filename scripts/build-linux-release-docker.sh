@@ -48,8 +48,6 @@ apt-get install --no-install-recommends -y \
   python3 \
   build-essential \
   pkg-config \
-  cmake \
-  ninja-build \
   libclang-dev \
   libdbus-1-dev \
   libx11-dev \
@@ -95,8 +93,6 @@ apt-get install --no-install-recommends -y \
   python3 \
   build-essential \
   pkg-config \
-  cmake \
-  ninja-build \
   libclang-dev \
   gcc-aarch64-linux-gnu \
   libc6-dev-arm64-cross \

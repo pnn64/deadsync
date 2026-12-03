@@ -1,0 +1,14 @@
+[package]
+name = "deadsync-vulkan-shaders"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0"
+publish = false
+
+# This is a separate developer-only workspace. Never pull the native
+# shader compiler into the game workspace, including --workspace builds.
+[workspace]
+resolver = "3"
+
+[dependencies]
+shaderc = { version = "=0.10.1", features = ["build-from-source"] }

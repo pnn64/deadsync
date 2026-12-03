@@ -52,14 +52,6 @@ jobs:
         shell: pwsh
         run: scripts/install-vulkan-sdk.ps1
 
-      - name: Install Ninja
-        shell: pwsh
-        run: scripts/install-ninja.ps1
-
-      - name: Install CMake
-        shell: pwsh
-        run: scripts/install-cmake.ps1
-
       - name: Resolve release tag
         id: tag
         shell: bash
