@@ -1,5 +1,5 @@
 use deadlib_audio_decode as decode;
-use ebur128::{EbuR128, Mode};
+use deadlib_audio_loudness::Analyzer;
 use std::path::Path;
 
 /// EBU R 128 / `ReplayGain` 2.0 reference loudness.
@@ -10,8 +10,7 @@ const MAX_GAIN_LINEAR: f32 = 4.0;
 /// Linear gain returned for silence / un-analyzable tracks.
 pub const UNITY_GAIN: f32 = 1.0;
 
-/// Maximum frames fed to the analyzer per call. Decoders emit short packets,
-/// but we still cap so a buggy decoder cannot blow the stack of `add_frames`.
+/// Initial capacity in frames for the reusable decoder packet buffer.
 const ANALYZE_CHUNK_FRAMES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,7 +50,8 @@ pub fn compute_loudness(
         ));
     }
 
-    let mut analyzer = EbuR128::new(channels as u32, sample_rate, Mode::I | Mode::TRUE_PEAK)
+    // Keep the existing error messages for callers and diagnostics.
+    let mut analyzer = Analyzer::new(channels as u32, sample_rate)
         .map_err(|e| format!("ebur128 init failed: {e:?}"))?;
 
     let mut reader = opened.reader;
@@ -107,7 +107,84 @@ pub fn compute_loudness(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ebur128::{EbuR128, Mode};
     use std::path::PathBuf;
+
+    // Reproduce the old decoded-file path independently, including its
+    // partial-frame handling and final f32 conversion.
+    fn reference_loudness(path: &Path, options: decode::DecodeOptions) -> ReplayGainInfo {
+        let opened = decode::open_file(path, options).unwrap();
+        let channels = opened.channels.max(1);
+        let mut analyzer = EbuR128::new(
+            channels as u32,
+            opened.sample_rate_hz.max(1),
+            Mode::I | Mode::TRUE_PEAK,
+        )
+        .unwrap();
+        let mut reader = opened.reader;
+        let mut buf = Vec::new();
+        while reader.read_dec_packet_into(&mut buf).unwrap() {
+            analyzer
+                .add_frames_i16(&buf[..buf.len() / channels * channels])
+                .unwrap();
+            buf.clear();
+        }
+        let lufs = analyzer.loudness_global().unwrap() as f32;
+        let true_peak_linear = (0..channels)
+            .map(|ch| analyzer.true_peak(ch as u32).unwrap())
+            .fold(0.0, f64::max) as f32;
+        ReplayGainInfo {
+            lufs,
+            true_peak_linear,
+        }
+    }
+
+    #[test]
+    fn decoded_fixtures_match_reference_and_gain_bits() {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../deadlib-audio-decode/tests/fixtures");
+        for (file, options) in [
+            ("timeline.mp3", decode::DecodeOptions::default()),
+            (
+                "timeline.mp3",
+                decode::DecodeOptions {
+                    mp3_gapless: false,
+                    mp3_info_silence: true,
+                },
+            ),
+            (
+                "timeline.mp3",
+                decode::DecodeOptions {
+                    mp3_gapless: false,
+                    mp3_info_silence: false,
+                },
+            ),
+            ("silk-history.opus", decode::DecodeOptions::default()),
+            (
+                "../../../../assets/music/credits.ogg",
+                decode::DecodeOptions::default(),
+            ),
+        ] {
+            let path = fixtures.join(file);
+            let expected = reference_loudness(&path, options);
+            let actual = compute_loudness(&path, options).unwrap();
+            assert_eq!(
+                actual.lufs.to_bits(),
+                expected.lufs.to_bits(),
+                "{file} LUFS"
+            );
+            assert_eq!(
+                actual.true_peak_linear.to_bits(),
+                expected.true_peak_linear.to_bits(),
+                "{file} peak"
+            );
+            assert_eq!(
+                gain_linear_from_info(actual).to_bits(),
+                gain_linear_from_info(expected).to_bits(),
+                "{file} gain"
+            );
+        }
+    }
 
     #[test]
     fn gain_unity_for_target_loudness() {
