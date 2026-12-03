@@ -38,8 +38,6 @@ docker run --rm \
       python3 \
       build-essential \
       pkg-config \
-      cmake \
-      ninja-build \
       libclang-dev \
       libdbus-1-dev \
       libudev-dev \

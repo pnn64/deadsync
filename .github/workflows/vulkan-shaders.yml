@@ -1,0 +1,47 @@
+name: vulkan-shaders
+
+on:
+  push:
+    paths:
+      - "crates/deadlib-render-backend-vulkan/**"
+      - "tools/vulkan-shaders/**"
+      - ".github/workflows/vulkan-shaders.yml"
+      - ".gitattributes"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  pull_request:
+    paths:
+      - "crates/deadlib-render-backend-vulkan/**"
+      - "tools/vulkan-shaders/**"
+      - ".github/workflows/vulkan-shaders.yml"
+      - ".gitattributes"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-shaders:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install shader tool prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake ninja-build python3 spirv-tools
+      - name: Test shader regeneration and freshness checks
+        run: cargo test --locked --manifest-path tools/vulkan-shaders/Cargo.toml
+      - name: Verify SPIR-V correctness and freshness
+        run: cargo run --locked --manifest-path tools/vulkan-shaders/Cargo.toml -- --check
+      - name: Verify game workspace excludes the shader compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tree --locked --workspace --target all -e normal,build,dev --prefix none --format '{p}' > "$RUNNER_TEMP/game-dependencies.txt"
+          if grep -E '^(shaderc|shaderc-sys|deadsync-vulkan-shaders) v' "$RUNNER_TEMP/game-dependencies.txt"; then
+            echo "::error::Shader compiler dependencies must remain outside the game workspace"
+            exit 1
+          fi

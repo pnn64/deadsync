@@ -10,3 +10,11 @@ assets/fonts/_combo/Unprofessional/*.ini text eol=lf
 # Preserve the official Lua 5.1 benchmark archive's original bytes.
 crates/deadlib-lua/benches/lua5.1-tests/** -text whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-cr-at-eol
 "assets/fonts/miso/_miso unprof.ini" text eol=lf
+# Vulkan debug information embeds source bytes; make shader inputs reproducible.
+crates/deadlib-render-backend-vulkan/src/shaders/*.vert text eol=lf
+crates/deadlib-render-backend-vulkan/src/shaders/*.frag text eol=lf
+crates/deadlib-render-backend-vulkan/src/shaders/*.comp text eol=lf
+crates/deadlib-render-backend-vulkan/src/shaders/*.geom text eol=lf
+crates/deadlib-render-backend-vulkan/src/shaders/*.tesc text eol=lf
+crates/deadlib-render-backend-vulkan/src/shaders/*.tese text eol=lf
+crates/deadlib-render-backend-vulkan/src/shaders/spirv/**/*.spv binary
