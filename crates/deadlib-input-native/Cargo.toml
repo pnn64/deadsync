@@ -17,8 +17,8 @@ libc = "0.2.191"
 [target.'cfg(target_os = "freebsd")'.dependencies]
 hidparser = "1.0.4"
 
-[target.'cfg(all(windows, target_vendor = "win7"))'.dependencies]
-windows = { version = "0.101.0", features = [
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -31,19 +31,9 @@ windows = { version = "0.101.0", features = [
 
 [target.'cfg(all(windows, not(target_vendor = "win7")))'.dependencies]
 windows = { version = "0.101.0", features = [
-    "Foundation",
     "Foundation_Collections",
-    "Gaming",
     "Gaming_Input",
-    "Win32_Devices_HumanInterfaceDevice",
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_LibraryLoader",
     "Win32_System_WinRT",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [lints.clippy]

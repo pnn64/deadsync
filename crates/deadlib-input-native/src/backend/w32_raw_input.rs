@@ -11,30 +11,28 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::time::Instant;
 
-use windows::Win32::Devices::HumanInterfaceDevice::{
+use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HIDP_CAPS, HIDP_STATUS_SUCCESS, HIDP_STATUS_USAGE_NOT_FOUND, HIDP_VALUE_CAPS, HidP_GetCaps,
     HidP_GetSpecificValueCaps, HidP_GetUsageValue, HidP_GetUsages, HidP_GetValueCaps, HidP_Input,
-    HidP_MaxUsageListLength, PHIDP_PREPARSED_DATA,
+    HidP_MaxUsageListLength,
 };
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
+use windows_sys::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_NUMLOCK, VK_SHIFT,
 };
-use windows::Win32::UI::Input::{
+use windows_sys::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, HRAWINPUT, RAWINPUTDEVICE,
     RAWINPUTDEVICELIST, RAWINPUTHEADER, RAWKEYBOARD, RID_DEVICE_INFO, RID_DEVICE_INFO_HID,
     RID_INPUT, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_NOLEGACY, RIDI_DEVICEINFO, RIDI_DEVICENAME,
     RIDI_PREPARSEDDATA, RIM_TYPEHID, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, HWND_MESSAGE, MSG, PostQuitMessage, RI_KEY_E0, RI_KEY_E1, RegisterClassExW,
-    SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CREATE, WM_DESTROY,
-    WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WNDCLASSEXW,
+    SetWindowLongPtrW, TranslateMessage, WM_CREATE, WM_DESTROY, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
 };
-use windows::core::PCWSTR;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::scancode::PhysicalKeyExtScancode;
 
@@ -47,8 +45,6 @@ const USAGE_MULTI_AXIS: u16 = 0x08;
 const USAGE_PAGE_BUTTON: u16 = 0x09;
 const USAGE_HAT_SWITCH: u16 = 0x39;
 
-const RIM_TYPEHID_U32: u32 = RIM_TYPEHID.0;
-const RIM_TYPEKEYBOARD_U32: u32 = RIM_TYPEKEYBOARD.0;
 const GIDC_ARRIVAL_U32: usize = 1;
 const GIDC_REMOVAL_U32: usize = 2;
 const RAW_KEY_HELD_SLOTS: usize = 3 * 256;
@@ -120,7 +116,7 @@ impl Ctx {
 }
 
 #[cold]
-fn warn_win32(label: &str, err: &windows::core::Error) {
+fn warn_win32(label: &str, err: &std::io::Error) {
     log::warn!("Windows Raw Input {label} failed ({err})");
 }
 
@@ -132,7 +128,7 @@ fn emit_startup_complete(ctx: &mut Ctx) {
 }
 
 #[cold]
-fn disable_backend(ctx: &mut Ctx, label: &str, err: windows::core::Error) {
+fn disable_backend(ctx: &mut Ctx, label: &str, err: std::io::Error) {
     RAW_INPUT_HWND.store(0, Ordering::Release);
     REGISTERED_KEYBOARD_CAPTURE.store(KEYBOARD_CAPTURE_UNKNOWN, Ordering::Release);
     log::warn!("Windows Raw Input {label} failed ({err}); backend disabled");
@@ -151,8 +147,8 @@ pub fn set_capture_enabled(enabled: bool) {
         return;
     }
     CAPTURE_ENABLED.store(enabled, Ordering::Relaxed);
-    let hwnd = HWND(RAW_INPUT_HWND.load(Ordering::Acquire) as *mut c_void);
-    if !hwnd.0.is_null() {
+    let hwnd = RAW_INPUT_HWND.load(Ordering::Acquire) as HWND;
+    if !hwnd.is_null() {
         sync_keyboard_registration(hwnd);
     }
 }
@@ -200,12 +196,16 @@ fn register_keyboard(hwnd: HWND, capture_enabled: bool) -> bool {
     // SAFETY: `devices` points to a fixed stack array that lives for the duration
     // of the call, and `hwnd` is the message-only window created by this backend.
     unsafe {
-        match RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) {
-            Ok(()) => true,
-            Err(err) => {
-                warn_win32("keyboard registration", &err);
-                false
-            }
+        if RegisterRawInputDevices(
+            devices.as_ptr(),
+            devices.len() as u32,
+            size_of::<RAWINPUTDEVICE>() as u32,
+        ) == 0
+        {
+            warn_win32("keyboard registration", &std::io::Error::last_os_error());
+            false
+        } else {
+            true
         }
     }
 }
@@ -235,12 +235,16 @@ fn register_controllers(hwnd: HWND) -> bool {
     // SAFETY: `devices` points to a fixed stack array that lives for the duration
     // of the call, and `hwnd` is the message-only window created by this backend.
     unsafe {
-        match RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) {
-            Ok(()) => true,
-            Err(err) => {
-                warn_win32("controller registration", &err);
-                false
-            }
+        if RegisterRawInputDevices(
+            devices.as_ptr(),
+            devices.len() as u32,
+            size_of::<RAWINPUTDEVICE>() as u32,
+        ) == 0
+        {
+            warn_win32("controller registration", &std::io::Error::last_os_error());
+            false
+        } else {
+            true
         }
     }
 }
@@ -284,13 +288,13 @@ fn raw_keyboard_code(keyboard: RAWKEYBOARD) -> Option<(KeyCode, usize)> {
         return None;
     }
 
-    let physical = if keyboard.VKey == VK_NUMLOCK.0 {
+    let physical = if keyboard.VKey == VK_NUMLOCK {
         PhysicalKey::Code(KeyCode::NumLock)
     } else {
         PhysicalKey::from_scancode(u32::from(scancode))
     };
 
-    if keyboard.VKey == VK_SHIFT.0
+    if keyboard.VKey == VK_SHIFT
         && matches!(
             physical,
             PhysicalKey::Code(
@@ -314,9 +318,9 @@ fn raw_keyboard_code(keyboard: RAWKEYBOARD) -> Option<(KeyCode, usize)> {
     let PhysicalKey::Code(code) = physical else {
         return None;
     };
-    let slot = scancode_slot(if keyboard.VKey == VK_NUMLOCK.0 {
+    let slot = scancode_slot(if keyboard.VKey == VK_NUMLOCK {
         WIN_SC_NUMLOCK
-    } else if keyboard.VKey == VK_SHIFT.0 && scancode == 0 {
+    } else if keyboard.VKey == VK_SHIFT && scancode == 0 {
         WIN_SC_SHIFT
     } else {
         scancode
@@ -332,7 +336,7 @@ const fn is_controller_usage(usage_page: u16, usage: u16) -> bool {
 
 #[inline(always)]
 fn hkey(h: HANDLE) -> isize {
-    h.0 as isize
+    h as isize
 }
 
 fn wide_to_string(mut v: Vec<u16>) -> String {
@@ -351,29 +355,31 @@ fn wide_to_string(mut v: Vec<u16>) -> String {
 /// topology-derived. Returns `None` on any failure or an empty/whitespace
 /// serial.
 fn read_device_serial(device_path: &str) -> Option<String> {
-    use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetSerialNumberString;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    use windows_sys::Win32::Devices::HumanInterfaceDevice::HidD_GetSerialNumberString;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
     let mut wide: Vec<u16> = device_path.encode_utf16().collect();
     wide.push(0);
 
     // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call,
-    // and all other arguments are plain values / None.
+    // and all other arguments are plain values or null pointers.
     let handle = unsafe {
         CreateFileW(
-            PCWSTR(wide.as_ptr()),
+            wide.as_ptr(),
             0,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
+            ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
+            0,
+            ptr::null_mut(),
         )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
     }
-    .ok()?;
 
     let mut buf = [0u16; 256];
     // SAFETY: `handle` is an open HID device, and `buf` is writable storage; the
@@ -441,16 +447,16 @@ fn get_device_name(h: HANDLE) -> Option<String> {
     // each Win32 call, and `h` is a device handle reported by Raw Input.
     unsafe {
         let mut size: u32 = 0;
-        let _ = GetRawInputDeviceInfoW(Some(h), RIDI_DEVICENAME, None, &raw mut size);
+        let _ = GetRawInputDeviceInfoW(h, RIDI_DEVICENAME, ptr::null_mut(), &raw mut size);
         if size == 0 {
             return None;
         }
         let mut buf: Vec<u16> = vec![0u16; size as usize];
         let mut size2 = size;
         let rc = GetRawInputDeviceInfoW(
-            Some(h),
+            h,
             RIDI_DEVICENAME,
-            Some(buf.as_mut_ptr().cast::<c_void>()),
+            buf.as_mut_ptr().cast::<c_void>(),
             &raw mut size2,
         );
         if rc == u32::MAX {
@@ -468,9 +474,9 @@ fn get_device_info(h: HANDLE) -> Option<RID_DEVICE_INFO_HID> {
         info.cbSize = size_of::<RID_DEVICE_INFO>() as u32;
         let mut size = info.cbSize;
         let rc = GetRawInputDeviceInfoW(
-            Some(h),
+            h,
             RIDI_DEVICEINFO,
-            Some(ptr::addr_of_mut!(info).cast::<c_void>()),
+            ptr::addr_of_mut!(info).cast::<c_void>(),
             &raw mut size,
         );
         if rc == u32::MAX {
@@ -489,16 +495,16 @@ fn get_preparsed(h: HANDLE) -> Option<Vec<u8>> {
     // of the call.
     unsafe {
         let mut size: u32 = 0;
-        let _ = GetRawInputDeviceInfoW(Some(h), RIDI_PREPARSEDDATA, None, &raw mut size);
+        let _ = GetRawInputDeviceInfoW(h, RIDI_PREPARSEDDATA, ptr::null_mut(), &raw mut size);
         if size == 0 {
             return None;
         }
         let mut buf = vec![0u8; size as usize];
         let mut size2 = size;
         let rc = GetRawInputDeviceInfoW(
-            Some(h),
+            h,
             RIDI_PREPARSEDDATA,
-            Some(buf.as_mut_ptr().cast::<c_void>()),
+            buf.as_mut_ptr().cast::<c_void>(),
             &raw mut size2,
         );
         if rc == u32::MAX {
@@ -516,15 +522,15 @@ fn hat_logical_range(preparsed: &[u8]) -> Option<(i32, i32)> {
     // preparsed data, and all HID parser calls treat that buffer as read-only for
     // the duration of this function.
     unsafe {
-        let pd = PHIDP_PREPARSED_DATA(preparsed.as_ptr() as isize);
+        let pd = preparsed.as_ptr() as isize;
 
         let mut cap = HIDP_VALUE_CAPS::default();
         let mut len: u16 = 1;
         let status = HidP_GetSpecificValueCaps(
             HidP_Input,
-            Some(USAGE_PAGE_GENERIC),
-            None,
-            Some(USAGE_HAT_SWITCH),
+            USAGE_PAGE_GENERIC,
+            0,
+            USAGE_HAT_SWITCH,
             &raw mut cap,
             &raw mut len,
             pd,
@@ -574,10 +580,7 @@ fn input_report_capacity(preparsed: &[u8]) -> usize {
     // device, and `HidP_GetCaps` writes only to the stack-local capabilities.
     unsafe {
         let mut caps = HIDP_CAPS::default();
-        let status = HidP_GetCaps(
-            PHIDP_PREPARSED_DATA(preparsed.as_ptr() as isize),
-            &raw mut caps,
-        );
+        let status = HidP_GetCaps(preparsed.as_ptr() as isize, &raw mut caps);
         if status == HIDP_STATUS_SUCCESS {
             usize::from(caps.InputReportByteLength)
         } else {
@@ -599,7 +602,7 @@ fn add_device(ctx: &mut Ctx, h: HANDLE, initial: bool) {
         return;
     }
 
-    let name = get_device_name(h).unwrap_or_else(|| format!("RawInput:{h:?}"));
+    let name = get_device_name(h).unwrap_or_else(|| format!("RawInput:HANDLE({h:?})"));
     let vendor = hid.dwVendorId as u16;
     let product = hid.dwProductId as u16;
     if ctx.host.device_claimed(Some(vendor), Some(product)) {
@@ -652,11 +655,7 @@ fn add_device(ctx: &mut Ctx, h: HANDLE, initial: bool) {
         // SAFETY: `preparsed` contains Raw Input preparsed data for this device,
         // and `HidP_MaxUsageListLength` only reads that buffer.
         unsafe {
-            HidP_MaxUsageListLength(
-                HidP_Input,
-                Some(USAGE_PAGE_BUTTON),
-                PHIDP_PREPARSED_DATA(preparsed.as_ptr() as isize),
-            )
+            HidP_MaxUsageListLength(HidP_Input, USAGE_PAGE_BUTTON, preparsed.as_ptr() as isize)
         }
     };
     let button_cap = max_buttons as usize;
@@ -777,13 +776,17 @@ fn enumerate_existing(ctx: &mut Ctx) {
     // Input.
     unsafe {
         let mut count: u32 = 0;
-        let _ = GetRawInputDeviceList(None, &raw mut count, size_of::<RAWINPUTDEVICELIST>() as u32);
+        let _ = GetRawInputDeviceList(
+            ptr::null_mut(),
+            &raw mut count,
+            size_of::<RAWINPUTDEVICELIST>() as u32,
+        );
         if count == 0 {
             return;
         }
         let mut list = vec![RAWINPUTDEVICELIST::default(); count as usize];
         let rc = GetRawInputDeviceList(
-            Some(list.as_mut_ptr()),
+            list.as_mut_ptr(),
             &raw mut count,
             size_of::<RAWINPUTDEVICELIST>() as u32,
         );
@@ -907,11 +910,12 @@ where
         HidP_GetUsages(
             HidP_Input,
             USAGE_PAGE_BUTTON,
-            None,
+            0,
             dev.buttons_now.as_mut_ptr(),
             &raw mut len,
-            PHIDP_PREPARSED_DATA(dev.preparsed.as_ptr() as isize),
-            report,
+            dev.preparsed.as_ptr() as isize,
+            report.as_mut_ptr(),
+            report.len() as u32,
         )
     };
     if status != HIDP_STATUS_SUCCESS {
@@ -941,11 +945,12 @@ where
         HidP_GetUsageValue(
             HidP_Input,
             USAGE_PAGE_GENERIC,
-            None,
+            0,
             USAGE_HAT_SWITCH,
             &raw mut hat,
-            PHIDP_PREPARSED_DATA(dev.preparsed.as_ptr() as isize),
-            report,
+            dev.preparsed.as_ptr() as isize,
+            report.as_ptr(),
+            report.len() as u32,
         )
     };
     if status == HIDP_STATUS_USAGE_NOT_FOUND {
@@ -1061,7 +1066,7 @@ fn handle_wm_input(ctx: &mut Ctx, hraw: HRAWINPUT) {
             GetRawInputData(
                 hraw,
                 RID_INPUT,
-                data.map(|buf| buf.as_mut_ptr().cast::<c_void>()),
+                data.map_or(ptr::null_mut(), |buf| buf.as_mut_ptr().cast::<c_void>()),
                 size,
                 size_of::<RAWINPUTHEADER>() as u32,
             )
@@ -1073,11 +1078,11 @@ fn handle_wm_input(ctx: &mut Ctx, hraw: HRAWINPUT) {
     // parser is bounded by that copied length, not the retained buffer's length.
     unsafe {
         let header: RAWINPUTHEADER = ptr::read_unaligned(ctx.buf.as_ptr().cast::<RAWINPUTHEADER>());
-        if header.dwType == RIM_TYPEKEYBOARD_U32 {
+        if header.dwType == RIM_TYPEKEYBOARD {
             handle_keyboard_input(ctx, size_bytes);
             return;
         }
-        if header.dwType != RIM_TYPEHID_U32 || !ctx.enable_pad {
+        if header.dwType != RIM_TYPEHID || !ctx.enable_pad {
             return;
         }
 
@@ -1121,7 +1126,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Ctx;
     match msg {
         WM_CREATE => {
-            let cs = lparam.0 as *const CREATESTRUCTW;
+            let cs = lparam as *const CREATESTRUCTW;
             if !cs.is_null() {
                 // SAFETY: `cs` comes directly from `WM_CREATE`, so reading its
                 // `lpCreateParams` field is valid for this call frame.
@@ -1131,16 +1136,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // window procedure recovers that context on later messages.
                 unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, p as _) };
             }
-            LRESULT(0)
+            0
         }
         WM_INPUT => {
             if !ctx_ptr.is_null() {
                 // SAFETY: `ctx_ptr` was checked for null and points to the live
                 // boxed `Ctx` for this window. `lparam` carries the raw-input handle
                 // for the current message.
-                unsafe { handle_wm_input(&mut *ctx_ptr, HRAWINPUT(lparam.0 as *mut c_void)) };
+                unsafe { handle_wm_input(&mut *ctx_ptr, lparam as HRAWINPUT) };
             }
-            LRESULT(0)
+            0
         }
         WM_INPUT_DEVICE_CHANGE => {
             if !ctx_ptr.is_null() {
@@ -1148,21 +1153,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // boxed `Ctx` for this window.
                 let ctx = unsafe { &mut *ctx_ptr };
                 if ctx.enable_pad {
-                    let h = HANDLE(lparam.0 as *mut c_void);
-                    match wparam.0 {
+                    let h = lparam as HANDLE;
+                    match wparam {
                         GIDC_ARRIVAL_U32 => add_device(ctx, h, false),
                         GIDC_REMOVAL_U32 => remove_device(ctx, h),
                         _ => {}
                     }
                 }
             }
-            LRESULT(0)
+            0
         }
         WM_DESTROY => {
             // SAFETY: posting quit is side-effect-only and takes no borrowed Rust
             // memory.
             unsafe { PostQuitMessage(0) };
-            LRESULT(0)
+            0
         }
         // SAFETY: forwarding all unhandled messages to `DefWindowProcW` is the
         // required default Win32 behavior for this window procedure.
@@ -1178,53 +1183,45 @@ fn run_inner(mut ctx: Box<Ctx>) {
     // window can still receive messages.
     unsafe {
         let class_name: Vec<u16> = "deadlib_raw_input\0".encode_utf16().collect();
-        let hinst: HINSTANCE = match GetModuleHandleW(PCWSTR::null()) {
-            Ok(hinst) => hinst.into(),
-            Err(err) => {
-                disable_backend(&mut ctx, "module handle lookup", err);
-                return;
-            }
-        };
+        let hinst = GetModuleHandleW(ptr::null());
+        if hinst.is_null() {
+            disable_backend(
+                &mut ctx,
+                "module handle lookup",
+                std::io::Error::last_os_error(),
+            );
+            return;
+        }
 
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
-            lpszClassName: PCWSTR(class_name.as_ptr()),
+            lpszClassName: class_name.as_ptr(),
             ..Default::default()
         };
         RegisterClassExW(&raw const wc);
 
-        let hwnd = match CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+        let hwnd = CreateWindowExW(
+            0,
             wc.lpszClassName,
-            PCWSTR::null(),
-            WINDOW_STYLE::default(),
+            ptr::null(),
             0,
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
-            None,
-            Some(hinst),
-            Some(ptr::addr_of_mut!(*ctx).cast::<c_void>().cast_const()),
-        ) {
-            Ok(hwnd) if !hwnd.0.is_null() => hwnd,
-            Ok(_) => {
-                disable_backend(
-                    &mut ctx,
-                    "window creation",
-                    windows::core::Error::from_thread(),
-                );
-                return;
-            }
-            Err(err) => {
-                disable_backend(&mut ctx, "window creation", err);
-                return;
-            }
-        };
+            0,
+            HWND_MESSAGE,
+            ptr::null_mut(),
+            hinst,
+            ptr::addr_of_mut!(*ctx).cast::<c_void>().cast_const(),
+        );
+        if hwnd.is_null() {
+            disable_backend(&mut ctx, "window creation", std::io::Error::last_os_error());
+            return;
+        }
 
-        RAW_INPUT_HWND.store(hwnd.0 as isize, Ordering::Release);
+        RAW_INPUT_HWND.store(hwnd as isize, Ordering::Release);
         REGISTERED_KEYBOARD_CAPTURE.store(KEYBOARD_CAPTURE_UNKNOWN, Ordering::Release);
         let _ = sync_keyboard_registration(hwnd);
 
@@ -1237,8 +1234,8 @@ fn run_inner(mut ctx: Box<Ctx>) {
 
         let mut msg = MSG::default();
         loop {
-            let ok = GetMessageW(&raw mut msg, None, 0, 0);
-            if ok.0 <= 0 {
+            let ok = GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0);
+            if ok <= 0 {
                 break;
             }
             if msg.message != WM_INPUT {
