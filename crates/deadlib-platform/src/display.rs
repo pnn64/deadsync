@@ -583,22 +583,25 @@ fn fullscreen_mode(
 #[cfg(target_os = "windows")]
 mod platform {
     use super::{DisplayError, DisplaySnapshot};
-    use std::mem;
-    use windows::Win32::Devices::Display::{
+    use std::{
+        io, mem,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
         DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
         DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
         QueryDisplayConfig,
     };
-    use windows::Win32::Foundation::{LPARAM, RECT};
-    use windows::Win32::Graphics::Gdi::{
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
         CDS_FULLSCREEN, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE, DISP_CHANGE_SUCCESSFUL,
         DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
         EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC,
         HMONITOR, MONITORINFO, MONITORINFOEXW,
     };
-    use windows::core::{BOOL, PCWSTR};
+    use windows_sys::core::BOOL;
 
     pub(super) struct ScreenMode {
         device: [u16; 32],
@@ -624,13 +627,8 @@ mod platform {
             info.monitorInfo.cbSize = mem::size_of::<MONITORINFOEXW>() as u32;
             // SAFETY: The monitor handle comes from winit; info is a properly
             // sized MONITORINFOEXW and remains writable throughout the call.
-            if !unsafe {
-                GetMonitorInfoW(
-                    HMONITOR(monitor.hmonitor() as *mut _),
-                    &mut info.monitorInfo,
-                )
-            }
-            .as_bool()
+            if unsafe { GetMonitorInfoW(monitor.hmonitor() as HMONITOR, &mut info.monitorInfo) }
+                == 0
             {
                 return Err(DisplayError::MonitorQuery);
             }
@@ -683,7 +681,7 @@ mod platform {
                 };
                 let result = change_mode(&self.device, mode);
                 if result != DISP_CHANGE_SUCCESSFUL {
-                    return Err(DisplayError::ModeChange(result.0));
+                    return Err(DisplayError::ModeChange(result));
                 }
                 self.active = active;
             }
@@ -698,11 +696,7 @@ mod platform {
         };
         // SAFETY: device is the terminated name returned by GetMonitorInfoW;
         // mode is correctly sized writable storage, with no driver-extra bytes.
-        if unsafe {
-            EnumDisplaySettingsW(PCWSTR(device.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode)
-        }
-        .as_bool()
-        {
+        if unsafe { EnumDisplaySettingsW(device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) } != 0 {
             Ok(mode)
         } else {
             Err(DisplayError::ModeQuery)
@@ -713,13 +707,7 @@ mod platform {
         // SAFETY: device is terminated; mode is initialized and has the correct
         // size. The API only borrows both and does not update registry settings.
         unsafe {
-            ChangeDisplaySettingsExW(
-                PCWSTR(device.as_ptr()),
-                Some(mode),
-                None,
-                CDS_FULLSCREEN,
-                None,
-            )
+            ChangeDisplaySettingsExW(device.as_ptr(), mode, null_mut(), CDS_FULLSCREEN, null())
         }
     }
 
@@ -747,11 +735,11 @@ mod platform {
         mut apply: impl FnMut(&DEVMODEW) -> DISP_CHANGE,
     ) -> Result<DEVMODEW, DisplayError> {
         let mut result = apply(&request);
-        if result != DISP_CHANGE_SUCCESSFUL && request.dmFields.contains(DM_DISPLAYFREQUENCY) {
+        if result != DISP_CHANGE_SUCCESSFUL && request.dmFields & DM_DISPLAYFREQUENCY != 0 {
             log::warn!(
                 "Fullscreen refresh {} Hz rejected ({}); retrying driver default",
                 request.dmDisplayFrequency,
-                result.0
+                result
             );
             request.dmFields &= !DM_DISPLAYFREQUENCY;
             request.dmDisplayFrequency = 0;
@@ -764,20 +752,22 @@ mod platform {
             "Fullscreen {}x{} rejected ({}); restoring current desktop mode",
             request.dmPelsWidth,
             request.dmPelsHeight,
-            result.0
+            result
         );
         result = apply(&desktop);
         if result == DISP_CHANGE_SUCCESSFUL {
             Ok(desktop)
         } else {
-            Err(DisplayError::ModeChange(result.0))
+            Err(DisplayError::ModeChange(result))
         }
     }
 
     #[cfg(test)]
     mod mode_tests {
         use super::*;
-        use windows::Win32::Graphics::Gdi::{DISP_CHANGE_BADMODE, DM_DISPLAYFLAGS, DM_INTERLACED};
+        use windows_sys::Win32::Graphics::Gdi::{
+            DISP_CHANGE_BADMODE, DM_DISPLAYFLAGS, DM_INTERLACED,
+        };
 
         #[test]
         fn default_leaves_refresh_and_scan_choice_to_driver() {
@@ -786,8 +776,8 @@ mod platform {
             let result = try_modes(request, DEVMODEW::default(), |mode| {
                 calls += 1;
                 assert_eq!((mode.dmPelsWidth, mode.dmPelsHeight), (640, 480));
-                assert!(!mode.dmFields.contains(DM_DISPLAYFREQUENCY));
-                assert!(!mode.dmFields.contains(DM_DISPLAYFLAGS));
+                assert_eq!(mode.dmFields & DM_DISPLAYFREQUENCY, 0);
+                assert_eq!(mode.dmFields & DM_DISPLAYFLAGS, 0);
                 DISP_CHANGE_SUCCESSFUL
             });
             assert!(result.is_ok());
@@ -804,11 +794,11 @@ mod platform {
                     calls += 1;
                     assert_eq!((mode.dmPelsWidth, mode.dmPelsHeight), (640, 480));
                     if calls == 1 {
-                        assert!(mode.dmFields.contains(DM_DISPLAYFREQUENCY));
+                        assert_ne!(mode.dmFields & DM_DISPLAYFREQUENCY, 0);
                         assert_eq!(mode.dmDisplayFrequency, 30);
                         DISP_CHANGE_BADMODE
                     } else {
-                        assert!(!mode.dmFields.contains(DM_DISPLAYFREQUENCY));
+                        assert_eq!(mode.dmFields & DM_DISPLAYFREQUENCY, 0);
                         DISP_CHANGE_SUCCESSFUL
                     }
                 },
@@ -821,7 +811,7 @@ mod platform {
         fn rejected_resolution_recovers_exact_interlaced_desktop() {
             let mut desktop = mode_request(640, 480, 30_000);
             desktop.dmFields |= DM_DISPLAYFLAGS;
-            desktop.Anonymous2.dmDisplayFlags = DM_INTERLACED.0;
+            desktop.Anonymous2.dmDisplayFlags = DM_INTERLACED;
             let mut calls = 0;
             let result = try_modes(mode_request(1920, 1080, 60_000), desktop, |mode| {
                 calls += 1;
@@ -830,9 +820,9 @@ mod platform {
                 } else {
                     assert_eq!((mode.dmPelsWidth, mode.dmPelsHeight), (640, 480));
                     assert_eq!(mode.dmDisplayFrequency, 30);
-                    assert!(mode.dmFields.contains(DM_DISPLAYFLAGS));
+                    assert_ne!(mode.dmFields & DM_DISPLAYFLAGS, 0);
                     // SAFETY: This test initialized the display-flags union member above.
-                    assert_eq!(unsafe { mode.Anonymous2.dmDisplayFlags }, DM_INTERLACED.0);
+                    assert_eq!(unsafe { mode.Anonymous2.dmDisplayFlags }, DM_INTERLACED);
                     DISP_CHANGE_SUCCESSFUL
                 }
             });
@@ -863,9 +853,9 @@ mod platform {
         // SAFETY: `state` is created from `&mut handles as isize` in `displays()`,
         // and `EnumDisplayMonitors` does not outlive that call. The callback is
         // therefore allowed to cast it back to the original `Vec<HMONITOR>`.
-        let monitors = unsafe { &mut *(state.0 as *mut Vec<HMONITOR>) };
+        let monitors = unsafe { &mut *(state as *mut Vec<HMONITOR>) };
         monitors.push(h_monitor);
-        BOOL(1)
+        1
     }
 
     fn utf16_to_string(buf: &[u16]) -> String {
@@ -883,8 +873,7 @@ mod platform {
                 QDC_ONLY_ACTIVE_PATHS,
                 &raw mut path_count,
                 &raw mut mode_count,
-            )
-            .is_err()
+            ) != ERROR_SUCCESS
             {
                 return None;
             }
@@ -903,14 +892,14 @@ mod platform {
                 paths.as_mut_ptr(),
                 &raw mut mode_count,
                 modes.as_mut_ptr(),
-                None,
-            )
-            .is_err()
+                null_mut(),
+            ) != ERROR_SUCCESS
             {
                 return None;
             }
         }
 
+        paths.truncate(path_count as usize);
         for path in paths {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -967,17 +956,16 @@ mod platform {
         // SAFETY: `display_device` is initialized with its required `cb` size and
         // passed by mutable reference for the duration of the Win32 call only.
         unsafe {
-            let mut display_device = windows::Win32::Graphics::Gdi::DISPLAY_DEVICEW {
-                cb: mem::size_of::<windows::Win32::Graphics::Gdi::DISPLAY_DEVICEW>() as u32,
+            let mut display_device = windows_sys::Win32::Graphics::Gdi::DISPLAY_DEVICEW {
+                cb: mem::size_of::<windows_sys::Win32::Graphics::Gdi::DISPLAY_DEVICEW>() as u32,
                 ..Default::default()
             };
-            if !EnumDisplayDevicesW(
-                PCWSTR(monitor_info_ex.szDevice.as_ptr()),
+            if EnumDisplayDevicesW(
+                monitor_info_ex.szDevice.as_ptr(),
                 0,
                 &raw mut display_device,
                 0,
-            )
-            .as_bool()
+            ) == 0
             {
                 return None;
             }
@@ -994,25 +982,32 @@ mod platform {
         // the concrete struct size, and `ptr` stays valid for the duration of the
         // API call.
         unsafe {
-            GetMonitorInfoW(h_monitor, ptr)
-                .ok()
-                .map_err(|e| format!("GetMonitorInfoW failed: {e:?}"))?;
+            if GetMonitorInfoW(h_monitor, ptr) == 0 {
+                return Err(format!(
+                    "GetMonitorInfoW failed: {:?}",
+                    io::Error::last_os_error()
+                ));
+            }
         }
 
-        let mut dev_mode = windows::Win32::Graphics::Gdi::DEVMODEW {
-            dmSize: mem::size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+        let mut dev_mode = DEVMODEW {
+            dmSize: mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
         // SAFETY: `dev_mode` has its required size field set and is passed by
         // mutable reference for the duration of the Win32 call only.
         unsafe {
-            EnumDisplaySettingsW(
-                PCWSTR(info_ex.szDevice.as_ptr()),
-                windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS,
+            if EnumDisplaySettingsW(
+                info_ex.szDevice.as_ptr(),
+                ENUM_CURRENT_SETTINGS,
                 &raw mut dev_mode,
-            )
-            .ok()
-            .map_err(|e| format!("EnumDisplaySettingsW failed: {e:?}"))?;
+            ) == 0
+            {
+                return Err(format!(
+                    "EnumDisplaySettingsW failed: {:?}",
+                    io::Error::last_os_error()
+                ));
+            }
         }
 
         // SAFETY: `EnumDisplaySettingsW` initialized `dev_mode`, so reading the
@@ -1041,14 +1036,18 @@ mod platform {
         // SAFETY: the callback receives a pointer back to `handles`, which lives
         // until `EnumDisplayMonitors` returns. The API does not retain that state.
         unsafe {
-            EnumDisplayMonitors(
-                None,
-                None,
+            if EnumDisplayMonitors(
+                null_mut(),
+                null(),
                 Some(monitor_enum_proc),
-                LPARAM(&raw mut handles as isize),
-            )
-            .ok()
-            .map_err(|e| format!("EnumDisplayMonitors failed: {e:?}"))?;
+                &raw mut handles as isize,
+            ) == 0
+            {
+                return Err(format!(
+                    "EnumDisplayMonitors failed: {:?}",
+                    io::Error::last_os_error()
+                ));
+            }
         }
 
         let mut out = Vec::with_capacity(handles.len());
