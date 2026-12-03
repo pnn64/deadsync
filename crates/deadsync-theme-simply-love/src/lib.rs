@@ -3,6 +3,7 @@ pub(crate) use deadlib_present::rgba_const;
 pub mod color;
 mod effects;
 pub mod fonts;
+pub mod holiday;
 pub mod i18n;
 mod i18n_runtime;
 pub mod notefield_style;

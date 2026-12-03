@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 thread_local! {
     static GLOBAL_ELAPSED: Cell<f64> = const { Cell::new(0.0) };
     static SRPG_BACKGROUND_KEY: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+    static HOLIDAY_START: Cell<Option<f64>> = const { Cell::new(None) };
 }
 static SRPG9_FALLBACK_KEY: OnceLock<Arc<str>> = OnceLock::new();
 static SRPG10_FALLBACK_KEY: OnceLock<Arc<str>> = OnceLock::new();
@@ -44,6 +45,93 @@ const UV_VEL: [[f32; 2]; 10] = [
 ];
 const SHARED_BG_ZOOM: f32 = 1.3;
 const SHARED_BG_UV_SPAN: f32 = 1.0;
+const SNOWFLAKE_COUNT: usize = 200;
+
+#[derive(Clone, Copy)]
+struct Snowflake {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    size: f32,
+}
+
+// Match the reference's independently randomized particle sizes and speeds.
+// Seed the field once at compile time so rendering never allocates a particle
+// buffer or advances a random generator on the game thread.
+const fn snowflakes() -> [Snowflake; SNOWFLAKE_COUNT] {
+    const fn next(seed: &mut u32) -> u32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *seed >> 8
+    }
+    let mut flakes = [Snowflake {
+        x: 0.0,
+        y: 0.0,
+        vx: 0.0,
+        vy: 0.0,
+        size: 0.0,
+    }; SNOWFLAKE_COUNT];
+    let mut seed = 0x534e4f57;
+    let mut i = 0;
+    while i < flakes.len() {
+        flakes[i] = Snowflake {
+            x: next(&mut seed) as f32 / 16777216.0,
+            y: next(&mut seed) as f32 / 16777216.0,
+            vx: (next(&mut seed) % 15) as f32 - 7.0,
+            vy: (next(&mut seed) % 31) as f32 + 55.0,
+            size: (next(&mut seed) % 24) as f32 + 12.0,
+        };
+        i += 1;
+    }
+    flakes
+}
+
+const SNOWFLAKES: [Snowflake; SNOWFLAKE_COUNT] = snowflakes();
+
+fn holiday_elapsed(elapsed_s: f64) -> f64 {
+    HOLIDAY_START.with(|start| {
+        let initial = match start.get() {
+            Some(initial) if initial <= elapsed_s => initial,
+            _ => {
+                start.set(Some(elapsed_s));
+                elapsed_s
+            }
+        };
+        elapsed_s - initial
+    })
+}
+
+fn push_holiday(out: &mut Vec<Actor>, params: &Params, elapsed_s: f64) {
+    let (w, h) = (screen_width(), screen_height());
+    let t = holiday_elapsed(elapsed_s);
+    out.reserve(2 + SNOWFLAKE_COUNT);
+    // The original uses a black-to-#061f4f gradient. Fade a black quad over
+    // the blue one to reproduce its vertical corner colors.
+    out.push(act!(quad:
+        align(0.0, 0.0): xy(0.0, 0.0): zoomto(w, h):
+        diffuse(6.0 / 255.0, 31.0 / 255.0, 79.0 / 255.0, 1.0): z(-100)
+    ));
+    out.push(act!(quad:
+        align(0.0, 0.0): xy(0.0, 0.0): zoomto(w, h):
+        diffuse(0.0, 0.0, 0.0, 1.0): fadebottom(1.0): z(-99)
+    ));
+    let alpha = (t.min(1.0) as f32) * params.alpha_mul;
+    for flake in &SNOWFLAKES {
+        // Wrap past the screen edges, including the reference's 50px buffer.
+        // Compute from the shared clock, so particles never accumulate drift
+        // when a frame is skipped or the animation crosses screen boundaries.
+        let x = ((f64::from(flake.x * (w + 80.0)) + f64::from(flake.vx) * t)
+            .rem_euclid(f64::from(w + 80.0))
+            - 40.0) as f32;
+        let y = ((f64::from(flake.y * (h + 80.0) + 60.0) + f64::from(flake.vy) * t)
+            .rem_euclid(f64::from(h + 150.0))
+            - 100.0) as f32;
+        out.push(act!(sprite_static(crate::holiday::SNOWFLAKE_TEXTURE):
+            align(0.5, 0.5): xy(x, y): setsize(flake.size, flake.size):
+            diffuse(1.0, 1.0, 1.0, alpha): z(-98)
+        ));
+    }
+}
 
 #[derive(Clone, Copy)]
 struct TiledStyleState;
@@ -124,6 +212,11 @@ impl State {
     }
 
     pub fn push_at_elapsed(&self, out: &mut Vec<Actor>, params: Params, elapsed_s: f64) {
+        if params.visual_policy.holiday_cheer {
+            push_holiday(out, &params, elapsed_s);
+            return;
+        }
+        HOLIDAY_START.with(|start| start.set(None));
         if matches!(params.visual_policy.background, VisualBackgroundView::Ecs15) {
             push_ecs15(out, &params);
             return;
@@ -350,6 +443,61 @@ mod tests {
                 srpg10_tint: style.is_srpg() && variant == SrpgVariant::Srpg10,
                 ..crate::views::SimplyLoveVisualPolicyView::default()
             },
+        }
+    }
+
+    #[test]
+    fn holiday_snow_replaces_each_style_moves_and_restores_normal_background() {
+        let state = State::new();
+        HOLIDAY_START.with(|start| start.set(None));
+        for background in [
+            VisualBackgroundView::Tiled,
+            VisualBackgroundView::Technique,
+            VisualBackgroundView::Srpg,
+            VisualBackgroundView::Ecs15,
+        ] {
+            let holiday_params = || {
+                let mut params = params_for(background, VisualStyle::Hearts, SrpgVariant::Srpg9);
+                params.visual_policy.holiday_cheer = true;
+                params
+            };
+            let initial = state.build_at_elapsed(holiday_params(), 100.0);
+            assert_eq!(initial.len(), SNOWFLAKE_COUNT + 2);
+            let moved = state.build_at_elapsed(holiday_params(), 101.0);
+            for (index, (a, b)) in initial[2..].iter().zip(&moved[2..]).enumerate() {
+                let Actor::Sprite {
+                    source,
+                    offset,
+                    tint,
+                    ..
+                } = a
+                else {
+                    panic!("expected snowflake")
+                };
+                let Actor::Sprite {
+                    source: moved_source,
+                    offset: moved_offset,
+                    tint: moved_tint,
+                    ..
+                } = b
+                else {
+                    panic!("expected moving snowflake")
+                };
+                assert_eq!(
+                    source.texture_key(),
+                    Some(crate::holiday::SNOWFLAKE_TEXTURE)
+                );
+                assert_eq!(moved_source.texture_key(), source.texture_key());
+                assert_eq!(tint[3], 0.0);
+                assert_eq!(moved_tint[3], 0.65);
+                let span = screen_height() + 150.0;
+                let expected_y =
+                    (offset[1] + 100.0 + SNOWFLAKES[index].vy).rem_euclid(span) - 100.0;
+                assert!((moved_offset[1] - expected_y).abs() < 0.001);
+            }
+            let normal = state.build_at_elapsed(params(), 102.0);
+            assert_eq!(normal.len(), 11);
+            assert!(!normal.iter().any(|actor| matches!(actor, Actor::Sprite { source, .. } if source.texture_key() == Some(crate::holiday::SNOWFLAKE_TEXTURE))));
         }
     }
 
