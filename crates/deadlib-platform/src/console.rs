@@ -134,7 +134,7 @@ mod imp {
                 FILE_ATTRIBUTE_NORMAL,
                 null_mut(),
             );
-            (handle != INVALID_HANDLE_VALUE).then_some(handle)
+            (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(handle)
         }
     }
 }
