@@ -1,5 +1,5 @@
 use super::Screen;
-use crate::{SimplyLoveTheme, visual_styles};
+use crate::{SimplyLoveTheme, resources::HOLIDAY_SUMMARY_MUSIC, visual_styles};
 use deadsync_assets::{audio_folder::random_music_path, resolve_asset_path};
 use deadsync_config::theme::{SrpgVariant, VisualStyle};
 use deadsync_theme::{ThemeTransitionAudio, TransitionKind, TransitionMusic};
@@ -8,6 +8,7 @@ use std::path::PathBuf;
 #[derive(Clone, Copy)]
 pub struct TransitionAudioContext {
     pub menu_music_enabled: bool,
+    pub holiday_active: bool,
     pub style: VisualStyle,
     pub variant: SrpgVariant,
 }
@@ -17,6 +18,7 @@ enum Cue {
     Menu,
     Course,
     Credits,
+    HolidaySummary,
     GameOver(&'static str),
 }
 
@@ -26,11 +28,13 @@ impl Cue {
             Self::Menu => visual_styles::resolve_menu_music_path(
                 context.style,
                 context.variant,
+                context.holiday_active,
                 random_music_path,
                 resolve_asset_path,
             ),
             Self::Course => resolve_asset_path("assets/music/select_course (loop).ogg"),
             Self::Credits => resolve_asset_path("assets/music/credits.ogg"),
+            Self::HolidaySummary => resolve_asset_path(HOLIDAY_SUMMARY_MUSIC),
             Self::GameOver(path) => resolve_asset_path(path),
         }
     }
@@ -44,6 +48,7 @@ fn cue(screen: Screen, kind: TransitionKind, context: TransitionAudioContext) ->
         }
         Screen::SelectCourse if kind == TransitionKind::Global => Some(Cue::Course),
         Screen::Credits if kind == TransitionKind::Global => Some(Cue::Credits),
+        Screen::EvaluationSummary if context.holiday_active => Some(Cue::HolidaySummary),
         Screen::GameOver => {
             visual_styles::gameover_music_asset_path(context.style, context.variant)
                 .map(Cue::GameOver)
@@ -70,7 +75,7 @@ fn transition_audio(
     match cue(to, kind, context) {
         Some(cue) if previous != Some(cue) => TransitionMusic::Play {
             path: resolve_cue(cue, context),
-            looping: !matches!(cue, Cue::GameOver(_)),
+            looping: !matches!(cue, Cue::GameOver(_) | Cue::HolidaySummary),
         },
         Some(_) => TransitionMusic::Keep,
         None if keep_preview => TransitionMusic::Keep,
@@ -101,6 +106,7 @@ mod tests {
 
     const CONTEXT: TransitionAudioContext = TransitionAudioContext {
         menu_music_enabled: true,
+        holiday_active: false,
         style: VisualStyle::Hearts,
         variant: SrpgVariant::Srpg9,
     };
@@ -190,6 +196,76 @@ mod tests {
                 |_, _| panic!("this route must not start a track"),
             );
             assert_eq!(audio, TransitionMusic::Stop);
+        }
+    }
+
+    #[test]
+    fn holiday_summary_is_a_one_shot_independent_of_menu_music_and_style() {
+        let context = TransitionAudioContext {
+            holiday_active: true,
+            menu_music_enabled: false,
+            style: VisualStyle::Thonk,
+            ..CONTEXT
+        };
+        for kind in [TransitionKind::Actors, TransitionKind::Global] {
+            let audio = transition_audio(
+                Screen::Evaluation,
+                Screen::EvaluationSummary,
+                kind,
+                context,
+                |cue, _| {
+                    assert_eq!(cue, Cue::HolidaySummary);
+                    HOLIDAY_SUMMARY_MUSIC.into()
+                },
+            );
+            assert_eq!(
+                audio,
+                TransitionMusic::Play {
+                    path: HOLIDAY_SUMMARY_MUSIC.into(),
+                    looping: false,
+                }
+            );
+            assert_eq!(
+                transition_audio(
+                    Screen::EvaluationSummary,
+                    Screen::Initials,
+                    kind,
+                    context,
+                    |_, _| unreachable!(),
+                ),
+                TransitionMusic::Stop
+            );
+            assert_eq!(
+                transition_audio(
+                    Screen::Evaluation,
+                    Screen::EvaluationSummary,
+                    kind,
+                    CONTEXT,
+                    |_, _| unreachable!(),
+                ),
+                TransitionMusic::Stop
+            );
+        }
+    }
+
+    #[test]
+    fn holiday_menu_music_still_respects_menu_music_setting() {
+        for kind in [TransitionKind::Actors, TransitionKind::Global] {
+            for screen in [
+                Screen::SelectColor,
+                Screen::SelectStyle,
+                Screen::SelectPlayMode,
+            ] {
+                let context = TransitionAudioContext {
+                    holiday_active: true,
+                    menu_music_enabled: false,
+                    ..CONTEXT
+                };
+                assert_eq!(
+                    transition_audio(Screen::Menu, screen, kind, context, |_, _| unreachable!()),
+                    TransitionMusic::Stop
+                );
+            }
         }
     }
 

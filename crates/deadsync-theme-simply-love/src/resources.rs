@@ -170,6 +170,8 @@ pub const GOLF_PANE_PATTERN_TEXTURE_SIZE: [u32; 2] = [1000, 800];
 
 pub const BASE_TEXTURE_ASSETS: &[TextureAssetSpec] = &[
     texture_asset("logo.png"),
+    texture_asset(crate::holiday::HAT_TEXTURE),
+    texture_asset(crate::holiday::SNOWFLAKE_TEXTURE),
     texture_asset(GOLF_PANE_PATTERN_TEXTURE),
     texture_asset("init_arrow.png"),
     texture_asset("dance.png"),
@@ -781,15 +783,25 @@ pub fn menu_music_override_dir(style: VisualStyle, variant: SrpgVariant) -> Stri
     )
 }
 
+pub(crate) const HOLIDAY_MENU_MUSIC: &str = "assets/music/HolidayCheer (loop).ogg";
+pub(crate) const HOLIDAY_SUMMARY_MUSIC: &str = "assets/music/jinglebells.ogg";
+
 pub fn resolve_menu_music_path(
     style: VisualStyle,
     variant: SrpgVariant,
+    holiday_active: bool,
     random_music_path: impl FnOnce(&str) -> Option<PathBuf>,
     resolve_asset_path: impl FnOnce(&str) -> PathBuf,
 ) -> PathBuf {
     let override_dir = menu_music_override_dir(style, variant);
-    random_music_path(&override_dir)
-        .unwrap_or_else(|| resolve_asset_path(menu_music_asset_path(style, variant)))
+    random_music_path(&override_dir).unwrap_or_else(|| {
+        let bundled_path = if holiday_active && style != VisualStyle::Thonk {
+            HOLIDAY_MENU_MUSIC
+        } else {
+            menu_music_asset_path(style, variant)
+        };
+        resolve_asset_path(bundled_path)
+    })
 }
 
 pub fn all_assets() -> impl Iterator<Item = &'static Assets> {
@@ -868,6 +880,8 @@ pub fn bundled_music_asset_paths() -> impl Iterator<Item = &'static str> {
         "assets/music/credits.ogg",
         SRPG10_GAMEOVER_MUSIC,
         ECS15_GAMEOVER_MUSIC,
+        HOLIDAY_MENU_MUSIC,
+        HOLIDAY_SUMMARY_MUSIC,
     ]
     .into_iter()
     .chain(all_assets().map(|assets| assets.menu_music))
@@ -1194,17 +1208,20 @@ mod tests {
 
     #[test]
     fn resolve_menu_music_path_prefers_override_folder_pick() {
-        let resolved = resolve_menu_music_path(
-            VisualStyle::Hearts,
-            SrpgVariant::Srpg9,
-            |folder| Some(PathBuf::from(format!("{folder}/custom.ogg"))),
-            |path| PathBuf::from(path),
-        );
+        for holiday_active in [false, true] {
+            let resolved = resolve_menu_music_path(
+                VisualStyle::Hearts,
+                SrpgVariant::Srpg9,
+                holiday_active,
+                |folder| Some(PathBuf::from(format!("{folder}/custom.ogg"))),
+                |path| PathBuf::from(path),
+            );
 
-        assert_eq!(
-            resolved,
-            PathBuf::from("assets/music/menu/hearts/custom.ogg")
-        );
+            assert_eq!(
+                resolved,
+                PathBuf::from("assets/music/menu/hearts/custom.ogg")
+            );
+        }
     }
 
     #[test]
@@ -1212,6 +1229,7 @@ mod tests {
         let resolved = resolve_menu_music_path(
             VisualStyle::Hearts,
             SrpgVariant::Srpg9,
+            false,
             |_| None,
             |path| PathBuf::from(path),
         );
@@ -1220,10 +1238,31 @@ mod tests {
     }
 
     #[test]
+    fn holiday_menu_music_replaces_bundled_styles_except_thonk() {
+        for style in VisualStyle::ALL {
+            let resolved = resolve_menu_music_path(
+                style,
+                SrpgVariant::Srpg10,
+                true,
+                |_| None,
+                |path| PathBuf::from(path),
+            );
+            let expected = if style == VisualStyle::Thonk {
+                menu_music_asset_path(style, SrpgVariant::Srpg10)
+            } else {
+                HOLIDAY_MENU_MUSIC
+            };
+            assert_eq!(resolved, PathBuf::from(expected));
+        }
+    }
+
+    #[test]
     fn bundled_music_assets_are_deduped_by_callers_not_table() {
         let paths: Vec<_> = bundled_music_asset_paths().collect();
         assert!(paths.contains(&SRPG10_GAMEOVER_MUSIC));
         assert!(paths.contains(&"assets/music/in_two (loop).ogg"));
+        assert!(paths.contains(&HOLIDAY_MENU_MUSIC));
+        assert!(paths.contains(&HOLIDAY_SUMMARY_MUSIC));
     }
 
     #[test]

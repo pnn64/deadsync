@@ -67,6 +67,7 @@ pub struct SimplyLoveVisualPolicyView {
     pub title_logo_texture_key: Option<&'static str>,
     pub srpg10_tint: bool,
     pub screen_bar: ScreenBarBackgroundView,
+    pub holiday_cheer: bool,
 }
 
 impl PartialEq for SimplyLoveVisualPolicyView {
@@ -80,6 +81,7 @@ impl PartialEq for SimplyLoveVisualPolicyView {
             && self.title_logo_texture_key == other.title_logo_texture_key
             && self.srpg10_tint == other.srpg10_tint
             && self.screen_bar == other.screen_bar
+            && self.holiday_cheer == other.holiday_cheer
     }
 }
 
@@ -131,13 +133,16 @@ impl SimplyLoveVisualPolicyView {
             },
             srpg10_tint: srpg10,
             screen_bar,
+            holiday_cheer: crate::holiday::active(config),
         }
     }
 
     /// The selected style's shared background movie, if video is enabled.
     #[must_use]
     pub fn background_video(self, enabled: bool) -> Option<&'static str> {
-        self.assets.shared_background_video.filter(|_| enabled)
+        self.assets
+            .shared_background_video
+            .filter(|_| enabled && !self.holiday_cheer)
     }
 
     /// ECS15 replaces menu backdrops but retains Technique on music selection.
@@ -174,6 +179,7 @@ impl Default for SimplyLoveVisualPolicyView {
             title_logo_texture_key: None,
             srpg10_tint: false,
             screen_bar: ScreenBarBackgroundView::Default,
+            holiday_cheer: false,
         }
     }
 }

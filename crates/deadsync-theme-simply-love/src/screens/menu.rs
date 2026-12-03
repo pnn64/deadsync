@@ -22,7 +22,7 @@ use deadsync_input::{InputEvent, VirtualAction};
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use deadlib_present::space::{screen_center_x, screen_height, screen_width};
+use deadlib_present::space::{screen_center_x, screen_center_y, screen_height, screen_width};
 
 type ThemeEffect<R> = deadsync_theme::ThemeEffect<Screen, R>;
 
@@ -42,6 +42,7 @@ const FOCUS_GLOW_IN: f32 = 0.1;
 const FOCUS_GLOW_OUT: f32 = 0.05;
 const FOCUS_GLOW_ALPHA: f32 = 0.5;
 const ATTRACT_TIMEOUT: f32 = 30.0;
+const HAT_DROP_DURATION: f32 = 1.333;
 const MENU_TEXT_SHADOW: f32 = 0.5;
 const SRPG10_TEXT_SHADOW: f32 = 0.4;
 
@@ -212,6 +213,7 @@ pub struct State {
     menu_lr_undo: [i8; 2],
     row_anims: [RowAnim; MAX_OPTION_COUNT],
     idle_elapsed: f32,
+    hat_drop_elapsed: f32,
 }
 
 impl ThemeMainMenu for crate::SimplyLoveTheme {
@@ -320,6 +322,7 @@ pub fn init() -> State {
             ROW_UNFOCUSED,
         ],
         idle_elapsed: 0.0,
+        hat_drop_elapsed: 0.0,
     }
 }
 
@@ -443,7 +446,11 @@ pub fn update<R>(state: &mut State, dt: f32) -> ThemeEffect<R> {
 }
 
 pub fn update_attract<R>(state: &mut State, dt: f32) -> ThemeEffect<R> {
-    if !dt.is_finite() || dt <= 0.0 || state.idle_elapsed >= ATTRACT_TIMEOUT {
+    if !dt.is_finite() || dt <= 0.0 {
+        return ThemeEffect::None;
+    }
+    state.hat_drop_elapsed = (state.hat_drop_elapsed + dt).min(HAT_DROP_DURATION);
+    if state.idle_elapsed >= ATTRACT_TIMEOUT {
         return ThemeEffect::None;
     }
     state.idle_elapsed = (state.idle_elapsed + dt).min(ATTRACT_TIMEOUT);
@@ -843,6 +850,18 @@ pub fn push_actors(
             shadow_len[1] *= logo_shadow_scale;
         }
         actors.push(actor);
+    }
+
+    if visual_policy.holiday_cheer {
+        // The reference drops the hat to eight pixels above the logo's top.
+        // Keep that offset on DeadSync's own logo and event-logo layouts.
+        let progress = decelerate((state.hat_drop_elapsed / HAT_DROP_DURATION).clamp(0.0, 1.0));
+        let y = mix(screen_center_y() - 636.0 / 2.0, lp.top_margin - 8.0, progress);
+        actors.push(act!(sprite_static(crate::holiday::HAT_TEXTURE):
+            align(0.5, 0.5): xy(screen_center_x() + 130.0, y):
+            setsize(748.0 * 0.225, 636.0 * 0.225): rotationz(-15.0):
+            diffuse(1.0, 1.0, 1.0, brand_alpha)
+        ));
     }
 
     let mut info_color = [1.0, 1.0, 1.0, 1.0];
@@ -1250,6 +1269,46 @@ mod tests {
             .expect("expected ordinary title logo");
         approx(shadow_len[0], 0.375);
         approx(shadow_len[1], -0.375);
+    }
+
+    #[test]
+    fn christmas_hat_drops_on_entry_and_fades_with_title_brand() {
+        let mut state = init();
+        let policy = crate::views::SimplyLoveVisualPolicyView {
+            holiday_cheer: true,
+            ..Default::default()
+        };
+        let hat = |state: &State, policy, exit_elapsed| {
+            let mut actors = Vec::new();
+            push_actors(&mut actors, state, None, 1.0, None, exit_elapsed, policy);
+            actors.iter().find_map(|actor| match actor {
+                Actor::Sprite {
+                    source,
+                    offset,
+                    tint,
+                    rot_z_deg,
+                    ..
+                } if source.texture_key() == Some(crate::holiday::HAT_TEXTURE) => {
+                    Some((*offset, *tint, *rot_z_deg))
+                }
+                _ => None,
+            })
+        };
+        let (start, _, rotation) = hat(&state, policy, None).unwrap();
+        approx(start[0], screen_center_x() + 130.0);
+        approx(start[1], screen_center_y() - 318.0);
+        approx(rotation, -15.0);
+        let _ = update_attract::<()>(&mut state, HAT_DROP_DURATION);
+        let (end, tint, _) = hat(&state, policy, None).unwrap();
+        approx(end[1], LogoParams::default().top_margin - 8.0);
+        approx(tint[3], 1.0);
+        let (_, tint, _) = hat(&state, policy, Some(BRAND_EXIT_DURATION)).unwrap();
+        approx(tint[3], 0.0);
+        assert!(
+            hat(&state, crate::views::SimplyLoveVisualPolicyView::default(), None).is_none()
+        );
+        reset_for_entry(&mut state);
+        approx(hat(&state, policy, None).unwrap().0[1], start[1]);
     }
 
     #[test]

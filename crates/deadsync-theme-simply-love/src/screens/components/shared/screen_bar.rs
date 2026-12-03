@@ -159,6 +159,9 @@ const fn bar_background(
 
     match policy.screen_bar {
         ScreenBarBackgroundView::Default if transparent => None,
+        ScreenBarBackgroundView::Default if policy.holiday_cheer => {
+            Some(Background::Color([0.0, 0.0, 0.0, 0.9]))
+        }
         ScreenBarBackgroundView::Default => Some(Background::Color(
             deadlib_present::color::rgba_hex("#a6a6a6"),
         )),
@@ -434,6 +437,21 @@ mod tests {
         };
         assert!(matches!(
             background,
+            Some(Background::Color([0.1, 0.2, 0.3, 1.0]))
+        ));
+    }
+
+    #[test]
+    fn holiday_darkens_default_bars_but_respects_custom_colors() {
+        let mut params = empty_bar_params();
+        params.visual_policy.holiday_cheer = true;
+        assert!(matches!(
+            bar_background(false, ScreenBarContext::Normal, params.visual_policy),
+            Some(Background::Color([0.0, 0.0, 0.0, 0.9]))
+        ));
+        params.visual_policy.screen_bar = ScreenBarBackgroundView::Colored([0.1, 0.2, 0.3, 1.0]);
+        assert!(matches!(
+            bar_background(false, ScreenBarContext::Normal, params.visual_policy),
             Some(Background::Color([0.1, 0.2, 0.3, 1.0]))
         ));
     }

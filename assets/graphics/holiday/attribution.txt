@@ -1,0 +1,11 @@
+The Santa hat, snowflake, HolidayCheer (loop).ogg and jinglebells.ogg
+are from the Simply Love SM5 Christmas Easter egg for ITGmania.
+https://github.com/Simply-Love/Simply-Love-SM5
+
+Source paths in the reference theme:
+BGAnimations/ScreenTitleMenu underlay/hat.png
+BGAnimations/_shared background/snowflake.png
+Sounds/_common menu music/HolidayCheer (loop).ogg
+Sounds/jinglebells.ogg
+
+Ported from the itgmania-release checkout at bebf3f3bfba7cb5f73b1c6d74a0cbb69b8a6ebe6.

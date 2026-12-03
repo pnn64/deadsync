@@ -227,6 +227,14 @@ impl App {
             }
         }
         if prev != target {
+            // Refresh the local-calendar rule on screen entry as well as on
+            // config changes, so an arcade left running crosses months.
+            self.frame_policy.visual.holiday_cheer =
+                deadsync_theme_simply_love::holiday::active(&self.frame_config);
+            self.frame_policy.theme_background_video = self
+                .frame_policy
+                .visual
+                .background_video(self.frame_policy.show_video_backgrounds);
             self.mark_screen_entry_runtime_dirty(target);
             if matches!(prev, CurrentScreen::SelectMusic | CurrentScreen::SelectCourse)
                 && let Some(backend) = self.backend.as_mut()

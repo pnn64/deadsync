@@ -172,7 +172,7 @@ pub fn push_actors(
 
     // 1) Animated heart background with a short cross-fade between colors.
     let a = (state.bg_fade_t / BG_FADE_DURATION).clamp(0.0, 1.0);
-    if a >= 1.0 || state.bg_from_index == state.bg_to_index {
+    if visual_policy.holiday_cheer || a >= 1.0 || state.bg_from_index == state.bg_to_index {
         // No active fade: draw a single layer + normal backdrop
         state.bg.push(
             actors,
@@ -623,6 +623,29 @@ mod tests {
                 crate::SimplyLoveConfigRequest::PersistColor(index)
             )) if index == expected
         ));
+    }
+
+    #[test]
+    fn christmas_background_is_not_duplicated_during_color_crossfade() {
+        crate::tests::init_paths();
+        let mut state = init(SelectFlowRuntimeView::default());
+        state.bg_from_index = 0;
+        state.bg_to_index = 1;
+        state.bg_fade_t = BG_FADE_DURATION * 0.5;
+        let mut actors = Vec::new();
+        push_actors(
+            &mut actors,
+            &state,
+            1.0,
+            crate::views::SimplyLoveVisualPolicyView {
+                holiday_cheer: true,
+                ..Default::default()
+            },
+        );
+        let snowflakes = actors.iter().filter(|actor| {
+            matches!(actor, Actor::Sprite { source, .. } if source.texture_key() == Some(crate::holiday::SNOWFLAKE_TEXTURE))
+        }).count();
+        assert_eq!(snowflakes, 200);
     }
 
     #[test]

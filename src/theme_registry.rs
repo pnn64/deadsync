@@ -61,6 +61,7 @@ const FALLBACK_TRANSITIONS: ScreenTransitionMount = ScreenTransitionMount {
             kind,
             TransitionAudioContext {
                 menu_music_enabled: config.menu_music,
+                holiday_active: deadsync_theme_simply_love::holiday::active(config),
                 style: config.visual_style,
                 variant: config.srpg_variant,
             },
