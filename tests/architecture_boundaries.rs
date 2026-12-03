@@ -8753,11 +8753,41 @@ fn playback_supplies_track_identity_to_the_hosts_gain_lookup() {
 }
 
 #[test]
+fn audio_resampler_has_no_production_dependencies() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crates");
+    let native =
+        read_source(root.join("deadlib-audio-resample/Cargo.toml")).expect("resampler manifest");
+    for header in native
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('['))
+    {
+        assert!(
+            !header.contains("dependencies") || header.contains("dev-dependencies"),
+            "resampler has a production dependency section: {header}"
+        );
+    }
+    for name in ["deadlib-audio", "deadlib-audio-decode"] {
+        let package = root.join(name);
+        let manifest = read_source(package.join("Cargo.toml")).expect("audio manifest");
+        assert!(!manifest.contains("rubato"), "{name} still depends on Rubato");
+        for file in production_rust_files(&package.join("src")) {
+            assert!(
+                !production_source(&file).contains("rubato::"),
+                "{} uses Rubato",
+                file.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn audio_machinery_is_engine_owned_and_playback_policy_is_game_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for relative in [
         "crates/deadlib-audio-decode/src/lib.rs",
         "crates/deadlib-audio-decode/src/resample.rs",
+        "crates/deadlib-audio-resample/src/lib.rs",
         "crates/deadlib-audio/src/stream.rs",
         "crates/deadlib-audio/src/stream/runtime.rs",
         "crates/deadlib-audio/src/stream/processing.rs",
@@ -8778,7 +8808,11 @@ fn audio_machinery_is_engine_owned_and_playback_policy_is_game_owned() {
         );
     }
 
-    for name in ["deadlib-audio", "deadlib-audio-decode"] {
+    for name in [
+        "deadlib-audio",
+        "deadlib-audio-decode",
+        "deadlib-audio-resample",
+    ] {
         let manifest = read_source(root.join("crates").join(name).join("Cargo.toml"))
             .expect("engine audio manifest should be readable");
         assert!(
@@ -8846,6 +8880,7 @@ fn audio_machinery_is_engine_owned_and_playback_policy_is_game_owned() {
         let source = production_source(&file);
         for token in AUDIO_STREAM_FORBIDDEN_TOKENS.iter().copied().chain([
             "rubato::",
+            "deadlib_audio_resample::",
             "SolaStretcher",
             "thread::spawn",
             "command_receiver.recv()",

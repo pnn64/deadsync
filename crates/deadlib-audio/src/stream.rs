@@ -12,15 +12,13 @@ mod stretch;
 use deadlib_audio_core::{MusicBlockTiming, MusicBlockWriter, normalized_music_rate};
 use deadlib_audio_decode as decode;
 use deadlib_audio_decode::resample::{
-    OUT_FRAMES_PER_CALL, PLANAR_INPUT_CAP_FRAMES, PlanarAccum, append_channel_mapped_i16,
-    apply_fade_envelope, drop_front_samples, resampler_params, saturating_i64_from_u64,
-    write_channel_mapped_i16, write_resampler_output,
+    PLANAR_INPUT_CAP_FRAMES, PlanarAccum, append_channel_mapped_i16, apply_fade_envelope,
+    drop_front_samples, saturating_i64_from_u64, write_channel_mapped_i16, write_resampler_output,
 };
+use deadlib_audio_resample::{OUTPUT_FRAMES as OUT_FRAMES_PER_CALL, Resampler, SINC_LEN};
 #[cfg(windows)]
 use deadlib_platform::windows_rt::{ThreadRole, boost_current_thread};
 use log::{debug, error, warn};
-use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
-use rubato::{Async, FixedAsync, Indexing, ResampleError, Resampler, ResamplerConstructionError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -71,46 +69,11 @@ const MAX_SFX_PREALLOC_SAMPLES: usize = 8 * 1024 * 1024;
 /// a rate like 1.0001 could activate SOLA without triggering rebuild).
 const RATE_EPS: f32 = 0.0005;
 
-fn new_resampler(
-    ratio: f64,
-    max_relative_ratio: f64,
-    channels: usize,
-) -> Result<Async<f32>, ResamplerConstructionError> {
-    Async::new_sinc(
-        ratio,
-        max_relative_ratio,
-        &resampler_params(),
-        OUT_FRAMES_PER_CALL,
-        channels,
-        FixedAsync::Output,
-    )
-}
-
-// Both packet data and EOF padding already own planar vectors. The adapter
-// borrows them directly; Indexing selects the live prefix without allocating
-// per-channel slice handles, including for layouts wider than 7.1.
-fn process_resampler(
-    resampler: &mut Async<f32>,
-    input: &[Vec<f32>],
-    input_offset: usize,
-    output: &mut [Vec<f32>],
-) -> Result<(usize, usize), ResampleError> {
-    let channels = resampler.nbr_channels();
-    let input_frames = input_offset + resampler.input_frames_next();
-    let input = SequentialSliceOfVecs::new(input, channels, input_frames)
-        .expect("planar input holds every requested frame after the offset");
-    let output_frames = resampler.output_frames_max();
-    let mut output = SequentialSliceOfVecs::new_mut(output, channels, output_frames)
-        .expect("resampler output allocation matches its channel and frame counts");
-    let indexing = Indexing::new().input_offset(input_offset);
-    resampler.process_into_buffer(&input, &mut output, Some(&indexing))
-}
-
 fn compat_lead_frames(ratio: f64) -> usize {
     // Rubato 0.16 obtained the sinc lookahead by requesting extra input before
-    // its first fixed-output block. Rubato 4 emits that lookahead as leading
-    // output instead, so trim the equivalent frames to preserve our alignment.
-    let half_sinc = resampler_params().sinc_len / 2;
+    // its first fixed-output block. Our resampler preserves the later
+    // Rubato behavior and emits that lookahead as leading output instead.
+    let half_sinc = SINC_LEN / 2;
     (half_sinc.saturating_sub(1) as f64 * ratio).round() as usize
 }
 
@@ -207,7 +170,7 @@ struct MusicBackpressure {
     transition_published: usize,
 }
 
-// Keep enough already-decoded audio to cover the measured Ogg + rubato rebuild
+// Keep enough already-decoded audio to cover the measured Ogg + sinc rebuild
 // after a live rate change. The producer then refills in roughly 100 ms batches;
 // the 700 ms pool still leaves about 200 ms of unpublished transition capacity.
 const MUSIC_LOW_WATER_MS: usize = 400;
@@ -1184,7 +1147,7 @@ fn resample_sfx(
     }
 
     let ratio = f64::from(out_hz) / f64::from(in_hz);
-    let mut resampler = new_resampler(ratio, 1.0, in_ch)?;
+    let mut resampler = Resampler::new(ratio, 1.0, in_ch)?;
 
     let mut in_planar = PlanarAccum::new(in_ch, PLANAR_INPUT_CAP_FRAMES);
     let mut resample_out = vec![vec![0.0; resampler.output_frames_max()]; in_ch];
@@ -1203,13 +1166,13 @@ fn resample_sfx(
             if in_planar.available_frames() < need {
                 break;
             }
-            let produced_frames = process_resampler(
-                &mut resampler,
-                &in_planar.channels,
-                in_planar.start_frame,
-                &mut resample_out,
-            )?
-            .1;
+            let produced_frames = resampler
+                .process(
+                    &in_planar.channels,
+                    in_planar.start_frame,
+                    &mut resample_out,
+                )?
+                .1;
             in_planar.consume_frames(need);
             if produced_frames == 0 {
                 break;
@@ -1226,13 +1189,9 @@ fn resample_sfx(
         for channel in &mut in_planar.channels {
             channel.resize(start + need, 0.0);
         }
-        let produced_frames = process_resampler(
-            &mut resampler,
-            &in_planar.channels,
-            start,
-            &mut resample_out,
-        )?
-        .1;
+        let produced_frames = resampler
+            .process(&in_planar.channels, start, &mut resample_out)?
+            .1;
         if produced_frames > 0 {
             write_resampler_output(&resample_out, produced_frames, out_ch, &mut out_tmp);
             trim_resampler_lead(&mut out_tmp, out_ch, &mut resampler_lead_frames);
@@ -1245,8 +1204,9 @@ fn resample_sfx(
     for channel in &mut in_planar.channels {
         channel.resize(need, 0.0);
     }
-    let produced_frames =
-        process_resampler(&mut resampler, &in_planar.channels, 0, &mut resample_out)?.1;
+    let produced_frames = resampler
+        .process(&in_planar.channels, 0, &mut resample_out)?
+        .1;
     if produced_frames > 0 {
         write_resampler_output(&resample_out, produced_frames, out_ch, &mut out_tmp);
         trim_resampler_lead(&mut out_tmp, out_ch, &mut resampler_lead_frames);
