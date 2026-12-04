@@ -144,15 +144,18 @@ impl<T> Arena<T> {
     /// Reserve several future insertions without publishing any identities.
     #[inline]
     pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), Error> {
-        self.reserve_slots::<false>(additional)
+        self.reserve_slots::<false, false>(additional)
     }
 
     pub(crate) fn try_reserve_exact(&mut self, additional: usize) -> Result<(), Error> {
-        self.reserve_slots::<true>(additional)
+        self.reserve_slots::<true, false>(additional)
     }
 
     #[inline]
-    fn reserve_slots<const EXACT: bool>(&mut self, additional: usize) -> Result<(), Error> {
+    fn reserve_slots<const EXACT: bool, const COMPACT: bool>(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), Error> {
         let additional = additional.saturating_sub(self.free.len());
         if additional == 0 {
             return Ok(());
@@ -169,23 +172,39 @@ impl<T> Arena<T> {
         if self.has_reserved_slots(total) {
             return Ok(());
         }
-        self.grow_slots::<EXACT>(additional, total, marks)
+        self.grow_slots::<EXACT, COMPACT>(additional, total, marks)
     }
 
     /// The free list covers every slot, so removing objects never allocates.
     #[cold]
-    fn grow_slots<const EXACT: bool>(
+    fn grow_slots<const EXACT: bool, const COMPACT: bool>(
         &mut self,
         additional: usize,
         total: usize,
         marks: usize,
     ) -> Result<(), Error> {
+        let capacity = self.values.capacity();
+        let compact = COMPACT && capacity >= 4096 && self.memory().uses_global_allocator();
+        // Intern arenas retain their high-water mark across sweeps. Grow
+        // their large columns together in smaller increments.
+        let total = if compact {
+            if total > capacity {
+                total.max(capacity.saturating_add(capacity / 4).min(u32::MAX as usize))
+            } else {
+                capacity
+            }
+        } else {
+            total
+        };
+        let additional = if compact { total - self.values.len() } else { additional };
+        let marks = if compact { total.div_ceil(64) } else { marks };
+        let exact = EXACT || compact;
         let before = self.storage_bytes();
         let reserved = (|| {
-            self.values.reserve(additional, EXACT)?;
-            self.generations.reserve(additional, EXACT)?;
-            self.free.reserve(total - self.free.len(), EXACT)?;
-            self.marks.reserve(marks - self.marks.len(), EXACT)?;
+            self.values.reserve(additional, exact)?;
+            self.generations.reserve(additional, exact)?;
+            self.free.reserve(total - self.free.len(), exact)?;
+            self.marks.reserve(marks - self.marks.len(), exact)?;
             if let Some(identities) = &mut self.identities {
                 identities.reserve(total)?;
             }
@@ -197,11 +216,20 @@ impl<T> Arena<T> {
         reserved
     }
     pub fn try_insert(&mut self, value: T) -> Result<u64, Error> {
+        self.insert_with_growth::<false>(value)
+    }
+
+    pub(crate) fn try_insert_compact(&mut self, value: T) -> Result<u64, Error> {
+        self.insert_with_growth::<true>(value)
+    }
+
+    #[inline]
+    fn insert_with_growth<const COMPACT: bool>(&mut self, value: T) -> Result<u64, Error> {
         let slot = if let Some(slot) = self.free.pop() {
             self.values[slot as usize] = Some(value);
             slot as usize
         } else {
-            self.try_reserve(1)?;
+            self.reserve_slots::<false, COMPACT>(1)?;
             let slot = self.values.len();
             self.values.push(Some(value));
             self.generations.push(1);
