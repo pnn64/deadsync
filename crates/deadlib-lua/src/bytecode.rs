@@ -1169,37 +1169,38 @@ impl Prototype {
     }
 
     fn verify(&self, prototypes: &[Prototype]) -> Result<(), Error> {
+        let code = self.code();
+        let metadata = self.metadata();
+        let constants = self.constants();
+        let string_bytes = self.constant_strings().len();
+        let registers = self.registers;
         let fail = |pc: usize, message: &'static str| {
             Error::new_static(
                 ErrorKind::Bytecode,
-                self.metadata()
-                    .get(pc)
-                    .map_or(0, |m| self.adjust_line(m.line)),
+                metadata.get(pc).map_or(0, |m| self.adjust_line(m.line)),
                 message,
             )
         };
-        let Some(gc_map_count) = self.gc_maps.verified_len(self.registers) else {
+        let Some(gc_map_count) = self.gc_maps.verified_len(registers) else {
             return Err(fail(0, "invalid program layout"));
         };
-        if self.registers > 256
-            || self.debug.stack > self.registers
-            || self.registers == 0
-            || self.params > self.registers
+        if registers > 256
+            || self.debug.stack > registers
+            || registers == 0
+            || self.params > registers
             || self.upvalues.len() > if self.debug.native.is_some() { 255 } else { 60 }
             || self.debug.native.as_ref().is_some_and(|n| {
-                n.stack == 0
-                    || n.stack > self.registers
-                    || n.wire.names > self.debug.upvalues().len()
+                n.stack == 0 || n.stack > registers || n.wire.names > self.debug.upvalues().len()
             })
-            || self.metadata().len() != self.code().len()
-            || self.metadata().iter().any(|m| {
+            || metadata.len() != code.len()
+            || metadata.iter().any(|m| {
                 (m.gc_live as u16 as usize) >= gc_map_count
                     || ((m.gc_live >> 16) as usize) >= gc_map_count
             })
-            || self.code().is_empty()
-            || self.constants().iter().any(|constant| {
+            || code.is_empty()
+            || constants.iter().any(|constant| {
                 matches!(constant, Constant::PooledString { start, end }
-                    if start > end || *end as usize > self.constant_strings().len())
+                    if start > end || *end as usize > string_bytes)
             })
             || self.debug.upvalues().len() != self.upvalues.len()
             || self
@@ -1212,13 +1213,13 @@ impl Prototype {
             || self.debug.active_lines().windows(2).any(|l| l[0] >= l[1])
             || self.debug.locals().iter().any(|l| {
                 l.start > l.end
-                    || l.end as usize > self.code().len()
-                    || l.register >= self.registers
+                    || l.end as usize > code.len()
+                    || l.register >= registers
                     || l.name.bytes(self.debug.names()).is_none()
             })
             || self.debug.calls().windows(2).any(|c| c[0].pc >= c[1].pc)
             || self.debug.calls().iter().any(|c| {
-                let Some(i) = self.code().get(c.pc as usize) else {
+                let Some(i) = code.get(c.pc as usize) else {
                     return true;
                 };
                 !matches!(i.op, Op::Call | Op::TailCall | Op::CallIter)
@@ -1234,9 +1235,8 @@ impl Prototype {
                         .iter()
                         .any(|&r| {
                             r >= i.a
-                                || u16::from(r) >= self.registers
-                                || self.gc_maps
-                                    [self.metadata()[c.pc as usize].gc_live as u16 as usize]
+                                || u16::from(r) >= registers
+                                || self.gc_maps[metadata[c.pc as usize].gc_live as u16 as usize]
                                     [usize::from(r) / 64]
                                     & (1u64 << (r % 64))
                                     == 0
@@ -1245,9 +1245,9 @@ impl Prototype {
         {
             return Err(fail(0, "invalid program layout"));
         }
-        for (pc, i) in self.code().iter().enumerate() {
+        for (pc, i) in code.iter().enumerate() {
             let reg = |r: u32| {
-                if r < u32::from(self.registers) {
+                if r < u32::from(registers) {
                     Ok(())
                 } else {
                     Err(fail(pc, "register out of bounds"))
@@ -1256,7 +1256,7 @@ impl Prototype {
             let range = |start: u32, count: u32| {
                 if start
                     .checked_add(count)
-                    .is_some_and(|end| end <= u32::from(self.registers))
+                    .is_some_and(|end| end <= u32::from(registers))
                 {
                     Ok(())
                 } else {
@@ -1346,10 +1346,10 @@ impl Prototype {
                         && (i.c > 1
                             || pc == 0
                             || !matches!(
-                                self.code()[pc - 1].op,
+                                code[pc - 1].op,
                                 Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
                             )
-                            || u16::from(self.code()[pc - 1].a) != i.b)
+                            || u16::from(code[pc - 1].a) != i.b)
                     {
                         return Err(fail(pc, "invalid comparison materialization"));
                     }
@@ -1372,7 +1372,7 @@ impl Prototype {
                     let operand = |value: u32| {
                         if value < RK {
                             reg(value)
-                        } else if (value - RK) as usize >= self.constants().len() {
+                        } else if (value - RK) as usize >= constants.len() {
                             Err(fail(pc, "constant operand out of bounds"))
                         } else {
                             Ok(())
@@ -1402,10 +1402,10 @@ impl Prototype {
                         || (i.b == COMPARE_BRANCH
                             && (pc == 0
                                 || !matches!(
-                                    self.code()[pc - 1].op,
+                                    code[pc - 1].op,
                                     Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
                                 )
-                                || self.code()[pc - 1].a != i.a))
+                                || code[pc - 1].a != i.a))
                     {
                         return Err(fail(pc, "invalid comparison branch"));
                     }
@@ -1416,17 +1416,17 @@ impl Prototype {
                         && (i.b != BOOLEAN_SKIP
                             || pc == 0
                             || i.c as usize != pc + 2
-                            || !self.code().get(pc + 1).is_some_and(|next| {
-                                let previous = self.code()[pc - 1];
+                            || !code.get(pc + 1).is_some_and(|next| {
+                                let previous = code[pc - 1];
                                 previous.op == Op::Load
                                     && next.op == Op::Load
                                     && previous.a == next.a
                                     && matches!(
-                                        self.constants().get(previous.c as usize),
+                                        constants.get(previous.c as usize),
                                         Some(Constant::Boolean(false))
                                     )
                                     && matches!(
-                                        self.constants().get(next.c as usize),
+                                        constants.get(next.c as usize),
                                         Some(Constant::Boolean(true))
                                     )
                             }))
@@ -1454,31 +1454,28 @@ impl Prototype {
             if matches!(
                 i.op,
                 Op::Jump | Op::JumpFalse | Op::JumpTrue | Op::ForPrep | Op::ForLoop
-            ) && i.c as usize >= self.code().len()
-            {
-                return Err(fail(pc, "jump target out of bounds"));
+            ) {
+                let target = code
+                    .get(i.c as usize)
+                    .ok_or_else(|| fail(pc, "jump target out of bounds"))?;
+                if matches!(
+                    target,
+                    Instruction { op: Op::Bool, .. }
+                        | Instruction {
+                            op: Op::JumpFalse | Op::JumpTrue,
+                            b: COMPARE_BRANCH,
+                            ..
+                        }
+                        | Instruction {
+                            op: Op::Jump,
+                            b: BOOLEAN_SKIP,
+                            ..
+                        }
+                ) {
+                    return Err(fail(pc, "jump into comparison materialization"));
+                }
             }
-            if matches!(
-                i.op,
-                Op::Jump | Op::JumpFalse | Op::JumpTrue | Op::ForPrep | Op::ForLoop
-            ) && (self.code()[i.c as usize].op == Op::Bool
-                || matches!(
-                    self.code()[i.c as usize],
-                    Instruction {
-                        op: Op::JumpFalse | Op::JumpTrue,
-                        b: COMPARE_BRANCH,
-                        ..
-                    } | Instruction {
-                        op: Op::Jump,
-                        b: BOOLEAN_SKIP,
-                        ..
-                    }
-                ))
-            {
-                return Err(fail(pc, "jump into comparison materialization"));
-            }
-            if pc + 1 == self.code().len() && !matches!(i.op, Op::Return | Op::Jump | Op::TailCall)
-            {
+            if pc + 1 == code.len() && !matches!(i.op, Op::Return | Op::Jump | Op::TailCall) {
                 return Err(fail(pc, "instruction can fall off end of program"));
             }
         }
