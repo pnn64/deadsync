@@ -125,7 +125,16 @@ impl RandomSongPool {
 pub fn wheel_entry_index(selected: usize, offset: isize, entry_count: usize) -> usize {
     let biased = selected as isize + offset + entry_count as isize;
     if biased >= 0 {
-        biased as usize % entry_count
+        let biased = biased as usize;
+        // Slots in the current or previous turn need at most one subtraction.
+        if biased < entry_count {
+            return biased;
+        }
+        let index = biased - entry_count;
+        if index < entry_count {
+            return index;
+        }
+        biased % entry_count
     } else {
         // An offset can cross several turns on a short wheel.
         biased.rem_euclid(entry_count as isize) as usize
@@ -144,6 +153,18 @@ mod tests {
                 wheel_entry_index(1, offset, 3),
                 ((offset + 10) % 3) as usize
             );
+        }
+    }
+
+    #[test]
+    fn wheel_index_matches_euclidean_wrap_across_multiple_turns() {
+        for count in [1, 2, 3, 5, 17, 256] {
+            for selected in 0..count {
+                for offset in -(3 * count as isize)..=(3 * count as isize) {
+                    let expected = (selected as isize + offset).rem_euclid(count as isize);
+                    assert_eq!(wheel_entry_index(selected, offset, count), expected as usize);
+                }
+            }
         }
     }
 }
