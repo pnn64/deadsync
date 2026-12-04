@@ -298,12 +298,99 @@ struct Table {
     pending: u8,
     prepared: bool,
 }
+
+/// Register accounting retains the values of active expressions. Constant
+/// operands and the AST retain their original IDs after these slots are reused.
+#[derive(Debug, Default)]
+struct Values {
+    entries: Vec<Value>,
+    tail: ValueRange,
+    earlier: Vec<ValueRange>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ValueRange {
+    first: ExprId,
+    /// The difference between an expression ID and its entry index.
+    offset: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ValueMark {
+    tail: ValueRange,
+    len: usize,
+    ranges: usize,
+}
+
+impl Values {
+    fn mark(&self) -> ValueMark {
+        ValueMark {
+            tail: self.tail,
+            len: self.entries.len(),
+            ranges: self.earlier.len(),
+        }
+    }
+
+    fn rewind(&mut self, mark: ValueMark, next: ExprId) -> Check {
+        self.entries.truncate(mark.len);
+        self.earlier.truncate(mark.ranges);
+        if mark.tail.first < mark.len + mark.tail.offset {
+            self.earlier.try_push(mark.tail)?;
+        }
+        self.tail = ValueRange {
+            first: next,
+            offset: next - mark.len,
+        };
+        Ok(())
+    }
+
+    #[inline]
+    fn slot(&self, id: ExprId) -> usize {
+        if id >= self.tail.first {
+            id - self.tail.offset
+        } else {
+            self.earlier_slot(id)
+        }
+    }
+
+    #[cold]
+    fn earlier_slot(&self, id: ExprId) -> usize {
+        let mut end = self.tail.first - self.tail.offset;
+        for &range in self.earlier.iter().rev() {
+            if id >= range.first {
+                let slot = id - range.offset;
+                assert!(slot < end, "discarded expression value");
+                return slot;
+            }
+            end = range.first - range.offset;
+        }
+        panic!("discarded expression value")
+    }
+}
+
+impl std::ops::Index<ExprId> for Values {
+    type Output = Value;
+
+    #[inline]
+    fn index(&self, id: ExprId) -> &Value {
+        &self.entries[self.slot(id)]
+    }
+}
+
+impl std::ops::IndexMut<ExprId> for Values {
+    #[inline]
+    fn index_mut(&mut self, id: ExprId) -> &mut Value {
+        let slot = self.slot(id);
+        &mut self.entries[slot]
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Resources {
     function: Function,
     parents: Vec<Function>,
     child_pools: Vec<Pool>,
-    values: Vec<Value>,
+    values: Values,
     tables: Vec<Table>,
     constants: Vec<(ExprId, ConstantOperand)>,
 }
@@ -337,7 +424,7 @@ impl Resources {
         self.function.max = 0;
         self.function.locals = 0;
         self.function.zero_sign = None;
-        self.values.clear();
+        self.discard_values(0);
         self.tables.clear();
         self.constants.clear();
     }
@@ -350,7 +437,32 @@ impl Resources {
     }
     /// Reserve per-expression accounting for an estimated expression count.
     pub(super) fn reserve_values(&mut self, expressions: usize) -> Result<(), Error> {
-        crate::memory::fallible::reserve(&mut self.values, expressions)
+        fallible::reserve(&mut self.values.entries, expressions)
+    }
+    pub(super) fn discard_values(&mut self, next: ExprId) {
+        self.values.entries.clear();
+        self.values.earlier.clear();
+        self.values.tail = ValueRange {
+            first: next,
+            offset: next,
+        };
+    }
+    pub(super) fn value_mark(&self) -> ValueMark {
+        self.values.mark()
+    }
+    pub(super) fn reuse_fields(&mut self, mark: ValueMark, next: ExprId) -> Check {
+        if self.values.entries.len() - mark.len >= 128 {
+            self.values.rewind(mark, next)?;
+        }
+        Ok(())
+    }
+    pub(super) fn keep_constructor(&mut self, mark: ValueMark, id: ExprId) -> Check {
+        if id - (mark.len + mark.tail.offset) >= 128 {
+            let value = self.values[id];
+            self.values.rewind(mark, id)?;
+            self.values.entries.try_push(value)?;
+        }
+        Ok(())
     }
     pub(super) fn constant_count(&self) -> usize {
         self.function.pool.entries.len()
@@ -381,7 +493,8 @@ impl Resources {
     }
     pub(super) fn heap_bytes(&self) -> usize {
         self.parents.capacity() * size_of::<Function>()
-            + self.values.capacity() * size_of::<Value>()
+            + self.values.entries.capacity() * size_of::<Value>()
+            + self.values.earlier.capacity() * size_of::<ValueRange>()
             + self.tables.capacity() * size_of::<Table>()
             + self.constants.capacity() * size_of::<(ExprId, ConstantOperand)>()
             + self.function.pool.heap_bytes()
@@ -658,7 +771,7 @@ impl Resources {
         cx: &Context<'_>,
     ) -> Check<Option<u32>> {
         let value = self.reference(reference, cx)?;
-        self.values.try_push(value)?;
+        self.values.entries.try_push(value)?;
         Ok((value.form == Form::Global).then_some(value.info()))
     }
     fn condition_value(&mut self, value: &mut Value, truth: bool, cx: &Context<'_>) -> Check {
@@ -1027,7 +1140,7 @@ impl Resources {
     }
 
     pub(super) fn push_number(&mut self, number: f64) -> Check {
-        self.values.try_push(Value::number(number))
+        self.values.entries.try_push(Value::number(number))
     }
 
     // A reused child body has already passed its register and constant checks.
@@ -1035,10 +1148,13 @@ impl Resources {
     pub(super) fn skip_child_values(&mut self, count: usize) -> Check {
         let len = self
             .values
+            .entries
             .len()
             .checked_add(count)
             .ok_or_else(Error::memory)?;
-        self.values.try_resize(len, Value::new(Form::Void, 0))
+        self.values
+            .entries
+            .try_resize(len, Value::new(Form::Void, 0))
     }
 
     pub(super) fn push_string<const RK_ONLY: bool>(
@@ -1049,9 +1165,11 @@ impl Resources {
         let Expr::String(text) = &cx.ast.exprs[id].0 else {
             unreachable!("string expression")
         };
-        debug_assert_eq!(self.values.len(), id);
+        debug_assert_eq!(self.values.tail.offset + self.values.entries.len(), id);
         let slot = self.string_constant::<RK_ONLY>(id, text, cx)?;
-        self.values.try_push(Value::new(Form::Constant, slot))?;
+        self.values
+            .entries
+            .try_push(Value::new(Form::Constant, slot))?;
         Ok(slot)
     }
 
@@ -1121,8 +1239,8 @@ impl Resources {
                 Value::new(Form::Call, base)
             }
         };
-        debug_assert_eq!(self.values.len(), id);
-        self.values.try_push(v)?;
+        debug_assert_eq!(self.values.tail.offset + self.values.entries.len(), id);
+        self.values.entries.try_push(v)?;
         Ok(string_slot)
     }
 }
@@ -1130,6 +1248,27 @@ impl Resources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn value_ranges_preserve_outer_descriptors_across_nested_reuse() {
+        let mut values = Values::default();
+        values.entries.push(Value::number(1.0));
+        let outer = values.mark();
+        values.rewind(outer, 130).unwrap();
+        values.entries.push(Value::number(2.0));
+        let inner = values.mark();
+        values.rewind(inner, 260).unwrap();
+        values.entries.push(Value::number(3.0));
+        assert_eq!(values[0].number_value(), 1.0);
+        assert_eq!(values[130].number_value(), 2.0);
+        assert_eq!(values[260].number_value(), 3.0);
+
+        values.rewind(outer, 261).unwrap();
+        values.entries.push(Value::number(4.0));
+        assert_eq!(values[0].number_value(), 1.0);
+        assert_eq!(values[261].number_value(), 4.0);
+        assert_eq!(values.entries.len(), 2);
+    }
 
     #[test]
     fn constant_slots_survive_index_promotion() {

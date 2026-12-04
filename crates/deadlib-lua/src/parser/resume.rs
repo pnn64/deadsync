@@ -397,10 +397,17 @@ impl Parser {
         bytes
     }
     /// Reserve node storage before parsing a complete source.
-    fn presize(&mut self, source: usize) -> Result<(), Error> {
+    fn presize(&mut self, source: usize, recycle_values: bool) -> Result<(), Error> {
         let expressions = source / 8 + 8;
         fallible::reserve(&mut self.ast.exprs, expressions)?;
-        self.resources.reserve_values(expressions)?;
+        // The complete parser reuses accounting slots between root statements
+        // and wide table fields. Short inputs keep the original size estimate.
+        self.resources
+            .reserve_values(if recycle_values && source > 2048 {
+                expressions.min(256)
+            } else {
+                expressions
+            })?;
         // A wide constructor can account for most of a large chunk's bytes.
         // Its fields occupy a separate arena, so reserve statements and lists
         // at the usual rate only up to the source-reuse limit.
@@ -711,7 +718,7 @@ impl Parser {
     /// A rejected attempt leaves the streaming parser at its initial position.
     pub(crate) fn try_complete_reader(&mut self, input: &[u8]) -> Result<Option<Ast>, Error> {
         debug_assert!(!self.started);
-        self.presize(input.len())?;
+        self.presize(input.len(), true)?;
         self.presized = true;
         let ast = self.try_recursive(input)?;
         self.started = ast.is_some();
@@ -749,6 +756,7 @@ impl Parser {
             Err(error) if error.kind() == ErrorKind::Memory => Err(error),
             Err(_) => {
                 self.restart()?;
+                self.resources.reserve_values(input.len() / 8 + 8)?;
                 Ok(None)
             }
         }
@@ -760,18 +768,14 @@ impl Parser {
         let first = !self.started;
         self.started = true;
         let unbudgeted = !crate::memory::compilation::active();
+        let recursive = first && closed && unbudgeted && self.native_events.is_none();
         if closed && !self.presized && unbudgeted {
             self.presized = true;
-            self.presize(input.len())?;
+            self.presize(input.len(), recursive)?;
         }
         // A failed complete parse restarts in the resumable grammar, which
         // reports the reference diagnostic.
-        if first
-            && closed
-            && unbudgeted
-            && self.native_events.is_none()
-            && let Some(ast) = self.try_recursive(input)?
-        {
+        if recursive && let Some(ast) = self.try_recursive(input)? {
             return Ok(Some(ast));
         }
         self.resume_inner(input, closed).map_err(|mut error| {
