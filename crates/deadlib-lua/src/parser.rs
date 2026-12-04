@@ -9,6 +9,7 @@ use crate::{
 pub(crate) const MAX_SYNTAX_DEPTH: u16 = 200;
 /// The complete grammar falls back to continuations above this nesting depth.
 pub(crate) const MAX_RECURSIVE_DEPTH: u16 = 48;
+pub(crate) const WIDE_CONSTRUCTOR_FIELDS: usize = 4096;
 
 pub(crate) type ExprId = usize;
 pub(crate) type StmtId = usize;
@@ -114,9 +115,8 @@ pub(crate) enum Expr {
         vararg: bool,
         body: Block,
         end_line: u32,
-        template_source: [u32; 2],
-        /// Starting line of a reused body, or zero when parsed here.
-        template_line: u32,
+        /// Index in [`Ast::functions`].
+        metadata: usize,
     },
     Vararg,
 }
@@ -190,7 +190,7 @@ pub(crate) struct SourceSpan {
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<SourceSpan>() == 16);
-    assert!(size_of::<(Expr, SourceSpan)>() == 56);
+    assert!(size_of::<(Expr, SourceSpan)>() == 48);
     assert!(size_of::<(Stmt, u32)>() == 48);
 };
 
@@ -215,6 +215,17 @@ impl TableField {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FunctionMetadata {
+    pub(crate) template_source: [u32; 2],
+    /// Starting line of a reused body, or zero when parsed here.
+    pub(crate) template_line: u32,
+    pub(crate) stack: u16,
+    pub(crate) zero_sign: Option<bool>,
+}
+
+const _: () = assert!(size_of::<FunctionMetadata>() == 16);
+
 #[derive(Debug, Default)]
 pub(crate) struct Ast {
     pub exprs: Vec<(Expr, SourceSpan)>,
@@ -226,10 +237,11 @@ pub(crate) struct Ast {
     pub arms: Vec<(ExprId, Block)>,
     pub body: Block,
     pub end_line: u32,
+    /// Store instructions estimated for wide constructors in the entry chunk.
+    pub root_wide_stores: usize,
     pub constant_operands: Vec<(ExprId, ConstantOperand)>,
-    pub zero_signs: Vec<(ExprId, bool)>,
     pub root_zero_sign: Option<bool>,
-    pub stacks: Vec<(ExprId, u16)>,
+    pub functions: Vec<FunctionMetadata>,
     pub root_stack: u16,
 }
 
@@ -244,10 +256,10 @@ impl Ast {
         self.arms.clear();
         self.body = Span::default();
         self.end_line = 0;
+        self.root_wide_stores = 0;
         self.constant_operands.clear();
-        self.zero_signs.clear();
         self.root_zero_sign = None;
-        self.stacks.clear();
+        self.functions.clear();
         self.root_stack = 0;
     }
     /// The numeric value of an arithmetic expression without side effects.
@@ -279,6 +291,25 @@ impl Ast {
     pub(crate) fn ids(&self, span: Span) -> &[usize] {
         &self.ids[span.range()]
     }
+    fn add_function(
+        &mut self,
+        stack: u16,
+        zero_sign: Option<bool>,
+        template_source: [u32; 2],
+        template_line: u32,
+    ) -> Result<usize, Error> {
+        use crate::memory::fallible::VecExt;
+
+        let index = self.functions.len();
+        self.functions.try_push(FunctionMetadata {
+            template_source,
+            template_line,
+            stack,
+            zero_sign,
+        })?;
+        Ok(index)
+    }
+
     fn add_name(&mut self, name: Lexeme) -> Result<usize, Error> {
         use crate::memory::fallible::VecExt;
 

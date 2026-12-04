@@ -191,10 +191,10 @@ impl<'a> Compiler<'a> {
                 vararg,
                 body,
                 end_line,
-                template_source,
-                template_line,
+                metadata,
             } => {
-                let template = templates::Source::new(self.source, *template_source);
+                let metadata = self.ast.functions[*metadata];
+                let template = templates::Source::new(self.source, metadata.template_source);
                 if let Some(source) = template
                     && let Some(child) = self.reuse_template(source, *end_line)?
                 {
@@ -202,14 +202,9 @@ impl<'a> Compiler<'a> {
                     self.emit(Op::Closure, dst, 0, child)?;
                     return Ok(());
                 }
-                let stack = self
-                    .ast
-                    .stacks
-                    .binary_search_by_key(&id, |&(id, _)| id)
-                    .map(|i| self.ast.stacks[i].1)
-                    .unwrap();
                 if template.is_some()
-                    && let Some(child) = self.reuse_numeric_template(id, stack, *end_line)?
+                    && let Some(child) =
+                        self.reuse_numeric_template(id, metadata.stack, *end_line)?
                 {
                     self.line = *end_line;
                     self.emit(Op::Closure, dst, 0, child)?;
@@ -218,18 +213,16 @@ impl<'a> Compiler<'a> {
                 let mut child = self.fresh_function()?;
                 child.vararg = *vararg;
                 child.compat_arg = *vararg;
-                child.defined = if *template_line == 0 {
+                child.defined = if metadata.template_line == 0 {
                     [span.start, *end_line]
                 } else {
-                    [*template_line, *template_line + (*end_line - span.start)]
+                    [
+                        metadata.template_line,
+                        metadata.template_line + (*end_line - span.start),
+                    ]
                 };
-                child.debug_stack = stack;
-                child.zero_sign = self
-                    .ast
-                    .zero_signs
-                    .binary_search_by_key(&id, |&(id, _)| id)
-                    .ok()
-                    .map(|at| self.ast.zero_signs[at].1);
+                child.debug_stack = metadata.stack;
+                child.zero_sign = metadata.zero_sign;
                 let parent = std::mem::replace(&mut self.function, child);
                 self.parents.try_push(parent)?;
                 self.function.params = params.len() as u16;
@@ -242,8 +235,12 @@ impl<'a> Compiler<'a> {
                     let reg = self.alloc(1)?;
                     self.bind(b"arg", reg)?;
                 }
-                self.tasks
-                    .try_push(Task::ChildEnd(*end_line, dst, template, *template_line))?;
+                self.tasks.try_push(Task::ChildEnd(
+                    *end_line,
+                    dst,
+                    template,
+                    metadata.template_line,
+                ))?;
                 self.tasks.try_push(Task::Block(ast.ids(*body)))?;
             }
             Expr::Vararg => self.vararg(dst, 1)?,
@@ -566,7 +563,7 @@ impl<'a> Compiler<'a> {
             unreachable!()
         };
         let fields = self.ast.fields(*fields);
-        if fields.len() >= 4096 && !crate::memory::compilation::active() {
+        if fields.len() >= WIDE_CONSTRUCTOR_FIELDS && !crate::memory::compilation::active() {
             self.emit_wide_constructor(state, fields)
         } else {
             self.emit_constructor_fields::<false>(state, fields)
