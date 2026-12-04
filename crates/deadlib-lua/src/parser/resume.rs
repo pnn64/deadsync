@@ -662,6 +662,21 @@ impl Parser {
         }
         Ok(())
     }
+    fn enter_child_function(&mut self, line: u32) {
+        if self.function_line == 0 {
+            self.ast.entry_code_adjustment += self.ast.node_count() as isize;
+        }
+        self.function_line = line;
+    }
+
+    fn leave_child_function(&mut self, parent_line: u32) {
+        if parent_line == 0 {
+            // The body and any descendants use their own emission buffers.
+            self.ast.entry_code_adjustment -= self.ast.node_count() as isize;
+        }
+        self.function_line = parent_line;
+    }
+
     fn start_function_body(
         &mut self,
         input: &[u8],
@@ -686,7 +701,7 @@ impl Parser {
             self.function_line,
             source,
         ))?;
-        self.function_line = line;
+        self.enter_child_function(line);
         self.loops = 0;
         self.vararg = vararg;
         self.locals = count as u16;
@@ -1494,7 +1509,7 @@ impl Parser {
                     self.loops = loops;
                     self.vararg = parent_vararg;
                     self.locals = locals;
-                    self.function_line = parent_line;
+                    self.leave_child_function(parent_line);
                     self.bindings.leave();
                     let (sign, stack) = self.resources.leave();
                     let metadata = self.ast.add_function(stack, sign, template_source, 0)?;
