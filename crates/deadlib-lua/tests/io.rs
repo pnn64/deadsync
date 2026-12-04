@@ -334,6 +334,30 @@ fn byte_writes_reads_seeks_and_lua51_boolean_results_match_reference() {
 }
 
 #[test]
+fn reopened_files_do_not_inherit_pending_buffered_writes() {
+    let program = compile(
+        br#"
+        local path = os.tmpname()
+        for i, size in ipairs{1024, 17, 0, 2048, 3} do
+            local bytes = string.rep(string.char(i), size)
+            local f = assert(io.open(path, 'wb'))
+            assert(f:write(bytes))
+            assert(f:close())
+            f = assert(io.open(path, 'rb'))
+            assert(f:read('*a') == bytes)
+            assert(f:close())
+        end
+        return assert(os.remove(path))
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        Vm::new().execute(&program).unwrap(),
+        &[Value::Boolean(true)]
+    );
+}
+
+#[test]
 fn line_reads_preserve_lua51_fgets_and_embedded_nul_behavior() {
     compare(br#"
         local out={}
