@@ -48,21 +48,87 @@ impl PackedCode {
     pub(crate) fn try_write(
         &mut self,
         count: usize,
-        mut emit: impl FnMut(usize) -> Result<(Instruction, InstructionMetadata), Error>,
+        emit: impl FnMut(usize) -> Result<(Instruction, InstructionMetadata), Error>,
     ) -> Result<(), Error> {
         let words = self.reserve(count)?;
+        // SAFETY: reserve covers this aligned range. Word can represent
+        // uninitialized bytes before the instructions are written.
+        let storage = unsafe { slice::from_raw_parts_mut(self.words.as_mut_ptr(), words) };
+        Self::write_columns(storage, count, emit)?;
+        // SAFETY: write_columns initialized the instruction and metadata ranges.
+        unsafe { self.words.set_len(words) };
+        self.count = count;
+        Ok(())
+    }
+
+    fn write_columns(
+        words: &mut [Word],
+        count: usize,
+        mut emit: impl FnMut(usize) -> Result<(Instruction, InstructionMetadata), Error>,
+    ) -> Result<(), Error> {
+        let bytes = Self::byte_count(count).ok_or_else(Error::memory)?;
+        let words = &mut words[..bytes / size_of::<Word>()];
         // SAFETY: the block covers both adjacent arrays with the required
         // alignment. Instruction and metadata values are Copy, so a failed
-        // emit cannot leak values. Expose the views only after the whole write.
+        // emit cannot leak values.
         unsafe {
-            let instructions = self.words.as_mut_ptr().cast::<Instruction>();
+            let instructions = words.as_mut_ptr().cast::<Instruction>();
             let metadata = instructions.add(count).cast::<InstructionMetadata>();
             for pc in 0..count {
                 let (instruction, line) = emit(pc)?;
                 instructions.add(pc).write(instruction);
                 metadata.add(pc).write(line);
             }
-            self.words.set_len(words);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fits_scratch<T>(count: usize, arena: &Vec<T>) -> bool {
+        align_of::<T>() >= align_of::<Word>()
+            && Self::byte_count(count)
+                .is_some_and(|bytes| bytes <= arena.capacity() * size_of::<T>())
+    }
+
+    pub(crate) fn scratch_words<T>(count: usize, arena: &mut Vec<T>) -> &mut [Word] {
+        assert!(Self::fits_scratch(count, arena));
+        arena.clear();
+        // SAFETY: the arena owns this many aligned words. Clearing its
+        // length leaves no live elements to alias the temporary word view.
+        unsafe {
+            slice::from_raw_parts_mut(
+                arena.as_mut_ptr().cast(),
+                count * Self::WORDS_PER_INSTRUCTION,
+            )
+        }
+    }
+
+    /// Publish columns in the allocation that held the interleaved records.
+    #[cold]
+    pub(crate) fn try_write_reusing<T: Copy>(
+        &mut self,
+        records: &mut Vec<T>,
+        scratch: &mut [Word],
+        mut emit: impl FnMut(&[T], usize) -> Result<(Instruction, InstructionMetadata), Error>,
+    ) -> Result<(), Error> {
+        const {
+            assert!(size_of::<T>() == size_of::<Instruction>() + size_of::<InstructionMetadata>());
+            assert!(align_of::<T>() == align_of::<Word>());
+        }
+        let count = records.len();
+        Self::write_columns(scratch, count, |pc| emit(records, pc))?;
+        let (data, _, capacity) = std::mem::take(records).into_raw_parts();
+        let words = count * Self::WORDS_PER_INSTRUCTION;
+        // SAFETY: the two blocks are disjoint. The record allocation has the
+        // same size and alignment as its word representation, and records
+        // need no drop. Only the initialized column ranges are published.
+        unsafe {
+            data.cast::<Word>()
+                .copy_from_nonoverlapping(scratch.as_ptr(), words);
+            self.words = Vec::from_raw_parts(
+                data.cast::<Word>(),
+                words,
+                capacity * Self::WORDS_PER_INSTRUCTION,
+            );
         }
         self.count = count;
         Ok(())

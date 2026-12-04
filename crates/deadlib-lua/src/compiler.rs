@@ -237,8 +237,8 @@ fn copy_boxed<T: Copy>(values: &[T], old: Option<Box<[T]>>) -> Result<Box<[T]>, 
     }
 }
 
-pub(crate) fn compile(ast: Ast, source: &[u8], name: &[u8]) -> Result<Program, Error> {
-    compile_with_templates(&ast, source, name, &mut Spare::default(), None)
+pub(crate) fn compile(mut ast: Ast, source: &[u8], name: &[u8]) -> Result<Program, Error> {
+    compile_with_templates(&mut ast, source, name, &mut Spare::default(), None)
 }
 
 /// Compile with storage from `spare`, which keeps it again after success.
@@ -263,7 +263,7 @@ pub(crate) fn compile_in(
 }
 
 fn compile_with_templates(
-    ast: &Ast,
+    ast: &mut Ast,
     source: &[u8],
     name: &[u8],
     spare: &mut Spare,
@@ -319,24 +319,53 @@ fn compile_with_templates(
     c.run()?;
     c.line = ast.end_line;
     c.emit(Op::Return, 0, 0, 0)?;
-    let pool = recycle_root.then_some(&mut spare.code);
-    let (entry, name_storage) = c.finish_with_buffers(pool)?;
-    c.spare.try_push(c.function)?;
-    spare.functions = c.spare;
-    debug_assert!(c.parents.is_empty());
-    spare.parents = c.parents;
-    spare.names = c.names;
-    spare.tasks = recycle(c.tasks);
-    debug_assert!(c.assignment_targets.is_empty());
-    spare.assignment_targets = c.assignment_targets;
-    let p = Program::try_new_reusing_name(c.prototypes, entry, name, name_storage)?;
-    p.verify()?;
-    spare.templates = c.templates;
-    spare.numeric_templates = c.numeric_templates;
-    Ok(p)
+    let count = c.function.code.len();
+    if source.len() > SOURCE_REUSE_LIMIT
+        && count > SOURCE_REUSE_LIMIT / size_of::<Emission>()
+        && c.function.code.capacity() - count <= count / 8
+        && !crate::memory::compilation::active()
+        && crate::memory::PackedCode::fits_scratch(count, &ast.exprs)
+    {
+        let empty_ast = Ast::default();
+        let c = Compiler {
+            ast: &empty_ast,
+            tasks: recycle(c.tasks),
+            source,
+            ..c
+        };
+        let scratch = crate::memory::PackedCode::scratch_words(count, &mut ast.exprs);
+        let result = c.finish_root::<true>(spare, recycle_root, name, scratch);
+        ast.clear();
+        return result;
+    }
+    c.finish_root::<false>(spare, recycle_root, name, &mut [])
 }
 
 impl<'a> Compiler<'a> {
+    fn finish_root<const REUSE: bool>(
+        mut self,
+        spare: &mut Spare,
+        recycle_root: bool,
+        name: &[u8],
+        scratch: &mut [std::mem::MaybeUninit<u32>],
+    ) -> Result<Program, Error> {
+        let pool = recycle_root.then_some(&mut spare.code);
+        let (entry, name_storage) = self.finish_with_storage::<REUSE>(pool, scratch)?;
+        self.spare.try_push(self.function)?;
+        spare.functions = self.spare;
+        debug_assert!(self.parents.is_empty());
+        spare.parents = self.parents;
+        spare.names = self.names;
+        spare.tasks = recycle(self.tasks);
+        debug_assert!(self.assignment_targets.is_empty());
+        spare.assignment_targets = self.assignment_targets;
+        let p = Program::try_new_reusing_name(self.prototypes, entry, name, name_storage)?;
+        p.verify()?;
+        spare.templates = self.templates;
+        spare.numeric_templates = self.numeric_templates;
+        Ok(p)
+    }
+
     /// A cleared function, reusing the buffers of a finished one when possible.
     fn fresh_function(&mut self) -> Result<Box<Function>, Error> {
         match self.spare.pop() {
@@ -350,6 +379,14 @@ impl<'a> Compiler<'a> {
     fn finish_with_buffers(
         &mut self,
         pool: Option<&mut buffers::Pool>,
+    ) -> Result<(u32, Box<[u8]>), Error> {
+        self.finish_with_storage::<false>(pool, &mut [])
+    }
+
+    fn finish_with_storage<const REUSE: bool>(
+        &mut self,
+        pool: Option<&mut buffers::Pool>,
+        scratch: &mut [std::mem::MaybeUninit<u32>],
     ) -> Result<(u32, Box<[u8]>), Error> {
         let f = &mut *self.function;
         boolean::thread_jumps(&mut f.code);
@@ -405,8 +442,8 @@ impl<'a> Compiler<'a> {
         let mut previous: Option<Instruction> = None;
         let first_line = f.defined[0].clamp(1, u32::MAX - 63);
         let mut nearby_lines = 0u64;
-        instructions.try_write(instruction_count, |pc| {
-            let emitted = &f.code[pc];
+        let mut lower = |code: &[Emission], pc: usize| -> Result<_, Error> {
+            let emitted = &code[pc];
             let mut instruction = emitted.instruction;
             // Active lines include comparisons and branches whose individual
             // hook events are coalesced below.
@@ -430,7 +467,7 @@ impl<'a> Compiler<'a> {
                     0
                 }
                 Op::Bool
-                    if f.code[pc + 1..]
+                    if code[pc + 1..]
                         .iter()
                         .find(|next| next.op != Op::Close)
                         .is_some_and(|next| {
@@ -448,7 +485,7 @@ impl<'a> Compiler<'a> {
             if instruction.op == Op::Jump
                 && instruction.b == 0
                 && let Some([compare, branch, update, body @ ..]) =
-                    f.code.get(instruction.c as usize..pc)
+                    code.get(instruction.c as usize..pc)
                 && matches!(compare.op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
                 && branch.op == Op::JumpFalse
                 && branch.b == COMPARE_BRANCH
@@ -478,7 +515,12 @@ impl<'a> Compiler<'a> {
                     gc_live: emitted.live,
                 },
             ))
-        })?;
+        };
+        if REUSE {
+            instructions.try_write_reusing(&mut f.code, scratch, lower)?;
+        } else {
+            instructions.try_write(instruction_count, |pc| lower(&f.code, pc))?;
+        }
         let active_lines = if f.active_lines.is_empty() {
             crate::memory::ActiveLines::Mask {
                 first: first_line,
