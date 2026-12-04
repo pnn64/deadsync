@@ -160,8 +160,11 @@ impl std::ops::Deref for Decimal {
         }
     }
 }
+pub(crate) fn decimal_is_dot() -> bool {
+    DECIMAL_DOT.load(AtomicOrdering::Acquire)
+}
 pub(crate) fn decimal() -> Decimal {
-    if DECIMAL_DOT.load(AtomicOrdering::Acquire) {
+    if decimal_is_dot() {
         Decimal::Dot
     } else {
         DECIMAL
@@ -171,7 +174,7 @@ pub(crate) fn decimal() -> Decimal {
     }
 }
 pub(crate) fn try_localize(bytes: &mut Vec<u8>) -> Result<(), Error> {
-    if !DECIMAL_DOT.load(AtomicOrdering::Acquire)
+    if !decimal_is_dot()
         && let Some(at) = bytes.iter().position(|&b| b == b'.')
     {
         let point = decimal();
@@ -189,7 +192,7 @@ pub(crate) fn try_localize_owned_from(
     bytes: &mut crate::memory::Buffer<u8>,
     start: usize,
 ) -> Result<(), Error> {
-    if !DECIMAL_DOT.load(AtomicOrdering::Acquire)
+    if !decimal_is_dot()
         && let Some(offset) = bytes[start..].iter().position(|&b| b == b'.')
     {
         let at = start + offset;
