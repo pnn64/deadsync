@@ -302,6 +302,7 @@ pub(crate) const ARRAY_WATCH_LIMIT: usize = (u8::MAX as usize - 1) * ARRAY_WATCH
 pub(crate) const ARRAY_WATCH_BLOCKS: usize = 2;
 pub(crate) const LUA51_MAX_ARRAY: usize = 1 << 26;
 const LUA51_MAX_RECORDS: usize = 1 << 26;
+const COMPACT_ARRAY_THRESHOLD: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArrayChange {
@@ -1856,13 +1857,34 @@ impl Table {
         }
         let mut reserved = capacity;
         while reserved < end {
-            let next = reserved.saturating_mul(2).max(4);
+            let next = if reserved == 4 && self.array.memory().uses_global_allocator() {
+                16
+            } else {
+                reserved.saturating_mul(2).max(4)
+            };
             if next > max_capacity {
                 break;
             }
             reserved = next;
         }
         Some((end.min(reserved), reserved))
+    }
+
+    pub(crate) fn dense_scalar_write_span(
+        &self,
+        start: usize,
+        end: usize,
+        growth: usize,
+    ) -> Option<(usize, usize)> {
+        // Ordinary scalar stores may replace a full wide array with compact
+        // storage. Leave that boundary to the dispatch path so its allocation
+        // and collector checkpoint see the same layout.
+        let end = if self.native51 {
+            end
+        } else {
+            end.min(self.array.allocated_capacity().max(COMPACT_ARRAY_THRESHOLD))
+        };
+        self.dense_write_span(start, end, growth)
     }
     pub(crate) fn write_dense_span(
         &mut self,
@@ -2184,7 +2206,7 @@ impl Table {
                 if !migrate {
                     // Skip small arrays, where full slots cost little and keep
                     // later writes to mixed arrays from allocating twice.
-                    if i >= 256
+                    if i >= COMPACT_ARRAY_THRESHOLD
                         && i == self.array.allocated_capacity()
                         && self.array.memory().uses_global_allocator()
                         && self.array.try_compact_append(value)?
