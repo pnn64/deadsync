@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn intern_index_stays_live_when_the_string_arena_fails_to_grow() {
+    let mut strings = Strings::default();
+    strings.bytes.try_reserve(11).unwrap();
+    let existing: Vec<_> = (0..11).map(|byte| strings.intern(&[byte])).collect();
+    let text = b"new string";
+    let hash = Strings::hash(text);
+    let vacant = strings.probe(text, hash).unwrap_err();
+    let entry = ByteString::try_new(text, hash, Memory::default()).unwrap();
+
+    // Let the bucket buffer grow, then fail the reservation for the new slot.
+    let (result, stats) = crate::allocation_probe::probe(2, || strings.try_add(entry, vacant));
+    assert!(result.is_err());
+    assert_eq!(stats.rejected, 1);
+    assert_eq!(strings.buckets.len(), 16);
+    assert_eq!(strings.buckets.capacity(), 32);
+    assert_eq!(strings.find(text), None);
+    for (byte, &id) in existing.iter().enumerate() {
+        assert_eq!(strings.find(&[byte as u8]), Some(id));
+    }
+
+    let id = strings.try_intern(text).unwrap();
+    assert_eq!(strings.buckets.len(), 32);
+    assert_eq!(strings.find(text), Some(id));
+    for (byte, &id) in existing.iter().enumerate() {
+        assert_eq!(strings.find(&[byte as u8]), Some(id));
+    }
+}
+
+#[test]
 fn loadstring_binding_failures_return_nil_and_the_fixed_memory_value() {
     fn run(nth: usize) -> usize {
         let mut points = 0;

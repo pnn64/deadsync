@@ -226,51 +226,49 @@ impl Strings {
         buckets[slot] = (index as u32 + 1) | (hash as u32 & !index_mask);
     }
     fn try_add(&mut self, bytes: ByteString, vacant: usize) -> Result<StringId, Error> {
+        let len = self.buckets.len();
+        if (self.bytes.live_len() + 1) * 4 >= len * 3 {
+            return self.try_add_growing(bytes);
+        }
         let hash = bytes.hash;
         let old_index_mask = self.bucket_index_mask();
-        let mut replacement = None;
-        if (self.bytes.live_len() + 1) * 4 >= self.buckets.len() * 3 {
-            let size = self
-                .buckets
-                .len()
-                .checked_mul(2)
-                .ok_or_else(Error::memory)?
-                .max(16);
-            let mut buckets = Buffer::new_in(self.bytes.memory().clone());
-            buckets
-                .try_reserve_exact(size)
-                .map_err(|_| Error::memory())?;
-            buckets.resize(size, 0);
-            for (id, text) in self.bytes.entries() {
-                Self::place_bucket(&mut buckets, id, text.hash, old_index_mask);
-            }
-            replacement = Some(buckets);
-        }
-        let storage = bytes.storage_bytes();
-        // Publish neither the hash index nor the string until every allocation
-        // has succeeded. Arena accounting includes partially reserved buffers.
-        let id = self.bytes.try_insert(bytes)?;
-        let resized = replacement.is_some();
-        if let Some(buckets) = replacement {
-            let growth =
-                buckets.capacity().saturating_sub(self.buckets.capacity()) * size_of::<u32>();
-            self.bytes.note_alloc(growth);
-            self.buckets = buckets;
-        }
+        let id = self.try_insert_bytes(bytes)?;
         let index_mask = self.bucket_index_mask();
         if index_mask != old_index_mask {
-            // Widen the index in place even if only the arena needed to grow.
+            // Widen the index even if only the arena needed to grow.
             for entry in &mut *self.buckets {
                 *entry &= old_index_mask;
             }
         }
+        self.buckets[vacant] = (slot_index(id.0) as u32 + 1) | (hash as u32 & !index_mask);
+        Ok(id)
+    }
+
+    #[cold]
+    fn try_add_growing(&mut self, bytes: ByteString) -> Result<StringId, Error> {
+        let len = self.buckets.len();
+        let size = len.checked_mul(2).ok_or_else(Error::memory)?.max(16);
+        let capacity = self.buckets.capacity();
+        self.buckets.try_reserve_exact(size - len)?;
+        self.bytes
+            .note_alloc((self.buckets.capacity() - capacity) * size_of::<u32>());
+
+        // Keep the old bucket count and entries valid until insertion succeeds.
+        let id = self.try_insert_bytes(bytes)?;
+        let index_mask = self.bucket_index_mask();
+        self.buckets.fill(0);
+        self.buckets.resize(size, 0);
+        for (index, text) in self.bytes.entries() {
+            Self::place_bucket(&mut self.buckets, index, text.hash, index_mask);
+        }
+        Ok(id)
+    }
+
+    fn try_insert_bytes(&mut self, bytes: ByteString) -> Result<StringId, Error> {
+        let storage = bytes.storage_bytes();
+        let id = self.bytes.try_insert(bytes)?;
         self.bytes.note_alloc(storage);
         self.payload_bytes += storage;
-        if resized {
-            Self::place_bucket(&mut self.buckets, slot_index(id), hash, index_mask);
-        } else {
-            self.buckets[vacant] = (slot_index(id) as u32 + 1) | (hash as u32 & !index_mask);
-        }
         Ok(StringId(id))
     }
     #[cfg(test)]
