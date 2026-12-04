@@ -96,11 +96,14 @@ impl Key {
             Self::ParserPrototype(v) => Value::ParserPrototype(v),
         }
     }
-    fn identity(self) -> (u64, u64) {
+    // Keep the payload unchanged so iteration can recover every key bit.
+    // The high bit of the five-bit kind marks a deleted collectable key.
+    #[inline]
+    fn identity(self) -> (u64, u32) {
         match self {
             Self::Vacant => (0, 0),
             Self::Boolean(v) => (u64::from(v), 1),
-            Self::Number(v) => (if v << 1 == 0 { 0 } else { v }, 2),
+            Self::Number(v) => (v, 2),
             Self::String(v) => (v.0, 3),
             Self::Table(v) => (v.0, 4),
             Self::Function(v) => (v.0, 5),
@@ -109,13 +112,13 @@ impl Key {
             Self::Userdata(v) => (v.0, 8),
             Self::LightUserdata(v) => (v, 9),
             Self::ParserPrototype(v) => (v.0, 10),
-            Self::DeadString(v) => (v.0, 0x83),
-            Self::DeadTable(v) => (v.0, 0x84),
-            Self::DeadFunction(v) => (v.0, 0x85),
-            Self::DeadNative(v) => (v, 0x86),
-            Self::DeadThread(v) => (v.0, 0x87),
-            Self::DeadUserdata(v) => (v.0, 0x88),
-            Self::DeadParserPrototype(v) => (v.0, 0x8a),
+            Self::DeadString(v) => (v.0, 0x13),
+            Self::DeadTable(v) => (v.0, 0x14),
+            Self::DeadFunction(v) => (v.0, 0x15),
+            Self::DeadNative(v) => (v, 0x16),
+            Self::DeadThread(v) => (v.0, 0x17),
+            Self::DeadUserdata(v) => (v.0, 0x18),
+            Self::DeadParserPrototype(v) => (v.0, 0x1a),
         }
     }
     fn dead(self) -> Option<Self> {
@@ -130,9 +133,6 @@ impl Key {
             _ => return None,
         })
     }
-    fn matches_next(self, key: Self) -> bool {
-        self == key || key.dead() == Some(self)
-    }
     /// A multiplication carries bits only upward, so the high half is first
     /// folded into the low half: a number's varying bits sit near the top of
     /// its word, and without the fold small integers and simple fractions all
@@ -141,7 +141,16 @@ impl Key {
     /// traversal follows insertion order.
     #[inline]
     fn hash(self) -> usize {
-        let (bits, tag) = self.identity();
+        let (bits, kind) = self.identity();
+        Self::hash_identity(bits, kind)
+    }
+
+    #[inline]
+    fn hash_identity(bits: u64, kind: u32) -> usize {
+        let bits = if kind == 2 && bits << 1 == 0 { 0 } else { bits };
+        let kind = u64::from(kind);
+        // Keep the same hash tags used by the identity index.
+        let tag = (kind & 0x0f) | (kind & 0x10) << 3;
         let bits = bits ^ tag.rotate_left(59);
         let h = (bits ^ (bits >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (h ^ (h >> 32)) as usize
@@ -171,23 +180,102 @@ fn array_scalar(value: Value) -> bool {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Entry {
-    key: Key,
     pub(crate) value: Value,
+    key_bits: u64,
     // Lua 5.1 collision chains are separate from the identity lookup index.
     native_hash: u32,
-    next: u32,
+    // Native tables have at most 2^26 nodes and use one-based links. Ordinary
+    // tables do not use links. The five high bits hold the key kind.
+    next_and_kind: u32,
 }
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Entry>() == 32);
+const _: () = assert!(LUA51_MAX_RECORDS <= Entry::LINK_MASK as usize);
 
 impl Entry {
+    const LINK_BITS: u32 = 27;
+    const LINK_MASK: u32 = (1 << Self::LINK_BITS) - 1;
+    const EMPTY: Self = Self {
+        value: Value::Nil,
+        key_bits: 0,
+        native_hash: 0,
+        next_and_kind: 0,
+    };
+
+    fn new(key: Key, value: Value) -> Self {
+        let mut entry = Self {
+            value,
+            ..Self::EMPTY
+        };
+        entry.set_key(key);
+        entry
+    }
+
+    fn kind(&self) -> u32 {
+        self.next_and_kind >> Self::LINK_BITS
+    }
+
+    fn set_key(&mut self, key: Key) {
+        let (bits, kind) = key.identity();
+        self.key_bits = bits;
+        self.next_and_kind = self.next() | (kind << Self::LINK_BITS);
+    }
+
+    fn key(&self) -> Key {
+        let bits = self.key_bits;
+        match self.kind() {
+            0 => Key::Vacant,
+            1 => Key::Boolean(bits != 0),
+            2 => Key::Number(bits),
+            3 => Key::String(StringId(bits)),
+            4 => Key::Table(TableId(bits)),
+            5 => Key::Function(FunctionId(bits)),
+            6 => Key::Native(bits),
+            7 => Key::Thread(ThreadId(bits)),
+            8 => Key::Userdata(UserdataId(bits)),
+            9 => Key::LightUserdata(bits),
+            10 => Key::ParserPrototype(ParserPrototypeId(bits)),
+            0x13 => Key::DeadString(StringId(bits)),
+            0x14 => Key::DeadTable(TableId(bits)),
+            0x15 => Key::DeadFunction(FunctionId(bits)),
+            0x16 => Key::DeadNative(bits),
+            0x17 => Key::DeadThread(ThreadId(bits)),
+            0x18 => Key::DeadUserdata(UserdataId(bits)),
+            0x1a => Key::DeadParserPrototype(ParserPrototypeId(bits)),
+            _ => unreachable!("stored table key kind"),
+        }
+    }
+
+    #[inline]
+    fn matches_key(&self, bits: u64, kind: u32) -> bool {
+        self.kind() == kind
+            && (self.key_bits == bits || kind == 2 && (self.key_bits | bits) << 1 == 0)
+    }
+
+    fn matches_next(&self, bits: u64, kind: u32) -> bool {
+        self.matches_key(bits, kind)
+            || matches!(kind, 3..=8 | 10) && self.matches_key(bits, kind | 0x10)
+    }
+
+    fn hash(&self) -> usize {
+        Key::hash_identity(self.key_bits, self.kind())
+    }
+
+    fn next(&self) -> u32 {
+        self.next_and_kind & Self::LINK_MASK
+    }
+
+    fn set_next(&mut self, next: u32) {
+        debug_assert!(next <= Self::LINK_MASK);
+        self.next_and_kind = (self.next_and_kind & !Self::LINK_MASK) | next;
+    }
+
     pub(crate) fn key_value(&self) -> Value {
-        self.key.value()
+        self.key().value()
     }
 
     pub(crate) fn string_key(&self) -> Option<StringId> {
-        match self.key {
-            Key::String(id) => Some(id),
-            _ => None,
-        }
+        (self.kind() == 3).then_some(StringId(self.key_bits))
     }
 }
 
@@ -203,6 +291,7 @@ pub(crate) const ARRAY_WATCH_BLOCK: usize = 32;
 pub(crate) const ARRAY_WATCH_LIMIT: usize = (u8::MAX as usize - 1) * ARRAY_WATCH_BLOCK;
 pub(crate) const ARRAY_WATCH_BLOCKS: usize = 2;
 pub(crate) const LUA51_MAX_ARRAY: usize = 1 << 26;
+const LUA51_MAX_RECORDS: usize = 1 << 26;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArrayChange {
@@ -414,15 +503,14 @@ impl HashPart {
     }
 
     fn array_key(entry: &Entry) -> bool {
-        matches!(entry.key, Key::Number(bits)
-            if array_index(Value::Number(f64::from_bits(bits))).is_some())
+        entry.kind() == 2 && array_index(Value::Number(f64::from_bits(entry.key_bits))).is_some()
     }
 
     #[inline]
     fn read_value(&self, entry: &Entry) -> Value {
         if let Value::Table(root) = entry.value
             && let Some(fields) = &self.unpublished_rows
-            && let Key::String(key) = entry.key
+            && let Some(key) = entry.string_key()
         {
             for watch in [fields.triplets.as_ref(), fields.nested.as_ref()]
                 .into_iter()
@@ -466,10 +554,7 @@ impl ParserTableLayout {
     }
 
     pub(crate) fn string_ids(&self) -> impl Iterator<Item = StringId> + Clone + '_ {
-        self.entries.iter().filter_map(|entry| match entry.key {
-            Key::String(id) => Some(id),
-            _ => None,
-        })
+        self.entries.iter().filter_map(Entry::string_key)
     }
 }
 
@@ -535,7 +620,7 @@ impl Table {
             .try_reserve_exact(array)
             .map_err(|_| failed())?;
         table.array.heap_mut().resize(array, Value::Nil);
-        if records > (1 << 26) {
+        if records > LUA51_MAX_RECORDS {
             return Err(Error::new(ErrorKind::Runtime, 0, "table overflow"));
         }
         if records != 0 {
@@ -900,7 +985,7 @@ impl Table {
             || !self.array.iter().copied().all(array_scalar)
             || !part.entries.iter().all(|entry| {
                 matches!(
-                    entry.key,
+                    entry.key(),
                     Key::Vacant | Key::Boolean(_) | Key::Number(_) | Key::String(_)
                 ) && array_scalar(entry.value)
             })
@@ -963,7 +1048,7 @@ impl Table {
                     .entries
                     .iter()
                     .filter(|e| e.value != Value::Nil)
-                    .map(|e| (e.key.value(), e.value)),
+                    .map(|e| (e.key_value(), e.value)),
             )
     }
     pub(crate) fn small_strong_trace(&self, budget: usize) -> Option<(&[Value], &[Entry])> {
@@ -1024,7 +1109,7 @@ impl Table {
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| e.value != Value::Nil)
-                .map(|(offset, e)| (offset, e.key.value(), e.value)),
+                .map(|(offset, e)| (offset, e.key_value(), e.value)),
         )
     }
     fn invalidate_trace(&mut self) {
@@ -1056,6 +1141,7 @@ impl Table {
         };
         let mask = part.slots.len().checked_sub(1)?;
         let (tag, index) = Self::slot_tag(part.slots.len(), hash);
+        let (bits, kind) = key.identity();
         let mut slot = hash & mask;
         loop {
             let word = part.slots[slot];
@@ -1064,7 +1150,7 @@ impl Table {
             }
             if word & !index == tag {
                 let entry = (word & index) as usize - 1;
-                if part.entries[entry].key == key {
+                if part.entries[entry].matches_key(bits, kind) {
                     return Some((slot, Some(entry)));
                 }
             }
@@ -1085,7 +1171,7 @@ impl Table {
         part.may_have_array_keys = false;
         for (i, entry) in part.entries.iter().enumerate() {
             part.may_have_array_keys |= HashPart::array_key(entry);
-            let hash = entry.key.hash();
+            let hash = entry.hash();
             let mut slot = hash & (part.slots.len() - 1);
             while part.slots[slot] != 0 {
                 slot = (slot + 1) & (part.slots.len() - 1);
@@ -1255,7 +1341,7 @@ impl Table {
             return Value::Nil;
         }
         if let Some(entry) = part.entries.get(hint.wrapping_sub(1) as usize)
-            && matches!(entry.key, Key::String(id) if id == key)
+            && entry.string_key() == Some(key)
             && entry.value != Value::Nil
         {
             return part.read_value(entry);
@@ -1285,7 +1371,8 @@ impl Table {
             return Value::Nil;
         }
         let mask = part.slots.len() - 1;
-        let hash = key.hash();
+        let (bits, kind) = key.identity();
+        let hash = Key::hash_identity(bits, kind);
         let (tag, index) = Self::slot_tag(part.slots.len(), hash);
         let mut slot = hash & mask;
         loop {
@@ -1295,7 +1382,7 @@ impl Table {
             }
             if word & !index == tag {
                 let entry = &part.entries[(word & index) as usize - 1];
-                if entry.key == key {
+                if entry.matches_key(bits, kind) {
                     return part.read_value(entry);
                 }
             }
@@ -1427,12 +1514,8 @@ impl Table {
                 slot = (slot + 1) & mask;
             }
             part.slots[slot] = entry as u32 | Self::slot_tag(slots, hash).0;
-            part.entries.push(Entry {
-                key,
-                value: repeated.unwrap_or(Value::Number(number)),
-                native_hash: 0,
-                next: 0,
-            });
+            part.entries
+                .push(Entry::new(key, repeated.unwrap_or(Value::Number(number))));
             index += step;
         }
         if count != 0 {
@@ -1654,7 +1737,7 @@ impl Table {
             if let Some(entry) = hint
                 .checked_sub(1)
                 .and_then(|index| part.entries.get_mut(index as usize))
-                && matches!(entry.key, Key::String(id) if id == key)
+                && entry.string_key() == Some(key)
                 && entry.value != Value::Nil
             {
                 entry.value = value;
@@ -1690,7 +1773,7 @@ impl Table {
             let Some(entry) = part.entries.get_mut(hint.wrapping_sub(1) as usize) else {
                 break;
             };
-            if entry.key != Key::String(key) || entry.value == Value::Nil {
+            if entry.string_key() != Some(key) || entry.value == Value::Nil {
                 break;
             }
             entry.value = Value::Number(number);
@@ -1731,7 +1814,7 @@ impl Table {
             return false;
         };
         if let Some(entry) = part.entries.get_mut(hint.wrapping_sub(1) as usize)
-            && matches!(entry.key, Key::String(id) if id == key)
+            && entry.string_key() == Some(key)
             && entry.value != Value::Nil
         {
             entry.value = value;
@@ -1797,16 +1880,15 @@ impl Table {
         ) {
             return false;
         }
-        let key = Key::String(key);
         let hinted = hint.wrapping_sub(1) as usize;
         let index = if self
             .hash_part()
             .entries
             .get(hinted)
-            .is_some_and(|entry| entry.key == key)
+            .is_some_and(|entry| entry.string_key() == Some(key))
         {
             hinted
-        } else if let Some((_, Some(index))) = self.slot(key) {
+        } else if let Some((_, Some(index))) = self.slot(Key::String(key)) {
             index
         } else {
             return false;
@@ -1987,12 +2069,7 @@ impl Table {
     fn append_hash_entry(&mut self, key: Key, value: Value, slot: usize, index: u32, hash: usize) {
         let part = self.hash_part_mut();
         part.slots[slot] = index | Self::slot_tag(part.slots.len(), hash).0;
-        part.entries.push(Entry {
-            key,
-            value,
-            native_hash: 0,
-            next: 0,
-        });
+        part.entries.push(Entry::new(key, value));
         self.touch_fields();
         if matches!(key, Key::String(_)) {
             self.note_string_key_added();
@@ -2103,7 +2180,7 @@ impl Table {
             self.array.len() as f64
         };
         for entry in &self.hash_part().entries {
-            if let Key::Number(bits) = entry.key
+            if let Key::Number(bits) = entry.key()
                 && entry.value != Value::Nil
             {
                 maximum = maximum.max(f64::from_bits(bits));
@@ -2158,6 +2235,7 @@ impl Table {
             (i + 1, 0)
         } else {
             let key = Key::from_value(key).ok_or(InvalidNextKey)?;
+            let (bits, kind) = key.identity();
             let hints = self.hash_part().next_hash_hint.load(Ordering::Relaxed);
             let first = hints as u32 as usize;
             let second = (hints >> 32) as u32 as usize;
@@ -2166,7 +2244,7 @@ impl Table {
                     .hash_part()
                     .entries
                     .get(first - 1)
-                    .is_some_and(|entry| entry.key.matches_next(key))
+                    .is_some_and(|entry| entry.matches_next(bits, kind))
             {
                 first - 1
             } else if second != 0
@@ -2174,7 +2252,7 @@ impl Table {
                     .hash_part()
                     .entries
                     .get(second - 1)
-                    .is_some_and(|entry| entry.key.matches_next(key))
+                    .is_some_and(|entry| entry.matches_next(bits, kind))
             {
                 second - 1
             } else {
@@ -2186,7 +2264,7 @@ impl Table {
                                 self.hash_part()
                                     .entries
                                     .iter()
-                                    .position(|entry| entry.key.matches_next(key))
+                                    .position(|entry| entry.matches_next(bits, kind))
                             })
                             .flatten()
                     })
@@ -2225,7 +2303,7 @@ impl Table {
         // avoids a read-modify-write on each key.
         part.next_hash_hint
             .store((index + 1) as u64, Ordering::Relaxed);
-        Ok(Some((entry.key.value(), part.read_value(entry))))
+        Ok(Some((entry.key_value(), part.read_value(entry))))
     }
 }
 #[cfg(test)]
@@ -2235,6 +2313,32 @@ mod allocation_tests {
     fn hash_key(n: i32) -> Value {
         Value::Number(-f64::from(n))
     }
+
+    #[test]
+    fn entry_keeps_key_payload_and_native_link_independent() {
+        let live = Key::String(StringId(u64::MAX));
+        let dead = live.dead().unwrap();
+        let (bits, kind) = live.identity();
+        let mut entry = Entry::new(live, Value::Nil);
+        entry.set_next(LUA51_MAX_RECORDS as u32);
+        assert_eq!(entry.key(), live);
+        assert_eq!(entry.string_key(), Some(StringId(u64::MAX)));
+        assert_eq!(entry.hash(), live.hash());
+
+        entry.set_key(dead);
+        assert_eq!(entry.next(), LUA51_MAX_RECORDS as u32);
+        assert_eq!(entry.key(), dead);
+        assert!(entry.matches_next(bits, kind));
+        assert!(!entry.matches_key(bits, kind));
+
+        let negative_zero = (-0.0_f64).to_bits();
+        entry.set_key(Key::Number(negative_zero));
+        let (bits, kind) = Key::Number(0).identity();
+        assert!(entry.matches_key(bits, kind));
+        assert_eq!(entry.hash(), Key::Number(0).hash());
+        assert!(matches!(entry.key(), Key::Number(bits) if bits == negative_zero));
+    }
+
     #[test]
     fn reserved_string_slots_require_insert_permission_and_a_plain_table() {
         let mut table = Table::with_capacity(0, 4).unwrap();
@@ -2661,7 +2765,7 @@ mod allocation_tests {
         for (slot, &word) in table.hash_part().slots.iter().enumerate() {
             if word != 0 {
                 let entry = &table.hash_part().entries[(word & index) as usize - 1];
-                let home = entry.key.hash() & mask;
+                let home = entry.hash() & mask;
                 longest = longest.max(slot.wrapping_sub(home) & mask);
             }
         }

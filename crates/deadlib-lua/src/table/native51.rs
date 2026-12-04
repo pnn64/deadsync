@@ -5,12 +5,7 @@
 //! The ordinary identity index still serves reads; it never determines order.
 use super::*;
 
-const EMPTY: Entry = Entry {
-    key: Key::Vacant,
-    value: Value::Nil,
-    native_hash: 0,
-    next: 0,
-};
+const EMPTY: Entry = Entry::EMPTY;
 const MAX_ARRAY: usize = LUA51_MAX_ARRAY;
 
 pub(crate) fn string_hash(bytes: &[u8]) -> u32 {
@@ -52,7 +47,7 @@ impl Table {
             let index = start + mask.trailing_zeros() as usize;
             let entry = &mut self.hash_part_mut().entries[index];
             debug_assert_ne!(entry.value, Value::Nil);
-            let key = entry.key;
+            let key = entry.key();
             entry.value = Value::Nil;
             self.touch_fields();
             if matches!(key, Key::String(_)) {
@@ -71,7 +66,7 @@ impl Table {
     // Lua 5.1 keeps a deleted collectable key only as a next() cursor.
     fn retire_native_entry(&mut self, slot: usize, index: usize, dead: Key) {
         self.native_index_remove_at(slot);
-        self.hash_part_mut().entries[index].key = dead;
+        self.hash_part_mut().entries[index].set_key(dead);
         self.touch_fields();
     }
 
@@ -101,7 +96,7 @@ impl Table {
         for index in start..end {
             let entry = &self.hash_part().entries[index];
             if entry.value == Value::Nil
-                && let Some(dead) = entry.key.dead()
+                && let Some(dead) = entry.key().dead()
             {
                 let slot = self.native_identity_slot(index);
                 self.retire_native_entry(slot, index, dead);
@@ -154,7 +149,7 @@ impl Table {
     fn native_identity_slot(&self, index: usize) -> usize {
         let len = self.hash_part().slots.len();
         let mask = len - 1;
-        let hash = self.hash_part().entries[index].key.hash();
+        let hash = self.hash_part().entries[index].hash();
         let word = (index as u32 + 1) | Self::slot_tag(len, hash).0;
         let mut slot = hash & mask;
         while self.hash_part().slots[slot] != word {
@@ -174,7 +169,7 @@ impl Table {
         let mut next = (hole + 1) & mask;
         while self.hash_part().slots[next] != 0 {
             let index = (self.hash_part().slots[next] & index_mask) as usize - 1;
-            let home = self.hash_part().entries[index].key.hash() & mask;
+            let home = self.hash_part().entries[index].hash() & mask;
             if (next.wrapping_sub(home) & mask) >= (hole.wrapping_sub(home) & mask) {
                 self.hash_part_mut().slots[hole] = self.hash_part().slots[next];
                 hole = next;
@@ -260,11 +255,11 @@ impl Table {
                 return self.native_set(key, value, |_| hash);
             };
             position = new_position;
-        } else if self.hash_part().entries[position].key != Key::Vacant
-            && let Some((slot, Some(_))) = self.slot(self.hash_part().entries[position].key)
+        } else if self.hash_part().entries[position].kind() != 0
+            && let Some((slot, Some(_))) = self.slot(self.hash_part().entries[position].key())
         {
             // A deleted main node is reusable, but its collision chain remains.
-            if self.hash_part().entries[position].key.dead().is_some() {
+            if self.hash_part().entries[position].key().dead().is_some() {
                 self.hash_part_mut().native_dead_keys -= 1;
             }
             self.native_index_remove_at(slot);
@@ -274,7 +269,7 @@ impl Table {
                 .expect("allocated identity index")
                 .0;
         }
-        self.hash_part_mut().entries[position].key = key;
+        self.hash_part_mut().entries[position].set_key(key);
         self.hash_part_mut().entries[position].value = value;
         if value == Value::Nil && key.dead().is_some() {
             self.hash_part_mut().native_dead_keys += 1;
@@ -298,19 +293,19 @@ impl Table {
         let part = self.hash_part();
         let free = part.entries[..part.last_free as usize]
             .iter()
-            .rposition(|entry| matches!(entry.key, Key::Vacant))?;
+            .rposition(|entry| entry.kind() == 0)?;
         let old = part.entries[position];
-        let other = main_position(old.key, old.native_hash, part.entries.len());
+        let other = main_position(old.key(), old.native_hash, part.entries.len());
         let part = self.hash_part_mut();
         part.last_free = free as u32;
         if other == position {
-            part.entries[free].next = old.next;
-            part.entries[position].next = free as u32 + 1;
+            part.entries[free].set_next(old.next());
+            part.entries[position].set_next(free as u32 + 1);
             return Some(free);
         }
         let mut previous = other;
-        while part.entries[previous].next != position as u32 + 1 {
-            previous = part.entries[previous].next as usize - 1;
+        while part.entries[previous].next() != position as u32 + 1 {
+            previous = part.entries[previous].next() as usize - 1;
         }
         if INDEXED {
             let slot = self.native_identity_slot(position);
@@ -318,7 +313,7 @@ impl Table {
             *word = *word - position as u32 + free as u32;
         }
         let part = self.hash_part_mut();
-        part.entries[previous].next = free as u32 + 1;
+        part.entries[previous].set_next(free as u32 + 1);
         part.entries[free] = old;
         part.entries[position] = EMPTY;
         Some(position)
@@ -350,7 +345,7 @@ impl Table {
         for entry in &*self.hash_part().entries {
             if entry.value != Value::Nil {
                 total += 1;
-                count(entry.key);
+                count(entry.key());
             }
         }
         count(extra);
@@ -379,7 +374,7 @@ impl Table {
                 .expect("space for live keys in replacement hash");
         }
         let entry = &mut self.hash_part_mut().entries[position];
-        entry.key = key;
+        entry.set_key(key);
         entry.value = value;
         entry.native_hash = hash;
     }
@@ -392,7 +387,7 @@ impl Table {
         let mask = len - 1;
         for (index, entry) in part.entries.iter().enumerate() {
             if entry.value != Value::Nil {
-                let hash = entry.key.hash();
+                let hash = entry.hash();
                 let mut slot = hash & mask;
                 while part.slots[slot] != 0 {
                     slot = (slot + 1) & mask;
@@ -403,7 +398,7 @@ impl Table {
     }
 
     pub(super) fn native_resize(&mut self, array: usize, records: usize) -> Result<(), Error> {
-        if array > MAX_ARRAY || records > MAX_ARRAY {
+        if array > MAX_ARRAY || records > LUA51_MAX_RECORDS {
             return Err(Error::new(ErrorKind::Runtime, 0, "table overflow"));
         }
         let records = if records == 0 {
@@ -455,7 +450,7 @@ impl Table {
             .rev()
             .filter(|e| e.value != Value::Nil)
         {
-            replacement.native_reinsert(entry.key, entry.value, entry.native_hash);
+            replacement.native_reinsert(entry.key(), entry.value, entry.native_hash);
         }
         // The keys have settled into their Lua 5.1 positions. Index them once.
         replacement.native_build_index();
