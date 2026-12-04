@@ -46,7 +46,13 @@ fn benchmark(path: &str) -> Result<(), deadlib_lua::Error> {
     let mut vm = Vm::try_new()?;
     vm.execute(&compile(b"_U=true; T=nil; function Message(s) print(s) end; math.randomseed(0); assert(os.setlocale('C'))")?)?;
     let file = Path::new(path).file_name().unwrap().to_str().unwrap();
-    let driver = format!("return dofile('{file}')");
+    let driver = if file == "big.lua" {
+        // all.lua calls the overflow fixture twice to check each suspension.
+        "local f = coroutine.wrap(assert(loadfile('big.lua'))); assert(f() == 'b'); assert(f() == 'a')"
+            .to_owned()
+    } else {
+        format!("return dofile('{file}')")
+    };
     let program = compile_named(driver.as_bytes(), b"=official benchmark")?;
     let function = vm.try_load_program(&program)?;
     #[cfg(feature = "bench-allocations")]

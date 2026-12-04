@@ -19,8 +19,8 @@ process/VM and a private copy of the suite under ignored
 `target/lua51-benchmark/` output. The driver opens the fixture by its relative
 name, so the location of that copy does not contribute to chunk names or their
 allocation cost.
-The clock covers `dofile` loading, compilation, and execution. Standard-library
-initialization, the common bootstrap, and preparation of the small `dofile`
+The clock covers fixture loading, compilation, and execution. Standard-library
+initialization, the common bootstrap, and preparation of the small benchmark
 driver happen before the clock. Results include elapsed nanoseconds, Windows
 process CPU cycles, original output, return values, source checksums, and binary
 identity. `--cpu N` pins child processes where supported; `--output PATH` selects
@@ -35,7 +35,7 @@ python crates/deadlib-lua/benches/run_lua51.py --allocations --samples 3
 ```
 
 This mode counts successful Rust global allocator requests during the same
-`dofile` call. It records fresh allocations, resizes, and growth bytes. Growth
+fixture call. It records fresh allocations, resizes, and growth bytes. Growth
 bytes sum new block sizes and the positive size difference of each resize.
 The instrumented example retains the VM's default allocation behavior and
 omits time and cycle measurements.
@@ -50,8 +50,8 @@ python crates/deadlib-lua/benches/run_lua51.py --luajit-source /path/to/luajit -
 
 The runner links a benchmark executable to `src/libluajit.a` and records both
 binary hashes and the archive hash. It enables JIT and restores Lua 5.1's
-`math.mod` and `string.gfind` aliases if the build omits them. The original fixture source and its
-assertions run in both engines, with the same timing boundaries. Pair order is
+`math.mod` and `string.gfind` aliases if the build omits them. The original
+fixture and its assertions run in both engines with the same timing boundaries. Pair order is
 shuffled, and the runner retains failures, timeouts, outputs, and numeric return
 values. A pair with a fixture failure has no performance ratio.
 
@@ -99,11 +99,13 @@ in full. Assertions and sources are not rewritten. Known numeric return values
 are checked in addition to the upstream assertions.
 
 The default 18 independently runnable files cover the compiler, VM, GC, debug
-API, standard libraries, and large programs. The entire archive is retained,
-including `all.lua`, the CLI/module tests, the memory-overflow coroutine test,
-and optional C test helpers. Those additional entry points need their own
-prerequisites and are not silently counted as benchmark passes. No C test
-helper is compiled or linked into DeadLua.
+API, standard libraries, and large programs. Select `--files big.lua` to also
+exercise the archived overflow fixture, which can request more than 4 GiB
+per string on a 64-bit engine. Both engines load and resume its coroutine twice
+as in `all.lua` and assert both yielded values. The entire archive is retained.
+The standalone CLI and aggregate tests have their own runner in
+`scripts/check_rust_lua_full_suite.py`. The archive's optional internal tests
+require native Lua's `T` module, which the benchmark bootstrap disables.
 
 The separate `primitive-equality.lua`, `distinct-table-equality.lua`,
 `scalar-global-overwrites.lua`, `scalar-table-overwrites.lua`,

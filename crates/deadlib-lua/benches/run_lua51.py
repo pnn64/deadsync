@@ -21,6 +21,7 @@ FILES = [
     "sort.lua", "math.lua", "gc.lua", "db.lua", "errors.lua", "files.lua",
     "attrib.lua", "verybig.lua",
 ]
+OVERFLOW_FIXTURE = "big.lua"
 RETURNS = {"locals.lua": 5, "events.lua": 12, "attrib.lua": 27, "verybig.lua": 10}
 PGO_TRAINING = [name for name in FILES if name not in ("constructs.lua", "files.lua")]
 PGO_DYNAMIC = "independent_chunks.lua"
@@ -233,7 +234,7 @@ def profiled_build(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--files", nargs="+", choices=FILES, default=FILES)
+    parser.add_argument("--files", nargs="+", choices=[*FILES, OVERFLOW_FIXTURE], default=FILES)
     parser.add_argument("--samples", type=int, default=9)
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--cpu", type=int, help="Pin benchmark children to one logical processor")
@@ -298,6 +299,11 @@ def main() -> None:
     suffix = ".exe" if sys.platform == "win32" else ""
     directory = target / "lua51-benchmark" / f"{time.time_ns()}-{os.getpid()}"
     directory.mkdir(parents=True)
+    staged_source = directory / "upstream"
+    shutil.copytree(source, staged_source)
+    for name, expected in manifest["files"].items():
+        if sha256(staged_source / name) != expected:
+            raise SystemExit(f"staged source checksum mismatch: {name}")
     environment = {k: v for k, v in os.environ.items()
                    if not k.upper().startswith(("LUA_", "LUAJIT_", "LUNA_", "COMPARISON_SETUP"))}
     pgo = None
@@ -324,7 +330,7 @@ def main() -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     metadata = dict(
         method="Unchanged official Lua 5.1 sources; fresh VM/process and private source copy per sample; "
-               "bootstrap and driver preparation outside clock; dofile compilation/execution inside; "
+               "bootstrap and driver preparation outside clock; fixture compilation/execution inside; "
                "_U=true, T=nil, seeded RNG, C locale; no soft-mode workload reduction",
         source=manifest, source_hashes=hashes, build_command=command,
         binary=str(binary), binary_sha256=sha256(binary), cpu=args.cpu, rows=rows,
@@ -332,18 +338,18 @@ def main() -> None:
     if pgo is not None:
         metadata["profile_guided"] = pgo
     if args.allocations:
-        metadata["measurement"] = "successful Rust global allocator requests during dofile"
+        metadata["measurement"] = "successful Rust global allocator requests during each fixture"
     if lua_jit is not None:
         metadata["luajit"] = lua_jit
         if args.allocations:
-            metadata["measurement"] += " and successful LuaJIT lua_Alloc requests during dofile"
+            metadata["measurement"] += " and successful LuaJIT lua_Alloc requests during each fixture"
     for name, sample in jobs:
         pair = list(engines)
         order.shuffle(pair)
         for engine in pair:
             if (engine, name) in failed:
                 continue
-            row = run_sample(engines[engine], source, directory / "runs" / engine, name, sample,
+            row = run_sample(engines[engine], staged_source, directory / "runs" / engine, name, sample,
                              environment, args.timeout, args.cpu, args.allocations, engine)
             if row["status"] != "pass":
                 failed.add((engine, name))
