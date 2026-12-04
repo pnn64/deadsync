@@ -47,7 +47,7 @@ pub(super) fn integer(value: Value) -> Option<i128> {
     (value.abs() <= EXACT_INTEGER as f64 && value.fract() == 0.0).then(|| i128::from(value as i64))
 }
 
-fn integer_loop_bounds(previous: i128, limit: i128, step: i128) -> Option<(i128, i128)> {
+pub(super) fn integer_loop_bounds(previous: i128, limit: i128, step: i128) -> Option<(i128, i128)> {
     let first = previous + step;
     let count = if step > 0 && first <= limit {
         (limit - first) / step + 1
@@ -701,6 +701,12 @@ impl Vm {
         let start_pc = loop_instruction.c as usize;
         let body = code.get(start_pc..loop_pc)?;
         if let Some(reduction) = self.reduce_scalar_index_writes(base, control, body, prototype) {
+            return Some(reduction);
+        }
+        if body.first().is_some_and(|first| first.op == Op::GetGlobal)
+            && let Some(reduction) =
+                self.reduce_numeric_file_writes(base, control, body, program, prototype_index)
+        {
             return Some(reduction);
         }
         if let Some(reduction) =

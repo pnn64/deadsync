@@ -5,6 +5,7 @@ use std::{cell::Cell as ErrnoCell, num::NonZeroU64};
 #[allow(unsafe_code)]
 pub(in crate::vm) mod input;
 mod number;
+mod numeric_writes;
 mod output;
 #[allow(unsafe_code)]
 mod process;

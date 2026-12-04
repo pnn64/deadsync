@@ -258,6 +258,44 @@ fn strided_scalar_stores_match_dispatch_across_hash_growth() {
 }
 
 #[test]
+fn numeric_file_writes_match_ordinary_dispatch_across_flushes() {
+    let program = compile(
+        br#"
+        local f = assert(io.tmpfile())
+        collectgarbage('stop')
+        io.output(f)
+        assert(f:setvbuf('full', 80))
+        for i = 1, 200 do
+            io.write('n', i, ' = ', (i - 3) / 2 + 5, '\n')
+        end
+        for i = 0, -13, -2 do io.write(i, ':', -i, '\0') end
+        local count = 0
+        local output = io
+        local write = output.write
+        output.write = function(...) count = count + 1; return write(...) end
+        for i = 1, 30 do io.write(i, '\n') end
+        output.write = write
+        assert(count == 30)
+        assert(f:seek('set') == 0)
+        local bytes = f:read('*a')
+        assert(f:close())
+        return bytes
+        "#,
+    )
+    .unwrap();
+    let bytes = |vm: &mut Vm| {
+        let Value::String(result) = vm.execute(&program).unwrap()[0] else {
+            panic!("expected file bytes");
+        };
+        vm.string_bytes(result).unwrap().to_vec()
+    };
+    let mut fast = Vm::new();
+    let mut ordinary = Vm::new();
+    ordinary.set_instruction_limit(Some(100_000));
+    assert_eq!(bytes(&mut fast), bytes(&mut ordinary));
+}
+
+#[test]
 fn indexed_comparison_loops_preserve_failures_and_observable_calls() {
     let program = compile(
         br#"

@@ -83,6 +83,17 @@ pub(super) struct BufferedWrite<'a> {
 }
 
 impl BufferedWrite<'_> {
+    pub(super) fn attempt(&mut self, parts: impl FnOnce(&mut Self) -> Option<()>) -> bool {
+        let start = self.stream.write.len();
+        let appended = parts(self).is_some();
+        if !appended {
+            // No flush or allocation took place. Restore the prefix before
+            // ordinary dispatch handles the first failing argument.
+            self.stream.write.truncate(start);
+        }
+        appended
+    }
+
     pub(super) fn append(&mut self, bytes: &[u8]) -> Option<()> {
         let newlines = self.stream.write_newlines(bytes);
         let room = self.limit - self.stream.write.len();
@@ -501,17 +512,11 @@ impl Stream {
         if start > limit {
             return false;
         }
-        let appended = parts(&mut BufferedWrite {
+        BufferedWrite {
             stream: self,
             limit,
-        })
-        .is_some();
-        if !appended {
-            // No flush or allocation took place. Restore the prefix before
-            // ordinary dispatch handles the first failing argument.
-            self.write.truncate(start);
         }
-        appended
+        .attempt(parts)
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), i32> {
