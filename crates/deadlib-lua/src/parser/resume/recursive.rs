@@ -191,11 +191,15 @@ impl Parser {
     }
     /// Statements up to a block terminator; the caller has entered a level.
     fn rstatements(&mut self, input: &[u8]) -> Result<Block, Error> {
+        let root = self.depth == 1;
         let mark = self.scratch.ids.len();
         while !self.end_block() {
             let terminal = matches!(self.kind(), Kind::Break | Kind::Return);
             let stmt = self.rstatement(input)?;
             self.resources.reset();
+            if root {
+                self.resources.discard_values(self.ast.exprs.len());
+            }
             self.scratch.ids.try_push(stmt)?;
             if self.kind() == Kind::Semi {
                 self.bump(input)?;
@@ -738,9 +742,15 @@ impl Parser {
         let previous = self.previous_line;
         let line = self.rexpect(input, Kind::LBrace)?.line;
         let mark = self.scratch.fields.len();
+        let value_mark = WIDE.then(|| self.resources.value_mark());
         loop {
             if self.kind() != Kind::RBrace {
                 self.raccount(input, |r, cx| r.prepare_field_for_source::<WIDE>(cx))?;
+                // Accounting has consumed the preceding list field. Keep the
+                // surrounding expression's values while reusing the fields' slots.
+                if let Some(mark) = value_mark {
+                    self.resources.reuse_fields(mark, self.ast.exprs.len())?;
+                }
             }
             let direct_key = if WIDE && self.kind() == Kind::Name && self.lookahead.is_none() {
                 self.rwide_record_name(input)?
@@ -809,7 +819,11 @@ impl Parser {
             // Each record needs a store. Array stores batch up to 50 entries.
             self.ast.root_wide_stores += records + (fields.len() - records).div_ceil(50);
         }
-        self.expression_with::<false>(input, Expr::Table(fields, previous), line)
+        let id = self.expression_with::<false>(input, Expr::Table(fields, previous), line)?;
+        if let Some(mark) = value_mark {
+            self.resources.keep_constructor(mark, id)?;
+        }
+        Ok(id)
     }
 
     #[inline]
