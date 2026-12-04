@@ -105,7 +105,7 @@ pub(super) fn run() {
     assert!(spline_frames > 0);
     if std::env::var_os("DEADSYNC_PEACH_FINGERPRINT").is_some() {
         use std::hash::{Hash, Hasher};
-        let mut splines = twox_hash::XxHash64::with_seed(0);
+        let mut splines = deadlib_hash::Xxh64::with_seed(0);
         for track in &compiled.column_splines {
             track.player.hash(&mut splines);
             track.column.hash(&mut splines);
@@ -179,7 +179,7 @@ pub(super) fn run() {
 fn debug_fingerprint(args: std::fmt::Arguments<'_>) -> u64 {
     use std::{fmt::Write, hash::Hasher};
 
-    struct Fingerprint(twox_hash::XxHash64);
+    struct Fingerprint(deadlib_hash::Xxh64);
 
     impl Write for Fingerprint {
         fn write_str(&mut self, text: &str) -> std::fmt::Result {
@@ -188,7 +188,7 @@ fn debug_fingerprint(args: std::fmt::Arguments<'_>) -> u64 {
         }
     }
 
-    let mut hash = Fingerprint(twox_hash::XxHash64::with_seed(0));
+    let mut hash = Fingerprint(deadlib_hash::Xxh64::with_seed(0));
     hash.write_fmt(args).unwrap();
     hash.0.finish()
 }

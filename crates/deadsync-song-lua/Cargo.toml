@@ -17,7 +17,6 @@ deadsync-input = { path = "../deadsync-input" }
 deadsync-notefield = { path = "../deadsync-notefield" }
 deadsync-noteskin = { path = "../deadsync-noteskin" }
 deadlib-math = { path = "../deadlib-math" }
-twox-hash = "2.1.5"
 deadlib-assets = { path = "../deadlib-assets" }
 deadlib-present = { path = "../deadlib-present" }
 deadlib-text = { path = "../deadlib-text" }
@@ -37,6 +36,7 @@ perf = { level = "warn", priority = -1 }
 inline_always = "allow"
 
 [dev-dependencies]
+deadlib-hash = { path = "../deadlib-hash" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 deadlib-audio-decode = { path = "../deadlib-audio-decode" }
 zstd = "0.14.4"

@@ -55,6 +55,7 @@ members = [
     "crates/deadsync-online",
     "crates/deadlib-assets",
     "crates/deadlib-bincode",
+    "crates/deadlib-hash",
     "crates/deadlib-image",
     "crates/deadlib-image-io",
     "crates/deadlib-image/png",

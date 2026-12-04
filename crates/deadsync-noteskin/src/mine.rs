@@ -1,8 +1,9 @@
-use crate::fingerprint::Fingerprint;
+use deadlib_hash::Xxh64;
 #[cfg(test)]
 use deadlib_image::Rgba;
 use deadlib_image::RgbaImage;
 use smallvec::SmallVec;
+use std::hash::Hasher;
 use std::sync::LazyLock;
 
 pub const MINE_GRADIENT_SAMPLES: usize = 64;
@@ -148,14 +149,19 @@ fn mine_gradient_pixel(color: MineGradientColor, edge_alpha: f32) -> [u8; 4] {
 
 #[must_use]
 pub fn mine_gradient_texture_key(colors: &[[f32; 4]]) -> String {
-    let mut hasher = Fingerprint::new();
-    hasher.write_u32(MINE_FILL_LAYERS as u32);
-    hasher.write_u32(MINE_GRADIENT_FRAME_SIZE);
-    hasher.write_u32(colors.len() as u32);
-    for color in colors {
-        let bytes = color.map(|channel| channel.to_bits().to_ne_bytes());
-        hasher.write(bytes.as_flattened());
-    }
+    let mut hasher = Xxh64::default();
+    let header = [
+        MINE_FILL_LAYERS as u32,
+        MINE_GRADIENT_FRAME_SIZE,
+        colors.len() as u32,
+    ];
+    hasher.write(header.map(u32::to_ne_bytes).as_flattened());
+    // SAFETY: Arrays of f32 contain contiguous, fully initialized bytes. Their
+    // memory order is exactly the native-endian float bits used in the key.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(colors.as_ptr().cast::<u8>(), std::mem::size_of_val(colors))
+    };
+    hasher.write(bytes);
     format!("{MINE_GRADIENT_KEY_PREFIX}/{:016x}.png", hasher.finish())
 }
 

@@ -2,6 +2,7 @@ use crate::act;
 use crate::color;
 use crate::views::ScoreInfo;
 use deadlib_assets::AssetView;
+use deadlib_hash::xxh64;
 use deadlib_present::actors::{
     Actor, InlineU32Text, SharedActorFrameScratch, SizeSpec, TextContent,
 };
@@ -16,9 +17,7 @@ use deadsync_score::ColumnJudgments;
 use deadsync_theme::color::{JudgmentColorRole as Role, JudgmentPalette};
 use deadlib_image::{Rgba, RgbaImage};
 use std::cell::RefCell;
-use std::hash::Hasher;
 use std::sync::Arc;
-use twox_hash::XxHash64;
 
 use super::utils::{arrow_breakdown_rgba, pane3_origin_x};
 
@@ -102,9 +101,7 @@ impl Pane3SolidArrowMaskKey {
 
 #[inline(always)]
 fn pane3_solid_arrow_mask_key(texture_key: &str) -> Pane3SolidArrowMaskKey {
-    let mut hasher = XxHash64::default();
-    hasher.write(texture_key.as_bytes());
-    let hash = hasher.finish();
+    let hash = xxh64(0, texture_key.as_bytes());
     let prefix = PANE3_SOLID_ARROW_MASK_KEY_PREFIX.as_bytes();
     let mut bytes = [0_u8; 64];
     bytes[..prefix.len()].copy_from_slice(prefix);

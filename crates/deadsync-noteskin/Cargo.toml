@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-hash = { path = "../deadlib-hash" }
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-lua = { path = "../deadlib-lua", default-features = false }
 deadlib-text = { path = "../deadlib-text" }

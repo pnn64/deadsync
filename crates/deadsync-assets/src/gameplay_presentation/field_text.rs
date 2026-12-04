@@ -1,4 +1,5 @@
 use crate::gameplay_stage::GameplayCoreState as State;
+use deadlib_hash::{Xxh64, xxh64};
 use deadlib_present::actors::{InlineText, TextContent};
 use deadlib_present::cache::{TextCache, cached_text};
 use deadsync_gameplay::{
@@ -15,13 +16,12 @@ use deadsync_profile as profile_data;
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
-use twox_hash::XxHash64;
 
 use super::TEXT_CACHE_LIMIT;
 
-type FastTextCache<K> = TextCache<K, BuildHasherDefault<XxHash64>>;
+type FastTextCache<K> = TextCache<K, BuildHasherDefault<Xxh64>>;
 
 thread_local! {
     static INT_CACHE_I32: RefCell<FastTextCache<i32>> = RefCell::new(HashMap::with_capacity_and_hasher(
@@ -261,12 +261,10 @@ fn preferred_mods_text_key(
         ScrollSpeedSetting::XMod(value) => (1, value.to_bits()),
         ScrollSpeedSetting::MMod(value) => (2, value.to_bits()),
     };
-    let mut noteskin_hasher = XxHash64::default();
-    noteskin_hasher.write(profile.noteskin.as_str().as_bytes());
     GameplayModsTextKey {
         speed_tag,
         speed_bits,
-        noteskin_hash: noteskin_hasher.finish(),
+        noteskin_hash: xxh64(0, profile.noteskin.as_str().as_bytes()),
         insert_mask: profile.insert_active_mask.bits(),
         remove_mask: profile.remove_active_mask.bits(),
         holds_mask: profile.holds_active_mask.bits(),

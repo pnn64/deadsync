@@ -1,11 +1,12 @@
 //! Optional noteskin packs and per-player asset selections.
 
-use crate::fingerprint::Fingerprint;
 use crate::itg::{IniData, NoteskinData, load_noteskin_data_cached};
+use deadlib_hash::Xxh64;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::hash::Hasher;
 use std::path::{Component, Path, PathBuf};
 
 /// Customizable visual parts, in menu order.
@@ -264,7 +265,7 @@ impl InstalledPack {
             validate_choices(&canonical_root, &base, skin)?;
         }
         let root = canonical_root;
-        let mut hash = Fingerprint::new();
+        let mut hash = Xxh64::default();
         hash.write(&bytes);
         hash.write(root.to_string_lossy().as_bytes());
         Ok(Self {
@@ -290,23 +291,33 @@ impl InstalledPack {
         selection: &Selection,
         mut include: impl FnMut(&str, &str) -> bool,
     ) -> String {
-        use std::fmt::Write;
-
-        let mut hash = Fingerprint::new();
+        let mut hash = Xxh64::default();
         hash.write(self.fingerprint.as_bytes());
         hash.write(selection.skin.as_bytes());
         let mut separator = b'?';
         for (slot, id) in &selection.options {
             if include(slot, id) {
-                hash.write(&[separator]);
+                hash.write_u8(separator);
                 hash.write(slot.as_bytes());
-                hash.write(b"=");
+                hash.write_u8(b'=');
                 hash.write(id.as_bytes());
                 separator = b'&';
             }
         }
-        let mut key = String::with_capacity(selection.skin.len() + 17);
-        write!(key, "{}-{:016x}", selection.skin, hash.finish()).expect("writing to a String");
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut suffix = *b"-0000000000000000";
+        for (pair, byte) in suffix[1..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(hash.finish().to_be_bytes())
+        {
+            *pair = [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]];
+        }
+        let mut key = String::with_capacity(selection.skin.len() + suffix.len());
+        key.push_str(&selection.skin);
+        // SAFETY: The suffix contains only the hyphen and ASCII hex digits.
+        key.push_str(unsafe { str::from_utf8_unchecked(&suffix) });
         key
     }
 

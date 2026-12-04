@@ -1,12 +1,12 @@
 use bincode::{Decode, Encode};
 use deadlib_audio_analysis::ReplayGainInfo;
+use deadlib_hash::{Xxh64, xxh64};
 use rustc_hash::FxHashMap;
 use std::fs;
 use std::hash::Hasher;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
-use twox_hash::XxHash64;
 
 const CACHE_MAGIC: u64 = 0x4453_5952_4741_4946; // "DSYRGAIF" - file cache.
 /// Current on-disk cache layout. Version 2 added the per-entry
@@ -209,9 +209,7 @@ pub fn decode_replaygain_cache(bytes: &[u8]) -> Option<ReplayGainCacheFile> {
 #[inline]
 #[must_use]
 pub fn replaygain_path_hash(path: &Path) -> u64 {
-    let mut hasher = XxHash64::with_seed(0);
-    hasher.write(path.as_os_str().to_string_lossy().as_bytes());
-    hasher.finish()
+    xxh64(0, path.as_os_str().to_string_lossy().as_bytes())
 }
 
 #[must_use]
@@ -232,7 +230,7 @@ pub fn replaygain_source_mtime_unix_nanos(path: &Path) -> Option<u64> {
 #[must_use]
 pub fn replaygain_content_hash(path: &Path) -> Option<u64> {
     let mut file = fs::File::open(path).ok()?;
-    let mut hasher = XxHash64::with_seed(0);
+    let mut hasher = Xxh64::with_seed(0);
     let mut buf = [0u8; 64 * 1024];
     loop {
         let read = file.read(&mut buf).ok()?;

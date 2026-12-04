@@ -981,6 +981,7 @@ dependencies = [
 name = "deadlib-assets"
 version = "0.1.0"
 dependencies = [
+ "deadlib-hash",
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-present",
@@ -993,7 +994,6 @@ dependencies = [
  "memchr",
  "rustc-hash 2.1.3",
  "serde_json",
- "twox-hash",
  "winit",
 ]
 
@@ -1179,6 +1179,10 @@ dependencies = [
  "tokio",
  "uuid",
 ]
+
+[[package]]
+name = "deadlib-hash"
+version = "0.1.0"
 
 [[package]]
 name = "deadlib-hid"
@@ -1506,6 +1510,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "deadlib-assets",
+ "deadlib-hash",
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-present",
@@ -1528,7 +1533,6 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde_json",
  "tempfile",
- "twox-hash",
 ]
 
 [[package]]
@@ -1538,9 +1542,9 @@ dependencies = [
  "deadlib-audio-analysis",
  "deadlib-audio-decode",
  "deadlib-bincode",
+ "deadlib-hash",
  "log",
  "rustc-hash 2.1.3",
- "twox-hash",
 ]
 
 [[package]]
@@ -1589,13 +1593,13 @@ version = "0.1.0"
 name = "deadsync-gameplay"
 version = "0.1.0"
 dependencies = [
+ "deadlib-hash",
  "deadsync-chart",
  "deadsync-core",
  "deadsync-input",
  "deadsync-rules",
  "log",
  "memchr",
- "twox-hash",
 ]
 
 [[package]]
@@ -1672,7 +1676,6 @@ dependencies = [
  "deadsync-rules",
  "image",
  "serde_json",
- "twox-hash",
 ]
 
 [[package]]
@@ -1680,6 +1683,7 @@ name = "deadsync-noteskin"
 version = "0.1.0"
 dependencies = [
  "deadlib-bincode",
+ "deadlib-hash",
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-lua",
@@ -1861,6 +1865,7 @@ version = "0.1.0"
 dependencies = [
  "arrayvec",
  "deadlib-bincode",
+ "deadlib-hash",
  "deadlib-image-io",
  "deadlib-text",
  "deadsync-chart",
@@ -1874,7 +1879,6 @@ dependencies = [
  "serde",
  "smallvec",
  "strsim",
- "twox-hash",
  "unicode-normalization",
 ]
 
@@ -1899,6 +1903,7 @@ dependencies = [
  "chrono",
  "deadlib-assets",
  "deadlib-audio-decode",
+ "deadlib-hash",
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-lua",
@@ -1927,7 +1932,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
- "twox-hash",
  "winit",
  "zstd",
 ]
@@ -1974,6 +1978,7 @@ dependencies = [
  "bitflags 2.13.2",
  "chrono",
  "deadlib-assets",
+ "deadlib-hash",
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-lua",
@@ -2008,7 +2013,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
- "twox-hash",
  "winit",
 ]
 
@@ -5457,15 +5461,6 @@ dependencies = [
  "sha1",
  "thiserror 2.0.21",
  "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "twox-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
-dependencies = [
- "rand 0.10.4",
 ]
 
 [[package]]
