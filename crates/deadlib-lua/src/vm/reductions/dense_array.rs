@@ -150,6 +150,7 @@ impl Vm {
         } else {
             let (first, count) = integer_loop_bounds(previous, limit, step)?;
             let table_index = slot_index(id.0);
+            let mut reserved = false;
             if first <= 0
                 && first + (count - 1) * step <= 0
                 // Skip small runs and bound the speculative reservation.
@@ -159,17 +160,28 @@ impl Vm {
             {
                 let table = &mut self.tables[table_index];
                 let before = table.heap_bytes();
-                if table.reserve_fresh_numeric_hash(count as usize, growth) {
+                reserved = table.reserve_fresh_numeric_hash(count as usize, growth);
+                if reserved {
                     let after = table.heap_bytes();
                     self.note_table_resize(before, after);
                 }
             }
-            let written = self.tables[table_index].write_reserved_number_span(
-                first as i64,
-                step as i64,
-                count as u64,
-                repeated,
-            )?;
+            let table = &mut self.tables[table_index];
+            let written = if reserved {
+                table.fill_reserved_numeric_hash(
+                    first as i64,
+                    step as i64,
+                    count as usize,
+                    repeated,
+                )
+            } else {
+                table.write_reserved_number_span(
+                    first as i64,
+                    step as i64,
+                    count as u64,
+                    repeated,
+                )?
+            };
             (
                 previous + i128::from(written) * step,
                 written,
