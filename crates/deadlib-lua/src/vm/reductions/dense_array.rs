@@ -3,24 +3,6 @@ use super::{
     integer_loop_bounds, slot_index,
 };
 use crate::bytecode::Constant;
-use crate::table::Table;
-
-fn write_reserved_indices(
-    table: &mut Table,
-    previous: i128,
-    limit: i128,
-    step: i128,
-    repeated: Option<Value>,
-) -> Option<(i128, u64, bool)> {
-    let (first, count) = integer_loop_bounds(previous, limit, step)?;
-    let written =
-        table.write_reserved_number_span(first as i64, step as i64, count as u64, repeated)?;
-    Some((
-        previous + i128::from(written) * step,
-        written,
-        i128::from(written) == count,
-    ))
-}
 
 pub(in crate::vm) fn dense_loop_store(control: usize, body: &[Instruction]) -> Option<Instruction> {
     let [store, rest @ ..] = body else {
@@ -166,13 +148,33 @@ impl Vm {
         let (last, written, complete) = if let Some(dense) = dense {
             dense
         } else {
-            write_reserved_indices(
-                &mut self.tables[slot_index(id.0)],
-                previous,
-                limit,
-                step,
+            let (first, count) = integer_loop_bounds(previous, limit, step)?;
+            let table_index = slot_index(id.0);
+            if first <= 0
+                && first + (count - 1) * step <= 0
+                // Skip small runs and bound the speculative reservation.
+                && (32..=1 << 18).contains(&count)
+                && self.tables[table_index].can_reserve_fresh_numeric_hash()
+                && !self.gc_may_call_out()
+            {
+                let table = &mut self.tables[table_index];
+                let before = table.heap_bytes();
+                if table.reserve_fresh_numeric_hash(count as usize, growth) {
+                    let after = table.heap_bytes();
+                    self.note_table_resize(before, after);
+                }
+            }
+            let written = self.tables[table_index].write_reserved_number_span(
+                first as i64,
+                step as i64,
+                count as u64,
                 repeated,
-            )?
+            )?;
+            (
+                previous + i128::from(written) * step,
+                written,
+                i128::from(written) == count,
+            )
         };
         if written == 0 {
             return Some(Reduction::Retry);

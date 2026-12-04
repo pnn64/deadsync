@@ -63,8 +63,12 @@ impl<T, const WORDS: usize> Unique<T, WORDS> {
         if WORDS == 0 {
             size_of::<Allocation<T>>()
         } else {
-            Self::layout(self.memory()).size()
+            Self::allocation_bytes(self.memory())
         }
+    }
+
+    pub(crate) fn allocation_bytes(memory: &Memory) -> usize {
+        Self::layout(memory).size()
     }
 
     fn memory(&self) -> &Memory {
