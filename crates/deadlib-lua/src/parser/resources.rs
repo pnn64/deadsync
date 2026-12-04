@@ -4,7 +4,7 @@
 //! lists. Checks run at parser continuations, before the next reader request
 //! whenever the reference would already reject the source. No code is emitted.
 use super::{
-    Ast, ConstantOperand, Expr, ExprId, NativeRootEvent, RootText,
+    Ast, ConstantOperand, Expr, ExprId, ListLiteral, NativeRootEvent, RootText,
     bindings::{Bindings, Reference},
     hash,
 };
@@ -557,7 +557,11 @@ impl Resources {
     }
 
     pub(super) fn can_compact_number_record(&self, operands: usize) -> bool {
-        operands == self.constants.len() && self.function.pool.entries.len() > 255
+        operands == self.constants.len() && self.wide_pool_is_full()
+    }
+
+    pub(super) fn wide_pool_is_full(&self) -> bool {
+        self.function.pool.entries.len() > 255
     }
 
     pub(super) fn discard_record_values(&mut self, first: ExprId, count: usize) {
@@ -1105,6 +1109,30 @@ impl Resources {
             t.pending += 1;
         }
         t.prepared = false;
+        Ok(())
+    }
+
+    pub(super) fn packed_field(&mut self) {
+        let table = self.tables.last_mut().expect("constructor");
+        debug_assert!(table.last.is_none());
+        table.pending += 1;
+        table.prepared = false;
+    }
+
+    pub(super) fn discharge_packed_field(
+        &mut self,
+        literal: ListLiteral,
+        last: bool,
+        cx: &Context<'_>,
+    ) -> Check {
+        self.reserve(1)?;
+        if let ListLiteral::Number(number) = literal {
+            if last {
+                self.number(number, cx)?;
+            } else {
+                self.omit_number(number);
+            }
+        }
         Ok(())
     }
     pub(super) fn wide_field(

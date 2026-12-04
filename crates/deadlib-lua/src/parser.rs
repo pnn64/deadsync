@@ -203,6 +203,11 @@ pub(crate) struct TableField {
     value: u32,
 }
 
+pub(crate) enum ListLiteral {
+    Number(f64),
+    String(Lexeme),
+}
+
 /// A same-line literal record whose name and number need no parser operand slot.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NumberRecord {
@@ -241,11 +246,14 @@ impl TableField {
     const WIDE_RECORD: u32 = u32::MAX - 1;
     const WIDE_LIST: u32 = u32::MAX - 2;
     const NUMBER_RECORD: u32 = u32::MAX - 3;
+    const LIST_NUMBER: u32 = 1 << 31;
+    const LIST_STRING: u32 = 3 << 30;
+    const LIST_LINE: u32 = (1 << 30) - 1;
 
     fn try_new(key: Option<ExprId>, value: ExprId, ast: &mut Ast) -> Result<Self, Error> {
         use crate::memory::fallible::VecExt;
 
-        if value <= u32::MAX as usize && key.is_none_or(|key| key < Self::NUMBER_RECORD as usize) {
+        if value <= u32::MAX as usize && key.is_none_or(|key| key < Self::LIST_NUMBER as usize) {
             return Ok(Self {
                 key: key.map_or(Self::LIST, |key| key as u32),
                 value: value as u32,
@@ -284,13 +292,75 @@ impl TableField {
         (self.key == Self::NUMBER_RECORD).then(|| ast.number_records[self.value as usize])
     }
 
+    fn pack_list_number(number: f64, line: u32) -> Option<Self> {
+        let narrow = number as f32;
+        if f64::from(narrow).to_bits() == number.to_bits() {
+            Self::pack_list_bits(Self::LIST_NUMBER, narrow.to_bits(), line)
+        } else {
+            None
+        }
+    }
+
+    fn pack_list_string(text: &Lexeme, line: u32) -> Option<Self> {
+        let Lexeme::Source {
+            start,
+            end,
+            string_id: 0,
+        } = *text
+        else {
+            return None;
+        };
+        let length = end - start;
+        if start < 1 << 24 && length <= u32::from(u8::MAX) {
+            Self::pack_list_bits(Self::LIST_STRING, start << 8 | length, line)
+        } else {
+            None
+        }
+    }
+
+    fn pack_list_bits(tag: u32, value: u32, line: u32) -> Option<Self> {
+        // The last four encodings also identify ordinary fields and side entries.
+        (line < Self::LIST_LINE - 3).then_some(Self {
+            key: tag | line,
+            value,
+        })
+    }
+
+    fn set_list_line(&mut self, line: u32) {
+        debug_assert!(self.is_packed_list() && line < Self::LIST_LINE - 3);
+        self.key = self.key & !Self::LIST_LINE | line;
+    }
+
+    #[inline]
+    pub(crate) fn is_packed_list(self) -> bool {
+        self.key >= Self::LIST_NUMBER && self.key < Self::NUMBER_RECORD
+    }
+
+    pub(crate) fn list_literal(self) -> Option<(u32, ListLiteral)> {
+        if !self.is_packed_list() {
+            return None;
+        }
+        let value = if self.key < Self::LIST_STRING {
+            ListLiteral::Number(f64::from(f32::from_bits(self.value)))
+        } else {
+            let start = self.value >> 8;
+            ListLiteral::String(Lexeme::Source {
+                start,
+                end: start + (self.value & 255),
+                string_id: 0,
+            })
+        };
+        Some((self.key & Self::LIST_LINE, value))
+    }
+
     #[inline]
     pub(crate) fn is_record(self) -> bool {
-        !matches!(self.key, Self::LIST | Self::WIDE_LIST)
+        self.key < Self::LIST_NUMBER || matches!(self.key, Self::NUMBER_RECORD | Self::WIDE_RECORD)
     }
 
     #[inline]
     pub(crate) fn parts(self, ast: &Ast) -> (Option<ExprId>, ExprId) {
+        debug_assert!(!self.is_packed_list());
         let value = self.value as usize;
         match self.key {
             Self::LIST => (None, value),
@@ -299,6 +369,65 @@ impl TableField {
             key => (Some(key as usize), value),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn packed_constructor_list_preserves_numbers_and_source_ranges() {
+    let mut field = TableField::pack_list_number(-0.0, 77).unwrap();
+    field.set_list_line(78);
+    let Some((78, ListLiteral::Number(number))) = field.list_literal() else {
+        panic!("expected packed number")
+    };
+    assert_eq!(number.to_bits(), (-0.0f64).to_bits());
+    assert!(TableField::pack_list_number(1.0 / 3.0, 77).is_none());
+    assert!(!field.is_record());
+    let text = Lexeme::Source {
+        start: 5,
+        end: 9,
+        string_id: 0,
+    };
+    let field = TableField::pack_list_string(&text, 77).unwrap();
+    let Some((77, ListLiteral::String(text))) = field.list_literal() else {
+        panic!("expected packed string")
+    };
+    assert_eq!(text.bytes(b"abcdeword"), b"word");
+    assert!(!field.is_record());
+}
+
+#[cfg(test)]
+#[test]
+fn packed_last_field_uses_the_closing_brace_line() {
+    use std::fmt::Write;
+
+    let mut source = String::from("local t = {\n");
+    for number in 1..=WIDE_CONSTRUCTOR_FIELDS {
+        write!(&mut source, "{number},").unwrap();
+    }
+    source.push_str("9,\n}\n--");
+    source.extend(std::iter::repeat_n(' ', COMPACT_CONSTRUCTOR_SOURCE));
+    let ast = Parser::with_native_depth(0)
+        .unwrap()
+        .resume(source.as_bytes(), true)
+        .unwrap()
+        .unwrap();
+    let &[statement] = ast.ids(ast.body) else {
+        panic!("expected one statement")
+    };
+    let Stmt::Local(_, values) = ast.stmts[statement].0 else {
+        panic!("expected local declaration")
+    };
+    let &[table] = ast.ids(values) else {
+        panic!("expected one value")
+    };
+    let Expr::Table(fields, _) = ast.exprs[table].0 else {
+        panic!("expected constructor")
+    };
+    let field = ast.fields(fields).last().unwrap();
+    assert!(matches!(
+        field.list_literal(),
+        Some((3, ListLiteral::Number(9.0)))
+    ));
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]

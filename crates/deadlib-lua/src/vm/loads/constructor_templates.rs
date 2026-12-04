@@ -100,7 +100,7 @@ fn visit_constructor(
     match ast.exprs[id].0 {
         Expr::Table(fields, _) => {
             for field in ast.fields(fields) {
-                if field.number_record(ast).is_some() {
+                if field.is_packed_list() || field.number_record(ast).is_some() {
                     continue;
                 }
                 let (key, value) = field.parts(ast);

@@ -398,9 +398,9 @@ impl Parser {
     }
     /// Reserve node storage before parsing a complete source.
     fn presize(&mut self, source: usize, recycle_values: bool) -> Result<(), Error> {
-        // Wide literal records leave fewer expressions in the arena.
+        // Wide literal fields leave fewer expressions in the arena.
         let stride = if recycle_values && source > COMPACT_CONSTRUCTOR_SOURCE {
-            18
+            32
         } else {
             8
         };
@@ -450,7 +450,7 @@ impl Parser {
     /// The last field of an open constructor if it has an implicit index.
     fn last_list_field(&self, mark: usize) -> Option<ExprId> {
         let field = self.scratch.fields[mark..].last()?;
-        if field.is_record() {
+        if field.is_record() || field.is_packed_list() {
             return None;
         }
         Some(field.parts(&self.ast).1)
