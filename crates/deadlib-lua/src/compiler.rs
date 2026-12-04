@@ -10,7 +10,7 @@ use crate::{
         Prototype, PrototypeBody, RK, RegisterMaps, Upvalue,
     },
     lexer::{Kind, Lexeme},
-    parser::{Ast, Expr, ExprId, NameBinding, Stmt, StmtId},
+    parser::{Ast, Expr, ExprId, NameBinding, Stmt, StmtId, WIDE_CONSTRUCTOR_FIELDS},
 };
 
 mod boolean;
@@ -254,13 +254,8 @@ pub(crate) fn compile_in(
     if !same_locale {
         // Two identical source fragments may have been tokenized under
         // different rules if the locale changed during this parse.
-        for (expression, _) in &mut ast.exprs {
-            if let Expr::Function {
-                template_source, ..
-            } = expression
-            {
-                *template_source = [0; 2];
-            }
+        for metadata in &mut ast.functions {
+            metadata.template_source = [0; 2];
         }
     }
     let template_locale =
@@ -291,17 +286,16 @@ fn compile_with_templates(
     names.clear();
     let mut tasks = recycle(std::mem::take(&mut spare.tasks));
     let mut prototypes = Vec::new();
-    let recycle_root = template_locale.is_some() && ast.stacks.is_empty();
+    let recycle_root = template_locale.is_some() && ast.functions.is_empty();
     if !crate::memory::compilation::active() {
-        // Every AST node emits about one instruction. Sizing the entry
-        // function's buffers up front avoids their growth copies; nested
-        // functions reuse buffers released by earlier functions.
-        let estimate = ast.exprs.len() + ast.stmts.len() + 8;
+        // Wide constructors also need stores beyond the instructions for
+        // evaluating their fields. Include those in the entry buffer estimate.
+        let estimate = ast.exprs.len() + ast.stmts.len() + ast.root_wide_stores + 8;
         fallible::reserve(&mut function.code, estimate)?;
         fallible::reserve(&mut tasks, 64)?;
         // The parser records one stack size for each nested function.
         if !recycle_root {
-            prototypes = fallible::with_capacity(ast.stacks.len() + 1)?;
+            prototypes = fallible::with_capacity(ast.functions.len() + 1)?;
         }
     }
     tasks.try_push(Task::Block(ast.ids(ast.body)))?;

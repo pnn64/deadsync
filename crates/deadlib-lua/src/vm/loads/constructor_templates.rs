@@ -29,13 +29,14 @@ fn method_callback(ast: &Ast, id: ExprId) -> Option<Callback> {
         vararg: false,
         body,
         end_line,
-        template_source: [start, end],
-        template_line: 0,
+        metadata,
     } = *expr
     else {
         return None;
     };
-    if params.len() != 1 || end_line != span.start || start == end {
+    let metadata = ast.functions[metadata];
+    let [start, end] = metadata.template_source;
+    if params.len() != 1 || end_line != span.start || start == end || metadata.template_line != 0 {
         return None;
     }
     let &[statement] = ast.ids(body) else {

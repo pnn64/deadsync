@@ -104,13 +104,12 @@ impl Compiler<'_> {
             vararg: false,
             body,
             end_line,
-            template_line: 0,
-            ..
+            metadata,
         } = *expr
         else {
             return None;
         };
-        if span.start != end_line {
+        if span.start != end_line || self.ast.functions[metadata].template_line != 0 {
             return None;
         }
         let [param] = self.ast.names(params) else {

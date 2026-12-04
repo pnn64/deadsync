@@ -790,6 +790,16 @@ impl Parser {
             }
         }
         let fields = publish(&mut self.ast.fields, &mut self.scratch.fields, mark)?;
+        if WIDE && self.function_line == 0 && fields.len() >= WIDE_CONSTRUCTOR_FIELDS {
+            let records = self
+                .ast
+                .fields(fields)
+                .iter()
+                .filter(|field| field.key().is_some())
+                .count();
+            // Each record needs a store. Array stores batch up to 50 entries.
+            self.ast.root_wide_stores += records + (fields.len() - records).div_ceil(50);
+        }
         self.expression_with::<false>(input, Expr::Table(fields, previous), line)
     }
 
@@ -858,12 +868,9 @@ impl Parser {
         self.scanner.skip_closed_bytes(end, new_end);
         self.bump(input)?;
         self.previous_line = new_end;
-        self.ast
-            .stacks
-            .try_push((self.ast.exprs.len(), old.stack))?;
-        if let Some(sign) = old.zero_sign {
-            self.ast.zero_signs.try_push((self.ast.exprs.len(), sign))?;
-        }
+        let metadata = self
+            .ast
+            .add_function(old.stack, old.zero_sign, old.offsets, old_line)?;
         self.expression_with::<false>(
             input,
             Expr::Function {
@@ -871,8 +878,7 @@ impl Parser {
                 vararg,
                 body,
                 end_line: new_end,
-                template_source: old.offsets,
-                template_line: old_line,
+                metadata,
             },
             line,
         )
@@ -903,7 +909,7 @@ impl Parser {
             return Ok(id);
         }
         let first_expr = self.ast.exprs.len();
-        let children = self.ast.stacks.len();
+        let children = self.ast.functions.len();
         let saved_operands = self.resources.saved_operands();
         self.rexpect(input, Kind::LParen)?;
         let mark = self.scratch.names.len();
@@ -949,7 +955,7 @@ impl Parser {
         let source_end = self.scanner.position();
         let leaf = source_candidate
             && self.lookahead.is_none()
-            && self.ast.stacks.len() == children
+            && self.ast.functions.len() == children
             && !self.bindings.has_captures();
         let end_line = self.rexpect(input, Kind::End)?.end_line;
         let template_source = if leaf
@@ -982,10 +988,7 @@ impl Parser {
             }
             self.parsed_leaves[slot] = Some(parsed);
         }
-        self.ast.stacks.try_push((id, stack))?;
-        if let Some(sign) = sign {
-            self.ast.zero_signs.try_push((self.ast.exprs.len(), sign))?;
-        }
+        let metadata = self.ast.add_function(stack, sign, template_source, 0)?;
         let id = self.expression_with::<false>(
             input,
             Expr::Function {
@@ -993,8 +996,7 @@ impl Parser {
                 vararg,
                 body,
                 end_line,
-                template_source,
-                template_line: 0,
+                metadata,
             },
             line,
         )?;

@@ -314,9 +314,9 @@ impl Parser {
         self.scanner.skip_closed_bytes(end, new_end);
         self.bump(input)?;
         self.previous_line = new_end;
-        self.ast
-            .stacks
-            .try_push((self.ast.exprs.len(), leaf.parsed.stack))?;
+        let metadata =
+            self.ast
+                .add_function(leaf.parsed.stack, None, [start_offset, end_offset], 0)?;
         self.expression_with::<false>(
             input,
             Expr::Function {
@@ -324,8 +324,7 @@ impl Parser {
                 vararg: false,
                 body,
                 end_line: new_end,
-                template_source: [start_offset, end_offset],
-                template_line: 0,
+                metadata,
             },
             line,
         )

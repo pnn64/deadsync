@@ -360,8 +360,7 @@ impl Parser {
             + self.resources.heap_bytes()
             + self.parsed_leaves.capacity() * size_of::<Option<recursive::ParsedLeaf>>()
             + self.numeric_leaves.capacity() * size_of::<recursive::NumericLeaf>()
-            + self.ast.zero_signs.capacity() * size_of::<(ExprId, bool)>()
-            + self.ast.stacks.capacity() * size_of::<(ExprId, u16)>()
+            + self.ast.functions.capacity() * size_of::<FunctionMetadata>()
             + self.ast.constant_operands.capacity() * size_of::<(ExprId, ConstantOperand)>()
     }
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -1377,7 +1376,7 @@ impl Parser {
                         && self.kind() == Kind::LParen
                         && self.line() == line
                         && let Ok(start) = u32::try_from(self.scanner.position())
-                        && let Ok(children) = u32::try_from(self.ast.stacks.len())
+                        && let Ok(children) = u32::try_from(self.ast.functions.len())
                     {
                         TemplateCandidate { start, children }
                     } else {
@@ -1444,7 +1443,7 @@ impl Parser {
                 ) => {
                     let template_source = if start != 0
                         && self.lookahead.is_none()
-                        && self.ast.stacks.len() == children as usize
+                        && self.ast.functions.len() == children as usize
                         && !self.bindings.has_captures()
                         && let Ok(end) = u32::try_from(self.scanner.position())
                         && end.saturating_sub(start) <= MAX_TEMPLATE_BODY
@@ -1493,10 +1492,7 @@ impl Parser {
                     self.function_line = parent_line;
                     self.bindings.leave();
                     let (sign, stack) = self.resources.leave();
-                    self.ast.stacks.try_push((self.ast.exprs.len(), stack))?;
-                    if let Some(sign) = sign {
-                        self.ast.zero_signs.try_push((self.ast.exprs.len(), sign))?;
-                    }
+                    let metadata = self.ast.add_function(stack, sign, template_source, 0)?;
                     let body = std::mem::take(&mut self.body);
                     self.expression(
                         input,
@@ -1505,8 +1501,7 @@ impl Parser {
                             vararg,
                             body,
                             end_line,
-                            template_source,
-                            template_line: 0,
+                            metadata,
                         },
                         line,
                     )?;
