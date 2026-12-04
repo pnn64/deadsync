@@ -1,13 +1,12 @@
 //! Optional noteskin packs and per-player asset selections.
 
+use crate::fingerprint::Fingerprint;
 use crate::itg::{IniData, NoteskinData, load_noteskin_data_cached};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::hash::Hasher;
 use std::path::{Component, Path, PathBuf};
-use twox_hash::XxHash64;
 
 /// Customizable visual parts, in menu order.
 pub const SLOTS: [&str; 11] = [
@@ -265,7 +264,7 @@ impl InstalledPack {
             validate_choices(&canonical_root, &base, skin)?;
         }
         let root = canonical_root;
-        let mut hash = XxHash64::default();
+        let mut hash = Fingerprint::new();
         hash.write(&bytes);
         hash.write(root.to_string_lossy().as_bytes());
         Ok(Self {
@@ -293,7 +292,7 @@ impl InstalledPack {
     ) -> String {
         use std::fmt::Write;
 
-        let mut hash = XxHash64::default();
+        let mut hash = Fingerprint::new();
         hash.write(self.fingerprint.as_bytes());
         hash.write(selection.skin.as_bytes());
         let mut separator = b'?';

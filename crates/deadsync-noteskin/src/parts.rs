@@ -224,6 +224,13 @@ impl NoteDisplayMetrics {
         self.part_texture_translate[part as usize] = source.part_texture_translate[part as usize];
     }
 
+    pub(crate) fn share_hold_texture_translate_with_rolls(&mut self) {
+        self.part_texture_translate.copy_within(
+            NoteAnimPart::HoldHead as usize..NoteAnimPart::RollHead as usize,
+            NoteAnimPart::RollHead as usize,
+        );
+    }
+
     #[inline(always)]
     #[must_use]
     pub fn part_uv_translation_for_quantization(

@@ -9,6 +9,7 @@ pub mod compiled;
 pub mod compiler;
 pub mod draw;
 pub mod explosion;
+mod fingerprint;
 pub mod itg;
 pub mod lua;
 pub mod mine;

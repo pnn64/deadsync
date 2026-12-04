@@ -1668,18 +1668,15 @@ dependencies = [
 name = "deadsync-noteskin"
 version = "0.1.0"
 dependencies = [
- "arrayvec",
  "deadlib-bincode",
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-lua",
- "hashbrown 0.17.2",
  "image",
  "log",
  "serde",
  "serde_json",
  "smallvec",
- "twox-hash",
 ]
 
 [[package]]

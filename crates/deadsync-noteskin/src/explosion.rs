@@ -5,7 +5,6 @@ use crate::script::{
     parse_script_number, parse_script_sleep, parse_script_tween, split_script_token,
     tween_type_from_script_tween,
 };
-use arrayvec::{ArrayString, ArrayVec};
 use log::warn;
 use std::collections::HashMap;
 
@@ -1065,10 +1064,10 @@ fn parse_itg_tap_explosion_actor_commands(
     // Keep Init separate from hit events: its initial state offset persists
     // across hits, while a seek in Wn/Judgment/Bright/Dim restarts the states.
     let mut expanded: [String; 4] = std::array::from_fn(|_| String::new());
-    let mut stack = ArrayVec::new();
+    let mut stack = [""; 16];
     let mut remaining = 4096;
     for ((script, _), output) in sequence.iter().zip(&mut expanded) {
-        if !expand_explosion_cmd(commands, script, &mut stack, &mut remaining, output) {
+        if !expand_explosion_cmd(commands, script, &mut stack, 0, &mut remaining, output) {
             break;
         }
     }
@@ -1087,7 +1086,8 @@ fn parse_itg_tap_explosion_actor_commands(
 fn expand_explosion_cmd<'a>(
     commands: &'a HashMap<String, String>,
     script: &str,
-    stack: &mut ArrayVec<&'a str, 16>,
+    stack: &mut [&'a str; 16],
+    depth: usize,
     remaining: &mut usize,
     output: &mut String,
 ) -> bool {
@@ -1102,7 +1102,11 @@ fn expand_explosion_cmd<'a>(
             return false;
         }
         *remaining -= 1;
-        if let Some(token) = split_script_token(raw)
+        if raw
+            .trim_start_matches(|ch: char| ch == ',' || ch.is_whitespace())
+            .get(.."playcommand".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("playcommand"))
+            && let Some(token) = split_script_token(raw)
             && token.command() == ScriptCommand::PlayCommand
         {
             let Some(name) = token.args().first() else {
@@ -1111,13 +1115,16 @@ fn expand_explosion_cmd<'a>(
             let name = name.trim().trim_matches(['\'', '"']);
             // Most actor command names are short. Preserve arbitrary UTF-8
             // and oversized names with one exact-capacity heap fallback.
-            let mut inline_key = ArrayString::<128>::new();
+            let mut inline_key = [0; 128];
             let mut heap_key;
-            let key = if name.len() <= inline_key.capacity() - "command".len() {
-                inline_key.push_str(name);
-                inline_key.as_mut_str().make_ascii_lowercase();
-                inline_key.push_str("command");
-                inline_key.as_str()
+            let len = name.len() + "command".len();
+            let key = if let Some(bytes) = inline_key.get_mut(..len) {
+                let (prefix, suffix) = bytes.split_at_mut(name.len());
+                prefix.copy_from_slice(name.as_bytes());
+                prefix.make_ascii_lowercase();
+                suffix.copy_from_slice(b"command");
+                // ASCII folding preserves UTF-8, and the suffix is ASCII.
+                unsafe { str::from_utf8_unchecked(bytes) }
             } else {
                 heap_key = String::with_capacity(name.len() + "command".len());
                 heap_key.push_str(name);
@@ -1128,13 +1135,13 @@ fn expand_explosion_cmd<'a>(
             let Some((key, command)) = commands.get_key_value(key) else {
                 continue;
             };
-            if stack.is_full() || stack.contains(&key.as_str()) {
+            if depth == stack.len() || stack[..depth].contains(&key.as_str()) {
                 warn!("Recursive noteskin explosion command '{key}' skipped");
                 continue;
             }
-            stack.push(key);
-            let complete = expand_explosion_cmd(commands, command, stack, remaining, output);
-            stack.pop();
+            stack[depth] = key;
+            let complete =
+                expand_explosion_cmd(commands, command, stack, depth + 1, remaining, output);
             if !complete {
                 return false;
             }
@@ -1410,13 +1417,15 @@ fn for_each_direct_tap_explosion_element(
         }
     } else if base_element.len() <= 61 {
         // Leave three of the 64 stack bytes for the " W1" suffix.
-        let mut element = ArrayString::<64>::from(base_element)
-            .expect("base and three-byte suffix fit the stack string");
-        element.push_str(" W");
-        for digit in '1'..='5' {
-            element.push(digit);
-            visit(&element);
-            element.pop();
+        let mut bytes = [0; 64];
+        let len = base_element.len();
+        bytes[..len].copy_from_slice(base_element.as_bytes());
+        bytes[len..len + 2].copy_from_slice(b" W");
+        let element = &mut bytes[..len + 3];
+        for digit in b'1'..=b'5' {
+            element[len + 2] = digit;
+            // The input is UTF-8 and the suffix is ASCII.
+            visit(unsafe { str::from_utf8_unchecked(element) });
         }
     } else {
         let mut element = String::with_capacity(base_element.len() + 3);
