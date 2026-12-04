@@ -24,14 +24,6 @@ fn temporary_name() -> Result<String, Error> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn open(path: &[u8], mode: u8, update: bool) -> Result<Result<File, i32>, Error> {
-    use std::{
-        ffi::{c_char, c_int},
-        os::fd::FromRawFd,
-    };
-    unsafe extern "C" {
-        #[link_name = "open64"]
-        fn open_file(path: *const c_char, flags: c_int, ...) -> c_int;
-    }
     let mut inline = [0; 256];
     let mut allocated;
     let terminated = if path.len() < inline.len() {
@@ -44,9 +36,29 @@ pub(super) fn open(path: &[u8], mode: u8, update: bool) -> Result<Result<File, i
         allocated.push(0);
         &allocated
     };
-    // SAFETY: terminated points to a NUL-terminated byte path for this call. Linux
-    // open64 supports large files on i686. The caller validated r/w/a; the
-    // creation mode matches OpenOptions' 0666, subject to the process umask.
+    Ok(open_terminated(terminated, mode, update))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn open_string(
+    path: &super::super::ByteString,
+    mode: u8,
+    update: bool,
+) -> Result<File, i32> {
+    open_terminated(path.c_bytes(), mode, update)
+}
+
+#[cfg(target_os = "linux")]
+fn open_terminated(path: &[u8], mode: u8, update: bool) -> Result<File, i32> {
+    use std::{
+        ffi::{c_char, c_int},
+        os::fd::FromRawFd,
+    };
+    unsafe extern "C" {
+        #[link_name = "open64"]
+        fn open_file(path: *const c_char, flags: c_int, ...) -> c_int;
+    }
+    assert_eq!(path.last(), Some(&0));
     let access = if update { 2 } else { i32::from(mode != b'r') };
     let flags = access
         | 0x80000
@@ -55,13 +67,15 @@ pub(super) fn open(path: &[u8], mode: u8, update: bool) -> Result<Result<File, i
             b'a' => 0x40 | 0x400, // O_CREAT | O_APPEND
             _ => 0,
         };
-    let descriptor = unsafe { open_file(terminated.as_ptr().cast(), flags, 0o666u32) };
+    // SAFETY: the path ends in NUL, and open64 supports large files on i686.
+    // Creation uses the same mode as OpenOptions, subject to the process umask.
+    let descriptor = unsafe { open_file(path.as_ptr().cast(), flags, 0o666u32) };
     if descriptor < 0 {
-        return Ok(Err(super::errno(std::io::Error::last_os_error())));
+        return Err(super::errno(std::io::Error::last_os_error()));
     }
     // SAFETY: open64 returned a fresh owned descriptor. File becomes its only
     // owner, closes it on Drop, and requires no allocation to take ownership.
-    Ok(Ok(unsafe { File::from_raw_fd(descriptor) }))
+    Ok(unsafe { File::from_raw_fd(descriptor) })
 }
 
 #[cfg(target_os = "linux")]

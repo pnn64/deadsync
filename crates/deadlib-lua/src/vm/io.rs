@@ -134,7 +134,7 @@ impl Io {
 }
 impl Vm {
     fn open_stream(
-        path: Option<&[u8]>,
+        path: Option<&ByteString>,
         mode: &[u8],
         pipe_file: bool,
     ) -> Result<Result<Stream, i32>, Error> {
@@ -142,7 +142,7 @@ impl Vm {
             None => input::temporary().map(|result| {
                 result.map(|file| Stream::new(Resource::File(file), true, true, false))
             }),
-            Some(path) if pipe_file => pipe(path, mode),
+            Some(path) if pipe_file => pipe(path.as_ref(), mode),
             Some(path) => open(path, mode),
         }
     }
@@ -227,7 +227,7 @@ pub(super) fn message(code: i32) -> Result<std::borrow::Cow<'static, [u8]>, Erro
 fn runtime(text: &'static str) -> Error {
     Error::runtime_static(text)
 }
-pub(super) fn open(path: &[u8], mode: &[u8]) -> Result<Result<Stream, i32>, Error> {
+fn open(path: &ByteString, mode: &[u8]) -> Result<Result<Stream, i32>, Error> {
     // MSVC fopen rejects the empty C-string as EINVAL, before opening a path.
     if cfg!(windows) && c_bytes(path).is_empty() {
         return Ok(Err(22));
@@ -244,7 +244,11 @@ pub(super) fn open(path: &[u8], mode: &[u8]) -> Result<Result<Stream, i32>, Erro
     let update = mode.contains(&b'+');
     let read = first == b'r' || update;
     let write = first != b'r' || update;
-    let file = match input::open(c_bytes(path), first, update)? {
+    #[cfg(target_os = "linux")]
+    let file = input::open_string(path, first, update);
+    #[cfg(not(target_os = "linux"))]
+    let file = input::open(c_bytes(path), first, update)?;
+    let file = match file {
         Ok(file) => file,
         Err(code) => return Ok(Err(code)),
     };
@@ -681,7 +685,7 @@ impl Vm {
             // Both operands still occupy the native argument slots. Borrow
             // their bytes after any userdata and register allocations.
             let result = Self::open_stream(
-                path.map(|s| self.strings.bytes[slot_index(s.0)].as_ref()),
+                path.map(|s| &self.strings.bytes[slot_index(s.0)]),
                 mode.map_or(b"r", |s| self.strings.bytes[slot_index(s.0)].as_ref()),
                 id == POPEN,
             )?;
@@ -709,7 +713,7 @@ impl Vm {
             if arg != Value::Nil {
                 let value = if matches!(arg, Value::String(_) | Value::Number(_)) {
                     let s = self.string_argument(base, count, 0)?;
-                    let path = self.strings.bytes[slot_index(s.0)].as_ref();
+                    let path = &self.strings.bytes[slot_index(s.0)];
                     let file = Self::open_stream(
                         Some(path),
                         if id == INPUT { b"r" } else { b"w" },
@@ -731,7 +735,7 @@ impl Vm {
         }
         if id == LINES && arg != Value::Nil {
             let s = self.string_argument(base, count, 0)?;
-            let path = self.strings.bytes[slot_index(s.0)].as_ref();
+            let path = &self.strings.bytes[slot_index(s.0)];
             let file = Self::open_stream(Some(path), b"r", false)?.map_err(|code| {
                 ERRNO.set(code);
                 self.file_argument_error(path, code)
