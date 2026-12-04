@@ -598,6 +598,22 @@ impl HashPart {
         entries * 4 >= self.slots.len() * 3
     }
 
+    #[cold]
+    fn grow_records(&mut self, needed: usize) -> Result<(), Error> {
+        let capacity = self.entries.capacity();
+        if (4096..16384).contains(&capacity) && self.entries.memory().uses_global_allocator() {
+            // Use one intermediary between powers of two to limit slack in
+            // the medium record buffers. Large buffers return to doubling.
+            let next = if capacity.is_power_of_two() {
+                capacity + capacity / 4
+            } else {
+                capacity.next_power_of_two()
+            };
+            return self.entries.try_reserve_exact(next.max(needed) - self.entries.len());
+        }
+        self.entries.try_reserve(needed - self.entries.len())
+    }
+
     #[allow(unsafe_code)]
     fn allocate(self, memory: Memory) -> Result<Unique<Self, HASH_STORAGE_WORDS>, Error> {
         let mut part = Unique::try_new_with_storage_in(self, memory)?;
@@ -2298,9 +2314,9 @@ impl Table {
             self.hash_part().slots.len()
         };
         let part = self.ensure_hash_part()?;
-        part.entries
-            .try_reserve((live + 1).saturating_sub(part.entries.len()))
-            .map_err(|_| Error::memory())?;
+        if live + 1 > part.entries.capacity() {
+            part.grow_records(live + 1)?;
+        }
         part.slots
             .try_reserve(slots.saturating_sub(part.slots.len()))
             .map_err(|_| Error::memory())?;

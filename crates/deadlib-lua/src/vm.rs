@@ -277,7 +277,7 @@ impl Strings {
 
     fn try_insert_bytes(&mut self, bytes: ByteString) -> Result<StringId, Error> {
         let storage = bytes.storage_bytes();
-        let id = self.bytes.try_insert(bytes)?;
+        let id = self.bytes.try_insert_compact(bytes)?;
         self.bytes.note_alloc(storage);
         self.payload_bytes += storage;
         Ok(StringId(id))
