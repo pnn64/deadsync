@@ -29,10 +29,20 @@ enum Key<'a> {
 }
 enum Entry {
     Present(u32),
-    Vacant(usize),
+    Vacant(usize, u32),
 }
 const LINEAR: usize = usize::MAX;
 const INDEX_AT: usize = 16;
+
+// Store a fingerprint above the one-based index whenever the pool fits.
+fn bucket_index_mask(buckets: usize) -> u32 {
+    const INDEX_BITS: u32 = if cfg!(test) { 8 } else { 24 };
+    if buckets <= 1 << INDEX_BITS {
+        (1 << INDEX_BITS) - 1
+    } else {
+        u32::MAX
+    }
+}
 
 impl<'a> Key<'a> {
     fn from_constant(value: &'a Constant, strings: &'a [u8]) -> Self {
@@ -98,6 +108,7 @@ impl Constants {
             .try_resize((self.values.len() * 2).next_power_of_two(), 0)?;
         self.slots.fill(0);
         let mask = self.slots.len() - 1;
+        let tag_mask = !bucket_index_mask(self.slots.len());
         for (id, value) in self.values.iter().enumerate() {
             if !self.lookup_strings
                 && matches!(value, Constant::String(_) | Constant::PooledString { .. })
@@ -111,7 +122,7 @@ impl Constants {
             while self.slots[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
-            self.slots[slot] = id as u32 + 1;
+            self.slots[slot] = (id as u32 + 1) | (hash as u32 & tag_mask);
         }
         Ok(())
     }
@@ -124,28 +135,34 @@ impl Constants {
                 .values
                 .iter()
                 .position(|v| key.matches(v, &self.strings))
-                .map_or(Entry::Vacant(LINEAR), |id| Entry::Present(id as u32)));
+                .map_or(Entry::Vacant(LINEAR, 0), |id| Entry::Present(id as u32)));
         }
         if self.slots.is_empty() {
             self.rebuild()?;
         }
         let Some(hash) = key.hash() else {
-            return Ok(Entry::Vacant(LINEAR));
+            return Ok(Entry::Vacant(LINEAR, 0));
         };
         let mask = self.slots.len() - 1;
+        let index_mask = bucket_index_mask(self.slots.len());
+        let tag_mask = !index_mask;
+        let tag = hash as u32 & tag_mask;
         let mut slot = hash & mask;
         loop {
-            let id = self.slots[slot];
-            if id == 0 {
-                return Ok(Entry::Vacant(slot));
+            let entry = self.slots[slot];
+            if entry == 0 {
+                return Ok(Entry::Vacant(slot, tag));
             }
-            if key.matches(&self.values[id as usize - 1], &self.strings) {
-                return Ok(Entry::Present(id - 1));
+            if entry & tag_mask == tag {
+                let id = (entry & index_mask) - 1;
+                if key.matches(&self.values[id as usize], &self.strings) {
+                    return Ok(Entry::Present(id));
+                }
             }
             slot = (slot + 1) & mask;
         }
     }
-    fn append(&mut self, value: Constant, slot: usize) -> Result<Option<u32>, Error> {
+    fn append(&mut self, value: Constant, slot: usize, tag: u32) -> Result<Option<u32>, Error> {
         let Ok(id) = u32::try_from(self.values.len()) else {
             return Ok(None);
         };
@@ -154,7 +171,7 @@ impl Constants {
             if self.values.len() * 4 >= self.slots.len() * 3 {
                 self.rebuild()?;
             } else {
-                self.slots[slot] = id + 1;
+                self.slots[slot] = (id + 1) | tag;
             }
         }
         Ok(Some(id))
@@ -166,14 +183,14 @@ impl Constants {
         }
         match self.lookup(key)? {
             Entry::Present(id) => Ok(Some(id)),
-            Entry::Vacant(slot) => self.append(value, slot),
+            Entry::Vacant(slot, tag) => self.append(value, slot, tag),
         }
     }
     pub fn string(&mut self, bytes: &[u8]) -> Result<Option<u32>, Error> {
         self.enable_string_lookup();
         match self.lookup(Key::String(bytes))? {
             Entry::Present(id) => Ok(Some(id)),
-            Entry::Vacant(slot) => self.append_string(bytes, slot),
+            Entry::Vacant(slot, tag) => self.append_string(bytes, slot, tag),
         }
     }
 
@@ -185,7 +202,7 @@ impl Constants {
         }
     }
 
-    fn append_string(&mut self, bytes: &[u8], slot: usize) -> Result<Option<u32>, Error> {
+    fn append_string(&mut self, bytes: &[u8], slot: usize, tag: u32) -> Result<Option<u32>, Error> {
         let start = self.strings.len();
         let end = start
             .checked_add(bytes.len())
@@ -199,7 +216,7 @@ impl Constants {
         } else {
             Constant::String(bytes.try_boxed()?)
         };
-        self.append(value, slot)
+        self.append(value, slot, tag)
     }
 
     fn source_id(&self, slot: usize) -> Option<u32> {
@@ -253,7 +270,7 @@ impl Constants {
         } else {
             // The parser already established that different slots denote
             // different strings. Keep IDs in first-emission order.
-            self.append_string(bytes, LINEAR)?
+            self.append_string(bytes, LINEAR, 0)?
         };
         self.remember_source(slot, id)?;
         Ok(id)
