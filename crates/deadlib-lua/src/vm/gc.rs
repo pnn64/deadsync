@@ -1665,8 +1665,12 @@ impl Vm {
                         if let Some(file) = u.file {
                             self.io.files.mark(file.get());
                         }
-                        work.push(Trace::Table(u.env, false));
-                        if let Some(mt) = u.metatable {
+                        if !direct_leaves || !self.tables.marked(u.env.0) {
+                            work.push(Trace::Table(u.env, false));
+                        }
+                        if let Some(mt) = u.metatable
+                            && (!direct_leaves || !self.tables.marked(mt.0))
+                        {
                             work.push(Trace::Table(mt, false));
                         }
                     }
