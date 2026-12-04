@@ -3,7 +3,10 @@
 use crate::{
     Error, ErrorKind, FunctionId, ParserPrototypeId, Program, StringId, TableId, ThreadId,
     UserdataId, Value,
-    bytecode::{COMPARE_BRANCH, Constant, OPEN, OPEN_ARGS, Op, ProgramData, ProgramOwner, Upvalue},
+    bytecode::{
+        COMPARE_BRANCH, Constant, OPEN, OPEN_ARGS, Op, ProgramData, ProgramOwner, Prototype,
+        Upvalue,
+    },
     locale::parse_number,
     table::Table,
 };
@@ -1603,17 +1606,13 @@ impl Vm {
                 .shared_owner()
                 .is_some_and(|owner| owner as usize != index)
             {
-                for k in prototype.constants() {
-                    constants.push(match k {
-                        Constant::Nil => Value::Nil,
-                        Constant::Boolean(v) => Value::Boolean(*v),
-                        Constant::Number(v) => Value::Number(*v),
-                        Constant::String(_) | Constant::PooledString { .. } => self
-                            .bind_constant_string(
-                                k.string(prototype.constant_strings())
-                                    .expect("verified constant string"),
-                            )?,
-                    });
+                let values = prototype.constants();
+                if values.len() >= 4096 && memory.uses_global_allocator() {
+                    self.bind_large_constant_pool(prototype, &mut constants)?;
+                } else {
+                    for k in values {
+                        constants.push(self.bind_constant(k, prototype)?);
+                    }
                 }
             }
             if has_names {
@@ -1657,6 +1656,67 @@ impl Vm {
         self.programs[index].entry = entry;
         self.gc_new_value(Value::Function(entry));
         Ok(entry)
+    }
+
+    #[inline]
+    fn bind_constant(
+        &mut self,
+        constant: &Constant,
+        prototype: &Prototype,
+    ) -> Result<Value, Error> {
+        Ok(match constant {
+            Constant::Nil => Value::Nil,
+            Constant::Boolean(v) => Value::Boolean(*v),
+            Constant::Number(v) => Value::Number(*v),
+            Constant::String(_) | Constant::PooledString { .. } => self.bind_constant_string(
+                constant
+                    .string(prototype.constant_strings())
+                    .expect("verified constant string"),
+            )?,
+        })
+    }
+
+    #[cold]
+    fn bind_large_constant_pool(
+        &mut self,
+        prototype: &Prototype,
+        constants: &mut Buffer<Value>,
+    ) -> Result<(), Error> {
+        let values = prototype.constants();
+        for (offset, constant) in values.iter().enumerate() {
+            if values.len() - offset <= self.strings.bytes.len()
+                && !self.strings.bytes.has_insertion_space()
+                && let Some(text) = constant.string(prototype.constant_strings())
+            {
+                self.reserve_constant_string_tail(text, &values[offset..])?;
+            }
+            constants.push(self.bind_constant(constant, prototype)?);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn reserve_constant_string_tail(
+        &mut self,
+        text: &[u8],
+        remaining: &[Constant],
+    ) -> Result<(), Error> {
+        if self.strings.find(text).is_none() {
+            let strings = remaining
+                .iter()
+                .filter(|value| {
+                    matches!(value, Constant::String(_) | Constant::PooledString { .. })
+                })
+                .count();
+            // Leave room for strings interned after binding so the first
+            // subsequent insertion does not immediately double the arena.
+            const GRANULARITY: usize = 256;
+            let additional = strings.next_multiple_of(GRANULARITY) + GRANULARITY;
+            if additional < self.strings.bytes.len() {
+                self.strings.bytes.try_reserve_exact(additional)?;
+            }
+        }
+        Ok(())
     }
 
     fn insert_closure(&mut self, closure: Closure) -> FunctionId {

@@ -115,7 +115,7 @@ impl<T, const EMBEDDED: bool> Buffer<T, EMBEDDED> {
         self.reserve(additional, false)
     }
     #[inline]
-    fn reserve(&mut self, additional: usize, exact: bool) -> Result<(), Error> {
+    pub(crate) fn reserve(&mut self, additional: usize, exact: bool) -> Result<(), Error> {
         if additional <= self.capacity() - self.len {
             return Ok(());
         }

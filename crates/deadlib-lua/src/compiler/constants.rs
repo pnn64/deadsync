@@ -96,6 +96,18 @@ impl Constants {
         self.clear();
         Ok(pool)
     }
+
+    #[cold]
+    pub fn finish_transferring(
+        &mut self,
+        mut pool: PackedConstants,
+    ) -> Result<PackedConstants, Error> {
+        if !pool.try_take_values(&mut self.values, &self.strings)? {
+            return self.finish_reusing(pool);
+        }
+        self.clear();
+        Ok(pool)
+    }
     pub fn clear(&mut self) {
         self.values.clear();
         self.strings.clear();

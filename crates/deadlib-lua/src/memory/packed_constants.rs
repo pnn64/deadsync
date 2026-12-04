@@ -24,10 +24,14 @@ impl PackedConstants {
         }
     }
 
-    fn reserve(&mut self, count: usize, string_bytes: usize) -> Result<(), Error> {
-        let needed = count
+    fn storage_len(count: usize, string_bytes: usize) -> Result<usize, Error> {
+        count
             .checked_add(string_bytes.div_ceil(size_of::<Constant>()))
-            .ok_or_else(Error::memory)?;
+            .ok_or_else(Error::memory)
+    }
+
+    fn reserve(&mut self, count: usize, string_bytes: usize) -> Result<(), Error> {
+        let needed = Self::storage_len(count, string_bytes)?;
         if needed > self.storage.len() {
             let mut storage = fallible::with_capacity(needed)?;
             // SAFETY: each reserved element is MaybeUninit<Constant>.
@@ -39,6 +43,37 @@ impl PackedConstants {
             self.clear();
         }
         Ok(())
+    }
+
+    /// Reuse a compiler vector whose workspace can be released at publication.
+    pub(crate) fn try_take_values(
+        &mut self,
+        values: &mut Vec<Constant>,
+        strings: &[u8],
+    ) -> Result<bool, Error> {
+        let needed = Self::storage_len(values.len(), strings.len())?;
+        if self.storage.len() >= needed
+            || values.capacity() > needed
+            || super::compilation::active()
+        {
+            return Ok(false);
+        }
+        values
+            .try_reserve_exact(needed - values.len())
+            .map_err(|_| Error::memory())?;
+        if values.capacity() != needed {
+            return Ok(false);
+        }
+        let (pointer, count, capacity) = std::mem::take(values).into_raw_parts();
+        self.clear();
+        // SAFETY: MaybeUninit has the same layout as Constant. The box owns
+        // the vector's complete allocation, including its uninitialized tail.
+        // Only the first count elements are dropped as constants.
+        self.storage =
+            unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(pointer.cast(), capacity)) };
+        self.count = count;
+        self.copy_strings(strings);
+        Ok(true)
     }
 
     pub(crate) fn try_replace(
@@ -150,6 +185,32 @@ impl fmt::Debug for PackedConstants {
             .field("strings", &self.strings())
             .finish()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn taking_values_preserves_both_pools_on_failure_and_moves_the_allocation() {
+    use crate::allocation_probe::probe;
+
+    let mut pool = PackedConstants::from_values(Box::new([Constant::Boolean(true)]));
+    let mut values = Vec::with_capacity(2);
+    values.push(Constant::String(b"owned".to_vec().into_boxed_slice()));
+    values.push(Constant::PooledString { start: 0, end: 3 });
+    let (result, stats) = probe(1, || pool.try_take_values(&mut values, b"a\0b"));
+    assert!(result.is_err());
+    assert_eq!(stats.rejected, 1);
+    assert!(matches!(pool.values(), [Constant::Boolean(true)]));
+    assert_eq!(values.len(), 2);
+
+    values.try_reserve_exact(1).unwrap();
+    let pointer = values.as_ptr();
+    let (result, stats) = probe(1, || pool.try_take_values(&mut values, b"a\0b"));
+    assert!(result.unwrap());
+    assert_eq!(stats.rejected, 0);
+    assert_eq!(values.capacity(), 0);
+    assert_eq!(pool.values().as_ptr(), pointer);
+    assert_eq!(pool.values()[0].string(pool.strings()), Some(&b"owned"[..]));
+    assert_eq!(pool.values()[1].string(pool.strings()), Some(&b"a\0b"[..]));
 }
 
 #[cfg(test)]
