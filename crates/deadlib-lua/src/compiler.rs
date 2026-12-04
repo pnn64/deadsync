@@ -24,7 +24,6 @@ mod numeric_templates;
 mod statements;
 mod tasks;
 mod templates;
-pub(crate) use buffers::recycle_retired_code;
 pub(crate) use direct::compile_direct;
 mod literal;
 pub(crate) use literal::{Literal, compile_literal_return, scan as scan_literal_return};
@@ -219,8 +218,8 @@ pub(crate) struct Spare {
 }
 
 impl Spare {
-    pub(crate) fn collect_with_code_pool<R>(&mut self, collect: impl FnOnce() -> R) -> R {
-        self.code.collect(collect)
+    pub(crate) fn recycle_code(&mut self, program: &mut crate::bytecode::ProgramOwner) {
+        self.code.recycle(program);
     }
 }
 

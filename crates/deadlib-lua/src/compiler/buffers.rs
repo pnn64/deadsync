@@ -1,7 +1,6 @@
 //! Keep a bounded amount of retired prototype storage in the VM compiler spare.
-use crate::bytecode::{ProgramData, RecycledPrototype};
+use crate::bytecode::{ProgramOwner, RecycledPrototype};
 use crate::memory::fallible::VecExt;
-use std::cell::RefCell;
 
 const MIN_INSTRUCTIONS: usize = 1;
 const MAX_INSTRUCTIONS: usize = 256;
@@ -9,47 +8,13 @@ const MAX_PER_SIZE: usize = 64;
 const MAX_RETAINED_BYTES: usize = 1024 * 1024;
 type Entries = [Vec<RecycledPrototype>; MAX_INSTRUCTIONS - MIN_INSTRUCTIONS + 1];
 
-thread_local! {
-    static ACTIVE: RefCell<Pool> = const { RefCell::new(Pool { entries: None, retained: 0 }) };
-}
-
 #[derive(Default)]
 pub(super) struct Pool {
     entries: Option<Box<Entries>>,
     retained: usize,
 }
 
-struct Scope<'a> {
-    pool: &'a mut Pool,
-    previous: Pool,
-}
-
-impl Drop for Scope<'_> {
-    fn drop(&mut self) {
-        ACTIVE.with(|active| {
-            *self.pool = active.replace(std::mem::take(&mut self.previous));
-        });
-    }
-}
-
 impl Pool {
-    pub(super) fn collect<R>(&mut self, collect: impl FnOnce() -> R) -> R {
-        if self.entries.is_none() {
-            self.entries = crate::memory::fallible::boxed(std::array::from_fn(|_| Vec::new())).ok();
-            if self.entries.is_none() {
-                return collect();
-            }
-        }
-        let Ok(previous) = ACTIVE.try_with(|active| active.replace(std::mem::take(self))) else {
-            return collect();
-        };
-        let _scope = Scope {
-            pool: self,
-            previous,
-        };
-        collect()
-    }
-
     pub(super) fn take(&mut self, capacity: usize) -> Option<RecycledPrototype> {
         let index = capacity.checked_sub(MIN_INSTRUCTIONS)?;
         let buffers = self.entries.as_mut()?.get_mut(index)?.pop()?;
@@ -57,8 +22,8 @@ impl Pool {
         Some(buffers)
     }
 
-    fn recycle(&mut self, data: &mut ProgramData) {
-        let Some(entries) = &mut self.entries else {
+    pub(super) fn recycle(&mut self, program: &mut ProgramOwner) {
+        let Some(data) = program.get_mut() else {
             return;
         };
         let [prototype] = &*data.prototypes else {
@@ -70,30 +35,34 @@ impl Pool {
         {
             return;
         }
-        let bucket = &mut entries[capacity - MIN_INSTRUCTIONS];
-        if bucket.len() == MAX_PER_SIZE {
+        let index = capacity - MIN_INSTRUCTIONS;
+        if self
+            .entries
+            .as_ref()
+            .is_some_and(|entries| entries[index].len() == MAX_PER_SIZE)
+        {
             return;
         }
         let Some(recycled) = data.take_reusable_prototype(MAX_RETAINED_BYTES - self.retained)
         else {
             return;
         };
+        if self.entries.is_none() {
+            self.entries = crate::memory::fallible::boxed(std::array::from_fn(|_| Vec::new())).ok();
+        }
+        let Some(entries) = &mut self.entries else {
+            return;
+        };
         let bytes = recycled.bytes;
-        if bucket.try_push(recycled).is_ok() {
+        if entries[index].try_push(recycled).is_ok() {
             self.retained += bytes;
         }
     }
 }
 
-pub(crate) fn recycle_retired_code(data: &mut ProgramData) {
-    // Programs may outlive the VM or be dropped while the thread shuts down.
-    // Only the synchronous program sweep installs a recycling destination.
-    let _ = ACTIVE.try_with(|active| active.borrow_mut().recycle(data));
-}
-
 #[cfg(test)]
 #[test]
-fn recycles_buffers_only_after_the_last_program_owner_drops() {
+fn recycles_buffers_only_from_the_last_program_owner() {
     let program = crate::compile(&b"total = 1;".repeat(24)).unwrap();
     let prototype = &program.data.prototypes[0];
     let count = prototype.code().len();
@@ -101,12 +70,13 @@ fn recycles_buffers_only_after_the_last_program_owner_drops() {
     let metadata_address = prototype.metadata().as_ptr();
     let constants_address = prototype.constants().as_ptr();
     assert!((32..=256).contains(&count));
-    let retained = program.clone();
+    let mut retired = program.data.clone();
 
     let mut pool = Pool::default();
-    pool.collect(|| drop(program));
+    pool.recycle(&mut retired);
     assert!(pool.take(count).is_none());
-    pool.collect(|| drop(retained));
+    drop(program);
+    pool.recycle(&mut retired);
 
     let (slot, body, _) = pool.take(count).unwrap().into_parts();
     assert!(slot.is_empty());
@@ -114,6 +84,18 @@ fn recycles_buffers_only_after_the_last_program_owner_drops() {
     assert_eq!(body.code().as_ptr(), code_address);
     assert_eq!(body.metadata().as_ptr(), metadata_address);
     assert_eq!(body.constant_pool.values().as_ptr(), constants_address);
+}
+
+#[cfg(test)]
+#[test]
+fn retiring_a_chunk_with_children_allocates_no_pool_storage() {
+    let program = crate::compile(b"return function() return 1 end").unwrap();
+    let mut retired = program.data.clone();
+    drop(program);
+    let mut pool = Pool::default();
+    let ((), stats) = crate::allocation_probe::probe(usize::MAX, || pool.recycle(&mut retired));
+    assert_eq!(stats.attempts, 0);
+    assert_eq!(retired.prototypes.len(), 2);
 }
 
 #[cfg(test)]

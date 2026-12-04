@@ -749,14 +749,6 @@ impl RecycledPrototype {
     }
 }
 
-impl Drop for ProgramData {
-    fn drop(&mut self) {
-        if self.prototypes.len() == 1 {
-            crate::compiler::recycle_retired_code(self);
-        }
-    }
-}
-
 impl ProgramData {
     pub(crate) fn take_reusable_prototype(&mut self, room: usize) -> Option<RecycledPrototype> {
         let [prototype] = &*self.prototypes else {
