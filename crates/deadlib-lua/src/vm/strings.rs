@@ -176,6 +176,19 @@ pub(super) fn char_byte(number: f64) -> Option<u8> {
     }
 }
 
+#[inline]
+fn fill_repeat(bytes: &mut Buffer<u8>, text: &[u8], size: usize) {
+    if let [byte] = text {
+        bytes.resize(size, *byte);
+    } else {
+        bytes.extend_from_slice(text);
+        while bytes.len() < size {
+            let len = bytes.len();
+            bytes.extend_from_within(0..len.min(size - len));
+        }
+    }
+}
+
 impl Vm {
     pub(super) fn open_strings(&mut self) -> Result<(), Error> {
         let table = self.try_new_table()?;
@@ -337,6 +350,22 @@ impl Vm {
         }
         Ok(count)
     }
+    #[cold]
+    #[inline(never)]
+    fn repeat_large(&mut self, source: StringId, size: usize) -> Result<Value, Error> {
+        let capacity = size.checked_add(1).ok_or_else(|| self.memory_failure())?;
+        let mut bytes = Buffer::new_in(self.registers.memory().clone());
+        bytes
+            .try_reserve_exact(capacity)
+            .map_err(|_| self.memory_failure())?;
+        fill_repeat(&mut bytes, &self.strings.bytes[slot_index(source.0)], size);
+        // Keep the filled allocation and its terminator in the string arena.
+        self.strings
+            .try_intern_owned(bytes)
+            .map(Value::String)
+            .map_err(|_| self.memory_failure())
+    }
+
     #[inline(never)]
     fn reverse_large_string(&mut self, source: StringId, len: usize) -> Result<Value, Error> {
         let mut bytes = self.try_take_buffer(len)?;
@@ -475,21 +504,17 @@ impl Vm {
                 let size = len
                     .checked_mul(repeat)
                     .ok_or_else(|| Error::new(ErrorKind::Limit, 0, "string length overflow"))?;
-                let mut bytes = self.try_take_buffer(0)?;
-                bytes
-                    .try_reserve_exact(size)
-                    .map_err(|_| self.memory_failure())?;
-                let text = &self.strings.bytes[slot_index(source.0)];
-                if let [byte] = text.as_ref() {
-                    bytes.resize(size, *byte);
+                if size >= 4096 && self.registers.memory().uses_global_allocator() {
+                    self.repeat_large(source, size)?
                 } else {
-                    bytes.extend_from_slice(text);
-                    while bytes.len() < size {
-                        let len = bytes.len();
-                        bytes.extend_from_within(0..len.min(size - len));
-                    }
+                    let mut bytes = self.try_take_buffer(0)?;
+                    bytes
+                        .try_reserve_exact(size)
+                        .map_err(|_| self.memory_failure())?;
+                    let text = &self.strings.bytes[slot_index(source.0)];
+                    fill_repeat(&mut bytes, text, size);
+                    self.try_finish_buffer(bytes)?
                 }
-                self.try_finish_buffer(bytes)?
             }
             STR_REVERSE if len >= 4096 => self.reverse_large_string(source, len)?,
             STR_REVERSE | STR_LOWER | STR_UPPER => {
