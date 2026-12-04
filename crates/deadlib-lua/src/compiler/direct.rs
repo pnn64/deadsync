@@ -11,6 +11,7 @@ const MAX_LOCAL_NAMES: usize = 8;
 const MAX_DIRECT_REGISTERS: u16 = 96;
 // Comparisons use literal operands without reproducing spills from large pools.
 const MAX_DIRECT_CONSTANTS: usize = 256;
+const MAX_GENERAL_SOURCE: usize = 2048;
 // These two flags are private to emission and are cleared before publication.
 const BOOLEAN_EDGE: u16 = 4;
 pub(super) const HOOK_JUMP: u16 = 5;
@@ -50,6 +51,16 @@ pub(crate) fn compile_direct(
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::Memory => return Err(error),
         Err(_) => return Ok(None),
+    }
+    let large_numeric_table = source.len() > MAX_GENERAL_SOURCE;
+    if large_numeric_table
+        && (token.kind != Kind::Name
+            || !source[scanner.position()..]
+                .trim_ascii_start()
+                .strip_prefix(b"=")
+                .is_some_and(|tail| tail.trim_ascii_start().starts_with(b"{")))
+    {
+        return Ok(None);
     }
     if !matches!(
         token.kind,
@@ -106,7 +117,7 @@ pub(crate) fn compile_direct(
         has_table: false,
         needs_table: small_table,
     };
-    let entry = match parser.compile(&mut spare.code) {
+    let entry = match parser.compile(&mut spare.code, large_numeric_table) {
         Ok(entry) => Some(entry),
         Err(error) if error.kind() == ErrorKind::Memory => return Err(error),
         Err(_) => None,
@@ -173,12 +184,20 @@ struct Frontend<'a> {
 }
 
 impl Frontend<'_> {
-    fn compile(&mut self, pool: &mut buffers::Pool) -> Result<(u32, Box<[u8]>), Error> {
-        self.block(0)?;
+    fn compile(
+        &mut self,
+        pool: &mut buffers::Pool,
+        large_numeric_table: bool,
+    ) -> Result<(u32, Box<[u8]>), Error> {
+        if large_numeric_table {
+            self.numeric_table_assignment()?;
+        } else {
+            self.block(0)?;
+        }
         let function = &self.compiler.function;
         if self.token.kind != Kind::Eof
             || function.max > MAX_DIRECT_REGISTERS
-            || function.constants.len() > MAX_DIRECT_CONSTANTS
+            || (!large_numeric_table && function.constants.len() > MAX_DIRECT_CONSTANTS)
             || (self.needs_table && !self.has_table)
         {
             return Err(self.unsupported());
@@ -1221,6 +1240,35 @@ mod tests {
             };
             assert_eq!(dump(&direct), dump(&general), "{source:?}");
         }
+    }
+
+    #[test]
+    fn direct_large_numeric_tables_preserve_native_bytecode() {
+        use std::fmt::Write;
+
+        let mut source = String::from("data = {\n");
+        for row in 1..=310 {
+            writeln!(&mut source, " {{{row}, -0, -{row}.125}},").unwrap();
+        }
+        source.push_str("};\n");
+        assert!(source.len() > MAX_GENERAL_SOURCE);
+        let source = source.as_bytes();
+        let name = b"=numeric-table";
+        let mut spare = Spare::default();
+        let direct = compile_direct(source, name, &mut spare).unwrap().unwrap();
+        let general = crate::compile_named(source, name).unwrap();
+        let dump = |program: &Program| {
+            crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
+        };
+        assert!(dump(&direct) == dump(&general));
+
+        let mut extra_statement = source.to_vec();
+        extra_statement.extend_from_slice(b"data[1][1] = -1");
+        assert!(
+            compile_direct(&extra_statement, name, &mut spare)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

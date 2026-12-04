@@ -53,6 +53,10 @@ pub(crate) struct DirectScanner {
 }
 
 impl DirectScanner {
+    pub(crate) fn position(&self) -> usize {
+        self.scanner.position()
+    }
+
     pub(crate) fn take_text(&mut self, token: DirectToken) -> Lexeme {
         debug_assert!(matches!(token.kind, Kind::Name | Kind::String));
         let start = token.payload as u32;

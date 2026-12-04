@@ -340,9 +340,8 @@ pub(super) fn compile(
     if let Some(program) = spare.find_text(source, name, depth, parse_locale, preamble.as_ref()) {
         return program;
     }
-    // Bound the work of trying direct emission before a full parse.
+    // Large sources qualify only for direct numeric table emission.
     if depth <= 96
-        && source.len() <= 2048
         && let Some(program) = crate::compiler::compile_direct(source, name, &mut spare.compiler)?
     {
         return Ok(program);
