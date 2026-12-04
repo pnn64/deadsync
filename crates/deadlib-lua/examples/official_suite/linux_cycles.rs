@@ -1,10 +1,13 @@
-//! Hardware cycles for the benchmark thread on Linux x86-64.
+//! Hardware cycles for the benchmark thread on Linux x86 and x86-64.
 use std::{
     ffi::{c_int, c_long, c_ulong, c_void},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::OnceLock,
 };
 
+#[cfg(target_arch = "x86")]
+const PERF_EVENT_OPEN: c_long = 336;
+#[cfg(target_arch = "x86_64")]
 const PERF_EVENT_OPEN: c_long = 298;
 const PERF_TYPE_HARDWARE: u32 = 0;
 const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;

@@ -103,12 +103,14 @@ def run_sample(
     return row
 
 
-def build_luajit(source: Path, bench: Path, directory: Path) -> tuple[Path, dict]:
+def build_luajit(source: Path, bench: Path, directory: Path, target: str | None) -> tuple[Path, dict]:
     archive = source / "src/libluajit.a"
     binary = directory / "official_luajit"
     command = ["cc", "-std=c99", "-O2", "-Wall", "-Wextra", "-I", str(source / "src"),
                str(bench / "official_luajit.c"), str(archive), "-Wl,-E", "-lm", "-ldl",
                "-o", str(binary)]
+    if target == "i686-unknown-linux-gnu":
+        command.insert(1, "-m32")
     subprocess.run(command, check=True)
     revision = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"],
                               capture_output=True, text=True)
@@ -169,18 +171,19 @@ def compare(rows: list[dict], files: list[str], samples: int, allocations: bool)
 def profiled_build(
     root: Path, source: Path, directory: Path, suffix: str, command: list[str],
     environment: dict[str, str], timeout: float, allocations: bool = False,
-    profile: Path | None = None, explicit_target: bool = False,
+    profile: Path | None = None, explicit_target: bool = False, target: str | None = None,
 ) -> tuple[Path, list[str], dict]:
     rustc = environment.get("RUSTC", "rustc")
     version = subprocess.check_output([rustc, "-vV"], cwd=root, text=True)
     host = next(line.removeprefix("host: ") for line in version.splitlines() if line.startswith("host: "))
-    use_target_flag = profile is None or explicit_target
-    def build(flag: str, target: Path) -> tuple[Path, list[str]]:
+    triple = target or host
+    use_target_flag = target is not None or profile is None or explicit_target
+    def build(flag: str, target_dir: Path) -> tuple[Path, list[str]]:
         env = environment.copy()
         args = command.copy()
         if use_target_flag:
-            args += ["--target", host]
-        args += ["--target-dir", str(target)]
+            args += ["--target", triple]
+        args += ["--target-dir", str(target_dir)]
         separator = "\x1f"
         if "CARGO_ENCODED_RUSTFLAGS" in env:
             flags = env["CARGO_ENCODED_RUSTFLAGS"]
@@ -189,9 +192,9 @@ def profiled_build(
             env["CARGO_ENCODED_RUSTFLAGS"] = separator.join([*env["RUSTFLAGS"].split(), flag])
         else:
             # Cargo joins the target tuple's flags with matching cfg flags.
-            args += ["--config", f"target.{host}.rustflags={json.dumps([flag])}"]
+            args += ["--config", f"target.{triple}.rustflags={json.dumps([flag])}"]
         subprocess.run(args, cwd=root, env=env, check=True)
-        build_dir = target / host if use_target_flag else target
+        build_dir = target_dir / triple if use_target_flag else target_dir
         return build_dir / f"release/examples/official_suite{suffix}", args
 
     merged = directory / "merged.profdata"
@@ -228,7 +231,7 @@ def profiled_build(
 
     binary, build_command = build(f"-Cprofile-use={merged}", directory / "optimized")
     metadata.update(rustc=version.strip(), profile=str(merged), profile_sha256=sha256(merged),
-                    explicit_target=host if use_target_flag else None)
+                    explicit_target=triple if use_target_flag else None)
     return binary, build_command, metadata
 
 
@@ -248,6 +251,8 @@ def main() -> None:
                         help="Use an explicit Cargo host target when applying a saved profile")
     parser.add_argument("--allocations", action="store_true",
                         help="Count allocator requests in a separate build without cycle timings")
+    parser.add_argument("--target", choices=["i686-unknown-linux-gnu"],
+                        help="Measure the explicit 32-bit Linux x86 ABI")
     parser.add_argument("--luajit-source", type=Path,
                         help="Measure against a checkout with a built src/libluajit.a (Linux x86-64)")
     parser.add_argument("--require-parity", action="store_true",
@@ -261,6 +266,8 @@ def main() -> None:
         parser.error("--pgo-profile-explicit-target requires --pgo-profile")
     if args.require_parity and args.luajit_source is None:
         parser.error("--require-parity requires --luajit-source")
+    if args.target is not None and (sys.platform != "linux" or os.uname().machine != "x86_64"):
+        parser.error("--target requires an x86-64 Linux host")
     if args.luajit_source is not None:
         if sys.platform != "linux" or os.uname().machine != "x86_64":
             parser.error("--luajit-source requires Linux x86-64")
@@ -311,16 +318,19 @@ def main() -> None:
         built, command, pgo = profiled_build(root, source, directory, suffix, command,
                                             environment, args.timeout, args.allocations,
                                             args.pgo_profile.resolve() if args.pgo_profile is not None else None,
-                                            args.pgo_profile_explicit_target)
+                                            args.pgo_profile_explicit_target, args.target)
     else:
+        if args.target is not None:
+            command += ["--target", args.target]
         subprocess.run(command, cwd=root, check=True)
-        built = target / f"release/examples/official_suite{suffix}"
+        build_dir = target / args.target if args.target else target
+        built = build_dir / f"release/examples/official_suite{suffix}"
     binary = directory / f"official_suite{suffix}"
     shutil.copy2(built, binary)
     engines = {"deadlua": binary}
     lua_jit = None
     if args.luajit_source is not None:
-        engines["luajit"], lua_jit = build_luajit(args.luajit_source, bench, directory)
+        engines["luajit"], lua_jit = build_luajit(args.luajit_source, bench, directory, args.target)
     jobs = [(name, sample) for sample in range(args.samples) for name in args.files]
     order = random.Random(51051)
     order.shuffle(jobs)
@@ -333,7 +343,7 @@ def main() -> None:
                "bootstrap and driver preparation outside clock; fixture compilation/execution inside; "
                "_U=true, T=nil, seeded RNG, C locale; no soft-mode workload reduction",
         source=manifest, source_hashes=hashes, build_command=command,
-        binary=str(binary), binary_sha256=sha256(binary), cpu=args.cpu, rows=rows,
+        binary=str(binary), binary_sha256=sha256(binary), target=args.target, cpu=args.cpu, rows=rows,
     )
     if pgo is not None:
         metadata["profile_guided"] = pgo
