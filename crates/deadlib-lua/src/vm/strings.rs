@@ -358,10 +358,16 @@ impl Vm {
         bytes
             .try_reserve_exact(capacity)
             .map_err(|_| self.memory_failure())?;
-        fill_repeat(&mut bytes, &self.strings.bytes[slot_index(source.0)], size);
+        let text = &self.strings.bytes[slot_index(source.0)];
+        fill_repeat(&mut bytes, text, size);
+        let hash = if let [byte] = text.as_ref() {
+            Strings::repeated_hash(*byte, size)
+        } else {
+            Strings::hash(&bytes)
+        };
         // Keep the filled allocation and its terminator in the string arena.
         self.strings
-            .try_intern_owned(bytes)
+            .try_intern_owned_hashed(bytes, hash)
             .map(Value::String)
             .map_err(|_| self.memory_failure())
     }
@@ -504,7 +510,9 @@ impl Vm {
                 let size = len
                     .checked_mul(repeat)
                     .ok_or_else(|| Error::new(ErrorKind::Limit, 0, "string length overflow"))?;
-                if size >= 4096 && self.registers.memory().uses_global_allocator() {
+                if size >= Strings::REPEATED_HASH_MIN
+                    && self.registers.memory().uses_global_allocator()
+                {
                     self.repeat_large(source, size)?
                 } else {
                     let mut bytes = self.try_take_buffer(0)?;

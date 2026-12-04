@@ -140,6 +140,8 @@ struct Strings {
 }
 
 impl Strings {
+    const REPEATED_HASH_MIN: usize = 4096;
+
     // Arena slots are one-based in buckets. Use the remaining bits for a hash
     // tag until the arena's high-water mark requires the entire word.
     const BUCKET_INDEX_MASK: u32 = (1 << if cfg!(test) { 10 } else { 24 }) - 1;
@@ -156,7 +158,28 @@ impl Strings {
         }
     }
     fn hash(bytes: &[u8]) -> usize {
+        if bytes.len() >= Self::REPEATED_HASH_MIN {
+            let byte = bytes[0];
+            // Check both ends before testing the full blocks. Equal hashes
+            // still require equality of the complete strings in the index.
+            if bytes[bytes.len() - 1] == byte && bytes[bytes.len() / 2] == byte {
+                let (blocks, tail) = bytes.as_chunks::<32>();
+                let repeated = [byte; 32];
+                if blocks.iter().all(|block| *block == repeated)
+                    && tail.iter().all(|&value| value == byte)
+                {
+                    return Self::repeated_hash(byte, bytes.len());
+                }
+            }
+        }
         crate::hash::hash_bytes(bytes) as usize
+    }
+
+    fn repeated_hash(byte: u8, len: usize) -> usize {
+        debug_assert!(len >= Self::REPEATED_HASH_MIN);
+        let mut key = [byte; 9];
+        key[..8].copy_from_slice(&(len as u64).to_le_bytes());
+        crate::hash::hash_bytes(&key) as usize
     }
     fn find(&self, bytes: &[u8]) -> Option<StringId> {
         self.probe(bytes, Self::hash(bytes)).ok()
@@ -293,8 +316,16 @@ impl Strings {
         }
     }
 
-    fn try_intern_owned(&mut self, mut bytes: Buffer<u8>) -> Result<StringId, Error> {
+    fn try_intern_owned(&mut self, bytes: Buffer<u8>) -> Result<StringId, Error> {
         let hash = Self::hash(&bytes);
+        self.try_intern_owned_hashed(bytes, hash)
+    }
+
+    fn try_intern_owned_hashed(
+        &mut self,
+        mut bytes: Buffer<u8>,
+        hash: usize,
+    ) -> Result<StringId, Error> {
         match self.probe(&bytes, hash) {
             Ok(id) => {
                 self.bytes.preserve_new_reference(id.0);
