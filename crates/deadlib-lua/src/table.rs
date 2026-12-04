@@ -170,12 +170,25 @@ fn array_scalar(value: Value) -> bool {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Entry {
+pub(crate) struct Entry {
     key: Key,
-    value: Value,
+    pub(crate) value: Value,
     // Lua 5.1 collision chains are separate from the identity lookup index.
     native_hash: u32,
     next: u32,
+}
+
+impl Entry {
+    pub(crate) fn key_value(&self) -> Value {
+        self.key.value()
+    }
+
+    pub(crate) fn string_key(&self) -> Option<StringId> {
+        match self.key {
+            Key::String(id) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 // A slot word holds a one-based entry index. While the slot array is small
@@ -932,6 +945,15 @@ impl Table {
                     .map(|e| (e.key.value(), e.value)),
             )
     }
+    pub(crate) fn small_strong_trace(&self, budget: usize) -> Option<(&[Value], &[Entry])> {
+        let hash = self.hash_part();
+        (self.metatable == 0
+            && self.host_state == 0
+            && hash.native_dead_keys == 0
+            && self.array.len() + hash.entries.len() <= budget)
+            .then(|| (&self.array[..], &hash.entries[..]))
+    }
+
     /// Return array values and live hash pairs with their offsets within the slice.
     /// Holes and tombstones still count toward the budget.
     /// The low cursor bit selects array/hash storage; the other bits are an index.
