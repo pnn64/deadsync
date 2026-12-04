@@ -2377,6 +2377,65 @@ mod runtime_regression_tests {
     }
 
     #[test]
+    fn input_settlement_reuses_only_matching_timing_and_debounce() {
+        let mut state = input_settlement_state(0.02);
+        let now = 1_000_000_000;
+        let host = INPUT_SETTLEMENT_HOST;
+        let check_settled = |state: &State, lag_music_ns: SongTimeNs, audio_rate| {
+            let press_reach_ns = state.timing_runtime.player_judgment_timing[..state.num_players()]
+                .iter()
+                .map(|timing| {
+                    timing
+                        .largest_tap_window_music_ns
+                        .max(timing.profile_music_ns.mine_window_ns)
+                })
+                .max()
+                .unwrap_or(0);
+            let margin_ns = state
+                .timing_runtime
+                .step_resolution_distance_ns
+                .saturating_sub(press_reach_ns);
+            let debounce = Duration::try_from_secs_f32(clamp_input_debounce_seconds(
+                state.setup.config.input_debounce_seconds,
+            ))
+            .unwrap_or_default();
+            let debounce_music_ns = clamp_song_time_ns(scaled_song_delta_ns(
+                debounce.as_nanos() as i128,
+                audio_rate,
+            ));
+            let delay = lag_music_ns
+                .saturating_add(debounce_music_ns)
+                .saturating_sub(margin_ns)
+                .max(0);
+            let expected = Some(clamp_song_time_ns(i128::from(now) - i128::from(delay)));
+            assert_eq!(state.settled_music_time_ns(now), expected);
+            assert_eq!(state.settled_music_time_ns(now), expected);
+        };
+        let advance = |state: &mut State, lag, rate| {
+            state.set_input_drained_host_nanos(Some(host - lag));
+            let mut snapshot = input_settlement_snapshot(state, now, host);
+            snapshot.stream_clock.music_seconds_per_second = rate;
+            state.advance_frame_clock(snapshot, 0.0, || host);
+        };
+
+        advance(&mut state, 90_000_000, 1.0);
+        check_settled(&state, 90_000_000, 1.0);
+        state.setup.config.input_debounce_seconds = 0.065;
+        check_settled(&state, 90_000_000, 1.0);
+        state.set_num_players(2);
+        state.timing_runtime.player_judgment_timing[1]
+            .profile_music_ns
+            .mine_window_ns = 175_000_000;
+        check_settled(&state, 90_000_000, 1.0);
+        assert!(state.set_music_rate(1.25));
+        check_settled(&state, 90_000_000, 1.0);
+        advance(&mut state, 90_000_000, 1.5);
+        check_settled(&state, 135_000_000, 1.5);
+        advance(&mut state, 20_000_000, 1.5);
+        check_settled(&state, 30_000_000, 1.5);
+    }
+
+    #[test]
     fn input_settlement_backlog_waits_until_transport_catches_up() {
         let mut state = input_settlement_state(0.02);
         let deadline = state.chart_runtime.note_time_cache_ns[0]

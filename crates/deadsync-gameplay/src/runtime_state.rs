@@ -1201,6 +1201,7 @@ pub struct GameplayRuntimeState<Profile, OverlayActor, CapturedActor, StateDelta
     profiles_runtime: GameplayProfilesRuntimeState<Profile>,
     pub mods: GameplayModRuntimeState<OverlayActor, CapturedActor, StateDelta>,
     pub control: GameplayControlRuntimeState,
+    input_settlement: std::cell::Cell<Option<GameplayInputSettlement>>,
     pub pending_input: GameplayPendingInputState<GameplayInputEdge>,
     /// Screen-owned hook, called synchronously before starting the ghost.
     /// No event history is accumulated when a screen has no Lua scene.
