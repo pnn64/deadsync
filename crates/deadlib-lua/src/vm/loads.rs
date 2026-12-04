@@ -715,9 +715,26 @@ impl Loading {
             io::LINE_BUFFER
         };
         let before = self.source.len();
+        const SIZE_PROBE: usize = 64 * 1024;
+        let first = if request > SIZE_PROBE && self.source.memory().uses_global_allocator() {
+            SIZE_PROBE
+        } else {
+            request
+        };
         stream
-            .read_chars(&mut self.source, request)
+            .read_chars(&mut self.source, first)
             .map_err(|e| (e, false))?;
+        if first < request && self.source.len() - before == first {
+            // Use the size as a capacity hint after observing a large file.
+            // Reserve room for the EOF probe and keep reading after the hint.
+            if let Some(size) = stream.regular_file_size() {
+                let additional = size.saturating_add(1).saturating_sub(self.source.len());
+                let _ = self.source.try_reserve_exact(additional);
+            }
+            stream
+                .read_chars(&mut self.source, request - first)
+                .map_err(|e| (e, false))?;
+        }
         self.closed = self.source.len() - before < request;
         Ok(())
     }
