@@ -398,10 +398,9 @@ impl Parser {
     }
     /// Reserve node storage before parsing a complete source.
     fn presize(&mut self, source: usize, recycle_values: bool) -> Result<(), Error> {
-        // Wide literal records leave fewer expressions in the arena. Keep
-        // enough spare storage for the emitter to use for its final columns.
+        // Wide literal records leave fewer expressions in the arena.
         let stride = if recycle_values && source > COMPACT_CONSTRUCTOR_SOURCE {
-            14
+            18
         } else {
             8
         };

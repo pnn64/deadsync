@@ -23,6 +23,7 @@ pub(crate) struct PackedCode {
 }
 
 impl PackedCode {
+    const WORDS_PER_CODE: usize = size_of::<Instruction>() / size_of::<Word>();
     const WORDS_PER_INSTRUCTION: usize =
         (size_of::<Instruction>() + size_of::<InstructionMetadata>()) / size_of::<Word>();
 
@@ -85,7 +86,8 @@ impl PackedCode {
 
     pub(crate) fn fits_scratch<T>(count: usize, arena: &Vec<T>) -> bool {
         align_of::<T>() >= align_of::<Word>()
-            && Self::byte_count(count)
+            && count
+                .checked_mul(size_of::<Instruction>())
                 .is_some_and(|bytes| bytes <= arena.capacity() * size_of::<T>())
     }
 
@@ -95,40 +97,62 @@ impl PackedCode {
         // SAFETY: the arena owns this many aligned words. Clearing its
         // length leaves no live elements to alias the temporary word view.
         unsafe {
-            slice::from_raw_parts_mut(
-                arena.as_mut_ptr().cast(),
-                count * Self::WORDS_PER_INSTRUCTION,
-            )
+            slice::from_raw_parts_mut(arena.as_mut_ptr().cast(), count * Self::WORDS_PER_CODE)
         }
     }
 
     /// Publish columns in the allocation that held the interleaved records.
+    /// Lowering can read instructions at any index and metadata at its own
+    /// index. Earlier records already contain their published metadata.
     #[cold]
     pub(crate) fn try_write_reusing<T: Copy>(
         &mut self,
         records: &mut Vec<T>,
         scratch: &mut [Word],
         mut emit: impl FnMut(&[T], usize) -> Result<(Instruction, InstructionMetadata), Error>,
+        store_metadata: impl Fn(&mut T, InstructionMetadata),
+        read_metadata: impl Fn(&T) -> InstructionMetadata,
     ) -> Result<(), Error> {
         const {
             assert!(size_of::<T>() == size_of::<Instruction>() + size_of::<InstructionMetadata>());
             assert!(align_of::<T>() == align_of::<Word>());
         }
         let count = records.len();
-        Self::write_columns(scratch, count, |pc| emit(records, pc))?;
+        let code_words = count * Self::WORDS_PER_CODE;
+        let scratch = &mut scratch[..code_words];
+        for pc in 0..count {
+            let (instruction, metadata) = emit(records, pc)?;
+            // SAFETY: scratch covers the full aligned instruction column.
+            unsafe {
+                scratch
+                    .as_mut_ptr()
+                    .cast::<Instruction>()
+                    .add(pc)
+                    .write(instruction)
+            };
+            store_metadata(&mut records[pc], metadata);
+        }
         let (data, _, capacity) = std::mem::take(records).into_raw_parts();
         let words = count * Self::WORDS_PER_INSTRUCTION;
-        // SAFETY: the two blocks are disjoint. The record allocation has the
-        // same size and alignment as its word representation, and records
-        // need no drop. Only the initialized column ranges are published.
+        // SAFETY: both representations have the same size and alignment,
+        // records need no drop, and no references to those records escape.
         unsafe {
-            data.cast::<Word>()
-                .copy_from_nonoverlapping(scratch.as_ptr(), words);
-            self.words = Vec::from_raw_parts(
+            let mut storage = Vec::from_raw_parts(
                 data.cast::<Word>(),
-                words,
+                0,
                 capacity * Self::WORDS_PER_INSTRUCTION,
             );
+            let start = storage.as_mut_ptr();
+            let metadata = start.add(code_words).cast::<InstructionMetadata>();
+            // The destination is at or after the end of the earlier records.
+            // Visit in reverse so each complete record is still initialized.
+            for pc in (0..count).rev() {
+                let value = read_metadata(&*start.cast::<T>().add(pc));
+                metadata.add(pc).write(value);
+            }
+            start.copy_from_nonoverlapping(scratch.as_ptr(), code_words);
+            storage.set_len(words);
+            self.words = storage;
         }
         self.count = count;
         Ok(())
