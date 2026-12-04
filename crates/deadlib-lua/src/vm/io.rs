@@ -92,6 +92,7 @@ impl AsRef<[u8]> for WritePart<'_> {
 pub(super) struct Io {
     pub files: Arena<Stream>,
     pub file_reader_buffer: Vec<u8>,
+    pub file_writer_buffer: Vec<u8>,
     pub file_tag: Option<StringId>,
     pub stdin: Option<NonZeroU64>,
     pub stdout: Option<NonZeroU64>,
@@ -100,6 +101,7 @@ pub(super) struct Io {
 impl Io {
     pub fn heap_bytes(&self) -> usize {
         self.file_reader_buffer.capacity()
+            + self.file_writer_buffer.capacity()
             + self.files.iter().map(Stream::heap_bytes).sum::<usize>()
     }
     pub(in crate::vm) fn standard_stream(&mut self, kind: usize) -> NonZeroU64 {
@@ -384,6 +386,7 @@ impl Vm {
             .files
             .try_insert(file)
             .map_err(|_| self.memory_failure())?;
+        self.io.files[slot_index(file)].reuse_file_write_buffer(&mut self.io.file_writer_buffer);
         let user = &mut self.userdata[slot_index(id.0)];
         user.file = NonZeroU64::new(file);
         user.metatable = metatable;
@@ -581,7 +584,12 @@ impl Vm {
         }
     }
     fn close_stream(&mut self, key: u64, base: usize) -> Result<usize, Error> {
-        match self.io.files[slot_index(key)].close() {
+        let spare = self
+            .registers
+            .memory()
+            .uses_global_allocator()
+            .then_some(&mut self.io.file_writer_buffer);
+        match self.io.files[slot_index(key)].close_retaining_write(spare) {
             Ok(_) => self.io_result(base, Ok(())),
             Err(code) => self.io_failure(base, code, None),
         }
@@ -684,7 +692,9 @@ impl Vm {
             return Ok(match result {
                 Ok(file) => {
                     let key = self.file_key(value, false).expect("new file userdata");
-                    self.io.files[slot_index(key)] = file;
+                    let stream = &mut self.io.files[slot_index(key)];
+                    *stream = file;
+                    stream.reuse_file_write_buffer(&mut self.io.file_writer_buffer);
                     self.registers[base] = value;
                     1
                 }

@@ -120,6 +120,16 @@ impl Stream {
         }
     }
 
+    pub(super) fn reuse_file_write_buffer(&mut self, spare: &mut Vec<u8>) {
+        if spare.capacity() != 0
+            && self.writable
+            && matches!(self.resource, Some(Resource::File(_)))
+        {
+            debug_assert!(spare.is_empty() && self.write.capacity() == 0);
+            std::mem::swap(&mut self.write, spare);
+        }
+    }
+
     fn raw(&mut self) -> Result<Option<u8>, i32> {
         if !self.readable {
             return Err(9);
@@ -581,8 +591,24 @@ impl Stream {
     }
 
     pub fn close(&mut self) -> Result<Option<i32>, i32> {
+        self.close_retaining_write(None)
+    }
+
+    pub(super) fn close_retaining_write(
+        &mut self,
+        spare: Option<&mut Vec<u8>>,
+    ) -> Result<Option<i32>, i32> {
         let flush = self.flush();
         let resource = self.resource.take();
+        let capacity = self.write.capacity();
+        if let Some(spare) = spare
+            && matches!(resource, Some(Resource::File(_)))
+            && capacity <= BUFFER
+            && capacity > spare.capacity()
+        {
+            self.write.clear();
+            std::mem::swap(spare, &mut self.write);
+        }
         self.read = Vec::new();
         self.write = Vec::new();
         self.position = 0;
