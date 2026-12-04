@@ -3,7 +3,7 @@ use super::{
     tasks::{CallState, TableState},
     *,
 };
-use crate::parser::{ConstantOperand, TableField};
+use crate::parser::{ConstantOperand, NumberRecord, TableField};
 
 pub(super) fn constructor_hint(mut count: usize) -> u16 {
     let mut exponent = 0u16;
@@ -163,8 +163,10 @@ impl<'a> Compiler<'a> {
                 let records = fields.iter().filter(|field| field.is_record()).count();
                 let mut array = fields.len() - records;
                 if fields.last().is_some_and(|field| {
-                    let (key, value) = field.parts(self.ast);
-                    key.is_none() && self.multiple(value)
+                    !field.is_record() && {
+                        let (key, value) = field.parts(self.ast);
+                        key.is_none() && self.multiple(value)
+                    }
                 }) {
                     array -= 1;
                 }
@@ -587,6 +589,10 @@ impl<'a> Compiler<'a> {
         fields: &[TableField],
     ) -> Result<(), Error> {
         while let Some(&field) = fields.get(state.index) {
+            if WIDE && let Some(record) = field.number_record(self.ast) {
+                self.emit_number_record(record, &mut state)?;
+                continue;
+            }
             let (key, value) = field.parts(self.ast);
             if let Some(key) = key {
                 if let Some(constant) = self.constant_operand(key)? {
@@ -691,6 +697,9 @@ impl<'a> Compiler<'a> {
         for group in fields[state.index..].chunks_exact(BATCH) {
             if self.function.code.len() > u32::MAX as usize - BATCH - 1
                 || !group.iter().all(|field| {
+                    if field.is_record() {
+                        return false;
+                    }
                     let (key, value) = field.parts(self.ast);
                     key.is_none()
                         && (self.ast.literal_number(value).is_some()
@@ -768,40 +777,52 @@ impl<'a> Compiler<'a> {
         }
 
         for field in &fields[state.index..] {
-            let (key, id) = field.parts(self.ast);
-            let Some(key) = key else {
-                break;
-            };
-            let (Expr::String(text), key_span) = &self.ast.exprs[key] else {
-                break;
-            };
-            let (value, value_span) = &self.ast.exprs[id];
-            if self.ast.constant_operand(key).is_some()
-                || self.rk_operand(id)
-                || self.function.code.len() > u32::MAX as usize - 3
-            {
+            if self.function.code.len() > u32::MAX as usize - 3 {
                 break;
             }
-            let literal = match value {
-                Expr::Nil => Constant::Nil,
-                Expr::Boolean(value) => Constant::Boolean(*value),
-                Expr::Number(value) => Constant::Number(*value),
-                _ => {
-                    let Some(number) = self.ast.literal_number(id) else {
+            let name;
+            let (text, literal, key_line, value_line) =
+                if let Some(record) = field.number_record(self.ast) {
+                    name = record.name();
+                    (
+                        &name,
+                        Constant::Number(record.number()),
+                        record.line,
+                        record.line,
+                    )
+                } else {
+                    let (Some(key), id) = field.parts(self.ast) else {
                         break;
                     };
-                    Constant::Number(number)
-                }
-            };
+                    let (Expr::String(text), key_span) = &self.ast.exprs[key] else {
+                        break;
+                    };
+                    let (value, value_span) = &self.ast.exprs[id];
+                    if self.ast.constant_operand(key).is_some() || self.rk_operand(id) {
+                        break;
+                    }
+                    let literal = match value {
+                        Expr::Nil => Constant::Nil,
+                        Expr::Boolean(value) => Constant::Boolean(*value),
+                        Expr::Number(value) => Constant::Number(*value),
+                        _ => {
+                            let Some(number) = self.ast.literal_number(id) else {
+                                break;
+                            };
+                            Constant::Number(number)
+                        }
+                    };
+                    (text, literal, key_span.discharge, value_span.discharge)
+                };
 
-            self.line = key_span.discharge;
+            self.line = key_line;
             let key_id = self.string_constant(text)?;
             let mut key_code = first;
             key_code.line = self.line;
             key_code.hook = self.line;
             key_code.instruction.c = key_id;
 
-            self.line = value_span.discharge;
+            self.line = value_line;
             let value_id = self.constant(literal)?;
             let mut value_code = second;
             value_code.line = self.line;
@@ -815,11 +836,25 @@ impl<'a> Compiler<'a> {
                 .code
                 .try_extend_from_slice(&[key_code, value_code, set_code])?;
             self.function.hook_visible +=
-                usize::from(key_span.discharge != 0) + 2 * usize::from(self.line != 0);
+                usize::from(key_line != 0) + 2 * usize::from(self.line != 0);
             self.result = second.a;
             state.index += 1;
         }
         Ok(())
+    }
+
+    fn emit_number_record(
+        &mut self,
+        record: NumberRecord,
+        state: &mut TableState,
+    ) -> Result<(), Error> {
+        let key = self.alloc(1)?;
+        self.line = record.line;
+        self.load_string(key, &record.name())?;
+        let value = self.alloc(1)?;
+        self.load(value, Constant::Number(record.number()))?;
+        self.result = value;
+        self.finish_record_field(state, key, key)
     }
 
     pub(super) fn finish_record_field(

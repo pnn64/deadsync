@@ -10,6 +10,7 @@ pub(crate) const MAX_SYNTAX_DEPTH: u16 = 200;
 /// The complete grammar falls back to continuations above this nesting depth.
 pub(crate) const MAX_RECURSIVE_DEPTH: u16 = 48;
 pub(crate) const WIDE_CONSTRUCTOR_FIELDS: usize = 4096;
+const COMPACT_CONSTRUCTOR_SOURCE: usize = 256 * 1024;
 
 pub(crate) type ExprId = usize;
 pub(crate) type StmtId = usize;
@@ -202,15 +203,49 @@ pub(crate) struct TableField {
     value: u32,
 }
 
+/// A same-line literal record whose name and number need no parser operand slot.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NumberRecord {
+    name: [u32; 2],
+    pub(crate) line: u32,
+    number_bits: [u32; 2],
+}
+
+impl NumberRecord {
+    fn new(name: [u32; 2], line: u32, number: f64) -> Self {
+        let bits = number.to_bits();
+        Self {
+            name,
+            line,
+            number_bits: [bits as u32, (bits >> 32) as u32],
+        }
+    }
+
+    pub(crate) fn number(self) -> f64 {
+        let [low, high] = self.number_bits;
+        f64::from_bits(u64::from(low) | (u64::from(high) << 32))
+    }
+
+    pub(crate) fn name(self) -> Lexeme {
+        let [start, end] = self.name;
+        Lexeme::Source {
+            start,
+            end,
+            string_id: 0,
+        }
+    }
+}
+
 impl TableField {
     const LIST: u32 = u32::MAX;
     const WIDE_RECORD: u32 = u32::MAX - 1;
     const WIDE_LIST: u32 = u32::MAX - 2;
+    const NUMBER_RECORD: u32 = u32::MAX - 3;
 
     fn try_new(key: Option<ExprId>, value: ExprId, ast: &mut Ast) -> Result<Self, Error> {
         use crate::memory::fallible::VecExt;
 
-        if value <= u32::MAX as usize && key.is_none_or(|key| key < Self::WIDE_LIST as usize) {
+        if value <= u32::MAX as usize && key.is_none_or(|key| key < Self::NUMBER_RECORD as usize) {
             return Ok(Self {
                 key: key.map_or(Self::LIST, |key| key as u32),
                 value: value as u32,
@@ -228,6 +263,27 @@ impl TableField {
         })
     }
 
+    fn try_number(record: NumberRecord, ast: &mut Ast) -> Result<Self, Error> {
+        use crate::memory::fallible::VecExt;
+
+        let count = ast.number_records.len();
+        let index = u32::try_from(count).map_err(|_| Error::memory())?;
+        if count >= 8192 && count == ast.number_records.capacity() {
+            // The arena holds wide tables. Grow it by half to limit unused slots.
+            crate::memory::fallible::reserve_exact(&mut ast.number_records, count + count / 2)?;
+        }
+        ast.number_records.try_push(record)?;
+        Ok(Self {
+            key: Self::NUMBER_RECORD,
+            value: index,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn number_record(self, ast: &Ast) -> Option<NumberRecord> {
+        (self.key == Self::NUMBER_RECORD).then(|| ast.number_records[self.value as usize])
+    }
+
     #[inline]
     pub(crate) fn is_record(self) -> bool {
         !matches!(self.key, Self::LIST | Self::WIDE_LIST)
@@ -239,6 +295,7 @@ impl TableField {
         match self.key {
             Self::LIST => (None, value),
             Self::WIDE_RECORD | Self::WIDE_LIST => ast.overflow_fields[value],
+            Self::NUMBER_RECORD => unreachable!("literal record has no expression IDs"),
             key => (Some(key as usize), value),
         }
     }
@@ -282,6 +339,7 @@ pub(crate) struct Ast {
     pub names: Vec<Lexeme>,
     pub fields: Vec<TableField>,
     overflow_fields: Vec<(Option<ExprId>, ExprId)>,
+    number_records: Vec<NumberRecord>,
     pub arms: Vec<(ExprId, Block)>,
     pub body: Block,
     pub end_line: u32,
@@ -295,7 +353,7 @@ pub(crate) struct Ast {
 
 impl Ast {
     pub(crate) fn node_count(&self) -> usize {
-        self.exprs.len() + self.stmts.len()
+        self.exprs.len() + self.stmts.len() + 2 * self.number_records.len()
     }
 
     /// Remove every node, keeping storage for another parse.
@@ -306,6 +364,7 @@ impl Ast {
         self.names.clear();
         self.fields.clear();
         self.overflow_fields.clear();
+        self.number_records.clear();
         self.arms.clear();
         self.body = Span::default();
         self.end_line = 0;
@@ -398,6 +457,7 @@ impl Ast {
             + self.names.iter().map(|n| n.heap_bytes()).sum::<usize>()
             + self.fields.capacity() * size_of::<TableField>()
             + self.overflow_fields.capacity() * size_of::<(Option<ExprId>, ExprId)>()
+            + self.number_records.capacity() * size_of::<NumberRecord>()
             + self.arms.capacity() * size_of::<(ExprId, Block)>()
     }
 }
