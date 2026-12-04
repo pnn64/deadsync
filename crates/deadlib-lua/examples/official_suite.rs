@@ -10,14 +10,14 @@ use std::time::Instant;
 #[cfg(all(
     not(feature = "bench-allocations"),
     target_os = "linux",
-    target_arch = "x86_64"
+    any(target_arch = "x86", target_arch = "x86_64")
 ))]
 #[path = "official_suite/linux_cycles.rs"]
 mod linux_cycles;
 #[cfg(all(
     not(feature = "bench-allocations"),
     target_os = "linux",
-    target_arch = "x86_64"
+    any(target_arch = "x86", target_arch = "x86_64")
 ))]
 use linux_cycles::cycles;
 
@@ -36,7 +36,10 @@ fn cycles() -> Option<u64> {
 
 #[cfg(all(
     not(feature = "bench-allocations"),
-    not(any(windows, all(target_os = "linux", target_arch = "x86_64")))
+    not(any(
+        windows,
+        all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64"))
+    ))
 ))]
 fn cycles() -> Option<u64> {
     None

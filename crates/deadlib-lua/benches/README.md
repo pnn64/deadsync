@@ -25,7 +25,7 @@ driver happen before the clock. Results include elapsed nanoseconds, Windows
 process CPU cycles, original output, return values, source checksums, and binary
 identity. `--cpu N` pins child processes where supported; `--output PATH` selects
 the JSON result path. Workload order is shuffled with a fixed seed.
-On Linux x86-64, the driver also records user-mode hardware cycles for the
+On Linux x86 and x86-64, the driver also records user-mode hardware cycles for the
 benchmark thread when the host permits access to the hardware counter.
 
 Measure allocator requests using a separate release build:
@@ -63,6 +63,12 @@ requests measure runtime work even when a runtime's allocator satisfies them
 from an existing heap. Use `--require-parity` to fail when any requested
 fixture lacks comparable results or its median paired cycles or request count,
 depending on the mode, exceeds 101% of LuaJIT's.
+
+For a 32-bit comparison, install Rust's `i686-unknown-linux-gnu` target and
+build a separate LuaJIT checkout with `make CC="cc -m32" HOST_CC="cc -m32" BUILDMODE=static`.
+Pass `--target i686-unknown-linux-gnu` and that checkout's `--luajit-source`
+to the runner. This can exercise the overflow expected by `big.lua` under the
+Lua 5.1 suite's 32-bit size assumptions.
 
 Install the Rust toolchain's `llvm-tools-preview` component before running
 the profile-guided benchmark.

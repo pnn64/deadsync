@@ -1,4 +1,4 @@
-/* LuaJIT companion to examples/official_suite.rs. Linux x86-64. */
+/* LuaJIT companion to examples/official_suite.rs. Linux x86 and x86-64. */
 #define _GNU_SOURCE
 #include <inttypes.h>
 #include <linux/perf_event.h>
