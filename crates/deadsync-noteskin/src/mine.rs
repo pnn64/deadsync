@@ -1,9 +1,9 @@
+use crate::fingerprint::Fingerprint;
 #[cfg(test)]
 use deadlib_image::Rgba;
 use deadlib_image::RgbaImage;
 use smallvec::SmallVec;
-use std::{hash::Hasher, sync::LazyLock};
-use twox_hash::XxHash64;
+use std::sync::LazyLock;
 
 pub const MINE_GRADIENT_SAMPLES: usize = 64;
 pub const MINE_GRADIENT_FRAME_SIZE: u32 = 64;
@@ -148,14 +148,13 @@ fn mine_gradient_pixel(color: MineGradientColor, edge_alpha: f32) -> [u8; 4] {
 
 #[must_use]
 pub fn mine_gradient_texture_key(colors: &[[f32; 4]]) -> String {
-    let mut hasher = XxHash64::default();
+    let mut hasher = Fingerprint::new();
     hasher.write_u32(MINE_FILL_LAYERS as u32);
     hasher.write_u32(MINE_GRADIENT_FRAME_SIZE);
     hasher.write_u32(colors.len() as u32);
     for color in colors {
-        for channel in color {
-            hasher.write_u32(channel.to_bits());
-        }
+        let bytes = color.map(|channel| channel.to_bits().to_ne_bytes());
+        hasher.write(bytes.as_flattened());
     }
     format!("{MINE_GRADIENT_KEY_PREFIX}/{:016x}.png", hasher.finish())
 }

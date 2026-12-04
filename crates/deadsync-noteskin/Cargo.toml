@@ -7,15 +7,12 @@ license = "GPL-3.0"
 [dependencies]
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-lua = { path = "../deadlib-lua", default-features = false }
-arrayvec = "0.7.8"
 bincode = { package = "deadlib-bincode", version = "=2.0.1", path = "../deadlib-bincode" }
-hashbrown = "0.17.1"
 deadlib-image = { path = "../deadlib-image" }
 log = "0.4.35"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json.workspace = true
 smallvec = "1.16.5"
-twox-hash = "2.1.5"
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

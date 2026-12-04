@@ -1,8 +1,8 @@
-use hashbrown::{Equivalent, HashMap as BorrowMap};
 use log::warn;
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,12 @@ use crate::{
     script::{parse_script_float, parse_script_int},
 };
 
+mod folded_key;
+mod ini;
+
+use folded_key::{FoldedKey, KeyParts};
+pub use ini::IniData;
+
 const MAX_FALLBACK_DEPTH: usize = 20;
 const MAX_REDIR_DEPTH: usize = 100;
 const DEFAULT_SKIN_NAME: &str = "default";
@@ -25,8 +31,10 @@ const INLINE_PATH_PREFIX_BYTES: usize = 64;
 
 type ItgPathPrefixBytes = SmallVec<[u8; INLINE_PATH_PREFIX_BYTES]>;
 
-type PathLookupCache = BorrowMap<IniKey, BorrowMap<IniKey, Option<PathBuf>>>;
-type NoteskinDataCache = BorrowMap<NoteskinDataCacheKey, Arc<NoteskinData>>;
+type PathLookupCache = HashMap<FoldedKey<2>, Option<PathBuf>>;
+type NoteskinDataCache = Vec<(FoldedKey<3>, Arc<NoteskinData>)>;
+// Small catalogs favor a length/equality scan over ordered byte comparisons.
+const LINEAR_SKIN_CACHE_LIMIT: usize = 24;
 
 static CHILD_DIR_CACHE: OnceLock<Mutex<PathLookupCache>> = OnceLock::new();
 // Transition/worker-owned source lookups, partitioned by any file / PNG only.
@@ -45,60 +53,9 @@ static FILE_PREFIX_CACHE: OnceLock<[Mutex<PathLookupCache>; 2]> = OnceLock::new(
 /// synchronous INI and directory I/O, so callers must not miss on gameplay
 /// frames. There is no incremental eviction: clearing happens at transition
 /// boundaries and drops `Arc`s in the clearing caller. Load errors and existing
-/// warnings instrument misses. A warm hit performs one lock and one borrowed
-/// hash lookup without allocating normalized game or skin strings.
+/// warnings instrument misses. A warm hit performs one lock and searches the
+/// compact key index without allocating normalized game or skin strings.
 static NOTESKIN_DATA_CACHE: OnceLock<Mutex<NoteskinDataCache>> = OnceLock::new();
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NoteskinDataCacheKey {
-    root: String,
-    game: String,
-    skin: String,
-}
-
-impl Hash for NoteskinDataCacheKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_data_cache_key(&self.root, &self.game, &self.skin, state);
-    }
-}
-
-struct NoteskinDataCacheKeyRef<'a> {
-    root: Cow<'a, str>,
-    game: &'a str,
-    skin: &'a str,
-}
-
-impl<'a> NoteskinDataCacheKeyRef<'a> {
-    fn new(root: &'a Path, game: &'a str, skin: &'a str) -> Self {
-        Self {
-            root: root.to_string_lossy(),
-            game: game.trim(),
-            skin: normalized_skin_ref(skin),
-        }
-    }
-
-    fn into_owned(self) -> NoteskinDataCacheKey {
-        NoteskinDataCacheKey {
-            root: self.root.to_ascii_lowercase(),
-            game: self.game.to_ascii_lowercase(),
-            skin: self.skin.to_ascii_lowercase(),
-        }
-    }
-}
-
-impl Hash for NoteskinDataCacheKeyRef<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_data_cache_key(&self.root, self.game, self.skin, state);
-    }
-}
-
-impl Equivalent<NoteskinDataCacheKey> for NoteskinDataCacheKeyRef<'_> {
-    fn equivalent(&self, key: &NoteskinDataCacheKey) -> bool {
-        self.root.eq_ignore_ascii_case(&key.root)
-            && self.game.eq_ignore_ascii_case(&key.game)
-            && self.skin.eq_ignore_ascii_case(&key.skin)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItgSkinCacheKey {
@@ -120,6 +77,19 @@ impl<'a> ItgSkinCacheKeyRef<'a> {
             num_players: style.num_players,
             skin: normalized_skin_ref(skin),
         }
+    }
+}
+
+impl ItgSkinCacheKey {
+    #[inline]
+    fn compare(&self, query: &ItgSkinCacheKeyRef<'_>) -> Ordering {
+        (self.num_cols, self.num_players, self.skin.len())
+            .cmp(&(query.num_cols, query.num_players, query.skin.len()))
+            .then_with(|| {
+                self.skin
+                    .bytes()
+                    .cmp(query.skin.bytes().map(|byte| byte.to_ascii_lowercase()))
+            })
     }
 }
 
@@ -150,14 +120,6 @@ impl Hash for ItgSkinCacheKey {
     }
 }
 
-impl Equivalent<ItgSkinCacheKey> for ItgSkinCacheKeyRef<'_> {
-    fn equivalent(&self, key: &ItgSkinCacheKey) -> bool {
-        self.num_cols == key.num_cols
-            && self.num_players == key.num_players
-            && self.skin.eq_ignore_ascii_case(&key.skin)
-    }
-}
-
 /// Process-wide lookup index for caller-owned noteskin runtimes.
 ///
 /// The mutex makes lookup thread-safe, but entries are weak so the index never
@@ -167,10 +129,11 @@ impl Equivalent<ItgSkinCacheKey> for ItgSkinCacheKeyRef<'_> {
 /// styles and is cleared after source changes. A miss loads synchronously and
 /// therefore must stay on workers or transition paths, never a live frame. There is no eviction or destruction
 /// work here: the last owning `Arc` drops the runtime in that owner's context.
-/// Existing loader warnings provide miss-failure instrumentation; a hit is one
-/// bounded hash lookup plus `Weak::upgrade`.
+/// Existing loader warnings provide miss-failure instrumentation. The sorted
+/// index compares style and name length before looking at case-insensitive
+/// name bytes. Insertion moves entries only when loading a new key.
 pub struct ItgSkinRuntimeCache<T> {
-    entries: Mutex<BorrowMap<ItgSkinCacheKey, Weak<T>>>,
+    entries: Mutex<Vec<(ItgSkinCacheKey, Weak<T>)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,7 +146,7 @@ pub struct LoadedItgSkin<T> {
 impl<T> Default for ItgSkinRuntimeCache<T> {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(BorrowMap::new()),
+            entries: Mutex::new(Vec::new()),
         }
     }
 }
@@ -191,11 +154,23 @@ impl<T> Default for ItgSkinRuntimeCache<T> {
 impl<T> ItgSkinRuntimeCache<T> {
     /// Borrow an existing full runtime without constructing one on a cache miss.
     pub fn get(&self, style: &Style, skin: &str) -> Option<Arc<T>> {
-        self.entries
+        let query = ItgSkinCacheKeyRef::new(style, skin);
+        let entries = self
+            .entries
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&ItgSkinCacheKeyRef::new(style, skin))
-            .and_then(Weak::upgrade)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = if entries.len() <= LINEAR_SKIN_CACHE_LIMIT {
+            entries.iter().position(|(key, _)| {
+                key.num_cols == query.num_cols
+                    && key.num_players == query.num_players
+                    && key.skin.eq_ignore_ascii_case(query.skin)
+            })?
+        } else {
+            entries
+                .binary_search_by(|(key, _)| key.compare(&query))
+                .ok()?
+        };
+        entries[index].1.upgrade()
     }
 
     pub fn clear(&self) {
@@ -209,26 +184,28 @@ impl<T> ItgSkinRuntimeCache<T> {
     where
         F: FnOnce() -> Result<T, String>,
     {
-        let key = ItgSkinCacheKeyRef::new(style, skin);
-        if let Some(cached) = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .and_then(Weak::upgrade)
-        {
+        if let Some(cached) = self.get(style, skin) {
             return Ok(cached);
         }
 
         let loaded = Arc::new(load()?);
-        let mut guard = self
+        let query = ItgSkinCacheKeyRef::new(style, skin);
+        let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = guard.get(&key).and_then(Weak::upgrade) {
-            return Ok(cached);
+        match entries.binary_search_by(|(key, _)| key.compare(&query)) {
+            Ok(index) => {
+                if let Some(cached) = entries[index].1.upgrade() {
+                    return Ok(cached);
+                }
+                entries[index].1 = Arc::downgrade(&loaded);
+            }
+            Err(index) => entries.insert(
+                index,
+                (itg_skin_cache_key(style, skin), Arc::downgrade(&loaded)),
+            ),
         }
-        guard.insert(itg_skin_cache_key(style, skin), Arc::downgrade(&loaded));
         Ok(loaded)
     }
 }
@@ -245,10 +222,7 @@ pub fn clear_lookup_caches() {
             let mut cache = cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            log::debug!(
-                "Clearing {} noteskin path lookups",
-                cache.values().map(BorrowMap::len).sum::<usize>()
-            );
+            log::debug!("Clearing {} noteskin path lookups", cache.len());
             cache.clear();
         }
     }
@@ -341,148 +315,6 @@ pub fn itg_skin_cache_key(style: &Style, skin: &str) -> ItgSkinCacheKey {
     }
 }
 
-fn hash_data_cache_key(root: &str, game: &str, skin: &str, state: &mut impl Hasher) {
-    for value in [root, game, skin] {
-        for byte in value.bytes() {
-            state.write_u8(byte.to_ascii_lowercase());
-        }
-        state.write_u8(0xff);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct IniKey(String);
-
-impl IniKey {
-    fn new(value: &str) -> Self {
-        Self(value.to_ascii_lowercase())
-    }
-}
-
-fn hash_ini_key(value: &str, state: &mut impl Hasher) {
-    for byte in value.bytes() {
-        state.write_u8(byte.to_ascii_lowercase());
-    }
-    state.write_u8(0xff);
-}
-
-impl Hash for IniKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_ini_key(&self.0, state);
-    }
-}
-
-struct IniKeyRef<'a>(&'a str);
-
-impl Hash for IniKeyRef<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_ini_key(self.0, state);
-    }
-}
-
-impl Equivalent<IniKey> for IniKeyRef<'_> {
-    fn equivalent(&self, key: &IniKey) -> bool {
-        self.0.eq_ignore_ascii_case(&key.0)
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct IniData {
-    sections: BorrowMap<IniKey, BorrowMap<IniKey, String>>,
-}
-
-impl IniData {
-    pub fn parse_file(path: &Path) -> Result<Self, String> {
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read ini '{}': {e}", path.display()))?;
-        Ok(Self::parse(&content))
-    }
-
-    fn parse(content: &str) -> Self {
-        let mut out = Self::default();
-        let mut section = None;
-
-        for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') && line.len() > 2 {
-                section = Some(
-                    out.sections
-                        .entry(IniKey::new(line[1..line.len() - 1].trim()))
-                        .or_default(),
-                );
-                continue;
-            }
-            let Some((key_raw, value_raw)) = line.split_once('=') else {
-                continue;
-            };
-            let key = key_raw.trim();
-            if key.is_empty() {
-                continue;
-            }
-            if section.is_none() {
-                section = Some(out.sections.entry(IniKey::new("")).or_default());
-            }
-            let value = value_raw.trim().to_string();
-            section
-                .as_mut()
-                .expect("current INI section must exist")
-                .insert(IniKey::new(key), value);
-        }
-
-        out
-    }
-
-    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
-        self.sections
-            .get(&IniKeyRef(section))
-            .and_then(|values| values.get(&IniKeyRef(key)))
-            .map(String::as_str)
-    }
-
-    pub(crate) fn set(&mut self, section: &str, key: &str, value: &str) {
-        self.sections
-            .entry(IniKey::new(section))
-            .or_default()
-            .insert(IniKey::new(key), value.to_owned());
-    }
-
-    pub(crate) fn merge_missing_owned(&mut self, other: Self) {
-        if self.sections.is_empty() {
-            *self = other;
-            return;
-        }
-        for (section, values) in other.sections {
-            match self.sections.entry(section) {
-                hashbrown::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(values);
-                }
-                hashbrown::hash_map::Entry::Occupied(mut entry) => {
-                    let dst = entry.get_mut();
-                    for (key, value) in values {
-                        dst.entry(key).or_insert(value);
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn merge_missing_from(&mut self, other: &Self) {
-        for (section, values) in &other.sections {
-            let dst = self.sections.entry(section.clone()).or_default();
-            for (key, value) in values {
-                dst.entry(key.clone()).or_insert_with(|| value.clone());
-            }
-        }
-    }
-}
-
 enum ItgPathPrefix<'a> {
     Borrowed(&'a str),
     Inline(ItgPathPrefixBytes),
@@ -553,13 +385,14 @@ impl NoteskinData {
                 return Some(self.override_path(path));
             }
 
-            let target = fs::read_to_string(&path).ok()?.trim().to_string();
+            let target = fs::read_to_string(&path).ok()?;
+            let target = target.trim();
             if target.is_empty() {
                 warn!("noteskin redirect '{}' was empty", path.display());
                 return None;
             }
 
-            let Some(next) = self.resolve_file_from_search_dirs(&target) else {
+            let Some(next) = self.resolve_file_from_search_dirs(target) else {
                 warn!(
                     "noteskin redirect '{}' -> '{}' did not resolve",
                     path.display(),
@@ -838,22 +671,12 @@ fn load_skin_data(
     let mut search_dirs = Vec::new();
 
     let requested = normalized_skin_name(skin);
-    let mut current = requested.clone();
-    if current.is_empty() {
-        return Err("noteskin name was empty".to_string());
-    }
-
+    let mut current = Cow::Borrowed(requested.as_str());
     let mut loaded_default = false;
     let mut loaded_common = false;
-    let mut seen = HashSet::new();
+    let mut seen: [Cow<'_, str>; MAX_FALLBACK_DEPTH] = std::array::from_fn(|_| Cow::Borrowed(""));
 
-    for _ in 0..MAX_FALLBACK_DEPTH {
-        if !seen.insert(current.clone()) {
-            return Err(format!(
-                "circular noteskin fallback detected while loading '{skin}' (stuck on '{current}')"
-            ));
-        }
-
+    for depth in 0..MAX_FALLBACK_DEPTH {
         let Some(dir) = resolve_dir(&current) else {
             return Err(format!(
                 "noteskin '{current}' not found while loading '{skin}'"
@@ -871,15 +694,18 @@ fn load_skin_data(
         }
 
         let next = match ini.get("global", "fallbacknoteskin") {
-            Some(value) if !value.trim().is_empty() => Some(value.trim().to_ascii_lowercase()),
-            _ if !loaded_default => Some("default".to_string()),
-            _ if !loaded_common => Some("common".to_string()),
+            Some(value) if !value.trim().is_empty() => {
+                Some(Cow::Owned(value.trim().to_ascii_lowercase()))
+            }
+            _ if !loaded_default => Some(Cow::Borrowed("default")),
+            _ if !loaded_common => Some(Cow::Borrowed("common")),
             _ => None,
         };
-
         metrics.merge_missing_owned(ini);
 
-        let Some(next_skin) = next else {
+        // A chain ends before following any fallback it has already visited.
+        let Some(next_skin) = next.filter(|next| *next != current && !seen[..depth].contains(next))
+        else {
             return Ok(NoteskinData {
                 overrides: Vec::new(),
                 name: requested,
@@ -887,22 +713,7 @@ fn load_skin_data(
                 search_dirs,
             });
         };
-        if next_skin == current {
-            return Ok(NoteskinData {
-                overrides: Vec::new(),
-                name: requested,
-                metrics,
-                search_dirs,
-            });
-        }
-        if seen.contains(&next_skin) {
-            return Ok(NoteskinData {
-                overrides: Vec::new(),
-                name: requested,
-                metrics,
-                search_dirs,
-            });
-        }
+        seen[depth] = current;
         current = next_skin;
     }
 
@@ -916,24 +727,37 @@ pub fn load_noteskin_data_cached(
     game: &str,
     skin: &str,
 ) -> Result<Arc<NoteskinData>, String> {
-    let key = NoteskinDataCacheKeyRef::new(root, game, skin);
-    let cache = NOTESKIN_DATA_CACHE.get_or_init(|| Mutex::new(BorrowMap::new()));
-    if let Some(cached) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-        .cloned()
-    {
+    let root_text = root.to_string_lossy();
+    let key = [normalized_skin_ref(skin), game.trim(), root_text.as_ref()];
+    let cache = NOTESKIN_DATA_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let cached = {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = if guard.len() <= LINEAR_SKIN_CACHE_LIMIT {
+            guard.iter().position(|(stored, _)| stored.matches(&key))
+        } else {
+            guard
+                .binary_search_by(|(stored, _)| stored.compare(&key))
+                .ok()
+        };
+        index.map(|index| guard[index].1.clone())
+    };
+    if let Some(cached) = cached {
         return Ok(cached);
     }
 
     let loaded = Arc::new(load_noteskin_data(root, game, skin)?);
-    let key = key.into_owned();
     let mut guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = guard.entry(key).or_insert_with(|| loaded.clone());
-    Ok(entry.clone())
+    match guard.binary_search_by(|(stored, _)| stored.compare(&key)) {
+        Ok(index) => Ok(guard[index].1.clone()),
+        Err(index) => {
+            guard.insert(index, (FoldedKey::new(key), loaded.clone()));
+            Ok(loaded)
+        }
+    }
 }
 
 #[must_use]
@@ -942,9 +766,8 @@ pub fn load_noteskin_data_cached_from_roots(
     game: &str,
     skin: &str,
 ) -> Option<Arc<NoteskinData>> {
-    let skin = normalized_skin_name(skin);
     for root in roots {
-        if let Ok(data) = load_noteskin_data_cached(root, game, &skin) {
+        if let Ok(data) = load_noteskin_data_cached(root, game, skin) {
             return Some(data);
         }
     }
@@ -982,9 +805,8 @@ pub fn song_lua_noteskin_metric_f_from_roots(
     element: &str,
     value: &str,
 ) -> Option<f32> {
-    Some(parse_script_float(
-        song_lua_noteskin_metric_from_roots(roots, game, skin, element, value)?.as_str(),
-    ))
+    let data = load_noteskin_data_cached_from_roots(roots, game, skin)?;
+    data.get_metric(element, value).map(parse_script_float)
 }
 
 #[must_use]
@@ -995,11 +817,9 @@ pub fn song_lua_noteskin_metric_b_from_roots(
     element: &str,
     value: &str,
 ) -> Option<bool> {
-    Some(
-        parse_script_int(
-            song_lua_noteskin_metric_from_roots(roots, game, skin, element, value)?.as_str(),
-        ) != 0,
-    )
+    let data = load_noteskin_data_cached_from_roots(roots, game, skin)?;
+    data.get_metric(element, value)
+        .map(|metric| parse_script_int(metric) != 0)
 }
 
 #[must_use]
@@ -1039,7 +859,7 @@ macro_rules! note_metric_keys {
     };
 }
 
-const NOTE_METRIC_KEYS: [NoteMetricKeys; crate::NOTE_ANIM_PART_COUNT] = [
+const NOTE_METRIC_KEYS: [NoteMetricKeys; NoteAnimPart::RollHead as usize] = [
     note_metric_keys!("TapNote"),
     note_metric_keys!("TapMine"),
     note_metric_keys!("TapLift"),
@@ -1049,35 +869,27 @@ const NOTE_METRIC_KEYS: [NoteMetricKeys; crate::NOTE_ANIM_PART_COUNT] = [
     note_metric_keys!("HoldBody"),
     note_metric_keys!("HoldBottomCap"),
     note_metric_keys!("HoldTail"),
-    // ITGmania selects roll graphics by subtype, but uses the corresponding
-    // Hold* metrics for their animation and texture translation as well.
-    note_metric_keys!("HoldHead"),
-    note_metric_keys!("HoldTopCap"),
-    note_metric_keys!("HoldBody"),
-    note_metric_keys!("HoldBottomCap"),
-    note_metric_keys!("HoldTail"),
 ];
 
 pub fn note_display_metrics(metrics: &IniData) -> NoteDisplayMetrics {
     let mut out = NoteDisplayMetrics::default();
+    let Some(section) = metrics.section("NoteDisplay") else {
+        return out;
+    };
     let read_bool = |key: &str, default: bool| {
-        metrics
-            .get("NoteDisplay", key)
+        section
+            .get(key)
             .and_then(parse_ini_int)
             .map_or(default, |v| v != 0)
     };
     let read_float = |key: &str, default: f32| {
-        metrics
-            .get("NoteDisplay", key)
+        section
+            .get(key)
             .and_then(parse_ini_float)
             .unwrap_or(default)
     };
-    let read_int = |key: &str, default: i32| {
-        metrics
-            .get("NoteDisplay", key)
-            .and_then(parse_ini_int)
-            .unwrap_or(default)
-    };
+    let read_int =
+        |key: &str, default: i32| section.get(key).and_then(parse_ini_int).unwrap_or(default);
 
     out.draw_hold_head_for_taps_on_same_row = read_bool(
         "DrawHoldHeadForTapsOnSameRow",
@@ -1117,14 +929,21 @@ pub fn note_display_metrics(metrics: &IniData) -> NoteDisplayMetrics {
     out.top_hold_anchor_when_reverse =
         read_bool("TopHoldAnchorWhenReverse", out.top_hold_anchor_when_reverse);
     out.hold_active_is_add_layer = read_bool("HoldActiveIsAddLayer", out.hold_active_is_add_layer);
-    out.update_part_animations(|part, mut animation| {
-        let keys = NOTE_METRIC_KEYS[part as usize];
+    let mut animations = NOTE_METRIC_KEYS.map(|_| crate::NotePartAnimation::default());
+    for (animation, keys) in animations.iter_mut().zip(NOTE_METRIC_KEYS) {
         animation.length = read_float(keys.length, animation.length).abs().max(1e-6);
         animation.vivid = read_bool(keys.vivid, animation.vivid);
-        animation
+    }
+    out.update_part_animations(|part, _| {
+        let index = part as usize;
+        let hold_count = NoteAnimPart::RollHead as usize - NoteAnimPart::HoldHead as usize;
+        animations[if index < animations.len() {
+            index
+        } else {
+            index - hold_count
+        }]
     });
-    for part in NoteAnimPart::ALL {
-        let keys = NOTE_METRIC_KEYS[part as usize];
+    for (part, keys) in NoteAnimPart::ALL.into_iter().zip(NOTE_METRIC_KEYS) {
         let default_translate = out.part_texture_translate(part);
         let addition_offset = [
             read_float(keys.add_x, default_translate.addition_offset[0]),
@@ -1135,8 +954,8 @@ pub fn note_display_metrics(metrics: &IniData) -> NoteDisplayMetrics {
             read_float(keys.spacing_y, default_translate.note_color_spacing[1]),
         ];
         let note_color_count = read_int(keys.count, default_translate.note_color_count);
-        let note_color_type = metrics
-            .get("NoteDisplay", keys.color_type)
+        let note_color_type = section
+            .get(keys.color_type)
             .and_then(NoteColorType::from_metric)
             .unwrap_or(default_translate.note_color_type);
         out.set_part_texture_translate(
@@ -1149,6 +968,8 @@ pub fn note_display_metrics(metrics: &IniData) -> NoteDisplayMetrics {
             },
         );
     }
+    // ITGmania uses the corresponding Hold* metrics for roll graphics too.
+    out.share_hold_texture_translate_with_rolls();
     out
 }
 
@@ -1233,8 +1054,7 @@ fn cached_path_lookup(
     cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&IniKeyRef(parent.as_ref()))
-        .and_then(|entries| entries.get(&IniKeyRef(name)))
+        .get(&[parent.as_ref(), name] as &dyn KeyParts<2>)
         .cloned()
 }
 
@@ -1248,13 +1068,11 @@ fn cache_path_lookup(
     cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(IniKey::new(parent.as_ref()))
-        .or_default()
-        .insert(IniKey::new(name), value);
+        .insert(FoldedKey::new([parent.as_ref(), name]), value);
 }
 
 fn find_child_dir_case_insensitive(parent: &Path, name: &str) -> Option<PathBuf> {
-    let cache = CHILD_DIR_CACHE.get_or_init(|| Mutex::new(BorrowMap::new()));
+    let cache = CHILD_DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(cached) = cached_path_lookup(cache, parent, name) {
         return cached;
     }
@@ -1306,7 +1124,7 @@ fn find_file_with_prefix(dir: &Path, prefix: &str, png_only: bool) -> Option<Pat
         return find_file_with_prefix(&dir, name, png_only);
     }
     let caches =
-        FILE_PREFIX_CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::new(BorrowMap::new())));
+        FILE_PREFIX_CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::new())));
     let cache = &caches[usize::from(png_only)];
     if let Some(cached) = cached_path_lookup(cache, dir, prefix) {
         return cached;
@@ -1373,16 +1191,15 @@ fn is_redir(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        BorrowMap, IniData, IniKey, ItgSkinRuntimeCache, NoteskinData, animation_is_beat_based,
-        button_for_col, clear_data_cache, clear_lookup_caches, default_skin_candidates,
-        default_skin_name, down_col, find_file_with_prefix, find_texture_with_prefix,
-        load_itg_skin_from_roots, load_noteskin_data_cached, load_noteskin_data_cached_from_roots,
-        normalized_game_name, normalized_skin_name, note_display_metrics, parse_ini_float,
-        resolve_skin_dir, resolve_texture_expr, skin_name_is_default,
-        song_lua_noteskin_exists_from_roots, song_lua_noteskin_metric_b_from_roots,
-        song_lua_noteskin_metric_f_from_roots, song_lua_noteskin_metric_from_roots,
-        song_lua_noteskin_names_from_roots, song_lua_noteskin_resolve_path_from_roots,
-        texture_key_for_path,
+        IniData, ItgSkinRuntimeCache, NoteskinData, animation_is_beat_based, button_for_col,
+        clear_data_cache, clear_lookup_caches, default_skin_candidates, default_skin_name,
+        down_col, find_file_with_prefix, find_texture_with_prefix, load_itg_skin_from_roots,
+        load_noteskin_data_cached, load_noteskin_data_cached_from_roots, normalized_game_name,
+        normalized_skin_name, note_display_metrics, parse_ini_float, resolve_skin_dir,
+        resolve_texture_expr, skin_name_is_default, song_lua_noteskin_exists_from_roots,
+        song_lua_noteskin_metric_b_from_roots, song_lua_noteskin_metric_f_from_roots,
+        song_lua_noteskin_metric_from_roots, song_lua_noteskin_names_from_roots,
+        song_lua_noteskin_resolve_path_from_roots, texture_key_for_path,
     };
     use crate::{NoteAnimPart, NoteColorType, Style};
     use std::fs;
@@ -1729,14 +1546,18 @@ mod tests {
             song_lua_noteskin_metric_from_roots(&roots, "dance", "lambda", "Down", "Foo"),
             Some("bar".to_string())
         );
-        assert_eq!(
-            song_lua_noteskin_metric_f_from_roots(&roots, "dance", "lambda", "Down", "Zoom"),
-            Some(1.25)
-        );
-        assert_eq!(
-            song_lua_noteskin_metric_b_from_roots(&roots, "dance", "lambda", "Down", "Enabled"),
-            Some(true)
-        );
+        crate::perf::assert_no_churn(|| {
+            assert_eq!(
+                song_lua_noteskin_metric_f_from_roots(&roots, "dance", " LAMBDA ", "Down", "Zoom"),
+                Some(1.25)
+            );
+            assert_eq!(
+                song_lua_noteskin_metric_b_from_roots(
+                    &roots, "dance", " LAMBDA ", "Down", "Enabled"
+                ),
+                Some(true)
+            );
+        });
         assert_eq!(
             song_lua_noteskin_resolve_path_from_roots(
                 &roots, "dance", "lambda", "Down", "Tap Note"
@@ -1885,13 +1706,11 @@ mod tests {
     }
 
     fn ini_section(section: &str, values: &[(&str, &str)]) -> IniData {
-        let section_values = values
-            .iter()
-            .map(|(key, value)| (IniKey::new(key), value.to_string()))
-            .collect::<BorrowMap<_, _>>();
-        IniData {
-            sections: BorrowMap::from([(IniKey::new(section), section_values)]),
+        let mut ini = IniData::default();
+        for (key, value) in values {
+            ini.set(section, key, value);
         }
+        ini
     }
 
     #[test]
@@ -1913,7 +1732,7 @@ mod tests {
 
         let parsed = note_display_metrics(&metrics);
         let tap_anim = parsed.part_animation(NoteAnimPart::Tap);
-            let tap_translate = parsed.part_texture_translate(NoteAnimPart::Tap);
+        let tap_translate = parsed.part_texture_translate(NoteAnimPart::Tap);
 
         assert!(!parsed.draw_hold_head_for_taps_on_same_row);
         assert!(parsed.flip_hold_body_when_reverse);
@@ -1941,7 +1760,7 @@ mod tests {
 
         let parsed = note_display_metrics(&metrics);
         let roll_anim = parsed.part_animation(NoteAnimPart::RollHead);
-            let roll_translate = parsed.part_texture_translate(NoteAnimPart::RollHead);
+        let roll_translate = parsed.part_texture_translate(NoteAnimPart::RollHead);
 
         assert_eq!(roll_anim.length, 1.0);
         assert_eq!(roll_translate.note_color_count, 8);
@@ -1984,6 +1803,40 @@ mod tests {
             metrics.get("NoteDisplay", "TapNoteAnimationIsVivid"),
             Some("1")
         );
+    }
+
+    #[test]
+    fn source_cache_keeps_case_insensitive_hits_after_small_catalog_limit() {
+        let _guard = LOOKUP_CACHE_TEST_LOCK.lock().unwrap();
+        clear_lookup_caches();
+        clear_data_cache();
+        let root = temp_root("many-skin-sources");
+        let mut sources = Vec::new();
+        for i in 0..super::LINEAR_SKIN_CACHE_LIMIT + 6 {
+            let skin = format!("skin-{i:02}");
+            let dir = root.join("dance").join(&skin);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("metrics.ini"),
+                format!("[Global]\nFallbackNoteSkin={skin}\nNumber={i}\n"),
+            )
+            .unwrap();
+            let data = load_noteskin_data_cached(&root, "dance", &skin).unwrap();
+            sources.push((format!(" {} ", skin.to_ascii_uppercase()), data));
+        }
+        for (i, (alias, source)) in sources.iter().enumerate() {
+            assert_eq!(
+                source.metrics.get("global", "number"),
+                Some(i.to_string().as_str())
+            );
+            crate::perf::assert_no_churn(|| {
+                let cached = load_noteskin_data_cached(&root, " DANCE ", alias).unwrap();
+                assert!(Arc::ptr_eq(source, &cached));
+            });
+        }
+        let _ = fs::remove_dir_all(root);
+        clear_lookup_caches();
+        clear_data_cache();
     }
 
     #[test]

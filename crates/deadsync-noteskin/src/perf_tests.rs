@@ -2,7 +2,6 @@ use super::*;
 use crate::perf as allocations;
 use std::hint::black_box;
 
-
 fn metrics_corpus() -> Vec<(PathBuf, String)> {
     fn collect(dir: &Path, result: &mut Vec<(PathBuf, String)>) {
         for entry in fs::read_dir(dir).unwrap() {
@@ -38,23 +37,63 @@ fn owned_fallback_merge_matches_original_precedence_and_adopts_allocations() {
     assert_eq!(current.get("GLOBAL", "fallbackNOTESKIN"), Some("default"));
     assert_eq!(current.get("a", "x"), Some("first"));
 
-    let source = IniData::parse(&corpus[0].1);
-    let value_ptr = source
-        .sections
-        .values()
-        .flat_map(|s| s.values())
-        .next()
-        .unwrap()
-        .as_ptr();
+    let source = IniData::parse("[Test]\nKey=some value");
+    let value_ptr = source.get("Test", "Key").unwrap().as_ptr();
     let mut destination = IniData::default();
     allocations::assert_no_churn(|| destination.merge_missing_owned(source));
-    assert!(
-        destination
-            .sections
-            .values()
-            .flat_map(|s| s.values())
-            .any(|value| value.as_ptr() == value_ptr)
+    assert_eq!(destination.get("test", "key").unwrap().as_ptr(), value_ptr);
+
+    fn reference(input: &str) -> HashMap<(String, String), String> {
+        let mut section = "";
+        let mut values = HashMap::new();
+        for line in input.lines().map(str::trim) {
+            if line.starts_with([';', '#']) {
+                continue;
+            }
+            if line.len() > 2 && line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim();
+            } else if let Some((key, value)) = line.split_once('=') {
+                let key = key.trim();
+                if !key.is_empty() {
+                    values.insert(
+                        (section.to_ascii_lowercase(), key.to_ascii_lowercase()),
+                        value.trim().to_owned(),
+                    );
+                }
+            }
+        }
+        values
+    }
+
+    let long_key = format!("{}雪", "aB".repeat(130));
+    let synthetic = format!(
+        "x = top\r\n []\r\n # x=no\r\n[ a ]\r\nOne=old\r\n [A]\n oNe=雪\n{long_key}=long\n\
+         [a]\nkey=still=has=equals\n =ignored\n [empty]\n[É]\nÉ=uppercase\n[é]\né=lowercase"
     );
+    let inputs =
+        std::iter::once(synthetic.as_str()).chain(corpus.iter().map(|(_, text)| text.as_str()));
+    let mut baseline = HashMap::new();
+    let mut owned = IniData::default();
+    let mut borrowed = IniData::default();
+    for input in inputs {
+        let parsed = IniData::parse(input);
+        for ((section, key), value) in reference(input) {
+            assert_eq!(parsed.get(&section, &key), Some(value.as_str()));
+            assert_eq!(
+                parsed.get(&section.to_ascii_uppercase(), &key.to_ascii_uppercase()),
+                Some(value.as_str())
+            );
+            baseline.entry((section, key)).or_insert(value);
+        }
+        borrowed.merge_missing_from(&parsed);
+        owned.merge_missing_owned(parsed);
+    }
+    for ((section, key), value) in &baseline {
+        assert_eq!(owned.get(section, key), Some(value.as_str()));
+        assert_eq!(borrowed.get(section, key), Some(value.as_str()));
+    }
+    assert_eq!(owned.get("missing section", "x"), None);
+    assert_eq!(owned.get("a", "missing key"), None);
 }
 
 macro_rules! exercise_cache {
@@ -192,7 +231,7 @@ fn runtime_cache_hashes_match_at_block_and_utf8_boundaries() {
             let query = format!(" \t{} \u{2003}", name.to_ascii_uppercase());
             let owned = itg_skin_cache_key(&style, &name);
             let borrowed = ItgSkinCacheKeyRef::new(&style, &query);
-            assert!(borrowed.equivalent(&owned));
+            assert_eq!(owned.compare(&borrowed), Ordering::Equal);
             let mut a = std::collections::hash_map::DefaultHasher::new();
             let mut b = std::collections::hash_map::DefaultHasher::new();
             owned.hash(&mut a);
