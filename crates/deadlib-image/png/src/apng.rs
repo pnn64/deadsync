@@ -1,5 +1,6 @@
 use crate::codec::{Header, be16, be32, reserve_chunk_run, write_chunk};
-use crate::{ColorType, EncodeOptions, Error, Image, Limits, Png, Samples, scanline, zlib};
+use crate::{ColorType, EncodeOptions, Error, Image, Limits, Png, Samples, scanline};
+use deadlib_compress::zlib;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -189,10 +190,10 @@ impl<'a> Decoder<'a> {
                 zlib::decompress_png_chunks(wire, frame.payload_len, expected)
             }
             .map_err(|error| {
-                if error == Error::LimitExceeded {
+                if error == deadlib_compress::Error::LimitExceeded {
                     Error::Invalid("APNG frame data length")
                 } else {
-                    error
+                    error.into()
                 }
             })?;
             if raw.len() != expected {

@@ -48,6 +48,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "deadlib-compress"
+version = "0.1.0"
+
+[[package]]
 name = "deadlib-image"
 version = "0.1.0"
 
@@ -55,6 +59,7 @@ version = "0.1.0"
 name = "deadlib-image-png"
 version = "0.1.0"
 dependencies = [
+ "deadlib-compress",
  "deadlib-image",
 ]
 

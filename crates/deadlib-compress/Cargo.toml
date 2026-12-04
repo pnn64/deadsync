@@ -1,0 +1,13 @@
+[package]
+name = "deadlib-compress"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "GPL-3.0"
+description = "Native lossless compression and checksums"
+
+[dev-dependencies]
+flate2 = "1.1.11"
+
+[lints.clippy]
+perf = { level = "warn", priority = -1 }

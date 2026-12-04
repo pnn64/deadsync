@@ -1,5 +1,6 @@
 //! Diagnostic stage timings compiled from the same native implementation.
 #![allow(dead_code, unused_imports)]
+use deadlib_compress::{checksum, zlib};
 pub use deadlib_image_png::{ColorType, Error, Image, Samples};
 use std::{hint::black_box, time::Instant};
 mod codec {
@@ -8,12 +9,8 @@ mod codec {
 fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), Error> {
     v.try_reserve(n).map_err(|_| Error::Allocation)
 }
-#[path = "../../../src/checksum.rs"]
-mod checksum;
 #[path = "../../../src/scanline.rs"]
 mod scanline;
-#[path = "../../../src/zlib.rs"]
-mod zlib;
 
 fn measure(name: &str, mut run: impl FnMut()) {
     run();
@@ -72,7 +69,7 @@ fn main() {
         black_box(deadlib_image_png::decode(black_box(&bytes)).unwrap());
     });
     measure("CRC", || {
-        black_box(checksum::crc32(&[black_box(&compressed)]));
+        black_box(checksum::crc32(black_box(&compressed)));
     });
     measure("Adler", || {
         black_box(checksum::adler32(black_box(&raw)));

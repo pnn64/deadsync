@@ -2,7 +2,6 @@
 #![deny(unsafe_code)]
 
 mod apng;
-mod checksum;
 mod codec;
 mod composite;
 mod metadata;
@@ -55,6 +54,20 @@ impl std::error::Error for Error {}
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error.to_string())
+    }
+}
+
+impl From<deadlib_compress::Error> for Error {
+    #[inline]
+    fn from(error: deadlib_compress::Error) -> Self {
+        use deadlib_compress::Error as CompressError;
+        match error {
+            CompressError::Truncated => Self::Truncated,
+            CompressError::Invalid(reason) => Self::Invalid(reason),
+            CompressError::Checksum => Self::Checksum,
+            CompressError::LimitExceeded => Self::LimitExceeded,
+            CompressError::Allocation => Self::Allocation,
+        }
     }
 }
 

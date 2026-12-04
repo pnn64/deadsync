@@ -6,11 +6,11 @@ use super::{
 use crate::{
     AncillaryChunk, AnimationPolicy, ChunkPosition, ColorType, DecodeOptions, Error, FrameControl,
     Metadata, MetadataPolicy, Png, Transparency,
-    checksum::Crc32,
     codec::{Header, SIGNATURE, be16, be32, chunk_type_valid},
     metadata::Validator,
     reserve,
 };
+use deadlib_compress::checksum::Crc32;
 
 const SMALL_IDAT_BYTES: usize = 512;
 const IDAT_BATCH_BYTES: usize = 4096;

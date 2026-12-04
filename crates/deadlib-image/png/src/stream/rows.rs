@@ -3,8 +3,8 @@ use crate::{
     Error, Image, Samples,
     codec::Header,
     reserve, scanline,
-    zlib::{InflateWindow, Inflater, StreamStatus},
 };
+use deadlib_compress::zlib::{InflateWindow, Inflater, StreamStatus};
 
 fn unpack_row(depth: u8, row: &[u8], out: &mut [u8], step: usize) {
     match depth {

@@ -1,6 +1,39 @@
 #[cfg(any(not(target_feature = "bmi2"), test))]
 use super::inflate::{Inflater, WideTables};
 use super::{Bits, Error, Output};
+use core::arch::x86_64::{
+    __m128i, _mm_abs_epi8, _mm_add_epi8, _mm_add_epi32, _mm_cmpgt_epi8, _mm_cvtsi128_si32,
+    _mm_loadu_si128, _mm_min_epu8, _mm_sad_epu8, _mm_set1_epi8, _mm_setr_epi8, _mm_setzero_si128,
+    _mm_shuffle_epi8, _mm_srli_si128, _mm_sub_epi8,
+};
+
+pub(super) fn rle_block(
+    writer: &mut super::Writer,
+    input: &[u8],
+    final_block: bool,
+    checksum: &mut super::Adler32,
+) -> bool {
+    if input.len() < 128
+        || !std::is_x86_feature_detected!("avx2")
+        || !std::is_x86_feature_detected!("bmi2")
+    {
+        return false;
+    }
+    // SAFETY: These features are present. The same checked encoder is
+    // compiled here with wider vector loads and variable shift instructions.
+    unsafe { rle_avx2(writer, input, final_block, checksum) };
+    true
+}
+
+#[target_feature(enable = "avx2,bmi2")]
+unsafe fn rle_avx2(
+    writer: &mut super::Writer,
+    input: &[u8],
+    final_block: bool,
+    checksum: &mut super::Adler32,
+) {
+    writer.rle_block_impl(input, final_block, checksum);
+}
 
 #[inline(never)]
 pub(super) fn inflate<O: Output>(
@@ -99,4 +132,41 @@ fn bmi2_window_decodes_a_literal_and_match() {
         bits.pos * 8 - usize::from(bits.count),
         usize::from(n + m + 12)
     );
+}
+#[inline]
+pub(super) fn rle_literal_cost(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 32 || !std::is_x86_feature_detected!("ssse3") {
+        return None;
+    }
+    // SAFETY: SSSE3 is available, and the kernel loads only complete arrays.
+    Some(unsafe { rle_cost_ssse3(bytes) })
+}
+
+#[target_feature(enable = "ssse3")]
+unsafe fn rle_cost_ssse3(bytes: &[u8]) -> usize {
+    let table = _mm_setr_epi8(0, 4, 5, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8);
+    let fifteen = _mm_set1_epi8(15);
+    let thirty_eight = _mm_set1_epi8(38);
+    let thirty_nine = _mm_set1_epi8(39);
+    let zero = _mm_setzero_si128();
+    let mut sum = zero;
+    let (blocks, tail) = bytes.as_chunks::<16>();
+    for block in blocks {
+        // SAFETY: The array contains 16 initialized bytes.
+        let raw = unsafe { _mm_loadu_si128(block.as_ptr().cast::<__m128i>()) };
+        let magnitude = _mm_min_epu8(_mm_abs_epi8(raw), thirty_nine);
+        let base = _mm_shuffle_epi8(table, _mm_min_epu8(magnitude, fifteen));
+        let high = _mm_add_epi8(
+            _mm_cmpgt_epi8(magnitude, fifteen),
+            _mm_cmpgt_epi8(magnitude, thirty_eight),
+        );
+        let costs = _mm_sub_epi8(base, high);
+        sum = _mm_add_epi32(sum, _mm_sad_epu8(costs, zero));
+    }
+    let vector_cost = _mm_cvtsi128_si32(_mm_add_epi32(sum, _mm_srli_si128::<8>(sum))) as usize;
+    vector_cost
+        + tail
+            .iter()
+            .map(|&byte| usize::from(super::RLE_NONZERO_BITS[usize::from(byte)]))
+            .sum::<usize>()
 }

@@ -1,4 +1,5 @@
-use crate::{ColorType, Error, Image, Samples, checksum::crc32, reserve, scanline, zlib};
+use crate::{ColorType, Error, Image, Samples, reserve, scanline};
+use deadlib_compress::{checksum::crc32, zlib};
 
 pub const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -246,7 +247,7 @@ fn chunk<'a>(input: &mut &'a [u8]) -> Result<([u8; 4], &'a [u8], bool), Error> {
     }
     let trailer = end - 4;
     let data = &input[8..trailer];
-    let checksum_valid = crc32(&[&input[4..trailer]]) == be32(&input[trailer..end]);
+    let checksum_valid = crc32(&input[4..trailer]) == be32(&input[trailer..end]);
     *input = &input[end..];
     Ok((kind, data, checksum_valid))
 }
@@ -523,7 +524,7 @@ pub(crate) fn write_chunk<const N: usize>(
     for part in parts {
         output.extend_from_slice(part);
     }
-    output.extend_from_slice(&crc32(&[&output[start..]]).to_be_bytes());
+    output.extend_from_slice(&crc32(&output[start..]).to_be_bytes());
     Ok(())
 }
 
@@ -638,7 +639,7 @@ pub fn encode(png: &Png, options: &EncodeOptions) -> Result<Vec<u8>, Error> {
     write_transparency(png, |data| write_chunk(&mut out, b"tRNS", [data]))?;
     write_ancillary(&mut out, png, ChunkPosition::BeforeData)?;
     crate::apng::write_control(&mut out, png)?;
-    let mut compressor = crate::zlib::Compressor::for_png(
+    let mut compressor = zlib::Compressor::for_png(
         options.compression,
         options.filter == Filter::Adaptive,
         png.image.bit_depth,

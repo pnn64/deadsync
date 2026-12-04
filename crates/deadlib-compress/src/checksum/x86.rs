@@ -1,5 +1,7 @@
 use std::arch::x86_64::*;
 
+const IEEE_POLYNOMIAL: u64 = 0x104c11db7;
+
 // Reflect the remainder of x^power modulo the forward IEEE polynomial.
 const fn factor(power: usize) -> i64 {
     let mut remainder = 1u64;
@@ -7,21 +9,37 @@ const fn factor(power: usize) -> i64 {
     while n < power {
         remainder <<= 1;
         if remainder & (1 << 32) != 0 {
-            remainder ^= 0x104c11db7;
+            remainder ^= IEEE_POLYNOMIAL;
         }
         n += 1;
     }
     (remainder.reverse_bits() >> 31) as i64
 }
 const K512: (i64, i64) = (factor(544), factor(480));
+const K384: (i64, i64) = (factor(416), factor(352));
+const K256: (i64, i64) = (factor(288), factor(224));
 const K128: (i64, i64) = (factor(160), factor(96));
+
+const fn quotient() -> i64 {
+    let mut dividend = 1u128 << 95;
+    let mut result = 0u64;
+    let mut shift = 64;
+    while shift != 0 {
+        shift -= 1;
+        if dividend & (1u128 << (32 + shift)) != 0 {
+            dividend ^= (IEEE_POLYNOMIAL as u128) << shift;
+            result |= 1 << shift;
+        }
+    }
+    result.reverse_bits() as i64
+}
+
+const BARRETT_QUOTIENT: i64 = quotient();
+const REFLECTED_IEEE: i64 = (IEEE_POLYNOMIAL.reverse_bits() >> 31) as i64;
 
 #[inline]
 pub(super) fn update(state: u32, bytes: &[u8]) -> Option<u32> {
-    if bytes.len() >= 128
-        && std::is_x86_feature_detected!("pclmulqdq")
-        && std::is_x86_feature_detected!("sse2")
-    {
+    if bytes.len() >= 16 && std::is_x86_feature_detected!("pclmulqdq") {
         // SAFETY: PCLMULQDQ is checked above; SSE2 is baseline on x86-64.
         // All byte reads are through checked, fixed-size arrays.
         Some(unsafe { fold(state, bytes) })
@@ -32,11 +50,17 @@ pub(super) fn update(state: u32, bytes: &[u8]) -> Option<u32> {
 
 #[target_feature(enable = "pclmulqdq,sse2")]
 unsafe fn fold(state: u32, bytes: &[u8]) -> u32 {
-    // Reflected IEEE polynomial folding factors for 512 and 128 input bits.
-    // The final 128-bit residue is reduced by the scalar implementation,
-    // avoiding a separate Barrett reduction and partial-vector loads.
-    let k512 = _mm_set_epi64x(K512.1, K512.0);
     let k128 = _mm_set_epi64x(K128.1, K128.0);
+    if bytes.len() < 64 {
+        let (first, rest) = bytes.split_first_chunk::<16>().unwrap();
+        let mut residue = _mm_xor_si128(load(first), _mm_cvtsi32_si128(state as i32));
+        let (blocks, tail) = rest.as_chunks::<16>();
+        for block in blocks {
+            residue = step(residue, load(block), k128);
+        }
+        return finish_fold(residue, tail, k128);
+    }
+    let k512 = _mm_set_epi64x(K512.1, K512.0);
     let (first, rest) = bytes.split_first_chunk::<64>().unwrap();
     let first = first.as_chunks::<16>().0;
     let mut a = _mm_xor_si128(load(&first[0]), _mm_cvtsi32_si128(state as i32));
@@ -51,17 +75,29 @@ unsafe fn fold(state: u32, bytes: &[u8]) -> u32 {
         c = step(c, load(&block[2]), k512);
         d = step(d, load(&block[3]), k512);
     }
-    a = step(a, b, k128);
-    a = step(a, c, k128);
-    a = step(a, d, k128);
+    let a = step(a, d, _mm_set_epi64x(K384.1, K384.0));
+    let b = step(b, _mm_setzero_si128(), _mm_set_epi64x(K256.1, K256.0));
+    let mut a = _mm_xor_si128(a, step(c, b, k128));
     let (blocks, tail) = rest.as_chunks::<16>();
     for block in blocks {
         a = step(a, load(block), k128);
     }
-    let mut residue = [0; 16];
-    residue[..8].copy_from_slice(&_mm_cvtsi128_si64(a).to_le_bytes());
-    residue[8..].copy_from_slice(&_mm_cvtsi128_si64(_mm_srli_si128::<8>(a)).to_le_bytes());
-    super::update_scalar(super::update_scalar(0, &residue), tail)
+    finish_fold(a, tail, k128)
+}
+
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2")]
+fn finish_fold(residue: __m128i, tail: &[u8], k128: __m128i) -> u32 {
+    // Fold to a 96-bit polynomial. Barrett reduction uses the reflected
+    // quotient floor(x^95 / G) to eliminate the high-degree terms.
+    let left = _mm_clmulepi64_si128::<0x10>(residue, k128);
+    let folded = _mm_xor_si128(left, _mm_srli_si128::<8>(residue));
+    let constants = _mm_set_epi64x(REFLECTED_IEEE, BARRETT_QUOTIENT);
+    let quotient = _mm_clmulepi64_si128::<0x00>(folded, constants);
+    let multiple = _mm_clmulepi64_si128::<0x10>(quotient, constants);
+    let remaining = _mm_xor_si128(folded, multiple);
+    let crc = _mm_cvtsi128_si32(_mm_srli_si128::<8>(remaining)) as u32;
+    super::update_tail(crc, tail)
 }
 
 #[inline]
@@ -116,6 +152,11 @@ fn polynomial_folding_matches_scalar_for_offsets_lengths_and_initial_states() {
 
 #[inline]
 pub(super) fn adler_update(state: &mut super::Adler32, input: &[u8]) -> bool {
+    if input.len() >= 256 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support is checked, and each load reads a complete group.
+        unsafe { adler_avx2(state, input) };
+        return true;
+    }
     if input.len() >= 128 && std::is_x86_feature_detected!("ssse3") {
         // SAFETY: SSSE3 support is checked, and every load uses a checked array.
         unsafe {
@@ -165,15 +206,75 @@ unsafe fn adler(state: &mut super::Adler32, input: &[u8]) {
             + u64::from(state.a) * (groups.len() * 32) as u64
             + 32 * u64::from(total(prefixes))
             + u64::from(total(weighted));
-        state.b = (b % 65521) as u32;
-        state.a += total(sums);
-        for &byte in tail {
-            state.a += u32::from(byte);
-            state.b += state.a;
-        }
-        state.a %= 65521;
-        state.b %= 65521;
+        finish_adler_block(state, state.a + total(sums), b, tail);
     }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn adler_avx2(state: &mut super::Adler32, input: &[u8]) {
+    const fn weights(top: i8) -> [i8; 32] {
+        let mut result = [0; 32];
+        let mut index = 0;
+        while index < 32 {
+            result[index] = top - index as i8;
+            index += 1;
+        }
+        result
+    }
+    // SAFETY: A 32-byte array holds every byte of a vector.
+    let high: __m256i = unsafe { core::mem::transmute(weights(64)) };
+    let low: __m256i = unsafe { core::mem::transmute(weights(32)) };
+    let ones = _mm256_set1_epi16(1);
+    let zero = _mm256_setzero_si256();
+    for block in input.chunks(16384) {
+        let (groups, tail) = block.as_chunks::<64>();
+        let mut sums = zero;
+        let mut prefixes = zero;
+        let mut weighted = zero;
+        for bytes in groups {
+            let [first, second] = bytes.as_chunks::<32>().0 else {
+                unreachable!()
+            };
+            // SAFETY: Each array contains 32 initialized bytes. No alignment
+            // is required. The largest sum of two weighted pairs is
+            // (64 + 63 + 32 + 31) * 255, so widen the pairs separately.
+            let (first, second) = unsafe {
+                (
+                    _mm256_loadu_si256(first.as_ptr().cast()),
+                    _mm256_loadu_si256(second.as_ptr().cast()),
+                )
+            };
+            prefixes = _mm256_add_epi32(prefixes, sums);
+            sums = _mm256_add_epi32(
+                sums,
+                _mm256_add_epi32(_mm256_sad_epu8(first, zero), _mm256_sad_epu8(second, zero)),
+            );
+            let a = _mm256_madd_epi16(_mm256_maddubs_epi16(first, high), ones);
+            let b = _mm256_madd_epi16(_mm256_maddubs_epi16(second, low), ones);
+            weighted = _mm256_add_epi32(weighted, _mm256_add_epi32(a, b));
+        }
+        let sum = |v| {
+            total(_mm_add_epi32(
+                _mm256_castsi256_si128(v),
+                _mm256_extracti128_si256::<1>(v),
+            ))
+        };
+        let b = u64::from(state.b)
+            + u64::from(state.a) * (groups.len() * 64) as u64
+            + 64 * u64::from(sum(prefixes))
+            + u64::from(sum(weighted));
+        finish_adler_block(state, state.a + sum(sums), b, tail);
+    }
+}
+
+#[inline]
+fn finish_adler_block(state: &mut super::Adler32, mut a: u32, mut b: u64, tail: &[u8]) {
+    for &byte in tail {
+        a += u32::from(byte);
+        b += u64::from(a);
+    }
+    state.a = a % 65521;
+    state.b = (b % 65521) as u32;
 }
 #[inline]
 #[target_feature(enable = "sse2")]
@@ -219,6 +320,12 @@ fn vector_adler_matches_byte_oracle_for_states_splits_and_modulus_boundaries() {
                         (x, y),
                         "offset={offset} len={len} a={a} b={b} constant={constant}"
                     );
+                    if std::is_x86_feature_detected!("avx2") {
+                        let mut wide = super::Adler32 { a, b };
+                        // SAFETY: AVX2 support was established above.
+                        unsafe { adler_avx2(&mut wide, input) };
+                        assert_eq!((wide.a, wide.b), (x, y), "AVX2 offset={offset} len={len}");
+                    }
                     let mut split = super::Adler32 { a, b };
                     for bytes in input.chunks(193) {
                         split.update(bytes);
