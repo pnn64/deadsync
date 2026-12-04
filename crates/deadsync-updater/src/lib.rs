@@ -8,7 +8,7 @@
 //! without re-downloading the (~14 KB) JSON payload, and it returns a typed
 //! [`FetchOutcome`] that distinguishes a fresh response from a 304.
 
-use semver::Version;
+use deadsync_version::Version;
 use serde::Deserialize;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -143,7 +143,8 @@ pub fn download_agent() -> ureq::Agent {
     DOWNLOAD_AGENT.clone()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename = "RawAsset", expecting = "struct RawAsset")]
 pub struct ReleaseAsset {
     pub name: String,
     pub browser_download_url: String,
@@ -151,6 +152,7 @@ pub struct ReleaseAsset {
     /// Optional GitHub-supplied digest (e.g. `"sha256:abcdef..."`) captured
     /// from the release API.  Surfaced in the confirm overlay so users can
     /// see what the binary will be verified against.
+    #[serde(default)]
     pub digest: Option<String>,
 }
 
@@ -276,40 +278,23 @@ struct RawRelease {
     #[serde(default)]
     prerelease: bool,
     #[serde(default)]
-    assets: Vec<RawAsset>,
-}
-
-#[derive(Deserialize)]
-struct RawAsset {
-    name: String,
-    browser_download_url: String,
-    size: u64,
-    #[serde(default)]
-    digest: Option<String>,
+    assets: Vec<ReleaseAsset>,
 }
 
 /// Convert a deserialized [`RawRelease`] into a [`ReleaseInfo`],
-/// returning `None` when the tag is not valid semver.  Shared by the
+/// returning the original tag when it is not valid semver. Shared by the
 /// single-release and list parsers so they agree on field mapping.
-fn release_info_from_raw(raw: RawRelease) -> Option<ReleaseInfo> {
-    let version = deadsync_version::parse_release_tag(&raw.tag_name)?;
-    let assets = raw
-        .assets
-        .into_iter()
-        .map(|a| ReleaseAsset {
-            name: a.name,
-            browser_download_url: a.browser_download_url,
-            size: a.size,
-            digest: a.digest,
-        })
-        .collect();
-    Some(ReleaseInfo {
+fn release_info_from_raw(raw: RawRelease) -> Result<ReleaseInfo, String> {
+    let Some(version) = deadsync_version::parse_release_tag(&raw.tag_name) else {
+        return Err(raw.tag_name);
+    };
+    Ok(ReleaseInfo {
         tag: raw.tag_name,
         version,
         html_url: raw.html_url,
         body: raw.body,
         published_at: raw.published_at,
-        assets,
+        assets: raw.assets,
     })
 }
 
@@ -322,9 +307,8 @@ fn release_info_from_raw(raw: RawRelease) -> Option<ReleaseInfo> {
 pub fn parse_release_json(bytes: &[u8]) -> Result<ReleaseInfo, UpdaterError> {
     let raw: RawRelease =
         serde_json::from_slice(bytes).map_err(|err| UpdaterError::Parse(err.to_string()))?;
-    let tag = raw.tag_name.clone();
     release_info_from_raw(raw)
-        .ok_or_else(|| UpdaterError::Parse(format!("tag '{tag}' is not valid semver")))
+        .map_err(|tag| UpdaterError::Parse(format!("tag '{tag}' is not valid semver")))
 }
 
 /// Parse a GitHub *list* releases JSON payload (a JSON array) into
@@ -337,14 +321,43 @@ pub fn parse_release_json(bytes: &[u8]) -> Result<ReleaseInfo, UpdaterError> {
 /// the feed must not break the list.  The returned order matches the
 /// server's (newest first); callers sort/filter as needed.
 pub fn parse_releases_json(bytes: &[u8]) -> Result<Vec<ReleaseInfo>, UpdaterError> {
-    let raw: Vec<RawRelease> =
-        serde_json::from_slice(bytes).map_err(|err| UpdaterError::Parse(err.to_string()))?;
-    let infos = raw
-        .into_iter()
-        .filter(|r| !r.draft && !r.prerelease)
-        .filter_map(release_info_from_raw)
-        .collect();
-    Ok(infos)
+    serde_json::from_slice::<ReleaseFeed>(bytes)
+        .map(|feed| feed.0)
+        .map_err(|err| UpdaterError::Parse(err.to_string()))
+}
+
+struct ReleaseFeed(Vec<ReleaseInfo>);
+
+impl<'de> Deserialize<'de> for ReleaseFeed {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FeedVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FeedVisitor {
+            type Value = ReleaseFeed;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a sequence")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<ReleaseFeed, A::Error> {
+                let mut infos = Vec::new();
+                while let Some(raw) = seq.next_element::<RawRelease>()? {
+                    if !raw.draft
+                        && !raw.prerelease
+                        && let Ok(info) = release_info_from_raw(raw)
+                    {
+                        infos.push(info);
+                    }
+                }
+                Ok(ReleaseFeed(infos))
+            }
+        }
+
+        deserializer.deserialize_seq(FeedVisitor)
+    }
 }
 
 /// From a list of releases, pick the rollback candidates for `target`
@@ -765,6 +778,20 @@ mod tests {
             parse_releases_json(FIXTURE),
             Err(UpdaterError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn parse_releases_preserves_invalid_asset_diagnostics() {
+        let payload = br#"[{"tag_name":"1.2.3","html_url":"https://example.com","assets":[null]}]"#;
+        let Err(UpdaterError::Parse(reason)) = parse_releases_json(payload) else {
+            panic!("expected a release parsing error");
+        };
+        assert_eq!(
+            reason,
+            "invalid type: null, expected struct RawAsset at line 1 column 68"
+        );
+        let discarded = br#"[{"tag_name":"1.2.3","html_url":"https://example.com","draft":true,"assets":[{}]}]"#;
+        assert!(matches!(parse_releases_json(discarded), Err(UpdaterError::Parse(_))));
     }
 
     #[test]

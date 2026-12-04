@@ -2044,7 +2044,6 @@ dependencies = [
  "libc",
  "log",
  "rand 0.10.4",
- "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -2058,8 +2057,8 @@ dependencies = [
 name = "deadsync-version"
 version = "0.6.177"
 dependencies = [
+ "deadlib-text",
  "log",
- "semver",
 ]
 
 [[package]]

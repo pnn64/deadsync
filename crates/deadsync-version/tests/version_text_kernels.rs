@@ -70,6 +70,7 @@ fn override_cases_use_isolated_environments() {
         (Some("01.2.3"), current_static(), 3),
         (Some("0.0.1"), "0.0.1", 0),
         (Some(" v1.2.3\r\n"), "1.2.3", 0),
+        (Some("\u{2003}v1.2.3\u{00a0}"), "1.2.3", 0),
         (
             Some("1.2.3-alpha.1+build.007"),
             "1.2.3-alpha.1+build.007",
@@ -77,6 +78,10 @@ fn override_cases_use_isolated_environments() {
         ),
     ] {
         probe(raw.map(std::ffi::OsStr::new), version, warnings);
+    }
+    for len in [127, 128, 512] {
+        let version = format!("1.2.3+{}", "z".repeat(len - "1.2.3+".len()));
+        probe(Some(std::ffi::OsStr::new(&version)), &version, 0);
     }
     #[cfg(windows)]
     {
