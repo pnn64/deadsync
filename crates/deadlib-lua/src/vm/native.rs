@@ -1238,6 +1238,16 @@ pub(super) struct NumberText {
     len: usize,
 }
 impl NumberText {
+    const DIGIT_PAIRS: [[u8; 2]; 100] = {
+        let mut pairs = [[0; 2]; 100];
+        let mut i = 0;
+        while i < pairs.len() {
+            pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+            i += 1;
+        }
+        pairs
+    };
+
     fn new() -> Self {
         Self {
             bytes: [0; 24],
@@ -1284,13 +1294,47 @@ impl NumberText {
     fn integer_digits(&mut self, magnitude: u64, negative: bool) {
         let sign = usize::from(negative);
         self.bytes[0] = b'-';
-        if magnitude < 10 {
-            self.bytes[sign] = b'0' + magnitude as u8;
-            self.len = sign + 1;
+        if magnitude < 100_000_000 {
+            self.len = sign + Self::write_small_integer(magnitude as u32, &mut self.bytes[sign..]);
             return;
         }
         self.len = sign + magnitude.ilog10() as usize + 1;
         Self::write_digits(magnitude, &mut self.bytes[sign..self.len]);
+    }
+
+    fn write_small_integer(mut magnitude: u32, target: &mut [u8]) -> usize {
+        // Emit the leading group without padding, then write any trailing
+        // four digits as two fixed-width pairs.
+        let trailing = magnitude % 10_000;
+        let split = magnitude >= 10_000;
+        if split {
+            magnitude /= 10_000;
+        }
+        let mut len = if magnitude >= 100 {
+            let leading = (magnitude / 100) as usize;
+            let digits = if leading >= 10 {
+                target[..2].copy_from_slice(&Self::DIGIT_PAIRS[leading]);
+                2
+            } else {
+                target[0] = b'0' + leading as u8;
+                1
+            };
+            target[digits..digits + 2]
+                .copy_from_slice(&Self::DIGIT_PAIRS[(magnitude % 100) as usize]);
+            digits + 2
+        } else if magnitude >= 10 {
+            target[..2].copy_from_slice(&Self::DIGIT_PAIRS[magnitude as usize]);
+            2
+        } else {
+            target[0] = b'0' + magnitude as u8;
+            1
+        };
+        if split {
+            target[len..len + 2].copy_from_slice(&Self::DIGIT_PAIRS[(trailing / 100) as usize]);
+            target[len + 2..len + 4].copy_from_slice(&Self::DIGIT_PAIRS[(trailing % 100) as usize]);
+            len += 4;
+        }
+        len
     }
 
     fn fractional(&mut self, scaled: u64, width: usize, negative: bool) {
@@ -1313,18 +1357,9 @@ impl NumberText {
 
     /// Write a zero-padded decimal integer into a slice of its final width.
     fn write_digits(mut magnitude: u64, target: &mut [u8]) {
-        const PAIRS: [[u8; 2]; 100] = {
-            let mut pairs = [[0; 2]; 100];
-            let mut i = 0;
-            while i < pairs.len() {
-                pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
-                i += 1;
-            }
-            pairs
-        };
         let (first, pairs) = target.as_rchunks_mut::<2>();
         for pair in pairs.iter_mut().rev() {
-            *pair = PAIRS[(magnitude % 100) as usize];
+            *pair = Self::DIGIT_PAIRS[(magnitude % 100) as usize];
             magnitude /= 100;
         }
         if let [digit] = first {
