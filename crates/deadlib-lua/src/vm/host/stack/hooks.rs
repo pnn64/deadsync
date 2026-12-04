@@ -246,6 +246,7 @@ impl Vm {
             results: 0,
             abort: None,
             stack_opened: false,
+            array_views: Default::default(),
         };
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&mut context)));

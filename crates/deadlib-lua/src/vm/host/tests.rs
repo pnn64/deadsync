@@ -2,6 +2,44 @@ use super::*;
 use crate::compile;
 
 #[test]
+fn host_reads_multiple_compact_array_views_in_the_same_call() {
+    let mut vm = Vm::try_new().unwrap();
+    let callback = vm
+        .new_host_function(
+            |call| {
+                let [Value::Table(left), Value::Table(right)] = *call.arguments() else {
+                    unreachable!()
+                };
+                assert!(call.vm.tables[slot_index(left.0)].array_values().is_none());
+                assert!(call.vm.tables[slot_index(right.0)].array_values().is_none());
+                let left_slice = call.raw_table_array_values(left)?;
+                for _ in 0..8 {
+                    let right_slice = call.raw_table_array_values(right)?;
+                    assert_eq!(left_slice[599], Value::Number(600.25));
+                    assert_eq!(right_slice[599], Value::Number(-600.25));
+                }
+                call.table_set(
+                    Value::Table(left),
+                    Value::Number(1.0),
+                    Value::Boolean(false),
+                )?;
+                assert_eq!(call.raw_table_array_values(left)?[0], Value::Boolean(false));
+                Ok(())
+            },
+            &[],
+        )
+        .unwrap();
+    vm.set_global(b"borrow_arrays", callback).unwrap();
+    vm.execute(
+        &compile(
+            b"local a,b={},{}; for i=1,600 do a[i]=i+0.25; b[i]=-i-0.25 end; borrow_arrays(a,b)",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
 fn raw_string_absence_survives_overwrites_and_expires_on_reinsertion() {
     fn version(call: &mut HostCall<'_>) -> Result<(), Error> {
         let [Value::Table(table)] = *call.arguments() else {
@@ -112,7 +150,10 @@ fn bound_number_fields_preserve_raw_writes_across_layouts_and_vms() {
         let before = vm.raw_fields_version(table).unwrap();
         vm.call(function, &[Value::Table(table), Value::Number(8.)])
             .unwrap();
-        assert_eq!(vm.raw_fields_version(table).unwrap(), before.wrapping_add(3));
+        assert_eq!(
+            vm.raw_fields_version(table).unwrap(),
+            before.wrapping_add(3)
+        );
         vm.unpin(root).unwrap();
         let binding = fields.lock().unwrap();
         assert_eq!(binding.binding.as_ref().unwrap().owner, vm.identity);
@@ -149,7 +190,10 @@ fn shared_number_arrays_keep_identity_and_copy_on_write() {
         let Value::Table(table) = vm.get_global(name).unwrap() else {
             panic!("expected a vector table");
         };
-        vm.tables[slot_index(table.0)].array_values().as_ptr()
+        vm.tables[slot_index(table.0)]
+            .array_values()
+            .unwrap()
+            .as_ptr()
     };
     assert_eq!(data(&mut vm, b"a"), data(&mut vm, b"b"));
     assert_eq!(data(&mut vm, b"c"), data(&mut vm, b"d"));

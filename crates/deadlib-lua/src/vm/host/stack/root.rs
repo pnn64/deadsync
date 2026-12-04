@@ -69,6 +69,7 @@ impl Vm {
                 results: count,
                 abort: None,
                 stack_opened: true,
+                array_views: Default::default(),
             };
             let mut stack = NativeStack {
                 call: &mut call,

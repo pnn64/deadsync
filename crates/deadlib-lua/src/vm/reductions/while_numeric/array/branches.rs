@@ -352,7 +352,7 @@ impl<'a> Plan<'a> {
     fn inputs<'vm>(&self, tables: &'vm Arena<Table>, constants: &'vm [Value]) -> Inputs<'vm> {
         let mut arrays = [&[][..]; MAX_CAPTURES];
         for (array, id) in arrays.iter_mut().zip(&self.tables[..self.table_count]) {
-            *array = tables[slot_index(id.0)].array_values();
+            *array = tables[slot_index(id.0)].array_values().unwrap_or(&[]);
         }
         Inputs { arrays, constants }
     }

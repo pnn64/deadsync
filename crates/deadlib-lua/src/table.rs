@@ -312,6 +312,7 @@ enum ArrayStorage {
         // Every slot equals its one-based index. Any writable view clears it.
         is_sequence: bool,
     },
+    Scalars(Buffer<Scalar>),
     // A dense native triplet needs no separate allocation for its values.
     Triplet {
         memory: Memory,
@@ -322,6 +323,47 @@ enum ArrayStorage {
         values: &'static [Value],
         sorted: bool,
     },
+}
+
+// Most IEEE numbers leave room for these three scalar tags. A number with
+// any of the reserved NaN bit patterns stays in the full Value representation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+struct Scalar(u64);
+
+impl Scalar {
+    const NIL: Self = Self(0x7ff8_0000_0000_0001);
+    const FALSE: Self = Self(0x7ff8_0000_0000_0002);
+    const TRUE: Self = Self(0x7ff8_0000_0000_0003);
+
+    fn new(value: Value) -> Option<Self> {
+        Some(match value {
+            Value::Nil => Self::NIL,
+            Value::Boolean(false) => Self::FALSE,
+            Value::Boolean(true) => Self::TRUE,
+            Value::Number(number) => {
+                let bits = Self(number.to_bits());
+                if matches!(bits, Self::NIL | Self::FALSE | Self::TRUE) {
+                    return None;
+                }
+                bits
+            }
+            _ => return None,
+        })
+    }
+
+    fn value(self) -> Value {
+        match self {
+            Self::NIL => Value::Nil,
+            Self::FALSE => Value::Boolean(false),
+            Self::TRUE => Value::Boolean(true),
+            _ => Value::Number(f64::from_bits(self.0)),
+        }
+    }
+
+    fn number(self) -> bool {
+        !matches!(self, Self::NIL | Self::FALSE | Self::TRUE)
+    }
 }
 
 // Bound the process-wide backing to 64 KiB.
@@ -338,7 +380,7 @@ static ARRAY_SEQUENCE: [Value; SEQUENCE_LIMIT] = {
 
 impl std::fmt::Debug for ArrayStorage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&**self, formatter)
+        formatter.debug_list().entries(self.iter()).finish()
     }
 }
 
@@ -359,7 +401,64 @@ impl ArrayStorage {
     fn memory(&self) -> &Memory {
         match self {
             Self::Heap { values, .. } => values.memory(),
+            Self::Scalars(values) => values.memory(),
             Self::Triplet { memory, .. } | Self::SharedScalars { memory, .. } => memory,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Scalars(values) => values.len(),
+            _ => self.wide().len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, index: usize) -> Option<Value> {
+        match self {
+            Self::Scalars(values) => values.get(index).copied().map(Scalar::value),
+            _ => self.wide().get(index).copied(),
+        }
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = Value> + '_ {
+        let (scalars, values) = match self {
+            Self::Scalars(values) => (&values[..], &[][..]),
+            _ => (&[][..], self.wide()),
+        };
+        values
+            .iter()
+            .copied()
+            .chain(scalars.iter().copied().map(Scalar::value))
+    }
+
+    fn as_values(&self) -> Option<&[Value]> {
+        match self {
+            Self::Heap { values, .. } => Some(values),
+            Self::Triplet { values, .. } => Some(values),
+            Self::SharedScalars { values, .. } => Some(values),
+            Self::Scalars(_) => None,
+        }
+    }
+
+    fn wide(&self) -> &[Value] {
+        self.as_values().expect("full table array")
+    }
+
+    fn wide_mut(&mut self) -> &mut [Value] {
+        match self {
+            Self::Heap {
+                values,
+                is_sequence,
+            } => {
+                *is_sequence = false;
+                values
+            }
+            Self::Triplet { values, .. } => values,
+            _ => unreachable!("array must be made writable first"),
         }
     }
 
@@ -378,56 +477,59 @@ impl ArrayStorage {
     fn allocated_capacity(&self) -> usize {
         match self {
             Self::Heap { values, .. } => values.capacity(),
+            Self::Scalars(values) => values.capacity(),
             Self::Triplet { .. } | Self::SharedScalars { .. } => 0,
         }
     }
 
+    fn heap_bytes(&self) -> usize {
+        let slot_bytes = if matches!(self, Self::Scalars(_)) {
+            size_of::<Scalar>()
+        } else {
+            size_of::<Value>()
+        };
+        self.allocated_capacity() * slot_bytes
+    }
+
     fn try_make_writable(&mut self, capacity: usize) -> Result<(), Error> {
-        if matches!(self, Self::SharedScalars { .. }) {
-            return self.copy_shared_scalars(capacity);
+        if matches!(self, Self::SharedScalars { .. } | Self::Scalars(_)) {
+            return self.expand(capacity);
         }
         Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn copy_shared_scalars(&mut self, capacity: usize) -> Result<(), Error> {
-        let Self::SharedScalars { memory, values, .. } = self else {
-            unreachable!("only shared arrays require a copy");
-        };
-        let mut copy = Buffer::new_in(memory.clone());
-        copy.try_reserve_exact(values.len().max(capacity))?;
-        copy.extend_from_slice(values);
+    fn expand(&mut self, capacity: usize) -> Result<(), Error> {
+        let mut copy = Buffer::new_in(self.memory().clone());
+        copy.try_reserve_exact(self.len().max(capacity))?;
+        if let Self::Scalars(values) = self {
+            copy.extend_with(values.len(), |index| values[index].value());
+        } else {
+            copy.extend_from_slice(self.wide());
+        }
         *self = Self::heap(copy);
         Ok(())
     }
-}
 
-impl std::ops::Deref for ArrayStorage {
-    type Target = [Value];
-
-    fn deref(&self) -> &[Value] {
-        match self {
-            Self::Heap { values, .. } => values,
-            Self::Triplet { values, .. } => values,
-            Self::SharedScalars { values, .. } => values,
+    #[cold]
+    #[inline(never)]
+    fn try_compact_append(&mut self, value: Value) -> Result<bool, Error> {
+        let values = self.wide();
+        let Some(last) = Scalar::new(value) else {
+            return Ok(false);
+        };
+        if !values.iter().all(|&value| Scalar::new(value).is_some()) {
+            return Ok(false);
         }
-    }
-}
-
-impl std::ops::DerefMut for ArrayStorage {
-    fn deref_mut(&mut self) -> &mut [Value] {
-        match self {
-            Self::Heap {
-                values,
-                is_sequence,
-            } => {
-                *is_sequence = false;
-                values
-            }
-            Self::Triplet { values, .. } => values,
-            Self::SharedScalars { .. } => unreachable!("array must be made writable first"),
-        }
+        let mut compact = Buffer::new_in(self.memory().clone());
+        compact.try_reserve_exact(values.len().saturating_mul(2))?;
+        compact.extend_with(values.len(), |i| {
+            Scalar::new(values[i]).expect("validated scalar")
+        });
+        compact.push(last);
+        *self = Self::Scalars(compact);
+        Ok(true)
     }
 }
 
@@ -719,7 +821,10 @@ impl Table {
 
         debug_assert!(self.metatable().is_none() && self.host_state().is_none());
         let memory = self.array.memory();
-        let array = ArrayStorage::heap(copy(&self.array, memory)?);
+        let array = match &self.array {
+            ArrayStorage::Scalars(values) => ArrayStorage::Scalars(copy(values, memory)?),
+            _ => ArrayStorage::heap(copy(self.array.wide(), memory)?),
+        };
         let hash = if let Some(part) = &self.hash {
             debug_assert!(part.unpublished_rows.is_none());
             let mut copy_slots = HashSlots::new_in(memory.clone());
@@ -957,7 +1062,7 @@ impl Table {
         }
     }
     pub fn heap_bytes(&self) -> usize {
-        self.array.allocated_capacity() * size_of::<Value>()
+        self.array.heap_bytes()
             + self.hash.as_ref().map_or(0, |part| {
                 part.heap_bytes()
                     + part.entries.allocated_capacity() * size_of::<Entry>()
@@ -979,10 +1084,10 @@ impl Table {
 
     pub(crate) fn capture_parser_layout(&self, limit: usize) -> Option<ParserTableLayout> {
         let part = self.hash_part();
-        let bytes =
-            size_of_val(&*self.array) + size_of_val(&*part.entries) + size_of_val(&*part.slots);
+        let array = self.array.as_values()?;
+        let bytes = size_of_val(array) + size_of_val(&*part.entries) + size_of_val(&*part.slots);
         if bytes > limit
-            || !self.array.iter().copied().all(array_scalar)
+            || !array.iter().copied().all(array_scalar)
             || !part.entries.iter().all(|entry| {
                 matches!(
                     entry.key(),
@@ -993,7 +1098,7 @@ impl Table {
             return None;
         }
         Some(ParserTableLayout {
-            array: self.array.try_boxed().ok()?,
+            array: array.try_boxed().ok()?,
             entries: part.entries.try_boxed().ok()?,
             slots: part.slots.try_boxed().ok()?,
             last_free: part.last_free,
@@ -1041,8 +1146,8 @@ impl Table {
         self.array
             .iter()
             .enumerate()
-            .filter(|(_, v)| **v != Value::Nil)
-            .map(|(i, v)| (Value::Number((i + 1) as f64), *v))
+            .filter(|(_, v)| *v != Value::Nil)
+            .map(|(i, v)| (Value::Number((i + 1) as f64), v))
             .chain(
                 self.hash_part()
                     .entries
@@ -1057,7 +1162,7 @@ impl Table {
             && self.host_state == 0
             && hash.native_dead_keys == 0
             && self.array.len() + hash.entries.len() <= budget)
-            .then(|| (&self.array[..], &hash.entries[..]))
+            .then(|| (self.array.as_values().unwrap_or(&[]), &hash.entries[..]))
     }
 
     /// Return array values and live hash pairs with their offsets within the slice.
@@ -1088,7 +1193,9 @@ impl Table {
                 (hash_end < self.hash_part().entries.len()).then_some((hash_end << 1) | 1)
             };
             (
-                &self.array[start..end],
+                self.array
+                    .as_values()
+                    .map_or(&[][..], |array| &array[start..end]),
                 &self.hash_part().entries[..hash_end],
                 next,
             )
@@ -1097,7 +1204,7 @@ impl Table {
                 .saturating_add(budget)
                 .min(self.hash_part().entries.len());
             (
-                &self.array[..0],
+                &[][..],
                 &self.hash_part().entries[start..end],
                 (end < self.hash_part().entries.len()).then_some((end << 1) | 1),
             )
@@ -1183,17 +1290,26 @@ impl Table {
     pub(crate) fn is_scalar_array_only(&self) -> bool {
         self.hash_part().entries.is_empty()
             && (matches!(self.array, ArrayStorage::SharedScalars { .. })
-                || (self.array.len() <= 4 && self.array.iter().copied().all(array_scalar)))
+                || (self.array.len() <= 4 && self.array.iter().all(array_scalar)))
     }
 
-    pub(crate) fn array_values(&self) -> &[Value] {
-        &self.array
+    pub(crate) fn array_values(&self) -> Option<&[Value]> {
+        self.array.as_values()
+    }
+
+    pub(crate) fn copy_array_values(&self) -> Result<Buffer<Value>, Error> {
+        let mut values = Buffer::new_in(self.array.memory().clone());
+        values.try_reserve_exact(self.array.len())?;
+        values.extend_with(self.array.len(), |index| {
+            self.array.get(index).expect("live array slot")
+        });
+        Ok(values)
     }
 
     // Callers only use this with fresh or unread scalar arrays.
     pub(crate) fn initialize_number_array(&mut self, values: &[f64]) {
         debug_assert_eq!(self.array.len(), values.len());
-        for (slot, &number) in self.array.iter_mut().zip(values) {
+        for (slot, &number) in self.array.wide_mut().iter_mut().zip(values) {
             *slot = Value::Number(number);
         }
     }
@@ -1220,26 +1336,80 @@ impl Table {
     }
     // Equal finite numbers have identical bits after excluding negative zero,
     // so an unstable numeric sort cannot expose a changed tie permutation.
-    pub(crate) fn scalar_sort_values(&mut self, len: usize, numbers: bool) -> Option<&mut [Value]> {
+    pub(crate) fn can_sort_scalars(&self, len: usize, numbers: bool) -> bool {
         if self.metatable().is_some() || matches!(self.array, ArrayStorage::SharedScalars { .. }) {
-            return None;
+            return false;
         }
-        let values = self.array.get(..len)?;
-        if !values.iter().all(|value| match value {
-            Value::Number(_) => true,
-            Value::Boolean(_) | Value::Nil => !numbers,
-            _ => false,
-        }) {
-            return None;
+        if let ArrayStorage::Scalars(values) = &self.array {
+            return values
+                .get(..len)
+                .is_some_and(|values| !numbers || values.iter().all(|value| value.number()));
         }
+        self.array.wide().get(..len).is_some_and(|values| {
+            values.iter().all(|value| match value {
+                Value::Number(_) => true,
+                Value::Boolean(_) | Value::Nil => !numbers,
+                _ => false,
+            })
+        })
+    }
+
+    pub(crate) fn sort_scalars(
+        &mut self,
+        len: usize,
+        after: Value,
+        before: Value,
+        identical_is_noop: bool,
+        less: impl FnMut(Value, Value) -> bool,
+    ) -> Result<(), sort::Failure> {
         self.touch_array();
-        Some(&mut self.array[..len])
+        if let ArrayStorage::Scalars(values) = &mut self.array {
+            let values = &mut values[..len];
+            if identical_is_noop
+                && values
+                    .split_first()
+                    .is_none_or(|(first, rest)| rest.iter().all(|value| value == first))
+            {
+                return Ok(());
+            }
+            return sort::scalar_with(values, after, before, Scalar::value, less);
+        }
+        let values = &mut self.array.wide_mut()[..len];
+        if identical_is_noop
+            && values.split_first().is_none_or(|(first, rest)| {
+                rest.iter().all(|value| match (*first, *value) {
+                    (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
+                    (a, b) => a == b,
+                })
+            })
+        {
+            return Ok(());
+        }
+        sort::scalar(values, after, before, less)
     }
     pub(crate) fn sort_finite_numbers(&mut self, len: usize) -> bool {
         if let ArrayStorage::SharedScalars { values, sorted, .. } = &self.array {
             return *sorted && len <= values.len();
         }
-        let Some(values) = self.array.get(..len) else {
+        if let ArrayStorage::Scalars(values) = &self.array {
+            let Some(values) = values.get(..len) else {
+                return false;
+            };
+            if !values
+                .iter()
+                .all(|value| f64::from_bits(value.0).is_finite() && value.0 != (-0.0_f64).to_bits())
+            {
+                return false;
+            }
+            self.touch_array();
+            let ArrayStorage::Scalars(values) = &mut self.array else {
+                unreachable!("validated compact array");
+            };
+            values[..len]
+                .sort_unstable_by(|a, b| f64::from_bits(a.0).total_cmp(&f64::from_bits(b.0)));
+            return true;
+        }
+        let Some(values) = self.array.wide().get(..len) else {
             return false;
         };
         if !values.iter().all(|value| {
@@ -1249,7 +1419,7 @@ impl Table {
             return false;
         }
         self.touch_array();
-        self.array[..len].sort_unstable_by(|left, right| {
+        self.array.wide_mut()[..len].sort_unstable_by(|left, right| {
             let (Value::Number(a), Value::Number(b)) = (*left, *right) else {
                 unreachable!("validated numeric array")
             };
@@ -1261,7 +1431,7 @@ impl Table {
         if let Some(i) = array_index(key)
             && let Some(value) = self.array.get(i)
         {
-            return *value;
+            return value;
         }
         let Some(key) = Key::from_value(key) else {
             return Value::Nil;
@@ -1275,24 +1445,28 @@ impl Table {
         if offset < u64::from(u32::MAX)
             && let Some(value) = self.array.get(offset as usize)
         {
-            return *value;
+            return value;
         }
         self.get_key(Key::Number((index as f64).to_bits()))
     }
     /// Return the inclusive range of one-based indices when it fits in the array.
     pub(crate) fn array_slice(&self, first: i64, last: i64) -> Option<&[Value]> {
-        self.array.get(array_range(first, last)?)
+        self.array.as_values()?.get(array_range(first, last)?)
     }
 
     pub(crate) fn clear_array_slots(&mut self, start: usize, mut mask: u64) {
         self.touch_array();
+        if mask == 0 {
+            return;
+        }
+        let array = self.array.wide_mut();
         if mask == u64::MAX {
-            self.array[start..start + 64].fill(Value::Nil);
+            array[start..start + 64].fill(Value::Nil);
             return;
         }
         while mask != 0 {
             let index = start + mask.trailing_zeros() as usize;
-            self.array[index] = Value::Nil;
+            array[index] = Value::Nil;
             mask &= mask - 1;
         }
     }
@@ -1304,10 +1478,13 @@ impl Table {
         last: i64,
         insert: Option<Value>,
     ) -> Option<Value> {
-        if matches!(self.array, ArrayStorage::SharedScalars { .. }) {
+        if matches!(
+            self.array,
+            ArrayStorage::SharedScalars { .. } | ArrayStorage::Scalars(_)
+        ) {
             return None;
         }
-        let array = self.array.get_mut(array_range(first, last)?)?;
+        let array = self.array.wide_mut().get_mut(array_range(first, last)?)?;
         let previous = *array.first()?;
         if insert.is_some_and(|value| !array_scalar(value))
             || !array.iter().copied().all(array_scalar)
@@ -1427,7 +1604,14 @@ impl Table {
             && !self.hash_part().may_have_array_keys
             && value != Value::Nil
         {
-            self.array.heap_mut().push(value);
+            if let ArrayStorage::Scalars(values) = &mut self.array {
+                let Some(value) = Scalar::new(value) else {
+                    return false;
+                };
+                values.push(value);
+            } else {
+                self.array.heap_mut().push(value);
+            }
             self.touch_array();
             true
         } else {
@@ -1539,6 +1723,20 @@ impl Table {
         {
             return None;
         }
+        if step == 1
+            && let ArrayStorage::Scalars(values) = &mut self.array
+            && let Some(scalar) = repeated.and_then(Scalar::new)
+            && let Some(start) = index.checked_sub(1).and_then(|i| usize::try_from(i).ok())
+            && let Ok(count) = usize::try_from(count)
+            && let Some(end) = start.checked_add(count)
+            && let Some(slots) = values.get_mut(start..end)
+        {
+            slots.fill(scalar);
+            if count != 0 {
+                self.touch_array();
+            }
+            return Some(count as u64);
+        }
         for written in 0..count {
             let number = index as f64;
             let value = repeated.unwrap_or(Value::Number(number));
@@ -1562,7 +1760,10 @@ impl Table {
     }
 
     pub(crate) fn can_replace_array_value(&self, index: usize) -> bool {
-        !matches!(self.array, ArrayStorage::SharedScalars { .. }) && index < self.array.len()
+        !matches!(
+            self.array,
+            ArrayStorage::SharedScalars { .. } | ArrayStorage::Scalars(_)
+        ) && index < self.array.len()
     }
 
     #[inline]
@@ -1574,7 +1775,15 @@ impl Table {
                     if old.to_bits() == new.to_bits()
             );
         }
-        let Some(slot) = self.array.get_mut(index) else {
+        if let ArrayStorage::Scalars(values) = &mut self.array {
+            let (Some(slot), Some(value)) = (values.get_mut(index), Scalar::new(value)) else {
+                return false;
+            };
+            *slot = value;
+            self.touch_array_at(index);
+            return true;
+        }
+        let Some(slot) = self.array.wide_mut().get_mut(index) else {
             return false;
         };
         *slot = value;
@@ -1611,7 +1820,10 @@ impl Table {
         growth_bytes: usize,
     ) -> Option<(usize, usize)> {
         if self.metatable != 0
-            || matches!(self.array, ArrayStorage::SharedScalars { .. })
+            || matches!(
+                self.array,
+                ArrayStorage::SharedScalars { .. } | ArrayStorage::Scalars(_)
+            )
             || start > self.array.len()
         {
             return None;
@@ -1634,7 +1846,7 @@ impl Table {
             // The ordinary rehash would keep every key in the array.
             if self.hash.is_some()
                 || !matches!(self.array, ArrayStorage::Heap { .. })
-                || self.array[..start].contains(&Value::Nil)
+                || self.array.wide()[..start].contains(&Value::Nil)
             {
                 return None;
             }
@@ -1665,7 +1877,7 @@ impl Table {
         capacity: usize,
         value_at: impl Fn(usize) -> Value,
     ) -> Result<(), Error> {
-        if let Some(slots) = self.array.get_mut(start..end) {
+        if let Some(slots) = self.array.wide_mut().get_mut(start..end) {
             for (offset, slot) in slots.iter_mut().enumerate() {
                 *slot = value_at(start + offset);
             }
@@ -1951,16 +2163,41 @@ impl Table {
         }
         let array = array_index(key);
         if let Some(i) = array {
+            let migrate = i == self.array.len() && self.hash_part().may_have_array_keys;
+            if let ArrayStorage::Scalars(values) = &mut self.array
+                && let Some(scalar) = Scalar::new(value)
+            {
+                if let Some(slot) = values.get_mut(i) {
+                    *slot = scalar;
+                    self.touch_array_at(i);
+                    return Ok(());
+                }
+                if i == values.len() && value != Value::Nil && !migrate {
+                    values.try_push(scalar)?;
+                    self.touch_array();
+                    return Ok(());
+                }
+            }
             if i < self.array.len() || (i == self.array.len() && value != Value::Nil) {
                 self.array.try_make_writable(i + 1)?;
             }
             if i < self.array.len() {
-                self.array[i] = value;
+                self.array.wide_mut()[i] = value;
                 self.touch_array_at(i);
                 return Ok(());
             }
             if i == self.array.len() && value != Value::Nil {
-                if !self.hash_part().may_have_array_keys {
+                if !migrate {
+                    // Skip small arrays, where full slots cost little and keep
+                    // later writes to mixed arrays from allocating twice.
+                    if i >= 256
+                        && i == self.array.allocated_capacity()
+                        && self.array.memory().uses_global_allocator()
+                        && self.array.try_compact_append(value)?
+                    {
+                        self.touch_array();
+                        return Ok(());
+                    }
                     let values = self.array.heap_mut();
                     // Leave tiny tables at their existing allocation size.
                     // A fifth consecutive slot justifies skipping the next
@@ -2078,17 +2315,20 @@ impl Table {
     }
     #[inline]
     pub(crate) fn set_grown_list(&mut self, index: usize, value: Value) {
-        self.array[index] = value;
+        self.array.wide_mut()[index] = value;
         self.touch_array();
     }
     // All values must be scalar. Otherwise the caller applies write barriers
     // in SETLIST order. A same-size copy leaves the array's shape intact.
     #[inline]
     pub(crate) fn set_scalar_list_in_place(&mut self, start: usize, values: &[Value]) -> bool {
-        if matches!(self.array, ArrayStorage::SharedScalars { .. }) {
+        if matches!(
+            self.array,
+            ArrayStorage::SharedScalars { .. } | ArrayStorage::Scalars(_)
+        ) {
             return false;
         }
-        let Some(slots) = self.array.get_mut(start..start + values.len()) else {
+        let Some(slots) = self.array.wide_mut().get_mut(start..start + values.len()) else {
             return false;
         };
         if !values.iter().copied().all(array_scalar) {
@@ -2121,7 +2361,7 @@ impl Table {
         if !self.hash_part().entries.is_empty() {
             for index in first..end {
                 if let Some(value) = self.take_hash(Key::Number(((index + 1) as f64).to_bits())) {
-                    self.array[index] = value;
+                    self.array.wide_mut()[index] = value;
                 }
             }
         }
@@ -2129,11 +2369,11 @@ impl Table {
     }
     pub fn len(&self) -> usize {
         let mut hi = self.array.len();
-        if hi > 0 && self.array[hi - 1] == Value::Nil {
+        if hi > 0 && self.array.get(hi - 1) == Some(Value::Nil) {
             let mut lo = 0;
             while hi - lo > 1 {
                 let mid = (hi + lo) / 2;
-                if self.array[mid - 1] == Value::Nil {
+                if self.array.get(mid - 1) == Some(Value::Nil) {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -2167,7 +2407,12 @@ impl Table {
         hi
     }
     pub(crate) fn max_numeric_key(&self) -> f64 {
-        let mut maximum = if let Some((Value::Nil, rest)) = self.array.split_last() {
+        let mut maximum = if let ArrayStorage::Scalars(values) = &self.array {
+            values
+                .iter()
+                .rposition(|value| *value != Scalar::NIL)
+                .map_or(0.0, |index| (index + 1) as f64)
+        } else if let Some((Value::Nil, rest)) = self.array.wide().split_last() {
             let live = |value: &Value| !matches!(value, Value::Nil);
             if rest.len() >= 63 && !rest[rest.len() - 7..].iter().any(live) {
                 Self::last_array_key(&rest[..rest.len() - 7]) as f64
@@ -2272,7 +2517,18 @@ impl Table {
             };
             (self.array.len(), index + 1)
         };
-        if let Some((&value, rest)) = self.array[array..].split_first() {
+        if let ArrayStorage::Scalars(values) = &self.array {
+            if let Some(offset) = values[array..]
+                .iter()
+                .position(|value| *value != Scalar::NIL)
+            {
+                let index = array + offset;
+                return Ok(Some((
+                    Value::Number((index + 1) as f64),
+                    values[index].value(),
+                )));
+            }
+        } else if let Some((&value, rest)) = self.array.wide()[array..].split_first() {
             if !matches!(value, Value::Nil) {
                 return Ok(Some((Value::Number((array + 1) as f64), value)));
             }
@@ -2312,6 +2568,40 @@ mod allocation_tests {
     use crate::allocation_probe::probe;
     fn hash_key(n: i32) -> Value {
         Value::Number(-f64::from(n))
+    }
+
+    #[test]
+    fn scalar_array_preserves_signed_zero_and_widens_for_reserved_nan_bits() {
+        let mut table = Table::default();
+        for i in 1..=600 {
+            table
+                .set(Value::Number(f64::from(i)), Value::Number(-0.0))
+                .unwrap();
+        }
+        assert!(table.array_values().is_none());
+        table.set(Value::Number(3.0), Value::Nil).unwrap();
+        table
+            .set(Value::Number(4.0), Value::Boolean(false))
+            .unwrap();
+        assert_eq!(
+            table.next(Value::Number(2.0)).unwrap(),
+            Some((Value::Number(4.0), Value::Boolean(false)))
+        );
+        assert!(
+            matches!(table.get_integer(1), Value::Number(value) if value.to_bits() == (-0.0_f64).to_bits())
+        );
+        for scalar in [Scalar::NIL, Scalar::FALSE, Scalar::TRUE] {
+            let mut array = table.copy_literal().unwrap();
+            array
+                .set(Value::Number(5.0), Value::Number(f64::from_bits(scalar.0)))
+                .unwrap();
+            assert!(array.array_values().is_some());
+            assert!(
+                matches!(array.get_integer(5), Value::Number(value) if value.to_bits() == scalar.0)
+            );
+            assert_eq!(array.get_integer(3), Value::Nil);
+            assert_eq!(array.get_integer(4), Value::Boolean(false));
+        }
     }
 
     #[test]

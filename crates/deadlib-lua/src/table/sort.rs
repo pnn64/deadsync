@@ -14,6 +14,16 @@ pub(crate) fn scalar(
     values: &mut [Value],
     after: Value,
     before: Value,
+    less: impl FnMut(Value, Value) -> bool,
+) -> Result<(), Failure> {
+    scalar_with(values, after, before, |value| value, less)
+}
+
+pub(super) fn scalar_with<T: Copy>(
+    values: &mut [T],
+    after: Value,
+    before: Value,
+    decode: impl Fn(T) -> Value,
     mut less: impl FnMut(Value, Value) -> bool,
 ) -> Result<(), Failure> {
     let mut ranges = [(0, 0); 32];
@@ -25,29 +35,29 @@ pub(crate) fn scalar(
         if low >= high {
             continue;
         }
-        if less(values[high - 1], values[low - 1]) {
+        if less(decode(values[high - 1]), decode(values[low - 1])) {
             values.swap(low - 1, high - 1);
         }
         if high - low == 1 {
             continue;
         }
         let mid = (low + high) / 2;
-        if less(values[mid - 1], values[low - 1]) {
+        if less(decode(values[mid - 1]), decode(values[low - 1])) {
             values.swap(mid - 1, low - 1);
-        } else if less(values[high - 1], values[mid - 1]) {
+        } else if less(decode(values[high - 1]), decode(values[mid - 1])) {
             values.swap(mid - 1, high - 1);
         }
         if high - low == 2 {
             continue;
         }
         values.swap(mid - 1, high - 2);
-        let pivot = values[high - 2];
+        let pivot = decode(values[high - 2]);
         let mut i = low;
         let mut j = high - 1;
         loop {
             loop {
                 i += 1;
-                if !less(values.get(i - 1).copied().unwrap_or(after), pivot) {
+                if !less(values.get(i - 1).copied().map_or(after, &decode), pivot) {
                     break;
                 }
                 if i > high {
@@ -56,7 +66,11 @@ pub(crate) fn scalar(
             }
             loop {
                 j -= 1;
-                let value = if j == 0 { before } else { values[j - 1] };
+                let value = if j == 0 {
+                    before
+                } else {
+                    decode(values[j - 1])
+                };
                 if !less(pivot, value) {
                     break;
                 }

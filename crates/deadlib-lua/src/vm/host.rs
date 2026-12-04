@@ -74,8 +74,7 @@ pub type IndexResolver = fn(&IndexView<'_>, TableId, Value) -> Option<Value>;
 /// ordinary binding would perform exactly that write with no other effects.
 /// Returning `None` runs the ordinary binding with its Lua table argument.
 /// The fast call is only used when the caller discards all results.
-pub type TripletResolver =
-    fn(&IndexView<'_>, Value, [f64; 3]) -> Option<(TableId, u32, [f64; 3])>;
+pub type TripletResolver = fn(&IndexView<'_>, Value, [f64; 3]) -> Option<(TableId, u32, [f64; 3])>;
 
 /// Resolve a triplet write through a raw field on an owning table.
 /// Visits the same binding as [TripletResolver], but leaves the VM to
@@ -231,6 +230,8 @@ pub struct HostCall<'vm> {
     results: usize,
     abort: Option<Error>,
     stack_opened: bool,
+    // Expanded scalar slices are visible only for this callback.
+    array_views: std::sync::Mutex<Buffer<Buffer<Value>>>,
 }
 
 impl Vm {
@@ -587,6 +588,7 @@ impl Vm {
             results: 0,
             abort: None,
             stack_opened: false,
+            array_views: Default::default(),
         };
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&mut context)));
@@ -1430,13 +1432,13 @@ impl HostCall<'_> {
         let array = table.array_values();
         Some(move |index: usize| {
             let value = array
-                .get(index.wrapping_sub(1))
+                .and_then(|values| values.get(index.wrapping_sub(1)))
                 .copied()
                 .unwrap_or_else(|| table.get_integer(index as i64));
             match value {
                 Value::Nil => [0.; 3],
                 Value::Table(row) => {
-                    let [Value::Number(x), Value::Number(y), Value::Number(z)] =
+                    let Some([Value::Number(x), Value::Number(y), Value::Number(z)]) =
                         self.vm.tables[slot_index(row.0)].array_values()
                     else {
                         unreachable!("private numeric triplet");
@@ -1468,10 +1470,13 @@ impl HostCall<'_> {
     // set_number_rows is the only constructor. No other Lua reference to an
     // inner table can exist before the sole reference to the root is read.
     fn number_row_axes(&self, root: TableId, row: usize) -> [TableId; 3] {
-        let Value::Table(row) = self.vm.tables[slot_index(root.0)].array_values()[row] else {
+        let Some(&Value::Table(row)) = self.vm.tables[slot_index(root.0)]
+            .array_values()
+            .and_then(|values| values.get(row))
+        else {
             unreachable!("fresh number row");
         };
-        let [Value::Table(x), Value::Table(y), Value::Table(z)] =
+        let Some([Value::Table(x), Value::Table(y), Value::Table(z)]) =
             self.vm.tables[slot_index(row.0)].array_values()
         else {
             unreachable!("three fresh axis tables");
@@ -1492,11 +1497,18 @@ impl HostCall<'_> {
         let Some(root) = self.writable_number_rows(owner, key, NumberRows::Nested) else {
             return false;
         };
-        if self.vm.tables[slot_index(root.0)].array_values().len() != rows.len() {
+        if self.vm.tables[slot_index(root.0)]
+            .array_values()
+            .is_none_or(|values| values.len() != rows.len())
+        {
             return false;
         }
         for (index, row) in rows.iter().enumerate() {
-            for (axis, numbers) in self.number_row_axes(root, index).into_iter().zip(encode(row)) {
+            for (axis, numbers) in self
+                .number_row_axes(root, index)
+                .into_iter()
+                .zip(encode(row))
+            {
                 self.vm.tables[slot_index(axis.0)].initialize_number_array(&numbers);
             }
         }
@@ -1515,13 +1527,15 @@ impl HostCall<'_> {
         let Some(root) = self.unpublished_number_rows(owner, key, NumberRows::Nested) else {
             return false;
         };
-        let length = self.vm.tables[slot_index(root.0)].array_values().len();
+        let length = self.vm.tables[slot_index(root.0)]
+            .array_values()
+            .map_or(0, <[Value]>::len);
         if length == 0 || length < count {
             return false;
         }
         for index in 0..count {
             let numbers = self.number_row_axes(root, index).map(|axis| {
-                let [Value::Number(x), Value::Number(y), Value::Number(z)] =
+                let Some([Value::Number(x), Value::Number(y), Value::Number(z)]) =
                     self.vm.tables[slot_index(axis.0)].array_values()
                 else {
                     unreachable!("fresh numeric triplet");
@@ -1706,14 +1720,35 @@ impl HostCall<'_> {
         Ok(self.vm.tables[slot_index(table.0)].get(key))
     }
 
-    /// Borrow the table's array storage. Integer keys past the returned
+    /// Borrow the table's array values. Integer keys past the returned
     /// slice may still be present in the keyed part of the table.
     ///
     /// # Errors
-    /// Returns an error when the table handle is invalid or collected.
+    /// Returns an error when the table handle is invalid or collected, or
+    /// when a compact array cannot be expanded for this call.
     pub fn raw_table_array_values(&self, table: TableId) -> Result<&[Value], Error> {
         self.vm.validate_value(Value::Table(table))?;
-        Ok(self.vm.tables[slot_index(table.0)].array_values())
+        let table = &self.vm.tables[slot_index(table.0)];
+        if let Some(values) = table.array_values() {
+            return Ok(values);
+        }
+        let values = table
+            .copy_array_values()
+            .map_err(|_| self.vm.memory_failure())?;
+        self.keep_array_view(values)
+    }
+
+    #[allow(unsafe_code)]
+    fn keep_array_view(&self, values: Buffer<Value>) -> Result<&[Value], Error> {
+        let slice = std::ptr::slice_from_raw_parts(values.as_ptr(), values.len());
+        self.array_views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_push(values)
+            .map_err(|_| self.vm.memory_failure())?;
+        // SAFETY: this call owns the immutable buffer until it is dropped.
+        // Appending more views can move owners but leaves their data in place.
+        Ok(unsafe { &*slice })
     }
 
     /// Read the first N one-based integer keys without invoking metamethods.
@@ -1727,7 +1762,7 @@ impl HostCall<'_> {
     ) -> Result<[Value; N], Error> {
         self.vm.validate_value(Value::Table(table))?;
         let table = &self.vm.tables[slot_index(table.0)];
-        if let Some(values) = table.array_values().first_chunk::<N>() {
+        if let Some(values) = table.array_values().and_then(<[Value]>::first_chunk::<N>) {
             return Ok(*values);
         }
         Ok(std::array::from_fn(|index| {
@@ -1866,11 +1901,8 @@ impl HostCall<'_> {
             };
             binding.keys[index] = key;
             let value = Value::Number(numbers[index]);
-            if !self.vm.tables[slot].set_string_scalar_cached(
-                key,
-                value,
-                &mut binding.hints[index],
-            ) {
+            if !self.vm.tables[slot].set_string_scalar_cached(key, value, &mut binding.hints[index])
+            {
                 self.vm.raw_set(table, Value::String(key), value)?;
             }
         }
