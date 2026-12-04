@@ -11,6 +11,7 @@ conformance = []
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-math = { path = "../deadlib-math" }
+deadlib-text = { path = "../deadlib-text" }
 log = "0.4.35"
 memchr = "2.8.3"
 smallvec = "1.16.5"

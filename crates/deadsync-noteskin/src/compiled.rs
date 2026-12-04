@@ -156,20 +156,13 @@ impl CompiledLoader {
 }
 
 #[inline(always)]
-fn ascii_case_insensitive_cmp(left: &str, right: &str) -> CmpOrdering {
-    left.bytes()
-        .map(|byte| byte.to_ascii_lowercase())
-        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
-}
-
-#[inline(always)]
 fn compiled_loader_entry_cmp(
     entry: &CompiledLoaderEntry,
     button: &str,
     element: &str,
 ) -> CmpOrdering {
-    ascii_case_insensitive_cmp(entry.button.as_str(), button)
-        .then_with(|| ascii_case_insensitive_cmp(entry.element.as_str(), element))
+    deadlib_text::cmp_ignore_ascii_case(entry.button.as_str(), button)
+        .then_with(|| deadlib_text::cmp_ignore_ascii_case(entry.element.as_str(), element))
 }
 
 impl ItgLoadRequest {

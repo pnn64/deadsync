@@ -85,9 +85,9 @@ pub(super) fn parts(call: &mut HostCall<'_>, owner: TableId) -> Result<Vec<Strin
             part(&mut parts, name, value);
             if name == "Cosecant" {
                 let mut name = String::with_capacity(32);
-                let mut digits = itoa::Buffer::new();
+                let mut digits = deadlib_text::Decimal::new();
                 for col in 1..=16 {
-                    let column = digits.format(col);
+                    let column = digits.unsigned(col);
                     for prefix in SONG_LUA_PLAYER_OPTION_MULTICOL_PREFIXES {
                         name.clear();
                         name.push_str(prefix);

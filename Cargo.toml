@@ -75,6 +75,7 @@ members = [
     "crates/deadlib-render-backend-wgpu",
     "crates/deadlib-render",
     "crates/deadlib-spsc",
+    "crates/deadlib-text",
     "crates/deadsync-rules",
     "crates/deadsync-score",
     "crates/deadsync-shell",

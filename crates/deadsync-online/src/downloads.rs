@@ -725,7 +725,7 @@ fn sort_pack_paths(paths: &mut [PathBuf]) {
         .sum::<usize>();
     if key_bytes > u32::MAX as usize {
         paths.sort_by(|left, right| {
-            cmp_ascii_case_insensitive(
+            deadlib_text::cmp_ignore_ascii_case(
                 path_file_name_lossy(left).as_ref(),
                 path_file_name_lossy(right).as_ref(),
             )
@@ -776,16 +776,10 @@ fn path_file_name_lossy(path: &Path) -> Cow<'_, str> {
 }
 
 fn cmp_path_ci(left: &Path, right: &Path) -> CmpOrdering {
-    cmp_ascii_case_insensitive(
+    deadlib_text::cmp_ignore_ascii_case(
         left.to_string_lossy().as_ref(),
         right.to_string_lossy().as_ref(),
     )
-}
-
-fn cmp_ascii_case_insensitive(left: &str, right: &str) -> CmpOrdering {
-    left.bytes()
-        .map(|byte| byte.to_ascii_lowercase())
-        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
 }
 
 fn find_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> Option<usize> {

@@ -20,10 +20,10 @@ deadlib-math = { path = "../deadlib-math" }
 twox-hash = "2.1.5"
 deadlib-assets = { path = "../deadlib-assets" }
 deadlib-present = { path = "../deadlib-present" }
+deadlib-text = { path = "../deadlib-text" }
 deadsync-rules = { path = "../deadsync-rules" }
 chrono = "0.4.45"
 deadlib-image = { path = "../deadlib-image" }
-itoa = "1.0.19"
 log = "0.4.35"
 memchr = "2.8.3"
 quick-xml = "0.42.0"

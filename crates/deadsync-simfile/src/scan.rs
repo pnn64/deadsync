@@ -595,7 +595,7 @@ fn child_dirs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
             .file_name()
             .map(|name| name.to_string_lossy())
             .unwrap_or_default();
-        ascii_case_insensitive_cmp(left.as_ref(), right.as_ref())
+        deadlib_text::cmp_ignore_ascii_case(left.as_ref(), right.as_ref())
     });
     Ok(dirs)
 }
@@ -1451,15 +1451,8 @@ fn path_key(path: &Path) -> String {
 }
 
 #[inline]
-fn ascii_case_insensitive_cmp(left: &str, right: &str) -> std::cmp::Ordering {
-    left.bytes()
-        .map(|byte| byte.to_ascii_lowercase())
-        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
-}
-
-#[inline]
 fn ci_cmp(left: &str, right: &str) -> std::cmp::Ordering {
-    ascii_case_insensitive_cmp(left.trim(), right.trim())
+    deadlib_text::cmp_ignore_ascii_case(left.trim(), right.trim())
 }
 
 #[inline]
@@ -1531,7 +1524,7 @@ fn song_itgmania_cmp(left: &SongData, right: &SongData) -> std::cmp::Ordering {
 
     let left_path = left.simfile_path.to_string_lossy();
     let right_path = right.simfile_path.to_string_lossy();
-    ascii_case_insensitive_cmp(left_path.as_ref(), right_path.as_ref())
+    deadlib_text::cmp_ignore_ascii_case(left_path.as_ref(), right_path.as_ref())
 }
 
 fn sort_songs_itgmania(songs: &mut [Arc<SongData>]) {
@@ -1545,7 +1538,7 @@ fn ci_key(text: &str) -> String {
 fn song_scan_key_cmp(left: &SongScan, right: &SongScan) -> std::cmp::Ordering {
     let left = song_scan_key_ref(left);
     let right = song_scan_key_ref(right);
-    ascii_case_insensitive_cmp(left.as_ref(), right.as_ref())
+    deadlib_text::cmp_ignore_ascii_case(left.as_ref(), right.as_ref())
 }
 
 fn song_scan_key_ref(song: &SongScan) -> std::borrow::Cow<'_, str> {
@@ -1705,9 +1698,13 @@ fn sort_song_packs(packs: &mut [SongPack]) {
     }
     let mut order = (0..packs.len()).collect::<Vec<_>>();
     order.sort_by(|&left, &right| {
-        ascii_case_insensitive_cmp(&packs[left].sort_title, &packs[right].sort_title).then_with(
-            || ascii_case_insensitive_cmp(&packs[left].group_name, &packs[right].group_name),
-        )
+        deadlib_text::cmp_ignore_ascii_case(&packs[left].sort_title, &packs[right].sort_title)
+            .then_with(|| {
+                deadlib_text::cmp_ignore_ascii_case(
+                    &packs[left].group_name,
+                    &packs[right].group_name,
+                )
+            })
     });
     // Walk destination-to-source cycles and mark visited entries in place.
     for index in 0..packs.len() {

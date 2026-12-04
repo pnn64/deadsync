@@ -161,21 +161,6 @@ fn texture_hint_flags(bytes: &[u8]) -> u16 {
 }
 
 #[inline(always)]
-fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut value = 0u32;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-    }
-    Some(value)
-}
-
-#[inline(always)]
 const fn skip_parenthetical(bytes: &[u8], start: usize) -> usize {
     let mut depth = 0usize;
     let mut idx = start;
@@ -231,13 +216,13 @@ fn parse_res_dims(section: &[u8]) -> Option<(u32, u32)> {
             break;
         };
         let x_idx = width_start + x_rel;
-        let width = parse_ascii_digits(trim_ascii_ws(&section[width_start..x_idx]));
+        let width = deadlib_text::parse_ascii_u32(trim_ascii_ws(&section[width_start..x_idx]));
 
         let mut height_end = x_idx + 1;
         while height_end < section.len() && section[height_end].is_ascii_digit() {
             height_end += 1;
         }
-        let height = parse_ascii_digits(&section[x_idx + 1..height_end]);
+        let height = deadlib_text::parse_ascii_u32(&section[x_idx + 1..height_end]);
 
         if let (Some(width), Some(height)) = (width, height)
             && width > 0
@@ -323,8 +308,8 @@ pub fn parse_sprite_sheet_dims(filename: &str) -> (u32, u32) {
                 && is_sprite_sheet_left_boundary(bytes, left)
                 && is_sprite_sheet_right_boundary(bytes, right)
                 && let (Some(w), Some(h)) = (
-                    parse_ascii_digits(&bytes[left..i]),
-                    parse_ascii_digits(&bytes[i + 1..right]),
+                    deadlib_text::parse_ascii_u32(&bytes[left..i]),
+                    deadlib_text::parse_ascii_u32(&bytes[i + 1..right]),
                 )
                 && w > 0
                 && h > 0

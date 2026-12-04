@@ -9,6 +9,7 @@ deadlib-assets = { path = "../deadlib-assets" }
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-present = { path = "../deadlib-present" }
 deadlib-render-core = { path = "../deadlib-render-core" }
+deadlib-text = { path = "../deadlib-text" }
 deadlib-video = { path = "../deadlib-video" }
 deadsync-chart = { path = "../deadsync-chart" }
 deadsync-config = { path = "../deadsync-config" }

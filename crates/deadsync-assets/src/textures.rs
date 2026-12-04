@@ -442,13 +442,6 @@ fn discover_graphic_textures_in_roots(
     discovered
 }
 
-#[inline]
-fn ascii_case_insensitive_cmp(left: &str, right: &str) -> std::cmp::Ordering {
-    left.bytes()
-        .map(|byte| byte.to_ascii_lowercase())
-        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
-}
-
 fn sort_discovered_textures(discovered: &mut [DiscoveredTexture], love_first: bool) {
     discovered.sort_by(|a, b| {
         let a_love = love_first && a.label.eq_ignore_ascii_case("Love");
@@ -456,7 +449,7 @@ fn sort_discovered_textures(discovered: &mut [DiscoveredTexture], love_first: bo
         match (a_love, b_love) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
-            _ => ascii_case_insensitive_cmp(&a.label, &b.label),
+            _ => deadlib_text::cmp_ignore_ascii_case(&a.label, &b.label),
         }
     });
 }

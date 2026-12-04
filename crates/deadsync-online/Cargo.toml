@@ -6,6 +6,7 @@ license = "GPL-3.0"
 
 [dependencies]
 deadlib-net = { path = "../deadlib-net" }
+deadlib-text = { path = "../deadlib-text" }
 deadsync-config = { path = "../deadsync-config" }
 deadsync-chart = { path = "../deadsync-chart" }
 deadsync-core = { path = "../deadsync-core" }
