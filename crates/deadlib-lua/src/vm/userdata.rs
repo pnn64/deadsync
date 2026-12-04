@@ -87,12 +87,29 @@ impl Vm {
         result.map_err(|_| self.memory_failure())
     }
 
+    fn userdata_finalizer(
+        &self,
+        metatable: Option<TableId>,
+        cached: &mut (Option<TableId>, Value),
+    ) -> Value {
+        if cached.0 != metatable {
+            let handler = metatable
+                .and_then(|id| self.tables.get(id.0))
+                .map_or(Value::Nil, |table| {
+                    table.get_string(self.meta_names[Meta::Gc as usize])
+                });
+            *cached = (metatable, handler);
+        }
+        cached.1
+    }
+
     pub(super) fn separate_userdata(&mut self, all: bool) {
         if self.userdata.live_len() == 0 || (!all && !self.userdata.has_unmarked()) {
             return;
         }
         let mut candidates = std::mem::take(&mut self.gc.candidates);
         candidates.clear();
+        let mut cached = (None, Value::Nil);
         let len = self.userdata.len();
         for (word, base) in (0..len).step_by(64).enumerate() {
             let width = (len - base).min(64);
@@ -109,7 +126,7 @@ impl Vm {
                 if self.userdata[i].finalized {
                     continue;
                 }
-                let finalizer = self.metafield(Value::Userdata(UserdataId(key)), Meta::Gc);
+                let finalizer = self.userdata_finalizer(self.userdata[i].metatable, &mut cached);
                 self.userdata[i].finalized = true;
                 if finalizer != Value::Nil {
                     candidates.push((self.userdata[i].order, UserdataId(key)));
@@ -184,9 +201,13 @@ impl Vm {
             && self.loads.is_empty())
         .then(|| self.builtin_file_finalizer())
         .flatten();
+        // A callback that can change the metatable returns to dispatch. The
+        // next visit starts with a fresh lookup.
+        let mut cached = (None, Value::Nil);
         while let Some(id) = self.gc.finalizers.pop_front() {
             let value = Value::Userdata(id);
-            let finalizer = self.metafield(value, Meta::Gc);
+            let metatable = self.userdata.get(id.0).and_then(|object| object.metatable);
+            let finalizer = self.userdata_finalizer(metatable, &mut cached);
             if finalizer == Value::Nil {
                 continue;
             }
