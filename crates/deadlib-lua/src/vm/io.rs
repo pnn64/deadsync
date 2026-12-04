@@ -74,20 +74,6 @@ pub(super) fn callback(id: u64) -> Option<HostFunction> {
 }
 thread_local! { static ERRNO:ErrnoCell<i32>=const {ErrnoCell::new(0)}; }
 
-enum WritePart<'a> {
-    String(&'a [u8]),
-    Number(native::NumberText),
-}
-
-impl AsRef<[u8]> for WritePart<'_> {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::String(bytes) => bytes,
-            Self::Number(number) => number.as_bytes(),
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 pub(super) struct Io {
     pub files: Arena<Stream>,
@@ -620,14 +606,18 @@ impl Vm {
         let key = self.file_key(file, id == FWRITE)?;
         let strings = &self.strings.bytes;
         let args = &self.registers[call + 1 + first..call + 1 + count];
-        let parts = args.iter().map(|&value| match value {
-            Value::String(id) => Some(WritePart::String(strings.get(id.0)?.as_ref())),
-            Value::Number(number) if &*crate::locale::decimal() == b"." => {
-                Some(WritePart::Number(native::number_text(number)))
+        if !self.io.files.get_mut(key)?.try_write_buffered(|write| {
+            for &value in args {
+                match value {
+                    Value::String(id) => write.append(strings.get(id.0)?.as_ref())?,
+                    Value::Number(number) if crate::locale::decimal_is_dot() => {
+                        write.append(native::number_text(number).as_bytes())?;
+                    }
+                    _ => return None,
+                }
             }
-            _ => None,
-        });
-        if !self.io.files.get_mut(key)?.try_write_buffered(parts) {
+            Some(())
+        }) {
             return None;
         }
         self.registers[call] = Value::Boolean(true);

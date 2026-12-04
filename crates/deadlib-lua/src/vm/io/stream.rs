@@ -77,6 +77,23 @@ pub(in crate::vm) struct Stream {
     pub size: usize,
 }
 
+pub(super) struct BufferedWrite<'a> {
+    stream: &'a mut Stream,
+    limit: usize,
+}
+
+impl BufferedWrite<'_> {
+    pub(super) fn append(&mut self, bytes: &[u8]) -> Option<()> {
+        let newlines = self.stream.write_newlines(bytes);
+        let room = self.limit - self.stream.write.len();
+        if bytes.len() > room || newlines > room - bytes.len() {
+            return None;
+        }
+        self.stream.append_write_bytes(bytes, newlines);
+        Some(())
+    }
+}
+
 impl Stream {
     pub fn new(resource: Resource, readable: bool, writable: bool, text: bool) -> Self {
         let mut file = Self::closed();
@@ -463,9 +480,9 @@ impl Stream {
         }
     }
 
-    pub(super) fn try_write_buffered<T: AsRef<[u8]>>(
+    pub(super) fn try_write_buffered(
         &mut self,
-        parts: impl IntoIterator<Item = Option<T>>,
+        parts: impl FnOnce(&mut BufferedWrite<'_>) -> Option<()>,
     ) -> bool {
         if !self.writable
             || self.buffering != 1
@@ -481,17 +498,14 @@ impl Stream {
         }
         let start = self.write.len();
         let limit = self.write.capacity().min(self.size.saturating_sub(1));
-        let appended = parts.into_iter().all(|part| {
-            let Some(part) = part else { return false };
-            let bytes = part.as_ref();
-            let newlines = self.write_newlines(bytes);
-            let room = limit.saturating_sub(self.write.len());
-            if bytes.len() > room || newlines > room - bytes.len() {
-                return false;
-            }
-            self.append_write_bytes(bytes, newlines);
-            true
-        });
+        if start > limit {
+            return false;
+        }
+        let appended = parts(&mut BufferedWrite {
+            stream: self,
+            limit,
+        })
+        .is_some();
         if !appended {
             // No flush or allocation took place. Restore the prefix before
             // ordinary dispatch handles the first failing argument.

@@ -76,9 +76,15 @@ fn buffered_writes_restore_the_prefix_before_retrying() {
     let key = vm.file_key(file, true).unwrap();
     let stream = vm.io.files.get_mut(key).unwrap();
     stream.set_buffering(1, 8).unwrap();
-    assert!(stream.try_write_buffered([Some(b"ab".as_slice())]));
-    assert!(!stream.try_write_buffered([Some(b"bad".as_slice()), None]));
-    assert!(!stream.try_write_buffered([Some(b"def".as_slice()), Some(b"ghi")]));
+    assert!(stream.try_write_buffered(|write| write.append(b"ab")));
+    assert!(!stream.try_write_buffered(|write| {
+        write.append(b"bad")?;
+        None
+    }));
+    assert!(!stream.try_write_buffered(|write| {
+        write.append(b"def")?;
+        write.append(b"ghi")
+    }));
     stream.write(b"c").unwrap();
 
     vm.set_global(b"f", file).unwrap();
