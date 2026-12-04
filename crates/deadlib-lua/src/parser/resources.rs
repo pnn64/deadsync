@@ -19,6 +19,7 @@ fn too_complex() -> Error {
     Error::new_static(ErrorKind::Limit, 0, "function or expression too complex")
 }
 const RK: u16 = 256;
+const UNTRACKED_SLOT: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Form {
     Void,
@@ -41,29 +42,49 @@ enum Form {
 }
 #[derive(Clone, Copy, Debug)]
 struct Value {
-    number: f64,
-    info: u32,
-    key: u16,
+    // Number descriptors use both words for the exact f64 bits. Other
+    // descriptors use them for a register or constant slot and an index key.
+    payload: [u32; 2],
     form: Form,
     jumps: u8,
 }
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Value>() == 16);
+const _: () = assert!(size_of::<Value>() == 12);
 impl Value {
     fn new(form: Form, info: u32) -> Self {
         Self {
-            number: 0.0,
-            info,
-            key: 0,
+            payload: [info, 0],
             form,
             jumps: 0,
         }
     }
     fn number(number: f64) -> Self {
+        let bits = number.to_bits();
         Self {
-            number,
-            ..Self::new(Form::Number, 0)
+            payload: [bits as u32, (bits >> 32) as u32],
+            form: Form::Number,
+            jumps: 0,
         }
+    }
+    fn number_value(self) -> f64 {
+        debug_assert_eq!(self.form, Form::Number);
+        let [lo, hi] = self.payload;
+        f64::from_bits(u64::from(lo) | (u64::from(hi) << 32))
+    }
+    fn info(self) -> u32 {
+        debug_assert_ne!(self.form, Form::Number);
+        self.payload[0]
+    }
+    fn set_info(&mut self, info: u32) {
+        debug_assert_ne!(self.form, Form::Number);
+        self.payload[0] = info;
+    }
+    fn key(self) -> u16 {
+        debug_assert_ne!(self.form, Form::Number);
+        self.payload[1] as u16
+    }
+    fn set_key(&mut self, key: u16) {
+        debug_assert_ne!(self.form, Form::Number);
+        self.payload[1] = u32::from(key);
     }
     fn numeral(self) -> bool {
         self.form == Form::Number && self.jumps == 0
@@ -187,6 +208,14 @@ impl Pool {
     }
 
     fn insert(&mut self, key: Key, cx: &Context<'_>) -> Result<u32, Error> {
+        self.insert_with::<false>(key, cx)
+    }
+
+    fn insert_with<const RK_ONLY: bool>(
+        &mut self,
+        key: Key,
+        cx: &Context<'_>,
+    ) -> Result<u32, Error> {
         const INDEX_AT: usize = 8;
         let mut slot = 0;
         let mut index_mask = Self::bucket_index_mask(self.buckets.len());
@@ -217,6 +246,11 @@ impl Pool {
                 self.first_number_reused = true;
             }
             return Ok(index as u32);
+        }
+        if RK_ONLY && self.entries.len() >= usize::from(RK) {
+            // The compiler can intern this spelling when emitting the load.
+            // Existing slots still determine which keys can be used as RK.
+            return Ok(UNTRACKED_SLOT);
         }
         let index = self.entries.len() as u32;
         if self.buckets.is_empty() && self.entries.len() < INDEX_AT {
@@ -496,7 +530,7 @@ impl Resources {
     }
     fn free_value(&mut self, value: Value) {
         if value.form == Form::Temp {
-            self.free(value.info as u16);
+            self.free(value.info() as u16);
         }
     }
     fn discharge(&mut self, value: &mut Value) {
@@ -504,8 +538,8 @@ impl Resources {
             Form::Local | Form::Call => Form::Temp,
             Form::Upvalue | Form::Global | Form::Vararg => Form::Reloc,
             Form::Index => {
-                self.free(value.key);
-                self.free(value.info as u16);
+                self.free(value.key());
+                self.free(value.info() as u16);
                 Form::Reloc
             }
             other => other,
@@ -513,10 +547,12 @@ impl Resources {
     }
     fn load(&mut self, value: &mut Value, reg: u16, cx: &Context<'_>) -> Result<(), Error> {
         if value.form == Form::Number {
-            self.number(value.number, cx)?;
+            self.number(value.number_value(), cx)?;
         }
-        value.form = Form::Temp;
-        value.info = u32::from(reg);
+        *value = Value {
+            jumps: value.jumps,
+            ..Value::new(Form::Temp, u32::from(reg))
+        };
         Ok(())
     }
     fn next_value(&mut self, value: &mut Value, cx: &Context<'_>) -> Check {
@@ -530,7 +566,7 @@ impl Resources {
     fn any_value(&mut self, value: &mut Value, cx: &Context<'_>) -> Check {
         self.discharge(value);
         if value.form == Form::Temp
-            && (value.jumps == 0 || value.info >= u32::from(self.function.locals))
+            && (value.jumps == 0 || value.info() >= u32::from(self.function.locals))
         {
             value.jumps = 0;
             Ok(())
@@ -558,22 +594,21 @@ impl Resources {
         self.value(value, cx)?;
         if self.function.pool.entries.len() <= 255 {
             let index = match value.form {
-                Form::Number => Some(self.number(value.number, cx)?),
+                Form::Number => Some(self.number(value.number_value(), cx)?),
                 Form::Nil => Some(self.function.pool.insert(Key::scalar(1, 0), cx)?),
                 Form::False => Some(self.function.pool.insert(Key::scalar(2, 0), cx)?),
                 Form::True => Some(self.function.pool.insert(Key::scalar(3, 0), cx)?),
                 _ => None,
             };
             if let Some(index) = index {
-                value.info = index;
-                value.form = Form::Constant;
+                *value = Value::new(Form::Constant, index);
             }
         }
-        if value.form == Form::Constant && value.info <= 255 {
-            Ok(RK + value.info as u16)
+        if value.form == Form::Constant && value.info() <= 255 {
+            Ok(RK + value.info() as u16)
         } else {
             self.any_value(value, cx)?;
-            Ok(value.info as u16)
+            Ok(value.info() as u16)
         }
     }
     pub(super) fn next(&mut self, id: ExprId, cx: &Context<'_>) -> Check {
@@ -615,7 +650,7 @@ impl Resources {
     ) -> Check<Option<u32>> {
         let value = self.reference(reference, cx)?;
         self.values[id] = value;
-        Ok((value.form == Form::Global).then_some(value.info))
+        Ok((value.form == Form::Global).then_some(value.info()))
     }
     pub(super) fn push_reference(
         &mut self,
@@ -624,7 +659,7 @@ impl Resources {
     ) -> Check<Option<u32>> {
         let value = self.reference(reference, cx)?;
         self.values.try_push(value)?;
-        Ok((value.form == Form::Global).then_some(value.info))
+        Ok((value.form == Form::Global).then_some(value.info()))
     }
     fn condition_value(&mut self, value: &mut Value, truth: bool, cx: &Context<'_>) -> Check {
         self.discharge(value);
@@ -672,7 +707,11 @@ impl Resources {
             self.discharge(&mut v);
             v.form = match v.form {
                 Form::Nil | Form::False => Form::True,
-                Form::Constant | Form::Number | Form::True => Form::False,
+                Form::Number => {
+                    v.payload = [0; 2];
+                    Form::False
+                }
+                Form::Constant | Form::True => Form::False,
                 Form::Jump => Form::Jump,
                 _ => {
                     self.plain_any(&mut v, cx)?;
@@ -684,7 +723,7 @@ impl Resources {
             return Ok(v);
         }
         if op == Kind::Minus && v.numeral() {
-            return Ok(Value::number(-v.number));
+            return Ok(Value::number(-v.number_value()));
         }
         self.any_value(&mut v, cx)?;
         self.rk(&mut v, cx)?;
@@ -712,14 +751,15 @@ impl Resources {
             self.value(&mut b, cx)?;
             if b.form == Form::Concat {
                 self.free_value(a);
-                return Ok(Value { info: a.info, ..b });
+                b.set_info(a.info());
+                return Ok(b);
             }
             self.next_value(&mut b, cx)?;
             self.rk(&mut b, cx)?;
             self.rk(&mut a, cx)?;
             self.free_value(b);
             self.free_value(a);
-            return Ok(Value::new(Form::Concat, a.info));
+            return Ok(Value::new(Form::Concat, a.info()));
         }
         let comparison = matches!(
             op,
@@ -728,12 +768,13 @@ impl Resources {
         if !comparison
             && a.numeral()
             && b.numeral()
-            && let Some(number) = crate::optimizer::fold_arithmetic(op, a.number, b.number)
+            && let Some(number) =
+                crate::optimizer::fold_arithmetic(op, a.number_value(), b.number_value())
         {
             return Ok(Value::number(number));
         }
-        let folded_left =
-            (a.numeral() && !matches!(cx.ast.exprs[left].0, Expr::Number(_))).then_some(a.number);
+        let folded_left = (a.numeral() && !matches!(cx.ast.exprs[left].0, Expr::Number(_)))
+            .then(|| a.number_value());
         let (ar, br) = if comparison {
             (self.rk(&mut a, cx)?, self.rk(&mut b, cx)?)
         } else {
@@ -830,11 +871,11 @@ impl Resources {
         if v.form != Form::Local {
             return Ok(());
         }
-        let reg = v.info as u16;
+        let reg = v.info() as u16;
         let mut copy = None;
         for &id in targets {
             let mut t = self.values[id];
-            if t.form == Form::Index && (t.info == u32::from(reg) || t.key == reg) {
+            if t.form == Form::Index && (t.info() == u32::from(reg) || t.key() == reg) {
                 let fresh = if let Some(r) = copy {
                     r
                 } else {
@@ -842,11 +883,11 @@ impl Resources {
                     copy = Some(r);
                     r
                 };
-                if t.info == u32::from(reg) {
-                    t.info = u32::from(fresh);
+                if t.info() == u32::from(reg) {
+                    t.set_info(u32::from(fresh));
                 }
-                if t.key == reg {
-                    t.key = fresh;
+                if t.key() == reg {
+                    t.set_key(fresh);
                 }
                 self.values[id] = t;
             }
@@ -861,7 +902,7 @@ impl Resources {
     ) -> Check {
         for &target in targets {
             if let Expr::Index(_, key) = cx.ast.exprs[target].0 {
-                self.save_operand(key, self.values[target].key)?;
+                self.save_operand(key, self.values[target].key())?;
             }
         }
         if targets.len() == values.len() {
@@ -869,7 +910,7 @@ impl Resources {
             let target = self.values[*targets.last().unwrap()];
             self.discharge(&mut value);
             if target.form == Form::Local {
-                self.load(&mut value, target.info as u16, cx)?;
+                self.load(&mut value, target.info() as u16, cx)?;
             } else {
                 if target.form == Form::Index {
                     self.rk(&mut value, cx)?;
@@ -904,10 +945,8 @@ impl Resources {
         if let Some(last) = t.last {
             if WIDE && self.function.pool.entries.len() > 255 && self.values[last].numeral() {
                 let register = self.reserve(1)?;
-                self.omit_number(self.values[last].number);
-                let value = &mut self.values[last];
-                value.form = Form::Temp;
-                value.info = u32::from(register);
+                self.omit_number(self.values[last].number_value());
+                self.values[last] = Value::new(Form::Temp, u32::from(register));
             } else {
                 self.next(last, cx)?;
             }
@@ -957,7 +996,7 @@ impl Resources {
         // A saturated RK pool cannot supply an operand for the number. The
         // emitter interns this register load while assigning its final slot.
         self.check(1)?;
-        self.omit_number(number.number);
+        self.omit_number(number.number_value());
         let table = self.tables.last_mut().expect("constructor");
         self.function.next = table.saved;
         table.prepared = false;
@@ -971,15 +1010,19 @@ impl Resources {
         self.function.pool.omitted_numbers = true;
     }
 
-    fn string_constant(&mut self, id: ExprId, text: &Lexeme, cx: &Context<'_>) -> Check<u32> {
-        let slot = self
-            .function
-            .pool
-            .insert(Key::new(hash(text.bytes(cx.input)), id as u64, 4), cx)?;
+    fn string_constant<const RK_ONLY: bool>(
+        &mut self,
+        id: ExprId,
+        text: &Lexeme,
+        cx: &Context<'_>,
+    ) -> Check<u32> {
+        let key = Key::new(hash(text.bytes(cx.input)), id as u64, 4);
+        let slot = self.function.pool.insert_with::<RK_ONLY>(key, cx)?;
         // An identifier or method may have interned these bytes first.
         // Retain this literal as an allocation-free compiler source.
-        let entry = &mut self.function.pool.entries[slot as usize];
-        *entry = Key::new(entry.hash(), id as u64, 4);
+        if !RK_ONLY || slot != UNTRACKED_SLOT {
+            self.function.pool.entries[slot as usize] = key;
+        }
         Ok(slot)
     }
 
@@ -998,19 +1041,27 @@ impl Resources {
         self.values.try_resize(len, Value::new(Form::Void, 0))
     }
 
-    pub(super) fn push_string(&mut self, id: ExprId, cx: &Context<'_>) -> Check<u32> {
+    pub(super) fn push_string<const RK_ONLY: bool>(
+        &mut self,
+        id: ExprId,
+        cx: &Context<'_>,
+    ) -> Check<u32> {
         let Expr::String(text) = &cx.ast.exprs[id].0 else {
             unreachable!("string expression")
         };
         debug_assert_eq!(self.values.len(), id);
-        let slot = self.string_constant(id, text, cx)?;
+        let slot = self.string_constant::<RK_ONLY>(id, text, cx)?;
         self.values.try_push(Value::new(Form::Constant, slot))?;
         Ok(slot)
     }
 
     pub(super) fn numeric_result(&self, id: ExprId) -> Option<f64> {
         let value = self.values[id];
-        (value.numeral() && !value.number.is_nan()).then_some(value.number)
+        if !value.numeral() {
+            return None;
+        }
+        let number = value.number_value();
+        (!number.is_nan()).then_some(number)
     }
 
     pub(super) fn expression(&mut self, id: ExprId, cx: &Context<'_>) -> Check<Option<u32>> {
@@ -1021,7 +1072,7 @@ impl Resources {
             Expr::Number(n) => Value::number(*n),
             Expr::Name(_) => Value::new(Form::Void, 0),
             Expr::String(bytes) => {
-                let k = self.string_constant(id, bytes, cx)?;
+                let k = self.string_constant::<false>(id, bytes, cx)?;
                 string_slot = Some(k);
                 Value::new(Form::Constant, k)
             }
@@ -1042,7 +1093,7 @@ impl Resources {
                 self.save_operand(*key, operand)?;
                 let mut v = self.values[*table];
                 v.form = Form::Index;
-                v.key = operand;
+                v.set_key(operand);
                 v
             }
             Expr::Table(..) => {
@@ -1065,7 +1116,7 @@ impl Resources {
                 {
                     self.next(last, cx)?;
                 }
-                let base = self.values[*function].info;
+                let base = self.values[*function].info();
                 self.function.next = base as u16 + 1;
                 Value::new(Form::Call, base)
             }

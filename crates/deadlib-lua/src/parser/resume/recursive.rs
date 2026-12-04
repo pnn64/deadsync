@@ -582,8 +582,17 @@ impl Parser {
     }
 
     fn rstring(&mut self, input: &[u8], text: Lexeme, line: u32) -> Result<ExprId, Error> {
+        self.rstring_with::<false>(input, text, line)
+    }
+
+    fn rstring_with<const RK_ONLY: bool>(
+        &mut self,
+        input: &[u8],
+        text: Lexeme,
+        line: u32,
+    ) -> Result<ExprId, Error> {
         let id = self.rpush_expr(Expr::String(text), line, 0, NameBinding::default())?;
-        let slot = self.raccount(input, |r, cx| r.push_string(id, cx))?;
+        let slot = self.raccount(input, |r, cx| r.push_string::<RK_ONLY>(id, cx))?;
         let Expr::String(text) = &mut self.ast.exprs[id].0 else {
             unreachable!("string expression")
         };
@@ -822,7 +831,7 @@ impl Parser {
         let end_line = current.end_line;
         let text = std::mem::take(&mut current.text);
         self.previous_line = end_line;
-        let key = self.rstring(input, text, line)?;
+        let key = self.rstring_with::<true>(input, text, line)?;
         self.scanner.skip_closed_bytes(position + 1, end_line);
         let current = self.token.as_mut().expect("current name");
         Self::rscan(&mut self.scanner, &mut self.bindings, input, current)?;
