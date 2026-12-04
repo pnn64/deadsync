@@ -8,6 +8,12 @@ pub(crate) enum Literal {
 }
 
 pub(crate) fn scan(source: &[u8]) -> Result<Option<(Literal, u32, u32)>, Error> {
+    if source.len() < 128
+        && let Some(tail) = source.strip_prefix(b"return [=")
+        && let Some(literal) = scan_short_long_string(source.len(), tail)
+    {
+        return Ok(Some(literal));
+    }
     let mut scanner = DirectScanner::default();
     let mut token = DirectToken::default();
     scanner.next(source, &mut token)?;
@@ -33,6 +39,38 @@ pub(crate) fn scan(source: &[u8]) -> Result<Option<(Literal, u32, u32)>, Error> 
         value_line
     };
     Ok((token.kind == Kind::Eof).then_some((literal, value_line, final_line)))
+}
+
+#[inline(never)]
+fn scan_short_long_string(source_len: usize, tail: &[u8]) -> Option<(Literal, u32, u32)> {
+    let extra_equals = tail.iter().position(|&byte| byte != b'=')?;
+    let body = tail[extra_equals..].strip_prefix(b"[")?;
+    let body_start = source_len - body.len();
+    let body = body.trim_ascii_end();
+    let text_len = body.len().checked_sub(extra_equals + 3)?;
+    let (text, closer) = body.split_at(text_len);
+    if !closer.starts_with(b"]=")
+        || closer.last() != Some(&b']')
+        || closer[2..closer.len() - 1] != tail[..extra_equals]
+    {
+        return None;
+    }
+
+    let mut line = 1;
+    for (offset, &byte) in text.iter().enumerate() {
+        // Check the whole remaining slice so a closer overlapping the suffix
+        // also falls back to the ordinary lexer.
+        if byte == b'\r' || byte == b']' && body[offset..].starts_with(closer) {
+            return None;
+        }
+        line += u32::from(byte == b'\n');
+    }
+    let literal = Literal::String(Lexeme::Source {
+        start: (body_start + usize::from(text.first() == Some(&b'\n'))) as u32,
+        end: (body_start + text_len) as u32,
+        string_id: 0,
+    });
+    Some((literal, line, line))
 }
 
 #[inline(never)]
@@ -151,6 +189,10 @@ fn fixed_literal_prototypes_match_general_compilation() {
         b"return .25\r\n; -- a comment",
         b"return \"escaped\\nstring\"\n",
         b"return [==[\nfirst\nlast]==]\n;\n",
+        b"return [==[\nfirst\n\0last]==] \r\n",
+        b"return [=[\n]=]",
+        b"return [=[a\r\nb]=]",
+        b"return [=[a]===]=]",
         b"return '';",
     ];
     for &source in inputs {
@@ -189,6 +231,8 @@ fn fixed_literal_prototypes_match_general_compilation() {
         b"return 1 + 2",
         b"returning = nil",
         b"return 'unterminated",
+        b"return [=[a]=] .. [=[b]=]",
+        b"return [=[a]=]=]",
     ] {
         assert!(
             compile_literal_return(source, b"=literal", &mut Spare::default())
