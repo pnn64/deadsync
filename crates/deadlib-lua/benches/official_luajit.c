@@ -102,10 +102,18 @@ int main(int argc, char **argv) {
         "math.randomseed(0); assert(os.setlocale('C')); "
         "if math.mod == nil then math.mod=math.fmod end; "
         "if string.gfind == nil then string.gfind=string.gmatch end";
-    char driver[90];
-    int length = snprintf(driver, sizeof(driver), "return dofile('%s')", file);
+    char file_driver[90];
+    const char *driver;
+    if (strcmp(file, "big.lua") == 0) {
+        /* Match the overflow fixture's coroutine driver in all.lua. */
+        driver = "local f = coroutine.wrap(assert(loadfile('big.lua'))); "
+                 "assert(f() == 'b'); assert(f() == 'a')";
+    } else {
+        snprintf(file_driver, sizeof(file_driver), "return dofile('%s')", file);
+        driver = file_driver;
+    }
     if (!check(vm, luaL_loadstring(vm, bootstrap)) || !check(vm, lua_pcall(vm, 0, 0, 0)) ||
-        !check(vm, luaL_loadbuffer(vm, driver, (size_t)length, "=official benchmark"))) {
+        !check(vm, luaL_loadbuffer(vm, driver, strlen(driver), "=official benchmark"))) {
         lua_close(vm);
         return EXIT_FAILURE;
     }
