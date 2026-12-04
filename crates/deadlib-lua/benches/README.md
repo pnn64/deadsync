@@ -40,6 +40,30 @@ bytes sum new block sizes and the positive size difference of each resize.
 The instrumented example retains the VM's default allocation behavior and
 omits time and cycle measurements.
 
+On Linux x86-64, build a pinned [LuaJIT source checkout](https://luajit.org/download.html)
+with `make`, then pass its directory to the runner:
+
+```sh
+python crates/deadlib-lua/benches/run_lua51.py --luajit-source /path/to/luajit --cpu 4 --samples 9
+python crates/deadlib-lua/benches/run_lua51.py --luajit-source /path/to/luajit --cpu 4 --samples 3 --allocations
+```
+
+The runner links a benchmark executable to `src/libluajit.a` and records both
+binary hashes and the archive hash. It enables JIT and restores Lua 5.1's
+`math.mod` and `string.gfind` aliases if the build omits them. The original fixture source and its
+assertions run in both engines, with the same timing boundaries. Pair order is
+shuffled, and the runner retains failures, timeouts, outputs, and numeric return
+values. A pair with a fixture failure has no performance ratio.
+
+The cycles run uses the per-thread user-mode hardware counter in both engines.
+The allocation run counts requests to each runtime's underlying allocator
+interface, using Rust's global allocator and LuaJIT's default `lua_Alloc`
+callback. It records allocation plus resize counts and growth bytes. These
+requests measure runtime work even when a runtime's allocator satisfies them
+from an existing heap. Use `--require-parity` to fail when any requested
+fixture lacks comparable results or its median paired cycles or request count,
+depending on the mode, exceeds 101% of LuaJIT's.
+
 Install the Rust toolchain's `llvm-tools-preview` component before running
 the profile-guided benchmark.
 
