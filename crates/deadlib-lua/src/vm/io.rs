@@ -580,6 +580,30 @@ impl Vm {
             Err(code) => self.io_failure(base, code, None),
         }
     }
+
+    pub(in crate::vm) fn try_finish_read_buffer(
+        &mut self,
+        bytes: Buffer<u8>,
+    ) -> Result<Value, Error> {
+        let len = bytes.len();
+        let spare = bytes.capacity() - len;
+        if len < 8192 || spare == 0 || spare > len / 8 || !bytes.memory().uses_global_allocator() {
+            return self.try_finish_buffer(bytes);
+        }
+        let hash = Strings::hash(&bytes);
+        match self.strings.probe(&bytes, hash) {
+            Ok(id) => {
+                self.strings.bytes.preserve_new_reference(id.0);
+                self.recycle_buffer(bytes);
+                Ok(Value::String(id))
+            }
+            Err(vacant) => self
+                .strings
+                .try_add_owned(bytes, hash, vacant)
+                .map(Value::String)
+                .map_err(|_| self.memory_failure()),
+        }
+    }
     fn close_stream(&mut self, key: u64, base: usize) -> Result<usize, Error> {
         let spare = self.registers.memory().uses_global_allocator().then_some((
             &mut self.io.file_reader_buffer,
@@ -920,9 +944,10 @@ impl Vm {
                             .read_line(&mut bytes)
                             .map(|ok| (ok, None))
                     } else if let Value::Number(n) = format {
-                        self.io.files[slot]
-                            .read_chars(&mut bytes, lua_integer(n) as usize)
-                            .map(|ok| (ok, None))
+                        let count = lua_integer(n) as usize;
+                        let stream = &mut self.io.files[slot];
+                        stream.reserve_read_hint(&mut bytes, count);
+                        stream.read_chars(&mut bytes, count).map(|ok| (ok, None))
                     } else {
                         let text = if let Value::String(s) = format {
                             self.strings.bytes[slot_index(s.0)].as_ref()
@@ -938,9 +963,13 @@ impl Vm {
                             Some(b'l') => self.io.files[slot]
                                 .read_line(&mut bytes)
                                 .map(|ok| (ok, None)),
-                            Some(b'a') => self.io.files[slot]
-                                .read_chars(&mut bytes, usize::MAX)
-                                .map(|_| (true, None)),
+                            Some(b'a') => {
+                                let stream = &mut self.io.files[slot];
+                                stream.reserve_read_hint(&mut bytes, usize::MAX);
+                                stream
+                                    .read_chars(&mut bytes, usize::MAX)
+                                    .map(|_| (true, None))
+                            }
                             Some(b'n') => read_number(&mut self.io.files[slot], &mut bytes)
                                 .map(|n| (n.is_some(), n)),
                             _ => {
@@ -963,7 +992,7 @@ impl Vm {
                         self.recycle_buffer(bytes);
                         Value::Number(n)
                     } else {
-                        self.try_finish_buffer(bytes)?
+                        self.try_finish_read_buffer(bytes)?
                     };
                     self.reserve_registers(base + formats)?;
                     self.resize_registers(self.registers.len().max(base + formats));

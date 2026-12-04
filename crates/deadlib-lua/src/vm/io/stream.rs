@@ -147,6 +147,39 @@ impl Stream {
         usize::try_from(metadata.len()).ok()
     }
 
+    fn regular_file_remaining(&mut self) -> Option<usize> {
+        if !self.readable || self.control_eof || (cfg!(windows) && self.text) {
+            return None;
+        }
+        let size = self.regular_file_size()?;
+        let Some(Resource::File(file)) = &mut self.resource else {
+            return None;
+        };
+        let position = usize::try_from(file.stream_position().ok()?).ok()?;
+        let buffered = self.read.len() - self.position
+            + usize::from(self.peek.is_some())
+            + usize::from(self.lookahead.is_some());
+        Some(size.saturating_sub(position).saturating_add(buffered))
+    }
+
+    pub(super) fn reserve_read_hint(&mut self, out: &mut Buffer<u8>, count: usize) {
+        const MIN_READ: usize = 8192;
+        if (count < MIN_READ || count <= out.capacity().saturating_sub(1))
+            || (count == usize::MAX && out.capacity() < MIN_READ)
+            || !out.memory().uses_global_allocator()
+        {
+            return;
+        }
+        if let Some(size) = self.regular_file_remaining().map(|size| size.min(count))
+            && size >= MIN_READ
+            && let Some(capacity) = size.checked_add(1)
+        {
+            // Metadata can be stale. Ordinary reads still check EOF and can
+            // grow the buffer when this hint was short or could not allocate.
+            let _ = out.try_reserve_exact(capacity);
+        }
+    }
+
     pub(in crate::vm) fn reuse_read_buffer(&mut self, spare: &mut Vec<u8>) {
         debug_assert!(self.read.capacity() == 0 && spare.is_empty());
         std::mem::swap(&mut self.read, spare);

@@ -161,21 +161,24 @@ impl Strings {
         }
     }
     fn hash(bytes: &[u8]) -> usize {
-        if bytes.len() >= Self::REPEATED_HASH_MIN {
-            let byte = bytes[0];
-            // Check both ends before testing the full blocks. Equal hashes
-            // still require equality of the complete strings in the index.
-            if bytes[bytes.len() - 1] == byte && bytes[bytes.len() / 2] == byte {
-                let (blocks, tail) = bytes.as_chunks::<32>();
-                let repeated = [byte; 32];
-                if blocks.iter().all(|block| *block == repeated)
-                    && tail.iter().all(|&value| value == byte)
-                {
-                    return Self::repeated_hash(byte, bytes.len());
-                }
-            }
+        if bytes.len() >= Self::REPEATED_HASH_MIN && Self::is_repetition(bytes, bytes[0]) {
+            return Self::repeated_hash(bytes[0], bytes.len());
         }
         crate::hash::hash_bytes(bytes) as usize
+    }
+
+    #[inline]
+    fn is_repetition(bytes: &[u8], byte: u8) -> bool {
+        let Some((&first, _)) = bytes.split_first() else {
+            return true;
+        };
+        // Check a few positions before testing the full blocks.
+        if first != byte || bytes[bytes.len() - 1] != byte || bytes[bytes.len() / 2] != byte {
+            return false;
+        }
+        let (blocks, tail) = bytes.as_chunks::<32>();
+        let repeated = [byte; 32];
+        blocks.iter().all(|block| *block == repeated) && tail.iter().all(|&value| value == byte)
     }
 
     fn repeated_hash(byte: u8, len: usize) -> usize {
@@ -189,6 +192,11 @@ impl Strings {
     }
     // Return the vacant bucket as well as hits so insertion can reuse the probe.
     fn probe(&self, bytes: &[u8], hash: usize) -> Result<StringId, usize> {
+        self.probe_with(hash, |candidate| candidate == bytes)
+    }
+
+    #[inline]
+    fn probe_with(&self, hash: usize, matches: impl Fn(&[u8]) -> bool) -> Result<StringId, usize> {
         if self.buckets.is_empty() {
             return Err(0);
         }
@@ -204,7 +212,7 @@ impl Strings {
             if entry & !index_mask == tag {
                 let index = (entry & index_mask) as usize - 1;
                 let candidate = &self.bytes[index];
-                if candidate.hash == hash && candidate.as_ref() == bytes {
+                if candidate.hash == hash && matches(candidate) {
                     return Ok(StringId(
                         self.bytes.key(index).expect("live interned string"),
                     ));
@@ -324,7 +332,7 @@ impl Strings {
 
     fn try_intern_owned_hashed(
         &mut self,
-        mut bytes: Buffer<u8>,
+        bytes: Buffer<u8>,
         hash: usize,
     ) -> Result<StringId, Error> {
         match self.probe(&bytes, hash) {
@@ -332,18 +340,64 @@ impl Strings {
                 self.bytes.preserve_new_reference(id.0);
                 Ok(id)
             }
-            Err(vacant) => {
-                debug_assert!(bytes.capacity() > bytes.len());
-                bytes.push(0);
-                self.try_add(
-                    ByteString {
-                        storage: StringStorage::Owned(bytes),
-                        hash,
-                    },
-                    vacant,
-                )
-            }
+            Err(vacant) => self.try_add_owned(bytes, hash, vacant),
         }
+    }
+
+    fn try_add_owned(
+        &mut self,
+        mut bytes: Buffer<u8>,
+        hash: usize,
+        vacant: usize,
+    ) -> Result<StringId, Error> {
+        debug_assert!(bytes.capacity() > bytes.len());
+        bytes.push(0);
+        self.try_add(
+            ByteString {
+                storage: StringStorage::Owned(bytes),
+                hash,
+            },
+            vacant,
+        )
+    }
+
+    #[cold]
+    fn try_join_large(
+        &mut self,
+        size: usize,
+        ids: impl Iterator<Item = StringId> + Clone,
+    ) -> Result<StringId, Error> {
+        debug_assert!(size >= Self::REPEATED_HASH_MIN);
+        let parts = ids.map(|id| self.bytes.get(id.0).map_or(&[][..], ByteString::as_ref));
+        let first = *parts
+            .clone()
+            .find_map(|part| part.first())
+            .expect("nonempty join");
+        let hash = if parts.clone().all(|part| Self::is_repetition(part, first)) {
+            Self::repeated_hash(first, size)
+        } else {
+            crate::hash::hash_long_parts(size, parts.clone()) as usize
+        };
+        let vacant = match self.probe_with(hash, |candidate| {
+            candidate.len() == size
+                && parts
+                    .clone()
+                    .try_fold(candidate, |rest, part| rest.strip_prefix(part))
+                    .is_some()
+        }) {
+            Ok(id) => {
+                self.bytes.preserve_new_reference(id.0);
+                return Ok(id);
+            }
+            Err(vacant) => vacant,
+        };
+        let capacity = size.checked_add(1).ok_or_else(Error::memory)?;
+        let mut bytes = Buffer::new_in(self.bytes.memory().clone());
+        bytes.try_reserve_exact(capacity)?;
+        for part in parts {
+            bytes.extend_from_slice(part);
+        }
+        self.try_add_owned(bytes, hash, vacant)
     }
     fn substring(
         &mut self,

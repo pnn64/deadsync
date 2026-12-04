@@ -89,7 +89,7 @@ pub(in crate::vm) fn readline(call: &mut HostCall<'_>) -> Result<(), Error> {
         }
     };
     if success {
-        let line = stack.call.vm.try_finish_buffer(bytes)?;
+        let line = stack.call.vm.try_finish_read_buffer(bytes)?;
         stack.push(line)?;
         return stack.finish(1);
     }

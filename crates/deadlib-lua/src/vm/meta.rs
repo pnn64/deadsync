@@ -347,6 +347,19 @@ impl Vm {
                     // scratch allocation required by the ordinary path.
                     self.strings.bytes.preserve_new_reference(right.0);
                     Value::String(right)
+                } else if size >= Strings::REPEATED_HASH_MIN
+                    && self.registers.memory().uses_global_allocator()
+                {
+                    let ids = self.registers[start..=last].iter().map(|value| {
+                        let Value::String(id) = *value else {
+                            unreachable!("coerced concatenation operand");
+                        };
+                        id
+                    });
+                    self.strings
+                        .try_join_large(size, ids)
+                        .map(Value::String)
+                        .map_err(|_| self.memory_failure())?
                 } else {
                     let mut bytes = self.try_take_buffer(size)?;
                     for r in start..=last {
@@ -408,6 +421,15 @@ impl Vm {
                 joined[..left_len].copy_from_slice(left_bytes);
                 joined[left_len..size].copy_from_slice(right_bytes);
                 self.registers[result] = self.try_intern(&joined[..size])?;
+                return Ok(());
+            }
+            if size >= Strings::REPEATED_HASH_MIN && self.registers.memory().uses_global_allocator()
+            {
+                self.registers[result] = self
+                    .strings
+                    .try_join_large(size, [left, right].into_iter())
+                    .map(Value::String)
+                    .map_err(|_| self.memory_failure())?;
                 return Ok(());
             }
             let mut bytes = self.try_take_buffer(size)?;
