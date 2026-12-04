@@ -136,6 +136,17 @@ impl Stream {
         self.read.capacity() + self.write.capacity()
     }
 
+    pub(in crate::vm) fn regular_file_size(&self) -> Option<usize> {
+        let Some(Resource::File(file)) = &self.resource else {
+            return None;
+        };
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        usize::try_from(metadata.len()).ok()
+    }
+
     pub(in crate::vm) fn reuse_read_buffer(&mut self, spare: &mut Vec<u8>) {
         debug_assert!(self.read.capacity() == 0 && spare.is_empty());
         std::mem::swap(&mut self.read, spare);

@@ -155,6 +155,28 @@ fn headers_cross_prelude_and_stream_buffer_boundaries() {
 }
 
 #[test]
+fn large_file_reservation_keeps_text_after_the_size_probe() {
+    let run = compile(b"return dofile(...)").unwrap();
+    let mut vm = Vm::new();
+    for len in [65_531, 65_532, 65_533, 65_534] {
+        let body = vec![b'x'; len];
+        let file = Fixture::new(
+            &[
+                b"#!lua\r\n--".as_slice(),
+                &body,
+                b"\r\nreturn 42, debug.getinfo(1,'l').currentline",
+            ]
+            .concat(),
+        );
+        let path = vm.intern(file.0.to_str().unwrap().as_bytes());
+        assert_eq!(
+            vm.execute_with_args(&run, &[path]).unwrap(),
+            &[Value::Number(42.0), Value::Number(3.0)]
+        );
+    }
+}
+
+#[test]
 fn missing_files_and_bad_arguments_keep_errors_and_handler_order() {
     let file = Fixture::new(b"return 17");
     file.compare(r#"
