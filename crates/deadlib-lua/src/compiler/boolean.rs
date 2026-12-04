@@ -3,50 +3,87 @@ use super::*;
 
 /// Resolve shared unconditional jumps once, including cycles in empty loops.
 /// Boolean LOADBOOL skips remain adjacent to their two materializers.
-pub(super) fn thread_jumps(
-    code: &mut [Emission],
-    targets: &mut Vec<u32>,
-    path: &mut Vec<usize>,
-) -> Result<(), Error> {
-    if !code.iter().any(|i| i.op == Op::Jump && i.b == 0) {
-        return Ok(());
-    }
-    const NEW: u32 = u32::MAX;
-    const VISITING: u32 = u32::MAX - 1;
-    targets.clear();
-    targets.try_resize(code.len(), NEW)?;
-    debug_assert!(path.is_empty());
-    for pc in 0..code.len() {
-        if code[pc].op != Op::Jump || code[pc].b != 0 || targets[pc] != NEW {
+pub(super) fn thread_jumps(code: &mut [Emission]) {
+    let plain = |i: &Emission| i.op == Op::Jump && i.b == 0;
+    let Some(first) = code.iter().position(plain) else {
+        return;
+    };
+    const NO_LINK: u32 = u32::MAX;
+    const VISITING: u16 = u16::MAX;
+    const RESOLVED: u16 = u16::MAX - 1;
+    for pc in first..code.len() {
+        if !plain(&code[pc]) {
             continue;
         }
-        let mut target = pc;
-        while let Some(i) = code.get(target) {
-            if i.op != Op::Jump || i.b != 0 || targets[target] != NEW {
+        let mut target = pc as u32;
+        let mut back = NO_LINK;
+        // While walking a chain, each jump's target becomes the link back to
+        // the preceding jump. The marker also detects a cycle in this walk.
+        while let Some(i) = code.get_mut(target as usize) {
+            if !plain(i) {
                 break;
             }
-            targets[target] = VISITING;
-            path.try_push(target)?;
-            target = i.c as usize;
+            let next = i.c;
+            i.c = back;
+            i.b = VISITING;
+            back = target;
+            target = next;
         }
-        let destination = match targets.get(target) {
-            Some(&resolved) if resolved < VISITING => resolved,
-            _ => target as u32,
-        };
-        for step in path.drain(..) {
-            targets[step] = destination;
+        let destination = code
+            .get(target as usize)
+            .filter(|i| i.op == Op::Jump && i.b == RESOLVED)
+            .map_or(target, |i| i.c);
+        while back != NO_LINK {
+            let i = &mut code[back as usize];
+            back = i.c;
+            i.c = destination;
+            i.b = RESOLVED;
         }
     }
-    for i in code {
-        if matches!(i.op, Op::Jump | Op::JumpFalse | Op::JumpTrue)
+    for pc in 0..code.len() {
+        let i = code[pc];
+        if i.op == Op::Jump && i.b == RESOLVED {
+            // Every plain jump already holds its resolved target.
+            code[pc].b = 0;
+        } else if matches!(i.op, Op::Jump | Op::JumpFalse | Op::JumpTrue)
             && i.b != BOOLEAN_SKIP
-            && let Some(&target) = targets.get(i.c as usize)
-            && target < VISITING
+            && let Some(target) = code.get(i.c as usize)
+            && target.op == Op::Jump
+            && matches!(target.b, 0 | RESOLVED)
         {
-            i.c = target;
+            code[pc].c = target.c;
         }
     }
-    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn jump_threading_preserves_cycles_and_boolean_skips() {
+    let mut code = [
+        (Op::JumpFalse, 0, 4),
+        (Op::Load, 0, 0),
+        (Op::Jump, 0, 3),
+        (Op::Jump, 0, 2),
+        (Op::Jump, 0, 2),
+        (Op::Jump, BOOLEAN_SKIP, 4),
+        (Op::Jump, direct::HOOK_JUMP, 8),
+        (Op::ForLoop, 0, 4),
+        (Op::Jump, 0, 9),
+        (Op::Return, 0, 0),
+    ]
+    .map(|(op, b, c)| Emission {
+        instruction: Instruction { op, a: 0, b, c },
+        line: 1,
+        live: 0,
+        hook: 1,
+    });
+    thread_jumps(&mut code);
+    assert_eq!(code.map(|i| i.c), [2, 0, 2, 2, 2, 4, 9, 4, 9, 0]);
+    assert_eq!(
+        code.map(|i| i.b),
+        [0, 0, 0, 0, 0, BOOLEAN_SKIP, direct::HOOK_JUMP, 0, 0, 0]
+    );
+    assert!(code.iter().all(|i| i.line == 1 && i.hook == 1));
 }
 
 #[derive(Clone, Copy, Default)]
