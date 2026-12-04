@@ -285,8 +285,8 @@ pub(crate) struct Ast {
     pub arms: Vec<(ExprId, Block)>,
     pub body: Block,
     pub end_line: u32,
-    /// Store instructions estimated for wide constructors in the entry chunk.
-    pub root_wide_stores: usize,
+    /// Extra stores for wide constructors minus nodes owned by child functions.
+    pub entry_code_adjustment: isize,
     pub constant_operands: Vec<(ExprId, ConstantOperand)>,
     pub root_zero_sign: Option<bool>,
     pub functions: Vec<FunctionMetadata>,
@@ -294,6 +294,10 @@ pub(crate) struct Ast {
 }
 
 impl Ast {
+    pub(crate) fn node_count(&self) -> usize {
+        self.exprs.len() + self.stmts.len()
+    }
+
     /// Remove every node, keeping storage for another parse.
     pub(crate) fn clear(&mut self) {
         self.exprs.clear();
@@ -305,7 +309,7 @@ impl Ast {
         self.arms.clear();
         self.body = Span::default();
         self.end_line = 0;
-        self.root_wide_stores = 0;
+        self.entry_code_adjustment = 0;
         self.constant_operands.clear();
         self.root_zero_sign = None;
         self.functions.clear();

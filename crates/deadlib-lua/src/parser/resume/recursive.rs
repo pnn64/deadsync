@@ -818,7 +818,8 @@ impl Parser {
                 .filter(|field| field.is_record())
                 .count();
             // Each record needs a store. Array stores batch up to 50 entries.
-            self.ast.root_wide_stores += records + (fields.len() - records).div_ceil(50);
+            self.ast.entry_code_adjustment +=
+                (records + (fields.len() - records).div_ceil(50)) as isize;
         }
         let id = self.expression_with::<false>(input, Expr::Table(fields, previous), line)?;
         if let Some(mark) = value_mark {
@@ -970,7 +971,7 @@ impl Parser {
         self.bindings
             .enter(input, line, self.ast.names(params), vararg)?;
         let parent = (self.loops, self.vararg, self.locals, self.function_line);
-        self.function_line = line;
+        self.enter_child_function(line);
         self.loops = 0;
         self.vararg = vararg;
         self.locals = count as u16;
@@ -990,7 +991,8 @@ impl Parser {
         } else {
             [0; 2]
         };
-        (self.loops, self.vararg, self.locals, self.function_line) = parent;
+        (self.loops, self.vararg, self.locals) = (parent.0, parent.1, parent.2);
+        self.leave_child_function(parent.3);
         self.bindings.leave();
         let (sign, stack) = self.resources.leave();
         let id = self.ast.exprs.len();

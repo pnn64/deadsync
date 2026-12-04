@@ -290,9 +290,10 @@ fn compile_with_templates(
     let mut prototypes = Vec::new();
     let recycle_root = template_locale.is_some() && ast.functions.is_empty();
     if !crate::memory::compilation::active() {
-        // Wide constructors also need stores beyond the instructions for
-        // evaluating their fields. Include those in the entry buffer estimate.
-        let estimate = ast.exprs.len() + ast.stmts.len() + ast.root_wide_stores + 8;
+        let estimate = ast
+            .node_count()
+            .saturating_add_signed(ast.entry_code_adjustment)
+            + 8;
         fallible::reserve(&mut function.code, estimate)?;
         fallible::reserve(&mut tasks, 64)?;
         // The parser records one stack size for each nested function.
