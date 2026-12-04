@@ -677,12 +677,11 @@ impl Vm {
         }
     }
     pub(super) fn trim_substitutions(&mut self) {
-        while self
+        while let Some(state) = self
             .substitutions
-            .last()
-            .is_some_and(|s| s.owner >= self.frames.len())
+            .pop_if(|state| state.owner >= self.frames.len())
         {
-            self.substitutions.pop();
+            self.recycle_substitution_output(state.output);
         }
     }
     fn substitution_push(&mut self, index: usize, value: Value) -> Result<(), Error> {
@@ -724,6 +723,76 @@ impl Vm {
         frame.vararg_count = state.top as u32;
         let end = frame.vararg_start + state.top;
         self.truncate_registers(end);
+    }
+    fn take_substitution_output(
+        &mut self,
+        len: usize,
+        replacement: Value,
+    ) -> Result<Buffer<u8>, Error> {
+        let memory = self.registers.memory();
+        let mut output = Buffer::new_in(memory.clone());
+        let capacity = if memory.uses_global_allocator() {
+            if len < 128
+                && matches!(
+                    replacement,
+                    Value::Table(_) | Value::Function(_) | Value::Native(_)
+                )
+            {
+                // A nested replacement can run before the first byte is written.
+                return Ok(output);
+            }
+            let capacity = len.clamp(16, io::LINE_BUFFER);
+            if let Some(bytes) = self.reuse_substitution_output(capacity) {
+                return Ok(bytes);
+            }
+            capacity
+        } else {
+            io::LINE_BUFFER
+        };
+        // Growth never changes the logical Lua 5.1 buffer flush boundary.
+        output
+            .try_reserve_exact(capacity)
+            .map_err(|_| self.memory_failure())?;
+        self.gc_note_control(output.capacity());
+        Ok(output)
+    }
+    fn reuse_substitution_output(&mut self, minimum: usize) -> Option<Buffer<u8>> {
+        let mut bytes = self
+            .buffers
+            .pop_if(|bytes| (minimum..=io::LINE_BUFFER).contains(&bytes.capacity()))?;
+        bytes.clear();
+        Some(bytes)
+    }
+    fn recycle_substitution_output(&mut self, output: Buffer<u8>) {
+        if output.memory().uses_global_allocator() && output.capacity() != 0 {
+            self.recycle_buffer(output);
+        }
+    }
+    #[inline]
+    fn reserve_substitution_output(
+        &mut self,
+        index: usize,
+        additional: usize,
+    ) -> Result<(), Error> {
+        let output = &mut self.substitutions[index].output;
+        if additional <= output.capacity() - output.len() {
+            return Ok(());
+        }
+        let before = output.capacity();
+        let needed = output.len() + additional;
+        debug_assert!(needed <= io::LINE_BUFFER);
+        if before == 0
+            && let Some(bytes) = self.reuse_substitution_output(needed)
+        {
+            self.substitutions[index].output = bytes;
+            return Ok(());
+        }
+        let output = &mut self.substitutions[index].output;
+        let capacity = (before * 2).max(needed).min(io::LINE_BUFFER);
+        let result = output.try_reserve_exact(capacity - output.len());
+        let growth = output.capacity() - before;
+        self.gc_note_control(growth);
+        result.map_err(|_| self.memory_failure())
     }
     fn substitution_flush(&mut self, index: usize) -> Result<bool, Error> {
         if self.substitutions[index].output.is_empty() {
@@ -825,6 +894,7 @@ impl Vm {
                 return Ok(false);
             }
         }
+        self.reserve_substitution_output(index, 1)?;
         self.substitutions[index].output.push(byte);
         Ok(true)
     }
@@ -851,6 +921,7 @@ impl Vm {
             let end = range
                 .end
                 .min(cursor + io::LINE_BUFFER - self.substitutions[index].output.len());
+            self.reserve_substitution_output(index, end - cursor)?;
             self.substitutions[index]
                 .output
                 .extend_from_slice(&self.strings.bytes[slot_index(source.0)][cursor..end]);
@@ -878,6 +949,7 @@ impl Vm {
         self.registers[last] = value;
         let len = self.strings.bytes[slot_index(id.0)].len();
         if len <= io::LINE_BUFFER - self.substitutions[index].output.len() {
+            self.reserve_substitution_output(index, len)?;
             self.substitutions[index]
                 .output
                 .extend_from_slice(&self.strings.bytes[slot_index(id.0)]);
@@ -943,7 +1015,7 @@ impl Vm {
                 if rest.len() >= 3 {
                     let output = &mut self.substitutions[index].output;
                     // Leave flushes and their resumptions to substitution_byte.
-                    let available = &rest[..rest.len().min(io::LINE_BUFFER - output.len())];
+                    let available = &rest[..rest.len().min(output.capacity() - output.len())];
                     if let [_, tail @ ..] = available {
                         let len = find_byte(tail, b'%').map_or(available.len(), |at| at + 1);
                         output.extend_from_slice(&available[..len]);
@@ -972,7 +1044,7 @@ impl Vm {
                         let tail = &self.strings.bytes[slot][pos..];
                         if tail.starts_with(b"%%") {
                             let output = &mut self.substitutions[index].output;
-                            let room = io::LINE_BUFFER - output.len();
+                            let room = output.capacity() - output.len();
                             if room > 1 {
                                 // Leave the next flush to substitution_byte.
                                 let limit = tail.len().min(2 * (room - 1));
@@ -1004,6 +1076,7 @@ impl Vm {
         capture: impl Fn(usize) -> Result<Capture, Error>,
     ) -> bool {
         let start = output.len();
+        let limit = output.capacity();
         let appended = (|| {
             while let Some((&byte, rest)) = text.split_first() {
                 text = rest;
@@ -1018,7 +1091,7 @@ impl Vm {
                         }
                         0x80..=0xff => return None,
                         _ => {
-                            if output.len() == io::LINE_BUFFER {
+                            if output.len() == limit {
                                 return None;
                             }
                             output.push(escaped);
@@ -1026,13 +1099,13 @@ impl Vm {
                         }
                     }
                 } else {
-                    if output.len() == io::LINE_BUFFER {
+                    if output.len() == limit {
                         return None;
                     }
                     output.push(byte);
                     continue;
                 };
-                if bytes.len() > io::LINE_BUFFER - output.len() {
+                if bytes.len() > limit - output.len() {
                     return None;
                 }
                 output.extend_from_slice(bytes);
@@ -1089,6 +1162,7 @@ impl Vm {
             "substitution stack is ordered"
         );
         let frame = self.frames[state.owner];
+        self.recycle_substitution_output(state.output);
         self.return_frame(frame, frame.vararg_start + state.top - 2, 2)
     }
 
@@ -1200,11 +1274,7 @@ impl Vm {
             }
             let pattern_index = self.prepare_pattern(pattern, true)?;
             let anchored = self.patterns.get_at(pattern_index).anchored;
-            let mut output = Buffer::new_in(self.registers.memory().clone());
-            output
-                .try_reserve_exact(io::LINE_BUFFER)
-                .map_err(|_| self.memory_failure())?;
-            self.gc_note_control(output.capacity());
+            let output = self.take_substitution_output(len, replacement)?;
             let capacity = self.substitutions.capacity();
             self.substitutions
                 .try_reserve(1)
@@ -1300,7 +1370,7 @@ impl Vm {
             }
             let state = &self.substitutions[index];
             let (source, pattern, cursor) = (state.source, state.pattern, state.cursor);
-            let room = io::LINE_BUFFER - state.output.len();
+            let room = state.output.capacity() - state.output.len();
             // Text replacements can scan the next buffer with earlier chunks
             // already on the stack. Scanning adds no Lua references, and
             // flushes still use the native stack path.
@@ -1429,7 +1499,7 @@ impl Vm {
         let result = (|| {
             loop {
                 let cursor = state.cursor;
-                let room = io::LINE_BUFFER - state.output.len();
+                let room = state.output.capacity() - state.output.len();
                 let limit = (cursor + room).min(text.len());
                 let mut at = cursor;
                 let found = loop {
@@ -1468,7 +1538,7 @@ impl Vm {
                     state.cursor = found.end;
                     state.count += 1;
                     if state.count == state.maximum
-                        || state.output.len() == io::LINE_BUFFER
+                        || state.output.len() == state.output.capacity()
                         || crate::locale::revision() != revision
                     {
                         return Ok(Scan::Advanced);
