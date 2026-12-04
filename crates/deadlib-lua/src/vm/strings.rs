@@ -1092,7 +1092,7 @@ impl Vm {
         self.return_frame(frame, frame.vararg_start + state.top - 2, 2)
     }
 
-    fn try_plain_string_removal(
+    fn try_plain_string_substitution(
         &mut self,
         frame: Frame,
     ) -> Result<Option<(StringId, usize)>, Error> {
@@ -1110,13 +1110,16 @@ impl Vm {
         };
         let pattern = &self.strings.bytes[slot_index(pattern.0)];
         let text = &self.strings.bytes[slot_index(source.0)];
+        let replacement = &self.strings.bytes[slot_index(replacement.0)];
         if pattern.is_empty()
             || pattern.len() > 16
             || pattern.contains(&0)
             || pattern.contains(&b')')
-            || has_magic(pattern)
-            || !self.strings.bytes[slot_index(replacement.0)].is_empty()
+            // A repetition operator alone is an ordinary pattern byte.
+            || (!matches!(&pattern[..], [b'?' | b'+' | b'*' | b'-']) && has_magic(pattern))
             || text.len() > MAX_SUBJECT
+            || replacement.len() > MAX_SUBJECT
+            || replacement.contains(&b'%')
             || !self.sort_fast_context()
         {
             return Ok(None);
@@ -1137,19 +1140,34 @@ impl Vm {
             self.strings.bytes.preserve_new_reference(source.0);
             return Ok(Some((source, 0)));
         };
+        if !replacement.is_empty() && self.gc_may_call_out() {
+            return Ok(None);
+        }
         let mut output = [0; MAX_SUBJECT];
-        output[..first].copy_from_slice(&text[..first]);
-        let mut written = first;
-        let mut count = 1;
-        let mut tail = &text[first + pattern.len()..];
-        while let Some(next) = find(tail) {
-            output[written..written + next].copy_from_slice(&tail[..next]);
-            written += next;
+        let mut written = 0;
+        let mut count = 0;
+        let mut tail = &text[..];
+        let mut next = first;
+        loop {
+            let end = written + next + replacement.len();
+            let Some(target) = output.get_mut(written..end) else {
+                return Ok(None);
+            };
+            let (prefix, changed) = target.split_at_mut(next);
+            prefix.copy_from_slice(&tail[..next]);
+            changed.copy_from_slice(replacement);
+            written = end;
             count += 1;
             tail = &tail[next + pattern.len()..];
+            let Some(found) = find(tail) else { break };
+            next = found;
         }
-        output[written..written + tail.len()].copy_from_slice(tail);
-        let result = self.strings.try_intern(&output[..written + tail.len()])?;
+        let end = written + tail.len();
+        let Some(target) = output.get_mut(written..end) else {
+            return Ok(None);
+        };
+        target.copy_from_slice(tail);
+        let result = self.strings.try_intern(&output[..end])?;
         Ok(Some((result, count)))
     }
 
@@ -1157,7 +1175,7 @@ impl Vm {
         let owner = self.frames.len() - 1;
         let base = frame.base;
         let index = if frame.pc() == 0 {
-            if let Some((result, count)) = self.try_plain_string_removal(frame)? {
+            if let Some((result, count)) = self.try_plain_string_substitution(frame)? {
                 self.registers[base] = Value::String(result);
                 self.registers[base + 1] = Value::Number(count as f64);
                 return self.return_frame(frame, base, 2);
