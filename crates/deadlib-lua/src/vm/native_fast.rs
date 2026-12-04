@@ -1,5 +1,12 @@
 //! Builtin results when no frame observer is active.
 use super::*;
+use crate::bytecode::{Instruction, Prototype};
+
+pub(super) enum SourceLoad {
+    Fallback,
+    Ready,
+    Collect,
+}
 
 pub(super) fn next_pair(tables: &Arena<Table>, registers: &mut [Value], call: usize) -> bool {
     let Value::Table(id) = registers[call + 1] else {
@@ -22,10 +29,13 @@ impl Vm {
     pub(super) fn try_inline_source_load(
         &mut self,
         call: usize,
-        wanted: u32,
-    ) -> Result<bool, Error> {
+        instruction: Instruction,
+        prototype: &Prototype,
+        pc: &mut usize,
+        error_line: &mut u32,
+    ) -> Result<SourceLoad, Error> {
         let Value::String(source) = self.registers[call + 1] else {
-            return Ok(false);
+            return Ok(SourceLoad::Fallback);
         };
         if self.frames.len() == self.frames.capacity()
             || self.frames.len() + 1 >= usize::from(self.call_slots)
@@ -34,10 +44,22 @@ impl Vm {
             || !self.sort_fast_context()
             || self.strings.bytes[slot_index(source.0)].first() == Some(&27)
         {
-            return Ok(false);
+            return Ok(SourceLoad::Fallback);
         }
         // This immediate builtin contributes no C boundary of its own.
         let depth = usize::from(self.native_calls_for(self.thread, self.frames.len()));
+        if prototype.code().get(*pc).is_some_and(|next| {
+            next.op == Op::Call
+                && next.a == instruction.a
+                && next.b == 0
+                && matches!(next.c, 1 | OPEN)
+        }) && self.try_return_source_literal(call, source, depth)
+        {
+            *error_line = prototype.instruction_line(*pc);
+            *pc += 1;
+            self.frames.last_mut().expect("Lua caller").pc = *pc as u32;
+            return Ok(SourceLoad::Ready);
+        }
         let (value, failure) = self
             .load_string_result(source, source, depth, false)
             .map_err(|error| self.attach_error_value(error, 0))?;
@@ -45,11 +67,62 @@ impl Vm {
         self.top = call + 1;
         if let Some(failure) = failure {
             self.registers[call + 1] = failure;
-            if wanted == OPEN {
+            if instruction.c == OPEN {
                 self.top += 1;
             }
         }
-        Ok(true)
+        Ok(if self.sort_gc_ready() {
+            SourceLoad::Ready
+        } else {
+            SourceLoad::Collect
+        })
+    }
+
+    fn try_return_source_literal(&mut self, call: usize, source: StringId, depth: usize) -> bool {
+        use crate::{
+            bytecode::Constant,
+            compiler::{Literal, scan_literal_return},
+        };
+
+        let bytes = &self.strings.bytes[slot_index(source.0)];
+        if bytes.len() >= 128
+            || depth > 96
+            || self.registers.capacity() - self.registers.len() < 3
+            || !bytes
+                .iter()
+                .position(|&byte| !crate::locale::ascii_space(byte))
+                .is_some_and(|start| bytes[start..].starts_with(b"return"))
+            || !self.can_skip_gc_checkpoint()
+        {
+            return false;
+        }
+        let Ok(Some((literal, _, _))) = scan_literal_return(bytes) else {
+            return false;
+        };
+        let value = match literal {
+            Literal::Scalar(Constant::Nil) => Value::Nil,
+            Literal::Scalar(Constant::Boolean(value)) => Value::Boolean(value),
+            Literal::Scalar(Constant::Number(value)) => Value::Number(value),
+            Literal::String(text) => {
+                // Only bypass the two calls when the literal already exists
+                // and can be returned without allocation.
+                let Some(id) = self.strings.find(text.bytes(bytes)) else {
+                    return false;
+                };
+                Value::String(id)
+            }
+            _ => return false,
+        };
+        if self.gc_may_call_out() {
+            return false;
+        }
+        if let Value::String(id) = value {
+            self.strings.bytes.preserve_new_reference(id.0);
+        }
+        self.registers[call] = value;
+        self.top = call + 1;
+        self.gc.pending = false;
+        true
     }
 
     #[inline(never)]

@@ -22,6 +22,39 @@ return 42
 }
 
 #[test]
+fn immediately_called_literals_preserve_results_and_call_hooks() {
+    let program = compile(
+        br#"
+        local function invoke(source)
+            local result = loadstring(source)()
+            return result
+        end
+        assert(invoke("return 'a\\000b'") == 'a\000b')
+        assert(invoke('return 42;') == 42)
+        assert(invoke('return false') == false)
+        assert(select('#', loadstring('return nil')()) == 1)
+        assert(invoke('return {}') ~= invoke('return {}'))
+        assert(not pcall(invoke, 'return )'))
+        local seen = 0
+        debug.sethook(function(event)
+            if event == 'call' and debug.getinfo(2, 'S').source == 'return true' then
+                seen = seen + 1
+            end
+        end, 'c')
+        local result = invoke('return true')
+        debug.sethook()
+        return result, seen
+        "#,
+    )
+    .unwrap();
+    let mut vm = Vm::new();
+    assert_eq!(
+        vm.execute(&program).unwrap(),
+        [Value::Boolean(true), Value::Number(1.0)]
+    );
+}
+
+#[test]
 fn reloading_the_same_host_program_preserves_entry_identity() {
     let mut vm = Vm::new();
     let program = compile(b"return 93").unwrap();

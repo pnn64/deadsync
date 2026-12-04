@@ -2,12 +2,12 @@
 use super::*;
 use crate::lexer::{DirectScanner, DirectToken};
 
-enum Literal {
+pub(crate) enum Literal {
     Scalar(Constant),
     String(Lexeme),
 }
 
-fn scan(source: &[u8]) -> Result<Option<(Literal, u32, u32)>, Error> {
+pub(crate) fn scan(source: &[u8]) -> Result<Option<(Literal, u32, u32)>, Error> {
     let mut scanner = DirectScanner::default();
     let mut token = DirectToken::default();
     scanner.next(source, &mut token)?;
