@@ -153,17 +153,44 @@ const TOKEN_START: [Kind; 256] = {
 fn decimal_token(input: &[u8], start: usize, first: u8) -> Option<(f64, usize)> {
     let tail = &input[start + 1..];
     let mut value = u64::from(first - b'0');
-    // Short integers are exact in f64. A non-ASCII byte, suffix, or decimal
-    // point requires the ordinary scanner to decide where the token ends.
+    // Short integers are exact in f64. Leave other numeric forms and
+    // ambiguous boundaries to the ordinary scanner.
     for (offset, &byte) in tail.iter().take(15).enumerate() {
         let digit = byte.wrapping_sub(b'0');
         if digit > 9 {
-            return (byte != 0 && byte.is_ascii() && byte != b'.' && word_boundary(byte))
-                .then_some((value as f64, start + 1 + offset));
+            let end = start + 1 + offset;
+            if byte == b'.' {
+                let (number, width) = decimal_fraction(&input[end + 1..], value, 14 - offset)?;
+                return Some((number, end + 1 + width));
+            }
+            return (byte != 0 && byte.is_ascii() && word_boundary(byte))
+                .then_some((value as f64, end));
         }
         value = value * 10 + u64::from(digit);
     }
     (tail.len() < 15).then_some((value as f64, input.len()))
+}
+
+fn decimal_fraction(tail: &[u8], mut value: u64, remaining_digits: usize) -> Option<(f64, usize)> {
+    let mut divisor = 1u64;
+    let mut width = 0;
+    for &byte in tail {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            if byte == 0 || !byte.is_ascii() || byte == b'.' || !word_boundary(byte) {
+                return None;
+            }
+            break;
+        }
+        if width == remaining_digits {
+            return None;
+        }
+        value = value * 10 + u64::from(digit);
+        divisor *= 10;
+        width += 1;
+    }
+    // Both operands are exact in binary64, so division rounds once.
+    Some((value as f64 / divisor as f64, width))
 }
 
 fn locale_token_end(
@@ -1231,8 +1258,22 @@ mod tests {
     fn closed_decimal_tokens_match_the_streaming_scanner() {
         for width in 1..=18 {
             let integer = &b"123456789012345678"[..width];
-            for suffix in [b",", b"-", b".", b"e", b"x", b"\0", b"\xff"] {
-                let input = [integer, suffix, b"42"].concat();
+            for suffix in [
+                b",42".as_slice(),
+                b"-42",
+                b".42",
+                b".42;",
+                b".42e2",
+                b".42e-2",
+                b"..42",
+                b".0000000000000001234",
+                b".",
+                b"e42",
+                b"x42",
+                b"\0",
+                b"\xff",
+            ] {
+                let input = [integer, suffix].concat();
                 let mut streamed = Scanner::default();
                 let mut closed = Scanner::default();
                 let mut token = Token::default();
