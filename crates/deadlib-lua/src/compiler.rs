@@ -1,6 +1,5 @@
 //! Register allocation and Lua 5.1 bytecode emission.
 
-use crate::memory::fallible::Map as HashMap;
 use crate::memory::fallible::{self, SliceExt, VecExt};
 use crate::{
     Error, ErrorKind,
@@ -21,6 +20,7 @@ mod constants;
 mod direct;
 mod expressions;
 mod numeric_templates;
+mod register_map_index;
 mod statements;
 mod tasks;
 mod templates;
@@ -117,7 +117,7 @@ struct Function {
     gc_maps: Vec<[u64; 4]>,
     gc_prefix_start: u8,
     gc_prefix_len: u8,
-    gc_index: HashMap<[u64; 4], u16>,
+    gc_index: register_map_index::Index,
     gc_last: Option<u16>,
     live: [u64; 4],
     debug_hidden: [u64; 4],
@@ -735,8 +735,8 @@ impl<'a> Compiler<'a> {
         // Small functions need only a few maps. Their dense vector avoids both
         // hashing and an additional allocation until a larger index is useful.
         let maps = &self.function.gc_maps;
-        let present = if maps.len() > 16 {
-            self.function.gc_index.get(&mask).copied()
+        let present = if maps.len() > register_map_index::Index::LINEAR_LIMIT {
+            self.function.gc_index.get(maps, &mask)
         } else {
             let index = if narrow {
                 maps.iter().position(|m| m[0] == mask[0])
@@ -749,19 +749,16 @@ impl<'a> Compiler<'a> {
             self.function.gc_last = Some(index);
             return Ok(index);
         }
-        let index = u16::try_from(self.function.gc_maps.len())
+        let index = u16::try_from(maps.len())
             .map_err(|_| self.error(ErrorKind::Limit, "too many GC register maps"))?;
-        self.function.gc_maps.try_push(mask)?;
-        if index == 16 {
-            self.function.gc_index.try_reserve(17)?;
-            for (i, &mask) in self.function.gc_maps.iter().enumerate() {
-                self.function.gc_index.insert(mask, i as u16);
-            }
-        } else if index > 16 {
-            self.function.gc_index.try_reserve(1)?;
-            self.function.gc_index.insert(mask, index);
+        let count = usize::from(index) + 1;
+        let f = &mut self.function;
+        f.gc_index.reserve(&f.gc_maps, count)?;
+        f.gc_maps.try_push(mask)?;
+        if count > register_map_index::Index::LINEAR_LIMIT {
+            f.gc_index.insert(&mask, index);
         }
-        self.function.gc_last = Some(index);
+        f.gc_last = Some(index);
         Ok(index)
     }
     #[cold]
@@ -770,13 +767,7 @@ impl<'a> Compiler<'a> {
         let maps = RegisterMaps::prefix(f.gc_prefix_start, f.gc_prefix_len);
         f.gc_maps.try_extend_from_slice(maps)?;
         f.gc_prefix_len = 0;
-        if maps.len() > 16 {
-            f.gc_index.try_reserve(maps.len())?;
-            for (i, &mask) in maps.iter().enumerate() {
-                f.gc_index.insert(mask, i as u16);
-            }
-        }
-        Ok(())
+        f.gc_index.reserve(maps, maps.len())
     }
     #[inline]
     fn emit(&mut self, op: Op, a: u8, b: u16, c: u32) -> Result<usize, Error> {

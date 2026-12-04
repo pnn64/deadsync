@@ -48,7 +48,7 @@ impl Hasher for Fast {
         self.mix(value as u64);
     }
 }
-fn hash(key: &(impl Hash + ?Sized)) -> usize {
+pub(crate) fn hash(key: &(impl Hash + ?Sized)) -> usize {
     let mut state = Fast(0);
     key.hash(&mut state);
     state.finish() as usize
@@ -59,10 +59,6 @@ impl<K: Eq + Hash, V> Map<K, V> {
     }
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
-    }
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.slots.clear();
     }
     pub(crate) fn get<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
     where
