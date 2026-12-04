@@ -394,7 +394,13 @@ impl<'a> Reader<'a> {
             0 => Some(Constant::Nil),
             1 => Some(Constant::Boolean(r.boolean()?)),
             2 => Some(Constant::Number(f64::from_bits(r.u64()?))),
-            3 => Some(Constant::String(r.boxed()?)),
+            3 => {
+                let bytes = r.bytes()?;
+                r.charge(crate::memory::text::OwnedBytes::allocation_size(
+                    bytes.len(),
+                )?)?;
+                Constant::try_string(bytes).ok()
+            }
             _ => None,
         })?;
         let bindings = self.list(8, |r| {

@@ -83,8 +83,8 @@ pub(crate) fn native_root_bytes(events: &Option<Vec<NativeRootEvent>>) -> usize 
                     NativeRootEvent::Anchor(RootText::Owned(s))
                     | NativeRootEvent::ConstantText(RootText::Owned(s))
                     | NativeRootEvent::DebugString(s) => s.heap_bytes(),
-                    NativeRootEvent::Source(s)
-                    | NativeRootEvent::Constant(crate::bytecode::Constant::String(s)) => s.len(),
+                    NativeRootEvent::Source(s) => s.len(),
+                    NativeRootEvent::Constant(value) => value.owned_bytes(),
                     _ => 0,
                 })
                 .sum::<usize>()

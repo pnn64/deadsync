@@ -3,10 +3,7 @@ use crate::{
     Error,
     bytecode::Constant,
     lexer::Lexeme,
-    memory::{
-        PackedConstants,
-        fallible::{SliceExt, VecExt},
-    },
+    memory::{PackedConstants, fallible::VecExt},
 };
 
 #[derive(Default)]
@@ -227,7 +224,7 @@ impl Constants {
                 end,
             }
         } else {
-            Constant::String(bytes.try_boxed()?)
+            Constant::try_string(bytes)?
         };
         self.append(value, slot, tag)
     }

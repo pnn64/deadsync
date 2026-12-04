@@ -546,7 +546,7 @@ impl Template {
                     Replacement::Original => {}
                     Replacement::Number(value) => *constant = Constant::Number(value),
                     Replacement::Text { start, end } => {
-                        *constant = Constant::String(source[start..end].try_boxed()?);
+                        *constant = Constant::try_string(&source[start..end])?;
                     }
                 }
             }

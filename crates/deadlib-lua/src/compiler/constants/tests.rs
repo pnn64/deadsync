@@ -71,7 +71,7 @@ fn indexed_pool_matches_append_ordered_linear_numeric_and_binary_pooling() {
                 if let Some(last) = bytes.last_mut() {
                     *last = (random >> 16) as u8;
                 }
-                Constant::String(bytes.into_boxed_slice())
+                Constant::try_string(&bytes).unwrap()
             }
         };
         let id = if let Some(i) = expected.iter().position(|v| equivalent(v, &value)) {
@@ -113,8 +113,7 @@ fn collided_wrapped_clusters_keep_full_equality_and_stable_ids_after_growth() {
     assert_ne!(*pool.slots.last().unwrap(), 0);
     for (i, key) in keys.iter().enumerate().rev() {
         assert_eq!(
-            pool.intern(Constant::String(key.clone().into_boxed_slice()))
-                .unwrap(),
+            pool.intern(Constant::try_string(&key).unwrap()).unwrap(),
             Some(i as u32)
         );
     }
