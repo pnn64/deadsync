@@ -705,6 +705,8 @@ impl Parser {
                 let values = self.rlist(input)?;
                 self.raccount(input, |r, cx| r.arguments(cx.ast.ids(values)))?;
                 self.rexpect(input, Kind::RParen)?;
+                let last = *self.ast.ids(values).last().expect("nonempty argument list");
+                self.ast.exprs[last].1.discharge = self.previous_line;
                 Ok(values)
             }
             Kind::LBrace => {

@@ -1739,6 +1739,8 @@ impl Parser {
                     let values = self.list;
                     self.account(input, |r, cx| r.arguments(cx.ast.ids(values)))?;
                     self.close(Kind::RParen, Kind::LParen, line)?;
+                    let last = *self.ast.ids(values).last().expect("nonempty argument list");
+                    self.ast.exprs[last].1.discharge = self.previous_line;
                 }
                 Task::ArgsTable => self.list = self.one(self.expr)?,
                 Task::Table => {

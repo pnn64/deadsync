@@ -590,7 +590,6 @@ impl Frontend<'_> {
             loop {
                 let arg = self.alloc()?;
                 let value = self.expression(arg, 0, depth + 1)?;
-                let argument_end = self.previous_line;
                 argc += 1;
                 if self.take(Kind::Comma)? {
                     self.compiler.line = self.previous_line;
@@ -602,11 +601,7 @@ impl Frontend<'_> {
                     self.compiler.function.code[pc].c = OPEN;
                     argc = OPEN_ARGS;
                 } else {
-                    self.compiler.line = if self.short_arithmetic {
-                        argument_end
-                    } else {
-                        self.previous_line
-                    };
+                    self.compiler.line = self.previous_line;
                     self.write(value, arg)?;
                 }
                 break;
@@ -974,7 +969,11 @@ impl Frontend<'_> {
                 return Err(self.unsupported());
             }
             let line = self.previous_line;
-            self.compiler.line = line;
+            self.compiler.line = if self.token.kind == Kind::Comma {
+                self.token.end_line
+            } else {
+                line
+            };
             self.write(value, destination)?;
             if !self.take(Kind::Comma)? {
                 self.compiler.line = line;
