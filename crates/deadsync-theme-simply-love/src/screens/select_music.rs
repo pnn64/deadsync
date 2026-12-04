@@ -12825,6 +12825,7 @@ pub struct MusicWheelRuntimeToken {
     play_style: profile_data::PlayStyle,
     fetch_allowed: bool,
     policy: crate::views::SelectMusicWheelPolicyView,
+    show_golf_pars: bool,
 }
 
 pub fn music_wheel_runtime_token(state: &State) -> MusicWheelRuntimeToken {
@@ -12841,6 +12842,7 @@ pub fn music_wheel_runtime_token(state: &State) -> MusicWheelRuntimeToken {
         play_style,
         fetch_allowed: allow_gs_fetch_for_selection(state),
         policy: state.policy.wheel,
+        show_golf_pars: state.policy.presentation.show_golf_pars,
     }
 }
 
@@ -12871,7 +12873,13 @@ pub fn music_wheel_runtime_request(state: &State) -> MusicWheelRuntimeRequest<'_
         ],
         play_style,
         Some(&state.wheel_song_meta),
-        meter_sort_section_meter(state.sort_mode, state.expanded_pack_name.as_deref()),
+        music_wheel::WheelSlotOptions {
+            sort_meter: meter_sort_section_meter(
+                state.sort_mode,
+                state.expanded_pack_name.as_deref(),
+            ),
+            show_golf_pars: state.policy.presentation.show_golf_pars,
+        },
     );
     let (selected_chart_hashes, selected_is_srpg, selected_is_itl) =
         match slots[MUSIC_WHEEL_SLOT_COUNT / 2] {
@@ -17627,6 +17635,11 @@ mod tests {
     fn wheel_runtime_token_tracks_selection_and_content_sources() {
         let mut state = init_placeholder();
         let stable = super::music_wheel_runtime_token(&state);
+        assert_eq!(stable, super::music_wheel_runtime_token(&state));
+
+        state.policy.presentation.show_golf_pars = true;
+        assert_ne!(stable, super::music_wheel_runtime_token(&state));
+        state.policy.presentation.show_golf_pars = false;
         assert_eq!(stable, super::music_wheel_runtime_token(&state));
 
         state.selected_index = 1;
