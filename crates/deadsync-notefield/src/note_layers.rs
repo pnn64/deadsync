@@ -89,6 +89,7 @@ impl PreparedTapColumn {
 pub(crate) struct NoteLayerPlan {
     columns: Box<[PreparedTapColumn]>,
     layers: LayerBindings,
+    pub(crate) has_fixed_model_notes: bool,
 }
 
 impl NoteLayerPlan {
@@ -97,7 +98,11 @@ impl NoteLayerPlan {
         mut slot_index: impl FnMut(&S) -> Option<SlotCacheIndex>,
     ) -> Self {
         let mut bindings = LayerBindings::default();
-        for layers in skin.note_layers.iter().chain(&skin.lift_note_layers) {
+        let note_layers = || skin.note_layers.iter().chain(&skin.lift_note_layers);
+        let has_fixed_model_notes = note_layers().flat_map(|layers| layers.iter()).any(|slot| {
+            slot.model().is_some() && slot.fixed_model_draw().is_some_and(|draw| draw.visible)
+        });
+        for layers in note_layers() {
             bindings.register(layers, &mut slot_index);
         }
         for hold in [&skin.hold, &skin.roll]
@@ -171,6 +176,7 @@ impl NoteLayerPlan {
         Self {
             columns,
             layers: bindings,
+            has_fixed_model_notes,
         }
     }
 
