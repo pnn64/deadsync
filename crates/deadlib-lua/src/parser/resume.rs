@@ -397,14 +397,17 @@ impl Parser {
         }
         bytes
     }
-    /// Size the node arenas for a complete source. Lua source averages about
-    /// one expression per 11 bytes, so most sources never grow these arenas.
+    /// Reserve node storage before parsing a complete source.
     fn presize(&mut self, source: usize) -> Result<(), Error> {
         let expressions = source / 8 + 8;
         fallible::reserve(&mut self.ast.exprs, expressions)?;
         self.resources.reserve_values(expressions)?;
-        fallible::reserve(&mut self.ast.stmts, source / 32 + 4)?;
-        fallible::reserve(&mut self.ast.ids, expressions)?;
+        // A wide constructor can account for most of a large chunk's bytes.
+        // Its fields occupy a separate arena, so reserve statements and lists
+        // at the usual rate only up to the source-reuse limit.
+        let auxiliary_source = source.min(SOURCE_REUSE_LIMIT);
+        fallible::reserve(&mut self.ast.stmts, auxiliary_source / 32 + 4)?;
+        fallible::reserve(&mut self.ast.ids, auxiliary_source / 8 + 8)?;
         fallible::reserve(&mut self.tasks, 64)?;
         Ok(())
     }
