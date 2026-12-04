@@ -68,6 +68,16 @@ impl<T: Send + Sync + 'static> Shared<T, true> {
             std::slice::from_raw_parts(data, header.layout.size() - start)
         }
     }
+
+    pub(crate) fn get_mut(&mut self) -> Option<&mut T> {
+        if !self.is_sole_owner() {
+            return None;
+        }
+        // SAFETY: suffix owners always refer to the unprojected value. The
+        // Acquire uniqueness check follows the other owners' Release drops.
+        // With no weak references, no new owner can appear through &mut self.
+        Some(unsafe { self.value.as_mut() })
+    }
 }
 
 impl<T: Send + Sync + 'static, const SUFFIX: bool> Shared<T, SUFFIX> {

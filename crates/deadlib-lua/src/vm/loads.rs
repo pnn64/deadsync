@@ -73,12 +73,9 @@ pub(super) struct Spare {
 }
 
 impl Spare {
-    pub(super) fn collect_with_load_buffers<R>(
-        &mut self,
-        collect: impl FnOnce(&mut BindingPool) -> R,
-    ) -> R {
-        let bindings = &mut self.bindings;
-        self.compiler.collect_with_code_pool(|| collect(bindings))
+    pub(super) fn recycle_program(&mut self, program: &mut LoadedProgram) {
+        self.bindings.recycle(program);
+        self.compiler.recycle_code(&mut program.data);
     }
 }
 

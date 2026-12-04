@@ -2235,21 +2235,14 @@ impl Vm {
                     let bytes = &mut self.object_payload_bytes;
                     let memory = self.registers.memory();
                     let recycle = memory.allocator().is_none() && memory.budget_usage().is_none();
-                    let programs = &mut self.programs;
-                    let mut collect = |mut bindings: Option<&mut loads::BindingPool>| {
-                        programs.sweep_with(&mut cursor, budget, |programs, index| {
+                    let mut spare = recycle.then_some(&mut self.compile_spare);
+                    self.programs
+                        .sweep_with(&mut cursor, budget, |programs, index| {
                             *bytes -= program_bytes(&programs[index]);
-                            if let Some(pool) = &mut bindings {
-                                pool.recycle(&mut programs[index]);
+                            if let Some(spare) = &mut spare {
+                                spare.recycle_program(&mut programs[index]);
                             }
                         })
-                    };
-                    if recycle {
-                        self.compile_spare
-                            .collect_with_load_buffers(|pool| collect(Some(pool)))
-                    } else {
-                        collect(None)
-                    }
                 }
                 6 => {
                     let later = self
