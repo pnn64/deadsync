@@ -160,12 +160,12 @@ impl<'a> Compiler<'a> {
                 // Lua 5.1 reserves constructor slots before evaluating fields.
                 // Those hints affect collision placement and thus pairs order.
                 let fields = self.ast.fields(*fields);
-                let records = fields.iter().filter(|field| field.key().is_some()).count();
+                let records = fields.iter().filter(|field| field.is_record()).count();
                 let mut array = fields.len() - records;
-                if fields
-                    .last()
-                    .is_some_and(|field| field.key().is_none() && self.multiple(field.value))
-                {
+                if fields.last().is_some_and(|field| {
+                    let (key, value) = field.parts(self.ast);
+                    key.is_none() && self.multiple(value)
+                }) {
                     array -= 1;
                 }
                 let (array, records) = (constructor_hint(array), constructor_hint(records));
@@ -587,8 +587,8 @@ impl<'a> Compiler<'a> {
         fields: &[TableField],
     ) -> Result<(), Error> {
         while let Some(&field) = fields.get(state.index) {
-            let value = field.value;
-            if let Some(key) = field.key() {
+            let (key, value) = field.parts(self.ast);
+            if let Some(key) = key {
                 if let Some(constant) = self.constant_operand(key)? {
                     let reg = self.alloc(1)?;
                     const RK_LAST: u32 = u16::MAX as u32 - RK;
@@ -691,10 +691,11 @@ impl<'a> Compiler<'a> {
         for group in fields[state.index..].chunks_exact(BATCH) {
             if self.function.code.len() > u32::MAX as usize - BATCH - 1
                 || !group.iter().all(|field| {
-                    field.key().is_none()
-                        && (self.ast.literal_number(field.value).is_some()
+                    let (key, value) = field.parts(self.ast);
+                    key.is_none()
+                        && (self.ast.literal_number(value).is_some()
                             || matches!(
-                                self.ast.exprs[field.value].0,
+                                self.ast.exprs[value].0,
                                 Expr::Nil | Expr::Boolean(_) | Expr::Number(_) | Expr::String(_)
                             ))
                 })
@@ -704,9 +705,10 @@ impl<'a> Compiler<'a> {
             let mut batch = template;
             let mut visible = 0;
             for (entry, field) in batch[..BATCH].iter_mut().zip(group) {
-                let (expr, span) = &self.ast.exprs[field.value];
+                let (_, id) = field.parts(self.ast);
+                let (expr, span) = &self.ast.exprs[id];
                 self.line = span.discharge;
-                let slot = if let Some(n) = self.ast.literal_number(field.value) {
+                let slot = if let Some(n) = self.ast.literal_number(id) {
                     self.constant(Constant::Number(n))?
                 } else {
                     match expr {
@@ -766,15 +768,16 @@ impl<'a> Compiler<'a> {
         }
 
         for field in &fields[state.index..] {
-            let Some(key) = field.key() else {
+            let (key, id) = field.parts(self.ast);
+            let Some(key) = key else {
                 break;
             };
             let (Expr::String(text), key_span) = &self.ast.exprs[key] else {
                 break;
             };
-            let (value, value_span) = &self.ast.exprs[field.value];
+            let (value, value_span) = &self.ast.exprs[id];
             if self.ast.constant_operand(key).is_some()
-                || self.rk_operand(field.value)
+                || self.rk_operand(id)
                 || self.function.code.len() > u32::MAX as usize - 3
             {
                 break;
@@ -784,7 +787,7 @@ impl<'a> Compiler<'a> {
                 Expr::Boolean(value) => Constant::Boolean(*value),
                 Expr::Number(value) => Constant::Number(*value),
                 _ => {
-                    let Some(number) = self.ast.literal_number(field.value) else {
+                    let Some(number) = self.ast.literal_number(id) else {
                         break;
                     };
                     Constant::Number(number)
@@ -858,9 +861,8 @@ impl<'a> Compiler<'a> {
                 unreachable!()
             };
             let fields = self.ast.fields(*fields);
-            self.line = self.ast.exprs[fields[state.index].key().expect("constant key")]
-                .1
-                .discharge;
+            let (key_expr, _) = fields[state.index].parts(self.ast);
+            self.line = self.ast.exprs[key_expr.expect("constant key")].1.discharge;
             self.emit(Op::Load, key, 0, constant)?;
             self.function.debug_hidden[usize::from(key) / 64] |= 1u64 << (key % 64);
             self.debug_line(0);

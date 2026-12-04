@@ -194,25 +194,72 @@ const _: () = {
     assert!(size_of::<(Stmt, u32)>() == 48);
 };
 
-/// A constructor field in the AST. The largest usize cannot index an
-/// expression arena and denotes a value with an implicit array index.
+/// A constructor field in the AST. Large expression indices use the same
+/// arena through a side entry, keeping ordinary fields at eight bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TableField {
-    key: ExprId,
-    pub(crate) value: ExprId,
+    key: u32,
+    value: u32,
 }
 
 impl TableField {
-    pub(crate) fn new(key: Option<ExprId>, value: ExprId) -> Self {
-        Self {
-            key: key.unwrap_or(usize::MAX),
-            value,
+    const LIST: u32 = u32::MAX;
+    const WIDE_RECORD: u32 = u32::MAX - 1;
+    const WIDE_LIST: u32 = u32::MAX - 2;
+
+    fn try_new(key: Option<ExprId>, value: ExprId, ast: &mut Ast) -> Result<Self, Error> {
+        use crate::memory::fallible::VecExt;
+
+        if value <= u32::MAX as usize && key.is_none_or(|key| key < Self::WIDE_LIST as usize) {
+            return Ok(Self {
+                key: key.map_or(Self::LIST, |key| key as u32),
+                value: value as u32,
+            });
         }
+        let index = u32::try_from(ast.overflow_fields.len()).map_err(|_| Error::memory())?;
+        ast.overflow_fields.try_push((key, value))?;
+        Ok(Self {
+            key: if key.is_some() {
+                Self::WIDE_RECORD
+            } else {
+                Self::WIDE_LIST
+            },
+            value: index,
+        })
     }
 
-    pub(crate) fn key(self) -> Option<ExprId> {
-        (self.key != usize::MAX).then_some(self.key)
+    #[inline]
+    pub(crate) fn is_record(self) -> bool {
+        !matches!(self.key, Self::LIST | Self::WIDE_LIST)
     }
+
+    #[inline]
+    pub(crate) fn parts(self, ast: &Ast) -> (Option<ExprId>, ExprId) {
+        let value = self.value as usize;
+        match self.key {
+            Self::LIST => (None, value),
+            Self::WIDE_RECORD | Self::WIDE_LIST => ast.overflow_fields[value],
+            key => (Some(key as usize), value),
+        }
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn constructor_fields_keep_full_expression_indices() {
+    let mut ast = Ast::default();
+    for (key, value) in [
+        (None, 42),
+        (Some(0), 43),
+        (Some(u32::MAX as usize), 44),
+        (None, u32::MAX as usize + 1),
+        (Some(u32::MAX as usize + 1), u32::MAX as usize + 2),
+    ] {
+        let field = TableField::try_new(key, value, &mut ast).unwrap();
+        assert_eq!(field.is_record(), key.is_some());
+        assert_eq!(field.parts(&ast), (key, value));
+    }
+    assert_eq!(ast.overflow_fields.len(), 3);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -234,6 +281,7 @@ pub(crate) struct Ast {
     pub ids: Vec<usize>,
     pub names: Vec<Lexeme>,
     pub fields: Vec<TableField>,
+    overflow_fields: Vec<(Option<ExprId>, ExprId)>,
     pub arms: Vec<(ExprId, Block)>,
     pub body: Block,
     pub end_line: u32,
@@ -253,6 +301,7 @@ impl Ast {
         self.ids.clear();
         self.names.clear();
         self.fields.clear();
+        self.overflow_fields.clear();
         self.arms.clear();
         self.body = Span::default();
         self.end_line = 0;
@@ -344,6 +393,7 @@ impl Ast {
             + self.names.capacity() * size_of::<Lexeme>()
             + self.names.iter().map(|n| n.heap_bytes()).sum::<usize>()
             + self.fields.capacity() * size_of::<TableField>()
+            + self.overflow_fields.capacity() * size_of::<(Option<ExprId>, ExprId)>()
             + self.arms.capacity() * size_of::<(ExprId, Block)>()
     }
 }
