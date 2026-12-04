@@ -269,6 +269,8 @@ fn numeric_file_writes_match_ordinary_dispatch_across_flushes() {
             io.write('n', i, ' = ', (i - 3) / 2 + 5, '\n')
         end
         for i = 0, -13, -2 do io.write(i, ':', -i, '\0') end
+        for i = 1, 201 do io.write('literal\0\n') end
+        for i = 37, 1, -3 do io.write('') end
         local count = 0
         local output = io
         local write = output.write
