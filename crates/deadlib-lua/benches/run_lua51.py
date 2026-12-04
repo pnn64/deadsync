@@ -35,12 +35,17 @@ def run_sample(
     binary: Path, source: Path, directory: Path, name: str, sample: int,
     environment: dict[str, str], timeout: float, cpu: int | None = None,
     allocations: bool = False,
+    engine: str = "deadlua",
 ) -> dict:
     cwd = directory / name / str(sample)
     shutil.copytree(source, cwd)
     # Cargo/Git do not retain the archive's empty module-search directory.
     (cwd / "libs/P1").mkdir(parents=True, exist_ok=True)
-    child_command = [str(binary), "rust-bench", name]
+    mode = "rust-bench" if engine == "deadlua" else "allocations" if allocations else "cycles"
+    child_command = [str(binary), mode, name]
+    if cpu is not None and sys.platform == "linux":
+        # Set affinity before the child starts, including for very short fixtures.
+        child_command = ["taskset", "-c", str(cpu), *child_command]
     child = subprocess.Popen(child_command, cwd=cwd, env=environment,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE,
@@ -53,7 +58,7 @@ def run_sample(
                 child.kill()
                 child.communicate()
                 raise ctypes.WinError()
-        else:
+        elif sys.platform != "linux":
             os.sched_setaffinity(child.pid, {cpu})
     expired = False
     try:
@@ -83,7 +88,7 @@ def run_sample(
                         and child.returncode == 1 and not expired
                         and any(line.startswith("FAIL\tRuntime\t59\t")
                                 and line.endswith(": Permission denied") for line in error.splitlines()))
-    row = dict(file=name, sample=sample, command=child_command, exit=child.returncode,
+    row = dict(file=name, sample=sample, engine=engine, command=child_command, exit=child.returncode,
                timeout=expired, status="pass" if passed else
                "platform-expected-failure" if platform_failure else "fail",
                stdout=stdout.decode("utf-8", "replace"), stderr=error)
@@ -95,6 +100,69 @@ def run_sample(
             row.update(nanoseconds=int(record[2]),
                        cycles=int(record[3]) if record[3] != "unavailable" else None)
     return row
+
+
+def build_luajit(source: Path, bench: Path, directory: Path) -> tuple[Path, dict]:
+    archive = source / "src/libluajit.a"
+    binary = directory / "official_luajit"
+    command = ["cc", "-std=c99", "-O2", "-Wall", "-Wextra", "-I", str(source / "src"),
+               str(bench / "official_luajit.c"), str(archive), "-Wl,-E", "-lm", "-ldl",
+               "-o", str(binary)]
+    subprocess.run(command, check=True)
+    revision = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"],
+                              capture_output=True, text=True)
+    # A source archive can be a subdirectory of this repository, so only use
+    # Git's answer when its checkout root is the LuaJIT directory itself.
+    root = subprocess.run(["git", "-C", str(source), "rev-parse", "--show-toplevel"],
+                          capture_output=True, text=True)
+    commit = (revision.stdout.strip()
+              if revision.returncode == root.returncode == 0
+              and Path(root.stdout.strip()).resolve() == source else None)
+    return binary, dict(source=str(source), revision=commit, archive_sha256=sha256(archive),
+                        binary=str(binary), binary_sha256=sha256(binary), build_command=command,
+                        jit="enabled", bootstrap_aliases={"math.mod": "math.fmod",
+                                                          "string.gfind": "string.gmatch"})
+
+
+def compare(rows: list[dict], files: list[str], samples: int, allocations: bool) -> dict:
+    by_run = {(row["file"], row["sample"], row["engine"]): row for row in rows}
+
+    def value(row: dict, metric: str) -> int | None:
+        if metric == "cycles":
+            return row["cycles"]
+        counts = row["allocations"]
+        return counts["fresh"] + counts["resized"] if metric == "requests" else counts[metric]
+
+    result = {}
+    for name in files:
+        pairs = [(by_run.get((name, sample, "deadlua")), by_run.get((name, sample, "luajit")))
+                 for sample in range(samples)]
+        passed = [(rust, jit) for rust, jit in pairs if rust and jit
+                  and rust["status"] == jit["status"] == "pass"]
+        if len(passed) != samples:
+            result[name] = dict(status="incomplete", samples=len(passed))
+            continue
+        metrics = {}
+        for metric in ("requests", "growth_bytes") if allocations else ("cycles",):
+            values = [(value(rust, metric), value(jit, metric)) for rust, jit in passed]
+            if any(rust is None or jit is None or (metric == "cycles" and not min(rust, jit))
+                   for rust, jit in values):
+                result[name] = dict(status="counter-unavailable", samples=len(passed))
+                break
+            ratios = [rust / jit if jit else (1.0 if rust == 0 else None)
+                      for rust, jit in values]
+            metrics[metric] = dict(
+                deadlua_median=statistics.median(rust for rust, _ in values),
+                luajit_median=statistics.median(jit for _, jit in values),
+                median_ratio=None if None in ratios else statistics.median(ratios),
+            )
+        else:
+            # Growth is reported separately. An allocation request is an
+            # allocation or a resize, regardless of its requested byte size.
+            ratio = metrics["requests" if allocations else "cycles"]["median_ratio"]
+            status = "within-1-percent" if ratio is not None and ratio <= 1.01 else "over-1-percent"
+            result[name] = dict(status=status, samples=len(passed), metrics=metrics)
+    return result
 
 
 def profiled_build(
@@ -179,6 +247,10 @@ def main() -> None:
                         help="Use an explicit Cargo host target when applying a saved profile")
     parser.add_argument("--allocations", action="store_true",
                         help="Count allocator requests in a separate build without cycle timings")
+    parser.add_argument("--luajit-source", type=Path,
+                        help="Measure against a checkout with a built src/libluajit.a (Linux x86-64)")
+    parser.add_argument("--require-parity", action="store_true",
+                        help="Fail unless all requested files compare within 1%% in this mode")
     args = parser.parse_args()
     if args.samples < 1 or args.timeout <= 0 or (args.cpu is not None and args.cpu < 0):
         parser.error("samples and timeout must be positive; CPU must be nonnegative")
@@ -186,6 +258,14 @@ def main() -> None:
         parser.error(f"profile file does not exist: {args.pgo_profile}")
     if args.pgo_profile_explicit_target and args.pgo_profile is None:
         parser.error("--pgo-profile-explicit-target requires --pgo-profile")
+    if args.require_parity and args.luajit_source is None:
+        parser.error("--require-parity requires --luajit-source")
+    if args.luajit_source is not None:
+        if sys.platform != "linux" or os.uname().machine != "x86_64":
+            parser.error("--luajit-source requires Linux x86-64")
+        args.luajit_source = args.luajit_source.resolve()
+        if not (args.luajit_source / "src/libluajit.a").is_file():
+            parser.error("--luajit-source requires a built src/libluajit.a")
 
     bench = Path(__file__).resolve().parent
     root = bench.parents[2]
@@ -201,6 +281,8 @@ def main() -> None:
     paths = sorted((crate / "src").rglob("*.rs"))
     paths += [crate / "Cargo.toml", crate / "build.rs", crate / "examples/official_suite.rs",
               Path(__file__).resolve()]
+    if args.luajit_source is not None:
+        paths.append(bench / "official_luajit.c")
     if args.pgo:
         paths.append(bench / "pgo" / PGO_DYNAMIC)
     if args.allocations:
@@ -229,8 +311,13 @@ def main() -> None:
         built = target / f"release/examples/official_suite{suffix}"
     binary = directory / f"official_suite{suffix}"
     shutil.copy2(built, binary)
+    engines = {"deadlua": binary}
+    lua_jit = None
+    if args.luajit_source is not None:
+        engines["luajit"], lua_jit = build_luajit(args.luajit_source, bench, directory)
     jobs = [(name, sample) for sample in range(args.samples) for name in args.files]
-    random.Random(51051).shuffle(jobs)
+    order = random.Random(51051)
+    order.shuffle(jobs)
     rows = []
     failed = set()
     output = args.output.resolve() if args.output else directory / "results.json"
@@ -246,21 +333,29 @@ def main() -> None:
         metadata["profile_guided"] = pgo
     if args.allocations:
         metadata["measurement"] = "successful Rust global allocator requests during dofile"
+    if lua_jit is not None:
+        metadata["luajit"] = lua_jit
+        if args.allocations:
+            metadata["measurement"] += " and successful LuaJIT lua_Alloc requests during dofile"
     for name, sample in jobs:
-        if name in failed:
-            continue
-        row = run_sample(binary, source, directory / "runs", name, sample,
-                         environment, args.timeout, args.cpu, args.allocations)
-        if row["status"] != "pass":
-            failed.add(name)
-        rows.append(row)
-        output.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-        print(name, sample, row["status"], flush=True)
+        pair = list(engines)
+        order.shuffle(pair)
+        for engine in pair:
+            if (engine, name) in failed:
+                continue
+            row = run_sample(engines[engine], source, directory / "runs" / engine, name, sample,
+                             environment, args.timeout, args.cpu, args.allocations, engine)
+            if row["status"] != "pass":
+                failed.add((engine, name))
+            rows.append(row)
+            output.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+            print(engine, name, sample, row["status"], flush=True)
     if any(sha256(root / name) != expected for name, expected in hashes.items()):
         raise SystemExit("crate sources changed during benchmark; results cannot be attributed")
     summary = {}
     for name in args.files:
-        passed = [row for row in rows if row["file"] == name and row["status"] == "pass"]
+        passed = [row for row in rows if row["file"] == name and row["status"] == "pass"
+                  and row["engine"] == "deadlua"]
         if not passed:
             continue
         if args.allocations:
@@ -276,9 +371,14 @@ def main() -> None:
             median_cycles=statistics.median(cycles) if cycles else None,
         )
     metadata["summary"] = summary
+    if lua_jit is not None:
+        metadata["comparison"] = compare(rows, args.files, args.samples, args.allocations)
     output.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     print(output)
     if any(r["status"] == "fail" for r in rows):
+        raise SystemExit(1)
+    if args.require_parity and any(row["status"] != "within-1-percent"
+                                   for row in metadata["comparison"].values()):
         raise SystemExit(1)
 
 
