@@ -778,8 +778,24 @@ impl<'a> Compiler<'a> {
         }
         Ok(())
     }
-    fn emit(&mut self, op: Op, a: u8, mut b: u16, mut c: u32) -> Result<usize, Error> {
-        if op.rk_c() {
+    #[inline]
+    fn emit(&mut self, op: Op, a: u8, b: u16, c: u32) -> Result<usize, Error> {
+        self.emit_with_operands::<true>(op, a, b, c)
+    }
+    #[inline]
+    fn emit_direct(&mut self, op: Op, a: u8, b: u16, c: u32) -> Result<usize, Error> {
+        // The direct parser emits RK operands as it parses them.
+        debug_assert!(op != Op::Load || b & RK_LOAD == 0);
+        self.emit_with_operands::<false>(op, a, b, c)
+    }
+    fn emit_with_operands<const FOLD_RK: bool>(
+        &mut self,
+        op: Op,
+        a: u8,
+        mut b: u16,
+        mut c: u32,
+    ) -> Result<usize, Error> {
+        if FOLD_RK && op.rk_c() {
             while let Some(load) = self.function.code.last().copied().filter(|load| {
                 load.op == Op::Load
                     && load.b & RK_LOAD != 0

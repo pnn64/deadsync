@@ -17,7 +17,7 @@ impl Frontend<'_> {
             self.alloc()?
         };
         self.compiler.line = load_line;
-        let create = self.compiler.emit(Op::NewTable, table, 0, 0)?;
+        let create = self.compiler.emit_direct(Op::NewTable, table, 0, 0)?;
         let list_base = u16::from(table) + 1;
         let mut array = 0;
         let mut records = 0;
@@ -81,7 +81,7 @@ impl Frontend<'_> {
                     self.compiler.alloc(1)?;
                 }
                 self.compiler
-                    .emit(Op::SetTable, table, key, u32::from(operand))?;
+                    .emit_direct(Op::SetTable, table, key, u32::from(operand))?;
                 self.compiler.reset(u16::from(scratch));
                 records += 1;
                 continue;
@@ -97,7 +97,7 @@ impl Frontend<'_> {
                 call.c = OPEN;
                 self.compiler.line = call.line;
                 self.compiler
-                    .emit(Op::SetList, table, OPEN_ARGS, flushed + 1)?;
+                    .emit_direct(Op::SetList, table, OPEN_ARGS, flushed + 1)?;
                 self.compiler.reset(list_base);
                 pending = 0;
                 break;
@@ -107,7 +107,7 @@ impl Frontend<'_> {
             array += 1;
             if pending == 50 {
                 self.compiler
-                    .emit(Op::SetList, table, pending, flushed + 1)?;
+                    .emit_direct(Op::SetList, table, pending, flushed + 1)?;
                 self.compiler.reset(list_base);
                 flushed += u32::from(pending);
                 pending = 0;
@@ -117,13 +117,14 @@ impl Frontend<'_> {
         self.compiler.line = self.previous_line;
         if pending != 0 {
             self.compiler
-                .emit(Op::SetList, table, pending, flushed + 1)?;
+                .emit_direct(Op::SetList, table, pending, flushed + 1)?;
         }
         let create = &mut self.compiler.function.code[create];
         create.b = constructor_hint(array);
         create.c = u32::from(constructor_hint(records));
         if table != dst {
-            self.compiler.emit(Op::Move, dst, u16::from(table), 0)?;
+            self.compiler
+                .emit_direct(Op::Move, dst, u16::from(table), 0)?;
         }
         self.compiler.reset(saved);
         Ok(Value::Register(dst))
