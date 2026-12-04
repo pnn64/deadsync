@@ -641,6 +641,39 @@ impl SongData {
                 .count()
     }
 
+    /// Returns the last step index at this meter, in the same order used by
+    /// `chart_for_steps_index`.
+    #[must_use]
+    pub fn steps_index_for_meter(&self, chart_type: &str, meter: u32) -> Option<usize> {
+        let mut seen_standard = 0u8;
+        let mut last_standard = None;
+        let mut edits_through_meter = 0;
+        let mut has_edit_at_meter = false;
+        for chart in &self.charts {
+            if !chart.chart_type.eq_ignore_ascii_case(chart_type) {
+                continue;
+            }
+            if let Some(index) = standard_difficulty_index(&chart.difficulty) {
+                let bit = 1 << index;
+                // Standard slots take the first chart for each difficulty.
+                if seen_standard & bit == 0 && chart.meter == meter {
+                    last_standard = last_standard.max(Some(index));
+                }
+                seen_standard |= bit;
+            } else if chart.difficulty.eq_ignore_ascii_case("edit") && chart.meter <= meter {
+                edits_through_meter += 1;
+                has_edit_at_meter |= chart.meter == meter;
+            }
+        }
+        if has_edit_at_meter {
+            // Meter is the primary edit sort key. The last matching edit is
+            // preceded by all lower meters and every other edit at this meter.
+            Some(STANDARD_DIFFICULTY_COUNT + edits_through_meter - 1)
+        } else {
+            last_standard
+        }
+    }
+
     #[inline]
     #[must_use]
     pub fn best_steps_index(
@@ -1063,6 +1096,27 @@ mod tests {
         chart.max_bpm = 620.0;
 
         assert_eq!(song.formatted_chart_display_bpm(Some(&chart)), "155");
+    }
+
+    #[test]
+    fn meter_lookup_matches_reverse_step_order() {
+        let mut song = song_with_charts(&[
+            "Challenge", "Edit", "HARD", "challenge", "Easy", "eDiT", "Edit", "Medium",
+            "Other", "Edit",
+        ]);
+        for (chart, meter) in song.charts.iter_mut().zip([10, 12, 9, 9, 9, 12, 8, 8, 13, 14]) {
+            chart.meter = meter;
+        }
+        song.charts[9].chart_type = "dance-double".into();
+        for chart_type in ["Dance-Single", "dance-double", "pump-single"] {
+            for meter in 0..=15 {
+                let expected = (0..song.steps_len(chart_type)).rev().find(|&index| {
+                    song.chart_for_steps_index(chart_type, index)
+                        .is_some_and(|chart| chart.meter == meter)
+                });
+                assert_eq!(song.steps_index_for_meter(chart_type, meter), expected);
+            }
+        }
     }
 
     #[test]

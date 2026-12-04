@@ -1738,6 +1738,7 @@ pub struct State {
     /// throughput, and allocation churn. Worst-case cached-sort switching work
     /// is the subsequent bounded visible-list rebuild.
     all_entries: Arc<[MusicWheelEntry]>,
+    wheel_sections: WheelSectionIndex,
     series_entries: Arc<[MusicWheelEntry]>,
     group_entries: Arc<[MusicWheelEntry]>,
     folder_stats: FolderStatsCache,
@@ -2220,33 +2221,11 @@ pub fn apply_player_join(
     prime_displayed_chart_data(state);
 }
 
-fn meter_steps_index(song: &SongData, chart_type: &str, meter: u32) -> Option<usize> {
-    (0..song.steps_len(chart_type)).rev().find(|&index| {
-        song.chart_for_steps_index(chart_type, index)
-            .is_some_and(|chart| chart.meter == meter)
-    })
-}
-
 fn meter_sort_section_meter(sort_mode: WheelSortMode, section: Option<&str>) -> Option<u32> {
     if sort_mode != WheelSortMode::Meter {
         return None;
     }
     section?.parse().ok()
-}
-
-fn wheel_steps_index(
-    song: &SongData,
-    chart_type: &str,
-    sort_mode: WheelSortMode,
-    section: Option<&str>,
-    preferred: usize,
-) -> Option<usize> {
-    if let Some(meter) = meter_sort_section_meter(sort_mode, section)
-        && let Some(index) = meter_steps_index(song, chart_type, meter)
-    {
-        return Some(index);
-    }
-    song.best_steps_index(chart_type, preferred)
 }
 
 fn select_wheel_steps(state: &mut State, song: &SongData) {
@@ -2257,30 +2236,25 @@ fn select_wheel_steps(state: &mut State, song: &SongData) {
             Some(MusicWheelEntry::Random(_))
         )
     });
-    if let Some(index) = wheel_steps_index(
-        song,
-        chart_type,
-        state.sort_mode,
-        section,
-        state.preferred_difficulty_index,
-    ) {
+    let meter_index = meter_sort_section_meter(state.sort_mode, section)
+        .and_then(|meter| song.steps_index_for_meter(chart_type, meter));
+    if let Some(index) = meter_index
+        .or_else(|| song.best_steps_index(chart_type, state.preferred_difficulty_index))
+    {
         state.selected_steps_index = index;
     }
-    if let Some(index) = wheel_steps_index(
-        song,
-        chart_type,
-        state.sort_mode,
-        section,
-        state.p2_preferred_difficulty_index,
-    ) {
+    if let Some(index) = meter_index
+        .or_else(|| song.best_steps_index(chart_type, state.p2_preferred_difficulty_index))
+    {
         state.p2_selected_steps_index = index;
     }
 }
 
 fn rebuild_displayed_entries(state: &mut State) {
+    state.wheel_sections.sync(&state.all_entries);
     fill_displayed_entries(
         &mut state.entries,
-        &state.all_entries,
+        &state.wheel_sections,
         state.expanded_series_name.as_deref(),
         state.expanded_pack_name.as_deref(),
         state.policy.interaction.wheel_style,
@@ -2312,6 +2286,35 @@ fn clear_wheel_item_bg(state: &mut State) {
     state.wheel_item_bg_layout = None;
 }
 
+/// Boundaries between contiguous song runs in the current immutable sort.
+/// Reopening a section can skip hidden runs entirely. A replacement sort
+/// rebuilds the boundaries and reuses their storage.
+#[derive(Default)]
+struct WheelSectionIndex {
+    source: Arc<[MusicWheelEntry]>,
+    boundaries: Vec<usize>,
+    has_pack_headers: bool,
+}
+
+impl WheelSectionIndex {
+    fn sync(&mut self, source: &Arc<[MusicWheelEntry]>) {
+        if Arc::ptr_eq(&self.source, source) {
+            return;
+        }
+        self.source = Arc::clone(source);
+        self.boundaries.clear();
+        self.has_pack_headers = false;
+        for (index, entry) in source.iter().enumerate() {
+            match entry {
+                MusicWheelEntry::Song(_) => continue,
+                MusicWheelEntry::PackHeader { .. } => self.has_pack_headers = true,
+                MusicWheelEntry::Random(_) => {}
+            }
+            self.boundaries.push(index);
+        }
+    }
+}
+
 #[cfg(test)]
 fn build_displayed_entries(
     all_entries: &[MusicWheelEntry],
@@ -2321,9 +2324,11 @@ fn build_displayed_entries(
     hide_inactive_series: bool,
 ) -> Vec<MusicWheelEntry> {
     let mut entries = Vec::with_capacity(all_entries.len());
+    let mut sections = WheelSectionIndex::default();
+    sections.sync(&Arc::from(all_entries));
     fill_displayed_entries(
         &mut entries,
-        all_entries,
+        &sections,
         expanded_series_name,
         expanded_pack_name,
         wheel_style,
@@ -2334,18 +2339,16 @@ fn build_displayed_entries(
 
 fn fill_displayed_entries(
     entries: &mut Vec<MusicWheelEntry>,
-    all_entries: &[MusicWheelEntry],
+    sections: &WheelSectionIndex,
     expanded_series_name: Option<&str>,
     expanded_pack_name: Option<&str>,
     wheel_style: deadsync_config::theme::SelectMusicWheelStyle,
     hide_inactive_series: bool,
 ) {
+    let all_entries = &sections.source;
     entries.clear();
     entries.reserve(all_entries.len());
-    let has_pack_headers = all_entries
-        .iter()
-        .any(|entry| matches!(entry, MusicWheelEntry::PackHeader { .. }));
-    if !has_pack_headers {
+    if !sections.has_pack_headers {
         entries.extend_from_slice(all_entries);
         return;
     }
@@ -2362,9 +2365,9 @@ fn fill_displayed_entries(
         hide_inactive_series && expanded_series_name.is_some() && expanded_pack_name.is_none();
     let show_only_active_series_header = show_only_active_pack || focus_open_series;
 
-    let mut current_pack_key: Option<&str> = None;
-    let mut current_pack_visible = false;
-    for entry in all_entries {
+    let mut show_songs = false;
+    for (boundary, &index) in sections.boundaries.iter().enumerate() {
+        let entry = &all_entries[index];
         match entry {
             MusicWheelEntry::PackHeader {
                 name,
@@ -2372,8 +2375,7 @@ fn fill_displayed_entries(
                 parent_series,
                 ..
             } if pack_key.is_none() && parent_series.is_some() => {
-                current_pack_key = None;
-                current_pack_visible = false;
+                show_songs = false;
                 if !show_only_active_series_header || expanded_series_name == Some(name.as_ref()) {
                     entries.push(entry.clone());
                 }
@@ -2385,23 +2387,27 @@ fn fill_displayed_entries(
                 ..
             } => {
                 let section_key = pack_key.as_deref().unwrap_or_else(|| name.as_ref());
-                current_pack_key = Some(section_key);
                 let parent_is_open = parent_series
                     .as_deref()
                     .is_none_or(|parent| expanded_series_name == Some(parent));
-                current_pack_visible = parent_is_open
+                let pack_visible = parent_is_open
                     && (!focus_open_series || parent_series.as_deref() == expanded_series_name)
                     && (!show_only_active_pack || expanded_pack_name == Some(section_key));
-                if current_pack_visible {
+                if pack_visible {
                     entries.push(entry.clone());
                 }
+                show_songs = pack_visible && expanded_pack_name == Some(section_key);
             }
-            MusicWheelEntry::Song(_) => {
-                if current_pack_visible && expanded_pack_name == current_pack_key {
-                    entries.push(entry.clone());
-                }
-            }
+            MusicWheelEntry::Song(_) => unreachable!("song entries are inside the indexed runs"),
             MusicWheelEntry::Random(_) => entries.push(entry.clone()),
+        }
+        if show_songs {
+            let end = sections
+                .boundaries
+                .get(boundary + 1)
+                .copied()
+                .unwrap_or(all_entries.len());
+            entries.extend_from_slice(&all_entries[index + 1..end]);
         }
     }
 }
@@ -4150,6 +4156,7 @@ pub fn init(init_view: SelectMusicInitView) -> State {
 
     let mut state = State {
         all_entries: Arc::clone(&group_entries),
+        wheel_sections: WheelSectionIndex::default(),
         series_entries,
         group_entries,
         folder_stats,
@@ -4407,6 +4414,7 @@ pub fn init_placeholder() -> State {
 
     State {
         all_entries: Arc::from([]),
+        wheel_sections: WheelSectionIndex::default(),
         series_entries: Arc::from([]),
         group_entries: Arc::from([]),
         folder_stats: FolderStatsCache::default(),
@@ -18280,14 +18288,9 @@ mod tests {
                     .collect();
                 assert_eq!(visible_songs.len(), 1, "level {label}");
                 assert!(Arc::ptr_eq(visible_songs[0], expected_song));
-                let steps_index = super::wheel_steps_index(
-                    expected_song,
-                    "dance-single",
-                    WheelSortMode::Meter,
-                    Some(label),
-                    0,
-                )
-                .expect("folder should select a chart");
+                let steps_index = expected_song
+                    .steps_index_for_meter("dance-single", meter)
+                    .expect("folder should select a chart");
                 assert_eq!(
                     expected_song
                         .chart_for_steps_index("dance-single", steps_index)
@@ -20805,11 +20808,13 @@ mod tests {
         };
         *banner_path = Some(Arc::clone(&shared_banner));
         let mut visible = Vec::with_capacity(all_entries.len());
+        let mut sections = super::WheelSectionIndex::default();
+        sections.sync(&all_entries.into());
         let storage = visible.as_ptr();
         let capacity = visible.capacity();
         super::fill_displayed_entries(
             &mut visible,
-            &all_entries,
+            &sections,
             None,
             Some("Pack A"),
             SelectMusicWheelStyle::Itg,
@@ -20820,7 +20825,7 @@ mod tests {
 
         super::fill_displayed_entries(
             &mut visible,
-            &all_entries,
+            &sections,
             None,
             Some("Pack B"),
             SelectMusicWheelStyle::Itg,
@@ -20836,6 +20841,46 @@ mod tests {
             panic!("visible header should preserve its banner");
         };
         assert!(Arc::ptr_eq(&shared_banner, visible_banner));
+    }
+
+    #[test]
+    fn visible_wheel_index_preserves_random_rows_and_refreshes_for_replacement() {
+        use super::{MusicWheelEntry, WheelRandomAction};
+
+        let mut source = test_entries();
+        source.insert(2, MusicWheelEntry::Random(WheelRandomAction::Portal));
+        let source: Arc<[_]> = source.into();
+        let mut sections = super::WheelSectionIndex::default();
+        let mut visible = Vec::new();
+        sections.sync(&source);
+        super::fill_displayed_entries(
+            &mut visible,
+            &sections,
+            None,
+            Some("Pack A"),
+            SelectMusicWheelStyle::Itg,
+            false,
+        );
+        assert_eq!(song_titles(&visible), ["Song A1", "Song A2"]);
+        assert!(matches!(
+            visible[2],
+            MusicWheelEntry::Random(WheelRandomAction::Portal)
+        ));
+
+        let replacement: Arc<[_]> = (0..source.len())
+            .map(|_| MusicWheelEntry::Song(test_song("Ungrouped")))
+            .collect();
+        sections.sync(&replacement);
+        super::fill_displayed_entries(
+            &mut visible,
+            &sections,
+            None,
+            None,
+            SelectMusicWheelStyle::Itg,
+            false,
+        );
+        assert_eq!(visible.len(), replacement.len());
+        assert!(visible.iter().all(|entry| matches!(entry, MusicWheelEntry::Song(_))));
     }
 
     #[test]
