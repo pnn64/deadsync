@@ -734,9 +734,7 @@ impl Parser {
     /// A rejected attempt leaves the streaming parser at its initial position.
     pub(crate) fn try_complete_reader(&mut self, input: &[u8]) -> Result<Option<Ast>, Error> {
         debug_assert!(!self.started);
-        self.presize(input.len(), true)?;
-        self.presized = true;
-        let ast = self.try_recursive(input)?;
+        let ast = self.try_recursive(input, true)?;
         self.started = ast.is_some();
         Ok(ast)
     }
@@ -760,8 +758,13 @@ impl Parser {
         self.restart()
     }
 
-    fn try_recursive(&mut self, input: &[u8]) -> Result<Option<Ast>, Error> {
-        match self.recursive(input) {
+    fn try_recursive(&mut self, input: &[u8], mut presize: bool) -> Result<Option<Ast>, Error> {
+        if presize && input.len() <= 2048 {
+            self.presized = true;
+            self.presize(input.len(), true)?;
+            presize = false;
+        }
+        match self.recursive(input, presize) {
             Ok(ast) => {
                 self.finished = true;
                 if !self.keep {
@@ -785,13 +788,14 @@ impl Parser {
         self.started = true;
         let unbudgeted = !crate::memory::compilation::active();
         let recursive = first && closed && unbudgeted && self.native_events.is_none();
-        if closed && !self.presized && unbudgeted {
+        let presize = closed && !self.presized && unbudgeted;
+        if presize && !recursive {
             self.presized = true;
-            self.presize(input.len(), recursive)?;
+            self.presize(input.len(), false)?;
         }
         // A failed complete parse restarts in the resumable grammar, which
         // reports the reference diagnostic.
-        if recursive && let Some(ast) = self.try_recursive(input)? {
+        if recursive && let Some(ast) = self.try_recursive(input, presize)? {
             return Ok(Some(ast));
         }
         self.resume_inner(input, closed).map_err(|mut error| {

@@ -50,11 +50,18 @@ impl Parser {
     }
 
     /// Parse complete `input` from the parser's initial state.
-    pub(super) fn recursive(&mut self, input: &[u8]) -> Result<Ast, Error> {
+    pub(super) fn recursive(&mut self, input: &[u8], presize: bool) -> Result<Ast, Error> {
         if self.keep && !crate::memory::compilation::active() {
             self.scanner.begin_closed(input);
         }
         self.token = Some(self.rtoken(input)?);
+        if presize {
+            self.presized = true;
+            // The lexer already crossed the leading trivia and the first
+            // token. Oversized names and comments add no further AST nodes.
+            let consumed = self.scanner.position().saturating_sub(64);
+            self.presize(input.len().saturating_sub(consumed), true)?;
+        }
         let body = self.rblock(input)?;
         self.ast.end_line = self.previous_line;
         if self.kind() != Kind::Eof {
