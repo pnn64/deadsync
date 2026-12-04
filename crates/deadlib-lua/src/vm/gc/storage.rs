@@ -86,7 +86,7 @@ impl Vm {
                 (0, wk, wv)
             }
         };
-        let (next, array, pairs) = table.trace_slice(cursor, TABLE_TRACE_SLOTS);
+        let (next, array, entries) = table.trace_slice(cursor, TABLE_TRACE_SLOTS);
         // Full marking can leave a smaller queue after marking leaves in
         // place. Make a wide scan reserve once instead of counting every
         // subsequent slice. An unsuccessful reservation falls back to the
@@ -115,9 +115,9 @@ impl Vm {
             + usize::from(cursor == 0 && table.metatable().is_some())
             + usize::from(cursor == 0 && table.host_state().is_some())
             + array_edges;
-        for (_, key, value) in pairs {
-            count += usize::from(table_edge(key, weak_keys).is_some());
-            count += usize::from(table_edge(value, weak_values).is_some());
+        for entry in entries.iter().filter(|entry| entry.value != Value::Nil) {
+            count += usize::from(edge(entry.trace_key(weak_keys)).is_some());
+            count += usize::from(table_edge(entry.value, weak_values).is_some());
         }
         count
     }
