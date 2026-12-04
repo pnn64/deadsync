@@ -107,6 +107,19 @@ impl Stream {
     pub fn heap_bytes(&self) -> usize {
         self.read.capacity() + self.write.capacity()
     }
+
+    pub(in crate::vm) fn reuse_read_buffer(&mut self, spare: &mut Vec<u8>) {
+        debug_assert!(self.read.capacity() == 0 && spare.is_empty());
+        std::mem::swap(&mut self.read, spare);
+    }
+
+    pub(in crate::vm) fn recycle_read_buffer(&mut self, spare: &mut Vec<u8>) {
+        if self.read.capacity() == BUFFER && spare.capacity() == 0 {
+            std::mem::swap(&mut self.read, spare);
+            spare.clear();
+        }
+    }
+
     fn raw(&mut self) -> Result<Option<u8>, i32> {
         if !self.readable {
             return Err(9);
