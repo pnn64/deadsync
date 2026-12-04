@@ -803,22 +803,29 @@ impl Parser {
             } else {
                 None
             };
-            let value = self.rexpr(input, 0)?;
-            if WIDE {
-                self.raccount(input, |r, cx| r.wide_field(key, value, cx))?;
-            } else {
-                self.raccount(input, |r, cx| r.field(key, value, cx))?;
-            }
-            let field = if compact_fields
+            let compact_field = compact_fields
                 && self.scratch.fields.len() - mark + 1 >= WIDE_CONSTRUCTOR_FIELDS
                 && key == Some(first)
-                && value == first + 1
-                && let Some(field) = self.compact_number_record(first, operands)?
-            {
-                field
-            } else {
-                TableField::try_new(key, value, &mut self.ast)?
-            };
+                && self.resources.can_compact_number_record(operands);
+            let field =
+                if compact_field && let Some(field) = self.direct_number_record(input, first)? {
+                    field
+                } else {
+                    let value = self.rexpr(input, 0)?;
+                    if WIDE {
+                        self.raccount(input, |r, cx| r.wide_field(key, value, cx))?;
+                    } else {
+                        self.raccount(input, |r, cx| r.field(key, value, cx))?;
+                    }
+                    if compact_field
+                        && value == first + 1
+                        && let Some(field) = self.compact_number_record(first)?
+                    {
+                        field
+                    } else {
+                        TableField::try_new(key, value, &mut self.ast)?
+                    }
+                };
             self.scratch.fields.try_push(field)?;
             if matches!(self.kind(), Kind::Comma | Kind::Semi) {
                 let separator = self.bump(input)?;
@@ -850,11 +857,52 @@ impl Parser {
     }
 
     #[inline]
-    fn compact_number_record(
+    fn direct_number_record(
         &mut self,
+        input: &[u8],
         first: ExprId,
-        operands: usize,
     ) -> Result<Option<TableField>, Error> {
+        let current = self.current();
+        if current.kind != Kind::Number || self.lookahead.is_some() {
+            return Ok(None);
+        }
+        let [
+            (
+                Expr::String(Lexeme::Source {
+                    start,
+                    end,
+                    string_id: 0,
+                }),
+                name,
+            ),
+        ] = &self.ast.exprs[first..]
+        else {
+            return Ok(None);
+        };
+        if name.discharge != current.end_line
+            || !matches!(
+                input[self.scanner.position()..]
+                    .iter()
+                    .copied()
+                    .find(|byte| !matches!(byte, b' ' | b'\t')),
+                Some(b',' | b';' | b'}')
+            )
+        {
+            return Ok(None);
+        }
+        let number = current.number;
+        let record = NumberRecord::new([*start, *end], name.discharge, number);
+        self.renter()?;
+        self.bump(input)?;
+        self.depth -= 1;
+        if let Err(error) = self.resources.finish_wide_number_record(number) {
+            return Err(error.at_line(self.scanner.line()));
+        }
+        self.publish_number_record(first, 1, record).map(Some)
+    }
+
+    #[inline]
+    fn compact_number_record(&mut self, first: ExprId) -> Result<Option<TableField>, Error> {
         let [
             (
                 Expr::String(Lexeme::Source {
@@ -873,12 +921,19 @@ impl Parser {
             return Ok(None);
         }
         let record = NumberRecord::new([*start, *end], name.discharge, *number);
-        if !self.resources.discard_number_record(first, operands) {
-            return Ok(None);
-        }
+        self.publish_number_record(first, 2, record).map(Some)
+    }
+
+    fn publish_number_record(
+        &mut self,
+        first: ExprId,
+        count: usize,
+        record: NumberRecord,
+    ) -> Result<TableField, Error> {
+        self.resources.discard_record_values(first, count);
         let field = TableField::try_number(record, &mut self.ast)?;
         self.ast.exprs.truncate(first);
-        Ok(Some(field))
+        Ok(field)
     }
 
     #[inline]

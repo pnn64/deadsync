@@ -556,15 +556,15 @@ impl Resources {
         self.constants.len()
     }
 
-    pub(super) fn discard_number_record(&mut self, first: ExprId, operands: usize) -> bool {
-        if operands != self.constants.len() || self.function.pool.entries.len() <= 255 {
-            return false;
-        }
-        // The key has no pool slot and wide_field consumed both operands.
+    pub(super) fn can_compact_number_record(&self, operands: usize) -> bool {
+        operands == self.constants.len() && self.function.pool.entries.len() > 255
+    }
+
+    pub(super) fn discard_record_values(&mut self, first: ExprId, count: usize) {
+        // The key has no pool slot and accounting has consumed both operands.
         let slot = self.values.slot(first);
-        debug_assert_eq!(slot + 2, self.values.entries.len());
+        debug_assert_eq!(slot + count, self.values.entries.len());
         self.values.entries.truncate(slot);
-        true
     }
 
     pub(super) fn finish(&mut self, ast: &mut Ast) {
@@ -1119,8 +1119,12 @@ impl Resources {
         }
         // A saturated RK pool cannot supply an operand for the number. The
         // emitter interns this register load while assigning its final slot.
+        self.finish_wide_number_record(number.number_value())
+    }
+
+    pub(super) fn finish_wide_number_record(&mut self, number: f64) -> Check {
         self.check(1)?;
-        self.omit_number(number.number_value());
+        self.omit_number(number);
         let table = self.tables.last_mut().expect("constructor");
         self.function.next = table.saved;
         table.prepared = false;

@@ -517,7 +517,17 @@ impl<'a> Compiler<'a> {
             ))
         };
         if REUSE {
-            instructions.try_write_reusing(&mut f.code, scratch, lower)?;
+            instructions.try_write_reusing(
+                &mut f.code,
+                scratch,
+                lower,
+                |emitted, metadata| emitted.hook = metadata.hook_line,
+                |emitted| InstructionMetadata {
+                    line: emitted.line,
+                    hook_line: emitted.hook,
+                    gc_live: emitted.live,
+                },
+            )?;
         } else {
             instructions.try_write(instruction_count, |pc| lower(&f.code, pc))?;
         }
