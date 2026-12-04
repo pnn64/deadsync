@@ -277,6 +277,16 @@ impl Entry {
     pub(crate) fn string_key(&self) -> Option<StringId> {
         (self.kind() == 3).then_some(StringId(self.key_bits))
     }
+
+    /// Decode only keys that can contribute to tracing or weak cleanup.
+    #[inline]
+    pub(crate) fn trace_key(&self, weak: bool) -> Value {
+        match self.kind() {
+            3 => Value::String(StringId(self.key_bits)),
+            4..=8 | 10 if !weak => self.key_value(),
+            _ => Value::Nil,
+        }
+    }
 }
 
 // A slot word holds a one-based entry index. While the slot array is small
@@ -1165,18 +1175,10 @@ impl Table {
             .then(|| (self.array.as_values().unwrap_or(&[]), &hash.entries[..]))
     }
 
-    /// Return array values and live hash pairs with their offsets within the slice.
+    /// Return array values and hash entries at their physical offsets.
     /// Holes and tombstones still count toward the budget.
     /// The low cursor bit selects array/hash storage; the other bits are an index.
-    pub fn trace_slice(
-        &self,
-        cursor: usize,
-        budget: usize,
-    ) -> (
-        Option<usize>,
-        &[Value],
-        impl Iterator<Item = (usize, Value, Value)> + '_,
-    ) {
+    pub fn trace_slice(&self, cursor: usize, budget: usize) -> (Option<usize>, &[Value], &[Entry]) {
         let start = cursor >> 1;
         let (array, entries, next) = if cursor & 1 == 0 {
             let end = start.saturating_add(budget).min(self.array.len());
@@ -1209,15 +1211,7 @@ impl Table {
                 (end < self.hash_part().entries.len()).then_some((end << 1) | 1),
             )
         };
-        (
-            next,
-            array,
-            entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.value != Value::Nil)
-                .map(|(offset, e)| (offset, e.key_value(), e.value)),
-        )
+        (next, array, entries)
     }
     fn invalidate_trace(&mut self) {
         if self.trace != TableTrace::Idle {

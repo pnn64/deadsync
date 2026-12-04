@@ -1778,11 +1778,7 @@ impl Vm {
                 leaves.discover_strong(value, work);
             }
             for entry in entries.iter().filter(|entry| entry.value != Value::Nil) {
-                if let Some(key) = entry.string_key() {
-                    leaves.strings.mark(key.0);
-                } else {
-                    leaves.discover_strong(entry.key_value(), work);
-                }
+                leaves.discover_strong(entry.trace_key(false), work);
                 leaves.discover_strong(entry.value, work);
             }
             self.tables[slot_index(id.0)].trace = TableTrace::Idle;
@@ -1818,7 +1814,7 @@ impl Vm {
             self.tables[index].retire_native_keys_in_trace_slice(cursor, TABLE_TRACE_SLOTS);
         }
         let table = &self.tables[index];
-        let (next, array, pairs) = table.trace_slice(cursor, TABLE_TRACE_SLOTS);
+        let (next, array, entries) = table.trace_slice(cursor, TABLE_TRACE_SLOTS);
         // Resume after children: a wide table needs only one pending slice and
         // the current slice's edges rather than a frontier for its entire width.
         if let Some(next) = next {
@@ -1852,14 +1848,14 @@ impl Vm {
                 environments: &self.builtin_envs,
                 initial: self.initial_globals,
             };
-            for (_, key, value) in pairs {
-                leaves.discover(key, weak_keys, work);
-                leaves.discover(value, weak_values, work);
+            for entry in entries.iter().filter(|entry| entry.value != Value::Nil) {
+                leaves.discover_strong(entry.trace_key(weak_keys), work);
+                leaves.discover(entry.value, weak_values, work);
             }
         } else {
-            for (_, key, value) in pairs {
-                work.extend(table_edge(key, weak_keys));
-                work.extend(table_edge(value, weak_values));
+            for entry in entries.iter().filter(|entry| entry.value != Value::Nil) {
+                work.extend(edge(entry.trace_key(weak_keys)));
+                work.extend(table_edge(entry.value, weak_values));
             }
         }
         if next.is_none() {
@@ -2127,7 +2123,7 @@ impl Vm {
                 loop {
                     let mut dead_array = 0u64;
                     let mut dead_hash = 0u64;
-                    let (next, array, pairs) =
+                    let (next, array, entries) =
                         self.tables[index].trace_slice(cursor, TABLE_TRACE_SLOTS);
                     // Implicit array keys are numbers and cannot be collected.
                     if weak_values {
@@ -2137,9 +2133,11 @@ impl Vm {
                             }
                         }
                     }
-                    for (offset, key, value) in pairs {
-                        if (weak_keys && !self.marked_weak_value(key, true))
-                            || (weak_values && !self.marked_weak_value(value, false))
+                    for (offset, entry) in entries.iter().enumerate() {
+                        if entry.value != Value::Nil
+                            && ((weak_keys
+                                && !self.marked_weak_value(entry.trace_key(false), true))
+                                || (weak_values && !self.marked_weak_value(entry.value, false)))
                         {
                             dead_hash |= 1u64 << offset;
                         }
