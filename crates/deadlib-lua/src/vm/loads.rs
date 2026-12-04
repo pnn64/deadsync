@@ -439,6 +439,51 @@ struct CapturedInput {
     variant: Option<source_templates::Variant>,
 }
 
+const INLINE_LOAD_NAME: usize = 23;
+
+#[derive(Debug)]
+pub(super) enum LoadingName {
+    Inline { bytes: [u8; INLINE_LOAD_NAME], len: u8 },
+    Heap(Box<[u8]>),
+}
+
+impl LoadingName {
+    fn file(prefix: &[u8], path: &[u8]) -> Result<Self, Error> {
+        let len = prefix.len() + path.len();
+        if len <= INLINE_LOAD_NAME && !crate::memory::compilation::active() {
+            let mut bytes = [0; INLINE_LOAD_NAME];
+            bytes[..prefix.len()].copy_from_slice(prefix);
+            bytes[prefix.len()..len].copy_from_slice(path);
+            return Ok(Self::Inline {
+                bytes,
+                len: len as u8,
+            });
+        }
+        let mut bytes = fallible::with_capacity(len)?;
+        bytes.try_extend_from_slice(prefix)?;
+        bytes.try_extend_from_slice(path)?;
+        Ok(Self::Heap(bytes.try_into_boxed_slice()?))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(bytes) => bytes.len(),
+        }
+    }
+}
+
+impl std::ops::Deref for LoadingName {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Heap(bytes) => bytes,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Loading {
     pub owner: usize,
@@ -451,7 +496,7 @@ pub(super) struct Loading {
     source: Buffer<u8>,
     captured: Option<CapturedInput>,
     trace: reader_intervals::Trace,
-    pub(super) name: Box<[u8]>,
+    pub(super) name: LoadingName,
     awaiting: bool,
     closed: bool,
     probed: bool,
@@ -464,7 +509,7 @@ pub(super) fn storage_bytes(jobs: &Buffer<Loading>) -> usize {
             .iter()
             .map(|j| {
                 j.source.capacity()
-                    + j.name.len()
+                    + j.name.heap_bytes()
                     + j.parser.heap_bytes()
                     + j.trace.storage_bytes()
                     + j.native.as_ref().map_or(0, |r| {
@@ -713,7 +758,7 @@ impl Vm {
                     source: self.try_take_buffer(0)?,
                     captured: None,
                     trace: reader_intervals::Trace::None,
-                    name: name.try_boxed()?,
+                    name: LoadingName::Heap(name.try_boxed()?),
                     awaiting: false,
                     closed: false,
                     probed: false,
@@ -979,14 +1024,12 @@ impl Vm {
             let workspace = Workspace::new(self.registers.memory())?;
             let (name, opened) = workspace.run(|| -> Result<_, Error> {
                 Ok(if self.argument(args, frame.argc(), 0) == Value::Nil {
-                    (b"=stdin".try_to_vec()?, self.open_file_reader(None)?)
+                    (LoadingName::file(b"=stdin", b"")?, self.open_file_reader(None)?)
                 } else {
                     let path = self.string_argument(args, frame.argc(), 0)?;
                     self.registers[frame.vararg_start] = Value::String(path);
                     let path = io::c_bytes(&self.strings.bytes[slot_index(path.0)]);
-                    let mut name = fallible::with_capacity(path.len() + 1)?;
-                    name.try_push(b'@')?;
-                    name.try_extend_from_slice(path)?;
+                    let name = LoadingName::file(b"@", path)?;
                     let opened = self.open_file_reader(Some(&name[1..]))?;
                     (name, opened)
                 })
@@ -1028,7 +1071,7 @@ impl Vm {
                     source: self.try_take_buffer(0)?,
                     captured: None,
                     trace: reader_intervals::Trace::None,
-                    name: name.try_into_boxed_slice()?,
+                    name,
                     awaiting: false,
                     closed: false,
                     probed: false,
