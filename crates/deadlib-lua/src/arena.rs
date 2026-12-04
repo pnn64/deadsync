@@ -144,6 +144,15 @@ impl<T> Arena<T> {
     /// Reserve several future insertions without publishing any identities.
     #[inline]
     pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), Error> {
+        self.reserve_slots::<false>(additional)
+    }
+
+    pub(crate) fn try_reserve_exact(&mut self, additional: usize) -> Result<(), Error> {
+        self.reserve_slots::<true>(additional)
+    }
+
+    #[inline]
+    fn reserve_slots<const EXACT: bool>(&mut self, additional: usize) -> Result<(), Error> {
         let additional = additional.saturating_sub(self.free.len());
         if additional == 0 {
             return Ok(());
@@ -160,18 +169,23 @@ impl<T> Arena<T> {
         if self.has_reserved_slots(total) {
             return Ok(());
         }
-        self.grow_slots(additional, total, marks)
+        self.grow_slots::<EXACT>(additional, total, marks)
     }
 
     /// The free list covers every slot, so removing objects never allocates.
     #[cold]
-    fn grow_slots(&mut self, additional: usize, total: usize, marks: usize) -> Result<(), Error> {
+    fn grow_slots<const EXACT: bool>(
+        &mut self,
+        additional: usize,
+        total: usize,
+        marks: usize,
+    ) -> Result<(), Error> {
         let before = self.storage_bytes();
         let reserved = (|| {
-            self.values.try_reserve(additional)?;
-            self.generations.try_reserve(additional)?;
-            self.free.try_reserve(total - self.free.len())?;
-            self.marks.try_reserve(marks - self.marks.len())?;
+            self.values.reserve(additional, EXACT)?;
+            self.generations.reserve(additional, EXACT)?;
+            self.free.reserve(total - self.free.len(), EXACT)?;
+            self.marks.reserve(marks - self.marks.len(), EXACT)?;
             if let Some(identities) = &mut self.identities {
                 identities.reserve(total)?;
             }

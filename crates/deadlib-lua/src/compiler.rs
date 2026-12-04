@@ -10,7 +10,9 @@ use crate::{
         Prototype, PrototypeBody, RK, RegisterMaps, Upvalue,
     },
     lexer::{Kind, Lexeme},
-    parser::{Ast, Expr, ExprId, NameBinding, Stmt, StmtId, WIDE_CONSTRUCTOR_FIELDS},
+    parser::{
+        Ast, Expr, ExprId, NameBinding, SOURCE_REUSE_LIMIT, Stmt, StmtId, WIDE_CONSTRUCTOR_FIELDS,
+    },
 };
 
 mod boolean;
@@ -512,7 +514,13 @@ impl<'a> Compiler<'a> {
             .map_or_else(crate::memory::PackedConstants::default, |p| {
                 std::mem::take(&mut p.constant_pool)
             });
-        let constants = f.constants.finish_reusing(old_constants)?;
+        // The large entry function has no later siblings that can use its
+        // constant workspace. Keep reusable buffers for small source loads.
+        let constants = if self.source.len() > SOURCE_REUSE_LIMIT && self.parents.is_empty() {
+            f.constants.finish_transferring(old_constants)?
+        } else {
+            f.constants.finish_reusing(old_constants)?
+        };
         self.prototypes.try_push(Prototype::new(
             PrototypeBody {
                 instructions,
