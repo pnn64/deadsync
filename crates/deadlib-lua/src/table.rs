@@ -556,6 +556,27 @@ impl Table {
             .checked_next_power_of_two()
     }
 
+    pub(crate) fn reserve_literal_record_tail(&mut self, key: Value, remaining: usize) {
+        let Value::String(key) = key else {
+            return;
+        };
+        let entries = &self.hash_part().entries;
+        // Keep some room for writes after the constructor finishes.
+        const GRANULARITY: usize = 256;
+        let additional = remaining.next_multiple_of(GRANULARITY) + GRANULARITY;
+        if !self.native51
+            && entries.len() == entries.capacity()
+            && additional < entries.len()
+            && self
+                .slot(Key::String(key))
+                .is_some_and(|(_, occupied)| occupied.is_none())
+        {
+            // Only reserve records. The hash index still grows and rebuilds
+            // in the same order as during ordinary field insertion.
+            let _ = self.hash_part_mut().entries.try_reserve_exact(additional);
+        }
+    }
+
     pub(crate) fn can_reserve_fresh_numeric_hash(&self) -> bool {
         !self.native51 && self.metatable == 0 && self.hash.is_none()
     }
@@ -1895,7 +1916,8 @@ impl Table {
                 return Ok(());
             }
         }
-        let vacant = match self.slot(k) {
+        let hash = k.hash();
+        let vacant = match self.slot_hashed(k, hash) {
             Some((_, Some(i))) => {
                 if matches!(k, Key::String(_))
                     && value != Value::Nil
@@ -1951,12 +1973,14 @@ impl Table {
             self.rebuild(slots, live);
         }
         let slot = if rebuild {
-            self.slot(k).expect("table rebuild creates slots").0
+            self.slot_hashed(k, hash)
+                .expect("table rebuild creates slots")
+                .0
         } else {
             vacant.expect("nonempty table has a vacant hash slot")
         };
         self.hash_part_mut().may_have_array_keys |= array.is_some();
-        self.append_hash_entry(k, value, slot, index, k.hash());
+        self.append_hash_entry(k, value, slot, index, hash);
         Ok(())
     }
 

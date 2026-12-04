@@ -65,7 +65,7 @@ impl<'a> Key<'a> {
         }
     }
     fn hash(self) -> Option<usize> {
-        let mut hash = match self {
+        let bits = match self {
             Self::Nil => 0x9e3779b97f4a7c15,
             Self::Boolean(v) => 0xc2b2ae3d27d4eb4f ^ u64::from(v),
             Self::Number(v) if v.is_nan() => return None,
@@ -74,9 +74,10 @@ impl<'a> Key<'a> {
             Self::Number(v) => 0x165667b19e3779f9 ^ if v == 0.0 { 0 } else { v.to_bits() },
             Self::String(bytes) => return Some(crate::hash::hash_bytes(bytes) as usize),
         };
-        hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d049bb133111eb);
-        Some((hash ^ (hash >> 31)) as usize)
+        // Fold the high bits down before multiplying. Nearby integral and
+        // fractional constants often share their low representation bits.
+        let hash = (bits ^ (bits >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        Some((hash ^ (hash >> 32)) as usize)
     }
 }
 
@@ -116,9 +117,9 @@ impl Constants {
         self.lookup_strings = false;
     }
     fn rebuild(&mut self) -> Result<(), Error> {
+        self.slots.clear();
         self.slots
             .try_resize((self.values.len() * 2).next_power_of_two(), 0)?;
-        self.slots.fill(0);
         let mask = self.slots.len() - 1;
         let tag_mask = !bucket_index_mask(self.slots.len());
         for (id, value) in self.values.iter().enumerate() {
