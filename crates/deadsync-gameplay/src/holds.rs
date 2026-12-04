@@ -1419,9 +1419,7 @@ pub struct TurnRng {
 
 #[must_use]
 pub fn turn_seed_for_song(song: &SongData) -> u64 {
-    let mut hasher = XxHash64::with_seed(0);
-    hasher.write(song.simfile_path.to_string_lossy().as_bytes());
-    hasher.finish()
+    deadlib_hash::xxh64(0, song.simfile_path.to_string_lossy().as_bytes())
 }
 
 impl TurnRng {

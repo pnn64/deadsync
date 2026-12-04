@@ -1,5 +1,6 @@
 use crate::act;
 use crate::color;
+use deadlib_hash::Xxh64;
 use deadlib_present::actors::Actor;
 use deadlib_present::space::{screen_height, screen_width};
 use deadlib_render_core::{TMeshCacheKey, TexturedMeshVertex};
@@ -10,7 +11,6 @@ use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3};
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
-use twox_hash::XxHash64;
 
 const SQUARE_TEX: &str = "graphics/menu_bg_technique/square.png";
 const CIRCLE_FRAG_PATH: &str = "assets/graphics/menu_bg_technique/circlefrag_model.txt";
@@ -380,7 +380,7 @@ fn technique_geom_cache_key(
     slot: &noteskin::SpriteSlot,
     vertex_count: usize,
 ) -> TMeshCacheKey {
-    let mut hasher = XxHash64::default();
+    let mut hasher = Xxh64::default();
     "deadsync-technique-bg-v1".hash(&mut hasher);
     path.hash(&mut hasher);
     index.hash(&mut hasher);

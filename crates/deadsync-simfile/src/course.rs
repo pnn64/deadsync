@@ -1,5 +1,6 @@
 use crate::runtime_cache;
 use crate::scan::{RuntimeScanLogEntry, fmt_scan_time, push_unique_path};
+use deadlib_hash::{Xxh64, xxh64};
 use deadsync_chart::{ChartData, SongData, SongPack};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -9,7 +10,6 @@ use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use twox_hash::XxHash64;
 
 const AUTOGEN_NONSTOP_FILE: &str = "__deadsync_autogen_nonstop_random.crs";
 
@@ -1036,16 +1036,14 @@ fn random_pick_index(seed: u64, course_path: &Path, entry_index: usize, len: usi
     if len <= 1 {
         return 0;
     }
-    let mut hasher = XxHash64::with_seed(seed);
+    let mut hasher = Xxh64::with_seed(seed);
     hasher.write(course_path.to_string_lossy().as_bytes());
     hasher.write_u64(entry_index as u64);
     (hasher.finish() as usize) % len
 }
 
 fn song_key_hash(song_key: &str) -> u64 {
-    let mut hasher = XxHash64::with_seed(0x53_4f_4e_47_53_45_4c);
-    hasher.write(song_key.as_bytes());
-    hasher.finish()
+    xxh64(0x53_4f_4e_47_53_45_4c, song_key.as_bytes())
 }
 
 #[must_use]

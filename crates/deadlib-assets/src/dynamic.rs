@@ -1,3 +1,4 @@
+use deadlib_hash::Xxh64;
 use deadlib_image::RgbaImage;
 use log::{debug, warn};
 use rustc_hash::FxHashSet;
@@ -14,7 +15,6 @@ use std::{
     },
     time::Instant,
 };
-use twox_hash::XxHash64;
 
 static BANNER_CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -58,7 +58,7 @@ pub fn dynamic_image_cache_path_for(
 }
 
 fn banner_path_hash(path: &str) -> u64 {
-    let mut hasher = XxHash64::with_seed(0);
+    let mut hasher = Xxh64::with_seed(0);
     let bytes = path.as_bytes();
     let mut start = 0;
     for index in memchr::memchr_iter(b'\\', bytes) {

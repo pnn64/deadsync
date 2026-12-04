@@ -8,13 +8,13 @@ license = "GPL-3.0"
 test-support = []
 
 [dependencies]
+deadlib-hash = { path = "../deadlib-hash" }
 deadsync-chart = { path = "../deadsync-chart" }
 deadsync-core = { path = "../deadsync-core" }
 deadsync-input = { path = "../deadsync-input" }
 deadsync-rules = { path = "../deadsync-rules" }
 log = "0.4.35"
 memchr = "2.8.3"
-twox-hash = "2.1.5"
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

@@ -5,15 +5,14 @@ use crate::course::{
     ResolvedCourseStage, SongSort, add_chart_totals, course_difficulty_from_meters, course_meter,
     nearest_filled_slot, push_song_bpm_range, resolve_course_stage, song_unique_key,
 };
+use deadlib_hash::xxh64;
 use deadsync_chart::course::{CourseCyclePlan, CourseSessionPlan, CourseStagePlan};
 use deadsync_chart::{ChartData, SongData, SongPack};
 use deadsync_rules::course::CourseType;
 use rustc_hash::FxHashMap;
 use std::collections::HashMap;
-use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use twox_hash::XxHash64;
 
 /// Course-wide difficulty and selection policy, independent of screen layout.
 pub struct CoursePreparation {
@@ -798,9 +797,8 @@ fn build_song_grade_counts(
 #[inline(always)]
 #[must_use]
 pub fn course_score_hash(course_path: &Path) -> String {
-    let mut hasher = XxHash64::with_seed(0xC0_01_53_42_0A);
-    hasher.write(course_path.to_string_lossy().as_bytes());
-    format!("course-{:016x}", hasher.finish())
+    let hash = xxh64(0xC0_01_53_42_0A, course_path.to_string_lossy().as_bytes());
+    format!("course-{hash:016x}")
 }
 
 pub fn fresh_course_seed() -> u64 {

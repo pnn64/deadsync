@@ -1,5 +1,6 @@
 use crate::song::SONG_ANALYSIS_MONO_THRESHOLD;
 use bincode::{Decode, Encode};
+use deadlib_hash::xxh64;
 use deadsync_chart::{
     ArrowStats, ChartData, ChartDisplayBpm, GameplayChartData, MatrixRatingInput,
     SongBackgroundChange, SongBackgroundChangeTarget, SongBackgroundLuaChange, SongData,
@@ -15,12 +16,10 @@ use deadsync_rules::timing::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
-use std::hash::Hasher;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
-use twox_hash::XxHash64;
 
 use crate::song::{
     ParseSongOptions, SongAnalyzer, SongParseScratch, parse_song_data_file, parse_song_data_file_in,
@@ -2029,9 +2028,7 @@ pub fn build_song_meta_from_cache(song: CachedSongMeta) -> SongData {
 
 pub fn song_cache_path(cache_dir: &Path, simfile_path: &Path) -> Result<PathBuf, std::io::Error> {
     let canonical_path = simfile_path.canonicalize()?;
-    let mut hasher = XxHash64::with_seed(0);
-    hasher.write(canonical_path.to_string_lossy().as_bytes());
-    Ok(cache_hash_path(cache_dir, hasher.finish()))
+    Ok(cache_hash_path(cache_dir, path_hash(&canonical_path)))
 }
 
 fn cache_hash_path(cache_dir: &Path, hash: u64) -> PathBuf {
@@ -2809,9 +2806,7 @@ where
 }
 
 fn path_hash(path: &Path) -> u64 {
-    let mut hasher = XxHash64::with_seed(0);
-    hasher.write(path.to_string_lossy().as_bytes());
-    hasher.finish()
+    xxh64(0, path.to_string_lossy().as_bytes())
 }
 
 fn file_metadata_hash(path: &Path) -> Result<u64, std::io::Error> {
@@ -3849,9 +3844,10 @@ mod tests {
         fs::write(&simfile, b"#TITLE:Cache Path;").unwrap();
 
         let canonical_path = simfile.canonicalize().unwrap();
-        let mut hasher = XxHash64::with_seed(0);
-        hasher.write(canonical_path.to_string_lossy().as_bytes());
-        let hash = format!("{:016x}", hasher.finish());
+        let hash = format!(
+            "{:016x}",
+            xxh64(0, canonical_path.to_string_lossy().as_bytes())
+        );
         let expected = cache_dir.join(&hash[..2]).join(format!("{hash}.bin"));
 
         assert_eq!(song_cache_path(&cache_dir, &simfile).unwrap(), expected);
