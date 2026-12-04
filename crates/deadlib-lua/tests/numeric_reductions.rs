@@ -171,6 +171,40 @@ fn dense_writes_match_dispatch_across_growth_and_gc_checkpoints() {
 }
 
 #[test]
+fn descending_dense_prefix_preserves_hash_tail_and_copy_on_write() {
+    let program = compile(
+        br#"
+        local function fill(t, first, last)
+            for i = first, last, -1 do t[i] = i end
+        end
+        local checksum = 0
+        for last = -3, 1 do
+            local t, other = {}, {}
+            fill(t, 129, last)
+            fill(other, 129, 1)
+            assert(#t == 129 and #other == 129)
+            assert(t[last] == last and t[last - 1] == nil)
+            for k, v in pairs(t) do
+                assert(k == v)
+                checksum = (17 * checksum + k) % 100003
+            end
+            t[17] = 81
+            assert(t[17] == 81 and other[17] == 17)
+        end
+        return checksum
+        "#,
+    )
+    .unwrap();
+    let mut fast = Vm::new();
+    let mut ordinary = Vm::new();
+    ordinary.set_instruction_limit(Some(100_000));
+    assert_eq!(
+        fast.execute(&program).unwrap(),
+        ordinary.execute(&program).unwrap()
+    );
+}
+
+#[test]
 fn strided_scalar_stores_match_dispatch_across_hash_growth() {
     let program = compile(
         br#"

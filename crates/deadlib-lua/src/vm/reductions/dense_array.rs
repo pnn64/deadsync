@@ -117,10 +117,23 @@ impl Vm {
         let Some(growth) = self.dense_array_gc_growth() else {
             return Some(Reduction::Retry);
         };
+        let descending = if step == -1 && limit <= 1 && repeated.is_none() {
+            usize::try_from(previous - 1)
+                .ok()
+                .filter(|&end| end >= 2 && !self.gc_may_call_out())
+        } else {
+            None
+        };
         let table = &mut self.tables[slot_index(id.0)];
         // With step one, the current internal index is the zero-based slot
         // for the next write. Preserve the existing dense-array path.
-        let dense = if step == 1
+        let dense = if let Some(end) = descending
+            && table.share_dense_sequence(end)
+        {
+            // Descending stores build the same positive prefix as ascending
+            // stores. Resume at zero when the range continues into hash keys.
+            Some((1, end as u64, limit == 1))
+        } else if step == 1
             && let (Ok(start), Ok(end)) = (u32::try_from(previous), u32::try_from(limit))
         {
             let (start, end) = (start as usize, end as usize);
