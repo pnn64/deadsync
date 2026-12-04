@@ -4,7 +4,13 @@
 //! Centralised so the in-app updater (and any other consumer) does not have
 //! to duplicate the leading-`v` strip or the comparison rules.
 
-use semver::Version;
+mod version;
+
+use version::Parts;
+pub use version::{InvalidVersion, Version};
+
+const PACKAGE_VERSION: Version = Version::from_package(env!("CARGO_PKG_VERSION"));
+const OVERRIDE_NAME: &str = "DEADSYNC_VERSION_OVERRIDE";
 
 /// Parse the build's [`CARGO_PKG_VERSION`] into a [`Version`].
 ///
@@ -15,32 +21,92 @@ use semver::Version;
 /// values are ignored with a warning to avoid surprising production users
 /// who happen to set the variable.
 ///
-/// Panics at runtime only if Cargo is configured with a non-semver version,
-/// which would also break the build's package metadata.
 #[inline]
 #[must_use]
-/// # Panics
-///
-/// Panics if an internal state invariant is violated.
 pub fn current() -> Version {
-    if let Some(version) = version_override() {
-        return version;
-    }
-    Version::parse(env!("CARGO_PKG_VERSION"))
-        .expect("CARGO_PKG_VERSION is not valid semver; check Cargo.toml")
+    with_version_override(|_, parts| Version::from_parts(parts)).unwrap_or(PACKAGE_VERSION)
 }
 
 #[inline]
-fn version_override() -> Option<Version> {
-    if let Ok(raw) = std::env::var("DEADSYNC_VERSION_OVERRIDE")
-        && !raw.trim().is_empty()
-    {
-        match parse_release_tag(&raw) {
-            Some(v) => return Some(v),
-            None => log::warn!("DEADSYNC_VERSION_OVERRIDE={raw:?} is not valid semver; ignoring"),
+fn with_version_override<T>(valid: impl FnOnce(&str, Parts<'_>) -> T) -> Option<T> {
+    with_override_text(|raw| {
+        let trimmed = trim_tag(raw);
+        if trimmed.is_empty() {
+            return None;
         }
+        let text = trimmed.strip_prefix('v').unwrap_or(trimmed);
+        if let Some(parts) = Parts::parse(text) {
+            // Valid numeric components are already in their canonical decimal form.
+            Some(valid(text, parts))
+        } else {
+            log::warn!("DEADSYNC_VERSION_OVERRIDE={raw:?} is not valid semver; ignoring");
+            None
+        }
+    })
+}
+
+#[cfg(not(windows))]
+#[inline]
+fn with_override_text<T>(read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    read(&std::env::var(OVERRIDE_NAME).ok()?)
+}
+
+#[cfg(windows)]
+#[inline]
+fn with_override_text<T>(read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetEnvironmentVariableW(name: *const u16, buffer: *mut u16, capacity: u32) -> u32;
     }
-    None
+
+    const NAME: [u16; OVERRIDE_NAME.len() + 1] = {
+        let mut wide = [0; OVERRIDE_NAME.len() + 1];
+        let mut i = 0;
+        while i < OVERRIDE_NAME.len() {
+            wide[i] = OVERRIDE_NAME.as_bytes()[i] as u16;
+            i += 1;
+        }
+        wide
+    };
+    let mut buffer = [0_u16; 128];
+    // SAFETY: NAME is terminated and the output has capacity writable UTF-16 units.
+    let len =
+        unsafe { GetEnvironmentVariableW(NAME.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+            as usize;
+    if len == 0 {
+        return None;
+    }
+    if len >= buffer.len() {
+        return read(&std::env::var(OVERRIDE_NAME).ok()?);
+    }
+    let mut ascii = [0; 128];
+    for (out, &unit) in ascii.iter_mut().zip(&buffer[..len]) {
+        if unit > 127 {
+            return read(&String::from_utf16(&buffer[..len]).ok()?);
+        }
+        *out = unit as u8;
+    }
+    // SAFETY: Each copied unit was checked to be ASCII.
+    read(unsafe { str::from_utf8_unchecked(&ascii[..len]) })
+}
+
+#[inline]
+fn trim_tag(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    if let (Some(&first), Some(&last)) = (bytes.first(), bytes.last())
+        && (b'!'..=b'~').contains(&first)
+        && (b'!'..=b'~').contains(&last)
+    {
+        return text;
+    }
+    text.trim()
+}
+
+fn prefixed(prefix: &str, version: &str) -> String {
+    let mut output = String::with_capacity(prefix.len() + version.len());
+    output.push_str(prefix);
+    output.push_str(version);
+    output
 }
 
 #[inline(always)]
@@ -53,10 +119,8 @@ pub const fn current_static() -> &'static str {
 #[inline]
 #[must_use]
 pub fn user_agent() -> String {
-    match version_override() {
-        Some(version) => format!("DeadSync/{version}"),
-        None => concat!("DeadSync/", env!("CARGO_PKG_VERSION")).to_owned(),
-    }
+    with_version_override(|text, _| prefixed("DeadSync/", text))
+        .unwrap_or_else(|| concat!("DeadSync/", env!("CARGO_PKG_VERSION")).to_owned())
 }
 
 /// `format!("v{}", current())`.  Centralised so callers display the same
@@ -64,10 +128,8 @@ pub fn user_agent() -> String {
 #[inline]
 #[must_use]
 pub fn current_tag() -> String {
-    match version_override() {
-        Some(version) => format!("v{version}"),
-        None => concat!("v", env!("CARGO_PKG_VERSION")).to_owned(),
-    }
+    with_version_override(|text, _| prefixed("v", text))
+        .unwrap_or_else(|| concat!("v", env!("CARGO_PKG_VERSION")).to_owned())
 }
 
 /// Parse a GitHub release tag such as `v0.3.871` (with or without the
@@ -76,13 +138,13 @@ pub fn current_tag() -> String {
 #[inline]
 #[must_use]
 pub fn parse_release_tag(tag: &str) -> Option<Version> {
-    let trimmed = tag.trim();
+    let trimmed = trim_tag(tag);
     let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    Version::parse(stripped).ok()
+    Parts::parse(stripped).map(Version::from_parts)
 }
 
 /// Returns `true` when `latest` is strictly greater than `current` per
-/// semver precedence rules (`1.0.0-rc.1 < 1.0.0`, `0.3.10 > 0.3.9`, etc.).
+/// the updater's total version order, including build metadata.
 #[inline]
 #[must_use]
 pub fn is_newer(latest: &Version, current: &Version) -> bool {
@@ -122,7 +184,7 @@ mod tests {
     #[test]
     fn parse_release_tag_keeps_prerelease() {
         let v = parse_release_tag("v1.0.0-rc.1").expect("valid pre-release");
-        assert_eq!(v.pre.as_str(), "rc.1");
+        assert_eq!(v.prerelease(), "rc.1");
     }
 
     #[test]
@@ -141,5 +203,64 @@ mod tests {
         // Per semver: 1.0.0 > 1.0.0-rc.1
         assert!(is_newer(&stable, &rc));
         assert!(!is_newer(&rc, &stable));
+    }
+
+    #[test]
+    fn total_order_preserves_prerelease_and_build_tiebreaks() {
+        let versions = [
+            "1.2.3-2",
+            "1.2.3-10",
+            "1.2.3-alpha",
+            "1.2.3-alpha.1",
+            "1.2.3-rc.2",
+            "1.2.3-rc.10",
+            "1.2.3-rc.184467440737095516159",
+            "1.2.3-rc.184467440737095516160",
+            "1.2.3",
+            "1.2.3+0",
+            "1.2.3+00",
+            "1.2.3+1",
+            "1.2.3+01",
+            "1.2.3+001",
+            "1.2.3+2",
+            "1.2.3+10",
+            "1.2.3+10.0",
+            "1.2.3+build",
+        ]
+        .map(|text| Version::parse(text).unwrap());
+        for pair in versions.windows(2) {
+            assert!(is_newer(&pair[1], &pair[0]), "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn version_parser_and_display_preserve_boundary_values() {
+        const TEXT: &str = "18446744073709551615.0.10-rc.a-long-release-identifier+007.0";
+        const STATIC: Version = Version::from_package(TEXT);
+        let version = Version::parse(TEXT).unwrap();
+        assert_eq!(version, STATIC);
+        assert_eq!(version.to_string(), TEXT);
+        assert_eq!(version.prerelease(), "rc.a-long-release-identifier");
+        assert_eq!(version.build_metadata(), "007.0");
+        assert_eq!(format!("{:*>62}", version), format!("{:*>62}", TEXT));
+        assert_eq!(format!("{version:.2}"), TEXT);
+        assert_eq!(
+            format!("{:?}", Version::parse("1.2.3-rc.1+007").unwrap()),
+            "Version { major: 1, minor: 2, patch: 3, pre: Prerelease(\"rc.1\"), build: BuildMetadata(\"007\") }"
+        );
+        for text in [
+            "18446744073709551616.0.0",
+            "1.2.340282366920938463463374607431768211456",
+            "1.2.3-rc.01",
+            "1.2.3-rc.",
+            "1.2.3+.",
+            "1.2.3+0+1",
+            "1.2.3-ä",
+            " 1.2.3",
+        ] {
+            assert!(Version::parse(text).is_err(), "{text:?}");
+        }
+        assert!(Version::parse("1.2.3-01a+007").is_ok());
+        assert!(parse_release_tag("\u{2003}v1.2.3\u{00a0}").is_some());
     }
 }

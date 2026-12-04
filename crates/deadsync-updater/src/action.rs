@@ -855,7 +855,7 @@ fn run_apply(info: ReleaseInfo, archive_path: PathBuf, expected_sha256: [u8; 32]
 mod tests {
     use super::*;
     use deadsync_version as version;
-    use semver::Version;
+    use deadsync_version::Version;
 
     #[test]
     fn progress_throttle_publishes_first_tick_then_rate_limits() {

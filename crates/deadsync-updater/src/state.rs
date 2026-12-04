@@ -14,7 +14,7 @@
 //! purpose.  The updater cache contains opaque `ETag` strings the user
 //! has no business seeing or editing.
 
-use semver::Version;
+use deadsync_version::Version;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{LazyLock, RwLock};
@@ -65,7 +65,7 @@ impl From<CachedAsset> for ReleaseAsset {
 }
 
 /// Minimal serializable mirror of [`ReleaseInfo`].  Excludes the
-/// derived [`semver::Version`] (re-parsed from `tag` on load) so an
+/// derived [`Version`] (re-parsed from `tag` on load) so an
 /// out-of-band tag rename in the cache file just demotes us to "no
 /// snapshot available" rather than a deserialization failure.
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,7 +457,7 @@ mod tests {
     fn fresh_release(tag: &str) -> ReleaseInfo {
         ReleaseInfo {
             tag: tag.to_owned(),
-            version: semver::Version::parse(tag.trim_start_matches('v')).unwrap(),
+            version: Version::parse(tag.trim_start_matches('v')).unwrap(),
             html_url: format!("https://example/{tag}"),
             body: String::new(),
             published_at: None,
@@ -554,7 +554,7 @@ mod tests {
         };
         let info = cached.clone().into_release_info().expect("parses");
         assert_eq!(info.tag, "v1.2.3");
-        assert_eq!(info.version, semver::Version::parse("1.2.3").unwrap());
+        assert_eq!(info.version, Version::parse("1.2.3").unwrap());
         assert_eq!(info.assets.len(), 1);
         assert_eq!(info.assets[0].size, 1024);
         // Round-trip through from_release_info should be lossless.
