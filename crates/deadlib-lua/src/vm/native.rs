@@ -1248,17 +1248,41 @@ impl NumberText {
         &self.bytes[..self.len]
     }
     pub(super) fn short_integer(value: f64) -> Option<Self> {
-        if value.abs() < 100_000_000_000_000.0 && value.fract() == 0.0 {
-            let mut text = Self::new();
-            text.integer(value);
-            Some(text)
-        } else {
-            None
+        let magnitude = value.abs();
+        if magnitude < 100_000_000_000_000.0 {
+            let whole = magnitude as i64;
+            if whole as f64 == magnitude {
+                let mut text = Self::new();
+                text.integer_digits(whole as u64, value.is_sign_negative());
+                return Some(text);
+            }
         }
+        None
     }
-    fn integer(&mut self, value: f64) {
-        let sign = usize::from(value.is_sign_negative());
-        let magnitude = value.abs() as u64;
+
+    fn short_exact(&mut self, value: f64) -> bool {
+        let magnitude = value.abs();
+        debug_assert!(magnitude.is_finite());
+        if magnitude >= 100_000_000_000_000.0 {
+            return false;
+        }
+        let whole = magnitude as i64;
+        let fraction = magnitude - whole as f64;
+        // A half integer needs one more significant digit than its integer
+        // part. Once that exceeds %.14g precision it must round normally.
+        if fraction != 0.0 && (fraction != 0.5 || whole >= 10_000_000_000_000) {
+            return false;
+        }
+        self.integer_digits(whole as u64, value.is_sign_negative());
+        if fraction == 0.5 {
+            self.bytes[self.len..self.len + 2].copy_from_slice(b".5");
+            self.len += 2;
+        }
+        true
+    }
+
+    fn integer_digits(&mut self, magnitude: u64, negative: bool) {
+        let sign = usize::from(negative);
         self.bytes[0] = b'-';
         if magnitude < 10 {
             self.bytes[sign] = b'0' + magnitude as u8;
@@ -1391,9 +1415,8 @@ pub(super) fn number_text(n: f64) -> NumberText {
         } else {
             output.write_str("inf").unwrap();
         }
-    } else if let Some(text) = NumberText::short_integer(n) {
-        // Integers with at most fourteen digits need no decimal rounding.
-        return text;
+    } else if output.short_exact(n) {
+        return output;
     } else if let Some((rounded, places)) = rounded_fixed_decimal(n) {
         output.fractional(rounded, places, n.is_sign_negative());
     } else {
