@@ -713,28 +713,20 @@ pub fn default_tap_explosions<T: Clone>(
 
 #[must_use]
 pub fn itg_is_common_fallback_hold_explosion_key(texture_key: &str) -> bool {
-    contains_ascii_case_insensitive(
-        texture_key,
+    deadlib_text::contains_ignore_ascii_case(
+        texture_key.as_bytes(),
         b"noteskins/common/common/fallback hold explosion",
     )
 }
 
 #[must_use]
 pub fn itg_is_common_noteskin_key(texture_key: &str) -> bool {
-    contains_ascii_case_insensitive(texture_key, b"noteskins/common/common/")
+    deadlib_text::contains_ignore_ascii_case(texture_key.as_bytes(), b"noteskins/common/common/")
 }
 
 #[must_use]
 pub fn itg_roll_explosion_should_use_hold(roll_key: &str, hold_key: &str) -> bool {
     itg_is_common_fallback_hold_explosion_key(roll_key) && !itg_is_common_noteskin_key(hold_key)
-}
-
-#[inline]
-fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|candidate| candidate.eq_ignore_ascii_case(needle))
 }
 
 pub fn itg_roll_explosion_commands(

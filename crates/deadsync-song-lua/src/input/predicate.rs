@@ -5,7 +5,7 @@ use super::super::baked_program::{
 };
 use super::event_kind;
 use crate::SongLuaInputEvent;
-use smallvec::SmallVec;
+use crate::indexed_key::{IndexedKey, indexed_key};
 
 /// A compiled screen input predicate. Its result controls whether later screen
 /// callbacks run; normal gameplay input is independent of this result.
@@ -32,7 +32,7 @@ impl CompiledInput {
 
     /// Process actual runtime input without Lua or allocation.
     pub fn evaluate(&mut self, input: &SongLuaInputEvent<'_>) -> bool {
-        let frame = Frame::new(input);
+        let mut frame = Frame::new();
         self.evaluate_frame(&frame.values(input))
     }
 
@@ -103,55 +103,43 @@ pub(crate) fn bindings() -> Bindings {
 }
 
 pub(crate) struct Frame {
-    controller: SmallVec<[u8; 64]>,
-    player: SmallVec<[u8; 64]>,
+    controller: [u8; 40],
+    player: [u8; 40],
+}
+
+pub(super) static CONTROLLERS: IndexedKey = indexed_key!("GameController_");
+pub(super) static PLAYERS: IndexedKey = indexed_key!("PlayerNumber_P");
+
+#[inline]
+pub(super) fn indexed_name<'a>(
+    keys: &IndexedKey,
+    index: usize,
+    storage: &'a mut [u8; 40],
+) -> &'a str {
+    keys.unsigned(index + 1, storage)
 }
 
 impl Frame {
-    pub fn new(input: &SongLuaInputEvent<'_>) -> Self {
-        fn name(prefix: &[u8], index: Option<usize>) -> SmallVec<[u8; 64]> {
-            if let Some(index) = index.filter(|&index| index >= 2) {
-                let mut bytes = SmallVec::from_slice(prefix);
-                let mut number = itoa::Buffer::new();
-                bytes.extend_from_slice(number.format(index + 1).as_bytes());
-                bytes
-            } else {
-                SmallVec::new()
-            }
-        }
+    pub const fn new() -> Self {
         Self {
-            controller: name(b"GameController_", input.controller),
-            player: name(b"PlayerNumber_P", input.player),
+            controller: [0; 40],
+            player: [0; 40],
         }
     }
 
-    pub fn values<'a>(&'a self, input: &'a SongLuaInputEvent<'_>) -> [Datum<'a>; 13] {
-        fn name<'a>(
-            index: Option<usize>,
-            common: [&'static [u8]; 2],
-            formatted: &'a [u8],
-        ) -> Datum<'a> {
-            match index {
-                None => Datum::Nil,
-                Some(0) => Datum::Bytes(common[0]),
-                Some(1) => Datum::Bytes(common[1]),
-                Some(_) => Datum::Bytes(formatted),
-            }
-        }
+    pub fn values<'a>(&'a mut self, input: &'a SongLuaInputEvent<'_>) -> [Datum<'a>; 13] {
+        let controller = input.controller.map_or(Datum::Nil, |index| {
+            Datum::Bytes(indexed_name(&CONTROLLERS, index, &mut self.controller).as_bytes())
+        });
+        let player = input.player.map_or(Datum::Nil, |index| {
+            Datum::Bytes(indexed_name(&PLAYERS, index, &mut self.player).as_bytes())
+        });
         [
             Datum::Bytes(input.button.as_bytes()),
             Datum::Bytes(input.game_button.as_bytes()),
             Datum::Bytes(event_kind(input.kind).as_bytes()),
-            name(
-                input.controller,
-                [b"GameController_1", b"GameController_2"],
-                &self.controller,
-            ),
-            name(
-                input.player,
-                [b"PlayerNumber_P1", b"PlayerNumber_P2"],
-                &self.player,
-            ),
+            controller,
+            player,
             Datum::Bytes(input.device.as_bytes()),
             Datum::Bytes(input.device_button.as_bytes()),
             Datum::Number(f64::from(input.level)),

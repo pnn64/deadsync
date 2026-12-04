@@ -7,6 +7,7 @@ license = "GPL-3.0"
 [dependencies]
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-lua = { path = "../deadlib-lua", default-features = false }
+deadlib-text = { path = "../deadlib-text" }
 bincode = { package = "deadlib-bincode", version = "=2.0.1", path = "../deadlib-bincode" }
 deadlib-image = { path = "../deadlib-image" }
 log = "0.4.35"

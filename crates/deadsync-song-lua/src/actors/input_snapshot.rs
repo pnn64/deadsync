@@ -43,7 +43,7 @@ impl CompiledActorInputs {
         input: &SongLuaInputEvent<'_>,
         mut observe: impl FnMut(SongLuaActorInputAction),
     ) -> bool {
-        let frame = super::super::input::Frame::new(input);
+        let mut frame = super::super::input::Frame::new();
         let values = frame.values(input);
         for index in 0..self.input_count {
             if self.run(index, &values, &mut observe) {

@@ -309,7 +309,7 @@ fn prefix(shared: &Shared, input: &SongLuaInputEvent<'_>, hook: bool) -> Prefix 
             return Prefix::Done(false);
         }
         if state.entries.first().is_some_and(|e| e.compiled.is_some()) {
-            let frame = predicate::Frame::new(input);
+            let mut frame = predicate::Frame::new();
             let values = frame.values(input);
             for entry in &mut state.entries {
                 let Some(compiled) = entry.compiled.as_mut() else {
@@ -478,12 +478,13 @@ fn create_event(
         stack.value(device as isize).unwrap(),
     )?;
     stack.set_top(event)?;
+    let mut name = [0; 40];
     if let Some(p) = input.controller {
         text(
             stack,
             event,
             "controller",
-            &format!("GameController_{}", p + 1),
+            predicate::indexed_name(&predicate::CONTROLLERS, p, &mut name),
         )?;
     } else {
         put(stack, event, "controller", Value::Nil)?;
@@ -496,7 +497,7 @@ fn create_event(
             stack,
             event,
             "PlayerNumber",
-            &format!("PlayerNumber_P{}", p + 1),
+            predicate::indexed_name(&predicate::PLAYERS, p, &mut name),
         )?;
     } else {
         put(stack, event, "PlayerNumber", Value::Nil)?;

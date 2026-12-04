@@ -1,3 +1,5 @@
+use deadlib_text::{Decimal, decimal_pair};
+
 #[must_use]
 pub fn scale_value(value: f32, from_low: f32, from_high: f32, to_low: f32, to_high: f32) -> f32 {
     let span = from_high - from_low;
@@ -23,35 +25,56 @@ fn format_clock<const N: usize>(
     first_width: usize,
     centis: Option<i64>,
 ) -> String {
-    let mut buffers = [itoa::Buffer::new(); N];
-    let mut digits = [""; N];
-    for ((buffer, output), value) in buffers.iter_mut().zip(digits.iter_mut()).zip(parts) {
-        *output = buffer.format(value);
+    if parts.iter().all(|&part| (part as u64) < 100) {
+        let mut clock = [0; 11];
+        for (index, value) in parts.into_iter().enumerate() {
+            let start = 3 * index;
+            clock[start..start + 2].copy_from_slice(&decimal_pair(value as u8));
+            clock[start + 2] = b':';
+        }
+        let start = usize::from(first_width == 1 && parts[0] < 10);
+        let mut end = 3 * N - 1;
+        if let Some(centis) = centis {
+            clock[end] = b'.';
+            clock[end + 1..end + 3].copy_from_slice(&decimal_pair(centis as u8));
+            end += 3;
+        }
+        // SAFETY: The selected range contains digits and separators only.
+        return unsafe { std::str::from_utf8_unchecked(&clock[start..end]) }.to_owned();
     }
-    let capacity = digits
-        .iter()
-        .enumerate()
-        .map(|(index, text)| text.len().max(if index == 0 { first_width } else { 2 }))
-        .sum::<usize>()
-        + (N - 1)
-        + if centis.is_some() { 3 } else { 0 };
-    let mut out = String::with_capacity(capacity);
-    for (index, text) in digits.into_iter().enumerate() {
+    format_clock_wide(parts, first_width, centis)
+}
+
+#[cold]
+fn format_clock_wide<const N: usize>(
+    parts: [i64; N],
+    first_width: usize,
+    centis: Option<i64>,
+) -> String {
+    let mut clock = [0; 65];
+    let mut end = 0;
+    let mut decimal = Decimal::new();
+    for (index, value) in parts.into_iter().enumerate() {
         if index != 0 {
-            out.push(':');
+            clock[end] = b':';
+            end += 1;
         }
+        let digits = decimal.signed(value).as_bytes();
         let width = if index == 0 { first_width } else { 2 };
-        if text.len() < width {
-            out.push('0');
+        if digits.len() < width {
+            clock[end] = b'0';
+            end += 1;
         }
-        out.push_str(text);
+        clock[end..end + digits.len()].copy_from_slice(digits);
+        end += digits.len();
     }
     if let Some(centis) = centis {
-        out.push('.');
-        out.push(char::from(b'0' + (centis / 10) as u8));
-        out.push(char::from(b'0' + (centis % 10) as u8));
+        clock[end] = b'.';
+        clock[end + 1..end + 3].copy_from_slice(&decimal_pair(centis as u8));
+        end += 3;
     }
-    out
+    // SAFETY: The written range contains only the formatted parts and separators.
+    unsafe { std::str::from_utf8_unchecked(&clock[..end]) }.to_owned()
 }
 
 #[must_use]
@@ -86,20 +109,18 @@ pub fn seconds_to_mmss_ms_ms(seconds: f64) -> String {
 
 #[must_use]
 pub fn format_number_and_suffix(value: i64) -> String {
-    let suffix = if (value % 100) / 10 == 1 {
-        "th"
-    } else {
-        match value % 10 {
-            1 => "st",
-            2 => "nd",
-            3 => "rd",
-            _ => "th",
-        }
+    let mut buffer = Decimal::new();
+    let digits = buffer.signed(value).as_bytes();
+    let suffix = match digits {
+        [b'-', ..] | [.., b'1', _] => b"th",
+        [.., b'1'] => b"st",
+        [.., b'2'] => b"nd",
+        [.., b'3'] => b"rd",
+        _ => b"th",
     };
-    let mut buffer = itoa::Buffer::new();
-    let digits = buffer.format(value);
-    let mut out = String::with_capacity(digits.len() + suffix.len());
-    out.push_str(digits);
-    out.push_str(suffix);
-    out
+    let mut text = [0; 22];
+    text[..digits.len()].copy_from_slice(digits);
+    text[digits.len()..digits.len() + 2].copy_from_slice(suffix);
+    // SAFETY: Both the decimal text and the suffix are valid ASCII.
+    unsafe { std::str::from_utf8_unchecked(&text[..digits.len() + 2]) }.to_owned()
 }

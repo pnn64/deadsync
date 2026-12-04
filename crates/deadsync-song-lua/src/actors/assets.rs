@@ -140,9 +140,7 @@ fn prefix(base: &Path, path: &Path) -> Option<PathBuf> {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
-            left.bytes()
-                .map(|b| b.to_ascii_lowercase())
-                .cmp(right.bytes().map(|b| b.to_ascii_lowercase()))
+            deadlib_text::cmp_ignore_ascii_case(left, right)
         });
     cache
         .lock()

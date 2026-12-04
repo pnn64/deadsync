@@ -533,7 +533,7 @@ impl FontTextureContext for DefaultFontTextureContext {
     }
 
     fn texture_hint_doubleres(&self, raw: &str) -> bool {
-        has_ascii_ci(raw, b"doubleres")
+        is_doubleres_in_name(raw)
     }
 }
 
@@ -797,15 +797,7 @@ fn parse_line_entry_raw(raw: &str) -> Option<(u32, &str)> {
 
 #[inline(always)]
 fn is_doubleres_in_name(name: &str) -> bool {
-    has_ascii_ci(name, b"doubleres")
-}
-
-#[inline(always)]
-fn has_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+    deadlib_text::contains_ignore_ascii_case(name.as_bytes(), b"doubleres")
 }
 
 pub(crate) fn parse_sprite_sheet_dims_from_key(key: &str) -> (u32, u32) {
@@ -835,8 +827,8 @@ pub(crate) fn parse_sprite_sheet_dims_from_key(key: &str) -> (u32, u32) {
                 && is_sprite_sheet_left_boundary(bytes, left)
                 && is_sprite_sheet_right_boundary(bytes, right)
                 && let (Some(w), Some(h)) = (
-                    parse_ascii_digits(&bytes[left..i]),
-                    parse_ascii_digits(&bytes[i + 1..right]),
+                    deadlib_text::parse_ascii_u32(&bytes[left..i]),
+                    deadlib_text::parse_ascii_u32(&bytes[i + 1..right]),
                 )
                 && w > 0
                 && h > 0
@@ -852,21 +844,6 @@ pub(crate) fn parse_sprite_sheet_dims_from_key(key: &str) -> (u32, u32) {
     }
 
     dims.unwrap_or((1, 1))
-}
-
-#[inline(always)]
-fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut value = 0u32;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-    }
-    Some(value)
 }
 
 #[inline(always)]

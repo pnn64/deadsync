@@ -630,6 +630,7 @@ pub(super) fn current_style(call: &mut HostCall<'_>) -> String {
     .unwrap_or_else(|_| "single".into())
 }
 fn reverse_column(call: &mut HostCall<'_>, owner: TableId) -> Result<(), Error> {
+    static REVERSE: crate::indexed_key::IndexedKey = crate::indexed_key::indexed_key!("reverse");
     let col = float(call, arg(call, 0)).unwrap_or(0.0) as i32;
     let count = crate::song_lua_style_info(&current_style(call)).columns as i32;
     if col < 0 || col > count {
@@ -642,13 +643,8 @@ fn reverse_column(call: &mut HostCall<'_>, owner: TableId) -> Result<(), Error> 
             get_float(call, state, key, 0.0)
         })
     };
-    let mut number = itoa::Buffer::new();
-    let suffix = number.format(col + 1);
-    // Seven prefix bytes and at most ten decimal digits for a positive i32.
-    let mut key = *b"reverse0000000000";
-    let end = 7 + suffix.len();
-    key[7..end].copy_from_slice(suffix.as_bytes());
-    let key = std::str::from_utf8(&key[..end]).expect("ASCII reverse modifier key");
+    let mut key = [0; 40];
+    let key = REVERSE.get(i64::from(col + 1), &mut key);
     let mut value = read("reverse")? + read(key)?;
     if col >= count / 2 {
         value += read("split")?;

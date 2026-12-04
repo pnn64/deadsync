@@ -1,5 +1,6 @@
 //! Song Lua compilation, host bindings, and playback.
 mod actor_quaternion;
+mod indexed_key;
 pub mod gameplay;
 pub mod gameplay_presentation;
 pub mod gameplay_session;

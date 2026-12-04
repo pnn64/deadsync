@@ -8,6 +8,7 @@ license = "GPL-3.0"
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-present = { path = "../deadlib-present" }
 deadlib-render-core = { path = "../deadlib-render-core" }
+deadlib-text = { path = "../deadlib-text" }
 deadlib-image = { path = "../deadlib-image" }
 log = "0.4.35"
 memchr = "2.8.3"
