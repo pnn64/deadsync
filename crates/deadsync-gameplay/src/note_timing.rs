@@ -479,6 +479,18 @@ struct NoteAgingDeadline {
 struct CrossedRowsTimingCache {
     actual: SongPositionCache,
     shifted: SongPositionCache,
+    // Keep the allocation identity even if the caller replaces its timing Arc.
+    timing: std::sync::Weak<TimingData>,
+    quiet: Option<CrossedRowsDeadline>,
+    span: Option<deadsync_rules::timing::NativeSongPositionSpan>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CrossedRowsDeadline {
+    next_row: i32,
+    stick_bits: u32,
+    from_music_seconds: f32,
+    through_shifted_seconds: f32,
 }
 
 impl CrossedRowsTimingCache {
@@ -486,6 +498,9 @@ impl CrossedRowsTimingCache {
         timing.supports_exact_song_position_cache().then(|| Self {
             actual: SongPositionCache::new(timing),
             shifted: SongPositionCache::new(timing),
+            timing: std::sync::Weak::new(),
+            quiet: None,
+            span: None,
         })
     }
 }
@@ -560,6 +575,79 @@ impl GameplayTimeToBeatCaches {
 
     fn reset_crossed_rows_timing(&mut self, player: usize, timing: &TimingData) {
         self.crossed_rows[player] = CrossedRowsTimingCache::for_timing(timing);
+    }
+
+    #[inline]
+    fn crossed_row_when_due(
+        &mut self,
+        player: usize,
+        timing: &Arc<TimingData>,
+        music_seconds: f32,
+        stick: f32,
+        next_row: i32,
+    ) -> Option<i32> {
+        if self.crossed_rows[player]
+            .as_ref()
+            .is_some_and(|cache| !std::ptr::eq(cache.timing.as_ptr(), Arc::as_ptr(timing)))
+        {
+            self.crossed_rows[player] =
+                CrossedRowsTimingCache::for_timing(timing).map(|mut cache| {
+                    cache.timing = Arc::downgrade(timing);
+                    cache
+                });
+        }
+        let shifted_seconds = music_seconds - stick;
+        let stick_bits = stick.to_bits();
+        if let Some(cache) = &mut self.crossed_rows[player]
+            && let Some(deadline) = cache.quiet
+        {
+            if deadline.next_row == next_row
+                && deadline.stick_bits == stick_bits
+                && music_seconds >= deadline.from_music_seconds
+                && shifted_seconds <= deadline.through_shifted_seconds
+            {
+                return None;
+            }
+            cache.quiet = None;
+        }
+
+        // With no shifted clock the span also proves there is no actual delay.
+        let projected_row = if stick == 0.0 {
+            self.crossed_rows[player]
+                .as_ref()
+                .and_then(|cache| cache.span.as_ref()?.crossed_row_at(shifted_seconds))
+        } else {
+            None
+        };
+        let crossed_row = if let Some(row) = projected_row {
+            row
+        } else {
+            let position = self.crossed_rows_position(player, timing, music_seconds, stick)?;
+            if let Some(cache) = &mut self.crossed_rows[player] {
+                let position_cache = if shifted_seconds.to_bits() == music_seconds.to_bits() {
+                    &cache.actual
+                } else {
+                    &cache.shifted
+                };
+                cache.span = timing.native_song_position_span(shifted_seconds, position_cache);
+            }
+            (position.beat * ROWS_PER_BEAT as f32) as i32
+        };
+        if crossed_row >= next_row.max(0) {
+            return Some(crossed_row);
+        }
+        if let Some(cache) = &mut self.crossed_rows[player] {
+            cache.quiet = cache
+                .span
+                .and_then(|span| span.crossed_row_quiet_until(shifted_seconds, next_row))
+                .map(|through_shifted_seconds| CrossedRowsDeadline {
+                    next_row,
+                    stick_bits,
+                    from_music_seconds: music_seconds,
+                    through_shifted_seconds,
+                });
+        }
+        None
     }
 
     #[inline]

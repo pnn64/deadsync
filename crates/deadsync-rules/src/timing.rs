@@ -480,6 +480,72 @@ pub struct SongPositionCache {
     global_offset_ns: TimingNs,
 }
 
+/// A checked interval of the native float clock between timing events.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeSongPositionSpan {
+    from_seconds: f32,
+    end_elapsed: f32,
+    offset: f32,
+    start_time: f32,
+    start_beat: f32,
+    bps: f32,
+}
+
+impl NativeSongPositionSpan {
+    #[inline]
+    #[must_use]
+    pub fn crossed_row_at(&self, seconds: f32) -> Option<i32> {
+        let elapsed = seconds + self.offset;
+        if seconds >= self.from_seconds && elapsed < self.end_elapsed {
+            let beat = self.start_beat + (elapsed - self.start_time) * self.bps;
+            Some((beat * ROWS_PER_BEAT as f32) as i32)
+        } else {
+            None
+        }
+    }
+
+    /// The latest verified time before `next_row` can be crossed in this span.
+    #[must_use]
+    pub fn crossed_row_quiet_until(&self, seconds: f32, next_row: i32) -> Option<f32> {
+        let first_row = next_row.max(0);
+        // CrossedRows truncates toward zero, so row zero can be reached from
+        // a negative beat as soon as the scaled position is greater than -1.
+        let cutoff_beat =
+            (if first_row == 0 { -1 } else { first_row }) as f32 / ROWS_PER_BEAT as f32;
+        self.quiet_until(seconds, cutoff_beat, |beat| {
+            ((beat * ROWS_PER_BEAT as f32) as i32) < first_row
+        })
+    }
+
+    fn quiet_until(
+        &self,
+        seconds: f32,
+        cutoff_beat: f32,
+        is_quiet: impl Fn(f32) -> bool,
+    ) -> Option<f32> {
+        if seconds < self.from_seconds {
+            return None;
+        }
+        let estimate = (self.start_time + (cutoff_beat - self.start_beat) / self.bps) - self.offset;
+        let probe = estimate.min(self.end_elapsed - self.offset).next_down();
+        // Verify the inverse with the native forward arithmetic. With a
+        // positive slope and no intervening event, the row can only advance.
+        let safe = |time: f32| {
+            let elapsed = time + self.offset;
+            time > seconds
+                && elapsed.is_finite()
+                && elapsed < self.end_elapsed
+                && is_quiet(self.start_beat + (elapsed - self.start_time) * self.bps)
+        };
+        if safe(probe) {
+            Some(probe)
+        } else {
+            let midpoint = seconds.midpoint(probe);
+            safe(midpoint).then_some(midpoint)
+        }
+    }
+}
+
 impl SongPositionCache {
     #[must_use]
     pub fn new(timing: &TimingData) -> Self {
@@ -1055,12 +1121,28 @@ impl TimingData {
         cache: &SongPositionCache,
     ) -> Option<f32> {
         let beat = self.get_beat_for_row(next_row)?;
+        if !beat.is_finite() {
+            return None;
+        }
+        let cutoff_beat = (beat_to_note_row(beat) as f32 + 0.5) / ROWS_PER_BEAT as f32;
+        self.native_song_position_span(seconds, cache)?
+            .quiet_until(seconds, cutoff_beat, |beat| {
+                self.cutoff_row_for_note_row(beat_to_note_row(beat)) <= next_row
+            })
+    }
+
+    /// Project from a native position query at `seconds` to the next timing event.
+    #[must_use]
+    pub fn native_song_position_span(
+        &self,
+        seconds: f32,
+        cache: &SongPositionCache,
+    ) -> Option<NativeSongPositionSpan> {
         let offset = self.global_offset_rate * self.global_offset_sec;
         let now = seconds + offset;
         let start = cache.start;
         let bps = self.bpm_at_start(&start) / 60.0;
-        if !beat.is_finite()
-            || !now.is_finite()
+        if !now.is_finite()
             || now.to_bits() != cache.last_seconds.to_bits()
             || !cache.time.is_finite()
             || !bps.is_finite()
@@ -1093,30 +1175,14 @@ impl TimingData {
             return None;
         }
 
-        let start_beat = note_row_to_beat(start.last_row);
-        let cutoff_beat = (beat_to_note_row(beat) as f32 + 0.5) / ROWS_PER_BEAT as f32;
-        let estimate = (cache.time + (cutoff_beat - start_beat) / bps) - offset;
-        let probe = estimate.min(end - offset).next_down();
-
-        // The inverse is only a guess. Verify the endpoint using the original
-        // float operations, including the chart's raw-to-dense cutoff mapping.
-        // With a positive slope and no intervening event, every earlier
-        // cutoff in this span is at most the verified endpoint's cutoff.
-        let safe = |time: f32| {
-            let elapsed = time + offset;
-            time > seconds
-                && elapsed.is_finite()
-                && elapsed < end
-                && self.cutoff_row_for_note_row(beat_to_note_row(
-                    start_beat + (elapsed - cache.time) * bps,
-                )) <= next_row
-        };
-        if safe(probe) {
-            Some(probe)
-        } else {
-            let midpoint = seconds.midpoint(probe);
-            safe(midpoint).then_some(midpoint)
-        }
+        Some(NativeSongPositionSpan {
+            from_seconds: seconds,
+            end_elapsed: end,
+            offset,
+            start_time: cache.time,
+            start_beat: note_row_to_beat(start.last_row),
+            bps,
+        })
     }
 
     /// A skipped query can still be the previous timestamp for rewind detection.

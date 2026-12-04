@@ -142,22 +142,25 @@ where
         }
         let music_seconds = song_time_ns_to_seconds(music_time_ns);
         for player in 0..self.setup.num_players.min(MAX_PLAYERS) {
-            let stick = self.pad_stick_seconds();
-            let timing = &self.timing_runtime.timing_players[player];
-            let Some(position) = self.timing_runtime.time_to_beat_caches.crossed_rows_position(
-                player,
-                timing,
-                music_seconds,
-                stick,
-            ) else {
-                continue;
-            };
-            let crossed_row = (position.beat * ROWS_PER_BEAT as f32) as i32;
-            if crossed_row < 0 {
-                continue;
-            }
             let (start, end) = self.note_range_for_player(player);
             let mut cursor = self.chart_runtime.mine_scan.crossed_note_cursor[player].max(start);
+            if cursor >= end {
+                continue;
+            }
+            let next_row = self
+                .note_itg_rows()
+                .get(cursor)
+                .copied()
+                .unwrap_or_else(|| beat_to_note_row(self.chart_runtime.notes[cursor].beat));
+            let stick = self.pad_stick_seconds();
+            let timing = &self.timing_runtime.timing_players[player];
+            let Some(crossed_row) = self
+                .timing_runtime
+                .time_to_beat_caches
+                .crossed_row_when_due(player, timing, music_seconds, stick, next_row)
+            else {
+                continue;
+            };
             while cursor < end {
                 let note_row = self
                     .note_itg_rows()
