@@ -94,6 +94,7 @@ const HUD_Z: i16 = 1060;
 pub const GAMEPLAY_HUD: GameplayHud<Actor> = GameplayHud {
     standard_life: push_life,
     percentage_score: push_score,
+    prepared_percentage_score: None,
     song_meter: push_frames,
     difficulty: push_difficulty,
     stage_badge: push_stage,

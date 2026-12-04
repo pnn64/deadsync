@@ -6,7 +6,7 @@ use crate::i18n::{tr, tr_fmt, tr_fmt_into};
 #[cfg(test)]
 use crate::screens::Screen;
 use crate::screens::components::gameplay::score_counter::{
-    ScoreCounterParams, prewarm_score_counter_layout, push_score_counter, score_comparison_enabled,
+    ScoreCounterCache, ScoreCounterParams, prewarm_score_counter_layout, score_comparison_enabled,
     score_leader_alphas,
 };
 use crate::screens::components::gameplay::{
@@ -370,6 +370,7 @@ pub struct GameplayFrameScratch {
     lobby_hud_cache: lobby_hud::LobbyHudCache,
     lobby_hud_status_scratch: String,
     bpm_text: GameplayBpmTextPlan,
+    score_counters: [[ScoreCounterCache; 2]; MAX_PLAYERS],
     presentation_skeleton: GameplayPresentationSkeleton,
 }
 
@@ -773,6 +774,7 @@ impl GameplayPresentation {
             lobby_hud_cache: lobby_hud::LobbyHudCache::default(),
             lobby_hud_status_scratch: String::with_capacity(128),
             bpm_text,
+            score_counters: Default::default(),
             presentation_skeleton: GameplayPresentationSkeleton::default(),
         };
         let step_stats_mode = gameplay_step_stats_mode(
@@ -2949,6 +2951,7 @@ pub fn frame_layers<'a>(
         lobby_hud_cache,
         lobby_hud_status_scratch,
         bpm_text,
+        score_counters,
         presentation_skeleton,
     } = scratch;
     presentation_skeleton.prepare();
@@ -3565,7 +3568,7 @@ pub fn frame_layers<'a>(
                         );
                     } else {
                         // EX keeps the normal anchor. On P2 H.EX is placed to its left.
-                        push_score_counter(
+                        score_counters[player_idx][0].push(
                             actors,
                             asset_manager.fonts(),
                             ScoreCounterParams {
@@ -3615,7 +3618,7 @@ pub fn frame_layers<'a>(
                         };
                         let hard_ex_zoom = step_stats_score_pos.map_or(0.25, |_| 0.13);
 
-                        push_score_counter(
+                        score_counters[player_idx][1].push(
                             actors,
                             asset_manager.fonts(),
                             ScoreCounterParams {
@@ -4104,7 +4107,12 @@ pub fn frame_layers<'a>(
                     player_side,
                 ),
                 GameplayStepStatsMode::Versus => {
-                    gameplay_stats::push_versus_step_stats(actors, state, asset_manager);
+                    gameplay_stats::push_versus_step_stats(
+                        actors,
+                        state,
+                        asset_manager,
+                        score_counters,
+                    );
                 }
                 GameplayStepStatsMode::Double => {
                     gameplay_stats::push_double_step_stats(
@@ -4147,7 +4155,7 @@ pub fn frame_layers<'a>(
                 );
                 return;
             }
-            push_score_counter(
+            score_counters[player][0].push(
                 actors,
                 asset_manager.fonts(),
                 ScoreCounterParams {

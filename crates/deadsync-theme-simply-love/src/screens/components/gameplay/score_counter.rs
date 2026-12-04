@@ -100,27 +100,80 @@ const fn score_glyph_text(byte: u8) -> &'static str {
     }
 }
 
-/// Append a fixed-two-decimal score as static digit and punctuation actors.
-///
-/// The font's authored integer advances determine every glyph position, so the
-/// result matches a single `BitmapText` actor for proportional and monospace
-/// number fonts. Source text has a fixed eleven-glyph domain and score changes
-/// perform no string or `Arc<str>` allocation.
+/// Append a fixed-two-decimal score for callers without retained HUD state.
 pub fn push_score_counter(
     actors: &mut Vec<Actor>,
     fonts: &font::FontMap,
     params: ScoreCounterParams,
 ) {
-    let Some(metrics_font) = fonts.get(params.font) else {
-        return;
-    };
-    let glyphs = ScoreGlyphs::from_centi(quantize_centi(params.value));
-    let logical_width = glyphs.as_bytes().iter().fold(0i32, |width, byte| {
-        width.saturating_add(
-            font::find_glyph(metrics_font, char::from(*byte), fonts)
-                .map_or(0, |glyph| glyph.advance_i32),
-        )
-    });
+    ScoreCounterCache::default().push(actors, fonts, params);
+}
+
+#[derive(Default)]
+pub(crate) struct ScoreCounterCache {
+    layout: Option<ScoreLayout>,
+}
+
+struct ScoreLayout {
+    font: &'static str,
+    font_chain: u64,
+    centi: u32,
+    glyphs: [(&'static str, f32); MAX_SCORE_GLYPHS],
+    len: usize,
+    logical_width: i32,
+}
+
+impl ScoreLayout {
+    fn new(font_name: &'static str, font: &font::Font, fonts: &font::FontMap, centi: u32) -> Self {
+        let mut layout = Self {
+            font: font_name,
+            font_chain: font.chain_key,
+            centi,
+            glyphs: [("", 0.0); MAX_SCORE_GLYPHS],
+            len: 0,
+            logical_width: 0,
+        };
+        for &byte in ScoreGlyphs::from_centi(centi).as_bytes() {
+            if let Some(glyph) = font::find_glyph(font, char::from(byte), fonts) {
+                layout.logical_width = layout.logical_width.saturating_add(glyph.advance_i32);
+                layout.glyphs[layout.len] = (score_glyph_text(byte), glyph.advance_i32 as f32);
+                layout.len += 1;
+            }
+        }
+        layout
+    }
+}
+
+impl ScoreCounterCache {
+    pub(crate) fn push(
+        &mut self,
+        actors: &mut Vec<Actor>,
+        fonts: &font::FontMap,
+        params: ScoreCounterParams,
+    ) {
+        let Some(metrics_font) = fonts.get(params.font) else {
+            self.layout = None;
+            return;
+        };
+        let centi = quantize_centi(params.value);
+        // Loaded fonts carry a chain identity, including their fallback metrics.
+        if metrics_font.chain_key == 0
+            || self.layout.as_ref().is_none_or(|layout| {
+                layout.centi != centi
+                    || layout.font != params.font
+                    || layout.font_chain != metrics_font.chain_key
+            })
+        {
+            self.layout = Some(ScoreLayout::new(params.font, metrics_font, fonts, centi));
+        }
+        let layout = self.layout.as_ref().expect("score layout is available");
+        push_score_glyphs(actors, params, layout);
+    }
+}
+
+fn push_score_glyphs(actors: &mut Vec<Actor>, params: ScoreCounterParams, layout: &ScoreLayout) {
+    let logical_width = layout.logical_width;
+    let glyphs = &layout.glyphs[..layout.len];
     let block_width = logical_width.saturating_add(logical_width & 1);
     let width_padding = block_width.saturating_sub(logical_width);
     let line_padding = match params.text_align {
@@ -133,15 +186,11 @@ pub fn push_score_counter(
         (params.align[0] * block_width as f32).mul_add(-params.zoom, params.position[0]),
     );
 
-    actors.reserve(glyphs.as_bytes().len());
-    for byte in glyphs.as_bytes() {
-        let ch = char::from(*byte);
-        let Some(glyph) = font::find_glyph(metrics_font, ch, fonts) else {
-            continue;
-        };
+    actors.reserve(glyphs.len());
+    for &(text, advance) in glyphs {
         let mut actor = TextBuilder::new();
         actor.font(params.font);
-        actor.settext(TextContent::Static(score_glyph_text(*byte)));
+        actor.settext(TextContent::Static(text));
         actor.align(0.0, params.align[1]);
         actor.horizalign(TextAlign::Left);
         actor.xy(cursor_x, params.position[1]);
@@ -149,7 +198,7 @@ pub fn push_score_counter(
         actor.diffuse(params.color);
         actor.z(params.z);
         actors.push(actor.build(0));
-        cursor_x = (glyph.advance_i32 as f32).mul_add(params.zoom, cursor_x);
+        cursor_x = advance.mul_add(params.zoom, cursor_x);
     }
 }
 
@@ -249,6 +298,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn retained_score_layout_follows_value_font_and_live_style() {
+        let mut fonts = test_fonts();
+        let mut cached = ScoreCounterCache::default();
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (frame, (value, size)) in [(81.91, 0.25), (81.911, 0.5), (99.25, 0.5), (99.25, 0.75)]
+            .into_iter()
+            .enumerate()
+        {
+            if frame == 3 {
+                let font = fonts.get_mut("numbers").unwrap();
+                font.chain_key += 1;
+                font.ascii_glyphs[b'9' as usize]
+                    .as_mut()
+                    .unwrap()
+                    .advance_i32 += 3;
+            }
+            let params = ScoreCounterParams {
+                value,
+                font: "numbers",
+                position: [300.0 + frame as f32 * 0.25, 240.0 + frame as f32],
+                align: [1.0, 0.5],
+                text_align: TextAlign::Right,
+                zoom: size,
+                color: [0.2, 0.5, 0.9, 1.0 - frame as f32 * 0.1],
+                z: 90 + frame as i16,
+            };
+            actual.clear();
+            expected.clear();
+            cached.push(&mut actual, &fonts, params);
+            push_score_counter(&mut expected, &fonts, params);
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        }
+        assert_eq!(cached.layout.as_ref().unwrap().font_chain, 2);
     }
 
     #[test]

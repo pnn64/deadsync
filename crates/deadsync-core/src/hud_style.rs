@@ -19,6 +19,7 @@ pub struct GameplayProfileFooterView<'a> {
 pub struct GameplayHud<A> {
     pub standard_life: fn(&mut Vec<A>, GameplayLifeView),
     pub percentage_score: fn(&mut Vec<A>, GameplayScoreView),
+    pub prepared_percentage_score: Option<PreparedPercentageScore<A>>,
     pub song_meter: fn(&mut Vec<A>, GameplaySongMeterView<'_>),
     pub difficulty: fn(&mut Vec<A>, GameplayDifficultyView<'_>),
     pub stage_badge: fn(&mut Vec<A>, GameplayStageBadgeView<'_>),
@@ -34,6 +35,12 @@ pub struct GameplayHud<A> {
     pub field_feedback: &'static FieldFeedbackStyle,
     pub default_tap_atlas: GameplayTapAtlas,
     pub default_hold_atlas: GameplayHoldAtlas,
+}
+
+/// A percentage label drawn from the presenter's retained two-decimal text.
+pub struct PreparedPercentageScore<A> {
+    pub font: &'static str,
+    pub draw: fn(&mut Vec<A>, GameplayScoreView, u32, &str),
 }
 
 #[derive(Clone, Copy, Debug)]

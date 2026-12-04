@@ -4,7 +4,12 @@ use deadlib_present::actors::{Actor, InlineText, TextContent};
 use deadlib_present::dsl::SpriteBuilder;
 use deadlib_present::color::rgba_hex;
 use deadlib_present::space::{screen_center_x, screen_height, screen_width};
-use deadsync_core::hud_style::{FieldFeedbackStyle, HoldFeedbackStyle, TapFeedbackTween};
+use deadsync_assets::gameplay_presentation::{
+    standard::PercentageScoreText, text_slots::FRAME_TEXT_SCORE_BASE,
+};
+use deadsync_core::hud_style::{
+    FieldFeedbackStyle, HoldFeedbackStyle, PreparedPercentageScore, TapFeedbackTween,
+};
 use deadsync_theme::views::{
     GameplayBackgroundWarningView, GameplayDifficultyView, GameplayHoldAtlas, GameplayHud,
     GameplayHudMotion, GameplayLifeView, GameplayScoreView, GameplaySongMeterView,
@@ -17,6 +22,10 @@ use crate::resources::{GAMEPLAY_SCORE_FONT, MENU_NORMAL_FONT};
 pub const GAMEPLAY_HUD: GameplayHud<Actor> = GameplayHud {
     standard_life: push_life_bar,
     percentage_score: push_score,
+    prepared_percentage_score: Some(PreparedPercentageScore {
+        font: GAMEPLAY_SCORE_FONT,
+        draw: push_prepared_score,
+    }),
     song_meter: push_song_meter,
     difficulty: push_difficulty,
     stage_badge: push_stage_badge,
@@ -158,6 +167,35 @@ fn push_life_bar(actors: &mut Vec<Actor>, life: GameplayLifeView) {
 }
 
 fn push_score(actors: &mut Vec<Actor>, score: GameplayScoreView) {
+    let text = PercentageScoreText::new(score.percent);
+    push_score_label(
+        actors,
+        score,
+        TextContent::Inline(text.text),
+        text.centi < 1000,
+    );
+}
+
+fn push_prepared_score(actors: &mut Vec<Actor>, score: GameplayScoreView, centi: u32, text: &str) {
+    let Some(text) = InlineText::copy_from(text) else {
+        push_score(actors, score);
+        return;
+    };
+    let slot = FRAME_TEXT_SCORE_BASE + u8::from(score.p2);
+    push_score_label(
+        actors,
+        score,
+        TextContent::frame_inline_slot(text, slot),
+        centi < 1000,
+    );
+}
+
+fn push_score_label(
+    actors: &mut Vec<Actor>,
+    score: GameplayScoreView,
+    text: TextContent,
+    single_digit: bool,
+) {
     let width = screen_width();
     let (shift, offset) = match (score.p2, score.doubles) {
         (false, false) => (-0.25 * width, -20.0),
@@ -175,26 +213,21 @@ fn push_score(actors: &mut Vec<Actor>, score: GameplayScoreView) {
         rgba[3] = score.rgba[3];
         rgba
     };
-    let centi = (score.percent.max(0.0) * 100.0) as u32;
-    let whole = centi / 100;
-    let fraction = centi % 100;
-    if let Some(text) = TextContent::inline_format(format_args!("{whole}.{fraction:02}%")) {
-        let y = 56.0 - slide_offset(score.motion);
-        let inset = if score.p2 { -20.0 } else { 20.0 };
-        // The native percentage pads a single-digit score with one blank glyph.
-        let half_space = if whole < 10 { 12.0 } else { 0.0 };
-        let mut label = layout.text(
-            [WIDTH * 0.5 + offset + inset + half_space, y],
-            0.5,
-            text,
-            1.0,
-            rgba,
-        );
-        label.font(GAMEPLAY_SCORE_FONT);
-        label.shadowlength(4.0);
-        label.z(90);
-        actors.push(label.build(0));
-    }
+    let y = 56.0 - slide_offset(score.motion);
+    let inset = if score.p2 { -20.0 } else { 20.0 };
+    // The native percentage pads a single-digit score with one blank glyph.
+    let half_space = if single_digit { 12.0 } else { 0.0 };
+    let mut label = layout.text(
+        [WIDTH * 0.5 + offset + inset + half_space, y],
+        0.5,
+        text,
+        1.0,
+        rgba,
+    );
+    label.font(GAMEPLAY_SCORE_FONT);
+    label.shadowlength(4.0);
+    label.z(90);
+    actors.push(label.build(0));
 }
 
 fn push_song_meter(actors: &mut Vec<Actor>, meter: GameplaySongMeterView<'_>) {
@@ -680,6 +713,35 @@ mod tests {
                 ));
             });
         }
+    }
+
+    #[test]
+    fn prepared_score_keeps_live_style_padding_and_player_slots() {
+        with_current_metrics(Metrics::centered(854.0, 480.0), || {
+            for (p2, percent, expected) in [(false, 9.875, "9.87%"), (true, 98.7899, "98.78%")] {
+                let score = GameplayScoreView {
+                    p2,
+                    doubles: false,
+                    numeric_score: 0,
+                    percent,
+                    rgba: [0.2, 0.5, 1.0, 0.65],
+                    ex: p2,
+                    motion: GameplayHudMotion::Entering { elapsed_seconds: 0.2 },
+                };
+                let label = PercentageScoreText::new(percent);
+                let mut direct = Vec::new();
+                let mut prepared = Vec::new();
+                push_score(&mut direct, score);
+                push_prepared_score(&mut prepared, score, label.centi, label.text.as_str());
+                let [Actor::Text { content, .. }] = prepared.as_mut_slice() else {
+                    panic!("expected one score label");
+                };
+                assert!(matches!(content, TextContent::FrameInline { text, slot }
+                    if text.as_str() == expected && *slot == FRAME_TEXT_SCORE_BASE + u8::from(p2)));
+                *content = TextContent::Inline(label.text);
+                assert_eq!(format!("{prepared:?}"), format!("{direct:?}"));
+            }
+        });
     }
 
     #[test]
