@@ -295,7 +295,7 @@ impl Vm {
         let mut consumer_sum = number(&self.registers, consumer.sum)?;
         let mut slot = number(&state.registers, producer.slot)?;
         let mut producer_sum = number(&state.registers, producer.sum)?;
-        let array = self.tables[slot_index(producer.table.0)].array_values();
+        let array = self.tables[slot_index(producer.table.0)].array_values()?;
         let mut hint = 0;
         let mut last_payload = None;
         let mut advanced = false;

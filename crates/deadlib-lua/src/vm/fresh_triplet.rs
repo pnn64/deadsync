@@ -113,7 +113,9 @@ impl Vm {
         index: usize,
         values: [f64; 3],
     ) -> bool {
-        let Some(&Value::Table(row)) = self.tables[slot_index(root.0)].array_values().get(index)
+        let Some(&Value::Table(row)) = self.tables[slot_index(root.0)]
+            .array_values()
+            .and_then(|values| values.get(index))
         else {
             return false;
         };

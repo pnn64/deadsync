@@ -187,7 +187,7 @@ impl Table {
     ) -> Result<(), Error> {
         if let Some(index) = array_index(key.value()).filter(|&i| i < self.array.len()) {
             self.array.try_make_writable(index + 1)?;
-            self.array[index] = value;
+            self.array.wide_mut()[index] = value;
             self.touch_array_at(index);
             return Ok(());
         }
@@ -239,7 +239,7 @@ impl Table {
                     usize::from(matches!(key, Key::Number(bits) if bits == 1.0_f64.to_bits()));
                 self.native_resize(array, 1 - array)?;
                 if array != 0 {
-                    self.array[0] = value;
+                    self.array.wide_mut()[0] = value;
                     return Ok(());
                 }
                 (identity_hash & (self.hash_part().slots.len() - 1), 0)
@@ -329,7 +329,7 @@ impl Table {
                 break;
             }
             let end = self.array.len().min(1 << power);
-            *count = self.array[start..end]
+            *count = self.array.wide()[start..end]
                 .iter()
                 .filter(|&&value| value != Value::Nil)
                 .count();
@@ -364,7 +364,7 @@ impl Table {
 
     fn native_reinsert(&mut self, key: Key, value: Value, hash: u32) {
         if let Some(index) = array_index(key.value()).filter(|&i| i < self.array.len()) {
-            self.array[index] = value;
+            self.array.wide_mut()[index] = value;
             return;
         }
         let mut position = main_position(key, hash, self.hash_part().entries.len());
@@ -419,7 +419,7 @@ impl Table {
         replacement
             .array
             .heap_mut()
-            .extend_from_slice(&self.array[..shared]);
+            .extend_from_slice(&self.array.wide()[..shared]);
         replacement.array.heap_mut().resize(array, Value::Nil);
         if records != 0 {
             let part = replacement.ensure_hash_part()?;
@@ -434,7 +434,7 @@ impl Table {
             part.slots.resize(slots, 0);
             part.last_free = records as u32;
         }
-        for (index, &value) in self.array.iter().enumerate().skip(array) {
+        for (index, &value) in self.array.wide().iter().enumerate().skip(array) {
             if value != Value::Nil {
                 let key = Key::Number(((index + 1) as f64).to_bits());
                 let hash = hash(key, |_| {

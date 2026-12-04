@@ -171,6 +171,7 @@ impl NativeStack<'_, '_> {
             results: 0,
             abort: None,
             stack_opened: false,
+            array_views: Default::default(),
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (body.callback)(&mut context)
