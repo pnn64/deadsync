@@ -1382,6 +1382,44 @@ impl Table {
         true
     }
 
+    /// Fill a just-reserved hash with distinct, nonpositive integer keys.
+    /// Stop at the same load factor and entry capacity as an ordinary store.
+    pub(crate) fn fill_reserved_numeric_hash(
+        &mut self,
+        mut index: i64,
+        step: i64,
+        count: usize,
+        repeated: Option<Value>,
+    ) -> u64 {
+        debug_assert!(step != 0 && index <= 0);
+        let part = self.hash_part_mut();
+        debug_assert!(part.entries.is_empty() && !part.slots.is_empty());
+        let slots = part.slots.len();
+        let count = count.min(part.entries.capacity()).min((slots * 3 - 1) / 4);
+        for entry in 1..=count {
+            let number = index as f64;
+            let key = Key::Number(number.to_bits());
+            let hash = key.hash();
+            let mask = slots - 1;
+            let mut slot = hash & mask;
+            while part.slots[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            part.slots[slot] = entry as u32 | Self::slot_tag(slots, hash).0;
+            part.entries.push(Entry {
+                key,
+                value: repeated.unwrap_or(Value::Number(number)),
+                native_hash: 0,
+                next: 0,
+            });
+            index += step;
+        }
+        if count != 0 {
+            self.advance_fields_version(count as u32);
+        }
+        count as u64
+    }
+
     /// Apply scalar writes in order, stopping before the first one that needs
     /// storage, a rehash, or array migration.
     pub(crate) fn write_reserved_number_span(
@@ -2656,6 +2694,29 @@ mod allocation_tests {
             assert!(table.hash_part().slots.heap_bytes() > 0);
             assert!(table.hash_part().entries.allocated_capacity() >= 17);
             check_hash(table, 17);
+        }
+    }
+
+    #[test]
+    fn fresh_numeric_hash_keeps_partial_capacity_and_iteration_order() {
+        for (first, step, repeated) in [(0, -1, None), (-63, 1, Some(Value::Boolean(true)))] {
+            let mut bulk = Table::with_capacity(0, 32).unwrap();
+            let mut ordinary = Table::with_capacity(0, 32).unwrap();
+            let written = ordinary
+                .write_reserved_number_span(first, step, 64, repeated)
+                .unwrap();
+            let (actual, stats) = probe(0, || {
+                bulk.fill_reserved_numeric_hash(first, step, 64, repeated)
+            });
+            assert_eq!(stats.attempts, 0);
+            assert_eq!(actual, written);
+            assert_eq!(actual, 32);
+            assert_eq!(bulk.fields_version(), ordinary.fields_version());
+            assert!(bulk.pairs().eq(ordinary.pairs()));
+            for index in 0..64 {
+                let key = Value::Number((first + step * index) as f64);
+                assert_eq!(bulk.get(key), ordinary.get(key));
+            }
         }
     }
 
