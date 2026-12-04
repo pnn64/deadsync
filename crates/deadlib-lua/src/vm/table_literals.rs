@@ -398,13 +398,30 @@ impl Vm {
             } else {
                 Table::new_in(memory)
             };
+            let before_tail = if native {
+                capacity
+            } else {
+                capacity.next_power_of_two() / 2
+            };
+            let tail = capacity - before_tail;
             let mut remaining = capacity;
             while remaining != 0 {
+                if remaining == tail
+                    && let Some(field) = record_field(&code[end..], constants, new.a)
+                    && field.value != Value::Nil
+                {
+                    table.reserve_literal_record_tail(field.key, remaining);
+                }
+                let limit = if remaining > tail {
+                    remaining - tail
+                } else {
+                    remaining
+                };
                 let loaded = load_record_triples(
                     &code[end..],
                     constants,
                     new.a,
-                    remaining,
+                    limit,
                     &mut table,
                     &self.strings,
                     &mut register_values,
