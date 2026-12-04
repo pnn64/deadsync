@@ -211,19 +211,29 @@ pub(crate) enum ListLiteral {
 /// A same-line literal record whose name and number need no parser operand slot.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NumberRecord {
-    name: [u32; 2],
-    pub(crate) line: u32,
+    name_start: u32,
+    // Store the byte length above the line; longer names use ordinary fields.
+    line_and_length: u32,
     number_bits: [u32; 2],
 }
 
+const _: () = assert!(size_of::<NumberRecord>() == 16);
+
 impl NumberRecord {
-    fn new(name: [u32; 2], line: u32, number: f64) -> Self {
+    const LINE_MASK: u32 = (1 << 24) - 1;
+
+    fn try_new(start: u32, end: u32, line: u32, number: f64) -> Option<Self> {
+        let length = u8::try_from(end - start).ok()?;
         let bits = number.to_bits();
-        Self {
-            name,
-            line,
+        (line <= Self::LINE_MASK).then_some(Self {
+            name_start: start,
+            line_and_length: line | (u32::from(length) << 24),
             number_bits: [bits as u32, (bits >> 32) as u32],
-        }
+        })
+    }
+
+    pub(crate) fn line(self) -> u32 {
+        self.line_and_length & Self::LINE_MASK
     }
 
     pub(crate) fn number(self) -> f64 {
@@ -232,10 +242,9 @@ impl NumberRecord {
     }
 
     pub(crate) fn name(self) -> Lexeme {
-        let [start, end] = self.name;
         Lexeme::Source {
-            start,
-            end,
+            start: self.name_start,
+            end: self.name_start + (self.line_and_length >> 24),
             string_id: 0,
         }
     }
