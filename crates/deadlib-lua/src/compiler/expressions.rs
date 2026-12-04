@@ -809,8 +809,8 @@ impl<'a> Compiler<'a> {
                     (
                         &name,
                         Constant::Number(record.number()),
-                        record.line,
-                        record.line,
+                        record.line(),
+                        record.line(),
                     )
                 } else {
                     let (Some(key), id) = field.parts(self.ast) else {
@@ -871,7 +871,7 @@ impl<'a> Compiler<'a> {
         state: &mut TableState,
     ) -> Result<(), Error> {
         let key = self.alloc(1)?;
-        self.line = record.line;
+        self.line = record.line();
         self.load_string(key, &record.name())?;
         let value = self.alloc(1)?;
         self.load(value, Constant::Number(record.number()))?;

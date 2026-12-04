@@ -959,7 +959,9 @@ impl Parser {
             return Ok(None);
         }
         let number = current.number;
-        let record = NumberRecord::new([*start, *end], name.discharge, number);
+        let Some(record) = NumberRecord::try_new(*start, *end, name.discharge, number) else {
+            return Ok(None);
+        };
         self.renter()?;
         self.bump(input)?;
         self.depth -= 1;
@@ -988,7 +990,9 @@ impl Parser {
         if name.discharge != value.discharge {
             return Ok(None);
         }
-        let record = NumberRecord::new([*start, *end], name.discharge, *number);
+        let Some(record) = NumberRecord::try_new(*start, *end, name.discharge, *number) else {
+            return Ok(None);
+        };
         self.publish_number_record(first, 2, record).map(Some)
     }
 
