@@ -626,7 +626,7 @@ fn compose_field_contents<S, F>(
         };
         let tail_travel_offset =
             travel.raw_note_endpoint(&request.chart, note_index, hold.end_beat, true);
-        let head_adjusted_travel = travel.adjusted_note_for_row(
+        let (head_adjusted_travel, head_before_peak) = travel.adjusted_note_with_peak_for_row(
             head_travel_offset,
             || {
                 if is_head_dynamic {
@@ -637,12 +637,13 @@ fn compose_field_contents<S, F>(
             },
             local_col,
         );
-        let tail_adjusted_travel =
-            travel.adjusted_note(tail_travel_offset, hold.end_beat, local_col);
+        let (tail_adjusted_travel, tail_before_peak) = travel.adjusted_note_with_peak_for_row(
+            tail_travel_offset,
+            || deadsync_core::timing::beat_to_note_row(hold.end_beat),
+            local_col,
+        );
         // NoteDisplay::DrawHoldsInRange includes holds crossing the range or
         // the Boomerang peak even when neither endpoint is visible.
-        let (_, head_before_peak) = travel.adjusted_with_peak(head_travel_offset);
-        let (_, tail_before_peak) = travel.adjusted_with_peak(tail_travel_offset);
         if !draw_range.hold_visible(
             head_adjusted_travel,
             tail_adjusted_travel,

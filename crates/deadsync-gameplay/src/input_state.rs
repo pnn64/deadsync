@@ -30,6 +30,51 @@ struct GameplayInputDrainTiming {
     seconds_per_second: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GameplayInputSettlementKey {
+    debounce_bits: u32,
+    audio_rate_bits: u32,
+    step_resolution_distance_ns: SongTimeNs,
+    players: usize,
+    press_windows: [[SongTimeNs; 2]; MAX_PLAYERS],
+}
+
+#[derive(Clone, Copy)]
+struct GameplayInputSettlement {
+    key: GameplayInputSettlementKey,
+    margin_ns: SongTimeNs,
+    debounce_music_ns: SongTimeNs,
+}
+
+impl GameplayInputSettlement {
+    #[cold]
+    fn new(key: GameplayInputSettlementKey) -> Self {
+        let press_reach_ns = key.press_windows[..key.players]
+            .iter()
+            .map(|&[tap, mine]| tap.max(mine))
+            .max()
+            .unwrap_or(0);
+        // Tap misses and mine avoids share ITG's late-resolution distance,
+        // which ordinarily leaves ample time for a debounced press to arrive.
+        let margin_ns = key
+            .step_resolution_distance_ns
+            .saturating_sub(press_reach_ns);
+        let debounce = Duration::try_from_secs_f32(clamp_input_debounce_seconds(f32::from_bits(
+            key.debounce_bits,
+        )))
+        .unwrap_or_default();
+        let debounce_music_ns = clamp_song_time_ns(scaled_song_delta_ns(
+            debounce.as_nanos() as i128,
+            f32::from_bits(key.audio_rate_bits),
+        ));
+        Self {
+            key,
+            margin_ns,
+            debounce_music_ns,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GameplayInputState {
     pub prev_inputs: [bool; MAX_COLS],

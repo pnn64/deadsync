@@ -1248,6 +1248,7 @@ where
             beat_tick: GameplayAssistClapState::new(beat_tick_rows),
             update_trace: GameplayUpdateTraceState::default(),
         },
+        input_settlement: Default::default(),
         pending_input: GameplayPendingInputState::with_capacity(pending_edges_capacity),
     };
     state.source.song_backgrounds = crate::song_backgrounds::SongBackgroundTimeline::new(

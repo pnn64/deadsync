@@ -1688,29 +1688,41 @@ where
         }
         let drain_timing = self.control.input_state.drain_timing?;
         let players = self.setup.num_players.min(MAX_PLAYERS);
-        let press_reach_ns = self.timing_runtime.player_judgment_timing[..players]
-            .iter()
-            .map(|timing| {
-                timing.largest_tap_window_music_ns
-                    .max(timing.profile_music_ns.mine_window_ns)
-            })
-            .max()
-            .unwrap_or(0);
-        // Tap misses and mine avoids share ITG's late-resolution distance,
-        // which ordinarily leaves ample time for a debounced press to arrive.
-        let margin_ns = self.timing_runtime.step_resolution_distance_ns
-            .saturating_sub(press_reach_ns);
-        let debounce = Duration::try_from_secs_f32(clamp_input_debounce_seconds(
-            self.setup.config.input_debounce_seconds,
-        ))
-        .unwrap_or_default();
-        // Buffered audio can retain the previous rate after a requested rate
-        // change. Use the same snapshot rate that maps arriving input events.
-        let debounce_music_ns = clamp_song_time_ns(scaled_song_delta_ns(
-            debounce.as_nanos() as i128,
-            drain_timing.seconds_per_second,
-        ));
-        Some(drain_timing.lag_music_ns.saturating_add(debounce_music_ns).saturating_sub(margin_ns).max(0))
+        // Setup and timing fields can change independently of the audio snapshot.
+        let key = GameplayInputSettlementKey {
+            debounce_bits: self.setup.config.input_debounce_seconds.to_bits(),
+            // Buffered audio can retain the previous rate after a rate change.
+            audio_rate_bits: drain_timing.seconds_per_second.to_bits(),
+            step_resolution_distance_ns: self.timing_runtime.step_resolution_distance_ns,
+            players,
+            press_windows: std::array::from_fn(|player| {
+                if player < players {
+                    let timing = &self.timing_runtime.player_judgment_timing[player];
+                    [
+                        timing.largest_tap_window_music_ns,
+                        timing.profile_music_ns.mine_window_ns,
+                    ]
+                } else {
+                    [0; 2]
+                }
+            }),
+        };
+        let settlement = self
+            .input_settlement
+            .get()
+            .filter(|cached| cached.key == key)
+            .unwrap_or_else(|| {
+                let settlement = GameplayInputSettlement::new(key);
+                self.input_settlement.set(Some(settlement));
+                settlement
+            });
+        Some(
+            drain_timing
+                .lag_music_ns
+                .saturating_add(settlement.debounce_music_ns)
+                .saturating_sub(settlement.margin_ns)
+                .max(0),
+        )
     }
 
     fn next_note_aging_rows(&self) -> [Option<usize>; MAX_PLAYERS] {

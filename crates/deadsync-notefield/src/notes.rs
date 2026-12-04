@@ -763,8 +763,17 @@ impl ScrollTravel<'_> {
     }
 
     #[inline(always)]
-    pub(crate) fn adjusted_note(&self, raw_travel: f32, beat: f32, local_col: usize) -> f32 {
-        self.adjusted_note_for_row(raw_travel, || beat_to_note_row(beat), local_col)
+    pub(crate) fn adjusted_note_with_peak_for_row(
+        &self,
+        raw_travel: f32,
+        note_row: impl FnOnce() -> i32,
+        local_col: usize,
+    ) -> (f32, bool) {
+        let (adjusted, before_peak) = self.adjusted_with_peak(raw_travel);
+        (
+            self.apply_note_random_speed(raw_travel, adjusted, note_row, local_col),
+            before_peak,
+        )
     }
 
     #[inline(always)]
@@ -774,7 +783,17 @@ impl ScrollTravel<'_> {
         note_row: impl FnOnce() -> i32,
         local_col: usize,
     ) -> f32 {
-        let adjusted = self.adjusted(raw_travel);
+        self.apply_note_random_speed(raw_travel, self.adjusted(raw_travel), note_row, local_col)
+    }
+
+    #[inline(always)]
+    fn apply_note_random_speed(
+        &self,
+        raw_travel: f32,
+        adjusted: f32,
+        note_row: impl FnOnce() -> i32,
+        local_col: usize,
+    ) -> f32 {
         if raw_travel < 0.0 || self.request.random_speed <= 0.0 {
             return adjusted;
         }
@@ -2523,14 +2542,13 @@ mod tests {
         let travel = scroll_travel(travel_request);
         let raw = travel.raw_beat(5.0);
         let base = travel.adjusted(raw);
-        let first = travel.adjusted_note(raw, 5.0, 0);
-        let second = travel.adjusted_note(raw, 5.0, 1);
+        let first = travel.adjusted_note_for_row(raw, || beat_to_note_row(5.0), 0);
+        let second = travel.adjusted_note_for_row(raw, || beat_to_note_row(5.0), 1);
 
         assert_eq!(
             travel
-                .adjusted_note_for_row(raw, || beat_to_note_row(5.0), 0)
-                .to_bits(),
-            first.to_bits(),
+                .adjusted_note_with_peak_for_row(raw, || beat_to_note_row(5.0), 0),
+            (first, true),
         );
 
         assert!((base..=base * 1.5).contains(&first));
@@ -2609,6 +2627,37 @@ mod tests {
         let expected = 1.5f32.mul_add(raw, -raw * raw / boomerang_request.screen_height);
         assert!(!before_peak);
         assert_near(adjusted, expected * 2.0);
+    }
+
+    #[test]
+    fn hold_endpoint_peak_is_sampled_before_random_scroll_scaling() {
+        let timing = timing();
+        let mut travel_request = request(&timing, ScrollSpeedSetting::XMod(2.0), 4.0);
+        travel_request.accel.boomerang = 1.0;
+        travel_request.accel.wave = 0.6;
+        travel_request.accel.expand = 0.4;
+        travel_request.random_speed = 0.5;
+        let travel = scroll_travel(travel_request);
+        let peak = travel_request.screen_height * 0.75;
+        for raw in [-32.0, -0.0, 0.0, peak / 2.0, peak * 1.5] {
+            let row = || beat_to_note_row(5.0);
+            let (adjusted, before_peak) = travel.adjusted_note_with_peak_for_row(raw, row, 0);
+            assert_eq!(
+                adjusted.to_bits(),
+                travel.adjusted_note_for_row(raw, row, 0).to_bits()
+            );
+            assert_eq!(before_peak, travel.adjusted_with_peak(raw).1);
+        }
+        assert!(
+            travel
+                .adjusted_note_with_peak_for_row(peak / 2.0, || 240, 0)
+                .1
+        );
+        assert!(
+            !travel
+                .adjusted_note_with_peak_for_row(peak * 1.5, || 240, 0)
+                .1
+        );
     }
 
     #[test]
