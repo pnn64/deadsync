@@ -215,9 +215,12 @@ fn syntax_hint(ast: &Ast, source: &[u8], name: &[u8], depth: usize, locale: u64)
     let mut hint =
         hash_bytes(name) ^ locale ^ (depth as u64).rotate_left(17) ^ ast.exprs.len() as u64;
     for (expr, _) in &ast.exprs {
-        if let Expr::Name(name) | Expr::Method(_, name, _, _) = expr {
-            hint = hint.rotate_left(5) ^ hash_bytes(name.bytes(source));
-        }
+        let name = match expr {
+            Expr::Name(name) => name,
+            Expr::Method(_, name, _, _) => &ast.names[*name],
+            _ => continue,
+        };
+        hint = hint.rotate_left(5) ^ hash_bytes(name.bytes(source));
     }
     hint
 }

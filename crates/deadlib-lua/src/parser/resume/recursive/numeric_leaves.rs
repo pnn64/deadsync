@@ -34,9 +34,12 @@ fn call_body(ast: &Ast, body: Span) -> Option<(StmtId, ExprId)> {
 
 fn local_method_call(ast: &Ast, mut call: ExprId) -> bool {
     for _ in 0..4 {
-        let Expr::Method(receiver, Lexeme::Source { .. }, args, _) = ast.exprs[call].0 else {
+        let Expr::Method(receiver, name, args, _) = ast.exprs[call].0 else {
             return false;
         };
+        if !matches!(ast.names[name], Lexeme::Source { .. }) {
+            return false;
+        }
         for &arg in ast.ids(args) {
             let number = match ast.exprs[arg].0 {
                 Expr::Number(n) => n,
@@ -293,7 +296,7 @@ impl Parser {
                     }
                     Expr::Method(
                         remap(*receiver),
-                        same_name(name),
+                        *name,
                         Span {
                             start,
                             len: args.len,

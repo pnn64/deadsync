@@ -370,13 +370,13 @@ impl Parser {
             + self.lookahead.as_ref().map_or(0, |t| t.text.heap_bytes());
         for (expr, _) in &self.ast.exprs {
             bytes += match expr {
-                Expr::String(s) | Expr::Name(s) | Expr::Method(_, s, ..) => s.heap_bytes(),
+                Expr::String(s) | Expr::Name(s) => s.heap_bytes(),
                 _ => 0,
             };
         }
         for (stmt, _) in &self.ast.stmts {
             bytes += match stmt {
-                Stmt::LocalFunction(n, _) | Stmt::For { name: n, .. } => n.heap_bytes(),
+                Stmt::LocalFunction(n, _) => n.heap_bytes(),
                 _ => 0,
             };
         }
@@ -422,6 +422,18 @@ impl Parser {
     }
     fn publish_names(&mut self, mark: usize) -> Result<Span, Error> {
         publish(&mut self.ast.names, &mut self.scratch.names, mark)
+    }
+    fn for_values(
+        &mut self,
+        start: ExprId,
+        limit: ExprId,
+        step: Option<ExprId>,
+    ) -> Result<Span, Error> {
+        let mark = self.scratch.ids.len();
+        fallible::reserve(&mut self.scratch.ids, 2 + usize::from(step.is_some()))?;
+        self.scratch.ids.extend([start, limit]);
+        self.scratch.ids.extend(step);
+        self.publish_ids(mark)
     }
     /// The last field of an open constructor if it has an implicit index.
     fn last_list_field(&self, mark: usize) -> Option<ExprId> {
@@ -1214,12 +1226,12 @@ impl Parser {
                     self.resources.locals(self.locals);
                     self.bindings.truncate(self.locals);
                     let body = std::mem::take(&mut self.body);
+                    let name = self.ast.add_name(name)?;
+                    let values = self.for_values(start, limit, step)?;
                     self.statement(
                         Stmt::For {
                             name,
-                            start,
-                            limit,
-                            step,
+                            values,
                             do_line,
                             body,
                         },
@@ -1664,6 +1676,7 @@ impl Parser {
                 }
                 Task::MethodEnd(line, id, name, call_line) => {
                     let args = std::mem::take(&mut self.list);
+                    let name = self.ast.add_name(name)?;
                     let call =
                         self.expression(input, Expr::Method(id, name, args, call_line), line)?;
                     self.tasks.try_push(Task::Suffix(line, call))?;

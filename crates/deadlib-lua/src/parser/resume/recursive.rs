@@ -344,12 +344,12 @@ impl Parser {
         self.locals -= 4;
         self.resources.locals(self.locals);
         self.bindings.truncate(self.locals);
+        let name = self.ast.add_name(name)?;
+        let values = self.for_values(start, limit, step)?;
         self.rstatement_node(
             Stmt::For {
                 name,
-                start,
-                limit,
-                step,
+                values,
                 do_line,
                 body,
             },
@@ -649,6 +649,7 @@ impl Parser {
                     name.set_string_slot(slot);
                     let call_line = self.current().end_line;
                     let args = self.rargs(input)?;
+                    let name = self.ast.add_name(name)?;
                     id = self.expression_with::<false>(
                         input,
                         Expr::Method(id, name, args, call_line),

@@ -106,7 +106,8 @@ pub(crate) enum Expr {
     Table(Span, u32),
     /// Arguments in [`Ast::ids`].
     Call(ExprId, Span, u32),
-    Method(ExprId, Lexeme, Span, u32),
+    /// The method name is an index in [`Ast::names`].
+    Method(ExprId, usize, Span, u32),
     Function {
         /// Parameter names in [`Ast::names`].
         params: Span,
@@ -142,10 +143,9 @@ pub(crate) enum Stmt {
     Repeat(Block, ExprId),
     If(Span, Option<Block>),
     For {
-        name: Lexeme,
-        start: ExprId,
-        limit: ExprId,
-        step: Option<ExprId>,
+        name: usize,
+        /// Start, limit and the optional step in [`Ast::ids`].
+        values: Span,
         do_line: u32,
         body: Block,
     },
@@ -188,9 +188,11 @@ pub(crate) struct SourceSpan {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(
-    size_of::<SourceSpan>() == 16 && size_of::<(Expr, SourceSpan)>() == size_of::<Expr>() + 16
-);
+const _: () = {
+    assert!(size_of::<SourceSpan>() == 16);
+    assert!(size_of::<(Expr, SourceSpan)>() == 56);
+    assert!(size_of::<(Stmt, u32)>() == 48);
+};
 
 /// A constructor field in the AST. The largest usize cannot index an
 /// expression arena and denotes a value with an implicit array index.
@@ -277,6 +279,14 @@ impl Ast {
     pub(crate) fn ids(&self, span: Span) -> &[usize] {
         &self.ids[span.range()]
     }
+    fn add_name(&mut self, name: Lexeme) -> Result<usize, Error> {
+        use crate::memory::fallible::VecExt;
+
+        let index = self.names.len();
+        self.names.try_push(name)?;
+        Ok(index)
+    }
+
     pub(crate) fn names(&self, span: Span) -> &[Lexeme] {
         &self.names[span.range()]
     }
@@ -297,7 +307,7 @@ impl Ast {
         };
         Some(self.constant_operands[index].1)
     }
-    /// Pool storage, including owned parameter and local name text.
+    /// Pool storage, including owned names.
     pub(crate) fn list_bytes(&self) -> usize {
         self.ids.capacity() * size_of::<usize>()
             + self.names.capacity() * size_of::<Lexeme>()

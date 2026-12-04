@@ -935,7 +935,7 @@ impl<'a> Compiler<'a> {
         match &ast.exprs[id].0 {
             Expr::Call(function, args, line) => (*function, None, ast.ids(*args), *line),
             Expr::Method(receiver, method, args, line) => {
-                (*receiver, Some(method), ast.ids(*args), *line)
+                (*receiver, Some(&ast.names[*method]), ast.ids(*args), *line)
             }
             _ => unreachable!("call continuation"),
         }
