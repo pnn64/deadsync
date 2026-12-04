@@ -2977,13 +2977,13 @@ impl Vm {
                         // A variable-result producer can still deliver exactly one input.
                         if i.op == Op::Call && i.b == OPEN_ARGS && self.top == a + 2 {
                             let completed = match self.registers[a] {
-                                Value::Native(LOAD_STRING) if matches!(i.c, 1 | OPEN) => {
-                                    let completed = self.try_inline_source_load(a, i.c)?;
-                                    if completed && !self.sort_gc_ready() {
-                                        continue 'frames;
-                                    }
-                                    completed
-                                }
+                                Value::Native(LOAD_STRING) if matches!(i.c, 1 | OPEN) => match self
+                                    .try_inline_source_load(a, i, prototype, &mut pc, error_line)?
+                                {
+                                    native_fast::SourceLoad::Ready => true,
+                                    native_fast::SourceLoad::Fallback => false,
+                                    native_fast::SourceLoad::Collect => continue 'frames,
+                                },
                                 Value::Native(0) if i.c <= 1 => {
                                     self.try_inline_assert(a, i.c == 1, checkpoint_ready)
                                 }
@@ -3020,11 +3020,13 @@ impl Vm {
                                 Value::Native(LOAD_STRING)
                                     if i.b == 1 && matches!(i.c, 1 | OPEN) =>
                                 {
-                                    let completed = self.try_inline_source_load(a, i.c)?;
-                                    if completed && !self.sort_gc_ready() {
-                                        continue 'frames;
+                                    match self.try_inline_source_load(
+                                        a, i, prototype, &mut pc, error_line,
+                                    )? {
+                                        native_fast::SourceLoad::Ready => true,
+                                        native_fast::SourceLoad::Fallback => false,
+                                        native_fast::SourceLoad::Collect => continue 'frames,
                                     }
-                                    completed
                                 }
                                 Value::Native(NEXT | PAIRS_NEXT) if i.b == 2 && i.c == 2 => {
                                     self.try_inline_next_pair(a, checkpoint_ready)
