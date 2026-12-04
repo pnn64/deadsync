@@ -719,7 +719,9 @@ impl Vm {
         {
             return Some(reduction);
         }
-        if body.len() <= BODY_LIMIT && body.iter().any(|i| i.op == Op::GetTable) {
+        // An array reduction must read a table through the loop index. A
+        // constant field key cannot be the index, even after register moves.
+        if body.len() <= BODY_LIMIT && body.iter().any(|i| i.op == Op::GetTable && i.c < RK) {
             if let Some(skipped) =
                 self.reduce_array_loop(base, control, body, program, prototype_index)
             {
