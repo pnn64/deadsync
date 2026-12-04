@@ -2,7 +2,7 @@ use super::{
     Bits, DIST_BASE, DIST_EXTRA, FIXED, FIXED_PRIMARY, Huffman, LENGTH_BASE, LENGTH_EXTRA,
     inflate_sized_fast,
 };
-use crate::{Error, checksum::Adler32, reserve};
+use crate::{Error, checksum::Adler32};
 
 const WINDOW_SIZE: usize = 32 * 1024;
 
@@ -14,7 +14,8 @@ pub(super) struct WideTables {
 
 /// Contiguous filtered output for the collecting PNG reader. The storage
 /// holds either a sliding history window or the image's own byte buffer.
-pub(crate) struct InflateWindow {
+#[doc(hidden)]
+pub struct InflateWindow {
     bytes: Vec<u8>,
     pos: usize,
     tables: Vec<WideTables>,
@@ -22,7 +23,8 @@ pub(crate) struct InflateWindow {
 }
 
 impl InflateWindow {
-    pub(crate) fn new(inflater: &mut Inflater, row_bytes: usize) -> Result<Self, Error> {
+    #[doc(hidden)]
+    pub fn new(inflater: &mut Inflater, row_bytes: usize) -> Result<Self, Error> {
         let len = inflater
             .limit
             .min(WINDOW_SIZE.saturating_add(row_bytes.max(16 * 1024)));
@@ -46,7 +48,8 @@ impl InflateWindow {
         })
     }
 
-    pub(crate) fn from_image(inflater: &mut Inflater, samples: &mut Vec<u8>) -> Option<Self> {
+    #[doc(hidden)]
+    pub fn from_image(inflater: &mut Inflater, samples: &mut Vec<u8>) -> Option<Self> {
         debug_assert_eq!(inflater.total_out, 0);
         debug_assert!(samples.is_empty());
         if samples.capacity() < inflater.limit {
@@ -64,7 +67,9 @@ impl InflateWindow {
 
     /// Initialize only the portion of the reserved image that inflate can
     /// reach next. A short or invalid stream should not touch the full image.
-    pub(crate) fn grow_image(&mut self, inflater: &Inflater, stride: usize) {
+    #[doc(hidden)]
+    #[inline]
+    pub fn grow_image(&mut self, inflater: &Inflater, stride: usize) {
         let limit = inflater.limit;
         let room = stride.max(16 * 1024);
         let end = self.pos.saturating_add(room).min(limit);
@@ -74,16 +79,20 @@ impl InflateWindow {
         }
     }
 
-    pub(crate) fn filter_at(&self, position: usize) -> u8 {
+    #[doc(hidden)]
+    #[inline]
+    pub fn filter_at(&self, position: usize) -> u8 {
         self.bytes[position]
     }
 
-    pub(crate) fn into_image(self) -> Vec<u8> {
+    #[doc(hidden)]
+    pub fn into_image(self) -> Vec<u8> {
         self.bytes
     }
 
     #[inline(never)]
-    pub(crate) fn process(
+    #[doc(hidden)]
+    pub fn process(
         &mut self,
         inflater: &mut Inflater,
         input: &[u8],
@@ -94,7 +103,9 @@ impl InflateWindow {
         Ok(progress)
     }
 
-    pub(crate) fn process_span(
+    #[doc(hidden)]
+    #[inline]
+    pub fn process_span(
         &mut self,
         inflater: &mut Inflater,
         input: &[u8],
@@ -127,7 +138,9 @@ impl InflateWindow {
 
     /// Inflate a span of rows into the existing history buffer. An invalid
     /// token or filter is retried a row at a time to preserve error order.
-    pub(crate) fn process_rows(
+    #[doc(hidden)]
+    #[inline]
+    pub fn process_rows(
         &mut self,
         inflater: &mut Inflater,
         input: &[u8],
@@ -194,12 +207,14 @@ impl InflateWindow {
         Ok(None)
     }
 
-    pub(crate) fn into_history(mut self, output_limit: usize) -> Vec<u8> {
+    #[doc(hidden)]
+    pub fn into_history(mut self, output_limit: usize) -> Vec<u8> {
         self.bytes.truncate(history_size(output_limit));
         self.bytes
     }
 
-    pub(crate) fn memory_bytes(&self) -> usize {
+    #[doc(hidden)]
+    pub fn memory_bytes(&self) -> usize {
         self.bytes.capacity() + self.tables.capacity() * core::mem::size_of::<WideTables>()
     }
 }
@@ -284,14 +299,14 @@ impl Inflater {
     pub fn new(output_limit: usize) -> Result<Self, Error> {
         Self::with_history(output_limit, Vec::new())
     }
-    pub(crate) fn with_history(output_limit: usize, mut history: Vec<u8>) -> Result<Self, Error> {
+    #[doc(hidden)]
+    pub fn with_history(output_limit: usize, mut history: Vec<u8>) -> Result<Self, Error> {
         // A distance cannot exceed produced bytes or the output limit. Round
         // the bounded history to a power of two to retain masked ring indices.
         let size = history_size(output_limit);
         if history.len() != size {
-            history = Vec::new();
-            reserve(&mut history, size)?;
-            history.resize(size, 0);
+            history = super::zeroed(size.max(8))?;
+            history.truncate(size);
         }
         // Every match is bounded by this stream's produced bytes, so reused
         // history entries cannot be read before they are overwritten.
@@ -318,23 +333,30 @@ impl Inflater {
             failure: None,
         })
     }
-    pub(crate) fn into_history(self) -> Vec<u8> {
+    #[doc(hidden)]
+    pub fn into_history(self) -> Vec<u8> {
         self.history
     }
+    #[inline]
     pub fn total_in(&self) -> usize {
         self.total_in
     }
+    #[inline]
     pub fn total_out(&self) -> usize {
         self.total_out
     }
     /// Decoder-owned memory, excluding the caller's input and output buffers.
+    #[inline]
     pub fn working_memory_bytes(&self) -> usize {
         core::mem::size_of::<Self>() + self.history.capacity()
     }
+    #[inline]
     pub fn is_done(&self) -> bool {
         matches!(self.state, State::Done) && self.failure.is_none()
     }
-    pub(crate) fn prefer_contiguous_output(&self) -> bool {
+    #[doc(hidden)]
+    #[inline]
+    pub fn prefer_contiguous_output(&self) -> bool {
         // The direct row path already handles stored bytes and long repeated
         // matches efficiently. Use wider tables once enough coded input has
         // gone through this stream to amortize the setup and staging copy.
@@ -345,7 +367,9 @@ impl Inflater {
                 State::Codes | State::Literal(_) | State::Copy { .. }
             )
     }
-    pub(crate) fn stored_remaining(&self) -> usize {
+    #[doc(hidden)]
+    #[inline]
+    pub fn stored_remaining(&self) -> usize {
         match self.state {
             State::Stored(left) => left,
             _ => 0,
@@ -361,6 +385,7 @@ impl Inflater {
             Err(Error::Truncated)
         }
     }
+    #[inline]
     pub fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<InflateProgress, Error> {
         self.process_output::<false>(input, output, 0, &mut Vec::new())
     }
@@ -381,6 +406,7 @@ impl Inflater {
             count: self.bit_count,
             chunks: &[],
             prior: 0,
+            strict_distances: false,
         };
         // Bound output once so each literal needs only a slot check.
         let available = (output.len() - start).min(self.limit - self.total_out);

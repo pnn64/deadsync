@@ -1,5 +1,6 @@
-use crate::{EncodeOptions, Error, Filter, Image, Samples, reserve, scanline, zlib};
+use crate::{EncodeOptions, Error, Filter, Image, Samples, reserve, scanline};
 use crate::scanline::{ImageView, SampleView};
+use deadlib_compress::zlib;
 
 /// Filter and compress an image into the stream that `zlib::compress` gives
 /// for its whole filtered bytes, holding only rows and a compression window.
@@ -44,16 +45,26 @@ pub(crate) fn compress_image<'a, 'image>(
         return Ok(compressor.finish());
     }
     rows.reset(image.into());
+    let (mut filter, mut stride, mut zero_rows) = (0, 0, 0);
     while let Some(row) = rows.next_row()? {
-        if row.zero {
-            let prefix = usize::from(row.bytes[0] != 0);
-            if prefix != 0 {
-                compressor.push(&row.bytes[..prefix]);
-            }
-            compressor.push_zeros(row.bytes.len() - prefix);
-        } else {
-            compressor.push(row.bytes);
+        if row.zero && row.bytes[0] == filter && row.bytes.len() == stride {
+            zero_rows += 1;
+            continue;
         }
+        if zero_rows != 0 {
+            compressor.push_zero_rows(filter, stride, zero_rows);
+            zero_rows = 0;
+        }
+        if row.zero {
+            filter = row.bytes[0];
+            stride = row.bytes.len();
+            zero_rows = 1;
+            continue;
+        }
+        compressor.push(row.bytes);
+    }
+    if zero_rows != 0 {
+        compressor.push_zero_rows(filter, stride, zero_rows);
     }
     Ok(compressor.finish())
 }

@@ -36,6 +36,14 @@ const fn crc_slices() -> [[u32; 256]; 16] {
 }
 const CRC_SLICES: [[u32; 256]; 16] = crc_slices();
 
+/// Reflected IEEE CRC-32, used by PNG, gzip, and ZIP.
+#[inline]
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut checksum = Crc32::new();
+    checksum.update(bytes);
+    checksum.finish()
+}
+
 #[inline]
 fn crc_word<const OFFSET: usize>(value: u64) -> u32 {
     CRC_SLICES[OFFSET + 7][(value & 255) as usize]
@@ -57,7 +65,8 @@ const fn crc_word32(value: u32) -> u32 {
         ^ CRC_SLICES[0][d as usize]
 }
 
-pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
+#[cfg(test)]
+fn crc32_parts(parts: &[&[u8]]) -> u32 {
     let mut checksum = Crc32::new();
     for part in parts {
         checksum.update(part);
@@ -65,33 +74,42 @@ pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
     checksum.finish()
 }
 
-pub(crate) struct Crc32 {
+pub struct Crc32 {
     state: u32,
 }
+impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Crc32 {
-    pub(crate) fn new() -> Self {
+    pub const fn new() -> Self {
         Self { state: !0 }
     }
-    pub(crate) const fn with_type(kind: [u8; 4]) -> Self {
+    pub const fn with_type(kind: [u8; 4]) -> Self {
         Self {
             state: crc_word32(u32::from_le_bytes(kind) ^ !0),
         }
     }
-    pub(crate) fn update(&mut self, bytes: &[u8]) {
-        if let [byte] = bytes {
-            self.state = (self.state >> 8) ^ CRC_TABLE[((self.state as u8) ^ byte) as usize];
-            return;
-        }
-        #[cfg(target_arch = "x86_64")]
-        if let Some(state) = x86::update(self.state, bytes) {
-            self.state = state;
-            return;
-        }
-        self.state = update_scalar(self.state, bytes);
+    #[inline]
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.state = update_crc(self.state, bytes);
     }
-    pub(crate) fn finish(&self) -> u32 {
+    pub const fn finish(&self) -> u32 {
         !self.state
     }
+}
+
+#[inline]
+fn update_crc(state: u32, bytes: &[u8]) -> u32 {
+    if bytes.len() < 16 {
+        return update_tail(state, bytes);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(state) = x86::update(state, bytes) {
+        return state;
+    }
+    update_scalar(state, bytes)
 }
 
 fn update_scalar(mut crc: u32, bytes: &[u8]) -> u32 {
@@ -101,6 +119,11 @@ fn update_scalar(mut crc: u32, bytes: &[u8]) -> u32 {
         let high = u64::from_le_bytes(bytes[8..].try_into().unwrap());
         crc = crc_word::<8>(low) ^ crc_word::<0>(high);
     }
+    update_tail(crc, tail)
+}
+
+#[inline]
+fn update_tail(mut crc: u32, tail: &[u8]) -> u32 {
     let tail = if let Some((bytes, tail)) = tail.split_first_chunk::<8>() {
         crc = crc_word::<0>(u64::from_le_bytes(*bytes) ^ u64::from(crc));
         tail
@@ -119,22 +142,27 @@ fn update_scalar(mut crc: u32, bytes: &[u8]) -> u32 {
     crc
 }
 
-pub(crate) fn adler32(input: &[u8]) -> u32 {
+pub fn adler32(input: &[u8]) -> u32 {
     let mut checksum = Adler32::new();
     checksum.update_bulk(input);
     checksum.finish()
 }
 
-pub(crate) struct Adler32 {
+pub struct Adler32 {
     a: u32,
     b: u32,
 }
+impl Default for Adler32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Adler32 {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self { a: 1, b: 0 }
     }
     #[inline]
-    pub(crate) fn update(&mut self, input: &[u8]) {
+    pub fn update(&mut self, input: &[u8]) {
         if input.len() >= 64 {
             self.update_bulk(input);
         } else if !input.is_empty() {
@@ -147,7 +175,7 @@ impl Adler32 {
         }
     }
     #[inline]
-    pub(crate) fn update_zeros(&mut self, len: usize) {
+    pub fn update_zeros(&mut self, len: usize) {
         // a and b are normalized. Even their largest possible product plus b
         // is 65520*65520+65520 = 4292935920, which fits in u32.
         self.b = (self.b + self.a * (len % 65521) as u32) % 65521;
@@ -190,7 +218,7 @@ impl Adler32 {
             self.b %= 65521;
         }
     }
-    pub(crate) fn finish(&self) -> u32 {
+    pub fn finish(&self) -> u32 {
         (self.b << 16) | self.a
     }
 }
@@ -200,9 +228,9 @@ mod tests {
     use super::*;
     #[test]
     fn known_checksums() {
-        assert_eq!(crc32(&[b"123", b"456789"]), 0xcbf4_3926);
+        assert_eq!(crc32_parts(&[b"123", b"456789"]), 0xcbf4_3926);
         assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
-        assert_eq!(crc32(&[b"IEND"]), 0xae42_6082);
+        assert_eq!(crc32_parts(&[b"IEND"]), 0xae42_6082);
     }
 
     #[test]
@@ -218,9 +246,9 @@ mod tests {
                 }
             }
             expected = !expected;
-            assert_eq!(crc32(&[input]), expected);
+            assert_eq!(crc32_parts(&[input]), expected);
             for split in [0, len / 2, len] {
-                assert_eq!(crc32(&[&input[..split], &input[split..]]), expected);
+                assert_eq!(crc32_parts(&[&input[..split], &input[split..]]), expected);
             }
         }
     }
@@ -241,7 +269,7 @@ mod tests {
                 }
                 for split in [0, 7, 8, 15, 16, 17, 31, 32, 39, 40] {
                     assert_eq!(
-                        crc32(&[&data[..split], &data[split..]]),
+                        crc32_parts(&[&data[..split], &data[split..]]),
                         !expected,
                         "offset={offset} value={value} split={split}"
                     );

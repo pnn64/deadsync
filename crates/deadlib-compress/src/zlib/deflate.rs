@@ -42,7 +42,8 @@ impl Deflater {
         Self::with_block_size(mode, BLOCK, BLOCK, true)
     }
 
-    pub(crate) fn for_png(
+    #[doc(hidden)]
+    pub fn for_png(
         requested: Compression,
         adaptive: bool,
         depth: u8,
@@ -102,7 +103,8 @@ impl Deflater {
         })
     }
     /// Begin an independent zlib stream after the previous one has drained.
-    pub(crate) fn reset(&mut self) {
+    #[doc(hidden)]
+    pub fn reset(&mut self) {
         debug_assert!(self.is_done());
         self.writer.bytes.clear();
         self.writer.bytes.extend_from_slice(&[0x78, 0x01]);
@@ -145,7 +147,8 @@ impl Deflater {
         self.process_input(Some(input), input.len(), output, finish)
     }
     /// `process` for `len` zero input bytes, whose checksum needs no reads.
-    pub(crate) fn process_zeros(
+    #[doc(hidden)]
+    pub fn process_zeros(
         &mut self,
         len: usize,
         output: &mut [u8],

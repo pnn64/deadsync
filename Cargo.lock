@@ -1181,6 +1181,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "deadlib-compress"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+]
+
+[[package]]
 name = "deadlib-hash"
 version = "0.1.0"
 
@@ -1232,6 +1239,7 @@ dependencies = [
 name = "deadlib-image-png"
 version = "0.1.0"
 dependencies = [
+ "deadlib-compress",
  "deadlib-image",
  "flate2",
  "png",
@@ -1613,6 +1621,7 @@ dependencies = [
 name = "deadsync-import"
 version = "0.1.0"
 dependencies = [
+ "deadlib-compress",
  "deadlib-platform",
  "deadsync-chart",
  "deadsync-profile",

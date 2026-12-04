@@ -55,6 +55,7 @@ members = [
     "crates/deadsync-online",
     "crates/deadlib-assets",
     "crates/deadlib-bincode",
+    "crates/deadlib-compress",
     "crates/deadlib-hash",
     "crates/deadlib-image",
     "crates/deadlib-image-io",
@@ -185,6 +186,9 @@ panic = "abort"
 # Native noteskin sheets are decoded while browsing Player Options. Keep the
 # PNG codec fast in development builds without disabling app debug checks.
 [profile.dev.package.deadlib-image-png]
+opt-level = 3
+
+[profile.dev.package.deadlib-compress]
 opt-level = 3
 
 [profile.dev.package.deadlib-image-gif]

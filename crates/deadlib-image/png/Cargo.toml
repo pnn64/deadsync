@@ -8,6 +8,7 @@ description = "Independent pure-Rust PNG codec with native zlib and DEFLATE"
 repository = "https://github.com/pnn64/deadsync"
 
 [dependencies]
+deadlib-compress = { path = "../../deadlib-compress", version = "0.1.0" }
 deadlib-image = { path = "..", version = "0.1.0" }
 
 [dev-dependencies]

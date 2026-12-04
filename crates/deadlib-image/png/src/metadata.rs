@@ -1,4 +1,5 @@
 use crate::codec::{Header, be16, be32};
+use deadlib_compress::zlib;
 mod language;
 mod profile;
 /// IANA snapshot used for encoder-side BCP47 subtag registration checks.
@@ -28,7 +29,7 @@ pub(crate) fn is_known(kind: &[u8; 4]) -> bool {
     )
 }
 use crate::{
-    AncillaryChunk, ChunkPosition, ColorType, Error, Limits, MetadataPolicy, Png, Samples, zlib,
+    AncillaryChunk, ChunkPosition, ColorType, Error, Limits, MetadataPolicy, Png, Samples,
 };
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -139,7 +140,7 @@ fn latin1_text(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 fn inflate(bytes: &[u8], remaining: &mut usize) -> Result<Vec<u8>, Error> {
-    zlib::decompress_metadata(bytes, remaining)
+    Ok(zlib::decompress_metadata(bytes, remaining)?)
 }
 
 // WHATWG UTF-8 decode consumes exactly one leading BOM and replaces malformed

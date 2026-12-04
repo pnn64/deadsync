@@ -1,10 +1,12 @@
 use super::encode_rows::Rows;
 use crate::{
     ChunkPosition, ColorType, EncodeOptions, Error, Filter, Png,
-    checksum::Crc32,
     codec::{Header, SIGNATURE, ancillary_writable, validate_encoding, write_transparency},
     reserve,
     scanline::{ImageView, SampleView},
+};
+use deadlib_compress::{
+    checksum::Crc32,
     zlib::{Deflater, StreamStatus, png_zero_run},
 };
 use std::io::{self, Write};

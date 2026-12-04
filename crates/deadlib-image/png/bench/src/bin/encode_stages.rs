@@ -1,5 +1,6 @@
 //! Diagnostic encoder stages; input preparation is outside all measurements.
 #![allow(dead_code, unused_imports)]
+use deadlib_compress::{checksum, zlib};
 pub use deadlib_image_png::{ColorType, Error, Image, Samples};
 use deadlib_image_png::{EncodeOptions as PngOptions, Filter, Png};
 use std::{
@@ -12,14 +13,10 @@ mod codec {
 fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), Error> {
     v.try_reserve(n).map_err(|_| Error::Allocation)
 }
-#[path = "../../../src/checksum.rs"]
-mod checksum;
 #[path = "../../../src/stream/encode_rows.rs"]
 mod encode_rows;
 #[path = "../../../src/scanline.rs"]
 mod scanline;
-#[path = "../../../src/zlib.rs"]
-mod zlib;
 /// The source-level options that `encode_rows` reads.
 pub struct EncodeOptions {
     pub interlaced: bool,
@@ -175,6 +172,6 @@ fn main() {
         black_box(checksum::adler32(black_box(&filtered)));
     });
     measure("crc32-compressed", || {
-        black_box(checksum::crc32(&[black_box(&compressed)]));
+        black_box(checksum::crc32(black_box(&compressed)));
     });
 }
