@@ -8,10 +8,10 @@ use std::{ptr, slice};
 const SLOT_BYTES: usize = 16;
 const SLOTS: usize = u64::BITS as usize;
 const PAGE_BYTES: usize = SLOT_BYTES * SLOTS;
-const WIDTHS: [usize; 4] = [SLOT_BYTES, 64, 128, 192];
+const WIDTHS: [usize; 5] = [8, SLOT_BYTES, 64, 128, 192];
 
 struct Page {
-    occupied: AtomicU64,
+    occupied: [AtomicU64; 2],
     width: usize,
     bytes: UnsafeCell<[u8; PAGE_BYTES]>,
 }
@@ -26,38 +26,45 @@ impl Page {
         // Mark the bits above the physical slot count as permanently occupied.
         let slots = PAGE_BYTES / width;
         Self {
-            occupied: AtomicU64::new(u64::MAX.checked_shl(slots as u32).unwrap_or(0)),
+            occupied: std::array::from_fn(|word| {
+                let count = slots.saturating_sub(word * SLOTS).min(SLOTS);
+                AtomicU64::new(u64::MAX.checked_shl(count as u32).unwrap_or(0))
+            }),
             width,
             bytes: UnsafeCell::new([0; PAGE_BYTES]),
         }
     }
 
-    fn try_copy(&self, bytes: &[u8]) -> Option<(usize, usize)> {
-        debug_assert!(bytes.len() < self.width);
-        let mut occupied = self.occupied.load(Ordering::Relaxed);
+    fn claim(slots: &AtomicU64) -> Option<usize> {
+        let mut occupied = slots.load(Ordering::Relaxed);
         while occupied != u64::MAX {
             let slot = (!occupied).trailing_zeros() as usize;
-            match self.occupied.compare_exchange_weak(
+            match slots.compare_exchange_weak(
                 occupied,
                 occupied | (1 << slot),
                 Ordering::Acquire,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => {
-                    let offset = slot * self.width;
-                    // SAFETY: this claim owns only its slot. Other handles or
-                    // writers can access disjoint slots in the same byte array.
-                    unsafe {
-                        let output = self.bytes.get().cast::<u8>().add(offset);
-                        ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
-                        output.add(bytes.len()).write(0);
-                    }
-                    return Some((slot, offset));
-                }
+                Ok(_) => return Some(slot),
                 Err(actual) => occupied = actual,
             }
         }
         None
+    }
+
+    fn try_copy(&self, bytes: &[u8]) -> Option<(usize, usize)> {
+        debug_assert!(bytes.len() < self.width);
+        let slot = Self::claim(&self.occupied[0])
+            .or_else(|| Self::claim(&self.occupied[1]).map(|slot| SLOTS + slot))?;
+        let offset = slot * self.width;
+        // SAFETY: this claim owns only its slot. Other handles or writers can
+        // access disjoint slots in the same byte array.
+        unsafe {
+            let output = self.bytes.get().cast::<u8>().add(offset);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+            output.add(bytes.len()).write(0);
+        }
+        Some((slot, offset))
     }
 }
 
@@ -92,9 +99,8 @@ impl ShortString {
 
 impl Drop for ShortString {
     fn drop(&mut self) {
-        self.page
-            .occupied
-            .fetch_and(!(1u64 << self.slot), Ordering::Release);
+        let slot = usize::from(self.slot);
+        self.page.occupied[slot / SLOTS].fetch_and(!(1u64 << (slot % SLOTS)), Ordering::Release);
     }
 }
 
@@ -102,7 +108,6 @@ impl Drop for ShortString {
 pub(crate) struct ShortStrings {
     pages: Buffer<Shared<Page>>,
     first_available: [usize; WIDTHS.len()],
-    page_bytes: usize,
 }
 
 impl ShortStrings {
@@ -112,7 +117,6 @@ impl ShortStrings {
         Self {
             pages: Buffer::new_in(memory),
             first_available: [0; WIDTHS.len()],
-            page_bytes: 0,
         }
     }
 
@@ -140,7 +144,6 @@ impl ShortStrings {
         let before = self.pages.capacity();
         self.pages.try_reserve(1)?;
         let allocated = page.heap_bytes();
-        self.page_bytes += allocated;
         self.pages.push(page);
         let growth = allocated + (self.pages.capacity() - before) * size_of::<Shared<Page>>();
         let string = ShortString::copy(&self.pages[*first_available], bytes)
@@ -149,21 +152,15 @@ impl ShortStrings {
     }
 
     pub(crate) fn sweep(&mut self) {
-        let retained = &mut self.page_bytes;
-        self.pages.retain(|page| {
-            if page.is_sole_owner() {
-                *retained -= page.heap_bytes();
-                false
-            } else {
-                true
-            }
-        });
+        self.pages.retain(|page| !page.is_sole_owner());
         // Some older pages may now have reusable slots.
         self.first_available.fill(0);
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.page_bytes + self.pages.capacity() * size_of::<Shared<Page>>()
+        // All pages have the same allocation layout, independent of slot width.
+        let page_bytes = self.pages.first().map_or(0, |page| page.heap_bytes());
+        page_bytes * self.pages.len() + self.pages.capacity() * size_of::<Shared<Page>>()
     }
 }
 
@@ -194,12 +191,32 @@ mod tests {
     }
 
     #[test]
+    fn seven_byte_strings_use_both_halves_of_a_page() {
+        let mut pool = ShortStrings::default();
+        let mut live = Vec::new();
+        for index in 0..PAGE_BYTES / WIDTHS[0] {
+            let (string, growth) = pool.insert(b"1234567").unwrap();
+            assert_eq!(growth != 0, index == 0);
+            live.push(string);
+        }
+        let released = live.swap_remove(SLOTS + 3);
+        let address = released.c_bytes().as_ptr();
+        drop(released);
+        pool.sweep();
+        let (replacement, growth) = pool.insert(b"abcdefg").unwrap();
+        assert_eq!(growth, 0);
+        assert_eq!(replacement.c_bytes().as_ptr(), address);
+        assert_eq!(replacement.c_bytes(), b"abcdefg\0");
+        assert!(live.iter().all(|string| string.c_bytes() == b"1234567\0"));
+    }
+
+    #[test]
     fn wider_strings_share_pages_and_keep_live_slots_stable() {
         for widths in WIDTHS.windows(2) {
             let (minimum, width) = (widths[0], widths[1]);
             let mut pool = ShortStrings::default();
             let mut bytes = vec![b'x'; width - 1];
-            bytes[19] = 0;
+            bytes[minimum - 1] = 0;
             let (short, _) = pool.insert(b"short").unwrap();
             let (kept, growth) = pool.insert(&bytes).unwrap();
             assert!(growth >= PAGE_BYTES);
