@@ -101,7 +101,11 @@ impl DirectScanner {
                 Some(b'\n' | b'\r') => {
                     self.scanner.pos = start;
                     self.scanner.newline(input, true)?;
-                    start = self.scanner.pos;
+                    let mut rest = &input[self.scanner.pos..];
+                    while let Some((b"        ", tail)) = rest.split_first_chunk::<8>() {
+                        rest = tail;
+                    }
+                    start = input.len() - rest.len();
                 }
                 Some(&c) => break c,
                 None => {
@@ -178,6 +182,7 @@ impl DirectScanner {
 fn closed_tokens_keep_spelling_and_line_information() {
     let inputs: &[&[u8]] = &[
         b"\r\n  local a = -1.25e+6; if a>=2 and not false then f(a) end",
+        b"\n\r                    local x = 1;\r        \t         return x\n                ",
         b"long_name_12345 = [[long\n string]]\n f('a\\n\\000z')",
         b"--[=[long\r\ncomment]=]\r-- line\nvalue = 0x10",
         b"identifier\0..\0x; 1e-",
