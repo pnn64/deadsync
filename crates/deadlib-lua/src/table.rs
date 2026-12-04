@@ -1138,6 +1138,9 @@ impl Table {
         layout: &ParserTableLayout,
     ) -> Result<(), Error> {
         debug_assert!(self.parser_pristine);
+        if matches!(self.array, ArrayStorage::Triplet { .. }) {
+            self.array.expand(layout.array.len())?;
+        }
         // If a reservation fails, the original contents remain available
         // for ordinary replay. Commit only after all storage is ready.
         let array = self.array.heap_mut();
@@ -1850,6 +1853,9 @@ impl Table {
         if end <= self.array.len() {
             return Some((end, capacity));
         }
+        if matches!(self.array, ArrayStorage::Triplet { .. }) {
+            return None;
+        }
         let max_capacity = capacity.saturating_add(growth_bytes / size_of::<Value>());
         if self.native51 {
             // With no hash part and a filled prefix, each first key outside
@@ -2219,6 +2225,9 @@ impl Table {
                 return Ok(());
             }
             if i == self.array.len() && value != Value::Nil {
+                if matches!(self.array, ArrayStorage::Triplet { .. }) {
+                    self.array.expand(i + 1)?;
+                }
                 if !migrate {
                     // Skip small arrays, where full slots cost little and keep
                     // later writes to mixed arrays from allocating twice.
@@ -2380,6 +2389,23 @@ impl Table {
         }
         if self.native51 {
             return self.native_resize(end, self.hash_part().entries.len());
+        }
+        if first == 0
+            && end == 3
+            && self.hash.is_none()
+            && self.array.allocated_capacity() == 0
+            && self.array.memory().uses_global_allocator()
+        {
+            self.array = ArrayStorage::Triplet {
+                memory: self.array.memory().clone(),
+                values: [Value::Nil; 3],
+            };
+            self.invalidate_trace();
+            self.touch_array();
+            return Ok(());
+        }
+        if matches!(self.array, ArrayStorage::Triplet { .. }) {
+            self.array.expand(end)?;
         }
         // SETLIST includes nil fields in its array extent. Reserve before
         // changing traversal positions or moving any existing hash values.
@@ -3209,6 +3235,23 @@ mod allocation_tests {
             eprintln!("TABLE_MUTATION_FAILURE_POINTS {points}");
         }
     }
+    #[test]
+    fn inline_list_keeps_values_when_the_array_grows() {
+        let mut table = Table::default();
+        table.grow_list_array(3).unwrap();
+        assert!(matches!(table.array, ArrayStorage::Triplet { .. }));
+        table.set_grown_list(0, Value::Number(1.0));
+        table.set_grown_list(2, Value::Number(3.0));
+        table.set(Value::Number(5.0), Value::Number(5.0)).unwrap();
+        table.set(Value::Number(4.0), Value::Number(4.0)).unwrap();
+        assert_eq!(table.array.len(), 5);
+        assert_eq!(table.get(Value::Number(1.0)), Value::Number(1.0));
+        assert_eq!(table.get(Value::Number(2.0)), Value::Nil);
+        assert_eq!(table.get(Value::Number(3.0)), Value::Number(3.0));
+        assert_eq!(table.get(Value::Number(4.0)), Value::Number(4.0));
+        assert_eq!(table.get(Value::Number(5.0)), Value::Number(5.0));
+    }
+
     #[test]
     fn a_failed_list_array_growth_keeps_nil_holes_and_existing_hash_values() {
         let mut table = Table::with_capacity(1, 3).unwrap();
