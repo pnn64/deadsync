@@ -153,17 +153,7 @@ impl Decoder {
                 + p.lines.capacity() * 4
                 + p.locals.capacity() * std::mem::size_of::<Local>()
                 + p.names.capacity() * std::mem::size_of::<Option<Box<[u8]>>>();
-            bytes += p
-                .constants
-                .iter()
-                .map(|k| {
-                    if let Constant::String(s) = k {
-                        s.len()
-                    } else {
-                        0
-                    }
-                })
-                .sum::<usize>();
+            bytes += p.constants.iter().map(Constant::owned_bytes).sum::<usize>();
             bytes += p
                 .locals
                 .iter()
@@ -382,6 +372,21 @@ impl Decoder {
                     *self.tasks.last_mut().unwrap() = Task::String(target, Some(size));
                 }
                 Task::String(target, Some(size)) => {
+                    if let StringTarget::Constant(id) = target {
+                        if size == 0 {
+                            return Err(invalid("bad constant"));
+                        }
+                        let bytes = &read!(size)[..size - 1];
+                        let value = Constant::try_string(bytes)?;
+                        if let Some(events) = &mut self.native_events {
+                            events.try_push(crate::parser::NativeRootEvent::Constant(
+                                Constant::try_string(bytes)?,
+                            ))?;
+                        }
+                        self.chunk.prototypes[id].constants.try_push(value)?;
+                        self.tasks.pop();
+                        continue;
+                    }
                     let value: Option<Box<[u8]>> = if size == 0 {
                         None
                     } else {
@@ -393,9 +398,6 @@ impl Decoder {
                         use crate::parser::NativeRootEvent;
                         events.try_push(match target {
                             StringTarget::Source(_) => NativeRootEvent::Source(bytes.try_boxed()?),
-                            StringTarget::Constant(_) => {
-                                NativeRootEvent::Constant(Constant::String(bytes.try_boxed()?))
-                            }
                             _ => {
                                 NativeRootEvent::DebugString(crate::memory::text::Text::new(bytes)?)
                             }
@@ -403,11 +405,7 @@ impl Decoder {
                     }
                     match target {
                         StringTarget::Source(id) => self.chunk.prototypes[id].source = value,
-                        StringTarget::Constant(id) => self.chunk.prototypes[id]
-                            .constants
-                            .try_push(Constant::String(
-                                value.ok_or_else(|| invalid("bad constant"))?,
-                            ))?,
+                        StringTarget::Constant(_) => unreachable!("constant already read"),
                         StringTarget::Local(id) => {
                             self.chunk.prototypes[id].locals.last_mut().unwrap().name = value
                         }

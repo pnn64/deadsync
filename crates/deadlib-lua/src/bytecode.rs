@@ -3,6 +3,7 @@
 use crate::memory::{
     Memory, PackedConstants, PackedDebug, Shared,
     fallible::{SliceExt, VecExt},
+    text::OwnedBytes,
 };
 use crate::{Error, ErrorKind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -151,11 +152,18 @@ pub(crate) enum Constant {
     Nil,
     Boolean(bool),
     Number(f64),
-    String(Box<[u8]>),
+    String(OwnedBytes),
     PooledString { start: u32, end: u32 },
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Constant>() == 16);
+
 impl Constant {
+    pub(crate) fn try_string(bytes: &[u8]) -> Result<Self, Error> {
+        Ok(Self::String(OwnedBytes::try_new(bytes)?))
+    }
+
     pub(crate) fn string<'a>(&'a self, pool: &'a [u8]) -> Option<&'a [u8]> {
         match self {
             Self::String(bytes) => Some(bytes),
@@ -166,7 +174,7 @@ impl Constant {
 
     pub(crate) fn owned_bytes(&self) -> usize {
         if let Self::String(bytes) = self {
-            bytes.len()
+            bytes.heap_bytes()
         } else {
             0
         }
@@ -650,7 +658,7 @@ impl Prototype {
         let mut constants = crate::memory::fallible::with_capacity(values.len())?;
         for value in values {
             constants.push(match value {
-                Constant::String(bytes) => Constant::String(bytes.try_boxed()?),
+                Constant::String(bytes) => Constant::try_string(bytes)?,
                 _ => value.clone(),
             });
         }

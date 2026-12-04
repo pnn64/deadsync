@@ -194,7 +194,7 @@ fn taking_values_preserves_both_pools_on_failure_and_moves_the_allocation() {
 
     let mut pool = PackedConstants::from_values(Box::new([Constant::Boolean(true)]));
     let mut values = Vec::with_capacity(2);
-    values.push(Constant::String(b"owned".to_vec().into_boxed_slice()));
+    values.push(Constant::try_string(b"owned").unwrap());
     values.push(Constant::PooledString { start: 0, end: 3 });
     let (result, stats) = probe(1, || pool.try_take_values(&mut values, b"a\0b"));
     assert!(result.is_err());
@@ -222,7 +222,7 @@ fn replacement_keeps_both_pools_on_failure_and_reuses_the_block() {
     pool.try_replace_one(Constant::PooledString { start: 0, end: 3 }, b"a\0b")
         .unwrap();
     let first = pool.values().as_ptr();
-    let mut values = vec![Constant::String(b"owned".to_vec().into_boxed_slice()); 4];
+    let mut values = vec![Constant::try_string(b"owned").unwrap(); 4];
     let (result, stats) = probe(1, || pool.try_replace(&mut values, b""));
     assert!(result.is_err());
     assert_eq!(stats.rejected, 1);
@@ -230,7 +230,7 @@ fn replacement_keeps_both_pools_on_failure_and_reuses_the_block() {
     assert_eq!(pool.values()[0].string(pool.strings()), Some(&b"a\0b"[..]));
 
     let cloned = pool.clone();
-    pool.try_replace_one(Constant::String(b"longer".to_vec().into_boxed_slice()), b"")
+    pool.try_replace_one(Constant::try_string(b"longer").unwrap(), b"")
         .unwrap();
     assert_eq!(pool.values().as_ptr(), first);
     assert_eq!(
