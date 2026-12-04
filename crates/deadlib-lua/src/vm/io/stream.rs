@@ -103,6 +103,28 @@ impl BufferedWrite<'_> {
         self.stream.append_write_bytes(bytes, newlines);
         Some(())
     }
+
+    pub(super) fn repeat(&mut self, bytes: &[u8], rows: usize) -> usize {
+        if bytes.is_empty() || rows == 0 {
+            return rows;
+        }
+        let start = self.stream.write.len();
+        if self.append(bytes).is_none() {
+            return 0;
+        }
+        // The first row already reflects the stream's text-mode conversion.
+        let width = self.stream.write.len() - start;
+        let rows = rows.min((self.limit - start) / width);
+        let mut written = 1;
+        while written < rows {
+            let copy = written.min(rows - written);
+            self.stream
+                .write
+                .extend_from_within(start..start + copy * width);
+            written += copy;
+        }
+        written
+    }
 }
 
 impl Stream {

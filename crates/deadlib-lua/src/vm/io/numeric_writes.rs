@@ -150,6 +150,14 @@ impl Vm {
         let mut next = first as i64;
         let mut values = [0.0; MAX_STEPS + 1];
         let appended = self.io.files.get_mut(key)?.try_write_buffered(|write| {
+            if expressions_len == 0
+                && let [Some(Part::Text(bytes))] = parts
+            {
+                let rows = usize::try_from(iterations - 1).unwrap_or(usize::MAX);
+                written = write.repeat(bytes, rows) as i128;
+                next = (first + written * step) as i64;
+                return Some(());
+            }
             // Stop before a flush, a resize, or the final ordinary iteration.
             while written < iterations - 1 {
                 values[0] = next as f64;
