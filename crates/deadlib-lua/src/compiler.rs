@@ -543,8 +543,11 @@ impl<'a> Compiler<'a> {
                     .push(first_line + nearby_lines.trailing_zeros());
                 nearby_lines &= nearby_lines - 1;
             }
-            f.active_lines.sort_unstable();
-            f.active_lines.dedup();
+            if !REUSE || !crate::memory::PackedDebug::sort_dense_lines(&mut f.active_lines, scratch)
+            {
+                f.active_lines.sort_unstable();
+                f.active_lines.dedup();
+            }
             crate::memory::ActiveLines::Slice(&f.active_lines)
         };
         let mut debug = old_body
