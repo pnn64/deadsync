@@ -233,6 +233,11 @@ impl TableLeaves<'_> {
             }
             return;
         }
+        self.discover_strong(value, work);
+    }
+
+    #[inline(always)]
+    fn discover_strong(&mut self, value: Value, work: &mut Work) {
         let item = match value {
             Value::String(id) => {
                 self.strings.mark(id.0);
@@ -1754,6 +1759,31 @@ impl Vm {
         modes: &mut TableModeCache,
         direct_leaves: bool,
     ) {
+        if direct_leaves
+            && let Some((array, entries)) =
+                self.tables[slot_index(id.0)].small_strong_trace(TABLE_TRACE_SLOTS)
+        {
+            let mut leaves = TableLeaves {
+                strings: &mut self.strings.bytes,
+                natives: &mut self.gc.natives,
+                tables: &self.tables,
+                environments: &self.builtin_envs,
+                initial: self.initial_globals,
+            };
+            for &value in array {
+                leaves.discover_strong(value, work);
+            }
+            for entry in entries.iter().filter(|entry| entry.value != Value::Nil) {
+                if let Some(key) = entry.string_key() {
+                    leaves.strings.mark(key.0);
+                } else {
+                    leaves.discover_strong(entry.key_value(), work);
+                }
+                leaves.discover_strong(entry.value, work);
+            }
+            self.tables[slot_index(id.0)].trace = TableTrace::Idle;
+            return;
+        }
         // Fresh marks also discard scan state left by an interrupted cycle.
         self.tables[slot_index(id.0)].trace = TableTrace::Restart;
         self.trace_table_slice(id.slot(), 0, work, modes, direct_leaves);
