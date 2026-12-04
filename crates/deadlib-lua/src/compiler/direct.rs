@@ -189,7 +189,7 @@ impl Frontend<'_> {
         } else {
             self.debug_stack
         };
-        self.compiler.emit(Op::Return, 0, 0, 0)?;
+        self.compiler.emit_direct(Op::Return, 0, 0, 0)?;
         self.compiler.finish_with_buffers(Some(pool))
     }
 
@@ -255,7 +255,10 @@ impl Frontend<'_> {
     fn write_value(&mut self, value: Value, dst: u8) -> Result<(), Error> {
         if let Value::Number(number) = value {
             let index = self.number_constant(number)?;
-            return self.compiler.emit(Op::Load, dst, 0, index).map(|_| ());
+            return self
+                .compiler
+                .emit_direct(Op::Load, dst, 0, index)
+                .map(|_| ());
         }
         let c = &mut self.compiler;
         match value {
@@ -269,30 +272,30 @@ impl Frontend<'_> {
                     // still observe the previous value of the destination.
                     let saved = c.function.next;
                     let predicate = c.alloc(1)?;
-                    c.emit(op, predicate, left, u32::from(right))?;
+                    c.emit_direct(op, predicate, left, u32::from(right))?;
                     c.reset(saved);
                     c.line = discharge;
-                    c.emit(Op::Bool, dst, u16::from(predicate), 0)?;
+                    c.emit_direct(Op::Bool, dst, u16::from(predicate), 0)?;
                 } else {
-                    c.emit(op, dst, left, u32::from(right))?;
+                    c.emit_direct(op, dst, left, u32::from(right))?;
                 }
             }
             Value::Constant(index, _) => {
-                c.emit(Op::Load, dst, 0, index)?;
+                c.emit_direct(Op::Load, dst, 0, index)?;
             }
             Value::Global(index) => {
-                c.emit(Op::GetGlobal, dst, 0, index)?;
+                c.emit_direct(Op::GetGlobal, dst, 0, index)?;
             }
             Value::Comparison(reg, negate) => {
                 c.line = self.previous_line;
-                c.emit(Op::Bool, dst, u16::from(reg), u32::from(negate))?;
+                c.emit_direct(Op::Bool, dst, u16::from(reg), u32::from(negate))?;
             }
             Value::Not(reg, line) => {
                 c.line = line;
-                c.emit(Op::Not, dst, u16::from(reg), 0)?;
+                c.emit_direct(Op::Not, dst, u16::from(reg), 0)?;
             }
             Value::Local(reg) | Value::Register(reg) | Value::Call(reg, _) if reg != dst => {
-                c.emit(Op::Move, dst, u16::from(reg), 0)?;
+                c.emit_direct(Op::Move, dst, u16::from(reg), 0)?;
             }
             _ => {}
         }
@@ -320,7 +323,7 @@ impl Frontend<'_> {
         });
         if self.last_label == Some(pc) {
             let id = c.constant(Constant::Nil)?;
-            c.emit(Op::Load, dst, 0, id)?;
+            c.emit_direct(Op::Load, dst, 0, id)?;
         } else {
             c.load(dst, Constant::Nil)?;
         }
@@ -387,7 +390,7 @@ impl Frontend<'_> {
         };
         let c = &mut self.compiler;
         c.line = line;
-        let pc = c.emit(op, reg, flags, 0)?;
+        let pc = c.emit_direct(op, reg, flags, 0)?;
         if flags == COMPARE_BRANCH {
             c.debug_line(0);
         }
@@ -426,7 +429,7 @@ impl Frontend<'_> {
     fn source_jump(&mut self) -> Result<boolean::List, Error> {
         let c = &mut self.compiler;
         let mut exits = std::mem::take(&mut c.function.pending_jumps);
-        let pc = c.emit(Op::Jump, 0, HOOK_JUMP, 0)?;
+        let pc = c.emit_direct(Op::Jump, 0, HOOK_JUMP, 0)?;
         c.list_push(&mut exits, pc);
         Ok(exits)
     }
@@ -459,7 +462,7 @@ impl Frontend<'_> {
         if let Value::Comparison(reg, invert) = expression.value {
             let op = if invert { Op::JumpFalse } else { Op::JumpTrue };
             let c = &mut self.compiler;
-            let pc = c.emit(op, reg, COMPARE_BRANCH, 0)?;
+            let pc = c.emit_direct(op, reg, COMPARE_BRANCH, 0)?;
             c.debug_line(0);
             c.list_push(&mut expression.yes, pc);
         } else {
@@ -473,7 +476,7 @@ impl Frontend<'_> {
             self.source_jump()?
         } else if !comparison && copy {
             let mut skip = boolean::List::default();
-            let pc = self.compiler.emit(Op::Jump, 0, 0, 0)?;
+            let pc = self.compiler.emit_direct(Op::Jump, 0, 0, 0)?;
             self.compiler.debug_line(0);
             self.compiler.list_push(&mut skip, pc);
             skip
@@ -484,13 +487,13 @@ impl Frontend<'_> {
         let (no, yes) = if materialize {
             let no = self.compiler.function.code.len();
             self.compiler.load(dst, Constant::Boolean(false))?;
-            let over_true = self.compiler.emit(Op::Jump, 0, BOOLEAN_SKIP, 0)?;
+            let over_true = self.compiler.emit_direct(Op::Jump, 0, BOOLEAN_SKIP, 0)?;
             self.compiler.debug_line(0);
             let yes = self.compiler.function.code.len();
             self.compiler.load(dst, Constant::Boolean(true))?;
             self.compiler.patch(over_true);
             if copy {
-                let pc = self.compiler.emit(Op::Jump, 0, 0, 0)?;
+                let pc = self.compiler.emit_direct(Op::Jump, 0, 0, 0)?;
                 self.compiler.debug_line(0);
                 self.compiler.list_push(&mut exits, pc);
             }
@@ -511,9 +514,10 @@ impl Frontend<'_> {
                     self.compiler.list_push(&mut exits, pc);
                 } else {
                     self.compiler.patch(pc);
-                    self.compiler.emit(Op::Move, dst, u16::from(i.a), 0)?;
+                    self.compiler
+                        .emit_direct(Op::Move, dst, u16::from(i.a), 0)?;
                     self.compiler.debug_line(0);
-                    let exit = self.compiler.emit(Op::Jump, 0, 0, 0)?;
+                    let exit = self.compiler.emit_direct(Op::Jump, 0, 0, 0)?;
                     self.compiler.debug_line(0);
                     self.compiler.list_push(&mut exits, exit);
                 }
@@ -542,12 +546,13 @@ impl Frontend<'_> {
         self.write_value(value, dst)?;
         if method {
             let receiver = self.alloc()?;
-            self.compiler.emit(Op::Move, receiver, u16::from(dst), 0)?;
+            self.compiler
+                .emit_direct(Op::Move, receiver, u16::from(dst), 0)?;
             let key = self.compiler.alloc(1)?;
             self.compiler.load_string(key, name)?;
             self.compiler.function.debug_hidden[usize::from(key) / 64] |= 1u64 << (key % 64);
             self.compiler
-                .emit(Op::GetTable, dst, u16::from(receiver), u32::from(key))?;
+                .emit_direct(Op::GetTable, dst, u16::from(receiver), u32::from(key))?;
             self.compiler.reset(u16::from(key));
         }
         let mut argc = 0;
@@ -600,7 +605,7 @@ impl Frontend<'_> {
             }
         };
         c.record_call_site(name, kind, dst)?;
-        let pc = c.emit(Op::Call, dst, argc, wanted)?;
+        let pc = c.emit_direct(Op::Call, dst, argc, wanted)?;
         c.reset(saved);
         Ok(Value::Call(dst, pc))
     }
@@ -627,7 +632,7 @@ impl Frontend<'_> {
             let key = self.compiler.string_constant(&name)?;
             self.compiler.line = self.previous_line;
             self.compiler
-                .emit(Op::GetTable, dst, u16::from(table), RK + key)?;
+                .emit_direct(Op::GetTable, dst, u16::from(table), RK + key)?;
             value = Value::Register(dst);
         }
         if self.take(Kind::Colon)? {
@@ -818,7 +823,7 @@ impl Frontend<'_> {
                 let rhs = self.operand(right, temp)?;
                 let c = &mut self.compiler;
                 c.line = self.previous_line;
-                c.emit(op, dst, lhs, u32::from(rhs))?;
+                c.emit_direct(op, dst, lhs, u32::from(rhs))?;
                 c.reset(saved);
                 left = Value::Comparison(dst, false).into();
             }
@@ -906,7 +911,7 @@ impl Frontend<'_> {
         self.advance()?;
         if matches!(self.token.kind, Kind::Semi | Kind::Eof) {
             self.compiler.line = self.previous_line;
-            self.compiler.emit(Op::Return, 0, 0, 0)?;
+            self.compiler.emit_direct(Op::Return, 0, 0, 0)?;
             return Ok(());
         }
         let saved = self.compiler.function.next;
@@ -922,7 +927,7 @@ impl Frontend<'_> {
             call.op = Op::TailCall;
             call.c = 0;
             self.compiler.line = call.line;
-            let ret = self.compiler.emit(Op::Return, base, 0, OPEN)?;
+            let ret = self.compiler.emit_direct(Op::Return, base, 0, OPEN)?;
             self.compiler.function.code[ret].line = self.previous_line;
             self.compiler.reset(saved);
             return Ok(());
@@ -936,7 +941,7 @@ impl Frontend<'_> {
             self.compiler.function.max = max;
             self.debug_stack = stack;
             self.compiler.line = self.previous_line;
-            self.compiler.emit(Op::Return, register, 0, 1)?;
+            self.compiler.emit_direct(Op::Return, register, 0, 1)?;
             return Ok(());
         }
 
@@ -956,7 +961,7 @@ impl Frontend<'_> {
             value = self.expression(destination, 0, depth)?;
             count += 1;
         }
-        self.compiler.emit(Op::Return, base, 0, count)?;
+        self.compiler.emit_direct(Op::Return, base, 0, count)?;
         self.compiler.reset(saved);
         Ok(())
     }
@@ -1023,7 +1028,7 @@ impl Frontend<'_> {
                     self.write(value, temp)?;
                     temp
                 };
-                self.compiler.emit(Op::SetGlobal, src, 0, index)?;
+                self.compiler.emit_direct(Op::SetGlobal, src, 0, index)?;
             }
         } else if matches!(self.token.kind, Kind::LParen | Kind::LBrace) {
             self.call(&name, target, temp, 0, depth, false)?;
