@@ -797,7 +797,8 @@ impl Parser {
             } else {
                 self.raccount(input, |r, cx| r.field(key, value, cx))?;
             }
-            self.scratch.fields.try_push(TableField::new(key, value))?;
+            let field = TableField::try_new(key, value, &mut self.ast)?;
+            self.scratch.fields.try_push(field)?;
             if matches!(self.kind(), Kind::Comma | Kind::Semi) {
                 let separator = self.bump(input)?;
                 self.discharge_last_field(mark, separator.end_line);
@@ -814,7 +815,7 @@ impl Parser {
                 .ast
                 .fields(fields)
                 .iter()
-                .filter(|field| field.key().is_some())
+                .filter(|field| field.is_record())
                 .count();
             // Each record needs a store. Array stores batch up to 50 entries.
             self.ast.root_wide_stores += records + (fields.len() - records).div_ceil(50);

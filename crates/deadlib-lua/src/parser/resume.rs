@@ -444,7 +444,8 @@ impl Parser {
     /// The last field of an open constructor if it has an implicit index.
     fn last_list_field(&self, mark: usize) -> Option<ExprId> {
         let field = self.scratch.fields[mark..].last()?;
-        field.key().is_none().then_some(field.value)
+        let (key, value) = field.parts(&self.ast);
+        key.is_none().then_some(value)
     }
     /// Declare published local names in order.
     fn declare_names(&mut self, input: &[u8], names: Span) -> Result<(), Error> {
@@ -1769,9 +1770,8 @@ impl Parser {
                 Task::TableValue(line, fields, key) => {
                     let value = self.expr;
                     self.account(input, |r, cx| r.field(key, value, cx))?;
-                    self.scratch
-                        .fields
-                        .try_push(TableField::new(key, self.expr))?;
+                    let field = TableField::try_new(key, value, &mut self.ast)?;
+                    self.scratch.fields.try_push(field)?;
                     self.tasks.try_push(Task::TableSeparator(line, fields))?;
                 }
                 Task::TableSeparator(line, fields) => {
