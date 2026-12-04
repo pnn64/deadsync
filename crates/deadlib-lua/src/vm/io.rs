@@ -125,6 +125,12 @@ impl Io {
     fn is_stdout(&self, key: u64) -> bool {
         matches!(self.files[slot_index(key)].resource, Some(Resource::Output))
     }
+
+    pub(in crate::vm) fn reuse_file_read_buffer(&mut self, slot: usize) {
+        if self.file_reader_buffer.capacity() != 0 {
+            self.files[slot].reuse_file_read_buffer(&mut self.file_reader_buffer);
+        }
+    }
 }
 impl Vm {
     fn open_stream(
@@ -459,7 +465,7 @@ impl Vm {
         if let Some(name) = self.strings.find(b"__close")
             && self.tables[slot_index(user.env.0)].get_string(name) == Value::Native(REAL_CLOSE)
         {
-            return stream.close_without_writes();
+            return stream.close_without_writes(&mut self.io.file_reader_buffer);
         }
         false
     }
@@ -571,12 +577,11 @@ impl Vm {
         }
     }
     fn close_stream(&mut self, key: u64, base: usize) -> Result<usize, Error> {
-        let spare = self
-            .registers
-            .memory()
-            .uses_global_allocator()
-            .then_some(&mut self.io.file_writer_buffer);
-        match self.io.files[slot_index(key)].close_retaining_write(spare) {
+        let spare = self.registers.memory().uses_global_allocator().then_some((
+            &mut self.io.file_reader_buffer,
+            &mut self.io.file_writer_buffer,
+        ));
+        match self.io.files[slot_index(key)].close_retaining_buffers(spare) {
             Ok(_) => self.io_result(base, Ok(())),
             Err(code) => self.io_failure(base, code, None),
         }
@@ -764,6 +769,9 @@ impl Vm {
         };
         let slot = slot_index(key);
         let first = usize::from(!default);
+        if matches!(id, READ | FREAD) {
+            self.io.reuse_file_read_buffer(slot);
+        }
         let before = self.io.files[slot].heap_bytes();
         let result = (|| match id {
             TO_STRING => {

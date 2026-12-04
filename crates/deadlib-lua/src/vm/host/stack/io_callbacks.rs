@@ -67,6 +67,7 @@ pub(in crate::vm) fn readline(call: &mut HostCall<'_>) -> Result<(), Error> {
     }
     let vm = &mut stack.call.vm;
     let mut bytes = vm.try_take_buffer(128)?;
+    vm.io.reuse_file_read_buffer(slot);
     let before = vm.io.files[slot].heap_bytes();
     let result = vm.io.files[slot].read_line(&mut bytes);
     vm.io

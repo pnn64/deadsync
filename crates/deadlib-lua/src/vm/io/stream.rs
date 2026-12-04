@@ -152,6 +152,17 @@ impl Stream {
         std::mem::swap(&mut self.read, spare);
     }
 
+    pub(super) fn reuse_file_read_buffer(&mut self, spare: &mut Vec<u8>) {
+        if self.read.capacity() == 0
+            && self.readable
+            && self.buffering != 0
+            && self.size == BUFFER
+            && matches!(self.resource, Some(Resource::File(_)))
+        {
+            self.reuse_read_buffer(spare);
+        }
+    }
+
     pub(in crate::vm) fn recycle_read_buffer(&mut self, spare: &mut Vec<u8>) {
         if self.read.capacity() == BUFFER && spare.capacity() == 0 {
             std::mem::swap(&mut self.read, spare);
@@ -542,6 +553,21 @@ impl Stream {
             return super::stdout_write(bytes).map_err(errno);
         }
         let newlines = self.write_newlines(bytes);
+        if bytes.len() >= self.size.max(BUFFER)
+            && newlines == 0
+            && self.buffering == 1
+            && self.write.is_empty()
+            && let Some(Resource::File(file)) = self.resource.as_mut()
+        {
+            // This input is large enough to flush immediately. On error,
+            // retain the pending bytes just as a failed buffered flush would.
+            if let Err(error) = file.write_all(bytes) {
+                self.write.try_reserve(bytes.len()).map_err(|_| 12)?;
+                self.write.extend_from_slice(bytes);
+                return Err(errno(error));
+            }
+            return Ok(());
+        }
         let additional = bytes.len().checked_add(newlines).ok_or(12)?;
         self.write.try_reserve(additional).map_err(|_| 12)?;
         self.append_write_bytes(bytes, newlines);
@@ -611,33 +637,35 @@ impl Stream {
     }
     // std::fs::File::flush is a no-op. With no pending bytes, closing an
     // ordinary File can only release its handle and buffers.
-    pub(super) fn close_without_writes(&mut self) -> bool {
+    pub(super) fn close_without_writes(&mut self, read: &mut Vec<u8>) -> bool {
         if !self.write.is_empty() || !matches!(self.resource, Some(Resource::File(_))) {
             return false;
         }
+        self.recycle_read_buffer(read);
         let result = self.close();
         debug_assert_eq!(result, Ok(None));
         true
     }
 
     pub fn close(&mut self) -> Result<Option<i32>, i32> {
-        self.close_retaining_write(None)
+        self.close_retaining_buffers(None)
     }
 
-    pub(super) fn close_retaining_write(
+    pub(super) fn close_retaining_buffers(
         &mut self,
-        spare: Option<&mut Vec<u8>>,
+        buffers: Option<(&mut Vec<u8>, &mut Vec<u8>)>,
     ) -> Result<Option<i32>, i32> {
         let flush = self.flush();
         let resource = self.resource.take();
-        let capacity = self.write.capacity();
-        if let Some(spare) = spare
+        if let Some((read, write)) = buffers
             && matches!(resource, Some(Resource::File(_)))
-            && capacity <= BUFFER
-            && capacity > spare.capacity()
         {
-            self.write.clear();
-            std::mem::swap(spare, &mut self.write);
+            self.recycle_read_buffer(read);
+            let capacity = self.write.capacity();
+            if capacity <= BUFFER && capacity > write.capacity() {
+                self.write.clear();
+                std::mem::swap(write, &mut self.write);
+            }
         }
         self.read = Vec::new();
         self.write = Vec::new();
