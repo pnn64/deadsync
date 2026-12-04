@@ -4,6 +4,36 @@ use crate::compiler::expressions::constructor_hint;
 
 impl Frontend<'_> {
     pub(super) fn table(&mut self, dst: u8, depth: u8) -> Result<Value, Error> {
+        self.table_fields::<false>(dst, depth)
+    }
+
+    pub(super) fn numeric_table_assignment(&mut self) -> Result<(), Error> {
+        let name = self.name()?;
+        let global = self.compiler.string_constant(&name)?;
+        let saved = self.compiler.function.next;
+        let dst = self.alloc()?;
+        self.expect(Kind::Assign)?;
+        self.table_fields::<true>(dst, 0)?;
+        self.compiler.emit_direct(Op::SetGlobal, dst, 0, global)?;
+        self.compiler.reset(saved);
+        self.take(Kind::Semi)?;
+        Ok(())
+    }
+
+    fn numeric_field(&mut self, dst: u8, depth: u8) -> Result<Expression, Error> {
+        if self.token.kind == Kind::LBrace {
+            return self.table_fields::<true>(dst, depth).map(Into::into);
+        }
+        let negative = self.take(Kind::Minus)?;
+        if self.token.kind != Kind::Number {
+            return Err(self.unsupported());
+        }
+        let number = self.token.number();
+        self.advance()?;
+        Ok(Value::Number(if negative { -number } else { number }).into())
+    }
+
+    fn table_fields<const NUMERIC: bool>(&mut self, dst: u8, depth: u8) -> Result<Value, Error> {
         if depth >= MAX_DEPTH {
             return Err(self.unsupported());
         }
@@ -27,6 +57,7 @@ impl Frontend<'_> {
             let field_line = self.token.line;
             let scratch = self.compiler.alloc(1)?;
             let (key, value) = match self.token.kind {
+                _ if NUMERIC => (None, self.numeric_field(scratch, depth + 1)?),
                 Kind::LBracket => {
                     self.advance()?;
                     let key = self.expression(scratch, 0, depth + 1)?;
