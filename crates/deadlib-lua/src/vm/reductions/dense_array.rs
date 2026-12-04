@@ -124,7 +124,8 @@ impl Vm {
             }
             if start == 0 && repeated.is_none() && table.share_dense_sequence(end) {
                 Some((limit, end as u64, true))
-            } else if let Some((stop, capacity)) = table.dense_write_span(start, end, growth) {
+            } else if let Some((stop, capacity)) = table.dense_scalar_write_span(start, end, growth)
+            {
                 if stop <= start {
                     return Some(Reduction::Retry);
                 }
