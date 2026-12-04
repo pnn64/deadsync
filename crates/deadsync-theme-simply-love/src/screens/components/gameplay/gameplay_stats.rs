@@ -3,7 +3,7 @@ use crate::color;
 use crate::fonts::machine_font_key;
 use crate::i18n::{LookupKey, lookup_key, tr};
 use crate::screens::components::gameplay::score_counter::{
-    ScoreCounterParams, prewarm_score_counter_layout, push_score_counter,
+    ScoreCounterCache, ScoreCounterParams, prewarm_score_counter_layout,
 };
 use crate::screens::components::gameplay::step_stats_gifs;
 use crate::screens::components::shared::heart_rate;
@@ -1861,10 +1861,11 @@ fn push_peak_nps_on_graph(
     }
 }
 
-pub fn push_versus_step_stats(
+pub(crate) fn push_versus_step_stats(
     actors: &mut Vec<Actor>,
     state: &impl GameplayScreenView,
     asset_manager: &dyn AssetView,
+    score_counters: &mut [[ScoreCounterCache; 2]; MAX_PLAYERS],
 ) {
     if !is_wide() {
         return;
@@ -2119,7 +2120,7 @@ pub fn push_versus_step_stats(
         };
         score_color[3] *= score_alphas[player_idx];
         let x = center_x + if player_idx == 0 { -7.0 } else { 65.0 };
-        push_score_counter(
+        score_counters[player_idx][0].push(
             actors,
             asset_manager.fonts(),
             ScoreCounterParams {
@@ -2150,7 +2151,7 @@ pub fn push_versus_step_stats(
             let mut hex = color::HARD_EX_SCORE_RGBA;
             hex[3] *= score_alphas[player_idx];
             let is_p1 = player_idx == 0;
-            push_score_counter(
+            score_counters[player_idx][1].push(
                 actors,
                 asset_manager.fonts(),
                 ScoreCounterParams {

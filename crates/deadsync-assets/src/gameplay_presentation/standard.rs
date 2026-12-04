@@ -1,5 +1,6 @@
 //! Asset-backed stage composition for themes that use the standard gameplay HUD.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,14 +12,14 @@ use super::{
     field::{self, GameplayNotefieldPlan, ResolvedJudgmentAssets},
     field_style::{DEFAULT_GAMEPLAY_HUD_STYLE, notefield_style_with_palette},
     life::{LifeMeterVisual, visible_life},
-    text_slots::FRAME_TEXT_COUNTDOWN_BASE,
+    text_slots::{FRAME_TEXT_COUNTDOWN_BASE, FRAME_TEXT_SCORE_BASE},
 };
 use crate::gameplay_stage::{
     ActiveGameplayStage, GameplayCoreState, GameplayStageAssets, GameplayStagePresenter,
 };
 use crate::noteskin::SpriteSlot;
 use deadlib_assets::AssetView;
-use deadlib_present::actors::{Actor, TextContent};
+use deadlib_present::actors::{Actor, InlineText, TextAlign, TextContent};
 use deadlib_present::color::Color;
 use deadlib_present::dsl::SpriteBuilder;
 use deadlib_present::space::{screen_center_x, screen_center_y, screen_height, screen_width};
@@ -73,6 +74,71 @@ pub struct StandardGameplayStyle<L> {
     pub lobby_code: fn(&L) -> Option<&str>,
 }
 
+#[derive(Clone, Copy)]
+pub struct PercentageScoreText {
+    pub centi: u32,
+    pub text: InlineText,
+}
+
+impl PercentageScoreText {
+    pub fn new(percent: f64) -> Self {
+        Self::from_centi(Self::quantize(percent))
+    }
+
+    fn quantize(percent: f64) -> u32 {
+        (percent.max(0.0) * 100.0) as u32
+    }
+
+    fn from_centi(centi: u32) -> Self {
+        let fraction = centi % 100;
+        let mut text = InlineText::new();
+        let written = text.push_u32(centi / 100)
+            && text.push_ascii(b'.')
+            && text.push_ascii(b'0' + (fraction / 10) as u8)
+            && text.push_ascii(b'0' + (fraction % 10) as u8)
+            && text.push_ascii(b'%');
+        debug_assert!(
+            written,
+            "a u32 hundredths percentage fits the inline text buffer"
+        );
+        Self { centi, text }
+    }
+
+    fn resolve(cached: &Cell<Option<Self>>, percent: f64) -> Self {
+        let centi = Self::quantize(percent);
+        if let Some(text) = cached.get()
+            && text.centi == centi
+        {
+            return text;
+        }
+        let text = Self::from_centi(centi);
+        cached.set(Some(text));
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentage_score_text_preserves_truncation_and_saturation() {
+        let cache = Cell::new(None);
+        for (value, expected) in [
+            (-1.0, "0.00%"),
+            (f64::NAN, "0.00%"),
+            (9.875, "9.87%"),
+            (98.781, "98.78%"),
+            (98.789, "98.78%"),
+            (100.0, "100.00%"),
+            (f64::INFINITY, "42949672.95%"),
+        ] {
+            let score = PercentageScoreText::resolve(&cache, value);
+            assert_eq!(score.text.as_str(), expected);
+        }
+    }
+}
+
 struct PlayerField {
     judgment: ResolvedJudgmentAssets,
     plan: GameplayNotefieldPlan,
@@ -97,6 +163,7 @@ pub struct StandardGameplay<L> {
     palettes: Option<[JudgmentPalette; MAX_PLAYERS]>,
     fields: [PlayerField; MAX_PLAYERS],
     life: [LifeMeterVisual; MAX_PLAYERS],
+    score_text: [Cell<Option<PercentageScoreText>>; MAX_PLAYERS],
     warning_seconds: [f32; MAX_PLAYERS],
     cmod_warning: [bool; MAX_PLAYERS],
     lobby_hud_visible: bool,
@@ -159,6 +226,7 @@ impl<L> StandardGameplay<L> {
             life: stage.players().each_ref().map(|player| {
                 LifeMeterVisual::new(player.life, player.is_failing || player.life <= 0.0)
             }),
+            score_text: Default::default(),
             warning_seconds: [0.0; MAX_PLAYERS],
             cmod_warning: [false; MAX_PLAYERS],
             lobby_hud_visible: true,
@@ -295,6 +363,21 @@ impl<L> GameplayScreen<L, GameplayHud<Actor>> for StandardGameplay<L> {
 
     fn prewarm_text(&self, stage: &ActiveGameplayStage, _: &L, prewarm: GameplayTextPrewarm<'_>) {
         let fonts = prewarm.assets.fonts();
+        if let Some(style) = &self.style.hud.prepared_percentage_score {
+            let glyphs = InlineText::copy_from("0123456789.%").expect("score glyph domain fits");
+            for side in 0..MAX_PLAYERS as u8 {
+                deadlib_present::compose::prewarm_prepared_inline_text_slot(
+                    prewarm.cache,
+                    prewarm.scratch,
+                    fonts,
+                    style.font,
+                    glyphs,
+                    FRAME_TEXT_SCORE_BASE + side,
+                    TextAlign::Left,
+                    4,
+                );
+            }
+        }
         deadsync_song_lua::playback::prewarm_text_layout(prewarm.cache, fonts, &stage.gameplay);
         super::prewarm_compose_storage(prewarm.scratch, stage.num_players());
         field::prewarm_text(
@@ -681,18 +764,21 @@ impl<L> StandardFrame<'_, L> {
                 [1.0; 4],
             )
         };
-        (self.screen.style.hud.percentage_score)(
-            actors,
-            GameplayScoreView {
-                p2: self.player_is_p2(index),
-                doubles: self.stage.gameplay.setup.session.play_style.is_double(),
-                percent,
-                rgba,
-                ex: profile.show_ex_score,
-                motion,
-                numeric_score: self.stage.players()[index].stage_score.score,
-            },
-        );
+        let score = GameplayScoreView {
+            p2: self.player_is_p2(index),
+            doubles: self.stage.gameplay.setup.session.play_style.is_double(),
+            percent,
+            rgba,
+            ex: profile.show_ex_score,
+            motion,
+            numeric_score: self.stage.players()[index].stage_score.score,
+        };
+        if let Some(style) = &self.screen.style.hud.prepared_percentage_score {
+            let text = PercentageScoreText::resolve(&self.screen.score_text[index], percent);
+            (style.draw)(actors, score, text.centi, text.text.as_str());
+        } else {
+            (self.screen.style.hud.percentage_score)(actors, score);
+        }
     }
 }
 
