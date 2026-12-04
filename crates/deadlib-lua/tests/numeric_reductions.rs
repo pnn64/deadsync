@@ -177,8 +177,9 @@ fn descending_dense_prefix_preserves_hash_tail_and_copy_on_write() {
         local function fill(t, first, last)
             for i = first, last, -1 do t[i] = i end
         end
+        collectgarbage('stop')
         local checksum = 0
-        for last = -3, 1 do
+        for _, last in ipairs{-157, -32, -3, 0, 1} do
             local t, other = {}, {}
             fill(t, 129, last)
             fill(other, 129, 1)

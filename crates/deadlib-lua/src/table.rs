@@ -525,15 +525,8 @@ impl Table {
         if records > (1 << 26) {
             return Err(Error::new(ErrorKind::Runtime, 0, "table overflow"));
         }
-        let slots = if records == 0 {
-            0
-        } else {
-            records
-                .checked_mul(4)
-                .and_then(|n| (n / 3 + 1).max(8).checked_next_power_of_two())
-                .ok_or_else(failed)?
-        };
         if records != 0 {
+            let slots = Self::record_slots(records).ok_or_else(failed)?;
             let part = table.ensure_hash_part()?;
             part.entries
                 .try_reserve_exact(records)
@@ -542,6 +535,44 @@ impl Table {
             part.slots.resize(slots, 0);
         }
         Ok(table)
+    }
+
+    fn record_slots(records: usize) -> Option<usize> {
+        (records.checked_mul(4)? / 3 + 1)
+            .max(HashSlots::INITIAL)
+            .checked_next_power_of_two()
+    }
+
+    pub(crate) fn can_reserve_fresh_numeric_hash(&self) -> bool {
+        !self.native51 && self.metatable == 0 && self.hash.is_none()
+    }
+
+    /// Reserve a fresh hash for a run of distinct keys that cannot enter the
+    /// array. Publish the part only after both allocations succeed.
+    #[inline(never)]
+    pub(crate) fn reserve_fresh_numeric_hash(&mut self, mut records: usize, growth: usize) -> bool {
+        debug_assert!(self.can_reserve_fresh_numeric_hash());
+        let memory = self.array.memory();
+        let header = Unique::<HashPart, HASH_STORAGE_WORDS>::allocation_bytes(memory);
+        loop {
+            let Some(slots) = Self::record_slots(records) else {
+                return false;
+            };
+            let bytes = header + records * size_of::<Entry>() + slots * size_of::<u32>();
+            if bytes <= growth {
+                break;
+            }
+            // A partial reservation resumes the ordinary power-of-two growth.
+            records = records.next_power_of_two() / 2;
+            if records < 32 {
+                return false;
+            }
+        }
+        let Ok(prepared) = Self::with_capacity_in(0, records, memory.clone()) else {
+            return false;
+        };
+        self.hash = prepared.hash;
+        true
     }
     pub(crate) fn with_scalar_array(
         scalars: &[Value],
