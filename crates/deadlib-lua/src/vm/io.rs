@@ -91,6 +91,7 @@ impl AsRef<[u8]> for WritePart<'_> {
 #[derive(Debug, Default)]
 pub(super) struct Io {
     pub files: Arena<Stream>,
+    pub file_reader_buffer: Vec<u8>,
     pub file_tag: Option<StringId>,
     pub stdin: Option<NonZeroU64>,
     pub stdout: Option<NonZeroU64>,
@@ -98,7 +99,8 @@ pub(super) struct Io {
 }
 impl Io {
     pub fn heap_bytes(&self) -> usize {
-        self.files.iter().map(Stream::heap_bytes).sum()
+        self.file_reader_buffer.capacity()
+            + self.files.iter().map(Stream::heap_bytes).sum::<usize>()
     }
     pub(in crate::vm) fn standard_stream(&mut self, kind: usize) -> NonZeroU64 {
         let (slot, resource, read, write) = match kind {

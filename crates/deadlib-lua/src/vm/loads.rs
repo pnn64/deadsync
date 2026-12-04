@@ -905,6 +905,8 @@ impl Vm {
                         .files
                         .try_insert(stream)
                         .map_err(|_| self.memory_failure())?;
+                    self.io.files[slot_index(key)]
+                        .reuse_read_buffer(&mut self.io.file_reader_buffer);
                     Ok(Ok(FileReader {
                         key,
                         owned: true,
@@ -916,8 +918,11 @@ impl Vm {
         }
     }
     pub(super) fn close_file_reader(&mut self, file: FileReader) {
-        if file.owned {
-            self.io.files.remove(file.key);
+        if file.owned
+            && let Some(mut stream) = self.io.files.remove(file.key)
+            && self.registers.memory().uses_global_allocator()
+        {
+            stream.recycle_read_buffer(&mut self.io.file_reader_buffer);
         }
     }
     pub(super) fn prepare_file_reader(
@@ -1102,11 +1107,8 @@ impl Vm {
             let keep = self.frames.get(j.owner).is_some_and(|frame| {
                 protected(self.body_kind(j.owner, frame.function)) && matches!(frame.pc, 1 | 3)
             });
-            if !keep
-                && let Some(file) = j.file
-                && file.owned
-            {
-                self.io.files.remove(file.key);
+            if !keep && let Some(file) = j.file {
+                self.close_file_reader(file);
             }
             keep
         });
