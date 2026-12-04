@@ -1,21 +1,15 @@
-//! File-name storage is fallible before calling the operating system.
-use crate::Error;
+//! File operations on Lua's interned path strings.
+use crate::{Error, vm::ByteString};
 
 #[cfg(unix)]
 mod platform {
     use super::*;
-    use crate::memory::fallible::{SliceExt, VecExt};
     use std::ffi::c_char;
     unsafe extern "C" {
         #[link_name = "remove"]
         fn remove_path(path: *const c_char) -> i32;
         #[link_name = "rename"]
         fn rename_path(from: *const c_char, to: *const c_char) -> i32;
-    }
-    fn terminated(path: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut path = path.try_to_vec()?;
-        path.try_push(0)?;
-        Ok(path)
     }
     fn status(result: i32) -> Result<(), i32> {
         if result == 0 {
@@ -26,18 +20,20 @@ mod platform {
             ))
         }
     }
-    pub(in crate::vm::os) fn remove(path: &[u8]) -> Result<Result<(), i32>, Error> {
-        let path = terminated(path)?;
-        // SAFETY: owned NUL-terminated byte path, live for this synchronous
-        // call. POSIX remove handles both files and empty directories.
-        Ok(status(unsafe { remove_path(path.as_ptr().cast()) }))
+    pub(in crate::vm::os) fn remove(path: &ByteString) -> Result<Result<(), i32>, Error> {
+        // SAFETY: interned storage includes a trailing NUL and stays live
+        // through the synchronous call. Interior NULs delimit paths in C.
+        Ok(status(unsafe {
+            remove_path(path.c_bytes().as_ptr().cast())
+        }))
     }
-    pub(in crate::vm::os) fn rename(from: &[u8], to: &[u8]) -> Result<Result<(), i32>, Error> {
-        let from = terminated(from)?;
-        let to = terminated(to)?;
+    pub(in crate::vm::os) fn rename(
+        from: &ByteString,
+        to: &ByteString,
+    ) -> Result<Result<(), i32>, Error> {
         // SAFETY: both terminated paths live through the atomic native rename.
         Ok(status(unsafe {
-            rename_path(from.as_ptr().cast(), to.as_ptr().cast())
+            rename_path(from.c_bytes().as_ptr().cast(), to.c_bytes().as_ptr().cast())
         }))
     }
 }
@@ -58,7 +54,8 @@ mod platform {
             Err(io::errno(std::io::Error::last_os_error()))
         }
     }
-    pub(in crate::vm::os) fn remove(path: &[u8]) -> Result<Result<(), i32>, Error> {
+    pub(in crate::vm::os) fn remove(path: &ByteString) -> Result<Result<(), i32>, Error> {
+        let path = io::c_bytes(path);
         if path.is_empty() {
             // Preserve the native empty-name error rather than normalizing it
             // into an absolute path or treating it as the current directory.
@@ -72,11 +69,14 @@ mod platform {
         // DeleteFileW retains the Windows reference's rejection of directories.
         Ok(status(unsafe { DeleteFileW(path.as_ptr()) }))
     }
-    pub(in crate::vm::os) fn rename(from: &[u8], to: &[u8]) -> Result<Result<(), i32>, Error> {
+    pub(in crate::vm::os) fn rename(
+        from: &ByteString,
+        to: &ByteString,
+    ) -> Result<Result<(), i32>, Error> {
         // Preserve the existing CRT rename's path/error behavior, including
         // empty and overlong names. It does not add a verbatim-path prefix.
-        let from = io::input::windows_wide(from)?;
-        let to = io::input::windows_wide(to)?;
+        let from = io::input::windows_wide(io::c_bytes(from))?;
+        let to = io::input::windows_wide(io::c_bytes(to))?;
         // SAFETY: both buffers remain live. COPY_ALLOWED matches the existing
         // CRT behavior; omitting REPLACE_EXISTING preserves the atomic refusal
         // to overwrite an existing destination, without a racy existence check.
@@ -90,13 +90,12 @@ mod platform {
 pub(super) use platform::{remove, rename};
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn remove(path: &[u8]) -> Result<Result<(), i32>, Error> {
-    Ok(std::fs::remove_file(super::super::io::path(path)).map_err(super::super::io::errno))
+pub(super) fn remove(path: &ByteString) -> Result<Result<(), i32>, Error> {
+    use super::super::io;
+    Ok(std::fs::remove_file(io::path(io::c_bytes(path))).map_err(io::errno))
 }
 #[cfg(not(any(unix, windows)))]
-pub(super) fn rename(from: &[u8], to: &[u8]) -> Result<Result<(), i32>, Error> {
-    Ok(
-        std::fs::rename(super::super::io::path(from), super::super::io::path(to))
-            .map_err(super::super::io::errno),
-    )
+pub(super) fn rename(from: &ByteString, to: &ByteString) -> Result<Result<(), i32>, Error> {
+    use super::super::io;
+    Ok(std::fs::rename(io::path(io::c_bytes(from)), io::path(io::c_bytes(to))).map_err(io::errno))
 }

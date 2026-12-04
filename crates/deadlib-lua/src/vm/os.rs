@@ -113,7 +113,7 @@ impl Vm {
                 let to = self.string_argument(base, count, 1)?;
                 let old = &self.strings.bytes[slot_index(from.0)];
                 let new = &self.strings.bytes[slot_index(to.0)];
-                if let Err(code) = files::rename(io::c_bytes(old), io::c_bytes(new))? {
+                if let Err(code) = files::rename(old, new)? {
                     let name = io::c_bytes(old).try_to_vec()?;
                     return self.io_failure(base, code, Some(&name));
                 }
@@ -186,7 +186,7 @@ impl Vm {
             REMOVE => {
                 let name = self.string_argument(base, count, 0)?;
                 let bytes = &self.strings.bytes[slot_index(name.0)];
-                if let Err(code) = files::remove(io::c_bytes(bytes))? {
+                if let Err(code) = files::remove(bytes)? {
                     // Keep the argument in its original slot until the error
                     // text has been built; io_failure may grow the string arena.
                     let name = io::c_bytes(bytes).try_to_vec()?;
