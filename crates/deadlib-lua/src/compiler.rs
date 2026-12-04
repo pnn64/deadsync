@@ -113,8 +113,6 @@ struct Function {
     code: Vec<Emission>,
     /// The direct parser can redirect these exits through a source jump.
     pending_jumps: boolean::List,
-    jump_targets: Vec<u32>,
-    jump_path: Vec<usize>,
     // An empty dense table keeps the function in consecutive-prefix mode.
     gc_maps: Vec<[u64; 4]>,
     gc_prefix_start: u8,
@@ -354,7 +352,7 @@ impl<'a> Compiler<'a> {
         pool: Option<&mut buffers::Pool>,
     ) -> Result<(u32, Box<[u8]>), Error> {
         let f = &mut *self.function;
-        boolean::thread_jumps(&mut f.code, &mut f.jump_targets, &mut f.jump_path)?;
+        boolean::thread_jumps(&mut f.code);
         for &pc in &f.logical_tests {
             let i = f.code[pc];
             if i.c as usize > pc
