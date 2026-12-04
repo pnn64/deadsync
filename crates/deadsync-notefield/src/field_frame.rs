@@ -1,7 +1,9 @@
 use crate::holds::StaticHoldBodyPosition;
 use crate::note_layers::{NoteLayerPlan, TapLayers, select_tap_layers};
 use crate::notes::compose_flat_note_layers;
-use crate::noteskin_model::SlotCacheIndex;
+use crate::noteskin_model::{
+    SlotCacheIndex, compose_plain_model_note, rotated_model_note_offset, scaled_note_layer_size,
+};
 use crate::transforms::{
     LaneTransformGeometry, appearance_note_alpha_is_identity, attenuate_offset, beat_wave_offset,
     gameplay_lane_effect_params, gameplay_lane_y_offsets, gameplay_visual_effect_base,
@@ -1291,6 +1293,9 @@ fn compose_visible_notes<S, F>(
             .map(|zoom| {
                 crate::compose::split_spline_zoom([prepared.column_zooms[local_col] * zoom; 3])
             });
+        let can_use_plain_model_notes = !prefer_sprite_note_path
+            && layer_plan.is_some_and(|plan| plan.has_fixed_model_notes)
+            && static_zoom.is_some_and(|(_, spline_zoom)| spline_zoom == [1.0; 3]);
         let lane_hides = request
             .song_lua
             .note_hides
@@ -1509,16 +1514,41 @@ fn compose_visible_notes<S, F>(
                 TapLayers::Layers(slots) => {
                     let bindings = selected.bindings;
                     let groups = bindings.map(|binding| binding.groups);
+                    let plain_pose = can_use_plain_model_notes
+                        && note_rotation_x == 0.0
+                        && note_rotation_y == 0.0
+                        && note_rotation_z.to_bits() == 0
+                        && tint == [1.0; 4]
+                        && glow_alpha == 0.0;
                     compose_flat_note_layers(
                         flat_draws,
                         slots,
                         groups,
                         |index, slot, flat_draws| {
+                            let slot_index = bindings.and_then(|binding| binding.slot(index));
+                            if plain_pose
+                                && let Some(binding) = slot_index
+                                && compose_plain_model_note(
+                                    flat_draws,
+                                    model_cache,
+                                    slot,
+                                    binding,
+                                    center,
+                                    note_scale,
+                                    phase,
+                                    translation,
+                                    elapsed,
+                                    crate::style::NOTE_Z,
+                                    world_z,
+                                )
+                            {
+                                return;
+                            }
                             compose_flat_noteskin_layer(
                                 flat_draws,
                                 model_cache,
                                 slot,
-                                bindings.and_then(|binding| binding.slot(index)),
+                                slot_index,
                                 center,
                                 spline_zoom,
                                 note_scale,
@@ -1711,18 +1741,9 @@ fn compose_flat_noteskin_layer<S, F>(
         return;
     }
     let (base_size, is_model) = model_cache.note_layer_geometry(slot, slot_index);
-    let base_size = base_size.map(|size| size * scale);
-    let size = [
-        base_size[0] * draw.zoom[0].max(0.0),
-        base_size[1] * draw.zoom[1].max(0.0),
-    ];
-    if !size[0].is_finite()
-        || !size[1].is_finite()
-        || size[0].abs() <= f32::EPSILON
-        || size[1].abs() <= f32::EPSILON
-    {
+    let Some(size) = scaled_note_layer_size(base_size, scale, draw) else {
         return;
-    }
+    };
     let uv = model_cache.note_animation.note_uv(slot, phase, elapsed, translation);
     let local_offset = [draw.pos[0] * scale, draw.pos[1] * scale];
     let rotation_sin_cos = slot.base_rot_sin_cos();
@@ -1844,15 +1865,12 @@ fn model_center(
     is_model: bool,
     center: [f32; 2],
     local_offset: [f32; 2],
-    [sin_r, cos_r]: [f32; 2],
+    rotation_sin_cos: [f32; 2],
 ) -> [f32; 2] {
     if !is_model {
         return center;
     }
-    let offset = [
-        local_offset[1].mul_add(-sin_r, local_offset[0] * cos_r),
-        local_offset[1].mul_add(cos_r, local_offset[0] * sin_r),
-    ];
+    let offset = rotated_model_note_offset(local_offset, rotation_sin_cos);
     [center[0] + offset[0], center[1] + offset[1]]
 }
 
