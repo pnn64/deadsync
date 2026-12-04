@@ -437,7 +437,7 @@ fn draw_mine_layers(
                     // ITG's menu camera spans +/-1000 model units; ours spans
                     // +/-1. Normalize only Z, preserving perspective and XY.
                     *local_transform =
-                        glam::Mat4::from_scale(glam::Vec3::new(1.0, 1.0, 0.001)) * *local_transform;
+                        deadlib_math::Mat4::from_scale(deadlib_math::Vec3::new(1.0, 1.0, 0.001)) * *local_transform;
                     *depth_test = true;
                     *depth_write = true;
                     *clear_depth = first_mesh;

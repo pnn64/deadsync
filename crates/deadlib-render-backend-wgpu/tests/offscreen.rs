@@ -11,7 +11,7 @@ use deadlib_render_core::{
     SamplerDesc, SpriteInstanceRaw, SpriteRun, TexturedMeshGeometry, TexturedMeshInstanceRaw,
     TexturedMeshRun, TexturedMeshVertex, TexturedMeshVertices, render_target_texture_handle,
 };
-use glam::Mat4;
+use deadlib_math::Mat4;
 use deadlib_image::{Rgba, RgbaImage};
 use std::sync::Arc;
 use winit::{
@@ -204,7 +204,7 @@ fn rotated_field(angle: f32, offscreen: bool) -> (RenderFrame, Mat4) {
     // The engine and ITGmania use OpenGL clip depth. Rotating an eight-column
     // field puts opposite halves on either side of zero, both still visible.
     let camera =
-        glam::camera::rh::proj::opengl::orthographic(-427.0, 427.0, -240.0, 240.0, -1000.0, 1000.0)
+        deadlib_math::Mat4::orthographic_rh_gl(-427.0, 427.0, -240.0, 240.0, -1000.0, 1000.0)
             * Mat4::from_rotation_y(angle.to_radians());
     let mut field = target(4);
     field.width = 128;
@@ -309,7 +309,7 @@ fn check_rotated_field(state: &mut backend::State, textures: &Textures, api: &st
                     (0.0, [0, 255, 0, 255]),
                     (-150.0, [0, 0, 255, 255]),
                 ] {
-                    let clip = camera * glam::Vec4::new(x, y, 0.0, 1.0);
+                    let clip = camera * deadlib_math::Vec4::new(x, y, 0.0, 1.0);
                     pixel(&image, clip.x / clip.w, clip.y / clip.w, color);
                 }
             }
@@ -390,8 +390,8 @@ fn check_model_samplers(state: &mut backend::State) {
         let x = 2.0 * (index as f32 + 0.5) / case_count - 1.0;
         let mut value = instance(
             [1.0; 4],
-            Mat4::from_translation(glam::Vec3::new(x, 0.0, 0.0))
-                * Mat4::from_scale(glam::Vec3::new(0.9 / case_count, 0.5, 1.0)),
+            Mat4::from_translation(deadlib_math::Vec3::new(x, 0.0, 0.0))
+                * Mat4::from_scale(deadlib_math::Vec3::new(0.9 / case_count, 0.5, 1.0)),
         );
         value.uv_scale = [0.0; 2];
         value.uv_offset = [*u, 0.5];

@@ -6,7 +6,7 @@ use deadlib_render_core::{
     render_target_base_handle, resolve_textured_mesh_geometries, resolve_textured_meshes,
     texture_sampler_desc,
 };
-use glam::Mat4 as Matrix4;
+use deadlib_math::Mat4 as Matrix4;
 use glow::{HasContext, PixelPackData, PixelUnpackData, UniformLocation};
 use glutin::{
     config::{Api as ConfigApi, Config, ConfigTemplateBuilder},
@@ -1462,7 +1462,7 @@ fn draw_modern_offscreen_pass(
         }
 
         let flipped_camera = |camera: u8| {
-            Matrix4::from_scale(glam::Vec3::new(1.0, -1.0, 1.0))
+            Matrix4::from_scale(deadlib_math::Vec3::new(1.0, -1.0, 1.0))
                 * frame
                     .cameras
                     .get(camera as usize)
@@ -1695,7 +1695,7 @@ fn draw_legacy_offscreen_pass(
         .legacy_tmesh_uniforms
         .expect("legacy OpenGL path creates textured mesh uniforms");
     let camera = |index: u8| {
-        Matrix4::from_scale(glam::Vec3::new(1.0, -1.0, 1.0))
+        Matrix4::from_scale(deadlib_math::Vec3::new(1.0, -1.0, 1.0))
             * frame
                 .cameras
                 .get(index as usize)
@@ -3455,7 +3455,7 @@ mod tests {
 
     #[test]
     fn camera_uniform_preserves_column_bits_and_borrows_selected_storage() {
-        use glam::Mat4;
+        use deadlib_math::Mat4;
         let mut seed = 0x1234_5678u32;
         let columns: Vec<[f32; 16]> = (0..257)
             .map(|_| {

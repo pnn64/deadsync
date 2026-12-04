@@ -965,7 +965,7 @@ fn apply_zoom_to_actor(actor: &mut Actor, pivot: [f32; 2], zoom: f32) {
                     *v *= zoom;
                 }
             }
-            *local_transform *= glam::Mat4::from_scale(glam::Vec3::splat(zoom));
+            *local_transform *= deadlib_math::Mat4::from_scale(deadlib_math::Vec3::splat(zoom));
         }
         Actor::Text {
             offset,
@@ -1033,14 +1033,14 @@ fn apply_zoom_to_actor(actor: &mut Actor, pivot: [f32; 2], zoom: f32) {
             }
         }
         Actor::SharedTransform { transform, .. } => {
-            let world_pivot = glam::Vec3::new(
+            let world_pivot = deadlib_math::Vec3::new(
                 pivot[0] - screen_center_x(),
                 screen_center_y() - pivot[1],
                 0.0,
             );
-            *transform = glam::Mat4::from_translation(world_pivot)
-                * glam::Mat4::from_scale(glam::Vec3::new(zoom, zoom, 1.0))
-                * glam::Mat4::from_translation(-world_pivot)
+            *transform = deadlib_math::Mat4::from_translation(world_pivot)
+                * deadlib_math::Mat4::from_scale(deadlib_math::Vec3::new(zoom, zoom, 1.0))
+                * deadlib_math::Mat4::from_translation(-world_pivot)
                 * *transform;
         }
         Actor::RetainedFrame { offset, size, .. } => {
@@ -1106,7 +1106,7 @@ fn apply_offset_to_actor(actor: &mut Actor, dx: f32, dy: f32) {
             offset[1] += dy;
         }
         Actor::SharedTransform { transform, .. } => {
-            *transform = glam::Mat4::from_translation(glam::Vec3::new(dx, -dy, 0.0)) * *transform;
+            *transform = deadlib_math::Mat4::from_translation(deadlib_math::Vec3::new(dx, -dy, 0.0)) * *transform;
         }
         Actor::Camera { children, .. } => {
             for child in children {

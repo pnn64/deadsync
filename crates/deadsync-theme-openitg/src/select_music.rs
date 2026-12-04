@@ -20,7 +20,7 @@ use deadsync_theme::select_music::{
     SELECT_MUSIC_WHEEL_ROWS, SelectCourseItem, SelectCourseView, SelectMusicPlayerView,
     SelectMusicPrompt, SelectMusicView, SelectMusicWheelAction, SelectMusicWheelRow,
 };
-use glam::{Mat4, Vec3};
+use deadlib_math::{Mat4, Vec3};
 use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;

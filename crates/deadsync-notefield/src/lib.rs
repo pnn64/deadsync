@@ -4759,12 +4759,12 @@ mod tests {
     #[test]
     fn notefield_view_proj_rejects_invalid_screen_sizes() {
         assert!(
-            notefield_camera(0.0, 480.0, 320.0, 240.0, 0.0, 0.0, false, glam::Mat4::IDENTITY)
+            notefield_camera(0.0, 480.0, 320.0, 240.0, 0.0, 0.0, false, deadlib_math::Mat4::IDENTITY)
                 .map(|(projection, _)| projection)
                 .is_none()
         );
         assert!(
-            notefield_camera(640.0, f32::NAN, 320.0, 240.0, 0.0, 0.0, false, glam::Mat4::IDENTITY)
+            notefield_camera(640.0, f32::NAN, 320.0, 240.0, 0.0, 0.0, false, deadlib_math::Mat4::IDENTITY)
                 .map(|(projection, _)| projection)
                 .is_none()
         );
@@ -4772,7 +4772,7 @@ mod tests {
 
     #[test]
     fn notefield_view_proj_returns_finite_matrix_for_flat_field() {
-        let matrix = notefield_camera(640.0, 480.0, 320.0, 240.0, 0.0, 0.0, false, glam::Mat4::IDENTITY)
+        let matrix = notefield_camera(640.0, 480.0, 320.0, 240.0, 0.0, 0.0, false, deadlib_math::Mat4::IDENTITY)
             .map(|(projection, _)| projection)
             .expect("valid notefield projection");
 
@@ -4781,11 +4781,11 @@ mod tests {
 
     #[test]
     fn notefield_view_proj_maps_centered_world_coords_to_clip_space() {
-        let matrix = notefield_camera(640.0, 480.0, 320.0, 240.0, 0.0, 0.0, false, glam::Mat4::IDENTITY)
+        let matrix = notefield_camera(640.0, 480.0, 320.0, 240.0, 0.0, 0.0, false, deadlib_math::Mat4::IDENTITY)
             .map(|(projection, _)| projection)
             .expect("valid notefield projection");
-        let center = matrix.project_point3(glam::Vec3::ZERO);
-        let top_right = matrix.project_point3(glam::Vec3::new(320.0, 240.0, 0.0));
+        let center = matrix.project_point3(deadlib_math::Vec3::ZERO);
+        let top_right = matrix.project_point3(deadlib_math::Vec3::new(320.0, 240.0, 0.0));
 
         assert!(center.x.abs() <= 1e-5);
         assert!(center.y.abs() <= 1e-5);
@@ -4795,13 +4795,13 @@ mod tests {
 
     #[test]
     fn notefield_view_proj_changes_with_tilt_skew_and_reverse() {
-        let flat = notefield_camera(640.0, 480.0, 320.0, 240.0, 0.0, 0.0, false, glam::Mat4::IDENTITY)
+        let flat = notefield_camera(640.0, 480.0, 320.0, 240.0, 0.0, 0.0, false, deadlib_math::Mat4::IDENTITY)
             .map(|(projection, _)| projection)
             .expect("flat projection");
-        let tilted = notefield_camera(640.0, 480.0, 320.0, 240.0, 0.5, 0.3, false, glam::Mat4::IDENTITY)
+        let tilted = notefield_camera(640.0, 480.0, 320.0, 240.0, 0.5, 0.3, false, deadlib_math::Mat4::IDENTITY)
             .map(|(projection, _)| projection)
             .expect("tilted projection");
-        let reverse = notefield_camera(640.0, 480.0, 320.0, 240.0, 0.5, 0.3, true, glam::Mat4::IDENTITY)
+        let reverse = notefield_camera(640.0, 480.0, 320.0, 240.0, 0.5, 0.3, true, deadlib_math::Mat4::IDENTITY)
             .map(|(projection, _)| projection)
             .expect("reverse projection");
 

@@ -2,7 +2,7 @@ use crate::actors::{Actor, IntoTextureKey, SizeSpec, SpriteSource, TextAlign, Te
 use crate::texture::TextureContext;
 use crate::{anim, font, runtime};
 use deadlib_render_core::BlendMode;
-use glam::Mat4 as Matrix4;
+use deadlib_math::Mat4 as Matrix4;
 use smallvec::SmallVec;
 
 #[doc(hidden)]

@@ -2,7 +2,7 @@ use crate::{
     BlendMode, INVALID_TMESH_CACHE_KEY, MeshVertex, SpriteInstanceRaw, TMeshCacheKey,
     TextureHandle, TexturedMeshInstanceRaw, TexturedMeshVertex, TexturedMeshVertices,
 };
-use glam::Mat4;
+use deadlib_math::Mat4;
 
 /// Complete backend-neutral output of one presentation pass.
 ///

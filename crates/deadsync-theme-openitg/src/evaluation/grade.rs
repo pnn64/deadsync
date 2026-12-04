@@ -4,7 +4,7 @@ use deadlib_present::actors::{Actor, MeshEnvironment, MeshTexture, SizeSpec};
 use deadlib_present::render::{BlendMode, CullMode, MeshSampler, TexturedMeshVertex};
 use deadlib_present::space::{current_metrics, menu_perspective};
 use deadsync_theme::views::Grade;
-use glam::{Mat4, Vec3};
+use deadlib_math::{Mat4, Vec3};
 
 use crate::presentation::Layout;
 

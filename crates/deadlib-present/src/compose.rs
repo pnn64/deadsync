@@ -2,7 +2,7 @@ use crate::actors::{self, SizeSpec};
 use crate::{anim, font, space};
 use deadlib_render_core as renderer;
 use deadlib_render_core::{BlendMode, RenderFrame};
-use glam::{Mat4 as Matrix4, Vec2 as Vector2, Vec3 as Vector3, Vec4 as Vector4};
+use deadlib_math::{Mat4 as Matrix4, Vec2 as Vector2, Vec3 as Vector3, Vec4 as Vector4};
 use smallvec::SmallVec;
 use space::Metrics;
 use std::cell::{Cell, OnceCell};
@@ -10604,7 +10604,7 @@ mod tests {
         RenderFrame, SpriteInstanceRaw, SpriteRun, TMeshCacheKey, TexturedMeshGeometry,
         TexturedMeshInstanceRaw, TexturedMeshRun, TexturedMeshVertex, render_target_texture_handle,
     };
-    use glam::{Mat4 as Matrix4, Vec3 as Vector3};
+    use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3};
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -11587,7 +11587,7 @@ mod tests {
             bottom: -450.0,
         };
         let source_view_proj =
-            glam::camera::rh::proj::opengl::orthographic(-427.0, 427.0, -240.0, 240.0, -1.0, 1.0);
+            deadlib_math::Mat4::orthographic_rh_gl(-427.0, 427.0, -240.0, 240.0, -1.0, 1.0);
         let nested_view_proj =
             Matrix4::from_translation(Vector3::new(0.25, -0.5, 0.0)) * source_view_proj;
         let transform = Matrix4::from_translation(Vector3::new(-800.0, 450.0, 0.0))
@@ -11615,7 +11615,7 @@ mod tests {
             &font::FontMap::default(),
             0.0,
         );
-        let root_view_proj = glam::camera::rh::proj::opengl::orthographic(
+        let root_view_proj = deadlib_math::Mat4::orthographic_rh_gl(
             metrics.left,
             metrics.right,
             metrics.bottom,
@@ -11657,7 +11657,7 @@ mod tests {
             SmRect, TexturedMeshPlacement, flat_mesh_supports_affine_placement,
             place_flat_mesh_affine, place_rect, textured_mesh_world_placement,
         };
-        use glam::Vec4;
+        use deadlib_math::Vec4;
 
         let mut affine = Matrix4::from_rotation_x(0.31)
             * Matrix4::from_rotation_z(-1.6)
@@ -15848,7 +15848,7 @@ mod tests {
             bottom: 0.0,
         };
         let enclosing = Matrix4::from_rotation_z(0.2);
-        let source_camera = Matrix4::from_translation(glam::Vec3::new(0.125, -0.25, 0.0));
+        let source_camera = Matrix4::from_translation(deadlib_math::Vec3::new(0.125, -0.25, 0.0));
         let source = SpriteSource::static_texture("nested-proxy-sprite");
         let mut child = test_sprite(source.clone());
         let Actor::Sprite { z, .. } = &mut child else {
@@ -15937,7 +15937,7 @@ mod tests {
             bottom: 0.0,
         };
         let enclosing = Matrix4::from_rotation_z(0.2);
-        let hud_camera = Matrix4::from_translation(glam::Vec3::new(0.125, -0.25, 0.0));
+        let hud_camera = Matrix4::from_translation(deadlib_math::Vec3::new(0.125, -0.25, 0.0));
         let field_camera = Matrix4::from_rotation_x(0.15);
         let source = SpriteSource::static_texture("paired-proxy-sprite");
         let hud_actor = test_sprite(source.clone());
@@ -16050,7 +16050,7 @@ mod tests {
             top: 100.0,
             bottom: 0.0,
         };
-        let camera = Matrix4::from_translation(glam::Vec3::new(0.125, -0.25, 0.0));
+        let camera = Matrix4::from_translation(deadlib_math::Vec3::new(0.125, -0.25, 0.0));
         let specs = [(0.0, 200), (1.0, 95), (2.0, 196), (3.0, 195), (4.0, 196)];
         let draws = specs.map(|(x, z)| {
             FlatDraw::Sprite(FlatSprite {

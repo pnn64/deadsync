@@ -13,7 +13,7 @@ use deadlib_render_core::{
     resolve_textured_meshes, texture_sampler_desc, texture_sampler_variants,
 };
 use foreign_types::ForeignType;
-use glam::Mat4 as Matrix4;
+use deadlib_math::Mat4 as Matrix4;
 use deadlib_image::RgbaImage;
 use log::{debug, info, warn};
 use metal::*;

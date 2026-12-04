@@ -13,7 +13,7 @@ use deadsync_core::song_time::SongTimeNs;
 use deadsync_core::{input::MAX_COLS, note::NoteType};
 use deadsync_gameplay::let_go_head_beat as gameplay_let_go_head_beat;
 use deadsync_noteskin::{HoldVisuals, NoteAnimPart, NoteskinSlot};
-use glam::Mat4 as Matrix4;
+use deadlib_math::Mat4 as Matrix4;
 use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HoldAnimParts {

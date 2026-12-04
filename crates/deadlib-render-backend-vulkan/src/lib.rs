@@ -14,7 +14,7 @@ use deadlib_render_core::{
     VulkanInstanceNames, Yuv420Upload, draw_storage_stats, is_render_target_texture,
     render_target_base_handle, resolve_textured_mesh_geometries, texture_sampler_desc,
 };
-use glam::Mat4 as Matrix4;
+use deadlib_math::Mat4 as Matrix4;
 use log::{debug, error, info, warn};
 use std::{error::Error, ffi, mem, sync::Arc, time::Instant};
 use winit::{

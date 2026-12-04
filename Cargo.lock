@@ -1252,6 +1252,10 @@ name = "deadlib-lua"
 version = "0.1.0"
 
 [[package]]
+name = "deadlib-math"
+version = "0.1.0"
+
+[[package]]
 name = "deadlib-net"
 version = "0.1.0"
 dependencies = [
@@ -1295,8 +1299,8 @@ name = "deadlib-present"
 version = "0.1.0"
 dependencies = [
  "deadlib-image-io",
+ "deadlib-math",
  "deadlib-render-core",
- "glam",
  "log",
  "memchr",
  "rustc-hash 2.1.3",
@@ -1323,8 +1327,8 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "deadlib-image",
+ "deadlib-math",
  "deadlib-render-core",
- "glam",
  "glow 0.18.0",
  "glutin",
  "log",
@@ -1341,10 +1345,10 @@ dependencies = [
  "bytemuck",
  "core-graphics-types 0.2.0",
  "deadlib-image",
+ "deadlib-math",
  "deadlib-platform",
  "deadlib-render-core",
  "foreign-types",
- "glam",
  "log",
  "metal",
  "objc",
@@ -1356,8 +1360,8 @@ name = "deadlib-render-backend-software"
 version = "0.1.0"
 dependencies = [
  "deadlib-image",
+ "deadlib-math",
  "deadlib-render-core",
- "glam",
  "log",
  "rayon",
  "softbuffer",
@@ -1372,9 +1376,9 @@ dependencies = [
  "ash-window",
  "bytemuck",
  "deadlib-image",
+ "deadlib-math",
  "deadlib-platform",
  "deadlib-render-core",
- "glam",
  "log",
  "winit",
 ]
@@ -1385,9 +1389,9 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "deadlib-image",
+ "deadlib-math",
  "deadlib-platform",
  "deadlib-render-core",
- "glam",
  "log",
  "naga",
  "pollster",
@@ -1401,7 +1405,7 @@ name = "deadlib-render-core"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "glam",
+ "deadlib-math",
  "rustc-hash 2.1.3",
  "serde",
 ]
@@ -1652,13 +1656,13 @@ dependencies = [
 name = "deadsync-notefield"
 version = "0.1.0"
 dependencies = [
+ "deadlib-math",
  "deadlib-present",
  "deadlib-render-core",
  "deadsync-core",
  "deadsync-gameplay",
  "deadsync-noteskin",
  "deadsync-rules",
- "glam",
  "image",
  "serde_json",
  "twox-hash",
@@ -1888,6 +1892,7 @@ dependencies = [
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-lua",
+ "deadlib-math",
  "deadlib-present",
  "deadlib-render",
  "deadlib-render-core",
@@ -1903,7 +1908,6 @@ dependencies = [
  "deadsync-profile-gameplay",
  "deadsync-rules",
  "deadsync-simfile",
- "glam",
  "image",
  "itoa",
  "log",
@@ -1941,6 +1945,7 @@ name = "deadsync-theme-openitg"
 version = "0.6.177"
 dependencies = [
  "deadlib-assets",
+ "deadlib-math",
  "deadlib-platform",
  "deadlib-present",
  "deadsync-assets",
@@ -1949,7 +1954,6 @@ dependencies = [
  "deadsync-input",
  "deadsync-rules",
  "deadsync-theme",
- "glam",
 ]
 
 [[package]]
@@ -1963,6 +1967,7 @@ dependencies = [
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-lua",
+ "deadlib-math",
  "deadlib-platform",
  "deadlib-present",
  "deadlib-render",
@@ -1983,7 +1988,6 @@ dependencies = [
  "deadsync-simfile",
  "deadsync-song-lua",
  "deadsync-theme",
- "glam",
  "image",
  "log",
  "memchr",
@@ -2004,6 +2008,7 @@ version = "0.6.177"
 dependencies = [
  "deadlib-assets",
  "deadlib-image-io",
+ "deadlib-math",
  "deadlib-platform",
  "deadlib-present",
  "deadlib-render",
@@ -2016,7 +2021,6 @@ dependencies = [
  "deadsync-score",
  "deadsync-simfile",
  "deadsync-theme",
- "glam",
  "image",
  "winit",
 ]
@@ -2549,12 +2553,6 @@ dependencies = [
  "log",
  "xml-rs",
 ]
-
-[[package]]
-name = "glam"
-version = "0.34.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
 
 [[package]]
 name = "glob"

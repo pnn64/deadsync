@@ -2383,8 +2383,8 @@ pub(super) mod tests {
                 let Actor::Sprite { rot_z_deg, .. } = actor else {
                     panic!("receptor sprite");
                 };
-                let tip = glam::Mat2::from_angle(rot_z_deg.to_radians()) * glam::Vec2::NEG_Y;
-                assert!((tip - glam::Vec2::from(expected)).length() < 1e-6);
+                let tip = deadlib_math::Mat2::from_angle(rot_z_deg.to_radians()) * deadlib_math::Vec2::NEG_Y;
+                assert!((tip - deadlib_math::Vec2::from(expected)).length() < 1e-6);
             }
         }
     }
@@ -2474,7 +2474,7 @@ pub(super) mod tests {
                     for vertex in vertices.iter() {
                         let p = projection
                             * *local_transform
-                            * glam::Vec3::from(vertex.pos).extend(1.0);
+                            * deadlib_math::Vec3::from(vertex.pos).extend(1.0);
                         assert!(
                             p.z.abs() <= p.w,
                             "size={size}, angle={angle}: clipped depth {p:?}"
@@ -2482,7 +2482,7 @@ pub(super) mod tests {
                     }
                     depths.push(
                         (projection * *local_transform)
-                            .project_point3(glam::Vec3::from(vertices[0].pos))
+                            .project_point3(deadlib_math::Vec3::from(vertices[0].pos))
                             .z,
                     );
                 }
@@ -2613,7 +2613,7 @@ pub(super) mod tests {
                         else {
                             panic!("mine mesh");
                         };
-                        let pos = local_transform.project_point3(glam::Vec3::from(point));
+                        let pos = local_transform.project_point3(deadlib_math::Vec3::from(point));
                         let x = ((pos.x + offset[0]) * image.width() as f32 / 200.0) as u32;
                         let y = ((pos.y + offset[1]) * image.height() as f32 / 200.0) as u32;
                         assert_eq!(
@@ -2680,7 +2680,7 @@ pub(super) mod tests {
                     }
                     assert_eq!(vertices.len(), 3);
                     for vertex in vertices.iter() {
-                        let point = local_transform.transform_point3(glam::Vec3::from(vertex.pos));
+                        let point = local_transform.transform_point3(deadlib_math::Vec3::from(vertex.pos));
                         let expected = [
                             100.0 + vertex.pos[0] * size / 64.0,
                             100.0 - vertex.pos[1] * size / 64.0,
@@ -2733,8 +2733,8 @@ pub(super) mod tests {
                     assert_eq!(*clear_depth, index == 0);
                     assert_eq!(*clear_depth_after, index + 1 == actors.len());
                     assert_eq!(
-                        local_transform.project_point3(glam::Vec3::ZERO),
-                        glam::Vec3::ZERO
+                        local_transform.project_point3(deadlib_math::Vec3::ZERO),
+                        deadlib_math::Vec3::ZERO
                     );
                 }
                 assert_preview_bounds(&actors, "rotating-mine", size);
@@ -3106,7 +3106,7 @@ pub(super) mod tests {
                     ..
                 } => {
                     for v in vertices.iter() {
-                        let p = local_transform.project_point3(glam::Vec3::from(v.pos));
+                        let p = local_transform.project_point3(deadlib_math::Vec3::from(v.pos));
                         inside(p.x + offset[0], p.y + offset[1]);
                     }
                 }
@@ -3117,10 +3117,10 @@ pub(super) mod tests {
                     rot_z_deg,
                     ..
                 } => {
-                    let rotation = glam::Mat2::from_angle(rot_z_deg.to_radians());
+                    let rotation = deadlib_math::Mat2::from_angle(rot_z_deg.to_radians());
                     for x in [-0.5, 0.5] {
                         for y in [-0.5, 0.5] {
-                            let p = rotation * glam::Vec2::new(x * w * scale[0], y * h * scale[1]);
+                            let p = rotation * deadlib_math::Vec2::new(x * w * scale[0], y * h * scale[1]);
                             inside(p.x + offset[0], p.y + offset[1]);
                         }
                     }

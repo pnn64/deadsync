@@ -1609,8 +1609,8 @@ pub(super) fn draw_live_preview(
 /// on its bounding box makes the stationary center drift around that pivot.
 fn fit_preview(actors: &mut [Actor], center: [f32; 2], limit: [f32; 2], recenter: bool) {
     use deadlib_present::actors::SizeSpec;
-    let mut min = glam::Vec2::splat(f32::INFINITY);
-    let mut max = glam::Vec2::splat(f32::NEG_INFINITY);
+    let mut min = deadlib_math::Vec2::splat(f32::INFINITY);
+    let mut max = deadlib_math::Vec2::splat(f32::NEG_INFINITY);
     for actor in actors.iter() {
         match actor {
             Actor::Sprite {
@@ -1624,10 +1624,10 @@ fn fit_preview(actors: &mut [Actor], center: [f32; 2], limit: [f32; 2], recenter
                 let w = (w * scale[0]).abs();
                 let h = (h * scale[1]).abs();
                 let half =
-                    glam::Vec2::new(cos.abs() * w + sin.abs() * h, sin.abs() * w + cos.abs() * h)
+                    deadlib_math::Vec2::new(cos.abs() * w + sin.abs() * h, sin.abs() * w + cos.abs() * h)
                         * 0.5;
-                min = min.min(glam::Vec2::from(*offset) - half);
-                max = max.max(glam::Vec2::from(*offset) + half);
+                min = min.min(deadlib_math::Vec2::from(*offset) - half);
+                max = max.max(deadlib_math::Vec2::from(*offset) + half);
             }
             Actor::TexturedMesh {
                 offset,
@@ -1637,9 +1637,9 @@ fn fit_preview(actors: &mut [Actor], center: [f32; 2], limit: [f32; 2], recenter
             } => {
                 for vertex in vertices.iter() {
                     let p = local_transform
-                        .project_point3(glam::Vec3::from(vertex.pos))
+                        .project_point3(deadlib_math::Vec3::from(vertex.pos))
                         .truncate()
-                        + glam::Vec2::from(*offset);
+                        + deadlib_math::Vec2::from(*offset);
                     min = min.min(p);
                     max = max.max(p);
                 }
@@ -1653,9 +1653,9 @@ fn fit_preview(actors: &mut [Actor], center: [f32; 2], limit: [f32; 2], recenter
     let origin = if recenter {
         (min + max) * 0.5
     } else {
-        glam::Vec2::from(center)
+        deadlib_math::Vec2::from(center)
     };
-    let extent = ((max - origin).max(origin - min) * 2.0).max(glam::Vec2::splat(1.0));
+    let extent = ((max - origin).max(origin - min) * 2.0).max(deadlib_math::Vec2::splat(1.0));
     let scale = (limit[0] / extent.x).min(limit[1] / extent.y).min(1.0);
     for actor in actors {
         match actor {
@@ -1664,7 +1664,7 @@ fn fit_preview(actors: &mut [Actor], center: [f32; 2], limit: [f32; 2], recenter
                 scale: zoom,
                 ..
             } => {
-                *offset = (glam::Vec2::from(center) + (glam::Vec2::from(*offset) - origin) * scale)
+                *offset = (deadlib_math::Vec2::from(center) + (deadlib_math::Vec2::from(*offset) - origin) * scale)
                     .to_array();
                 zoom[0] *= scale;
                 zoom[1] *= scale;
@@ -1675,9 +1675,9 @@ fn fit_preview(actors: &mut [Actor], center: [f32; 2], limit: [f32; 2], recenter
                 environment,
                 ..
             } => {
-                *offset = (glam::Vec2::from(center) + (glam::Vec2::from(*offset) - origin) * scale)
+                *offset = (deadlib_math::Vec2::from(center) + (deadlib_math::Vec2::from(*offset) - origin) * scale)
                     .to_array();
-                let transform = glam::Mat4::from_scale(glam::Vec3::new(scale, scale, 1.0));
+                let transform = deadlib_math::Mat4::from_scale(deadlib_math::Vec3::new(scale, scale, 1.0));
                 *local_transform = transform * *local_transform;
                 if let Some(environment) = environment {
                     environment.transform = transform * environment.transform;
@@ -1788,12 +1788,12 @@ mod tests {
             };
             assert_eq!(*offset, center);
             assert_eq!(
-                local_transform.project_point3(glam::Vec3::ZERO),
-                glam::Vec3::ZERO
+                local_transform.project_point3(deadlib_math::Vec3::ZERO),
+                deadlib_math::Vec3::ZERO
             );
             for vertex in vertices.iter() {
                 // Measure the projected geometry, including perspective W.
-                let p = *local_transform * glam::Vec3::from(vertex.pos).extend(1.0);
+                let p = *local_transform * deadlib_math::Vec3::from(vertex.pos).extend(1.0);
                 assert!((p.x / p.w).abs() <= 9.001, "rotation {rotation}");
                 assert!((p.y / p.w).abs() <= 9.001, "rotation {rotation}");
             }

@@ -1,5 +1,5 @@
 use deadsync_noteskin::ModelDrawState;
-use glam::{Mat4 as Matrix4, Vec3 as Vector3};
+use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3};
 
 #[inline(always)]
 #[must_use]
@@ -209,7 +209,7 @@ mod tests {
         SongLuaPlayerTransformRequest, song_lua_player_skew_x_matrix,
         song_lua_player_skew_y_matrix, song_lua_player_transform_matrix,
     };
-    use glam::{Mat4 as Matrix4, Vec3 as Vector3};
+    use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3};
 
     const SCREEN_WIDTH: f32 = 854.0;
     const SCREEN_HEIGHT: f32 = 480.0;
@@ -289,7 +289,7 @@ mod tests {
             let actual = matrix.transform_point3(point);
             assert!(
                 (actual - expected).abs().max_element() < 0.000_1,
-                "point {point}: {actual} vs {expected}"
+                "point {point:?}: {actual:?} vs {expected:?}"
             );
         }
     }
@@ -316,7 +316,7 @@ mod tests {
             let actual = matrix.transform_vector3(axis * 32.0);
             assert!(
                 (actual - expected).abs().max_element() < 0.000_1,
-                "axis {axis}: {actual} vs {expected}"
+                "axis {axis:?}: {actual:?} vs {expected:?}"
             );
         }
     }
@@ -362,7 +362,7 @@ mod tests {
         request.target_z = 40.0;
         let matrix = song_lua_player_transform_matrix(request).expect("Z alone moves the Player");
         let origin = matrix.transform_point3(Vector3::ZERO);
-        assert!((origin - Vector3::new(0.0, 0.0, 40.0)).length() <= 0.000_1, "{origin}");
+        assert!((origin - Vector3::new(0.0, 0.0, 40.0)).length() <= 0.000_1, "{origin:?}");
 
         // A native wrapper (Y down, top-left origin) zooms Z outside the
         // Player's own translation, then moves right and down the screen.
@@ -370,7 +370,7 @@ mod tests {
             * Matrix4::from_scale(Vector3::new(1.0, 1.0, 2.0));
         let matrix = song_lua_player_transform_matrix(request).expect("wrapped Player");
         let origin = matrix.transform_point3(Vector3::ZERO);
-        assert!((origin - Vector3::new(100.0, -30.0, 80.0)).length() <= 0.000_1, "{origin}");
+        assert!((origin - Vector3::new(100.0, -30.0, 80.0)).length() <= 0.000_1, "{origin:?}");
     }
 
     #[test]

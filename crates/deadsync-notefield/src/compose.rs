@@ -324,7 +324,7 @@ pub struct NotefieldSongLuaView<'a> {
     pub column_offsets: &'a [SongLuaColumnOffsetWindowRuntime],
     pub column_splines: &'a [deadsync_gameplay::SongLuaColumnSplineTrack],
     /// Local native Actor wrapper matrix, outside the NoteField's own tilt.
-    pub wrapper: glam::Mat4,
+    pub wrapper: deadlib_math::Mat4,
     pub wrapper_visible: bool,
     /// A Lua-moved Player's own position. Player::PushPlayerMatrix centers
     /// the field's perspective there rather than at the layout.

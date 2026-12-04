@@ -227,6 +227,7 @@ fn layer(_: &()) -> Option<song::SongLuaOverlayModelLayer<()>> {
 
 fn visuals(output: song::CompiledSongLua<Actor>) -> Visuals {
     Visuals {
+        foreground_beats: output.foreground_beats,
         overlays: output.overlays,
         screen_overlay_index: output.screen_overlay_index,
         overlay_eases: Vec::new(),

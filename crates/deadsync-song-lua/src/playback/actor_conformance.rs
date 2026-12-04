@@ -1,6 +1,6 @@
 //! Read-only access to production actor math for native ITGmania fixtures.
 //!
-//! ITGmania serializes matrices by row while glam stores columns. The adapter
+//! ITGmania serializes matrices by row while the renderer stores columns. The adapter
 //! below transposes storage only; actor coordinates and projected positions are
 //! compared in ITGmania's logical top-left screen space without exemptions.
 

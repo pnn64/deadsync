@@ -28,7 +28,7 @@ use deadsync_gameplay::{
     JudgmentRenderInfo, OffsetIndicatorText,
 };
 use deadsync_rules::stream::StreamSegment;
-use glam::{Mat4, Vec3};
+use deadlib_math::{Mat4, Vec3};
 use std::ops::Range;
 
 /// The resolved native Judgment/Combo root and its outer wrapper states.
@@ -386,7 +386,7 @@ fn transform_hud_actors<S>(
             geometry.screen_width,
             geometry.screen_height,
         ),
-        source_view_proj: glam::camera::rh::proj::opengl::orthographic(
+        source_view_proj: deadlib_math::Mat4::orthographic_rh_gl(
             -0.5 * geometry.screen_width,
             0.5 * geometry.screen_width,
             -0.5 * geometry.screen_height,

@@ -8,7 +8,7 @@ use deadlib_present::dsl::SpriteBuilder;
 use deadlib_present::render::{BlendMode, CullMode, INVALID_TMESH_CACHE_KEY, TexturedMeshVertex};
 use deadlib_present::space::{Metrics, current_metrics, screen_width};
 use deadsync_theme::select_music::{WHEEL_OUTGOING_BANNERS, WheelBannerFade};
-use glam::{Mat4, Vec3};
+use deadlib_math::{Mat4, Vec3};
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};

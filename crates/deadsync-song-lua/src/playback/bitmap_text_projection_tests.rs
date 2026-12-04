@@ -232,7 +232,7 @@ fn countdown_glyphs_follow_distant_hallway_and_overhead_fields() {
             }
             // Actor::BeginDraw / ActorFrame::BeginDraw: native parent XYZ,
             // rotation then scale, the bouncing note, and the text's local Z.
-            // Rage's X rotation has the opposite sine sign to glam's standard X.
+            // Rage's X rotation has the opposite sine sign to the standard X rotation.
             let model = Matrix4::from_translation(Vector3::new(160.0, 240.0, 0.0))
                 * Matrix4::from_translation(Vector3::new(0.0, field_y, 0.0))
                 * Matrix4::from_rotation_x(-rotation.to_radians())

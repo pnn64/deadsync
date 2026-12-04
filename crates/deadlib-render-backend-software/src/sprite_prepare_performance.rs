@@ -298,6 +298,82 @@ fn snapshots(objects: &[PreparedObject]) -> Vec<Snapshot> {
         .collect()
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn packed_sprite_raster_preserves_pixel_order_and_color_bits() {
+    if !std::arch::is_x86_feature_detected!("fma") {
+        return;
+    }
+
+    fn check<const LINEAR: bool, const MASK: bool, const OPAQUE: bool>(
+        vertices: &[ScreenVertex; 3],
+        texture: &Texture,
+        blend: BlendMode,
+    ) {
+        let [a, b, c] = vertices;
+        let inv = triangle_inv_denom(a, b, c).expect("nondegenerate triangle");
+        let tint = [0.4, 0.9, 0.8, 0.45];
+        let bounds = (0, 52, 4, 26, 3);
+        let mut scalar = Vec::new();
+        let mut packed = Vec::new();
+        rasterize_triangle_pixels_impl::<LINEAR, MASK, OPAQUE, false>(
+            a,
+            b,
+            c,
+            inv,
+            tint,
+            texture.texels(),
+            texture.sampler,
+            53,
+            bounds,
+            blend,
+            &mut |index, color, _| scalar.push((index, color.map(f32::to_bits))),
+        );
+        // SAFETY: the test verified FMA support above.
+        unsafe {
+            rasterize_triangle_fma::<LINEAR, MASK, OPAQUE>(
+                a,
+                b,
+                c,
+                inv,
+                tint,
+                texture.texels(),
+                texture.sampler,
+                53,
+                bounds,
+                blend,
+                &mut |index, color, _| packed.push((index, color.map(f32::to_bits))),
+            );
+        }
+        assert!(!scalar.is_empty());
+        assert_eq!(packed, scalar);
+    }
+
+    for (a, b, c) in [
+        ([-3.0, 1.0], [52.0, 2.0], [25.0, 24.0]),
+        ([3.5, 4.5], [41.5, 4.5], [41.5, 24.5]),
+        ([41.5, 24.5], [41.5, 4.5], [3.5, 4.5]),
+        ([48.0, 4.0], [53.0, 20.0], [47.0, 22.0]),
+    ] {
+        let [a, b, c] = [a, b, c].map(|[x, y]| ScreenVertex {
+            x,
+            y,
+            u: x * 0.05,
+            v: y * -0.07,
+        });
+        for wrap in [SamplerWrap::Clamp, SamplerWrap::Repeat] {
+            let nearest = textures(SamplerFilter::Nearest, wrap);
+            let linear = textures(SamplerFilter::Linear, wrap);
+            for blend in [BlendMode::Alpha, BlendMode::Multiply] {
+                check::<false, false, false>(&[a, b, c], &nearest.0, blend);
+                check::<true, false, false>(&[a, b, c], &linear.0, blend);
+                check::<true, true, false>(&[a, b, c], &linear.0, blend);
+                check::<false, true, true>(&[a, b, c], &nearest.0, blend);
+            }
+        }
+    }
+}
+
 #[test]
 fn sprite_frames_preserve_metadata_pixels_and_counts() {
     let mut cases = 0;

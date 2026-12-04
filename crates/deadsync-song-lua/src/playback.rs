@@ -11,6 +11,7 @@ use crate::{
 };
 use crate::{apply_overlay_delta, overlay_state_lerp};
 use deadlib_assets::AssetView;
+use deadlib_math::{Mat2 as Matrix2, Mat4 as Matrix4, Vec2 as Vector2, Vec3 as Vector3, Vec4 as Vector4};
 use deadlib_present::actors::{
     Actor, FlatDraw, SharedActorFrameScratch, SizeSpec, SpriteSource, TextAttribute,
     TextAttributes, TextContent,
@@ -41,7 +42,6 @@ use deadsync_notefield::{
 use deadsync_noteskin::ModelDrawState;
 use deadsync_noteskin::NoteskinSlot;
 use deadsync_rules::judgment::JudgeGrade;
-use glam::{Mat2 as Matrix2, Mat4 as Matrix4, Vec2 as Vector2, Vec3 as Vector3, Vec4 as Vector4};
 use std::collections::HashSet;
 use std::hash::Hasher;
 use std::num::NonZeroUsize;
@@ -3462,6 +3462,7 @@ impl SongLuaManualScratch {
         let mut target_draws = vec![0; peak];
         let mut target_stack = Vec::<(usize, usize)>::new();
         let mut source_layout_ops = vec![false; peak];
+        let mut root_capture_ops = vec![false; peak];
         for frame in frames.iter() {
             target_stack.clear();
             for (op, draw) in frame.ops.iter().enumerate() {
@@ -3472,9 +3473,18 @@ impl SongLuaManualScratch {
                             target_draws[begin] = target_draws[begin].max(draws);
                         }
                     }
-                    SongLuaDrawOp::Draw { .. } => {
+                    SongLuaDrawOp::Draw { source, .. } => {
                         if let Some((_, draws)) = target_stack.last_mut() {
                             *draws += 1;
+                        } else {
+                            // A root Player draw can publish distinct combo,
+                            // notefield and judgment segments in one capture.
+                            root_capture_ops[op] |= matches!(
+                                source,
+                                SongLuaDrawSource::Player(_)
+                                    | SongLuaDrawSource::Overlay(_)
+                                    | SongLuaDrawSource::ScreenLayer(_)
+                            );
                         }
                     }
                 }
@@ -3558,7 +3568,10 @@ impl SongLuaManualScratch {
                 (0..peak)
                     .map(|op| SongLuaManualSlot {
                         actors: Vec::with_capacity(target_draws[op].max(1) * capacity),
-                        capture: SharedActorFrameScratch::with_capacity(target_draws[op] * capacity + 2),
+                        capture: SharedActorFrameScratch::with_capacity(
+                            (target_draws[op] * capacity + 2)
+                                .max(if root_capture_ops[op] { capacity } else { 0 }),
+                        ),
                         viewport: [0.0; 2],
                         source_layout: source_layout_ops[op]
                             .then(|| SharedActorFrameScratch::with_capacity(capacity)),
@@ -3694,21 +3707,21 @@ fn song_lua_screen_projection(
         return Matrix4::IDENTITY;
     }
     let (view, projection) = song_lua_overlay_view_proj(state, source_size[0], source_size[1])
-    .unwrap_or_else(|| {
-        (
-            Matrix4::IDENTITY,
-            glam::camera::rh::proj::opengl::orthographic(
-                // Lua geometry carries LoadMenuPerspective(0)'s native depth,
-                // even when the presentation camera itself spans -1/+1.
-                0.0,
-                source_size[0],
-                source_size[1],
-                0.0,
-                -1000.0,
-                1000.0,
-            ),
-        )
-    });
+        .unwrap_or_else(|| {
+            (
+                Matrix4::IDENTITY,
+                deadlib_math::Mat4::orthographic_rh_gl(
+                    // Lua geometry carries LoadMenuPerspective(0)'s native depth,
+                    // even when the presentation camera itself spans -1/+1.
+                    0.0,
+                    source_size[0],
+                    source_size[1],
+                    0.0,
+                    -1000.0,
+                    1000.0,
+                ),
+            )
+        });
     song_lua_camera_world_projection(projection * view, model)
 }
 
@@ -3716,12 +3729,11 @@ fn song_lua_camera_world_projection(camera: Matrix4, model: Matrix4) -> Matrix4 
     if model == Matrix4::IDENTITY {
         return Matrix4::IDENTITY;
     }
-    let camera = camera.as_dmat4();
     // Perspective depth and W are nearly equal at the screen plane. Inverting
     // that camera in f32 amplifies cancellation into visible clip-coordinate
     // errors. Keep the native f32 coefficients, but calculate this change of
     // basis in f64 before storing the presentation matrix.
-    (camera * model.as_dmat4() * camera.inverse()).as_mat4()
+    camera.conjugate_precise(model)
 }
 
 #[derive(Clone, Copy)]
@@ -3987,7 +3999,6 @@ fn append_manual_player(
         || song_lua_screen_proj(1000.0),
         |camera| camera.projection * camera.view * camera.world,
     );
-    let root = song_lua_proxy_source_view_proj();
     let source_root = source_metrics.projection();
     let (field_camera, field_model) = source
         .camera
@@ -3998,23 +4009,22 @@ fn append_manual_player(
         .unwrap_or((view_proj, Matrix4::IDENTITY));
     // Player::DrawPrimitives draws its children explicitly; its own diffuse,
     // glow and blend are opacity gates, not styles inherited by those children.
+    let inverse_root = song_lua_inverse_proxy_source_view_proj();
     for (segments, camera, local) in [
         (&source.combo, view_proj, Matrix4::IDENTITY),
         (&source.field, field_camera, field_model),
         (&source.judgment, view_proj, Matrix4::IDENTITY),
     ] {
-        if let Some(segments) = segments {
-            for children in segments {
-                out.push(Actor::SharedTransform {
-                    isolate_order: true,
-                    transform: root.inverse() * camera * model * local * world_to_local,
-                    source_view_proj: source_root,
-                    children: Arc::clone(children),
-                    z,
-                    tint: [1.0; 4],
-                    blend: None,
-                });
-            }
+        if let Some([children]) = segments {
+            out.push(Actor::SharedTransform {
+                isolate_order: true,
+                transform: inverse_root * camera * model * local * world_to_local,
+                source_view_proj: source_root,
+                children: Arc::clone(children),
+                z,
+                tint: [1.0; 4],
+                blend: None,
+            });
         }
     }
 }
@@ -4060,12 +4070,17 @@ fn append_manual_screen(
         || song_lua_screen_proj(1000.0),
         |camera| camera.projection * camera.view * camera.world,
     );
-    let root = song_lua_proxy_source_view_proj();
     let source_root = source_metrics.projection();
+    let transform = song_lua_inverse_proxy_source_view_proj()
+        * view_proj
+        * canvas
+        * model
+        * source_canvas.inverse()
+        * local;
     for children in source.segments {
         out.push(Actor::SharedTransform {
             isolate_order: true,
-            transform: root.inverse() * view_proj * canvas * model * source_canvas.inverse() * local,
+            transform,
             source_view_proj: source_root,
             children: Arc::clone(children),
             z,
@@ -5770,7 +5785,7 @@ fn song_lua_proxy_wrapper(
 }
 
 fn song_lua_proxy_source_view_proj() -> Matrix4 {
-    glam::camera::rh::proj::opengl::orthographic(
+    deadlib_math::Mat4::orthographic_rh_gl(
         -0.5 * screen_width(),
         0.5 * screen_width(),
         -0.5 * screen_height(),
@@ -5778,6 +5793,36 @@ fn song_lua_proxy_source_view_proj() -> Matrix4 {
         -1.0,
         1.0,
     )
+}
+
+type SongLuaProjectionInverse = std::cell::Cell<Option<([u32; 2], Matrix4)>>;
+
+thread_local! {
+    static PROXY_SOURCE_INVERSE: SongLuaProjectionInverse = const { std::cell::Cell::new(None) };
+    static SCREEN_PROJECTION_INVERSE: SongLuaProjectionInverse = const { std::cell::Cell::new(None) };
+}
+
+fn song_lua_cached_projection_inverse(
+    cache: &'static std::thread::LocalKey<SongLuaProjectionInverse>,
+    projection: impl FnOnce() -> Matrix4,
+) -> Matrix4 {
+    // Scopes can temporarily install different logical bounds on this thread.
+    // Keep the exact key, including signed zeros and non-finite bit patterns.
+    let size = [screen_width(), screen_height()].map(f32::to_bits);
+    cache.with(|cache| {
+        if let Some((key, inverse)) = cache.get()
+            && key == size
+        {
+            return inverse;
+        }
+        let inverse = projection().inverse();
+        cache.set(Some((size, inverse)));
+        inverse
+    })
+}
+
+fn song_lua_inverse_proxy_source_view_proj() -> Matrix4 {
+    song_lua_cached_projection_inverse(&PROXY_SOURCE_INVERSE, song_lua_proxy_source_view_proj)
 }
 
 fn song_lua_proxy_transform(
@@ -5892,7 +5937,7 @@ fn song_lua_direct_proxy(
             )
         } else {
             let source_view_proj = song_lua_proxy_source_view_proj();
-            let prefix = source_view_proj * transform * source_view_proj.inverse();
+            let prefix = source_view_proj * transform * song_lua_inverse_proxy_source_view_proj();
             (
                 [0.0, 0.0],
                 Some(source_view_proj * transform),
@@ -8620,7 +8665,7 @@ fn song_lua_overlay_view_proj(
     let top = (vanish_y - height / 2.0) / dist;
     let far = dist + 1000.0;
     // RageDisplay divides each coefficient directly. Multiplying by rounded
-    // reciprocals (glam's frustum) shifts projected vertices near W=0.
+    // reciprocals in the generic frustum constructor shifts projected vertices near W=0.
     let proj = Matrix4::from_cols_array(&[
         2.0 / (right - left),
         0.0,
@@ -8642,7 +8687,7 @@ fn song_lua_overlay_view_proj(
     let eye_x = 0.5f32.mul_add(width, -vanish_x);
     let eye_y = 0.5f32.mul_add(height, -vanish_y);
     // RageLookAt normalizes all three basis vectors, including the derived
-    // up vector. glam's look-at retains its small normalization error.
+    // up vector. The generic look-at constructor retains its small normalization error.
     let camera_z = Vector3::new(0.0, 0.0, dist).normalize();
     let camera_x = Vector3::Y.cross(camera_z);
     let camera_y = camera_z.cross(camera_x).normalize();
@@ -10325,14 +10370,11 @@ fn song_lua_projected_sprite_geometry(
 }
 
 fn song_lua_screen_proj(depth: f32) -> Matrix4 {
-    glam::camera::rh::proj::opengl::orthographic(
-        0.0,
-        screen_width(),
-        screen_height(),
-        0.0,
-        -depth,
-        depth,
-    )
+    deadlib_math::Mat4::orthographic_rh_gl(0.0, screen_width(), screen_height(), 0.0, -depth, depth)
+}
+
+fn song_lua_inverse_screen_proj() -> Matrix4 {
+    song_lua_cached_projection_inverse(&SCREEN_PROJECTION_INVERSE, || song_lua_screen_proj(1.0))
 }
 
 fn song_lua_depth_range(state: SongLuaOverlayState) -> Matrix4 {
@@ -10362,8 +10404,12 @@ fn song_lua_projected_local_transform(
     // ActorFrame replaces the camera but leaves ScreenGameplay on the world
     // stack. Apply that world matrix before projection, without recovering it
     // through a nearly singular perspective inverse in clip space.
-    let model = if world == Matrix4::IDENTITY { model } else { world * model };
-    song_lua_screen_proj(1.0).inverse() * song_lua_depth_range(state) * projection * (view * model)
+    let model = if world == Matrix4::IDENTITY {
+        model
+    } else {
+        world * model
+    };
+    song_lua_inverse_screen_proj() * song_lua_depth_range(state) * projection * (view * model)
 }
 
 #[derive(Clone, Copy)]
@@ -12945,7 +12991,7 @@ fn song_lua_player_root_camera_with_metrics(
     player_transform: Matrix4,
     metrics: PlayerTransformMetrics,
 ) -> Matrix4 {
-    glam::camera::rh::proj::opengl::orthographic(
+    deadlib_math::Mat4::orthographic_rh_gl(
         -0.5 * metrics.screen_width,
         0.5 * metrics.screen_width,
         -0.5 * metrics.screen_height,
@@ -14275,7 +14321,7 @@ fn push_song_lua_layer_actors<S: NoteskinSlot + Clone>(
                     // camera to LoadMenuPerspective(0), whose depth is Â±1000.
                     // The default presentation camera clips at Â±1 instead.
                     source.push(Actor::CameraPush {
-                        view_proj: glam::camera::rh::proj::opengl::orthographic(
+                        view_proj: deadlib_math::Mat4::orthographic_rh_gl(
                             -size[0] * 0.5,
                             size[0] * 0.5,
                             -size[1] * 0.5,

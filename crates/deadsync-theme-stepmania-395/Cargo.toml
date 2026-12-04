@@ -13,7 +13,7 @@ deadsync-core = { path = "../deadsync-core" }
 deadsync-gameplay = { path = "../deadsync-gameplay" }
 deadsync-input = { path = "../deadsync-input" }
 deadsync-theme = { path = "../deadsync-theme" }
-glam = "0.34.3"
+deadlib-math = { path = "../deadlib-math" }
 
 [dev-dependencies]
 deadlib-image-io = { path = "../deadlib-image-io" }

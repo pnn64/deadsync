@@ -2,7 +2,7 @@ use deadsync_core::input::MAX_COLS;
 use deadsync_gameplay::ScrollEffects;
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_core::hud_style::NotefieldHudStyle;
-use glam::{Mat4 as Matrix4, Vec3 as Vector3};
+use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3};
 use std::array::from_fn;
 
 use crate::transforms::sm_scale;
@@ -797,14 +797,14 @@ mod tests {
         MiniIndicatorStyle, NotefieldHudStyle,
     };
 
-    fn matrix_bits(matrix: Option<glam::Mat4>) -> Option<[u32; 16]> {
+    fn matrix_bits(matrix: Option<deadlib_math::Mat4>) -> Option<[u32; 16]> {
         matrix.map(|matrix| matrix.to_cols_array().map(f32::to_bits))
     }
 
     #[test]
     fn field_camera_cache_reuses_exact_inputs() {
         let mut cache = NotefieldCameraCache::default();
-        let expected = notefield_camera(640.0, 480.0, 213.5, 240.0, 0.35, -0.2, false, glam::Mat4::IDENTITY)
+        let expected = notefield_camera(640.0, 480.0, 213.5, 240.0, 0.35, -0.2, false, deadlib_math::Mat4::IDENTITY)
             .map(|(projection, _)| projection);
 
         let first = cache.resolve(640.0, 480.0, 213.5, 240.0, 0.35, -0.2, false);
@@ -823,19 +823,19 @@ mod tests {
         cache.set_vanish_center(Some([332.0, 655.0]));
         let moved = cache.resolve(854.0, 480.0, 213.5, 240.0, 0.0, 0.0, false).unwrap();
         let expected = notefield_camera_at(
-            854.0, 480.0, 213.5, 240.0, 0.0, 0.0, false, glam::Mat4::IDENTITY, Some([332.0, 655.0]),
+            854.0, 480.0, 213.5, 240.0, 0.0, 0.0, false, deadlib_math::Mat4::IDENTITY, Some([332.0, 655.0]),
         )
         .map(|(projection, _)| projection);
         assert_eq!(matrix_bits(Some(moved)), matrix_bits(expected));
         assert_eq!(cache.stats().rebuilds, 2);
         // The screen plane is unchanged; depth now recedes toward the Player.
-        let project = |camera: glam::Mat4, point: glam::Vec3| {
+        let project = |camera: deadlib_math::Mat4, point: deadlib_math::Vec3| {
             let clip = camera * point.extend(1.0);
-            glam::Vec2::new(clip.x, clip.y) / clip.w
+            deadlib_math::Vec2::new(clip.x, clip.y) / clip.w
         };
-        let flat = glam::Vec3::new(-150.0, 60.0, 0.0);
+        let flat = deadlib_math::Vec3::new(-150.0, 60.0, 0.0);
         assert!((project(layout, flat) - project(moved, flat)).length() <= 0.000_1);
-        let deep = glam::Vec3::new(-150.0, 60.0, 120.0);
+        let deep = deadlib_math::Vec3::new(-150.0, 60.0, 120.0);
         assert!((project(layout, deep) - project(moved, deep)).length() > 0.01);
         cache.set_vanish_center(None);
         let restored = cache.resolve(854.0, 480.0, 213.5, 240.0, 0.0, 0.0, false);
@@ -846,7 +846,7 @@ mod tests {
     fn field_camera_cache_tracks_wrapper_pose() {
         let mut cache = NotefieldCameraCache::default();
         let original = cache.resolve(854.0, 480.0, 213.5, 240.0, 0.35, 0.0, false);
-        let pose = glam::Mat4::from_rotation_z(0.2);
+        let pose = deadlib_math::Mat4::from_rotation_z(0.2);
         cache.set_wrapper(pose);
         let changed = cache.resolve(854.0, 480.0, 213.5, 240.0, 0.35, 0.0, false);
         assert_ne!(matrix_bits(original), matrix_bits(changed));
@@ -854,7 +854,7 @@ mod tests {
         assert_eq!(matrix_bits(changed), matrix_bits(cache.resolve(
             854.0, 480.0, 213.5, 240.0, 0.35, 0.0, false)));
         assert_eq!(cache.generation(), 2);
-        cache.set_wrapper(glam::Mat4::IDENTITY);
+        cache.set_wrapper(deadlib_math::Mat4::IDENTITY);
         assert_eq!(matrix_bits(original), matrix_bits(cache.resolve(
             854.0, 480.0, 213.5, 240.0, 0.35, 0.0, false)));
         assert_eq!(cache.generation(), 3);
@@ -879,7 +879,7 @@ mod tests {
             let resolved =
                 cache.resolve(screen_w, screen_h, center_x, center_y, tilt, skew, reverse);
             let expected =
-                notefield_camera(screen_w, screen_h, center_x, center_y, tilt, skew, reverse, glam::Mat4::IDENTITY)
+                notefield_camera(screen_w, screen_h, center_x, center_y, tilt, skew, reverse, deadlib_math::Mat4::IDENTITY)
                     .map(|(projection, _)| projection);
             assert_eq!(matrix_bits(resolved), matrix_bits(expected));
             assert_eq!(cache.stats().rebuilds, index as u64 + 1);
@@ -927,7 +927,7 @@ mod tests {
                     ([0.0, 100.0, 0.0], [0.0, -y_offset * sign + 40.0, -z_probe * sign]),
                     ([0.0, 0.0, 100.0], [0.0, (-y_offset + z_probe) * sign, 40.0]),
                 ] {
-                    let actual = field.transform_point3(glam::Vec3::from_array(point)).to_array();
+                    let actual = field.transform_point3(deadlib_math::Vec3::from_array(point)).to_array();
                     for (actual, expected) in actual.into_iter().zip(expected) {
                         assert_near(actual, expected);
                     }
@@ -953,7 +953,7 @@ mod tests {
                     ([0.0, 100.0, 0.0], [0.0, y_offset * sign + 40.0, z_probe * sign]),
                     ([0.0, 0.0, 100.0], [0.0, (y_offset - z_probe) * sign, 40.0]),
                 ] {
-                    let actual = field.transform_point3(glam::Vec3::from_array(point)).to_array();
+                    let actual = field.transform_point3(deadlib_math::Vec3::from_array(point)).to_array();
                     for (actual, expected) in actual.into_iter().zip(expected) {
                         assert_near(actual, expected);
                     }

@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use deadlib_present::actors::{Actor, MeshTexture, SizeSpec};
 use deadlib_present::render::{BlendMode, CullMode, TexturedMeshVertex};
-use glam::{Mat4, Vec3};
+use deadlib_math::{Mat4, Vec3};
 
 use crate::presentation::Layout;
 

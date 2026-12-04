@@ -405,7 +405,7 @@ fn manual_player_compositor_matches_native_geometry() {
     let viewport = GameplayViewport::new(640.0, 480.0);
     let session = GameplaySession::default();
     let config = GameplayConfig::default();
-    let prepared = prepare_fixture(
+    let mut prepared = prepare_fixture(
         &song,
         &charts,
         std::array::from_fn(|p| &gameplay_charts[p].timing),
@@ -418,7 +418,7 @@ fn manual_player_compositor_matches_native_geometry() {
         &config,
         BackendType::VulkanWgpu,
     );
-    let compiled = prepared.primary.as_ref().expect("manual fixture compiled");
+    let compiled = prepared.primary.as_mut().expect("manual fixture compiled");
     assert!(!compiled.compiled.player_actors[0].initial_state.visible);
     assert_eq!(
         compiled.compiled.player_actors[0].initial_state.diffuse[3],
@@ -444,6 +444,9 @@ fn manual_player_compositor_matches_native_geometry() {
         "Player source: {:?}",
         compiled.compiled.draw_frames[0].ops
     );
+    // The native capture draws the actor tree explicitly at the sample
+    // times below. Keep the fixture foreground visible across that window.
+    compiled.compiled.foreground_beats = Some(0.0..=2.0);
     let sounds = song_lua_sound_paths(&prepared);
     let mut state: GameplayCoreState = deadsync_gameplay::init_gameplay_runtime(
         song,
@@ -3534,10 +3537,10 @@ fn player_rotation_precedes_note_field_wrapper_for_direct_and_captured_fields() 
             for camera in [direct, flat, actor, captured_camera] {
                 assert!(camera.is_finite(), "child zoomZ {field_zoom_z}");
                 for point in [
-                    glam::Vec4::W,
-                    glam::Vec4::new(32.0 * mini_zoom, 0.0, 0.0, 0.0),
-                    glam::Vec4::new(0.0, -32.0 * mini_zoom, 0.0, 0.0),
-                    glam::Vec4::new(0.0, 0.0, 32.0 * mini_zoom, 0.0),
+                    deadlib_math::Vec4::W,
+                    deadlib_math::Vec4::new(32.0 * mini_zoom, 0.0, 0.0, 0.0),
+                    deadlib_math::Vec4::new(0.0, -32.0 * mini_zoom, 0.0, 0.0),
+                    deadlib_math::Vec4::new(0.0, 0.0, 32.0 * mini_zoom, 0.0),
                 ] {
                     let error = (camera * point - expected * point).abs().max_element();
                     assert!(
@@ -3545,7 +3548,7 @@ fn player_rotation_precedes_note_field_wrapper_for_direct_and_captured_fields() 
                         "child zoomZ {field_zoom_z}, clip error {error}"
                     );
                 }
-                let y_basis = camera * glam::Vec4::new(0.0, -32.0 * mini_zoom, 0.0, 0.0);
+                let y_basis = camera * deadlib_math::Vec4::new(0.0, -32.0 * mini_zoom, 0.0, 0.0);
                 let expected_w = 32.0 * mini_zoom * player_zoom_z * rotation_x.to_radians().sin();
                 assert!(
                     (y_basis.w - expected_w).abs() < 0.000_2,
@@ -5188,7 +5191,7 @@ fn song_lua_projection_preserves_vertices_behind_camera_for_gpu_clipping() {
     let model = Matrix4::from_translation(Vector3::new(427.0, 240.0, 0.0))
         * song_lua_overlay_local_transform([50.0, 20.0, 397.350_98], 0.0, 0.0);
     let local_transform = song_lua_projected_local_transform(view_proj, model, SongLuaOverlayState::default());
-    let screen_projection = glam::camera::rh::proj::opengl::orthographic(
+    let screen_projection = deadlib_math::Mat4::orthographic_rh_gl(
         0.0,
         screen_width(),
         screen_height(),
@@ -6973,7 +6976,7 @@ fn assert_kenpo_motion(wrapped: bool) {
         let frame = deadlib_present::compose::build_screen_with_texture_context(
             &[
                 Actor::CameraPush {
-                    view_proj: glam::camera::rh::proj::opengl::orthographic(
+                    view_proj: deadlib_math::Mat4::orthographic_rh_gl(
                         -427.0, 427.0, -240.0, 240.0, -1000.0, 1000.0,
                     ),
                 },
@@ -11369,7 +11372,7 @@ fn screen_camera_projects_extensionless_sprite_at_runtime() {
         );
         assert_eq!(vertices.len(), 6);
         let projection =
-            glam::camera::rh::proj::opengl::orthographic(0.0, 854.0, 480.0, 0.0, -1.0, 1.0);
+            deadlib_math::Mat4::orthographic_rh_gl(0.0, 854.0, 480.0, 0.0, -1.0, 1.0);
         let mut bounds = [
             f32::INFINITY,
             f32::INFINITY,
@@ -11892,7 +11895,7 @@ fn song_lua_overlay_preserves_ancestor_scale_before_child_rotation() {
             let states = actor_conformance::compose_overlay_states(&overlays, &local, [640.0, 480.0], [0.0; 2]);
             // Construct the native Actor::BeginDraw matrix independently of the
             // flattened state: ancestor T*S, child R, then the leaf's local S.
-            let native = glam::camera::rh::proj::opengl::orthographic(0.0, 640.0, 480.0, 0.0, -1000.0, 1000.0)
+            let native = deadlib_math::Mat4::orthographic_rh_gl(0.0, 640.0, 480.0, 0.0, -1000.0, 1000.0)
                 * Matrix4::from_translation(Vector3::new(320.0, 240.0, 0.0))
                 * Matrix4::from_scale(Vector3::new(ancestor_x, 0.2, 1.0))
                 * Matrix4::from_rotation_z(30.0_f32.to_radians())
@@ -12784,7 +12787,7 @@ fn projected_sprite_keeps_native_zoom_and_uvs() {
     };
     assert_eq!(vertices.len(), 6);
     let projection =
-        glam::camera::rh::proj::opengl::orthographic(0.0, 854.0, 480.0, 0.0, -1.0, 1.0);
+        deadlib_math::Mat4::orthographic_rh_gl(0.0, 854.0, 480.0, 0.0, -1.0, 1.0);
     for (vertex, corner) in vertices.iter().zip([0, 3, 2, 0, 2, 1]) {
         let expected = &mirrored["draws"][0]["vertices"][corner];
         for axis in 0..2 {

@@ -219,7 +219,7 @@ mod tests {
     use deadlib_present::font::{Font, Glyph, GlyphMap};
     use deadlib_present::space::Metrics;
     use deadlib_render_core::DrawOp;
-    use glam::Vec4;
+    use deadlib_math::Vec4;
     use std::collections::HashMap;
     use std::sync::Arc;
 

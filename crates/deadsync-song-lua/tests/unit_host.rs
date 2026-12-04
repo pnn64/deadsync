@@ -1394,10 +1394,11 @@ fn spline_storage_matches_native_layout() {
     let frames = &track.frames;
     let position = frames[0].position.as_ref().expect("position spline");
     assert_eq!(position.coefficients.len(), 8);
-    for knot in &position.coefficients[..7] {
+    let mut coefficients = position.coefficients.iter();
+    for knot in coefficients.by_ref().take(7) {
         assert_eq!([knot[0][0], knot[1][0], knot[2][0]], [0.0; 3]);
     }
-    let last = position.coefficients[7];
+    let last = coefficients.next().expect("last spline point");
     assert_eq!([last[0][0], last[1][0], last[2][0]], [9.0, 0.0, 0.0]);
     let looped = frames[1].position.as_ref().unwrap();
     assert!(looped.looping);

@@ -6,7 +6,7 @@ use deadlib_render_core::{
     render_target_base_handle, resolve_render_target_textured_mesh_geometries,
     resolve_textured_meshes, texture_sampler_desc, texture_sampler_variants,
 };
-use glam::Mat4 as Matrix4;
+use deadlib_math::Mat4 as Matrix4;
 use deadlib_image::RgbaImage;
 use log::{debug, info, warn};
 use raw_window_handle::{
@@ -3808,7 +3808,7 @@ mod tests {
             .build()
             .expect("test event loop");
         let projection =
-            glam::camera::rh::proj::opengl::orthographic(-10.0, 10.0, -5.0, 5.0, -1.0, 1.0);
+            deadlib_math::Mat4::orthographic_rh_gl(-10.0, 10.0, -5.0, 5.0, -1.0, 1.0);
         for api in [Api::OpenGL, Api::Vulkan, Api::DirectX] {
             #[expect(
                 deprecated,

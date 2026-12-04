@@ -237,7 +237,7 @@ fn turned(mut actor: Actor, rot: f32) -> Actor {
             local_transform, ..
         } = &mut actor
     {
-        *local_transform = glam::Mat4::from_rotation_z(rot.to_radians());
+        *local_transform = deadlib_math::Mat4::from_rotation_z(rot.to_radians());
     }
     actor
 }

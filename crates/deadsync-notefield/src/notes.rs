@@ -1957,8 +1957,8 @@ mod tests {
                 assert_eq!(mesh.offset, [10.0, 20.0]);
                 assert_eq!(mesh.world_z, 9.0);
                 assert_eq!(
-                    mesh.local_transform * glam::Vec4::new(1.0, 2.0, 3.0, 1.0),
-                    glam::Vec4::new(5.0, -11.0, 19.0, 1.0),
+                    mesh.local_transform * deadlib_math::Vec4::new(1.0, 2.0, 3.0, 1.0),
+                    deadlib_math::Vec4::new(5.0, -11.0, 19.0, 1.0),
                     "native Model Y flip precedes actor translation and shared camera projection",
                 );
             }
@@ -2348,10 +2348,10 @@ mod tests {
                 // The depth projection must retain front/back separation.
                 let front = mesh
                     .local_transform
-                    .project_point3(glam::Vec3::new(0.0, 0.0, 1.0));
+                    .project_point3(deadlib_math::Vec3::new(0.0, 0.0, 1.0));
                 let back = mesh
                     .local_transform
-                    .project_point3(glam::Vec3::new(0.0, 0.0, -1.0));
+                    .project_point3(deadlib_math::Vec3::new(0.0, 0.0, -1.0));
                 assert!(front.z > back.z);
             }
             let next_start = draws.len();
