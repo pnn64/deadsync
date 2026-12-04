@@ -129,6 +129,27 @@ fn repeated_binary_strings_copy_complete_source_at_all_boundaries() {
 }
 
 #[test]
+fn large_repeats_share_the_same_identity_as_interned_bytes() {
+    let program = compile(b"return string.rep(...)").unwrap();
+    let mut vm = Vm::new();
+    for byte in [0, b'x', 255] {
+        let input = vm.intern(&[byte]);
+        for size in [4095, 4096, 4127, 4128] {
+            let result = vm
+                .execute_with_args(&program, &[input, Value::Number(size as f64)])
+                .unwrap()[0];
+            let mut independent = vec![byte; size];
+            assert_eq!(vm.intern(&independent), result);
+            for offset in [1, size - 2] {
+                independent[offset] = !byte;
+                assert_ne!(vm.intern(&independent), result);
+                independent[offset] = byte;
+            }
+        }
+    }
+}
+
+#[test]
 fn select_and_unpack_narrow_native_integer_arguments() {
     for index in [
         "4294967297",
