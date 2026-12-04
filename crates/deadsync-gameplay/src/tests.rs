@@ -16431,6 +16431,87 @@ mod tests {
     }
 
     #[test]
+    fn crossed_row_deadlines_match_native_rows_through_events_and_seeks() {
+        let mut first = Arc::new(eventful_cache_timing(0.013, 1.0));
+        let second = Arc::new(eventful_cache_timing(-0.027, 1.1));
+        let mut caches = GameplayTimeToBeatCaches::new(&first, &[&first, &second]);
+        let mut next = [-3, 0];
+        let mut reused = 0;
+        for frame in (-120_i32..2_500).chain(300..2_500) {
+            if frame == 300 {
+                next = [23, 31];
+            }
+            if frame == 1_000 {
+                Arc::make_mut(&mut first).set_global_offset_seconds_with_rate(0.021, 1.3);
+            }
+            if frame == 1_400 {
+                caches.reset(&first, &[&first, &second]);
+            }
+            let seconds = song_time_ns_to_seconds(i64::from(frame) * 4_166_667);
+            let stick = [0.0, -0.125, 0.1, -0.0][(frame + 120) as usize / 211 % 4];
+            for (player, timing) in [&first, &second].into_iter().enumerate() {
+                let expected = (!timing.get_song_position(seconds).is_in_delay)
+                    .then(|| {
+                        (timing.get_song_position(seconds - stick).beat * ROWS_PER_BEAT as f32)
+                            as i32
+                    })
+                    .filter(|&row| row >= next[player].max(0));
+                let previous = caches.crossed_rows[player]
+                    .as_ref()
+                    .and_then(|cache| cache.quiet);
+                let actual =
+                    caches.crossed_row_when_due(player, timing, seconds, stick, next[player]);
+                assert_eq!(
+                    actual, expected,
+                    "player={player}, time={seconds}, stick={stick}, next={}",
+                    next[player]
+                );
+                if let Some(row) = actual {
+                    while next[player] <= row {
+                        next[player] += [23, 31][player];
+                    }
+                } else if let Some(cache) = &caches.crossed_rows[player]
+                    && let (Some(previous), Some(current)) = (previous, cache.quiet)
+                    && current.from_music_seconds == previous.from_music_seconds
+                {
+                    reused += 1;
+                }
+            }
+        }
+        assert!(reused > 5_000, "only {reused} quiet frames");
+    }
+
+    #[test]
+    fn crossed_row_deadline_preserves_float_rounding_at_row_zero() {
+        let timing = Arc::new(eventful_cache_timing(0.013, 1.0));
+        let mut caches = GameplayTimeToBeatCaches::new(&timing, &[&timing; MAX_PLAYERS]);
+        for next in [-1, 0, 1, 17] {
+            let estimated_beat = (if next <= 0 { -1 } else { next }) as f32 / ROWS_PER_BEAT as f32;
+            let estimate = timing.get_time_for_beat_exact(estimated_beat);
+            let start = estimate - 0.001;
+            caches.reset(&timing, &[&timing; MAX_PLAYERS]);
+            assert_eq!(
+                caches.crossed_row_when_due(0, &timing, start, 0.0, next),
+                None
+            );
+
+            let mut seconds = estimate;
+            for _ in 0..16 {
+                seconds = seconds.next_down();
+            }
+            for _ in 0..33 {
+                let row = (timing.get_song_position(seconds).beat * ROWS_PER_BEAT as f32) as i32;
+                let expected = (row >= next.max(0)).then_some(row);
+                assert_eq!(
+                    caches.crossed_row_when_due(0, &timing, seconds, 0.0, next),
+                    expected
+                );
+                seconds = seconds.next_up();
+            }
+        }
+    }
+
+    #[test]
     fn crossed_rows_timing_uses_fresh_lookup_when_the_cursor_cannot_recover_bpm() {
         for (segments, times) in [
             (
