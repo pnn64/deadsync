@@ -3,7 +3,7 @@ use super::{
     tasks::{CallState, TableState},
     *,
 };
-use crate::parser::{ConstantOperand, NumberRecord, TableField};
+use crate::parser::{ConstantOperand, ListLiteral, NumberRecord, TableField};
 
 pub(super) fn constructor_hint(mut count: usize) -> u16 {
     let mut exponent = 0u16;
@@ -163,7 +163,7 @@ impl<'a> Compiler<'a> {
                 let records = fields.iter().filter(|field| field.is_record()).count();
                 let mut array = fields.len() - records;
                 if fields.last().is_some_and(|field| {
-                    !field.is_record() && {
+                    !field.is_record() && !field.is_packed_list() && {
                         let (key, value) = field.parts(self.ast);
                         key.is_none() && self.multiple(value)
                     }
@@ -593,6 +593,17 @@ impl<'a> Compiler<'a> {
                 self.emit_number_record(record, &mut state)?;
                 continue;
             }
+            if WIDE && let Some((line, literal)) = field.list_literal() {
+                let reg = self.alloc(1)?;
+                self.line = line;
+                match literal {
+                    ListLiteral::Number(number) => self.load(reg, Constant::Number(number))?,
+                    ListLiteral::String(text) => self.load_string(reg, &text)?,
+                }
+                self.result = reg;
+                self.finish_list_field(&mut state, false)?;
+                continue;
+            }
             let (key, value) = field.parts(self.ast);
             if let Some(key) = key {
                 if let Some(constant) = self.constant_operand(key)? {
@@ -697,6 +708,9 @@ impl<'a> Compiler<'a> {
         for group in fields[state.index..].chunks_exact(BATCH) {
             if self.function.code.len() > u32::MAX as usize - BATCH - 1
                 || !group.iter().all(|field| {
+                    if field.is_packed_list() {
+                        return true;
+                    }
                     if field.is_record() {
                         return false;
                     }
@@ -714,18 +728,26 @@ impl<'a> Compiler<'a> {
             let mut batch = template;
             let mut visible = 0;
             for (entry, field) in batch[..BATCH].iter_mut().zip(group) {
-                let (_, id) = field.parts(self.ast);
-                let (expr, span) = &self.ast.exprs[id];
-                self.line = span.discharge;
-                let slot = if let Some(n) = self.ast.literal_number(id) {
-                    self.constant(Constant::Number(n))?
+                let slot = if let Some((line, literal)) = field.list_literal() {
+                    self.line = line;
+                    match literal {
+                        ListLiteral::Number(number) => self.constant(Constant::Number(number))?,
+                        ListLiteral::String(text) => self.string_constant(&text)?,
+                    }
                 } else {
-                    match expr {
-                        Expr::Nil => self.constant(Constant::Nil)?,
-                        Expr::Boolean(b) => self.constant(Constant::Boolean(*b))?,
-                        Expr::Number(n) => self.constant(Constant::Number(*n))?,
-                        Expr::String(text) => self.string_constant(text)?,
-                        _ => unreachable!("constant list batch"),
+                    let (_, id) = field.parts(self.ast);
+                    let (expr, span) = &self.ast.exprs[id];
+                    self.line = span.discharge;
+                    if let Some(n) = self.ast.literal_number(id) {
+                        self.constant(Constant::Number(n))?
+                    } else {
+                        match expr {
+                            Expr::Nil => self.constant(Constant::Nil)?,
+                            Expr::Boolean(b) => self.constant(Constant::Boolean(*b))?,
+                            Expr::Number(n) => self.constant(Constant::Number(*n))?,
+                            Expr::String(text) => self.string_constant(text)?,
+                            _ => unreachable!("constant list batch"),
+                        }
                     }
                 };
                 entry.instruction.c = slot;

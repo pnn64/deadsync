@@ -724,7 +724,13 @@ impl Parser {
     }
 
     fn discharge_last_field(&mut self, mark: usize, line: u32) {
-        if let Some(value) = self.last_list_field(mark) {
+        let Some(field) = self.scratch.fields[mark..].last_mut() else {
+            return;
+        };
+        if field.is_packed_list() {
+            field.set_list_line(line);
+        } else if !field.is_record() {
+            let (_, value) = field.parts(&self.ast);
             self.ast.exprs[value].1.discharge = line;
         }
     }
@@ -754,7 +760,11 @@ impl Parser {
         let value_mark = WIDE.then(|| self.resources.value_mark());
         let compact_fields = WIDE && input.len() > COMPACT_CONSTRUCTOR_SOURCE;
         loop {
+            let field_count = self.scratch.fields.len() - mark;
             if self.kind() != Kind::RBrace {
+                if compact_fields && field_count >= WIDE_CONSTRUCTOR_FIELDS {
+                    self.discharge_packed_field(input, false)?;
+                }
                 self.raccount(input, |r, cx| r.prepare_field_for_source::<WIDE>(cx))?;
                 // Accounting has consumed the preceding list field. Keep the
                 // surrounding expression's values while reusing the fields' slots.
@@ -776,6 +786,9 @@ impl Parser {
                 let end_line = self.current().end_line;
                 self.discharge_last_field(mark, end_line);
                 self.bump(input)?;
+                if compact_fields && field_count >= WIDE_CONSTRUCTOR_FIELDS {
+                    self.discharge_packed_field(input, true)?;
+                }
                 break;
             }
             let key = if direct_key.is_some() {
@@ -803,12 +816,18 @@ impl Parser {
             } else {
                 None
             };
-            let compact_field = compact_fields
-                && self.scratch.fields.len() - mark + 1 >= WIDE_CONSTRUCTOR_FIELDS
+            let compact_field = compact_fields && field_count + 1 >= WIDE_CONSTRUCTOR_FIELDS;
+            let compact_record = compact_field
                 && key == Some(first)
                 && self.resources.can_compact_number_record(operands);
             let field =
-                if compact_field && let Some(field) = self.direct_number_record(input, first)? {
+                if compact_record && let Some(field) = self.direct_number_record(input, first)? {
+                    field
+                } else if compact_field
+                    && key.is_none()
+                    && self.resources.wide_pool_is_full()
+                    && let Some(field) = self.direct_list_literal(input)?
+                {
                     field
                 } else {
                     let value = self.rexpr(input, 0)?;
@@ -817,7 +836,7 @@ impl Parser {
                     } else {
                         self.raccount(input, |r, cx| r.field(key, value, cx))?;
                     }
-                    if compact_field
+                    if compact_record
                         && value == first + 1
                         && let Some(field) = self.compact_number_record(first)?
                     {
@@ -834,6 +853,9 @@ impl Parser {
                 let end_line = self.current().end_line;
                 self.discharge_last_field(mark, end_line);
                 self.rexpect(input, Kind::RBrace)?;
+                if compact_field {
+                    self.discharge_packed_field(input, true)?;
+                }
                 break;
             }
         }
@@ -854,6 +876,60 @@ impl Parser {
             self.resources.keep_constructor(mark, id)?;
         }
         Ok(id)
+    }
+
+    #[inline]
+    fn discharge_packed_field(&mut self, input: &[u8], last: bool) -> Result<(), Error> {
+        if let Some((_, literal)) = self
+            .scratch
+            .fields
+            .last()
+            .and_then(|field| field.list_literal())
+        {
+            self.raccount(input, |resources, cx| {
+                resources.discharge_packed_field(literal, last, cx)
+            })?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn direct_list_literal(&mut self, input: &[u8]) -> Result<Option<TableField>, Error> {
+        // A trailing separator can move the discharge line to the closing brace.
+        if input.len() >= (TableField::LIST_LINE - 4) as usize {
+            return Ok(None);
+        }
+        let current = self.current();
+        let field = match current.kind {
+            Kind::Number => TableField::pack_list_number(current.number, current.end_line),
+            Kind::String => TableField::pack_list_string(&current.text, current.end_line),
+            _ => None,
+        };
+        let Some(field) = field else {
+            return Ok(None);
+        };
+        if self.lookahead.is_some() || !self.at_literal_field_end(input) {
+            return Ok(None);
+        }
+        self.renter()?;
+        self.bump(input)?;
+        self.depth -= 1;
+        self.resources.packed_field();
+        if self.function_line == 0 {
+            self.ast.entry_code_adjustment += 1;
+        }
+        Ok(Some(field))
+    }
+
+    #[inline]
+    fn at_literal_field_end(&self, input: &[u8]) -> bool {
+        matches!(
+            input[self.scanner.position()..]
+                .iter()
+                .copied()
+                .find(|byte| !matches!(byte, b' ' | b'\t')),
+            Some(b',' | b';' | b'}')
+        )
     }
 
     #[inline]
@@ -879,15 +955,7 @@ impl Parser {
         else {
             return Ok(None);
         };
-        if name.discharge != current.end_line
-            || !matches!(
-                input[self.scanner.position()..]
-                    .iter()
-                    .copied()
-                    .find(|byte| !matches!(byte, b' ' | b'\t')),
-                Some(b',' | b';' | b'}')
-            )
-        {
+        if name.discharge != current.end_line || !self.at_literal_field_end(input) {
             return Ok(None);
         }
         let number = current.number;
