@@ -137,7 +137,7 @@ impl Compiler<'_> {
                 return None;
             };
             let arguments = self.ast.ids(*arguments);
-            key.name(method.bytes(self.source))?;
+            key.name(self.ast.names[*method].bytes(self.source))?;
             key.push(&[u8::try_from(arguments.len()).ok()?])?;
             for &argument in arguments {
                 key.push(&[args.number(self.ast.literal_number(argument)?)?])?;

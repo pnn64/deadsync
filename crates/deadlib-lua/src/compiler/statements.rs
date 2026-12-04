@@ -76,10 +76,11 @@ impl<'a> Compiler<'a> {
                 self.tasks
                     .try_push(Task::IfNext(id, 0, saved, boolean::List::default()))?
             }
-            Stmt::For { start, .. } => {
+            Stmt::For { values, .. } => {
                 let base = self.alloc(4)?;
                 self.tasks.try_push(Task::ForLimit(id, saved, base))?;
-                self.tasks.try_push(Task::Expr(*start, base))?;
+                self.tasks
+                    .try_push(Task::Expr(self.ast.ids(*values)[0], base))?;
             }
             Stmt::Break => {
                 let Some((next, _)) = self.function.loops.last() else {

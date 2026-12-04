@@ -343,18 +343,19 @@ impl<'a> Compiler<'a> {
                     self.list_patch(exits, self.function.code.len());
                 }
                 Task::ForLimit(id, saved, base) => {
-                    let Stmt::For { limit, .. } = self.ast.stmts[id].0 else {
+                    let Stmt::For { values, .. } = self.ast.stmts[id].0 else {
                         unreachable!()
                     };
                     self.tasks.try_push(Task::ForStep(id, saved, base))?;
-                    self.tasks.try_push(Task::Expr(limit, base + 1))?;
+                    self.tasks
+                        .try_push(Task::Expr(self.ast.ids(values)[1], base + 1))?;
                 }
                 Task::ForStep(id, saved, base) => {
-                    let Stmt::For { step, .. } = self.ast.stmts[id].0 else {
+                    let Stmt::For { values, .. } = self.ast.stmts[id].0 else {
                         unreachable!()
                     };
                     self.tasks.try_push(Task::ForInit(id, saved, base))?;
-                    if let Some(step) = step {
+                    if let Some(&step) = self.ast.ids(values).get(2) {
                         self.tasks.try_push(Task::Expr(step, base + 2))?;
                     } else {
                         self.load(base + 2, Constant::Number(1.0))?;
@@ -381,7 +382,7 @@ impl<'a> Compiler<'a> {
                     let prep = self.emit(Op::ForPrep, base, 0, 0)?;
                     let head = self.function.code.len() as u32;
                     let locals = self.function.locals.len();
-                    self.bind(name.bytes(self.source), base + 3)?;
+                    self.bind(self.ast.names[*name].bytes(self.source), base + 3)?;
                     self.function
                         .loops
                         .try_push((saved, boolean::List::default()))?;
