@@ -431,6 +431,32 @@ fn replacements_preserve_values_callbacks_and_error_unwinding() {
 }
 
 #[test]
+fn plain_replacements_handle_binary_text_and_expansion() {
+    let program = compile(
+        br#"
+        local function check(text, pattern, replacement, expected, hits)
+            local result, count = string.gsub(text, pattern, replacement)
+            assert(result == expected and count == hits)
+        end
+        check('aa\000aaaaaba', 'aa', '\000\255', '\000\255\000\000\255\000\255aba', 3)
+        check('abc', 'zz', 'x', 'abc', 0)
+        for _, pattern in ipairs{'?', '*', '+', '-'} do
+            check('x'..pattern..'x'..pattern..pattern, pattern, '!!', 'x!!x!!!!', 3)
+        end
+        for _, length in ipairs{511, 512, 513} do
+            check(string.rep('a', length)..'z', 'a', 'xy', string.rep('xy', length)..'z', length)
+        end
+        return true
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        Vm::new().execute(&program).unwrap(),
+        &[Value::Boolean(true)]
+    );
+}
+
+#[test]
 fn replacement_literals_preserve_escapes_at_output_buffer_boundaries() {
     let program = compile(
         br#"
