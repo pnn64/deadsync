@@ -6,13 +6,6 @@ use super::{
 };
 use crate::Error;
 
-fn short_identifier_end(bytes: &[u8]) -> usize {
-    let (head, tail) = bytes.split_at(bytes.len().min(8));
-    head.iter()
-        .position(|&byte| word_boundary(byte))
-        .unwrap_or_else(|| head.len() + ascii_identifier_end(tail))
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct DirectToken {
     pub kind: Kind,
@@ -126,16 +119,18 @@ impl DirectScanner {
         let mut payload = 0;
         let kind = match TOKEN_START[usize::from(c)] {
             Kind::Name => {
-                end += short_identifier_end(&input[end..]);
-                if input.get(end).is_some_and(|&b| b >= 128) {
-                    return Ok(false);
+                let mut kind = Kind::Name;
+                if let Some(&next) = input.get(end) {
+                    if !word_boundary(next) {
+                        end += 1 + ascii_identifier_end(&input[end + 1..]);
+                        kind = keyword(&input[start..end]);
+                    }
+                    if input.get(end).is_some_and(|&byte| byte >= 128) {
+                        return Ok(false);
+                    }
                 }
                 payload = span(start as u32, end as u32);
-                if end == start + 1 {
-                    Kind::Name
-                } else {
-                    keyword(&input[start..end])
-                }
+                kind
             }
             Kind::Number => {
                 let Some((value, finish)) = decimal_token(input, start, c) else {

@@ -54,6 +54,44 @@ pub(crate) struct PackedDebug {
 }
 
 impl PackedDebug {
+    // Reuse the retired instruction scratch for a bounded set of source lines.
+    // A sparse line range keeps the ordinary sort without touching the scratch.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sort_dense_lines(lines: &mut Vec<u32>, scratch: &mut [MaybeUninit<u32>]) -> bool {
+        if lines.len() < 1024 {
+            return false;
+        }
+        let (min, max) = lines.iter().fold((u32::MAX, 0), |(min, max), &line| {
+            (min.min(line), max.max(line))
+        });
+        let words = ((max - min) / 32) as usize + 1;
+        if words > lines.len() / 4 || words > scratch.len() {
+            return false;
+        }
+        let bits = &mut scratch[..words];
+        bits.fill(MaybeUninit::new(0));
+        // SAFETY: every word was initialized above, and the original view is
+        // exclusively borrowed until this typed view is retired.
+        let bits = unsafe { slice::from_raw_parts_mut(bits.as_mut_ptr().cast::<u32>(), words) };
+        for &line in lines.iter() {
+            let offset = line - min;
+            bits[(offset / 32) as usize] |= 1 << (offset % 32);
+        }
+        let mut count = 0;
+        for (index, &word) in bits.iter().enumerate() {
+            let first = min + index as u32 * 32;
+            let mut word = word;
+            while word != 0 {
+                lines[count] = first + word.trailing_zeros();
+                count += 1;
+                word &= word - 1;
+            }
+        }
+        lines.truncate(count);
+        true
+    }
+
     pub(crate) fn try_replace(
         &mut self,
         upvalues: &mut Vec<DebugName>,
