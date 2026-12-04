@@ -752,6 +752,7 @@ impl Parser {
         let line = self.rexpect(input, Kind::LBrace)?.line;
         let mark = self.scratch.fields.len();
         let value_mark = WIDE.then(|| self.resources.value_mark());
+        let compact_fields = WIDE && input.len() > COMPACT_CONSTRUCTOR_SOURCE;
         loop {
             if self.kind() != Kind::RBrace {
                 self.raccount(input, |r, cx| r.prepare_field_for_source::<WIDE>(cx))?;
@@ -761,6 +762,8 @@ impl Parser {
                     self.resources.reuse_fields(mark, self.ast.exprs.len())?;
                 }
             }
+            let first = self.ast.exprs.len();
+            let operands = self.resources.saved_operands();
             let direct_key = if WIDE && self.kind() == Kind::Name && self.lookahead.is_none() {
                 self.rwide_record_name(input)?
             } else {
@@ -806,7 +809,16 @@ impl Parser {
             } else {
                 self.raccount(input, |r, cx| r.field(key, value, cx))?;
             }
-            let field = TableField::try_new(key, value, &mut self.ast)?;
+            let field = if compact_fields
+                && self.scratch.fields.len() - mark + 1 >= WIDE_CONSTRUCTOR_FIELDS
+                && key == Some(first)
+                && value == first + 1
+                && let Some(field) = self.compact_number_record(first, operands)?
+            {
+                field
+            } else {
+                TableField::try_new(key, value, &mut self.ast)?
+            };
             self.scratch.fields.try_push(field)?;
             if matches!(self.kind(), Kind::Comma | Kind::Semi) {
                 let separator = self.bump(input)?;
@@ -835,6 +847,38 @@ impl Parser {
             self.resources.keep_constructor(mark, id)?;
         }
         Ok(id)
+    }
+
+    #[inline]
+    fn compact_number_record(
+        &mut self,
+        first: ExprId,
+        operands: usize,
+    ) -> Result<Option<TableField>, Error> {
+        let [
+            (
+                Expr::String(Lexeme::Source {
+                    start,
+                    end,
+                    string_id: 0,
+                }),
+                name,
+            ),
+            (Expr::Number(number), value),
+        ] = &self.ast.exprs[first..]
+        else {
+            return Ok(None);
+        };
+        if name.discharge != value.discharge {
+            return Ok(None);
+        }
+        let record = NumberRecord::new([*start, *end], name.discharge, *number);
+        if !self.resources.discard_number_record(first, operands) {
+            return Ok(None);
+        }
+        let field = TableField::try_number(record, &mut self.ast)?;
+        self.ast.exprs.truncate(first);
+        Ok(Some(field))
     }
 
     #[inline]

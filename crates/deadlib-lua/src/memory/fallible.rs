@@ -38,7 +38,7 @@ fn grow<T>(values: &mut Vec<T>, additional: usize) -> Result<(), Error> {
     reserve_exact(values, capacity)
 }
 
-fn reserve_exact<T>(values: &mut Vec<T>, capacity: usize) -> Result<(), Error> {
+pub(crate) fn reserve_exact<T>(values: &mut Vec<T>, capacity: usize) -> Result<(), Error> {
     if capacity <= values.capacity() {
         return Ok(());
     }

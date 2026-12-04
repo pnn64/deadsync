@@ -398,7 +398,14 @@ impl Parser {
     }
     /// Reserve node storage before parsing a complete source.
     fn presize(&mut self, source: usize, recycle_values: bool) -> Result<(), Error> {
-        let expressions = source / 8 + 8;
+        // Wide literal records leave fewer expressions in the arena. Keep
+        // enough spare storage for the emitter to use for its final columns.
+        let stride = if recycle_values && source > COMPACT_CONSTRUCTOR_SOURCE {
+            14
+        } else {
+            8
+        };
+        let expressions = source / stride + 8;
         fallible::reserve(&mut self.ast.exprs, expressions)?;
         // The complete parser reuses accounting slots between root statements
         // and wide table fields. Short inputs keep the original size estimate.
@@ -444,8 +451,10 @@ impl Parser {
     /// The last field of an open constructor if it has an implicit index.
     fn last_list_field(&self, mark: usize) -> Option<ExprId> {
         let field = self.scratch.fields[mark..].last()?;
-        let (key, value) = field.parts(&self.ast);
-        key.is_none().then_some(value)
+        if field.is_record() {
+            return None;
+        }
+        Some(field.parts(&self.ast).1)
     }
     /// Declare published local names in order.
     fn declare_names(&mut self, input: &[u8], names: Span) -> Result<(), Error> {

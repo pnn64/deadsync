@@ -556,6 +556,17 @@ impl Resources {
         self.constants.len()
     }
 
+    pub(super) fn discard_number_record(&mut self, first: ExprId, operands: usize) -> bool {
+        if operands != self.constants.len() || self.function.pool.entries.len() <= 255 {
+            return false;
+        }
+        // The key has no pool slot and wide_field consumed both operands.
+        let slot = self.values.slot(first);
+        debug_assert_eq!(slot + 2, self.values.entries.len());
+        self.values.entries.truncate(slot);
+        true
+    }
+
     pub(super) fn finish(&mut self, ast: &mut Ast) {
         // An operand normally has a direct index. Only oversized operand
         // lists and conflicting entries require the ordered lookup path.

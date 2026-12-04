@@ -100,6 +100,9 @@ fn visit_constructor(
     match ast.exprs[id].0 {
         Expr::Table(fields, _) => {
             for field in ast.fields(fields) {
+                if field.number_record(ast).is_some() {
+                    continue;
+                }
                 let (key, value) = field.parts(ast);
                 if key
                     .is_some_and(|id| !matches!(ast.exprs[id].0, Expr::String(_) | Expr::Number(_)))
