@@ -52,7 +52,11 @@ pub(crate) fn compile_direct(
         Err(error) if error.kind() == ErrorKind::Memory => return Err(error),
         Err(_) => return Ok(None),
     }
-    let large_numeric_table = source.len() > MAX_GENERAL_SOURCE;
+    // A long first name adds one token, regardless of its byte length.
+    // Bound the general direct grammar by the unread source after that name.
+    let remaining = source.len().saturating_sub(scanner.position());
+    let large_numeric_table = source.len() > MAX_GENERAL_SOURCE
+        && (token.kind != Kind::Name || remaining > MAX_GENERAL_SOURCE);
     if large_numeric_table
         && (token.kind != Kind::Name
             || !source[scanner.position()..]
@@ -1240,6 +1244,21 @@ mod tests {
             };
             assert_eq!(dump(&direct), dump(&general), "{source:?}");
         }
+    }
+
+    #[test]
+    fn direct_assignment_of_a_long_global_matches_native_bytecode() {
+        let mut source = vec![b'a'; 16 * 1024];
+        source.extend_from_slice(b" = 5");
+        let name = b"=long-name";
+        let direct = compile_direct(&source, name, &mut Spare::default())
+            .unwrap()
+            .unwrap();
+        let general = crate::compile_named(&source, name).unwrap();
+        let dump = |program: &Program| {
+            crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
+        };
+        assert!(dump(&direct) == dump(&general));
     }
 
     #[test]
