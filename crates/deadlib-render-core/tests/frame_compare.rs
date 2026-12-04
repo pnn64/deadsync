@@ -4,7 +4,7 @@ use deadlib_render_core::{
     TexturedMeshVertices,
     frame_compare::{FrameMismatch, compare_render_frames, compare_render_frames_semantic},
 };
-use glam::Mat4;
+use deadlib_math::Mat4;
 use std::sync::Arc;
 
 fn render_fixture() -> RenderFrame {

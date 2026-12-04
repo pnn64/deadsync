@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock};
 use deadlib_present::actors::{Actor, MeshTexture, SizeSpec};
 use deadlib_present::render::{BlendMode, CullMode, TexturedMeshVertex};
 use deadsync_theme::views::StageLifeTimeline;
-use glam::{Mat4, Vec3};
+use deadlib_math::{Mat4, Vec3};
 
 use crate::presentation::{Layout, sprite};
 use crate::resources::MENU_NORMAL_FONT;

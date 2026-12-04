@@ -14,7 +14,7 @@ deadsync-gameplay = { path = "../deadsync-gameplay" }
 deadsync-input = { path = "../deadsync-input" }
 deadsync-rules = { path = "../deadsync-rules" }
 deadsync-theme = { path = "../deadsync-theme" }
-glam = "0.34.3"
+deadlib-math = { path = "../deadlib-math" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

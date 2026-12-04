@@ -46,6 +46,7 @@ members = [
     "crates/deadsync-input-fsr",
     "crates/deadsync-reflex",
     "crates/deadlib-input-native",
+    "crates/deadlib-math",
     "crates/deadsync-assets",
     "crates/deadsync-lights",
     "crates/deadlib-net",

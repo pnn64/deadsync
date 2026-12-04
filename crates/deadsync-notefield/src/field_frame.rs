@@ -45,7 +45,7 @@ use deadsync_noteskin::{NUM_QUANTIZATIONS, NoteskinRuntime, NoteskinSlot};
 use deadsync_rules::note::{HoldResult, Note};
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::timing::TimingData;
-use glam::Mat4 as Matrix4;
+use deadlib_math::Mat4 as Matrix4;
 use std::ops::Range;
 
 /// Borrowed runtime state needed by the canonical field presentation pass.
@@ -148,7 +148,7 @@ impl NotefieldFieldScratch {
 pub struct NotefieldFieldResult {
     pub captured_actors: Option<CapturedActorSource>,
     pub draw_range: Option<Range<usize>>,
-    pub camera: Option<glam::Mat4>,
+    pub camera: Option<deadlib_math::Mat4>,
     pub camera_generation: u64,
 }
 
@@ -2132,7 +2132,7 @@ fn resolve_field_camera<S>(
     cache: &mut NotefieldCameraCache,
     request: &NotefieldComposeRequest<'_, S>,
     prepared: &PreparedNotefield<'_, S>,
-) -> Option<glam::Mat4> {
+) -> Option<deadlib_math::Mat4> {
     let field = prepared.field;
     let center_y = f32::midpoint(field.receptor_y_normal, field.receptor_y_reverse);
     let perspective = request.visual.perspective;
@@ -2658,7 +2658,7 @@ mod camera_wrap_tests {
     };
     use deadlib_render_core::{BlendMode, TexturedMeshVertex};
     use deadsync_rules::scroll::ScrollSpeedSetting;
-    use glam::Mat4;
+    use deadlib_math::Mat4;
     use std::sync::Arc;
 
     #[test]
@@ -2668,7 +2668,7 @@ mod camera_wrap_tests {
                 view_proj: Mat4::IDENTITY,
             },
             Actor::CameraPush {
-                view_proj: Mat4::from_scale(glam::Vec3::splat(2.0)),
+                view_proj: Mat4::from_scale(deadlib_math::Vec3::splat(2.0)),
             },
         ];
         finish_field_camera(&mut populated, 0, 1, true);

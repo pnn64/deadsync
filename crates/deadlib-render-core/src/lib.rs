@@ -16,7 +16,7 @@ pub use frame::{
 pub use texture_backend::TextureBackend;
 pub use yuv::{Yuv420Image, Yuv420Upload, YuvConversion};
 
-use glam::Mat4 as Matrix4;
+use deadlib_math::Mat4 as Matrix4;
 use std::ffi::CStr;
 use std::ops::Deref;
 use std::{collections::HashMap, sync::Arc};
@@ -372,28 +372,28 @@ pub fn sphere_texture_uv(pos: [f32; 3], normal: [f32; 3], rows: [[f32; 4]; 3]) -
 }
 
 fn sphere_texture_mapper(rows: [[f32; 4]; 3]) -> impl Fn([f32; 3], [f32; 3]) -> [f32; 2] {
-    let matrix = glam::Mat3::from_cols(
-        glam::Vec3::new(rows[0][0], rows[1][0], rows[2][0]),
-        glam::Vec3::new(rows[0][1], rows[1][1], rows[2][1]),
-        glam::Vec3::new(rows[0][2], rows[1][2], rows[2][2]),
+    let matrix = deadlib_math::Mat3::from_cols(
+        deadlib_math::Vec3::new(rows[0][0], rows[1][0], rows[2][0]),
+        deadlib_math::Vec3::new(rows[0][1], rows[1][1], rows[2][1]),
+        deadlib_math::Vec3::new(rows[0][2], rows[1][2], rows[2][2]),
     );
-    let cofactor = glam::Mat3::from_cols(
+    let cofactor = deadlib_math::Mat3::from_cols(
         matrix.y_axis.cross(matrix.z_axis),
         matrix.z_axis.cross(matrix.x_axis),
         matrix.x_axis.cross(matrix.y_axis),
     );
     let sign = matrix.determinant().signum();
     move |pos, normal| {
-        let n = (cofactor * glam::Vec3::from(normal) * sign).normalize_or_zero();
-        let p = glam::Vec4::new(pos[0], pos[1], pos[2], 1.0);
-        let eye = glam::Vec3::new(
-            glam::Vec4::from(rows[0]).dot(p),
-            glam::Vec4::from(rows[1]).dot(p),
-            glam::Vec4::from(rows[2]).dot(p),
+        let n = (cofactor * deadlib_math::Vec3::from(normal) * sign).normalize_or_zero();
+        let p = deadlib_math::Vec4::new(pos[0], pos[1], pos[2], 1.0);
+        let eye = deadlib_math::Vec3::new(
+            deadlib_math::Vec4::from(rows[0]).dot(p),
+            deadlib_math::Vec4::from(rows[1]).dot(p),
+            deadlib_math::Vec4::from(rows[2]).dot(p),
         )
         .normalize_or_zero();
         let reflection = eye - 2.0 * n * eye.dot(n);
-        let denominator = (2.0 * (reflection + glam::Vec3::Z).length()).max(1e-20);
+        let denominator = (2.0 * (reflection + deadlib_math::Vec3::Z).length()).max(1e-20);
         [
             reflection.x / denominator + 0.5,
             reflection.y / denominator + 0.5,

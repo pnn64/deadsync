@@ -3,8 +3,8 @@
 //! Applications install their logical bounds and surface dimensions independently.
 //! Until configured, the current bounds span -1 to 1 and the pixel size is zero.
 
-use glam::Mat4 as Matrix4;
-use glam::Vec3;
+use deadlib_math::Mat4 as Matrix4;
+use deadlib_math::Vec3;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -37,7 +37,7 @@ impl Metrics {
     /// Bounds must be finite, with positive width and height.
     #[must_use]
     pub fn projection(self) -> Matrix4 {
-        glam::camera::rh::proj::opengl::orthographic(
+        deadlib_math::Mat4::orthographic_rh_gl(
             self.left,
             self.right,
             self.bottom,
@@ -107,7 +107,7 @@ pub fn menu_perspective(
     let at = Vec3::new(eye.x, eye.y, 0.0);
     Some((
         projection,
-        glam::camera::rh::view::look_at_mat4(eye, at, Vec3::Y),
+        deadlib_math::Mat4::look_at_rh(eye, at, Vec3::Y),
     ))
 }
 

@@ -1,7 +1,7 @@
 use deadlib_present::space::Metrics;
 use deadsync_gameplay::GameplayInputPlayStyle;
 use deadsync_profile::PlayerSide;
-use glam::Mat4;
+use deadlib_math::Mat4;
 
 pub const STEP_STATS_SONG_BANNER_ZOOM: f32 = 0.4;
 pub const STEP_STATS_BANNER_W: f32 = 418.0;

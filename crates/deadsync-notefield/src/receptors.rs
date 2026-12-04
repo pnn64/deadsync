@@ -1022,8 +1022,8 @@ mod tests {
                 let FlatDraw::Sprite(sprite) = draw else {
                     panic!("receptor sprite");
                 };
-                let tip = glam::Mat2::from_angle(sprite.rot_z_deg.to_radians()) * glam::Vec2::NEG_Y;
-                assert!((tip - glam::Vec2::from(expected)).length() < 1e-6);
+                let tip = deadlib_math::Mat2::from_angle(sprite.rot_z_deg.to_radians()) * deadlib_math::Vec2::NEG_Y;
+                assert!((tip - deadlib_math::Vec2::from(expected)).length() < 1e-6);
             }
         }
     }
@@ -1189,8 +1189,8 @@ mod tests {
             assert_eq!(receptor.center, [10.0, 20.0]);
             assert_eq!(receptor.size, [64.0 * zoom.abs(); 2]);
             assert_eq!((receptor.flip_x, receptor.flip_y), (zoom < 0.0, zoom < 0.0));
-            let basis = held.local_transform.transform_vector3(glam::Vec3::new(1.0, 2.0, 3.0));
-            let expected = glam::Vec3::new(zoom, -2.0 * zoom, 3.0 * zoom);
+            let basis = held.local_transform.transform_vector3(deadlib_math::Vec3::new(1.0, 2.0, 3.0));
+            let expected = deadlib_math::Vec3::new(zoom, -2.0 * zoom, 3.0 * zoom);
             assert!((basis - expected).abs().max_element() < 0.000001);
         }
     }

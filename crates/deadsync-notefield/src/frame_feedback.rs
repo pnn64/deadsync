@@ -1466,7 +1466,7 @@ mod tests {
                 tap_explosion: Some(noteskin),
             },
             song_lua: NotefieldSongLuaView {
-                wrapper: glam::Mat4::IDENTITY,
+                wrapper: deadlib_math::Mat4::IDENTITY,
                 wrapper_visible: true,
                 player_position: None,
                 note_hides: Some(note_hides),
@@ -1645,7 +1645,7 @@ mod tests {
             judgment::{Judgment, TimingWindow},
             note::HoldResult,
         };
-        use glam::{Mat4, Vec3, Vec4};
+        use deadlib_math::{Mat4, Vec3, Vec4};
 
         struct Textures;
         impl deadlib_present::texture::TextureContext for Textures {
@@ -1802,7 +1802,7 @@ mod tests {
                         ];
                         for axis in 0..2 {
                             assert!(
-                                (clip[axis] / clip.w - expected[axis]).abs() < 0.000002,
+                            (clip.to_array()[axis] / clip.w - expected[axis]).abs() < 0.000002,
                                 "captured={captured}, corner={local:?}: {clip:?} != {expected:?}"
                             );
                         }
@@ -2884,7 +2884,7 @@ mod tests {
                     let y = (0.5 - v) * sprite.size[1];
                     let [sin, cos] = sprite.rot_sin_cos;
                     let clip = camera
-                        * glam::Vec4::new(
+                        * deadlib_math::Vec4::new(
                             sprite.center[0] + x * cos - y * sin,
                             sprite.center[1] + x * sin + y * cos,
                             sprite.center[2],
@@ -2893,7 +2893,7 @@ mod tests {
                     for axis in 0..4 {
                         let expected = vertex["clip"][axis].as_f64().expect("native clip") as f32;
                         assert!(
-                            (clip[axis] - expected).abs() < 0.000002,
+                            (clip.to_array()[axis] - expected).abs() < 0.000002,
                             "{name}: {clip:?} != {}",
                             vertex["clip"]
                         );

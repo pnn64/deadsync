@@ -94,7 +94,7 @@ pub struct NotefieldHudParts {
 
 pub struct BuiltNotefield {
     pub layout_center_x: f32,
-    pub field_camera: Option<glam::Mat4>,
+    pub field_camera: Option<deadlib_math::Mat4>,
     pub field_camera_generation: u64,
     pub field_actors: Option<CapturedActorSource>,
     pub field_draw_range: Option<Range<usize>>,

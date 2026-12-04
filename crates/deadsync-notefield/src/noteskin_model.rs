@@ -9,7 +9,7 @@ use deadsync_noteskin::{
     ModelDrawState, ModelMesh, ModelTweenCursor, NoteskinRuntime, NoteskinSlot,
     model_vertex_for_sprite,
 };
-use glam::{Mat4 as Matrix4, Vec3 as Vector3, Vec4};
+use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3, Vec4};
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;

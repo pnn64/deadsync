@@ -37,7 +37,7 @@ deadsync-simfile = { path = "../deadsync-simfile" }
 deadsync-theme = { path = "../deadsync-theme" }
 bitflags = "2.13.2"
 chrono = "0.4.45"
-glam = "0.34.3"
+deadlib-math = { path = "../deadlib-math" }
 deadlib-image = { path = "../deadlib-image" }
 log = "0.4.35"
 memchr = "2.8.3"

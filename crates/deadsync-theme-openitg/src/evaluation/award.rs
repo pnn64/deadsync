@@ -4,7 +4,7 @@ use deadlib_present::actors::{Actor, TextContent};
 use deadlib_present::render::{MeshSampler, SamplerFilter, SamplerWrap, TexturedMeshVertex};
 use deadsync_rules::timing::WindowCounts;
 use deadsync_theme::views::EvaluationPlayerOverview;
-use glam::{Mat4, Vec3};
+use deadlib_math::{Mat4, Vec3};
 
 use super::grade::{Scene, read_indexed_mesh};
 use crate::presentation::Layout;

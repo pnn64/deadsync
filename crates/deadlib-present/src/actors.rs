@@ -2,7 +2,7 @@ use crate::anim;
 use deadlib_render_core::{
     BlendMode, CullMode, MeshVertex, TMeshCacheKey, TextureHandle, TexturedMeshVertex,
 };
-use glam::Mat4 as Matrix4;
+use deadlib_math::Mat4 as Matrix4;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::cell::{Cell, Ref, RefCell};
 use std::sync::Arc;

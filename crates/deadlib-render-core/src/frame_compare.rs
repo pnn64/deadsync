@@ -4,7 +4,7 @@ use crate::{
     DrawOp, RenderFrame, RenderTargetFrame, SpriteInstanceRaw, SpriteRun, TexturedMeshVertices,
 };
 use bytemuck::Pod;
-use glam::Mat4;
+use deadlib_math::Mat4;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

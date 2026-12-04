@@ -300,7 +300,7 @@ end,
                 output
                     .draw_frames
                     .iter()
-                    .flat_map(|frame| &frame.ops)
+                    .flat_map(|frame| frame.ops.iter())
                     .filter(|op| matches!(op, SongLuaDrawOp::Draw { .. }))
                     .count(),
                 1

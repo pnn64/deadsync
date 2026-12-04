@@ -13,7 +13,7 @@ use deadlib_present::dsl::TextBuilder;
 use deadlib_present::render::{BlendMode, CullMode, TexturedMeshVertex};
 use deadlib_present::space::{screen_height, screen_width};
 use deadsync_theme::views::{EvaluationOverview, EvaluationPlayerOverview, Grade};
-use glam::{Mat4, Vec3};
+use deadlib_math::{Mat4, Vec3};
 
 use crate::presentation::{
     HEIGHT, Layout, TextMetrics, WIDTH, italic, push_red_backdrop, push_red_streaks, sprite,

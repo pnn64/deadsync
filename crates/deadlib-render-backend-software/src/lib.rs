@@ -1,12 +1,13 @@
+use deadlib_image::RgbaImage;
+use deadlib_math::{Mat4 as Matrix4, Vec4 as Vector4};
 use deadlib_render_core::{
     BlendMode, DrawOp, DrawStats, MeshSampler, RenderFrame, RenderTargetFrame,
     SOFTWARE_MESH_STORAGE_SLOT, SOFTWARE_OBJECTS_STORAGE_SLOT, SOFTWARE_TMESH_STORAGE_SLOT,
-    SamplerDesc, SamplerFilter, SamplerWrap, TextureHandle, TexturedMeshGeometry,
-    TexturedMeshInstanceRaw, Yuv420Upload, draw_storage_stats, is_render_target_texture,
-    render_target_base_handle, render_target_uses_nearest, texture_sampler_desc,
+    SamplerDesc, SamplerFilter, SamplerWrap, SpriteInstanceRaw, SpriteRun, TextureHandle,
+    TexturedMeshGeometry, TexturedMeshInstanceRaw, Yuv420Upload, draw_storage_stats,
+    is_render_target_texture, render_target_base_handle, render_target_uses_nearest,
+    texture_sampler_desc,
 };
-use glam::{Mat4 as Matrix4, Vec4 as Vector4};
-use deadlib_image::RgbaImage;
 use log::info;
 use rayon::prelude::*;
 use std::{error::Error, num::NonZeroU32, sync::Arc, time::Instant};
@@ -1152,38 +1153,18 @@ fn prepare_objects(
                     .get(run.camera as usize)
                     .copied()
                     .unwrap_or(default_proj);
-                let end = run.instance_start.saturating_add(run.instance_count);
-                for sprite_index in run.instance_start..end {
-                    let Some(sprite) = frame.sprite_instances.get(sprite_index as usize) else {
-                        continue;
-                    };
-                    if sprite.tint[3] <= 0.0 {
-                        continue;
-                    }
-                    let Some(vertices) = prepare_sprite_vertices(
+                let end = run.instance_start.saturating_add(run.instance_count) as usize;
+                let sprites = frame.sprite_instances;
+                let slice = sprites.get(run.instance_start as usize..end.min(sprites.len()));
+                if let Some(slice) = slice {
+                    fixed_vertices = fixed_vertices.saturating_add(prepare_sprite_run(
                         &projection,
-                        sprite.center,
-                        sprite.size,
-                        sprite.rot_sin_cos,
-                        sprite.uv_scale,
-                        sprite.uv_offset,
-                        sprite.local_offset,
-                        sprite.local_offset_rot_sin_cos,
+                        run,
+                        slice,
                         width,
                         height,
-                    ) else {
-                        continue;
-                    };
-                    fixed_vertices = fixed_vertices.saturating_add(4);
-                    prepared.push(PreparedObject::Sprite {
-                        rows: sprite_rows(&vertices, height),
-                        inv_denom: sprite_inv_denom(&vertices),
-                        vertices,
-                        tint: sprite.tint,
-                        texture_mask: sprite.texture_mask != 0.0,
-                        blend: run.blend,
-                        texture_handle: run.texture_handle,
-                    });
+                        prepared,
+                    ));
                 }
             }
             DrawOp::Mesh(run) => {
@@ -1889,6 +1870,98 @@ fn sprite_inv_denom(vertices: &[ScreenVertex; 4]) -> [Option<f32>; 2] {
     ]
 }
 
+fn prepare_sprite_run(
+    proj: &Matrix4,
+    run: SpriteRun,
+    sprites: &[SpriteInstanceRaw],
+    width: usize,
+    height: usize,
+    out: &mut Vec<PreparedObject>,
+) -> u32 {
+    if sprites.is_empty() || width == 0 || height == 0 {
+        return 0;
+    }
+    let axis_aligned = sprite_projection_is_axis_aligned(proj);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: runtime detection checks CPU and OS support for FMA.
+        return unsafe {
+            prepare_sprite_run_fma(proj, axis_aligned, run, sprites, width, height, out)
+        };
+    }
+    prepare_sprite_run_impl(proj, axis_aligned, run, sprites, width, height, out)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "fma")]
+unsafe fn prepare_sprite_run_fma(
+    proj: &Matrix4,
+    axis_aligned: bool,
+    run: SpriteRun,
+    sprites: &[SpriteInstanceRaw],
+    width: usize,
+    height: usize,
+    out: &mut Vec<PreparedObject>,
+) -> u32 {
+    prepare_sprite_run_impl(proj, axis_aligned, run, sprites, width, height, out)
+}
+
+#[inline(always)]
+fn prepare_sprite_run_impl(
+    proj: &Matrix4,
+    axis_aligned: bool,
+    run: SpriteRun,
+    sprites: &[SpriteInstanceRaw],
+    width: usize,
+    height: usize,
+    out: &mut Vec<PreparedObject>,
+) -> u32 {
+    let start = out.len();
+    for sprite in sprites {
+        if sprite.tint[3] <= 0.0 {
+            continue;
+        }
+        let Some(vertices) = prepare_sprite_vertices_impl(
+            proj,
+            axis_aligned,
+            sprite.center,
+            sprite.size,
+            sprite.rot_sin_cos,
+            sprite.uv_scale,
+            sprite.uv_offset,
+            sprite.local_offset,
+            sprite.local_offset_rot_sin_cos,
+            width,
+            height,
+        ) else {
+            continue;
+        };
+        out.push(PreparedObject::Sprite {
+            rows: sprite_rows(&vertices, height),
+            inv_denom: sprite_inv_denom(&vertices),
+            vertices,
+            tint: sprite.tint,
+            texture_mask: sprite.texture_mask != 0.0,
+            blend: run.blend,
+            texture_handle: run.texture_handle,
+        });
+    }
+    (out.len() - start).saturating_mul(4).min(u32::MAX as usize) as u32
+}
+
+#[inline]
+fn sprite_projection_is_axis_aligned(proj: &Matrix4) -> bool {
+    (proj.x_axis.w == 0.0)
+        & (proj.y_axis.w == 0.0)
+        & (proj.z_axis.w == 0.0)
+        & (proj.w_axis.w == 1.0)
+        & (proj.x_axis.y == 0.0)
+        & (proj.y_axis.x == 0.0)
+        & (proj.z_axis.x == 0.0)
+        & (proj.z_axis.y == 0.0)
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn prepare_sprite_vertices(
@@ -1926,6 +1999,7 @@ fn prepare_sprite_vertices(
     }
     prepare_sprite_vertices_impl(
         proj,
+        sprite_projection_is_axis_aligned(proj),
         center,
         size,
         rot_sin_cos,
@@ -1938,7 +2012,7 @@ fn prepare_sprite_vertices(
     )
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "fma")]
 unsafe fn prepare_sprite_vertices_fma(
@@ -1955,6 +2029,7 @@ unsafe fn prepare_sprite_vertices_fma(
 ) -> Option<[ScreenVertex; 4]> {
     prepare_sprite_vertices_impl(
         proj,
+        sprite_projection_is_axis_aligned(proj),
         center,
         size,
         rot_sin_cos,
@@ -1971,6 +2046,7 @@ unsafe fn prepare_sprite_vertices_fma(
 #[inline(always)]
 fn prepare_sprite_vertices_impl(
     proj: &Matrix4,
+    axis_aligned: bool,
     center: [f32; 4],
     size: [f32; 2],
     rot_sin_cos: [f32; 2],
@@ -1995,49 +2071,47 @@ fn prepare_sprite_vertices_impl(
         adjusted_center[1] += oy;
     }
 
-    const POS: [(f32, f32); 4] = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
-    const UV_BASE: [(f32, f32); 4] = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)];
-
-    let mut v = [ScreenVertex {
-        x: 0.0,
-        y: 0.0,
-        u: 0.0,
-        v: 0.0,
-    }; 4];
-
-    for i in 0..4 {
-        let (lx, ly) = POS[i];
-        let local_x = lx * size[0];
-        let local_y = ly * size[1];
-        let world = Vector4::new(
-            rot_sin_cos[1].mul_add(local_x, -(rot_sin_cos[0] * local_y) + adjusted_center[0]),
-            rot_sin_cos[0].mul_add(local_x, rot_sin_cos[1].mul_add(local_y, adjusted_center[1])),
-            adjusted_center[2],
-            1.0,
-        );
-        let clip = *proj * world;
-        if clip.w == 0.0 {
-            return None;
-        }
-        let ndc_x = clip.x / clip.w;
-        let ndc_y = clip.y / clip.w;
-
-        let sx = f32::midpoint(ndc_x, 1.0) * (width as f32);
-        let sy = ((1.0 - ndc_y) * 0.5) * (height as f32);
-
-        let (u0, v0) = UV_BASE[i];
-        let u = u0.mul_add(uv_scale[0], uv_offset[0]);
-        let vv = v0.mul_add(uv_scale[1], uv_offset[1]);
-
-        v[i] = ScreenVertex {
-            x: sx,
-            y: sy,
-            u,
-            v: vv,
-        };
-    }
-
-    Some(v)
+    let half_w = 0.5 * size[0];
+    let half_h = 0.5 * size[1];
+    let local_x = Vector4::new(-half_w, half_w, half_w, -half_w);
+    let local_y = Vector4::new(-half_h, -half_h, half_h, half_h);
+    let [sin, cos] = rot_sin_cos.map(Vector4::splat);
+    let x = cos.mul_add(
+        local_x,
+        -(sin * local_y) + Vector4::splat(adjusted_center[0]),
+    );
+    let y = sin.mul_add(
+        local_x,
+        cos.mul_add(local_y, Vector4::splat(adjusted_center[1])),
+    );
+    let (x, y) = if axis_aligned && x.is_finite() && y.is_finite() && adjusted_center[2].is_finite()
+    {
+        // The dropped zero terms can only affect the sign of a zero result,
+        // which the subsequent additions/subtractions from 1.0 eliminate.
+        (
+            x * proj.x_axis.x + Vector4::splat(proj.w_axis.x),
+            y * proj.y_axis.y + Vector4::splat(proj.w_axis.y),
+        )
+    } else {
+        proj.project_quad_xy(x, y, adjusted_center[2])?
+    };
+    // Adding 1.0 cannot overflow for any f32. Cancellation near -1.0 is
+    // exact, and scaling by 0.5 keeps the sum normal or zero, so this is
+    // f32::midpoint(x, 1.0) without widening each coordinate to f64.
+    let x = ((x + Vector4::splat(1.0)) * 0.5) * width as f32;
+    let y = ((Vector4::splat(1.0) - y) * 0.5) * height as f32;
+    let u0 = 0.0f32.mul_add(uv_scale[0], uv_offset[0]);
+    let u1 = 1.0f32.mul_add(uv_scale[0], uv_offset[0]);
+    let v0 = 0.0f32.mul_add(uv_scale[1], uv_offset[1]);
+    let v1 = 1.0f32.mul_add(uv_scale[1], uv_offset[1]);
+    let u = Vector4::new(u0, u1, u1, u0);
+    let v = Vector4::new(v1, v1, v0, v0);
+    Some(
+        Matrix4::from_cols(x, y, u, v)
+            .transpose()
+            .to_cols_array_2d()
+            .map(|[x, y, u, v]| ScreenVertex { x, y, u, v }),
+    )
 }
 
 fn prepare_mesh_triangles(
@@ -3734,7 +3808,7 @@ fn rasterize_triangle_impl<const LINEAR: bool, const MASK: bool, const OPAQUE: b
         }
         return;
     }
-    rasterize_triangle_pixels_impl::<LINEAR, MASK, OPAQUE>(
+    rasterize_triangle_pixels_impl::<LINEAR, MASK, OPAQUE, false>(
         v0, v1, v2, inv_denom, tint, image, sampler, width, bounds, blend, buffer,
     );
 }
@@ -3755,14 +3829,19 @@ unsafe fn rasterize_triangle_fma<const LINEAR: bool, const MASK: bool, const OPA
     blend: BlendMode,
     buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
 ) {
-    rasterize_triangle_pixels_impl::<LINEAR, MASK, OPAQUE>(
+    rasterize_triangle_pixels_impl::<LINEAR, MASK, OPAQUE, true>(
         v0, v1, v2, inv_denom, tint, image, sampler, width, bounds, blend, buffer,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn rasterize_triangle_pixels_impl<const LINEAR: bool, const MASK: bool, const OPAQUE: bool>(
+fn rasterize_triangle_pixels_impl<
+    const LINEAR: bool,
+    const MASK: bool,
+    const OPAQUE: bool,
+    const PACKED: bool,
+>(
     v0: &ScreenVertex,
     v1: &ScreenVertex,
     v2: &ScreenVertex,
@@ -3785,10 +3864,48 @@ fn rasterize_triangle_pixels_impl<const LINEAR: bool, const MASK: bool, const OP
         owns_edge(v2.x, v2.y, v0.x, v0.y, inv_denom),
         owns_edge(v0.x, v0.y, v1.x, v1.y, inv_denom),
     ];
+    let packed = PACKED && max_x - min_x >= 7 && max_x < (1 << 23);
+    let edge_y = [v2.y - v1.y, v0.y - v2.y];
+    let edge_x = [v2.x - v1.x, v0.x - v2.x];
     for y in min_y..=max_y {
         let py = y as f32 + 0.5;
-        let row = (y - stripe_start) as usize;
-        for x in min_x..=max_x {
+        let row = (y - stripe_start) as usize * width;
+        let mut x = min_x;
+        if packed {
+            let dy0 = Vector4::splat(edge_y[0]);
+            let dy1 = Vector4::splat(edge_y[1]);
+            let bias0 = Vector4::splat(-((py - v1.y) * edge_x[0]));
+            let bias1 = Vector4::splat(-((py - v2.y) * edge_x[1]));
+            while x <= max_x - 3 {
+                // All four half-pixel centers are exactly representable here.
+                let px = Vector4::splat(x as f32) + Vector4::new(0.5, 1.5, 2.5, 3.5);
+                let w0 = (px - Vector4::splat(v1.x)).mul_add(dy0, bias0) * inv_denom;
+                let w1 = (px - Vector4::splat(v2.x)).mul_add(dy1, bias1) * inv_denom;
+                let w2 = (Vector4::splat(1.0) - w0) - w1;
+                let mut inside = w0.positive_mask(edges[0])
+                    & w1.positive_mask(edges[1])
+                    & w2.positive_mask(edges[2]);
+                if inside != 0 {
+                    let u = (Vector4::splat(v2.u)
+                        .mul_add(w2, Vector4::splat(v0.u).mul_add(w0, w1 * v1.u)))
+                    .to_array();
+                    let v = (Vector4::splat(v2.v)
+                        .mul_add(w2, Vector4::splat(v0.v).mul_add(w0, w1 * v1.v)))
+                    .to_array();
+                    while inside != 0 {
+                        let lane = inside.trailing_zeros() as usize;
+                        if let Some(color) = shade_sprite_pixel::<LINEAR, MASK, OPAQUE>(
+                            tex_data, tex_w, tex_h, sampler, u[lane], v[lane], tint, blend,
+                        ) {
+                            buffer(row + x as usize + lane, color, blend);
+                        }
+                        inside &= inside - 1;
+                    }
+                }
+                x += 4;
+            }
+        }
+        for x in x..=max_x {
             let px = x as f32 + 0.5;
             let w0 = edge_function(v1.x, v1.y, v2.x, v2.y, px, py) * inv_denom;
             let w1 = edge_function(v2.x, v2.y, v0.x, v0.y, px, py) * inv_denom;
@@ -3797,43 +3914,55 @@ fn rasterize_triangle_pixels_impl<const LINEAR: bool, const MASK: bool, const OP
                 continue;
             }
 
-            let sampled = if MASK && OPAQUE {
-                Some([0.0, 0.0, 0.0, 1.0])
-            } else {
-                let u = v2.u.mul_add(w2, v0.u.mul_add(w0, v1.u * w1));
-                let v = v2.v.mul_add(w2, v0.v.mul_add(w0, v1.v * w1));
-                if MASK {
-                    let alpha = if LINEAR {
-                        sample_alpha_linear(tex_data, tex_w, tex_h, u, v, sampler)
-                    } else {
-                        sample_alpha_nearest(tex_data, tex_w, tex_h, u, v, sampler)
-                    };
-                    alpha.map(|alpha| [0.0, 0.0, 0.0, alpha])
-                } else if LINEAR {
-                    sample_tex_linear::<OPAQUE, 4>(tex_data, tex_w, tex_h, u, v, sampler)
-                } else {
-                    sample_tex_nearest::<OPAQUE, 4>(tex_data, tex_w, tex_h, u, v, sampler)
-                }
-            };
-            let Some(sampled) = sampled else {
-                continue;
-            };
-            if sampled[3] == 0.0 && blend != BlendMode::Multiply {
-                continue;
+            let u = v2.u.mul_add(w2, v0.u.mul_add(w0, v1.u * w1));
+            let v = v2.v.mul_add(w2, v0.v.mul_add(w0, v1.v * w1));
+            if let Some(color) = shade_sprite_pixel::<LINEAR, MASK, OPAQUE>(
+                tex_data, tex_w, tex_h, sampler, u, v, tint, blend,
+            ) {
+                buffer(row + x as usize, color, blend);
             }
-
-            let sr = if MASK { tint[0] } else { sampled[0] * tint[0] };
-            let sg = if MASK { tint[1] } else { sampled[1] * tint[1] };
-            let sb = if MASK { tint[2] } else { sampled[2] * tint[2] };
-            let sa = sampled[3] * tint[3];
-            if sa == 0.0 && blend != BlendMode::Multiply {
-                continue;
-            }
-
-            let dst_idx = row * width + x as usize;
-            buffer(dst_idx, [sr, sg, sb, sa], blend);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn shade_sprite_pixel<const LINEAR: bool, const MASK: bool, const OPAQUE: bool>(
+    image: Texels<'_>,
+    width: usize,
+    height: usize,
+    sampler: SamplerDesc,
+    u: f32,
+    v: f32,
+    tint: [f32; 4],
+    blend: BlendMode,
+) -> Option<[f32; 4]> {
+    let sampled = if MASK && OPAQUE {
+        [0.0, 0.0, 0.0, 1.0]
+    } else if MASK {
+        let alpha = if LINEAR {
+            sample_alpha_linear(image, width, height, u, v, sampler)
+        } else {
+            sample_alpha_nearest(image, width, height, u, v, sampler)
+        }?;
+        [0.0, 0.0, 0.0, alpha]
+    } else if LINEAR {
+        sample_tex_linear::<OPAQUE, 4>(image, width, height, u, v, sampler)?
+    } else {
+        sample_tex_nearest::<OPAQUE, 4>(image, width, height, u, v, sampler)?
+    };
+    if sampled[3] == 0.0 && blend != BlendMode::Multiply {
+        return None;
+    }
+
+    let sr = if MASK { tint[0] } else { sampled[0] * tint[0] };
+    let sg = if MASK { tint[1] } else { sampled[1] * tint[1] };
+    let sb = if MASK { tint[2] } else { sampled[2] * tint[2] };
+    let sa = sampled[3] * tint[3];
+    if sa == 0.0 && blend != BlendMode::Multiply {
+        return None;
+    }
+    Some([sr, sg, sb, sa])
 }
 
 #[inline(always)]
@@ -4717,13 +4846,13 @@ mod tests {
     }
 
     use super::*;
+    use deadlib_image::Rgba;
+    use deadlib_math::Vec3;
     use deadlib_render_core::{
         INVALID_TMESH_CACHE_KEY, MeshRun, MeshVertex, SpriteInstanceRaw, SpriteRun,
         TexturedMeshGeometry, TexturedMeshInstanceRaw, TexturedMeshRun, TexturedMeshVertex,
         TexturedMeshVertices,
     };
-    use glam::Vec3;
-    use deadlib_image::Rgba;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const WIDTH: usize = 96;
@@ -4744,8 +4873,7 @@ mod tests {
         let window = event_loop
             .create_window(Window::default_attributes().with_visible(false))
             .expect("create hidden test window");
-        let projection =
-            glam::camera::rh::proj::opengl::orthographic(-10.0, 10.0, -5.0, 5.0, -1.0, 1.0);
+        let projection = deadlib_math::Mat4::orthographic_rh_gl(-10.0, 10.0, -5.0, 5.0, -1.0, 1.0);
         let mut state =
             init(Arc::new(window), projection, false).expect("create software renderer");
         assert_eq!(state.projection, projection);
@@ -6482,11 +6610,10 @@ mod tests {
     fn prepared_objects_preserve_striped_mixed_rendering() {
         let textures = test_textures();
         let frame = mixed_frame();
-        let fallback = Matrix4::from_scale_rotation_translation(
-            Vec3::splat(0.93),
-            glam::Quat::from_rotation_z(0.04),
-            Vec3::new(0.03, -0.02, 0.0),
-        ) * frame.cameras[0];
+        let fallback = Matrix4::from_translation(Vec3::new(0.03, -0.02, 0.0))
+            * Matrix4::from_rotation_z(0.04)
+            * Matrix4::from_scale(Vec3::splat(0.93))
+            * frame.cameras[0];
         let clear = pack_rgba([0.025, 0.05, 0.075, 1.0]);
         let mut staged_pixels = vec![clear; WIDTH * HEIGHT];
         let mut direct_pixels = vec![clear; WIDTH * HEIGHT];
@@ -6778,7 +6905,7 @@ mod tests {
         RenderFrame {
             clear_color: [0.025, 0.05, 0.075, 1.0],
             render_targets: Vec::new(),
-            cameras: vec![glam::camera::rh::proj::opengl::orthographic(
+            cameras: vec![deadlib_math::Mat4::orthographic_rh_gl(
                 -288.0, 288.0, -240.0, 240.0, -1.0, 1.0,
             )],
             sprite_instances: vec![

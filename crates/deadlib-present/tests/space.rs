@@ -6,7 +6,7 @@ use deadlib_present::{
     texture::NullTextureContext,
 };
 use deadlib_render_core::render_target_texture_handle;
-use glam::Vec3;
+use deadlib_math::Vec3;
 use std::sync::Arc;
 
 #[test]
