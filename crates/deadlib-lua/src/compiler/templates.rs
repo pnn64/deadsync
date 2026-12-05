@@ -2,6 +2,10 @@
 use super::*;
 use crate::bytecode::SharedLeaf;
 
+// A bounded direct-mapped hot leaf cache. Most closed chunks need only a
+// handful of distinct leaves; a collision is always an ordinary compile.
+const SLOTS: usize = 16;
+
 #[derive(Clone, Copy)]
 pub(super) struct Source {
     fingerprint: u64,
@@ -21,7 +25,7 @@ impl Source {
     }
 
     fn slot(self) -> usize {
-        self.fingerprint as usize % 32
+        self.fingerprint as usize % SLOTS
     }
 }
 
@@ -71,8 +75,8 @@ impl Templates {
             && prototype.template_lines_valid()
         {
             if self.0.is_empty() {
-                fallible::reserve(&mut self.0, 32)?;
-                self.0.resize_with(32, Slot::default);
+                fallible::reserve(&mut self.0, SLOTS)?;
+                self.0.resize_with(SLOTS, Slot::default);
             }
             let slot = &mut self.0[source.slot()];
             if let Some(locale) = locale {

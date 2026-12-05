@@ -120,7 +120,7 @@ struct Function {
     /// The direct parser can redirect these exits through a source jump.
     pending_jumps: boolean::List,
     // An empty dense table keeps the function in consecutive-prefix mode.
-    gc_maps: Vec<[u64; 4]>,
+    gc_maps: crate::memory::AstBuffer<[u64; 4]>,
     gc_prefix_start: u8,
     gc_prefix_len: u8,
     gc_index: register_map_index::Index,
@@ -367,6 +367,9 @@ fn compile_closed_statements_inner(
     // Declared before the compiler so unwinding or returning drops the
     // attachment before this uninitialized workspace goes out of scope.
     let mut task_workspace = [const { std::mem::MaybeUninit::<Task<'static>>::uninit() }; 64];
+    let mut constant_workspace = constants::Workspace::default();
+    let mut register_map_workspace = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; 64];
+    let mut register_index_workspace = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];
     let mut pending: Option<Compiler<'_>> = None;
     let mut scopes = Vec::new();
     let (end_line, stack) = parser.visit_statement_batches(source, |batch| {
@@ -387,6 +390,34 @@ fn compile_closed_statements_inner(
                             std::ptr::NonNull::new(task_workspace.as_mut_ptr().cast()).unwrap(),
                             task_workspace.len(),
                         );
+                    }
+                }
+                if !crate::memory::compilation::active() {
+                    // SAFETY: this workspace outlives the synchronous root
+                    // compiler, and finish_root detaches before Spare reuse.
+                    unsafe {
+                        compiler
+                            .function
+                            .constants
+                            .attach_workspace(&mut constant_workspace);
+                    }
+                }
+                if !crate::memory::compilation::active() {
+                    // SAFETY: both workspaces outlive the synchronous root
+                    // compiler. Published maps copy their records, and both
+                    // temporary buffers detach before transfer to Spare.
+                    unsafe {
+                        if compiler.function.gc_maps.capacity() == 0 {
+                            compiler.function.gc_maps.attach(
+                                std::ptr::NonNull::new(register_map_workspace.as_mut_ptr().cast())
+                                    .unwrap(),
+                                register_map_workspace.len(),
+                            );
+                        }
+                        compiler
+                            .function
+                            .gc_index
+                            .attach_empty(&mut register_index_workspace);
                     }
                 }
                 compiler.tasks.try_reserve(64)?;
@@ -527,6 +558,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<Program, Error> {
         let pool = recycle_root.then_some(&mut spare.code);
         let (entry, name_storage) = self.finish_with_storage::<REUSE, false>(pool, scratch)?;
+        self.function.constants.detach_workspace();
+        self.function.gc_maps.detach();
+        self.function.gc_index.detach();
         self.spare.try_push(self.function)?;
         spare.functions = self.spare;
         debug_assert!(self.parents.is_empty());
@@ -829,7 +863,15 @@ impl<'a> Compiler<'a> {
         // Bounded compiler arenas retain their original growth accounting.
         if (16..128).contains(&capacity) && !crate::memory::compilation::active() {
             let next = if capacity.is_power_of_two() {
-                capacity + capacity / 2
+                // The first medium class leaves more room for a collection
+                // of relatively large prototype headers. Later classes keep
+                // the ordinary 1.5x intermediary.
+                capacity
+                    + if capacity == 16 {
+                        capacity * 3 / 4
+                    } else {
+                        capacity / 2
+                    }
             } else {
                 capacity.next_power_of_two()
             };
@@ -1510,6 +1552,19 @@ return result, key
     assert_eq!(dump(&batched), dump(&whole));
     // Spare must never retain the scoped stack allocation.
     assert_eq!(spare.tasks.capacity(), spare.tasks.allocated_capacity());
+    for function in &spare.functions {
+        assert_eq!(
+            function.gc_maps.capacity(),
+            function.gc_maps.allocated_capacity()
+        );
+        assert!(function.gc_index.is_owned());
+    }
+    assert!(
+        spare
+            .functions
+            .iter()
+            .all(|function| function.constants.workspace_owned())
+    );
 }
 
 #[cfg(test)]

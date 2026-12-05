@@ -1,5 +1,5 @@
 //! Temporary lookup for register masks already owned by the compiler.
-use crate::{Error, memory::fallible::VecExt};
+use crate::{Error, memory::AstBuffer};
 
 /// Hash the fixed-width register mask without a serial generic Hash state.
 /// Multiplication mixes all four words independently before the avalanche.
@@ -14,7 +14,7 @@ fn mask_hash(key: &[u64; 4]) -> usize {
 }
 #[derive(Default)]
 pub(super) struct Index {
-    slots: Vec<u32>,
+    slots: AstBuffer<u32>,
 }
 
 impl Index {
@@ -23,6 +23,28 @@ impl Index {
     // to reject collisions without fetching the four-word register mask.
     const INDEX_MASK: u32 = (u16::MAX as u32 + 1) * 2 - 1;
 
+    /// Attach only during synchronous closed compilation. The caller must
+    /// detach before returning reusable compiler storage to Spare.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn attach_empty(&mut self, storage: &mut [std::mem::MaybeUninit<u32>]) {
+        if self.slots.capacity() == 0 {
+            // SAFETY: the compiler retains the exclusive caller workspace
+            // until detach, including if the root is parked in a parent list.
+            unsafe {
+                self.slots.attach(
+                    std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                    storage.len(),
+                );
+            }
+        }
+    }
+    pub(super) fn detach(&mut self) {
+        self.slots.detach();
+    }
+    #[cfg(test)]
+    pub(super) fn is_owned(&self) -> bool {
+        self.slots.capacity() == self.slots.allocated_capacity()
+    }
     pub(super) fn clear(&mut self) {
         self.slots.clear();
     }
@@ -51,7 +73,8 @@ impl Index {
         if count <= Self::LINEAR_LIMIT || count <= self.slots.len() / 2 {
             return Ok(());
         }
-        self.slots.try_resize((2 * count).next_power_of_two(), 0)?;
+        self.slots
+            .try_resize_copy((2 * count).next_power_of_two(), 0)?;
         self.slots.fill(0);
         for (index, key) in maps.iter().enumerate() {
             self.insert(key, index as u16);

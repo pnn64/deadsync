@@ -94,7 +94,8 @@ impl Parser {
                 && self.ast.ids.capacity() != 0
                 && self.ast.names.capacity() != 0
                 && self.resources.value_capacity() != 0
-                && self.resources.pool_workspace_ready())
+                && self.resources.pool_workspace_ready()
+                && self.bindings.workspace_ready())
         {
             return work(self);
         }
@@ -114,6 +115,7 @@ impl Parser {
         let mut pool_entries =
             [const { MaybeUninit::<crate::parser::resources::Key>::uninit() }; 128];
         let mut pool_buckets = [const { MaybeUninit::<u32>::uninit() }; 256];
+        let mut binding_workspace = crate::parser::bindings::Workspace::default();
         struct Detach<'a>(&'a mut Parser);
         impl Drop for Detach<'_> {
             fn drop(&mut self) {
@@ -123,6 +125,7 @@ impl Parser {
                 self.0.ast.names.detach();
                 self.0.resources.detach_values();
                 self.0.resources.detach_pools();
+                self.0.bindings.detach_workspace();
             }
         }
         let attached = Detach(self);
@@ -151,6 +154,7 @@ impl Parser {
                     .attach(NonNull::new(ids.as_mut_ptr().cast()).unwrap(), ids.len());
             }
             attached.0.resources.attach_values(&mut values);
+            attached.0.bindings.attach_workspace(&mut binding_workspace);
             attached
                 .0
                 .resources
