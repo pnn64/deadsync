@@ -1,5 +1,7 @@
 //! Windows error codes and thread scheduling.
 
+pub mod shell_path;
+
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr::NonNull;
