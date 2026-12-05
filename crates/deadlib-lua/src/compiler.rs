@@ -419,7 +419,7 @@ impl<'a> Compiler<'a> {
         scratch: &mut [std::mem::MaybeUninit<u32>],
     ) -> Result<Program, Error> {
         let pool = recycle_root.then_some(&mut spare.code);
-        let (entry, name_storage) = self.finish_with_storage::<REUSE>(pool, scratch)?;
+        let (entry, name_storage) = self.finish_with_storage::<REUSE, false>(pool, scratch)?;
         self.spare.try_push(self.function)?;
         spare.functions = self.spare;
         debug_assert!(self.parents.is_empty());
@@ -449,10 +449,10 @@ impl<'a> Compiler<'a> {
         &mut self,
         pool: Option<&mut buffers::Pool>,
     ) -> Result<(u32, Box<[u8]>), Error> {
-        self.finish_with_storage::<false>(pool, &mut [])
+        self.finish_with_storage::<false, false>(pool, &mut [])
     }
 
-    fn finish_with_storage<const REUSE: bool>(
+    fn finish_with_storage<const REUSE: bool, const NUMERIC_TABLE: bool>(
         &mut self,
         pool: Option<&mut buffers::Pool>,
         scratch: &mut [std::mem::MaybeUninit<u32>],
@@ -638,8 +638,10 @@ impl<'a> Compiler<'a> {
             });
         // The large entry function has no later siblings that can use its
         // constant workspace. Keep reusable buffers for small source loads.
-        let constants = if self.source.len() > SOURCE_REUSE_LIMIT && self.parents.is_empty() {
-            f.constants.finish_transferring(old_constants)?
+        let constants = if NUMERIC_TABLE {
+            f.constants.finish_transferring::<true>(old_constants)?
+        } else if self.source.len() > SOURCE_REUSE_LIMIT && self.parents.is_empty() {
+            f.constants.finish_transferring::<false>(old_constants)?
         } else {
             f.constants.finish_reusing(old_constants)?
         };

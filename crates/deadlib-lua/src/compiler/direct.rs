@@ -213,7 +213,32 @@ impl Frontend<'_> {
             self.debug_stack
         };
         self.compiler.emit_direct(Op::Return, 0, 0, 0)?;
+        if large_numeric_table && self.compiler.function.code.len() >= 1024 {
+            return self.finish_numeric_table(pool);
+        }
         self.compiler.finish_with_buffers(Some(pool))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_numeric_table(
+        &mut self,
+        pool: &mut buffers::Pool,
+    ) -> Result<(u32, Box<[u8]>), Error> {
+        let count = self.compiler.function.code.len();
+        let words = count * (size_of::<Instruction>() / size_of::<u32>());
+        let mut slots = self.compiler.function.constants.take_lookup_slots();
+        // Constant lookup is finished. Use its index to stage the code
+        // column while the emission allocation becomes the output block.
+        let result = if fallible::reserve_exact(&mut slots, words).is_ok() {
+            let scratch = crate::memory::PackedCode::scratch_words(count, &mut slots);
+            self.compiler
+                .finish_with_storage::<true, true>(Some(pool), scratch)
+        } else {
+            self.compiler.finish_with_buffers(Some(pool))
+        };
+        self.compiler.function.constants.restore_lookup_slots(slots);
+        result
     }
 
     fn alloc(&mut self) -> Result<u8, Error> {

@@ -46,22 +46,25 @@ impl PackedConstants {
     }
 
     /// Reuse a compiler vector whose workspace can be released at publication.
-    pub(crate) fn try_take_values(
+    pub(crate) fn try_take_values<const ALLOW_SPARE: bool>(
         &mut self,
         values: &mut Vec<Constant>,
         strings: &[u8],
     ) -> Result<bool, Error> {
         let needed = Self::storage_len(values.len(), strings.len())?;
-        if self.storage.len() >= needed
-            || values.capacity() > needed
-            || super::compilation::active()
+        let limit = if ALLOW_SPARE {
+            needed.saturating_add(needed / 2)
+        } else {
+            needed
+        };
+        if self.storage.len() >= needed || values.capacity() > limit || super::compilation::active()
         {
             return Ok(false);
         }
         values
             .try_reserve_exact(needed - values.len())
             .map_err(|_| Error::memory())?;
-        if values.capacity() != needed {
+        if values.capacity() > limit {
             return Ok(false);
         }
         let (pointer, count, capacity) = std::mem::take(values).into_raw_parts();
@@ -196,7 +199,7 @@ fn taking_values_preserves_both_pools_on_failure_and_moves_the_allocation() {
     let mut values = Vec::with_capacity(2);
     values.push(Constant::try_string(b"owned").unwrap());
     values.push(Constant::PooledString { start: 0, end: 3 });
-    let (result, stats) = probe(1, || pool.try_take_values(&mut values, b"a\0b"));
+    let (result, stats) = probe(1, || pool.try_take_values::<false>(&mut values, b"a\0b"));
     assert!(result.is_err());
     assert_eq!(stats.rejected, 1);
     assert!(matches!(pool.values(), [Constant::Boolean(true)]));
@@ -204,7 +207,7 @@ fn taking_values_preserves_both_pools_on_failure_and_moves_the_allocation() {
 
     values.try_reserve_exact(1).unwrap();
     let pointer = values.as_ptr();
-    let (result, stats) = probe(1, || pool.try_take_values(&mut values, b"a\0b"));
+    let (result, stats) = probe(1, || pool.try_take_values::<false>(&mut values, b"a\0b"));
     assert!(result.unwrap());
     assert_eq!(stats.rejected, 0);
     assert_eq!(values.capacity(), 0);
@@ -241,4 +244,22 @@ fn replacement_keeps_both_pools_on_failure_and_reuses_the_block() {
         cloned.values()[0].string(cloned.strings()),
         Some(&b"a\0b"[..])
     );
+}
+
+#[cfg(test)]
+#[test]
+fn transfer_keeps_a_bounded_unused_constant_tail() {
+    let mut constants = Vec::with_capacity(12);
+    constants.extend((0..8).map(|value| Constant::Number(f64::from(value))));
+    let pointer = constants.as_ptr();
+    let mut packed = PackedConstants::default();
+    assert!(
+        !packed
+            .try_take_values::<false>(&mut constants, b"")
+            .unwrap()
+    );
+    assert!(packed.try_take_values::<true>(&mut constants, b"").unwrap());
+    assert_eq!(packed.values().as_ptr(), pointer);
+    assert_eq!(packed.values().len(), 8);
+    assert!(matches!(packed.values()[7], Constant::Number(7.0)));
 }
