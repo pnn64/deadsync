@@ -61,8 +61,9 @@ interface, using Rust's global allocator and LuaJIT's default `lua_Alloc`
 callback. It records allocation plus resize counts and growth bytes. These
 requests measure runtime work even when a runtime's allocator satisfies them
 from an existing heap. Use `--require-parity` to fail when any requested
-fixture lacks comparable results or its median paired cycles or request count,
-depending on the mode, exceeds 101% of LuaJIT's.
+fixture lacks comparable results, or when its median paired cycles (timing
+mode) or either request count or growth bytes (allocation mode) exceeds 101%
+of LuaJIT's. Each metric also has its own parity status in the JSON.
 
 For a 32-bit comparison, install Rust's `i686-unknown-linux-gnu` target and
 build a separate LuaJIT checkout with `make CC="cc -m32" HOST_CC="cc -m32" BUILDMODE=static`.
