@@ -1341,12 +1341,10 @@ impl<'a> Compiler<'a> {
             CallName::Stored(name) => name,
             CallName::Text(text) => DebugName::store(&mut self.function.debug_names, text)?,
         };
-        self.function.debug_calls.try_push(DebugCall {
-            pc: self.function.code.len() as u32,
-            name,
-            kind,
-            temporaries: start..end,
-        })?;
+        self.function.debug_calls.try_push(
+            DebugCall::new(self.function.code.len() as u32, name, kind, start..end)
+                .ok_or_else(Error::memory)?,
+        )?;
         Ok(())
     }
 

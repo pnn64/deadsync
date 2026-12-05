@@ -602,7 +602,7 @@ impl Vm {
                     .calls()
                     .binary_search_by_key(&(pc as u32), |c| c.pc)
                 {
-                    let range = &proto.debug.calls()[i].temporaries;
+                    let range = proto.debug.calls()[i].temporary_range()?;
                     let register = *proto.debug.temporaries()
                         [range.start as usize..range.end as usize]
                         .get(n.checked_sub(named)?)?;
