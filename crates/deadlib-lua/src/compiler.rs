@@ -4,9 +4,9 @@ use crate::memory::fallible::{self, SliceExt, VecExt};
 use crate::{
     Error, ErrorKind,
     bytecode::{
-        BOOLEAN_SKIP, COMPARE_BRANCH, Constant, DebugCall, DebugInfo, DebugLocal, DebugName,
-        Instruction, InstructionMetadata, NUMERIC_WHILE, NameKind, OPEN, OPEN_ARGS, Op, Program,
-        Prototype, PrototypeBody, RK, RegisterMaps, Upvalue,
+        BOOLEAN_SKIP, COMPARE_BRANCH, ChunkName, Constant, DebugCall, DebugInfo, DebugLocal,
+        DebugName, Instruction, InstructionMetadata, NUMERIC_WHILE, NameKind, OPEN, OPEN_ARGS, Op,
+        Program, Prototype, PrototypeBody, RK, RegisterMaps, Upvalue,
     },
     lexer::{Kind, Lexeme},
     parser::{
@@ -237,7 +237,15 @@ fn copy_boxed<T: Copy>(values: &[T], old: Option<Box<[T]>>) -> Result<Box<[T]>, 
     }
 }
 
-pub(crate) fn compile(mut ast: Ast, source: &[u8], name: &[u8]) -> Result<Program, Error> {
+pub(crate) fn compile(ast: Ast, source: &[u8], name: &[u8]) -> Result<Program, Error> {
+    compile_named(ast, source, ChunkName::Bytes(name))
+}
+
+pub(crate) fn compile_named(
+    mut ast: Ast,
+    source: &[u8],
+    name: ChunkName<'_>,
+) -> Result<Program, Error> {
     compile_with_templates(&mut ast, source, name, &mut Spare::default(), None)
 }
 
@@ -245,7 +253,7 @@ pub(crate) fn compile(mut ast: Ast, source: &[u8], name: &[u8]) -> Result<Progra
 pub(crate) fn compile_in(
     ast: &mut Ast,
     source: &[u8],
-    name: &[u8],
+    name: ChunkName<'_>,
     spare: &mut Spare,
     parse_locale: u64,
 ) -> Result<Program, Error> {
@@ -265,7 +273,7 @@ pub(crate) fn compile_in(
 fn compile_with_templates(
     ast: &mut Ast,
     source: &[u8],
-    name: &[u8],
+    name: ChunkName<'_>,
     spare: &mut Spare,
     template_locale: Option<u64>,
 ) -> Result<Program, Error> {
@@ -346,7 +354,7 @@ impl<'a> Compiler<'a> {
         mut self,
         spare: &mut Spare,
         recycle_root: bool,
-        name: &[u8],
+        name: ChunkName<'_>,
         scratch: &mut [std::mem::MaybeUninit<u32>],
     ) -> Result<Program, Error> {
         let pool = recycle_root.then_some(&mut spare.code);

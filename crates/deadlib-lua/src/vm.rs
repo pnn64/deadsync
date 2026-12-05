@@ -4,8 +4,8 @@ use crate::{
     Error, ErrorKind, FunctionId, ParserPrototypeId, Program, StringId, TableId, ThreadId,
     UserdataId, Value,
     bytecode::{
-        COMPARE_BRANCH, Constant, OPEN, OPEN_ARGS, Op, ProgramData, ProgramOwner, Prototype,
-        Upvalue,
+        COMPARE_BRANCH, ChunkName, Constant, OPEN, OPEN_ARGS, Op, ProgramData, ProgramOwner,
+        Prototype, SharedChunkName, Upvalue,
     },
     locale::parse_number,
     table::Table,
@@ -83,6 +83,7 @@ struct ByteString {
 enum StringStorage {
     Owned(Buffer<u8>),
     Packed(Shared<[u8]>),
+    SharedName(SharedChunkName),
     Short(ShortString),
 }
 
@@ -102,16 +103,36 @@ impl ByteString {
             hash,
         })
     }
+    #[cold]
+    fn share_chunk_name(&mut self) -> Result<(), Error> {
+        if let StringStorage::Owned(bytes) = &mut self.storage {
+            let mut shared =
+                SharedChunkName::try_new_in(Buffer::new_in(Memory::default()), Memory::default())?;
+            *shared.get_mut().expect("new shared allocation") = std::mem::take(bytes);
+            self.storage = StringStorage::SharedName(shared);
+        }
+        Ok(())
+    }
+
+    fn chunk_name(&self) -> ChunkName<'_> {
+        match &self.storage {
+            StringStorage::SharedName(bytes) => ChunkName::Shared(bytes),
+            _ => ChunkName::Bytes(self),
+        }
+    }
+
     fn c_bytes(&self) -> &[u8] {
         match &self.storage {
             StringStorage::Owned(storage) => storage,
             StringStorage::Packed(storage) => storage,
+            StringStorage::SharedName(storage) => storage,
             StringStorage::Short(storage) => storage.c_bytes(),
         }
     }
     fn storage_bytes(&self) -> usize {
         match &self.storage {
             StringStorage::Owned(storage) => storage.capacity(),
+            StringStorage::SharedName(storage) => storage.capacity(),
             StringStorage::Packed(_) | StringStorage::Short(_) => 0,
         }
     }

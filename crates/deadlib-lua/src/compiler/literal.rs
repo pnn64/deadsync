@@ -76,7 +76,7 @@ fn scan_short_long_string(source_len: usize, tail: &[u8]) -> Option<(Literal, u3
 #[inline(never)]
 pub(crate) fn compile_literal_return(
     source: &[u8],
-    name: &[u8],
+    name: ChunkName<'_>,
     spare: &mut Spare,
 ) -> Result<Option<Program>, Error> {
     let (literal, value_line, final_line) = match scan(source) {
@@ -197,9 +197,10 @@ fn fixed_literal_prototypes_match_general_compilation() {
     ];
     for &source in inputs {
         let compiled = crate::compile(source).unwrap();
-        let direct = compile_literal_return(source, b"=literal", &mut Spare::default())
-            .unwrap()
-            .unwrap();
+        let direct =
+            compile_literal_return(source, ChunkName::Bytes(b"=literal"), &mut Spare::default())
+                .unwrap()
+                .unwrap();
         let expected = &compiled.data.prototypes[0];
         let actual = &direct.data.prototypes[0];
         assert_eq!(actual.registers, expected.registers, "{source:?}");
@@ -235,7 +236,7 @@ fn fixed_literal_prototypes_match_general_compilation() {
         b"return [=[a]=]=]",
     ] {
         assert!(
-            compile_literal_return(source, b"=literal", &mut Spare::default())
+            compile_literal_return(source, ChunkName::Bytes(b"=literal"), &mut Spare::default())
                 .unwrap()
                 .is_none()
         );

@@ -1,7 +1,7 @@
 //! Register instructions and structural verification of immutable compiled programs.
 
 use crate::memory::{
-    Memory, PackedConstants, PackedDebug, Shared,
+    Buffer, Memory, PackedConstants, PackedDebug, Shared, SharedOriginal,
     fallible::{SliceExt, VecExt},
     text::OwnedBytes,
 };
@@ -729,12 +729,46 @@ impl Prototype {
     }
 }
 
+/// Long names can retain the original terminated Lua string allocation.
+pub(crate) type SharedChunkName = SharedOriginal<Buffer<u8>>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum ChunkName<'a> {
+    Bytes(&'a [u8]),
+    Shared(&'a SharedChunkName),
+}
+
+impl<'a> ChunkName<'a> {
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Shared(bytes) => &bytes[..bytes.len() - 1],
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ProgramName {
+    // Empty when a borrowed name was copied into the program owner's suffix.
+    Owned(Box<[u8]>),
+    Shared(SharedChunkName),
+}
+
+impl ProgramName {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.len(),
+            // Count the logical name payload in the same way as copied names.
+            Self::Shared(bytes) => bytes.len() - 1,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ProgramData {
     pub prototypes: Box<[Prototype]>,
     pub entry: u32,
-    // Empty when the name resides in the shared allocation's suffix.
-    name: Box<[u8]>,
+    name: ProgramName,
     pub sources: Box<[Box<[u8]>]>,
     pub bound_constant_count: usize,
     // A VM retains the shared code without holding a host handle.
@@ -775,10 +809,11 @@ impl ProgramData {
             return None;
         }
         // Keep ordinary chunk names without displacing reusable bytecode.
-        let name = if self.name.len() <= 512 && self.name.len() <= room - bytes {
-            std::mem::take(&mut self.name)
-        } else {
-            Box::default()
+        let name = match &mut self.name {
+            ProgramName::Owned(name) if name.len() <= 512 && name.len() <= room - bytes => {
+                std::mem::take(name)
+            }
+            _ => Box::default(),
         };
         let slot = std::mem::take(&mut self.prototypes).into_vec();
         Some(RecycledPrototype {
@@ -791,7 +826,7 @@ impl ProgramData {
     fn new(
         mut prototypes: Box<[Prototype]>,
         entry: u32,
-        name: Box<[u8]>,
+        name: ProgramName,
         sources: Box<[Box<[u8]>]>,
     ) -> Self {
         let mut bound_end = 0usize;
@@ -885,10 +920,10 @@ pub(crate) type ProgramOwner = Shared<ProgramData, true>;
 
 impl ProgramOwner {
     pub(crate) fn name(&self) -> &[u8] {
-        if self.name.is_empty() {
-            self.suffix()
-        } else {
-            &self.name
+        match &self.name {
+            ProgramName::Owned(bytes) if bytes.is_empty() => self.suffix(),
+            ProgramName::Owned(bytes) => bytes,
+            ProgramName::Shared(bytes) => ChunkName::Shared(bytes).bytes(),
         }
     }
 
@@ -946,23 +981,27 @@ impl Program {
         entry: u32,
         name: &[u8],
     ) -> Result<Self, Error> {
-        Self::try_new_reusing_name(prototypes, entry, name, Box::default())
+        Self::try_new_reusing_name(prototypes, entry, ChunkName::Bytes(name), Box::default())
     }
 
     pub(crate) fn try_new_reusing_name(
         prototypes: Vec<Prototype>,
         entry: u32,
-        name: &[u8],
+        name: ChunkName<'_>,
         mut storage: Box<[u8]>,
     ) -> Result<Self, Error> {
         let prototypes = prototypes.try_into_boxed_slice()?;
-        if storage.len() == name.len() {
-            storage.copy_from_slice(name);
-            return Self::try_from_parts(prototypes, entry, storage, Box::default());
-        }
-        let data = ProgramData::new(prototypes, entry, Box::default(), Box::default());
+        let (name, suffix) = match name {
+            ChunkName::Bytes(bytes) if storage.len() == bytes.len() => {
+                storage.copy_from_slice(bytes);
+                (ProgramName::Owned(storage), &[][..])
+            }
+            ChunkName::Bytes(bytes) => (ProgramName::Owned(Box::default()), bytes),
+            ChunkName::Shared(bytes) => (ProgramName::Shared(bytes.clone()), &[][..]),
+        };
+        let data = ProgramData::new(prototypes, entry, name, Box::default());
         Ok(Self {
-            data: Shared::try_new_with_suffix_in(data, name, Memory::default())?,
+            data: Shared::try_new_with_suffix_in(data, suffix, Memory::default())?,
         })
     }
 
@@ -972,7 +1011,7 @@ impl Program {
         name: Box<[u8]>,
         sources: Box<[Box<[u8]>]>,
     ) -> Result<Self, Error> {
-        let data = ProgramData::new(prototypes, entry, name, sources);
+        let data = ProgramData::new(prototypes, entry, ProgramName::Owned(name), sources);
         Ok(Self {
             data: Shared::try_new_with_suffix_in(data, &[], Memory::default())?,
         })
@@ -984,7 +1023,7 @@ impl Program {
         let replacement = ProgramData::new(
             previous.prototypes.clone(),
             previous.entry,
-            previous.name().into(),
+            ProgramName::Owned(previous.name().into()),
             previous.sources.clone(),
         );
         let data = Shared::replace_mut(&mut self.data, replacement);
