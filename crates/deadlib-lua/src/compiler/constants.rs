@@ -32,14 +32,12 @@ enum Entry {
 const LINEAR: usize = usize::MAX;
 const INDEX_AT: usize = 16;
 
-// Store a fingerprint above the one-based index whenever the pool fits.
+// Rebuild chooses a power-of-two bucket count above the largest stored
+// one-based ID; append rebuilds before that ID exceeds the mask. Use every
+// remaining hash bit to avoid touching unrelated constant records.
+#[inline]
 fn bucket_index_mask(buckets: usize) -> u32 {
-    const INDEX_BITS: u32 = if cfg!(test) { 8 } else { 24 };
-    if buckets <= 1 << INDEX_BITS {
-        (1 << INDEX_BITS) - 1
-    } else {
-        u32::MAX
-    }
+    u32::try_from(buckets - 1).unwrap_or(u32::MAX)
 }
 
 trait LookupKey {
@@ -490,4 +488,14 @@ fn scoped_constant_indexes_publish_owned_data_and_detach() {
         pool.values()[40].string(pool.strings()),
         Some(&b"example"[..])
     );
+}
+
+#[cfg(test)]
+#[test]
+fn adaptive_constant_index_leaves_all_unused_bits_for_the_fingerprint() {
+    for count in [32usize, 64, 256, 65536, 1 << 24] {
+        assert_eq!(bucket_index_mask(count), count as u32 - 1);
+    }
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(bucket_index_mask(1 << 33), u32::MAX);
 }

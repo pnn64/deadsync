@@ -1669,9 +1669,16 @@ impl Vm {
                         {
                             work.push(Trace::ParserPrototype(prototype, false));
                         }
-                        work.push(Trace::Table(f.env, false));
-                        work.push(Trace::Program(f.program));
-                        work.extend(f.upvalues.iter().map(|&i| Trace::Cell(i as usize)));
+                        if !direct_leaves || !self.tables.marked(f.env.0) {
+                            work.push(Trace::Table(f.env, false));
+                        }
+                        if !direct_leaves || !self.programs.slot_marked(f.program) {
+                            work.push(Trace::Program(f.program));
+                        }
+                        work.extend(f.upvalues.iter().filter_map(|&i| {
+                            (!direct_leaves || !self.upvalues.slot_marked(i as usize))
+                                .then_some(Trace::Cell(i as usize))
+                        }));
                     }
                 }
                 Trace::Userdata(id, forced) => {
@@ -1724,15 +1731,30 @@ impl Vm {
                     if id >= strings::ITERATOR_FIRST {
                         if self.native_closures.mark(id) || forced {
                             let f = &self.native_closures[slot_index(id)];
-                            work.push(Trace::Table(f.env, false));
-                            work.extend(f.captures.iter().copied().filter_map(edge));
+                            if !direct_leaves || !self.tables.marked(f.env.0) {
+                                work.push(Trace::Table(f.env, false));
+                            }
+                            if direct_leaves {
+                                for &value in &f.captures {
+                                    if let Value::String(id) = value {
+                                        self.strings.bytes.mark(id.0);
+                                    } else {
+                                        work.extend(edge(value));
+                                    }
+                                }
+                            } else {
+                                work.extend(f.captures.iter().copied().filter_map(edge));
+                            }
                         }
                     } else if id < 256 {
                         let word = id as usize / 64;
                         let bit = 1u64 << (id % 64);
                         if self.gc.natives[word] & bit == 0 || forced {
                             self.gc.natives[word] |= bit;
-                            work.push(Trace::Table(self.native_environment(id), false));
+                            let env = self.native_environment(id);
+                            if !direct_leaves || !self.tables.marked(env.0) {
+                                work.push(Trace::Table(env, false));
+                            }
                         }
                     }
                 }
@@ -1741,7 +1763,14 @@ impl Vm {
                 Trace::TableSlice(id, cursor) => {
                     self.trace_table_slice(id, cursor, work, &mut modes, direct_leaves)
                 }
-                Trace::CellAgain(i) => work.extend(edge(self.cell_value(i))),
+                Trace::CellAgain(i) => {
+                    let value = self.cell_value(i);
+                    if direct_leaves && let Value::String(id) = value {
+                        self.strings.bytes.mark(id.0);
+                    } else {
+                        work.extend(edge(value));
+                    }
+                }
                 Trace::Program(i) => {
                     if self.programs.mark_slot(i) {
                         work.extend(self.programs[i].constants.iter().copied().filter_map(edge));
@@ -1758,7 +1787,12 @@ impl Vm {
                 }
                 Trace::Cell(i) => {
                     if self.upvalues.mark_slot(i) {
-                        work.extend(edge(self.cell_value(i)));
+                        let value = self.cell_value(i);
+                        if direct_leaves && let Value::String(id) = value {
+                            self.strings.bytes.mark(id.0);
+                        } else {
+                            work.extend(edge(value));
+                        }
                     }
                 }
                 Trace::File(key) => {

@@ -41,30 +41,85 @@ enum State {
     Emit,
 }
 
+// A collision-free table for the reserved spellings. First and last
+// fixed-size chunks overlap for short names and cover every byte.
+#[derive(Clone, Copy)]
+struct Keyword {
+    spelling: u64,
+    len: u8,
+    kind: Kind,
+}
+impl Keyword {
+    const fn new(word: &[u8], kind: Kind) -> Self {
+        let n = word.len();
+        let spelling = if n >= 4 {
+            let head = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            let tail = u32::from_le_bytes([word[n - 4], word[n - 3], word[n - 2], word[n - 1]]);
+            head as u64 | ((tail as u64) << 32)
+        } else if n >= 2 {
+            let head = u16::from_le_bytes([word[0], word[1]]);
+            let tail = u16::from_le_bytes([word[n - 2], word[n - 1]]);
+            head as u64 | ((tail as u64) << 32)
+        } else {
+            0
+        };
+        Self {
+            spelling,
+            len: n as u8,
+            kind,
+        }
+    }
+}
+const KEYWORDS: [Keyword; 64] = {
+    let mut table = [Keyword::new(b"", Kind::Name); 64];
+    table[0] = Keyword::new(b"repeat", Kind::Repeat);
+    table[1] = Keyword::new(b"true", Kind::True);
+    table[5] = Keyword::new(b"local", Kind::Local);
+    table[6] = Keyword::new(b"end", Kind::End);
+    table[9] = Keyword::new(b"nil", Kind::Nil);
+    table[11] = Keyword::new(b"while", Kind::While);
+    table[16] = Keyword::new(b"function", Kind::Function);
+    table[17] = Keyword::new(b"do", Kind::Do);
+    table[19] = Keyword::new(b"in", Kind::In);
+    table[20] = Keyword::new(b"else", Kind::Else);
+    table[24] = Keyword::new(b"false", Kind::False);
+    table[25] = Keyword::new(b"or", Kind::Or);
+    table[26] = Keyword::new(b"break", Kind::Break);
+    table[32] = Keyword::new(b"until", Kind::Until);
+    table[35] = Keyword::new(b"elseif", Kind::ElseIf);
+    table[43] = Keyword::new(b"if", Kind::If);
+    table[49] = Keyword::new(b"not", Kind::Not);
+    table[50] = Keyword::new(b"return", Kind::Return);
+    table[54] = Keyword::new(b"then", Kind::Then);
+    table[58] = Keyword::new(b"and", Kind::And);
+    table[63] = Keyword::new(b"for", Kind::For);
+    table
+};
+
+#[inline]
 pub(crate) fn keyword(text: &[u8]) -> Kind {
-    match text {
-        b"and" => Kind::And,
-        b"break" => Kind::Break,
-        b"do" => Kind::Do,
-        b"else" => Kind::Else,
-        b"elseif" => Kind::ElseIf,
-        b"end" => Kind::End,
-        b"false" => Kind::False,
-        b"for" => Kind::For,
-        b"function" => Kind::Function,
-        b"if" => Kind::If,
-        b"in" => Kind::In,
-        b"local" => Kind::Local,
-        b"nil" => Kind::Nil,
-        b"not" => Kind::Not,
-        b"or" => Kind::Or,
-        b"repeat" => Kind::Repeat,
-        b"return" => Kind::Return,
-        b"then" => Kind::Then,
-        b"true" => Kind::True,
-        b"until" => Kind::Until,
-        b"while" => Kind::While,
-        _ => Kind::Name,
+    let len = text.len();
+    if !(2..=8).contains(&len) {
+        return Kind::Name;
+    }
+    let index = (len + 3 * usize::from(text[0]) + 13 * usize::from(text[len - 1])) & 63;
+    let entry = KEYWORDS[index];
+    if usize::from(entry.len) != len {
+        return Kind::Name;
+    }
+    let spelling = if len >= 4 {
+        let head = u32::from_le_bytes(*text.first_chunk::<4>().unwrap());
+        let tail = u32::from_le_bytes(*text.last_chunk::<4>().unwrap());
+        u64::from(head) | (u64::from(tail) << 32)
+    } else {
+        let head = u16::from_le_bytes(*text.first_chunk::<2>().unwrap());
+        let tail = u16::from_le_bytes(*text.last_chunk::<2>().unwrap());
+        u64::from(head) | (u64::from(tail) << 32)
+    };
+    if spelling == entry.spelling {
+        entry.kind
+    } else {
+        Kind::Name
     }
 }
 
@@ -1606,4 +1661,42 @@ fn closed_long_strings_preserve_tokens_and_borrow_unchanged_bytes() {
             Err(error) => assert_eq!(result, Err(error)),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn packed_keyword_index_requires_exact_spelling() {
+    for (word, kind) in [
+        (b"and".as_slice(), Kind::And),
+        (b"break".as_slice(), Kind::Break),
+        (b"do".as_slice(), Kind::Do),
+        (b"else".as_slice(), Kind::Else),
+        (b"elseif".as_slice(), Kind::ElseIf),
+        (b"end".as_slice(), Kind::End),
+        (b"false".as_slice(), Kind::False),
+        (b"for".as_slice(), Kind::For),
+        (b"function".as_slice(), Kind::Function),
+        (b"if".as_slice(), Kind::If),
+        (b"in".as_slice(), Kind::In),
+        (b"local".as_slice(), Kind::Local),
+        (b"nil".as_slice(), Kind::Nil),
+        (b"not".as_slice(), Kind::Not),
+        (b"or".as_slice(), Kind::Or),
+        (b"repeat".as_slice(), Kind::Repeat),
+        (b"return".as_slice(), Kind::Return),
+        (b"then".as_slice(), Kind::Then),
+        (b"true".as_slice(), Kind::True),
+        (b"until".as_slice(), Kind::Until),
+        (b"while".as_slice(), Kind::While),
+    ] {
+        assert_eq!(keyword(word), kind);
+        for at in 0..word.len() {
+            let mut spelling = word.to_vec();
+            spelling[at] = b'_';
+            assert_eq!(keyword(&spelling), Kind::Name);
+        }
+    }
+    assert_eq!(keyword(b""), Kind::Name);
+    assert_eq!(keyword(b"a"), Kind::Name);
+    assert_eq!(keyword(b"functionx"), Kind::Name);
 }
