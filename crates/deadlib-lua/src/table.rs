@@ -1,5 +1,6 @@
 //! Array storage and indexed hash entries with deletion-safe linear iteration.
 
+mod fractions;
 mod native51;
 pub(crate) mod sort;
 use crate::memory::fallible::SliceExt;
@@ -7,6 +8,7 @@ use crate::memory::{Buffer, HashSlots, Memory, Unique};
 use crate::{
     Error, ErrorKind, FunctionId, ParserPrototypeId, StringId, TableId, ThreadId, UserdataId, Value,
 };
+use fractions::Fractions;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug)]
@@ -323,7 +325,7 @@ enum ArrayStorage {
         // Every slot equals its one-based index. Any writable view clears it.
         is_sequence: bool,
     },
-    Scalars(Buffer<Scalar>),
+    Scalars(ScalarArray),
     // A dense native triplet needs no separate allocation for its values.
     Triplet {
         memory: Memory,
@@ -334,6 +336,11 @@ enum ArrayStorage {
         values: &'static [Value],
         sorted: bool,
     },
+}
+
+enum ScalarArray {
+    Values(Buffer<Scalar>),
+    Fractions(Fractions),
 }
 
 // Most IEEE numbers leave room for these three scalar tags. A number with
@@ -401,6 +408,16 @@ impl Default for ArrayStorage {
     }
 }
 
+impl ScalarArray {
+    #[inline]
+    fn get(&self, index: usize) -> Option<Value> {
+        match self {
+            Self::Values(values) => values.get(index).copied().map(Scalar::value),
+            Self::Fractions(array) => array.get(index),
+        }
+    }
+}
+
 impl ArrayStorage {
     fn heap(values: Buffer<Value>) -> Self {
         Self::Heap {
@@ -412,14 +429,16 @@ impl ArrayStorage {
     fn memory(&self) -> &Memory {
         match self {
             Self::Heap { values, .. } => values.memory(),
-            Self::Scalars(values) => values.memory(),
+            Self::Scalars(ScalarArray::Values(values)) => values.memory(),
+            Self::Scalars(ScalarArray::Fractions(array)) => array.values.memory(),
             Self::Triplet { memory, .. } | Self::SharedScalars { memory, .. } => memory,
         }
     }
 
     fn len(&self) -> usize {
         match self {
-            Self::Scalars(values) => values.len(),
+            Self::Scalars(ScalarArray::Values(values)) => values.len(),
+            Self::Scalars(ScalarArray::Fractions(array)) => array.values.len(),
             _ => self.wide().len(),
         }
     }
@@ -430,20 +449,28 @@ impl ArrayStorage {
 
     fn get(&self, index: usize) -> Option<Value> {
         match self {
-            Self::Scalars(values) => values.get(index).copied().map(Scalar::value),
+            Self::Scalars(array) => array.get(index),
             _ => self.wide().get(index).copied(),
         }
     }
 
     fn iter(&self) -> impl DoubleEndedIterator<Item = Value> + '_ {
-        let (scalars, values) = match self {
-            Self::Scalars(values) => (&values[..], &[][..]),
-            _ => (&[][..], self.wide()),
+        let (values, scalars, fractions, divisor) = match self {
+            Self::Scalars(ScalarArray::Values(values)) => (&[][..], &values[..], &[][..], 1),
+            Self::Scalars(ScalarArray::Fractions(array)) => {
+                (&[][..], &[][..], &array.values[..], array.divisor)
+            }
+            _ => (self.wide(), &[][..], &[][..], 1),
         };
         values
             .iter()
             .copied()
             .chain(scalars.iter().copied().map(Scalar::value))
+            .chain(
+                fractions
+                    .iter()
+                    .map(move |&code| Fractions::value(code, divisor)),
+            )
     }
 
     fn as_values(&self) -> Option<&[Value]> {
@@ -488,18 +515,21 @@ impl ArrayStorage {
     fn allocated_capacity(&self) -> usize {
         match self {
             Self::Heap { values, .. } => values.capacity(),
-            Self::Scalars(values) => values.capacity(),
+            Self::Scalars(ScalarArray::Values(values)) => values.capacity(),
+            Self::Scalars(ScalarArray::Fractions(array)) => array.values.capacity(),
             Self::Triplet { .. } | Self::SharedScalars { .. } => 0,
         }
     }
 
     fn heap_bytes(&self) -> usize {
-        let slot_bytes = if matches!(self, Self::Scalars(_)) {
-            size_of::<Scalar>()
-        } else {
-            size_of::<Value>()
-        };
-        self.allocated_capacity() * slot_bytes
+        match self {
+            Self::Heap { values, .. } => values.capacity() * size_of::<Value>(),
+            Self::Scalars(ScalarArray::Values(values)) => values.capacity() * size_of::<Scalar>(),
+            Self::Scalars(ScalarArray::Fractions(array)) => {
+                array.values.capacity() * size_of::<u16>()
+            }
+            Self::Triplet { .. } | Self::SharedScalars { .. } => 0,
+        }
     }
 
     fn try_make_writable(&mut self, capacity: usize) -> Result<(), Error> {
@@ -514,10 +544,15 @@ impl ArrayStorage {
     fn expand(&mut self, capacity: usize) -> Result<(), Error> {
         let mut copy = Buffer::new_in(self.memory().clone());
         copy.try_reserve_exact(self.len().max(capacity))?;
-        if let Self::Scalars(values) = self {
-            copy.extend_with(values.len(), |index| values[index].value());
-        } else {
-            copy.extend_from_slice(self.wide());
+        match self {
+            Self::Scalars(ScalarArray::Values(values)) => {
+                copy.extend_with(values.len(), |index| values[index].value())
+            }
+            Self::Scalars(ScalarArray::Fractions(array)) => copy
+                .extend_with(array.values.len(), |index| {
+                    Fractions::value(array.values[index], array.divisor)
+                }),
+            _ => copy.extend_from_slice(self.wide()),
         }
         *self = Self::heap(copy);
         Ok(())
@@ -533,14 +568,39 @@ impl ArrayStorage {
         if !values.iter().all(|&value| Scalar::new(value).is_some()) {
             return Ok(false);
         }
+        if let Some(array) = Fractions::try_appending(values, value, self.memory())? {
+            *self = Self::Scalars(ScalarArray::Fractions(array));
+            return Ok(true);
+        }
         let mut compact = Buffer::new_in(self.memory().clone());
         compact.try_reserve_exact(values.len().saturating_mul(2))?;
         compact.extend_with(values.len(), |i| {
             Scalar::new(values[i]).expect("validated scalar")
         });
         compact.push(last);
-        *self = Self::Scalars(compact);
+        *self = Self::Scalars(ScalarArray::Values(compact));
         Ok(true)
+    }
+
+    #[cold]
+    fn widen_fraction_write(&mut self, index: usize, value: Scalar) -> Result<(), Error> {
+        let Self::Scalars(ScalarArray::Fractions(array)) = self else {
+            unreachable!("fraction array")
+        };
+        let mut scalars = Buffer::new_in(array.values.memory().clone());
+        let len = array.values.len();
+        scalars.try_reserve_exact(len.max(index + 1))?;
+        scalars.extend_with(len, |i| {
+            Scalar::new(Fractions::value(array.values[i], array.divisor))
+                .expect("a fraction is a scalar")
+        });
+        if index == len {
+            scalars.push(value);
+        } else {
+            scalars[index] = value;
+        }
+        *self = Self::Scalars(ScalarArray::Values(scalars));
+        Ok(())
     }
 }
 
@@ -849,7 +909,15 @@ impl Table {
         debug_assert!(self.metatable().is_none() && self.host_state().is_none());
         let memory = self.array.memory();
         let array = match &self.array {
-            ArrayStorage::Scalars(values) => ArrayStorage::Scalars(copy(values, memory)?),
+            ArrayStorage::Scalars(ScalarArray::Values(values)) => {
+                ArrayStorage::Scalars(ScalarArray::Values(copy(values, memory)?))
+            }
+            ArrayStorage::Scalars(ScalarArray::Fractions(array)) => {
+                ArrayStorage::Scalars(ScalarArray::Fractions(Fractions {
+                    values: copy(&array.values, memory)?,
+                    divisor: array.divisor,
+                }))
+            }
             _ => ArrayStorage::heap(copy(self.array.wide(), memory)?),
         };
         let hash = if let Some(part) = &self.hash {
@@ -1354,10 +1422,16 @@ impl Table {
         if self.metatable().is_some() || matches!(self.array, ArrayStorage::SharedScalars { .. }) {
             return false;
         }
-        if let ArrayStorage::Scalars(values) = &self.array {
+        if let ArrayStorage::Scalars(ScalarArray::Values(values)) = &self.array {
             return values
                 .get(..len)
                 .is_some_and(|values| !numbers || values.iter().all(|value| value.number()));
+        }
+        if let ArrayStorage::Scalars(ScalarArray::Fractions(array)) = &self.array {
+            return array
+                .values
+                .get(..len)
+                .is_some_and(|values| !numbers || values.iter().copied().all(Fractions::number));
         }
         self.array.wide().get(..len).is_some_and(|values| {
             values.iter().all(|value| match value {
@@ -1377,7 +1451,7 @@ impl Table {
         less: impl FnMut(Value, Value) -> bool,
     ) -> Result<(), sort::Failure> {
         self.touch_array();
-        if let ArrayStorage::Scalars(values) = &mut self.array {
+        if let ArrayStorage::Scalars(ScalarArray::Values(values)) = &mut self.array {
             let values = &mut values[..len];
             if identical_is_noop
                 && values
@@ -1387,6 +1461,24 @@ impl Table {
                 return Ok(());
             }
             return sort::scalar_with(values, after, before, Scalar::value, less);
+        }
+        if let ArrayStorage::Scalars(ScalarArray::Fractions(array)) = &mut self.array {
+            let values = &mut array.values[..len];
+            if identical_is_noop
+                && values
+                    .split_first()
+                    .is_none_or(|(first, rest)| rest.iter().all(|value| value == first))
+            {
+                return Ok(());
+            }
+            let divisor = array.divisor;
+            return sort::scalar_with(
+                values,
+                after,
+                before,
+                |code| Fractions::value(code, divisor),
+                less,
+            );
         }
         let values = &mut self.array.wide_mut()[..len];
         if identical_is_noop
@@ -1405,7 +1497,20 @@ impl Table {
         if let ArrayStorage::SharedScalars { values, sorted, .. } = &self.array {
             return *sorted && len <= values.len();
         }
-        if let ArrayStorage::Scalars(values) = &self.array {
+        if let ArrayStorage::Scalars(ScalarArray::Fractions(array)) = &mut self.array {
+            let Some(values) = array.values.get_mut(..len) else {
+                return false;
+            };
+            if !values.iter().copied().all(Fractions::number) {
+                return false;
+            }
+            // Every value has the same positive divisor, so numerator order
+            // is value order and equal numerators have identical Lua bits.
+            values.sort_unstable();
+            self.touch_array();
+            return true;
+        }
+        if let ArrayStorage::Scalars(ScalarArray::Values(values)) = &self.array {
             let Some(values) = values.get(..len) else {
                 return false;
             };
@@ -1416,7 +1521,7 @@ impl Table {
                 return false;
             }
             self.touch_array();
-            let ArrayStorage::Scalars(values) = &mut self.array else {
+            let ArrayStorage::Scalars(ScalarArray::Values(values)) = &mut self.array else {
                 unreachable!("validated compact array");
             };
             values[..len]
@@ -1618,11 +1723,16 @@ impl Table {
             && !self.hash_part().may_have_array_keys
             && value != Value::Nil
         {
-            if let ArrayStorage::Scalars(values) = &mut self.array {
+            if let ArrayStorage::Scalars(ScalarArray::Values(values)) = &mut self.array {
                 let Some(value) = Scalar::new(value) else {
                     return false;
                 };
                 values.push(value);
+            } else if let ArrayStorage::Scalars(ScalarArray::Fractions(array)) = &mut self.array {
+                let Some(code) = Fractions::encode(value, array.divisor) else {
+                    return false;
+                };
+                array.values.push(code);
             } else {
                 self.array.heap_mut().push(value);
             }
@@ -1738,18 +1848,29 @@ impl Table {
             return None;
         }
         if step == 1
-            && let ArrayStorage::Scalars(values) = &mut self.array
-            && let Some(scalar) = repeated.and_then(Scalar::new)
+            && let Some(value) = repeated
             && let Some(start) = index.checked_sub(1).and_then(|i| usize::try_from(i).ok())
             && let Ok(count) = usize::try_from(count)
             && let Some(end) = start.checked_add(count)
-            && let Some(slots) = values.get_mut(start..end)
         {
-            slots.fill(scalar);
-            if count != 0 {
-                self.touch_array();
+            let filled = match &mut self.array {
+                ArrayStorage::Scalars(ScalarArray::Values(values)) => values
+                    .get_mut(start..end)
+                    .zip(Scalar::new(value))
+                    .map(|(slots, scalar)| slots.fill(scalar)),
+                ArrayStorage::Scalars(ScalarArray::Fractions(array)) => array
+                    .values
+                    .get_mut(start..end)
+                    .zip(Fractions::encode(value, array.divisor))
+                    .map(|(slots, code)| slots.fill(code)),
+                _ => None,
+            };
+            if filled.is_some() {
+                if count != 0 {
+                    self.touch_array();
+                }
+                return Some(count as u64);
             }
-            return Some(count as u64);
         }
         for written in 0..count {
             let number = index as f64;
@@ -1789,13 +1910,20 @@ impl Table {
                     if old.to_bits() == new.to_bits()
             );
         }
-        if let ArrayStorage::Scalars(values) = &mut self.array {
+        if let ArrayStorage::Scalars(ScalarArray::Values(values)) = &mut self.array {
             let (Some(slot), Some(value)) = (values.get_mut(index), Scalar::new(value)) else {
                 return false;
             };
             *slot = value;
             self.touch_array_at(index);
             return true;
+        }
+        if let ArrayStorage::Scalars(ScalarArray::Fractions(array)) = &mut self.array {
+            if array.replace(index, value) {
+                self.touch_array_at(index);
+                return true;
+            }
+            return false;
         }
         let Some(slot) = self.array.wide_mut().get_mut(index) else {
             return false;
@@ -2202,7 +2330,7 @@ impl Table {
         let array = array_index(key);
         if let Some(i) = array {
             let migrate = i == self.array.len() && self.hash_part().may_have_array_keys;
-            if let ArrayStorage::Scalars(values) = &mut self.array
+            if let ArrayStorage::Scalars(ScalarArray::Values(values)) = &mut self.array
                 && let Some(scalar) = Scalar::new(value)
             {
                 if let Some(slot) = values.get_mut(i) {
@@ -2215,6 +2343,11 @@ impl Table {
                     self.touch_array();
                     return Ok(());
                 }
+            }
+            if matches!(self.array, ArrayStorage::Scalars(ScalarArray::Fractions(_)))
+                && self.try_set_fraction(i, value, migrate)?
+            {
+                return Ok(());
             }
             if i < self.array.len() || (i == self.array.len() && value != Value::Nil) {
                 self.array.try_make_writable(i + 1)?;
@@ -2344,6 +2477,40 @@ impl Table {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn try_set_fraction(
+        &mut self,
+        index: usize,
+        value: Value,
+        migrate: bool,
+    ) -> Result<bool, Error> {
+        let ArrayStorage::Scalars(ScalarArray::Fractions(array)) = &mut self.array else {
+            unreachable!("fraction array")
+        };
+        let len = array.values.len();
+        if index > len || (index == len && (value == Value::Nil || migrate)) {
+            return Ok(false);
+        }
+        if let Some(code) = Fractions::encode(value, array.divisor) {
+            if index < len {
+                array.values[index] = code;
+            } else {
+                array.values.try_push(code)?;
+            }
+        } else if let Some(scalar) = Scalar::new(value) {
+            self.array.widen_fraction_write(index, scalar)?;
+        } else {
+            return Ok(false);
+        }
+        if index < len {
+            self.touch_array_at(index);
+        } else {
+            self.touch_array();
+        }
+        Ok(true)
+    }
+
     fn append_hash_entry(&mut self, key: Key, value: Value, slot: usize, index: u32, hash: usize) {
         let part = self.hash_part_mut();
         part.slots[slot] = index | Self::slot_tag(part.slots.len(), hash).0;
@@ -2465,10 +2632,16 @@ impl Table {
         hi
     }
     pub(crate) fn max_numeric_key(&self) -> f64 {
-        let mut maximum = if let ArrayStorage::Scalars(values) = &self.array {
+        let mut maximum = if let ArrayStorage::Scalars(ScalarArray::Values(values)) = &self.array {
             values
                 .iter()
                 .rposition(|value| *value != Scalar::NIL)
+                .map_or(0.0, |index| (index + 1) as f64)
+        } else if let ArrayStorage::Scalars(ScalarArray::Fractions(array)) = &self.array {
+            array
+                .values
+                .iter()
+                .rposition(|&code| code != Fractions::NIL)
                 .map_or(0.0, |index| (index + 1) as f64)
         } else if let Some((Value::Nil, rest)) = self.array.wide().split_last() {
             let live = |value: &Value| !matches!(value, Value::Nil);
@@ -2575,7 +2748,7 @@ impl Table {
             };
             (self.array.len(), index + 1)
         };
-        if let ArrayStorage::Scalars(values) = &self.array {
+        if let ArrayStorage::Scalars(ScalarArray::Values(values)) = &self.array {
             if let Some(offset) = values[array..]
                 .iter()
                 .position(|value| *value != Scalar::NIL)
@@ -2584,6 +2757,17 @@ impl Table {
                 return Ok(Some((
                     Value::Number((index + 1) as f64),
                     values[index].value(),
+                )));
+            }
+        } else if let ArrayStorage::Scalars(ScalarArray::Fractions(fractions)) = &self.array {
+            if let Some(offset) = fractions.values[array..]
+                .iter()
+                .position(|&code| code != Fractions::NIL)
+            {
+                let index = array + offset;
+                return Ok(Some((
+                    Value::Number((index + 1) as f64),
+                    Fractions::value(fractions.values[index], fractions.divisor),
                 )));
             }
         } else if let Some((&value, rest)) = self.array.wide()[array..].split_first() {
@@ -2626,6 +2810,40 @@ mod allocation_tests {
     use crate::allocation_probe::probe;
     fn hash_key(n: i32) -> Value {
         Value::Number(-f64::from(n))
+    }
+
+    #[test]
+    fn fraction_array_sorts_exact_values_and_preserves_a_failed_widening() {
+        let mut table = Table::default();
+        let expected = |index: i32| Value::Number(f64::from(601 - index) / 1009.0);
+        for index in 1..=600 {
+            table
+                .set(Value::Number(f64::from(index)), expected(index))
+                .unwrap();
+        }
+        assert!(matches!(
+            table.array,
+            ArrayStorage::Scalars(ScalarArray::Fractions(_))
+        ));
+        assert!(table.sort_finite_numbers(600));
+        for index in 1..=600 {
+            assert_eq!(table.get_integer(i64::from(index)), expected(601 - index));
+        }
+
+        let key = Value::Number(1.0);
+        let value = Value::Number(-0.0);
+        let (failed, _) = probe(1, || table.set(key, value));
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::Memory);
+        assert!(matches!(
+            table.array,
+            ArrayStorage::Scalars(ScalarArray::Fractions(_))
+        ));
+        assert_eq!(table.get(key), expected(600));
+
+        table.set(key, value).unwrap();
+        assert!(matches!(table.array, ArrayStorage::Scalars(_)));
+        assert!(matches!(table.get(key), Value::Number(n) if n.to_bits() == (-0.0_f64).to_bits()));
+        assert_eq!(table.get_integer(600), expected(1));
     }
 
     #[test]
