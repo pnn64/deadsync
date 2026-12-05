@@ -1,28 +1,28 @@
 use super::fallible;
 use crate::{
     Error,
-    bytecode::{DebugCall, DebugLocal, DebugName, DebugNames},
+    bytecode::{DebugCall, DebugLocal, DebugName, DebugNames, WideNameRange},
 };
-use std::{fmt, mem::MaybeUninit, ops::Range, ptr, slice};
+use std::{fmt, mem::MaybeUninit, ptr, slice};
 
-type Word = MaybeUninit<usize>;
+type Word = MaybeUninit<u32>;
 
 // The record arrays precede the active lines and byte pools. Each record
 // leaves the next array suitably aligned without padding.
 const _: () = {
-    assert!(align_of::<Range<usize>>() <= align_of::<Word>());
+    assert!(align_of::<WideNameRange>() <= align_of::<Word>());
     assert!(align_of::<DebugName>() <= align_of::<u32>());
     assert!(align_of::<DebugLocal>() <= align_of::<u32>());
     assert!(align_of::<DebugCall>() == align_of::<Word>());
     assert!(size_of::<DebugCall>() % size_of::<Word>() == 0);
     assert!(size_of::<DebugLocal>() >= align_of::<DebugCall>());
     assert!(align_of::<u32>() <= align_of::<Word>());
-    assert!(size_of::<Range<usize>>() % align_of::<u32>() == 0);
+    assert!(size_of::<WideNameRange>() % align_of::<u32>() == 0);
     assert!(size_of::<DebugName>() % align_of::<u32>() == 0);
     assert!(size_of::<DebugLocal>() % align_of::<u32>() == 0);
     assert!(size_of::<DebugCall>() % align_of::<u32>() == 0);
     // The packed block contains no separately owned records.
-    assert!(!std::mem::needs_drop::<Range<usize>>());
+    assert!(!std::mem::needs_drop::<WideNameRange>());
     assert!(!std::mem::needs_drop::<DebugName>());
     assert!(!std::mem::needs_drop::<DebugLocal>());
     assert!(!std::mem::needs_drop::<DebugCall>());
@@ -192,13 +192,9 @@ impl PackedDebug {
                 .ok_or_else(Error::memory)
         }
 
-        let wide_end = end::<Range<usize>>(0, names.wide.len())?;
+        let wide_end = end::<WideNameRange>(0, names.wide.len())?;
         let upvalue_end = end::<DebugName>(wide_end, upvalues.len())?;
-        // The only padding follows the local records; the typed view
-        // rounds its length down, so this cannot add another local.
-        let local_end = end::<DebugLocal>(upvalue_end, locals.len())?
-            .checked_next_multiple_of(align_of::<DebugCall>())
-            .ok_or_else(Error::memory)?;
+        let local_end = end::<DebugLocal>(upvalue_end, locals.len())?;
         let call_end = end::<DebugCall>(local_end, calls.len())?;
         let line_end = end::<u32>(call_end, lines.len())?;
         let name_end = end::<u8>(line_end, names.bytes.len())?;
@@ -293,7 +289,7 @@ impl PackedDebug {
         self.view(self.ends.get(WIDE_NAMES), self.ends.get(UPVALUES))
     }
 
-    pub(crate) fn wide_names(&self) -> &[Range<usize>] {
+    pub(crate) fn wide_names(&self) -> &[WideNameRange] {
         self.view(0, self.ends.get(WIDE_NAMES))
     }
 
@@ -418,12 +414,7 @@ mod tests {
             let name = DebugName::store(&mut names, b"call").unwrap();
             let mut calls = Vec::with_capacity(initial_capacity);
             for pc in 1..=64 {
-                calls.push(DebugCall {
-                    pc,
-                    name,
-                    kind: NameKind::Local,
-                    temporaries: 0..1,
-                });
+                calls.push(DebugCall::new(pc, name, NameKind::Local, 0..1).unwrap());
             }
             let original = calls.as_ptr().cast::<Word>();
             let mut locals = vec![DebugLocal {
@@ -454,7 +445,7 @@ mod tests {
             for (index, call) in packed.calls().iter().enumerate() {
                 assert_eq!(call.pc, index as u32 + 1);
                 assert_eq!(call.name.bytes(&packed), Some(&b"call"[..]));
-                assert_eq!(call.temporaries, 0..1);
+                assert_eq!(call.temporary_range(), Some(0..1));
             }
             let cloned = packed.clone();
             assert_eq!(cloned.calls()[63].pc, 64);
@@ -476,12 +467,15 @@ mod tests {
             end: 1,
             register: 0,
         }];
-        let mut calls = vec![DebugCall {
-            pc: 1,
-            name: DebugName::store(&mut names, b"call").unwrap(),
-            kind: NameKind::Local,
-            temporaries: 0..2,
-        }];
+        let mut calls = vec![
+            DebugCall::new(
+                1,
+                DebugName::store(&mut names, b"call").unwrap(),
+                NameKind::Local,
+                0..2,
+            )
+            .unwrap(),
+        ];
         let mut packed = PackedDebug::default();
         packed
             .try_replace(

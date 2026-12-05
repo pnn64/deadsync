@@ -233,8 +233,9 @@ impl Writer {
                 NameKind::Field => 4,
                 NameKind::Method => 5,
             })?;
-            w.u32(call.temporaries.start)?;
-            w.u32(call.temporaries.end)
+            let range = call.temporary_range()?;
+            w.u32(range.start)?;
+            w.u32(range.end)
         })?;
         self.list(p.debug.active_lines(), |w, line| {
             w.u32(p.adjust_line(*line))
@@ -441,12 +442,7 @@ impl<'a> Reader<'a> {
                 5 => NameKind::Method,
                 _ => return None,
             };
-            Some(DebugCall {
-                pc,
-                name,
-                kind,
-                temporaries: r.u32()?..r.u32()?,
-            })
+            DebugCall::new(pc, name, kind, r.u32()?..r.u32()?)
         })?;
         let active_lines = self.words()?;
         let hooks = self.metadata_words(instructions.code().len())?;
@@ -471,7 +467,7 @@ impl<'a> Reader<'a> {
         if packed > u32::MAX as usize {
             self.charge(size_of::<[usize; 7]>())?;
         }
-        self.charge(packed.checked_next_multiple_of(size_of::<usize>())? - covered)?;
+        self.charge(packed.checked_next_multiple_of(size_of::<u32>())? - covered)?;
         let native = if self.boolean()? {
             self.charge(size_of::<NativeDebug>())?;
             Some(Box::new(NativeDebug {

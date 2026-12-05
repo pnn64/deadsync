@@ -228,12 +228,36 @@ pub(crate) struct NativeDebug {
     pub wire: crate::chunk51::Wire,
 }
 
+/// Uncommon wide name ranges retain full usize offsets but use the same
+/// four-byte alignment as the packed records. Their fields are copied by value.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, packed(4))]
+pub(crate) struct WideNameRange {
+    start: usize,
+    end: usize,
+}
+impl WideNameRange {
+    fn new(range: std::ops::Range<usize>) -> Self {
+        Self {
+            start: range.start,
+            end: range.end,
+        }
+    }
+    fn range(self) -> std::ops::Range<usize> {
+        self.start..self.end
+    }
+}
+const _: () = {
+    assert!(size_of::<WideNameRange>() == size_of::<std::ops::Range<usize>>());
+    assert!(align_of::<WideNameRange>() == 4);
+};
+
 /// All debug names belong to the prototype's packed debug storage. Only a
 /// pool larger than the ordinary 32-bit offsets needs an extra range table.
 #[derive(Default)]
 pub(crate) struct DebugNames {
     pub(crate) bytes: Vec<u8>,
-    pub(crate) wide: Vec<std::ops::Range<usize>>,
+    pub(crate) wide: Vec<WideNameRange>,
 }
 
 impl DebugNames {
@@ -263,7 +287,7 @@ impl DebugName {
             })
         } else {
             let index = u32::try_from(pool.wide.len()).map_err(|_| Error::memory())?;
-            pool.wide.try_push(start..end)?;
+            pool.wide.try_push(WideNameRange::new(start..end))?;
             Ok(Self {
                 start: index,
                 end: 1,
@@ -285,7 +309,7 @@ impl DebugName {
     pub(crate) fn bytes<'a>(&self, storage: &'a PackedDebug) -> Option<&'a [u8]> {
         let range = match self.end {
             0 => return None,
-            1 => storage.wide_names().get(self.start as usize)?.clone(),
+            1 => storage.wide_names().get(self.start as usize)?.range(),
             end => self.start as usize..(end - 2) as usize,
         };
         storage.names().get(range)
@@ -298,7 +322,7 @@ fn debug_name_ranges_cover_pool_constants_and_wide_offsets() {
     let mut names = DebugNames::default();
     let empty = DebugName::store(&mut names, b"").unwrap();
     let text = DebugName::store(&mut names, b"abc\0def").unwrap();
-    names.wide.push(1..4);
+    names.wide.push(WideNameRange::new(1..4));
     let wide = DebugName { start: 0, end: 1 };
     let constant = DebugName::constant(u32::MAX);
     let mut upvalues = vec![empty, text, wide];
@@ -356,13 +380,43 @@ impl NameKind {
 }
 
 #[derive(Clone, Debug)]
-// The call workspace can become the word-aligned published debug block.
-#[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+// The four-byte aligned call workspace can become the published debug block.
 pub(crate) struct DebugCall {
     pub pc: u32,
     pub name: DebugName,
     pub kind: NameKind,
-    pub temporaries: std::ops::Range<u32>,
+    temporary_start: u32,
+    // Verified call temporaries are distinct, increasing u8 registers below
+    // the call's base register, so no valid range can exceed 255 items.
+    temporary_len: u8,
+}
+const _: () = assert!(size_of::<DebugCall>() == 20);
+
+impl DebugCall {
+    pub(crate) fn new(
+        pc: u32,
+        name: DebugName,
+        kind: NameKind,
+        temporaries: std::ops::Range<u32>,
+    ) -> Option<Self> {
+        Some(Self {
+            pc,
+            name,
+            kind,
+            temporary_start: temporaries.start,
+            temporary_len: u8::try_from(temporaries.end.checked_sub(temporaries.start)?).ok()?,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn temporary_range(&self) -> Option<std::ops::Range<u32>> {
+        Some(
+            self.temporary_start
+                ..self
+                    .temporary_start
+                    .checked_add(u32::from(self.temporary_len))?,
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1343,16 +1397,16 @@ impl Prototype {
                 let Some(i) = code.get(c.pc as usize) else {
                     return true;
                 };
+                let Some(range) = c.temporary_range() else {
+                    return true;
+                };
                 !matches!(i.op, Op::Call | Op::TailCall | Op::CallIter)
                     || self.call_name_bytes(c).is_none()
-                    || c.temporaries.start > c.temporaries.end
-                    || c.temporaries.end as usize > self.debug.temporaries().len()
-                    || self.debug.temporaries()
-                        [c.temporaries.start as usize..c.temporaries.end as usize]
+                    || range.end as usize > self.debug.temporaries().len()
+                    || self.debug.temporaries()[range.start as usize..range.end as usize]
                         .windows(2)
                         .any(|r| r[0] >= r[1])
-                    || self.debug.temporaries()
-                        [c.temporaries.start as usize..c.temporaries.end as usize]
+                    || self.debug.temporaries()[range.start as usize..range.end as usize]
                         .iter()
                         .any(|&r| {
                             r >= i.a
@@ -1872,7 +1926,11 @@ mod tests {
                         .debug
                         .storage = PackedDebug::default()
                 }
-                8 => proto.debug.storage.calls_mut()[0].temporaries = 0..u32::MAX,
+                8 => {
+                    let call = &mut proto.debug.storage.calls_mut()[0];
+                    call.temporary_start = u32::MAX;
+                    call.temporary_len = 1;
+                }
                 6 | 9 => {
                     let debug = &proto.debug;
                     let mut upvalues = debug.upvalues().to_vec();
@@ -1888,7 +1946,8 @@ mod tests {
                         lines = vec![3, 2];
                     } else {
                         temporaries = vec![proto.code()[calls[0].pc as usize].a];
-                        calls[0].temporaries = 0..1;
+                        calls[0].temporary_start = 0;
+                        calls[0].temporary_len = 1;
                     }
                     proto
                         .debug
@@ -1918,4 +1977,16 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_debug_call_ranges_keep_full_offsets() {
+    let name = DebugName::constant(0);
+    for range in [0..0, 0..255, u32::MAX - 255..u32::MAX, u32::MAX..u32::MAX] {
+        let call = DebugCall::new(1, name, NameKind::Global, range.clone()).unwrap();
+        assert_eq!(call.temporary_range(), Some(range));
+    }
+    assert!(DebugCall::new(1, name, NameKind::Global, 0..256).is_none());
+    assert!(DebugCall::new(1, name, NameKind::Global, 8..7).is_none());
 }

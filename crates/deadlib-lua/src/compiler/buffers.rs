@@ -44,15 +44,11 @@ impl Pool {
             return;
         }
         let index = capacity - MIN_INSTRUCTIONS;
-        if self
-            .entries
-            .as_ref()
-            .is_some_and(|entries| {
-                entries.slots[index].is_some_and(|slot| {
-                    entries.buffers[usize::from(slot.get()) - 1].len() == MAX_PER_SIZE
-                })
+        if self.entries.as_ref().is_some_and(|entries| {
+            entries.slots[index].is_some_and(|slot| {
+                entries.buffers[usize::from(slot.get()) - 1].len() == MAX_PER_SIZE
             })
-        {
+        }) {
             return;
         }
         let Some(recycled) = data.take_reusable_prototype(MAX_RETAINED_BYTES - self.retained)
