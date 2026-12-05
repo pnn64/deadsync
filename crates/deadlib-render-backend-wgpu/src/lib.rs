@@ -26,6 +26,9 @@ use std::{
 use wgpu::util::DeviceExt;
 use deadlib_window::window::Window;
 
+mod block_on;
+use block_on::block_on;
+
 const WGPU_IMAGE_WAIT_THRESHOLD_US: u32 = 1_000;
 const WGPU_BACK_PRESSURE_THRESHOLD_US: u32 = 1_000;
 const WGPU_TMESH_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -582,7 +585,7 @@ fn init(
     let surface = instance
         .create_surface(surface_target)
         .map_err(|e| format!("Failed to create wgpu surface: {e}"))?;
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: Some(&surface),
         force_fallback_adapter: false,
@@ -616,7 +619,7 @@ fn init(
     } else {
         wgpu::Limits::default()
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("wgpu render device"),
         required_features,
         required_limits,
@@ -1155,7 +1158,7 @@ pub fn create_texture(
     // Native wgpu resolves these immediately, without waiting for GPU work.
     // Report allocation failure before secondary invalid-resource errors.
     for scope in [out_of_memory, internal, validation] {
-        if let Some(error) = pollster::block_on(scope.pop()) {
+        if let Some(error) = block_on(scope.pop()) {
             return Err(error.into());
         }
     }
