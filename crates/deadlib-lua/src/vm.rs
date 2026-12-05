@@ -2420,6 +2420,7 @@ impl Vm {
         let mut forwarding_cache = forwarding::Cache::default();
         let mut table_literal_cache = table_literals::Cache::default();
         let mut triplet_sites = fresh_triplet::Sites::default();
+        let mut literal_delimiters = native_fast::LiteralDelimiters::default();
         let mut field_hints = [[0; 2]; simple::FIELD_HINTS];
         let mut reduction_retry: Option<reductions::Retry> = None;
         'frames: loop {
@@ -3017,6 +3018,7 @@ impl Vm {
                                 prototype,
                                 &mut pc,
                                 error_line,
+                                &mut literal_delimiters,
                             )
                         {
                             numeric_checkpoint_ready = self.open_upvalues.is_empty();
