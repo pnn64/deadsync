@@ -111,6 +111,17 @@ If the profile came from a build with an explicit Cargo host target, including
 this runner's `--pgo` training mode, also pass `--pgo-profile-explicit-target`.
 Rust uses different function identifiers for native and explicit-target builds.
 
+To measure a build for the current machine (not the portable release), provide
+the same CPU flags during profile generation, profile use, and allocation
+measurement. The runner records explicit Rust flag overrides in each report.
+For example, on Linux x86-64:
+
+```sh
+RUSTFLAGS="-C target-cpu=native" python crates/deadlib-lua/benches/run_lua51.py --pgo-independent --luajit-source /path/to/luajit --samples 31
+```
+
+This does not change the repository's portable build configuration.
+
 The bootstrap uses the upstream `_U` flag for portable tests, disables the
 optional internal C test module `T`, seeds the RNG, and selects the C locale.
 It does not set `_soft`; the large generated-program and sorting branches run

@@ -420,6 +420,8 @@ def main() -> None:
                "_U=true, T=nil, seeded RNG, C locale; no soft-mode workload reduction",
         source=manifest, source_hashes=hashes, build_command=command,
         binary=str(binary), binary_sha256=sha256(binary), target=args.target, cpu=args.cpu, rows=rows,
+        build_rustflags={key: environment[key] for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")
+                         if key in environment},
     )
     if pgo is not None:
         metadata["profile_guided"] = pgo
