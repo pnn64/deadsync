@@ -1078,12 +1078,13 @@ impl<'a> Compiler<'a> {
             f.debug_hidden[word + 1..].fill(0);
         }
     }
-    fn live_register(&mut self, register: u16) {
+    fn live_register(&mut self, register: u16) -> bool {
         if register < 256 {
             let f = &mut self.function;
             let word = usize::from(register) / 64;
             let bit = 1u64 << (register % 64);
-            if f.live[word] & bit == 0 {
+            let changed = f.live[word] & bit == 0;
+            if changed {
                 f.live[word] |= bit;
                 f.gc_last = match f.gc_last {
                     Some(index)
@@ -1102,6 +1103,9 @@ impl<'a> Compiler<'a> {
                 };
             }
             f.debug_hidden[word] &= !bit;
+            changed
+        } else {
+            false
         }
     }
     #[inline]
@@ -1234,7 +1238,8 @@ impl<'a> Compiler<'a> {
             return Err(self.error(ErrorKind::Limit, "function has too many instructions"));
         }
         let before = self.live_map()?;
-        let writes_register = match op {
+        // A destination already live retains the previous map index.
+        let changes_map = match op {
             Op::Load
             | Op::Move
             | Op::Bool
@@ -1259,10 +1264,7 @@ impl<'a> Compiler<'a> {
             | Op::Lt
             | Op::Le
             | Op::Gt
-            | Op::Ge => {
-                self.live_register(u16::from(a));
-                true
-            }
+            | Op::Ge => self.live_register(u16::from(a)),
             Op::Call | Op::CallIter | Op::TailCall | Op::Vararg => {
                 let saved = self.function.next;
                 self.reset(u16::from(a));
@@ -1277,13 +1279,10 @@ impl<'a> Compiler<'a> {
                 }
                 true
             }
-            Op::ForLoop => {
-                self.live_register(u16::from(a) + 3);
-                true
-            }
+            Op::ForLoop => self.live_register(u16::from(a) + 3),
             _ => false,
         };
-        let after = if writes_register {
+        let after = if changes_map {
             self.live_map()?
         } else {
             before

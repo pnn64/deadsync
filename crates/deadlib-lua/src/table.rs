@@ -1852,7 +1852,36 @@ impl Table {
     /// as a possible array index or reconstruct a generic Lua table key.
     #[inline]
     pub(crate) fn get_string(&self, key: StringId) -> Value {
-        self.get_key(Key::String(key))
+        let Some(part) = &self.hash else {
+            return Value::Nil;
+        };
+        Self::string_index(part, key)
+            .map_or(Value::Nil, |index| part.read_value(&part.entries[index]))
+    }
+
+    // Interned string fields never belong to the numeric identity range.
+    // Their fixed key kind also avoids generic key normalization and permits
+    // a cached miss to share the same exact, generation-aware probe.
+    #[inline]
+    fn string_index(part: &HashPart, key: StringId) -> Option<usize> {
+        let mask = part.slots.len().checked_sub(1)?;
+        let hash = Key::hash_identity(key.0, 3);
+        let (tag, index) = Self::slot_tag(part.slots.len(), hash);
+        let mut slot = hash & mask;
+        loop {
+            let word = part.slots[slot];
+            if word == 0 {
+                return None;
+            }
+            if word & !index == tag {
+                let at = (word & index) as usize - 1;
+                let entry = &part.entries[at];
+                if entry.kind() == 3 && entry.key_bits == key.0 {
+                    return Some(at);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     /// A remembered entry is only a position hint. Check the key again and
@@ -1869,13 +1898,12 @@ impl Table {
         {
             return part.read_value(entry);
         }
-        self.find_string_entry(Key::String(key), hint)
+        Self::find_string_entry(part, key, hint)
     }
 
     #[cold]
-    fn find_string_entry(&self, key: Key, hint: &mut u32) -> Value {
-        if let Some((_, Some(index))) = self.slot(key) {
-            let part = self.hash_part();
+    fn find_string_entry(part: &HashPart, key: StringId, hint: &mut u32) -> Value {
+        if let Some(index) = Self::string_index(part, key) {
             let value = part.read_value(&part.entries[index]);
             if value != Value::Nil {
                 *hint = (index + 1) as u32;
