@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use deadlib_platform::input::KeyCode;
 use deadsync_config::frame_pacing::apply_tab_acceleration;
-use winit::keyboard::KeyCode;
 
 use crate::{
     Command, ThemeScreen as Screen, TransitionState, navigation::menu_exit_uses_fade,

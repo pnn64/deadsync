@@ -16,7 +16,7 @@ use crate::theme::{
 };
 use deadlib_audio_core::{AudioOutputMode, LinuxAudioBackend};
 use deadlib_platform::display::FullscreenType;
-use deadlib_platform::input::WindowsPadBackend;
+use deadlib_platform::input::{KeyCode, WindowsPadBackend};
 use deadlib_render_core::{BackendType, PresentModePolicy, color::Color};
 use deadsync_core::color::DifficultyColorScheme;
 use deadsync_core::lights::{
@@ -24,7 +24,6 @@ use deadsync_core::lights::{
 };
 use deadsync_input::devices::SmxPadPreset;
 use null_or_die::{BiasKernel, GraphOrientation, KernelTarget};
-use winit::keyboard::KeyCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayMode {

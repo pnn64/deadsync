@@ -388,7 +388,9 @@ return Def.ActorFrame {
     host.lua("Trace = {}");
     let first = host.game.chart_runtime.note_time_cache_ns[0];
     let second = host.game.chart_runtime.note_time_cache_ns[1];
-    let physical = Some(PhysicalInput::Key(winit::keyboard::KeyCode::ArrowLeft));
+    let physical = Some(PhysicalInput::Key(
+        deadsync_input::parse_keycode_to_key("KeyCode::ArrowLeft").unwrap(),
+    ));
     let mut effects = Vec::new();
     session::handle_input(
         &mut host,

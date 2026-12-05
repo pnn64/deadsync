@@ -1,7 +1,7 @@
 use super::{
     BackendHost, GpSystemEvent, PadBackend, PadOrderBackend, emit_dir_edges, uuid_from_bytes,
 };
-use deadlib_platform::input::{PadCode, PadEvent, PadId, RawKeyboardEvent};
+use deadlib_platform::input::{KeyCode, PadCode, PadEvent, PadId, RawKeyboardEvent};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::collections::{HashMap, hash_map::Entry};
@@ -33,8 +33,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, TranslateMessage, WM_CREATE, WM_DESTROY, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
     WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
 };
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::platform::scancode::PhysicalKeyExtScancode;
 
 const USAGE_PAGE_GENERIC: u16 = 0x01;
 const USAGE_JOYSTICK: u16 = 0x04;
@@ -288,36 +286,31 @@ fn raw_keyboard_code(keyboard: RAWKEYBOARD) -> Option<(KeyCode, usize)> {
         return None;
     }
 
-    let physical = if keyboard.VKey == VK_NUMLOCK {
-        PhysicalKey::Code(KeyCode::NumLock)
+    let code = if keyboard.VKey == VK_NUMLOCK {
+        KeyCode::NumLock
     } else {
-        PhysicalKey::from_scancode(u32::from(scancode))
+        KeyCode::from_windows_scancode(scancode)?
     };
 
     if keyboard.VKey == VK_SHIFT
         && matches!(
-            physical,
-            PhysicalKey::Code(
-                KeyCode::NumpadDecimal
-                    | KeyCode::Numpad0
-                    | KeyCode::Numpad1
-                    | KeyCode::Numpad2
-                    | KeyCode::Numpad3
-                    | KeyCode::Numpad4
-                    | KeyCode::Numpad5
-                    | KeyCode::Numpad6
-                    | KeyCode::Numpad7
-                    | KeyCode::Numpad8
-                    | KeyCode::Numpad9
-            )
+            code,
+            KeyCode::NumpadDecimal
+                | KeyCode::Numpad0
+                | KeyCode::Numpad1
+                | KeyCode::Numpad2
+                | KeyCode::Numpad3
+                | KeyCode::Numpad4
+                | KeyCode::Numpad5
+                | KeyCode::Numpad6
+                | KeyCode::Numpad7
+                | KeyCode::Numpad8
+                | KeyCode::Numpad9
         )
     {
         return None;
     }
 
-    let PhysicalKey::Code(code) = physical else {
-        return None;
-    };
     let slot = scancode_slot(if keyboard.VKey == VK_NUMLOCK {
         WIN_SC_NUMLOCK
     } else if keyboard.VKey == VK_SHIFT && scancode == 0 {
@@ -1297,6 +1290,32 @@ mod tests {
         read_raw_input, remember_report, report_is_duplicate,
     };
     use std::mem::size_of;
+
+    #[test]
+    fn keyboard_mapping_preserves_extended_keys_and_raw_input_filters() {
+        use super::{
+            KeyCode, RAWKEYBOARD, RI_KEY_E0, RI_KEY_E1, VK_NUMLOCK, VK_SHIFT, raw_keyboard_code,
+        };
+
+        let raw = |make_code, flags: u32, vkey| RAWKEYBOARD {
+            MakeCode: make_code,
+            Flags: flags as u16,
+            VKey: vkey,
+            ..Default::default()
+        };
+        for (make, flags, vkey, expected) in [
+            (0x4b, 0, 0x64, (KeyCode::Numpad4, 0x4b)),
+            (0x4b, RI_KEY_E0, 0x25, (KeyCode::ArrowLeft, 0x14b)),
+            (0x45, 0, VK_NUMLOCK, (KeyCode::NumLock, 0x45)),
+            (0x45, RI_KEY_E0, VK_NUMLOCK, (KeyCode::NumLock, 0x45)),
+            (0x45, 0, 0x13, (KeyCode::Pause, 0x45)),
+        ] {
+            assert_eq!(raw_keyboard_code(raw(make, flags, vkey)), Some(expected));
+        }
+        assert_eq!(raw_keyboard_code(raw(0x1d, RI_KEY_E1, 0x13)), None);
+        assert_eq!(raw_keyboard_code(raw(0x2a, RI_KEY_E0, VK_SHIFT)), None);
+        assert_eq!(raw_keyboard_code(raw(0x4b, 0, VK_SHIFT)), None);
+    }
 
     fn hid_message(report_size: u32, report_count: u32, payload: &[u8]) -> Vec<u8> {
         let header_len = size_of::<RAWINPUTHEADER>();

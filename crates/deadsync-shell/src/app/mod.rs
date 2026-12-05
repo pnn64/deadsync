@@ -8895,7 +8895,7 @@ impl App {
         event_loop: &ActiveEventLoop,
         raw_key: RawKeyboardEvent,
     ) -> bool {
-        use winit::keyboard::KeyCode;
+        use deadlib_platform::input::KeyCode;
 
         self.state
             .shell
@@ -9325,6 +9325,9 @@ impl App {
             return;
         }
         let PhysicalKey::Code(code) = key_event.physical_key else {
+            return;
+        };
+        let Some(code) = deadlib_platform::input::key_code_from_winit(code) else {
             return;
         };
         self.handle_live_key_event(
@@ -11316,7 +11319,9 @@ impl ApplicationHandler<UserEvent> for App {
                     && let Some(text) = key_event.text.as_deref()
                 {
                     let typed_by = match key_event.physical_key {
-                        winit::keyboard::PhysicalKey::Code(code) => Some(code),
+                        winit::keyboard::PhysicalKey::Code(code) => {
+                            deadlib_platform::input::key_code_from_winit(code)
+                        }
                         winit::keyboard::PhysicalKey::Unidentified(_) => None,
                     };
                     self.handle_key_text(event_loop, text, typed_by, key_event.repeat);

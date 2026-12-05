@@ -4,8 +4,11 @@
 //! interpret bindings, players, and song time above this transport contract.
 
 use std::time::Instant;
-#[doc(inline)]
-pub use winit::keyboard::KeyCode;
+
+mod key_code;
+mod winit_key_code;
+pub use key_code::KeyCode;
+pub use winit_key_code::key_code_from_winit;
 
 pub mod pad_order;
 

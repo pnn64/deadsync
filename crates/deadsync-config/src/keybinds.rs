@@ -1,10 +1,10 @@
 use crate::ini::SimpleIni;
 use crate::runtime::save_without_keymaps;
+use deadlib_platform::input::KeyCode;
 use deadsync_input::{
     InputBinding, Keymap, VirtualAction, cleared_keymap, get_keymap, load_keymap_from_ini_entries,
     set_keymap, updated_keymap_unique_gamepad, updated_keymap_unique_keyboard,
 };
-use winit::keyboard::KeyCode;
 
 #[must_use]
 pub fn load_keymap_from_ini(conf: &SimpleIni) -> Keymap {
