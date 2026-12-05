@@ -659,13 +659,18 @@ impl HashPart {
     }
 
     #[cold]
-    fn grow_records(&mut self, needed: usize) -> Result<(), Error> {
+    fn grow_records(&mut self, needed: usize, slots: usize) -> Result<(), Error> {
         let capacity = self.entries.capacity();
-        if (4096..16384).contains(&capacity) && self.entries.memory().uses_global_allocator() {
+        if (1024..16384).contains(&capacity) && self.entries.memory().uses_global_allocator() {
             // Use one intermediary between powers of two to limit slack in
             // the medium record buffers. Large buffers return to doubling.
             let next = if capacity.is_power_of_two() {
-                capacity + capacity / 4
+                if capacity < 4096 {
+                    // This index must rebuild before it can address more records.
+                    (slots / 4 * 3 - 1).clamp(capacity + capacity / 4, capacity * 2)
+                } else {
+                    capacity + capacity / 4
+                }
             } else {
                 capacity.next_power_of_two()
             };
@@ -2484,7 +2489,7 @@ impl Table {
         };
         let part = self.ensure_hash_part()?;
         if live + 1 > part.entries.capacity() {
-            part.grow_records(live + 1)?;
+            part.grow_records(live + 1, slots)?;
         }
         part.slots
             .try_reserve(slots.saturating_sub(part.slots.len()))
