@@ -92,6 +92,10 @@ impl Constants {
         self.values.len()
     }
 
+    pub(super) fn stored(&self, index: usize) -> Option<(&Constant, &[u8])> {
+        Some((self.values.get(index)?, &self.strings))
+    }
+
     /// The parser can first learn the root's zero sign in a later batch.
     pub(super) fn set_zero_sign(&mut self, negative: bool) {
         if let Some(constant) = self

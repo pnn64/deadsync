@@ -2,6 +2,7 @@
 use super::*;
 use crate::lexer::{DirectScanner, DirectToken};
 
+mod scalar;
 mod tables;
 
 const MAX_DEPTH: u8 = 48;
@@ -56,6 +57,43 @@ pub(crate) fn compile_direct(
     name: ChunkName<'_>,
     spare: &mut Spare,
 ) -> Result<Option<Program>, Error> {
+    match compile_direct_mode::<false>(source, name, spare, false, 0)? {
+        Some(DirectOutput::Program(program)) => Ok(Some(program)),
+        None => Ok(None),
+        Some(DirectOutput::Scalar(_)) => unreachable!("published direct chunk"),
+    }
+}
+
+/// A fully parsed short source may be executed before publishing its code
+/// when every operation is known to be a side-effect-free scalar operation.
+/// Otherwise publish the emitted root as usual, without parsing twice.
+pub(crate) fn evaluate_direct_scalar(
+    source: &[u8],
+    spare: &mut Spare,
+    builtin_assert: bool,
+    register_room: usize,
+) -> Result<Option<DirectOutput>, Error> {
+    compile_direct_mode::<true>(
+        source,
+        ChunkName::Bytes(source),
+        spare,
+        builtin_assert,
+        register_room,
+    )
+}
+
+pub(crate) enum DirectOutput {
+    Program(Program),
+    Scalar(Option<crate::Value>),
+}
+
+fn compile_direct_mode<const EVALUATE: bool>(
+    source: &[u8],
+    name: ChunkName<'_>,
+    spare: &mut Spare,
+    builtin_assert: bool,
+    register_room: usize,
+) -> Result<Option<DirectOutput>, Error> {
     if source.len() > u32::MAX as usize {
         return Ok(None);
     }
@@ -155,10 +193,31 @@ pub(crate) fn compile_direct(
         has_table: false,
         needs_table: small_table,
     };
-    let entry = match parser.compile(&mut spare.code, large_numeric_table) {
-        Ok(entry) => Some(entry),
+    let emitted = match parser.emit_root(large_numeric_table) {
+        Ok(()) => true,
         Err(DirectError::Memory) => return Err(Error::memory()),
-        Err(DirectError::Fallback) => None,
+        Err(DirectError::Fallback) => false,
+    };
+    if EVALUATE
+        && emitted
+        && short_arithmetic
+        && let Some(value) =
+            scalar::evaluate(&parser.compiler.function, builtin_assert, register_room)
+    {
+        let mut compiler = parser.compiler;
+        compiler.function.reset();
+        spare.functions.try_push(compiler.function)?;
+        spare.names = compiler.names;
+        return Ok(Some(DirectOutput::Scalar(value)));
+    }
+    let entry = if emitted {
+        match parser.publish(&mut spare.code, large_numeric_table) {
+            Ok(entry) => Some(entry),
+            Err(DirectError::Memory) => return Err(Error::memory()),
+            Err(DirectError::Fallback) => None,
+        }
+    } else {
+        None
     };
     let mut compiler = parser.compiler;
     if entry.is_none() {
@@ -171,7 +230,7 @@ pub(crate) fn compile_direct(
     };
     let program = Program::try_new_reusing_name(compiler.prototypes, entry, name, name_storage)?;
     match program.verify() {
-        Ok(()) => Ok(Some(program)),
+        Ok(()) => Ok(Some(DirectOutput::Program(program))),
         Err(error) if error.kind() != ErrorKind::Memory => Ok(None),
         Err(error) => Err(error),
     }
@@ -222,11 +281,7 @@ struct Frontend<'a> {
 }
 
 impl Frontend<'_> {
-    fn compile(
-        &mut self,
-        pool: &mut buffers::Pool,
-        large_numeric_table: bool,
-    ) -> ParseResult<(u32, Box<[u8]>)> {
+    fn emit_root(&mut self, large_numeric_table: bool) -> ParseResult<()> {
         if large_numeric_table {
             self.numeric_table_assignment()?;
         } else {
@@ -247,6 +302,14 @@ impl Frontend<'_> {
             self.debug_stack
         };
         self.compiler.emit_direct(Op::Return, 0, 0, 0)?;
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        pool: &mut buffers::Pool,
+        large_numeric_table: bool,
+    ) -> ParseResult<(u32, Box<[u8]>)> {
         if large_numeric_table && self.compiler.function.code.len() >= 1024 {
             return self.finish_numeric_table(pool);
         }
@@ -255,10 +318,7 @@ impl Frontend<'_> {
 
     #[cold]
     #[inline(never)]
-    fn finish_numeric_table(
-        &mut self,
-        pool: &mut buffers::Pool,
-    ) -> ParseResult<(u32, Box<[u8]>)> {
+    fn finish_numeric_table(&mut self, pool: &mut buffers::Pool) -> ParseResult<(u32, Box<[u8]>)> {
         let count = self.compiler.function.code.len();
         let words = count * (size_of::<Instruction>() / size_of::<u32>());
         let mut slots = self.compiler.function.constants.take_lookup_slots();

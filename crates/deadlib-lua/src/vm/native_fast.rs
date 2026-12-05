@@ -1,11 +1,20 @@
 //! Builtin results when no frame observer is active.
 use super::*;
-use crate::bytecode::{Instruction, Prototype};
+use crate::{
+    bytecode::{Instruction, Prototype},
+    compiler::DirectOutput,
+};
 
 pub(super) enum SourceLoad {
     Fallback,
     Ready,
     Collect,
+}
+
+enum ScalarSource {
+    Executed,
+    Untried,
+    Prepared(Result<Option<Program>, Error>),
 }
 
 pub(super) fn next_pair(tables: &Arena<Table>, registers: &mut [Value], call: usize) -> bool {
@@ -60,9 +69,22 @@ impl Vm {
             self.frames.last_mut().expect("Lua caller").pc = *pc as u32;
             return Ok(SourceLoad::Ready);
         }
-        let (value, failure) = self
-            .load_string_result(source, source, depth, false)
-            .map_err(|error| self.attach_error_value(error, 0))?;
+        let (value, failure) = match self.try_inline_scalar_source(
+            call,
+            instruction,
+            prototype,
+            pc,
+            error_line,
+            source,
+            depth,
+        ) {
+            ScalarSource::Executed => return Ok(SourceLoad::Ready),
+            ScalarSource::Untried => self.load_string_result(source, source, depth, false),
+            ScalarSource::Prepared(prepared) => {
+                self.load_prepared_scalar_source(source, depth, prepared)
+            }
+        }
+        .map_err(|error| self.attach_error_value(error, 0))?;
         self.registers[call] = value;
         self.top = call + 1;
         if let Some(failure) = failure {
@@ -76,6 +98,99 @@ impl Vm {
         } else {
             SourceLoad::Collect
         })
+    }
+
+    #[inline(never)]
+    fn try_inline_scalar_source(
+        &mut self,
+        call: usize,
+        instruction: Instruction,
+        prototype: &Prototype,
+        pc: &mut usize,
+        error_line: &mut u32,
+        source: StringId,
+        depth: usize,
+    ) -> ScalarSource {
+        let bytes = &self.strings.bytes[slot_index(source.0)];
+        if bytes.len() >= 256
+            || !bytes.trim_ascii_start().starts_with(b"local")
+            || depth > 96
+            || prototype.debug.native.is_some()
+            || self.frames.capacity() - self.frames.len() < 2
+            || self.frames.len() + 2 >= usize::from(self.call_slots)
+            || !self.open_upvalues.is_empty()
+            || !self.can_skip_gc_checkpoint()
+        {
+            return ScalarSource::Untried;
+        }
+        let Some(next) = prototype.code().get(*pc) else {
+            return ScalarSource::Untried;
+        };
+        let (target, final_pc, result) =
+            if next.op == Op::Call && next.a == instruction.a && next.b == 0 {
+                (call, *pc, next.c)
+            } else if instruction.c == OPEN
+                && instruction.a != 0
+                && next.op == Op::Call
+                && next.a == instruction.a - 1
+                && next.b == OPEN_ARGS
+                && next.c == 1
+                && self.registers[call - 1] == Value::Native(0)
+                && let Some(last) = prototype.code().get(*pc + 1)
+                && last.op == Op::Call
+                && last.a == next.a
+                && last.b == 0
+            {
+                (call - 1, *pc + 1, last.c)
+            } else {
+                return ScalarSource::Untried;
+            };
+        if !matches!(result, 0 | 1 | OPEN) {
+            return ScalarSource::Untried;
+        }
+        // The generated closure cannot escape through a live caller slot.
+        let register = usize::from(instruction.a);
+        let live = &prototype.gc_maps[(prototype.metadata()[final_pc].gc_live >> 16) as usize];
+        let is_live = |reg: usize| live[reg / 64] & (1u64 << (reg % 64)) != 0;
+        if (target != call && is_live(register))
+            || (result == 0 && is_live(register - usize::from(target != call)))
+            || self.gc_may_call_out()
+            || self
+                .compile_spare
+                .has_recent_source(source, depth, &self.programs)
+        {
+            return ScalarSource::Untried;
+        }
+        let builtin_assert = self.strings.find(b"assert").is_some_and(|id| {
+            self.tables[slot_index(self.globals.0)].get_string(id) == Value::Native(0)
+        });
+        let room = self.registers.capacity() - self.registers.len();
+        let value = match self
+            .compile_spare
+            .evaluate_direct_scalar(bytes, builtin_assert, room)
+        {
+            Ok(Some(DirectOutput::Scalar(value))) => value,
+            Ok(Some(DirectOutput::Program(program))) => {
+                return ScalarSource::Prepared(Ok(Some(program)));
+            }
+            Ok(None) => return ScalarSource::Prepared(Ok(None)),
+            Err(error) => return ScalarSource::Prepared(Err(error)),
+        };
+        if target != call {
+            self.registers[call] = Value::Nil;
+        }
+        self.registers[target] = value.unwrap_or(Value::Nil);
+        self.top = target
+            + match result {
+                OPEN => usize::from(value.is_some()),
+                1 => 1,
+                _ => 0,
+            };
+        *error_line = prototype.instruction_line(final_pc);
+        *pc = final_pc + 1;
+        self.frames.last_mut().expect("Lua caller").pc = *pc as u32;
+        self.gc.pending = false;
+        ScalarSource::Executed
     }
 
     fn try_return_source_literal(&mut self, call: usize, source: StringId, depth: usize) -> bool {
