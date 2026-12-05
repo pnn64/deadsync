@@ -3233,6 +3233,8 @@ impl Vm {
                                         native_fast::SourceLoad::Collect => continue 'frames,
                                     }
                                 }
+                                Value::Native(8) => self
+                                    .try_inline_unpack(a, i, prototype, base, &mut pc, error_line),
                                 Value::Native(NEXT | PAIRS_NEXT) if i.b == 2 && i.c == 2 => {
                                     self.try_inline_next_pair(a, checkpoint_ready)
                                 }

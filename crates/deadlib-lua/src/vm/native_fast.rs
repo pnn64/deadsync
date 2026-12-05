@@ -816,6 +816,203 @@ impl Vm {
         Some(1)
     }
 
+    /// Derive the range of a plain unpack without coercing strings or
+    /// changing the error path. The ordinary call handles every rejected case.
+    fn unpack_range(&self, call: usize, count: usize) -> Option<(TableId, i64, usize)> {
+        let Value::Table(id) = self.registers[call + 1] else {
+            return None;
+        };
+        let table = self.tables.get(id.0)?;
+        let start = if count < 2 || self.registers[call + 2] == Value::Nil {
+            1
+        } else if let Value::Number(number) = self.registers[call + 2] {
+            lua_integer(number) as i32
+        } else {
+            return None;
+        };
+        let end = if count < 3 || self.registers[call + 3] == Value::Nil {
+            table.len() as i32
+        } else if let Value::Number(number) = self.registers[call + 3] {
+            lua_integer(number) as i32
+        } else {
+            return None;
+        };
+        let results = (i64::from(end) - i64::from(start) + 1).max(0);
+        (results <= limits::MAX_CSTACK.saturating_sub(count) as i64).then_some((
+            id,
+            i64::from(start),
+            results as usize,
+        ))
+    }
+
+    fn unpack_fixed_results(
+        &mut self,
+        id: TableId,
+        start: i64,
+        results: usize,
+        destination: usize,
+        wanted: usize,
+    ) -> bool {
+        if destination + wanted > self.registers.len() {
+            return false;
+        }
+        let results = results.min(wanted);
+        let slots = &mut self.registers[destination..destination + wanted];
+        let table = &self.tables[slot_index(id.0)];
+        if results != 0 {
+            if let Some(values) = table.array_slice(start, start + results as i64 - 1) {
+                slots[..results].copy_from_slice(values);
+            } else {
+                for (offset, value) in slots[..results].iter_mut().enumerate() {
+                    *value = table.get_integer(start + offset as i64);
+                }
+            }
+        }
+        slots[results..].fill(Value::Nil);
+        self.top = destination + wanted;
+        true
+    }
+
+    // A fixed consumer needs no materialized open unpack result window.
+    // Keep the normal builtin whenever its arguments, observers, or the
+    // next instruction require the full C-call behavior.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn try_inline_unpack(
+        &mut self,
+        call: usize,
+        instruction: Instruction,
+        prototype: &Prototype,
+        base: usize,
+        pc: &mut usize,
+        error_line: &mut u32,
+    ) -> bool {
+        use crate::bytecode::{OPEN_ARGS, Op};
+        if !(1..=3).contains(&instruction.b)
+            || prototype.debug.native.is_some()
+            || self.frames.len() == self.frames.capacity()
+            || self.frames.len() + 1 >= usize::from(self.call_slots)
+            || !self.registers.memory().uses_global_allocator()
+            || !self.loads.is_empty()
+            || !self.sort_fast_context()
+            || !self.can_skip_gc_checkpoint()
+        {
+            return false;
+        }
+        let Some((id, start, results)) = self.unpack_range(call, usize::from(instruction.b)) else {
+            return false;
+        };
+        let dirty = call..call + results.max(1);
+        if self.open_upvalues.iter().any(|&id| {
+            matches!(self.upvalues[id as usize], Cell::Open(thread, slot)
+                if thread == self.thread && dirty.contains(&slot))
+        }) {
+            return false;
+        }
+
+        if instruction.c != OPEN {
+            if !self.unpack_fixed_results(id, start, results, call, instruction.c as usize) {
+                return false;
+            }
+        } else {
+            let Some(next) = prototype.code().get(*pc).copied() else {
+                return false;
+            };
+            let destination = base + usize::from(next.a);
+            let live = &prototype.gc_maps[(prototype.metadata()[*pc].gc_live >> 16) as usize];
+            let dead = |live: &[u64; 4], first: usize, end: usize| {
+                (first.max(base)..end.min(base + usize::from(prototype.registers))).all(|slot| {
+                    let register = slot - base;
+                    live[register / 64] & (1u64 << (register % 64)) == 0
+                })
+            };
+            if next.op == Op::Call
+                && next.b == OPEN_ARGS
+                && next.c != OPEN
+                && destination + 2 == call
+                && self.registers[destination] == Value::Native(7)
+                && dead(
+                    live,
+                    (destination + next.c as usize).max(call),
+                    call + results,
+                )
+            {
+                let wanted = next.c as usize;
+                let selected = match self.registers[destination + 1] {
+                    Value::String(id)
+                        if self
+                            .string_bytes(id)
+                            .is_some_and(|s| s.first() == Some(&b'#')) =>
+                    {
+                        if destination + wanted > self.registers.len() {
+                            return false;
+                        }
+                        if wanted != 0 {
+                            self.registers[destination] = Value::Number(results as f64);
+                            self.registers[destination + 1..destination + wanted].fill(Value::Nil);
+                        }
+                        self.top = destination + wanted;
+                        true
+                    }
+                    Value::Number(number) => {
+                        let Some(offset) =
+                            native::select_start(lua_integer(number) as i32, results)
+                        else {
+                            return false;
+                        };
+                        self.unpack_fixed_results(
+                            id,
+                            start + offset as i64,
+                            results - offset,
+                            destination,
+                            wanted,
+                        )
+                    }
+                    _ => false,
+                };
+                if !selected {
+                    return false;
+                }
+            } else if next.op == Op::SetList
+                && next.b == OPEN_ARGS
+                && next.c == 1
+                && destination + 1 == call
+                && results != 0
+                && prototype.metadata().get(*pc + 1).is_some_and(|following| {
+                    // SETLIST does not itself change the compiler's live map.
+                    // The next instruction records the retired list temporaries.
+                    let after = &prototype.gc_maps[following.gc_live as u16 as usize];
+                    dead(after, call, call + results)
+                })
+                && let Value::Table(target) = self.registers[destination]
+                && target != id
+                && self.tables.contains(target.0)
+            {
+                let (source, target) = self
+                    .tables
+                    .distinct_slots_mut(slot_index(id.0), slot_index(target.0));
+                let Some(values) = source.array_slice(start, start + results as i64 - 1) else {
+                    return false;
+                };
+                if !target.share_open_list_sequence(values) {
+                    return false;
+                }
+                let frame_end = base + usize::from(prototype.registers);
+                self.top = (call + results).min(frame_end);
+                if call + results > frame_end && self.registers.len() > frame_end {
+                    self.truncate_registers(frame_end);
+                }
+            } else {
+                return false;
+            }
+            *error_line = prototype.instruction_line(*pc);
+            *pc += 1;
+            self.frames.last_mut().expect("Lua caller").pc = *pc as u32;
+        }
+        self.gc.pending = false;
+        true
+    }
+
     #[inline(never)]
     pub(super) fn try_fast_select(&mut self, call: usize, count: usize) -> Option<usize> {
         if count == 0 || !self.sort_fast_context() {
@@ -959,4 +1156,37 @@ fn long_literal_segments_keep_the_exact_middle_bytes() {
     assert!(!whole_long_literal_body(b"return [[\n", b"a\rb", b"]]"));
     assert!(!whole_long_literal_body(b"return [[", b"\n", b"]]"));
     assert!(whole_long_literal_body(b"return [==[\n", b"\na]b", b"]==]"));
+}
+
+#[cfg(test)]
+#[test]
+fn unpack_consumers_preserve_bounds_results_and_independent_tables() {
+    let source = br#"
+local items = {}
+for i = 1, 2048 do items[i] = i end
+assert(select('#', unpack(items)) == 2048)
+assert(select(-1, unpack(items)) == 2048)
+assert(select(2048, unpack(items)) == 2048)
+local first, second = unpack(items)
+assert(first == 1 and second == 2)
+local a, b, c = unpack(items, 2048, 2048)
+assert(a == 2048 and b == nil and c == nil)
+local copy = { unpack(items) }
+assert(#copy == 2048 and copy[2048] == 2048)
+copy[1] = 44
+assert(copy[1] == 44 and items[1] == 1)
+assert(not pcall(unpack, items, 1, 9000))
+assert(not pcall(function() return select(0, unpack(items)) end))
+local absent = { unpack(items, 3, 2) }
+assert(next(absent) == nil)
+local text = { "one", false, "three" }
+local duplicate = { unpack(text) }
+assert(duplicate[1] == "one" and duplicate[2] == false and duplicate[3] == "three")
+return #items, #copy
+"#;
+    let mut vm = crate::Vm::new();
+    assert_eq!(
+        vm.execute(&crate::compile(source).unwrap()).unwrap(),
+        &[crate::Value::Number(2048.0), crate::Value::Number(2048.0)]
+    );
 }
