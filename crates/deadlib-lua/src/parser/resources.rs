@@ -801,6 +801,11 @@ impl Resources {
     }
     fn next_value(&mut self, value: &mut Value, cx: &Context<'_>) -> Check {
         self.discharge(value);
+        self.next_discharged(value, cx)
+    }
+    // Once discharged, a descriptor cannot free an indexed address again.
+    // Reuse this state instead of reclassifying it at every conversion.
+    fn next_discharged(&mut self, value: &mut Value, cx: &Context<'_>) -> Check {
         self.free_value(*value);
         let reg = self.reserve(1)?;
         self.load(value, reg, cx)?;
@@ -809,17 +814,19 @@ impl Resources {
     }
     fn any_value(&mut self, value: &mut Value, cx: &Context<'_>) -> Check {
         self.discharge(value);
+        self.any_discharged(value, cx)
+    }
+    fn any_discharged(&mut self, value: &mut Value, cx: &Context<'_>) -> Check {
         if value.form == Form::Temp
             && (value.jumps == 0 || value.info() >= u32::from(self.function.locals))
         {
             value.jumps = 0;
             Ok(())
         } else {
-            self.next_value(value, cx)
+            self.next_discharged(value, cx)
         }
     }
-    fn plain_any(&mut self, value: &mut Value, cx: &Context<'_>) -> Check {
-        self.discharge(value);
+    fn plain_any_discharged(&mut self, value: &mut Value, cx: &Context<'_>) -> Check {
         if value.form != Form::Temp {
             let reg = self.reserve(1)?;
             self.load(value, reg, cx)?;
@@ -851,7 +858,7 @@ impl Resources {
         if value.form == Form::Constant && value.info() <= 255 {
             Ok(RK + value.info() as u16)
         } else {
-            self.any_value(value, cx)?;
+            self.any_discharged(value, cx)?;
             Ok(value.info() as u16)
         }
     }
@@ -914,7 +921,7 @@ impl Resources {
         };
         if !no_jump {
             if !matches!(value.form, Form::Jump | Form::Not) {
-                self.plain_any(value, cx)?;
+                self.plain_any_discharged(value, cx)?;
                 self.free_value(*value);
             }
             value.jumps |= if truth { 2 } else { 1 };
@@ -958,7 +965,7 @@ impl Resources {
                 Form::Constant | Form::True => Form::False,
                 Form::Jump => Form::Jump,
                 _ => {
-                    self.plain_any(&mut v, cx)?;
+                    self.plain_any_discharged(&mut v, cx)?;
                     self.free_value(v);
                     Form::Not
                 }
@@ -970,7 +977,9 @@ impl Resources {
             return Ok(Value::number(-v.number_value()));
         }
         self.any_value(&mut v, cx)?;
-        self.rk(&mut v, cx)?;
+        // A discharged temporary is already a register operand.
+        debug_assert_eq!(v.form, Form::Temp);
+        debug_assert_eq!(v.jumps, 0);
         self.free_value(v);
         Ok(Value {
             form: Form::Reloc,
@@ -998,9 +1007,12 @@ impl Resources {
                 b.set_info(a.info());
                 return Ok(b);
             }
-            self.next_value(&mut b, cx)?;
-            self.rk(&mut b, cx)?;
-            self.rk(&mut a, cx)?;
+            self.next_discharged(&mut b, cx)?;
+            debug_assert_eq!(b.form, Form::Temp);
+            debug_assert_eq!(b.jumps, 0);
+            if a.form != Form::Temp || a.jumps != 0 {
+                self.rk(&mut a, cx)?;
+            }
             self.free_value(b);
             self.free_value(a);
             return Ok(Value::new(Form::Concat, a.info()));
@@ -1159,7 +1171,7 @@ impl Resources {
                 if target.form == Form::Index {
                     self.rk(&mut value, cx)?;
                 } else {
-                    self.any_value(&mut value, cx)?;
+                    self.any_discharged(&mut value, cx)?;
                 }
             }
         } else {
