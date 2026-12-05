@@ -465,6 +465,11 @@ impl<'a> Compiler<'a> {
                     }
                     let right_reg =
                         self.right_register(right, left_reg, work, op == Kind::Concat)?;
+                    if op != Kind::Concat
+                        && self.try_rk_right(id, dst, left_reg, right, right_reg)?
+                    {
+                        continue;
+                    }
                     self.tasks.try_push(Task::BinaryRight(id, dst, left_reg))?;
                     self.tasks.try_push(if op == Kind::Concat {
                         Task::Expr(right, right_reg)
