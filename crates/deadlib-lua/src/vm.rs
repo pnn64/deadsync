@@ -2756,6 +2756,15 @@ impl Vm {
                                 }
                             }
                         }
+                        if i.b == OPEN_ARGS {
+                            // The constructor consumed the open result range.
+                            // Retain the frame window for its next instruction.
+                            let frame_end = base + usize::from(prototype.registers);
+                            if self.top > frame_end {
+                                self.truncate_registers(frame_end);
+                                self.top = frame_end;
+                            }
+                        }
                         if self.gc.pending {
                             self.maybe_gc()?;
                         }
