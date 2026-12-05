@@ -572,6 +572,7 @@ mod looping_rooms {
                     attack_mode: profile_data::AttackMode::On, ..Default::default()
                 });
                 let config = GameplayConfig {
+                    fast_note_rendering: true,
                     global_offset_seconds: prefs["global_offset_seconds"].as_f64().unwrap() as f32,
                     visual_delay_seconds: prefs["visual_delay_seconds"].as_f64().unwrap() as f32,
                     machine_pack_ini_offsets: true, machine_default_sync_pref: deadsync_chart::SyncPref::Itg,

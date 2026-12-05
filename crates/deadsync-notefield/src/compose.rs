@@ -442,6 +442,8 @@ pub struct NotefieldComposeRequest<'a, S> {
     pub settings: NotefieldSettings,
     pub options: NotefieldOptions,
     pub capture_requests: ProxyCaptureRequests,
+    /// When enabled, genuine tap Models share depth across notes and the scene.
+    pub fast_note_rendering: bool,
     pub edit_measure_text_slot_base: u8,
     /// Global game clock, kept in native double precision until selection.
     pub arrow_effect_time_s: f64,

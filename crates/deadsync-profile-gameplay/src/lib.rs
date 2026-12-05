@@ -271,6 +271,7 @@ pub const fn gameplay_config_from_config(
         machine_allow_per_player_global_offsets: cfg.machine_allow_per_player_global_offsets,
         machine_enable_replays: cfg.machine_enable_replays,
         center_1player_notefield: cfg.center_1player_notefield,
+        fast_note_rendering: cfg.fast_note_rendering,
         delayed_back: cfg.delayed_back,
     }
 }

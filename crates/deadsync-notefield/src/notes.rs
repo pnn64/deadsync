@@ -279,30 +279,25 @@ pub(crate) fn compose_flat_mine_layers<S, F, Z>(
             sprite_source,
         );
     });
-    if let Some(mesh) = draws[mine_start..].iter_mut().find_map(|draw| match draw {
+    isolate_note_depth(&mut draws[mine_start..]);
+}
+
+/// Keep the depth of all materials and glow passes within a single note,
+/// without intersecting other notes or leaking depth into later draws.
+pub(crate) fn isolate_note_depth(draws: &mut [FlatDraw]) {
+    let mut meshes = draws.iter_mut().filter_map(|draw| match draw {
         FlatDraw::TexturedMesh(mesh)
             if mesh.depth_test && (mesh.tint[3] > 0.0 || mesh.glow[3] > 0.0001) =>
         {
             Some(mesh)
         }
         _ => None,
-    }) {
-        mesh.clear_depth = true;
-    }
-    if let Some(mesh) = draws[mine_start..]
-        .iter_mut()
-        .rev()
-        .find_map(|draw| match draw {
-            FlatDraw::TexturedMesh(mesh)
-                if mesh.depth_test && (mesh.tint[3] > 0.0 || mesh.glow[3] > 0.0001) =>
-            {
-                Some(mesh)
-            }
-            _ => None,
-        })
-    {
-        mesh.clear_depth_after = true;
-    }
+    });
+    let Some(first) = meshes.next() else {
+        return;
+    };
+    first.clear_depth = true;
+    meshes.next_back().unwrap_or(first).clear_depth_after = true;
 }
 
 fn compose_flat_mine_gradient<S, F>(
@@ -1951,7 +1946,7 @@ mod tests {
                 assert_eq!(mesh.depth_write, !sprite_mesh);
                 assert!(
                     !mesh.clear_depth && !mesh.clear_depth_after,
-                    "tap depth persists between notes and the foreground scene"
+                    "individual material passes leave depth isolation to the whole-note composer"
                 );
                 assert_eq!(mesh.cull_mode, deadlib_render_core::CullMode::None);
                 assert_eq!(mesh.offset, [10.0, 20.0]);

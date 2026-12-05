@@ -71,6 +71,8 @@ pub struct Config {
     pub bg_brightness: f32,
     /// Bake song Lua before gameplay or keep it running during play.
     pub song_lua_mode: SongLuaMode,
+    /// Share depth between 3D tap notes for faster rendering (can cause note intersections).
+    pub fast_note_rendering: bool,
     // Gameplay backdrop color matching the Simply Love ScreenGameplay underlay
     // quad. Non-black values draw over song art and below notefield/HUD actors.
     // Parsed from a `#RRGGBB` hex string in `deadsync.ini` (key
@@ -433,6 +435,7 @@ impl Default for Config {
             mine_hit_sound: system.mine_hit_sound,
             bg_brightness: system.bg_brightness,
             song_lua_mode: system.song_lua_mode,
+            fast_note_rendering: system.fast_note_rendering,
             gameplay_bg_color: Color::BLACK,
             center_1player_notefield: system.center_1player_notefield,
             banner_cache: system.banner_cache,

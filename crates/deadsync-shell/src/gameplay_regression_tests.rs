@@ -9005,8 +9005,9 @@ return Def.ActorFrame{}
                     ..Default::default()
                 });
                 // Compare the native OpenGL geometry with the user's renderer.
-                let mut state = build_test_state_with_renderer(&simfile, GameplayViewport::design(),
-                    GameplaySession::default(), profiles, "Vulkan (wgpu)");
+                let mut state = build_test_state_with_lua_mode_and_clocks(&simfile, GameplayViewport::design(),
+                    GameplaySession::default(), profiles, "Vulkan (wgpu)", None, false, None,
+                    Some(GameplayConfig { fast_note_rendering: true, global_offset_seconds: 0.0, ..Default::default() }));
                 state.set_live_autoplay_enabled(true);
                 let mut assets = fixture_assets();
                 let ns = state.noteskin_assets.noteskin[0].as_ref().unwrap();
@@ -10184,6 +10185,7 @@ return Def.ActorFrame{}
                 // Production context/runtime apply ITG's group sync offset once;
                 // do not shift the chart or captured music timestamps manually.
                 let native_config = || GameplayConfig {
+                    fast_note_rendering: true,
                     global_offset_seconds: native_preferences.global_offset_seconds,
                     visual_delay_seconds: native_preferences.visual_delay_seconds,
                     machine_pack_ini_offsets: true,
