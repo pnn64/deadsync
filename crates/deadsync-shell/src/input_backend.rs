@@ -68,11 +68,11 @@ pub fn launch_input_backends(
         let proxy_pad = proxy.clone();
         let pending_pad = pending.clone();
         let proxy_sys = proxy.clone();
-        let proxy_key = proxy.clone();
-        let pending_key = pending.clone();
         let input_host = native_input_host();
         std::thread::spawn(move || {
-            deadlib_input_native::run_linux_backend(
+            // Like ITGmania, use the window system for keyboard events and
+            // evdev only for controllers. Keyboard nodes need not be readable.
+            deadlib_input_native::run_linux_pad_backend(
                 move |event| {
                     let _ = proxy_pad.send_event(UserEvent::Pad(event, pending_pad.track()));
                 },
@@ -80,9 +80,6 @@ pub fn launch_input_backends(
                     let _ = proxy_sys.send_event(UserEvent::GamepadSystem(
                         event.map_backend(GamepadBackend::Native),
                     ));
-                },
-                move |event| {
-                    let _ = proxy_key.send_event(UserEvent::Key(event, pending_key.track()));
                 },
                 input_host,
             );

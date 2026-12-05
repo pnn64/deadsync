@@ -417,6 +417,13 @@ fn application_event(event: &::winit::event::WindowEvent) -> Option<WindowEvent<
         Native::Resized(size) => WindowEvent::Resized(physical_size(*size)),
         Native::Focused(focused) => WindowEvent::Focused(*focused),
         Native::Occluded(occluded) => WindowEvent::Occluded(*occluded),
+        // Linux uses window events for keyboard controls. Focus changes
+        // already clear held inputs, so discard synthetic focus-crossing
+        // presses and releases instead of treating them as player input.
+        #[cfg(target_os = "linux")]
+        Native::KeyboardInput {
+            is_synthetic: true, ..
+        } => return None,
         Native::KeyboardInput { event, .. } => WindowEvent::KeyboardInput {
             event: KeyEvent {
                 code: match event.physical_key {

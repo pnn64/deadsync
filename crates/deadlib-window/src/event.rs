@@ -16,7 +16,8 @@ pub enum ControlFlow {
 }
 
 /// Window keyboard text borrows the native event for the duration of dispatch.
-/// Gameplay capture continues to use the separate timestamped native input path.
+/// Linux uses focused window events for keyboard controls; other platforms
+/// can use the separate timestamped native input path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyEvent<'a> {
     pub code: Option<KeyCode>,
