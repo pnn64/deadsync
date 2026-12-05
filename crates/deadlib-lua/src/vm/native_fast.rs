@@ -33,21 +33,22 @@ pub(super) fn next_pair(tables: &Arena<Table>, registers: &mut [Value], call: us
     true
 }
 
-fn whole_long_literal_body(open: &[u8], body: &[u8], close: &[u8]) -> bool {
-    let Some(opener) = open
+// Each cached pair consists of immutable, generation-checked string IDs.
+// Only a successfully validated opener and closer enter the cache.
+#[derive(Default)]
+pub(super) struct LiteralDelimiters {
+    pair: Option<(StringId, StringId, usize, usize)>,
+}
+
+fn long_literal_delimiters(open: &[u8], close: &[u8]) -> Option<usize> {
+    let opener = open
         .trim_ascii_start()
         .strip_prefix(b"return")
-        .and_then(|tail| tail.trim_ascii_start().strip_prefix(b"["))
-    else {
-        return false;
-    };
-    let Some(equals) = opener.iter().position(|&byte| byte != b'=') else {
-        return false;
-    };
-    // The unfinished first newline is immediately after the opener. Lua strips
-    // that newline, so the first byte of the middle segment is always retained.
+        .and_then(|tail| tail.trim_ascii_start().strip_prefix(b"["))?;
+    let equals = opener.iter().position(|&byte| byte != b'=')?;
+    // Lua strips the opener's initial newline, not a byte of the body.
     if &opener[equals..] != b"[\n" {
-        return false;
+        return None;
     }
     let close = close.trim_ascii_end();
     if close.len() != equals + 2
@@ -55,14 +56,26 @@ fn whole_long_literal_body(open: &[u8], body: &[u8], close: &[u8]) -> bool {
         || close.last() != Some(&b']')
         || close[1..equals + 1] != opener[..equals]
     {
+        return None;
+    }
+    Some(equals)
+}
+
+fn valid_long_literal_body(body: &[u8], close: &[u8], equals: usize) -> bool {
+    // Carriage returns require normalization; nested zero-level brackets
+    // and early closing delimiters also defer to the ordinary scanner.
+    if body.contains(&b'\r') || (equals == 0 && body.windows(2).any(|window| window == b"[[")) {
         return false;
     }
-    // A carriage return needs conversion by the scanner. Also reject early
-    // closers, including one completed by the first byte of the final segment.
-    !body.contains(&b'\r')
-        && (equals != 0 || !body.windows(2).any(|window| window == b"[["))
-        && !body.ends_with(&close[..close.len() - 1])
-        && !body.windows(close.len()).any(|window| window == close)
+    body.len() < close.len() - 1
+        || (!body.ends_with(&close[..close.len() - 1])
+            && !body.windows(close.len()).any(|window| window == close))
+}
+
+#[cfg(test)]
+fn whole_long_literal_body(open: &[u8], body: &[u8], close: &[u8]) -> bool {
+    long_literal_delimiters(open, close)
+        .is_some_and(|equals| valid_long_literal_body(body, &close[..equals + 2], equals))
 }
 
 impl Vm {
@@ -239,6 +252,7 @@ impl Vm {
         prototype: &Prototype,
         pc: &mut usize,
         error_line: &mut u32,
+        delimiters: &mut LiteralDelimiters,
     ) -> bool {
         use crate::{
             bytecode::Constant,
@@ -271,7 +285,7 @@ impl Vm {
         if map[reg / 64] & (1 << (reg % 64)) != 0 {
             return false;
         }
-        let value = if let Some(id) = self.segmented_long_literal(first, last) {
+        let value = if let Some(id) = self.segmented_long_literal(first, last, delimiters) {
             Value::String(id)
         } else {
             let mut bytes = [0u8; 128];
@@ -344,7 +358,12 @@ impl Vm {
     /// A long literal whose opener and closer are separate complete strings
     /// can return the already interned middle segment without joining or hashing.
     #[inline]
-    fn segmented_long_literal(&self, first: usize, last: usize) -> Option<StringId> {
+    fn segmented_long_literal(
+        &self,
+        first: usize,
+        last: usize,
+        delimiters: &mut LiteralDelimiters,
+    ) -> Option<StringId> {
         let [
             Value::String(open),
             Value::String(text),
@@ -353,15 +372,26 @@ impl Vm {
         else {
             return None;
         };
-        let open = &self.strings.bytes[slot_index(open.0)];
         let body = &self.strings.bytes[slot_index(text.0)];
-        let close = &self.strings.bytes[slot_index(close.0)];
-        (open.len() < 128
-            && body.len() < 128
-            && close.len() < 128
-            && open.len() + body.len() + close.len() < 128
-            && whole_long_literal_body(open, body, close))
-        .then_some(text)
+        let closer = &self.strings.bytes[slot_index(close.0)];
+        let (equals, total) = if let Some((cached_open, cached_close, equals, total)) =
+            delimiters.pair
+            && open == cached_open
+            && close == cached_close
+        {
+            (equals, total)
+        } else {
+            let opener = &self.strings.bytes[slot_index(open.0)];
+            let total = opener.len().checked_add(closer.len())?;
+            if total >= 128 {
+                return None;
+            }
+            let equals = long_literal_delimiters(opener, closer)?;
+            delimiters.pair = Some((open, close, equals, total));
+            (equals, total)
+        };
+        (body.len() < 128 - total && valid_long_literal_body(body, &closer[..equals + 2], equals))
+            .then_some(text)
     }
 
     // A literal needs only a conservative bound, not the precise parser
