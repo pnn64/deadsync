@@ -275,7 +275,7 @@ impl Vm {
             let program = slot_index(program);
             let prototype = self.programs[program].data.entry as usize;
             self.functions
-                .try_reserve(1)
+                .try_reserve_medium(1)
                 .map_err(|_| self.memory_failure())?;
             self.reserve_gc_new_value()?;
             let function = self.insert_closure(Closure {
@@ -610,7 +610,7 @@ pub(super) struct Loading {
     native_depth: usize,
     parse_locale: u64,
     pub(super) binary_mode: bool,
-    source: Buffer<u8>,
+    source: Buffer<u8, true>,
     captured: Option<CapturedInput>,
     trace: reader_intervals::Trace,
     pub(super) name: LoadingName,
@@ -625,7 +625,7 @@ pub(super) fn storage_bytes(jobs: &Buffer<Loading>) -> usize {
         + jobs
             .iter()
             .map(|j| {
-                j.source.capacity()
+                j.source.allocated_capacity()
                     + j.name.heap_bytes()
                     + j.parser.heap_bytes()
                     + j.trace.storage_bytes()
@@ -838,6 +838,80 @@ impl Loading {
         spare.parser.keep_ast(ast);
         program.map(Some)
     }
+    // A complete owned text file can be read and compiled synchronously.
+    // The source remains scoped to this call; a longer or growing file
+    // transparently spills to the ordinary owned buffer.
+    #[cfg(not(windows))]
+    #[cold]
+    #[inline(never)]
+    #[allow(unsafe_code)]
+    fn try_scoped_file(
+        &mut self,
+        stream: &mut io::Stream,
+        spare: &mut Spare,
+        whole: bool,
+    ) -> Result<Option<Result<Option<Program>, Error>>, (i32, bool)> {
+        if !whole
+            || !self.file.is_some_and(|file| file.owned && file.phase == 0)
+            || self.source.capacity() != 0
+            || !self.source.memory().uses_global_allocator()
+            || crate::memory::compilation::active()
+        {
+            return Ok(None);
+        }
+        let mut storage = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 1024];
+        struct Scope<'a>(&'a mut Loading);
+        impl Drop for Scope<'_> {
+            fn drop(&mut self) {
+                self.0.source.detach_bytes();
+            }
+        }
+        let job = Scope(self);
+        // SAFETY: Scope detaches before storage goes out of scope, including
+        // every error path and unwinding. Only the synchronous reader and
+        // compiler can access the attachment; no VM or host callback runs.
+        unsafe {
+            job.0.source.attach(
+                std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                storage.len(),
+            );
+        }
+        let read = job
+            .0
+            .workspace
+            .clone()
+            .run(|| stream.read_closed_text(&mut job.0.source))
+            .map_err(|e| (e, false))?;
+        if !read {
+            // The first block (if any) is in the ordinary stream buffer.
+            // No source bytes were published by read_closed_text.
+            debug_assert!(job.0.source.is_empty());
+            return Ok(None);
+        }
+        job.0.file.as_mut().expect("owned file reader").phase = 4;
+        job.0.closed = true;
+        let mut parsed = job.0.resume(spare);
+        if matches!(parsed, Ok(None)) {
+            // Defensive continuation: if a parser ever needs another step,
+            // retain its exact source in owned storage before returning.
+            if let Err(error) = job.0.source.own_bytes() {
+                parsed = Err(error);
+            }
+        }
+        Ok(Some(parsed))
+    }
+
+    #[cfg(windows)]
+    #[inline]
+    fn try_scoped_file(
+        &mut self,
+        _: &mut io::Stream,
+        _: &mut Spare,
+        _: bool,
+    ) -> Result<Option<Result<Option<Program>, Error>>, (i32, bool)> {
+        Ok(None)
+    }
+
     fn read_file(&mut self, stream: &mut io::Stream, whole: bool) -> Result<(), (i32, bool)> {
         self.workspace
             .clone()
@@ -927,7 +1001,7 @@ impl Vm {
                     native_depth: depth,
                     parse_locale: crate::locale::revision(),
                     binary_mode: false,
-                    source: self.try_take_buffer(0)?,
+                    source: Buffer::from_owned_bytes(self.try_take_buffer(0)?),
                     captured: None,
                     trace: reader_intervals::Trace::None,
                     name: LoadingName::Heap(name.try_boxed()?),
@@ -967,10 +1041,10 @@ impl Vm {
         } else if bytes.is_empty() {
             job.closed = true;
         }
-        let capacity = job.source.capacity();
+        let capacity = job.source.allocated_capacity();
         job.workspace
             .run(|| job.source.try_extend_from_slice(bytes))?;
-        let growth = job.source.capacity() - capacity;
+        let growth = job.source.allocated_capacity() - capacity;
         self.gc_note_control(growth);
         Ok(first)
     }
@@ -995,7 +1069,7 @@ impl Vm {
             if job.binary_mode || job.source.len() <= SPARE_SOURCE_LIMIT {
                 job.parser.recycle(&mut self.compile_spare.parser);
             }
-            self.recycle_buffer(job.source);
+            self.recycle_buffer(job.source.into_owned_bytes());
         }
     }
     /// Load a file, or stdin when `path` is absent, through the native Lua loader.
@@ -1102,7 +1176,7 @@ impl Vm {
             self.close_file_reader(file);
         }
         if self.buffers.len() < self.buffers.capacity() {
-            self.buffers.push(job.source);
+            self.buffers.push(job.source.into_owned_bytes());
         }
     }
     pub(super) fn open_file_reader(
@@ -1243,7 +1317,7 @@ impl Vm {
                     native_depth: self.native_depth(owner + 1),
                     parse_locale: crate::locale::revision(),
                     binary_mode: false,
-                    source: self.try_take_buffer(0)?,
+                    source: Buffer::from_owned_bytes(self.try_take_buffer(0)?),
                     captured: None,
                     trace: reader_intervals::Trace::None,
                     name,
@@ -1268,11 +1342,24 @@ impl Vm {
         let file = self.loads[index].file.expect("active file reader");
         let stream = &mut self.io.files[slot_index(file.key)];
         let before = stream.heap_bytes();
-        let source_before = self.loads[index].source.capacity();
-        let read = self.loads[index].read_file(stream, self.budget.is_none());
+        let source_before = self.loads[index].source.allocated_capacity();
+        let arena_before = self.loads[index].arena_bytes();
+        let scoped = self.loads[index].try_scoped_file(
+            stream,
+            &mut self.compile_spare,
+            self.budget.is_none(),
+        );
+        let (read, scoped) = match scoped {
+            Ok(Some(parsed)) => (Ok(()), Some(parsed)),
+            Ok(None) => (
+                self.loads[index].read_file(stream, self.budget.is_none()),
+                None,
+            ),
+            Err(error) => (Err(error), None),
+        };
         let growth = stream.heap_bytes().saturating_sub(before);
         self.io.files.note_alloc(growth);
-        self.gc_note_control(self.loads[index].source.capacity() - source_before);
+        self.gc_note_control(self.loads[index].source.allocated_capacity() - source_before);
         if let Err((code, reopen)) = read {
             let name = self.loads[index].name.try_to_vec()?;
             let value = self.file_load_error(&name, if reopen { b"reopen" } else { b"read" }, code);
@@ -1283,9 +1370,8 @@ impl Vm {
             return Ok(None);
         }
         let job = &mut self.loads[index];
-        let before = job.arena_bytes();
-        let parsed = job.resume(&mut self.compile_spare);
-        let growth = job.arena_bytes().saturating_sub(before);
+        let parsed = scoped.unwrap_or_else(|| job.resume(&mut self.compile_spare));
+        let growth = job.arena_bytes().saturating_sub(arena_before);
         self.gc_note_control(growth);
         let compiled = match parsed {
             Ok(Some(program)) => Some(Ok(program)),
@@ -1445,13 +1531,13 @@ impl Vm {
                     if first {
                         job.binary_mode = bytes.first() == Some(&27);
                     }
-                    let capacity = job.source.capacity();
+                    let capacity = job.source.allocated_capacity();
                     job.workspace
                         .run(|| job.source.try_extend_from_slice(bytes))?;
                     if bytes.is_empty() && !first {
                         job.closed = true;
                     }
-                    let growth = job.source.capacity() - capacity;
+                    let growth = job.source.allocated_capacity() - capacity;
                     self.gc_note_control(growth);
                 }
                 _ => {
@@ -1603,7 +1689,7 @@ impl Vm {
         let input = job.captured.take().expect("prepared input");
         // The bytes preceding the mismatch were checked at each reader boundary.
         let bytes = &self.strings.bytes[slot_index(input.source.0)][..input.read];
-        let capacity = job.source.capacity();
+        let capacity = job.source.allocated_capacity();
         job.workspace.run(|| {
             job.source.try_extend_from_slice(bytes)?;
             if input.variant.is_none() {
@@ -1611,7 +1697,7 @@ impl Vm {
             }
             Ok(())
         })?;
-        self.gc_note_control(self.loads[index].source.capacity() - capacity);
+        self.gc_note_control(self.loads[index].source.allocated_capacity() - capacity);
         Ok(())
     }
     fn reader_can_omit_roots(&self, index: usize, reader: Value) -> bool {

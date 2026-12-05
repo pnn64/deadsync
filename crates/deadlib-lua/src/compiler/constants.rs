@@ -3,16 +3,16 @@ use crate::{
     Error,
     bytecode::{ChunkName, Constant, SharedChunkName},
     lexer::Lexeme,
-    memory::{PackedConstants, fallible::VecExt},
+    memory::{AstBuffer, PackedConstants, fallible::VecExt},
 };
 
 #[derive(Default)]
 pub(super) struct Constants {
     values: Vec<Constant>,
-    strings: Vec<u8>,
-    slots: Vec<u32>,
+    strings: AstBuffer<u8>,
+    slots: AstBuffer<u32>,
     /// Maps parser constant slots to one-based IDs assigned during emission.
-    source_ids: Vec<u32>,
+    source_ids: AstBuffer<u32>,
     /// A string without a parser slot requires lookup by content for this pool.
     lookup_strings: bool,
     shared_source: Option<SharedChunkName>,
@@ -42,6 +42,54 @@ fn bucket_index_mask(buckets: usize) -> u32 {
     }
 }
 
+trait LookupKey {
+    fn lookup_hash(&self) -> Option<usize>;
+    fn matches_constant(&self, value: &Constant, strings: &[u8]) -> bool;
+}
+impl LookupKey for Key<'_> {
+    #[inline]
+    fn lookup_hash(&self) -> Option<usize> {
+        self.hash()
+    }
+    #[inline]
+    fn matches_constant(&self, value: &Constant, strings: &[u8]) -> bool {
+        self.matches(value, strings)
+    }
+}
+impl LookupKey for f64 {
+    #[inline]
+    fn lookup_hash(&self) -> Option<usize> {
+        number_hash(*self)
+    }
+    #[inline]
+    fn matches_constant(&self, value: &Constant, _: &[u8]) -> bool {
+        matches!(value, Constant::Number(other) if *other == *self)
+    }
+}
+impl LookupKey for &[u8] {
+    #[inline]
+    fn lookup_hash(&self) -> Option<usize> {
+        Some(crate::hash::hash_bytes(self) as usize)
+    }
+    #[inline]
+    fn matches_constant(&self, value: &Constant, strings: &[u8]) -> bool {
+        value.string(strings).is_some_and(|other| other == *self)
+    }
+}
+#[inline]
+fn mix_bits(bits: u64) -> usize {
+    let hash = (bits ^ (bits >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (hash ^ (hash >> 32)) as usize
+}
+#[inline]
+fn number_hash(v: f64) -> Option<usize> {
+    if v.is_nan() {
+        return None;
+    }
+    Some(mix_bits(
+        0x165667b19e3779f9 ^ if v == 0.0 { 0 } else { v.to_bits() },
+    ))
+}
 impl<'a> Key<'a> {
     fn from_constant(value: &'a Constant, strings: &'a [u8]) -> Self {
         match value {
@@ -66,20 +114,69 @@ impl<'a> Key<'a> {
         let bits = match self {
             Self::Nil => 0x9e3779b97f4a7c15,
             Self::Boolean(v) => 0xc2b2ae3d27d4eb4f ^ u64::from(v),
-            Self::Number(v) if v.is_nan() => return None,
             // Numeric equality merges both zero signs; the stored first value
             // and the compiler's existing zero-sign selection are unchanged.
-            Self::Number(v) => 0x165667b19e3779f9 ^ if v == 0.0 { 0 } else { v.to_bits() },
+            Self::Number(v) => return number_hash(v),
             Self::String(bytes) => return Some(crate::hash::hash_bytes(bytes) as usize),
         };
         // Fold the high bits down before multiplying. Nearby integral and
         // fractional constants often share their low representation bits.
-        let hash = (bits ^ (bits >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        Some((hash ^ (hash >> 32)) as usize)
+        Some(mix_bits(bits))
     }
 }
 
+/// Root constant indexes and source bytes can live in bounded synchronous
+/// compiler storage; the published constant records remain independently owned.
+pub(super) struct Workspace {
+    strings: [std::mem::MaybeUninit<u8>; 1024],
+    slots: [std::mem::MaybeUninit<u32>; 256],
+    source_ids: [std::mem::MaybeUninit<u32>; 256],
+}
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            strings: [const { std::mem::MaybeUninit::uninit() }; 1024],
+            slots: [const { std::mem::MaybeUninit::uninit() }; 256],
+            source_ids: [const { std::mem::MaybeUninit::uninit() }; 256],
+        }
+    }
+}
 impl Constants {
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn attach_workspace(&mut self, workspace: &mut Workspace) {
+        // SAFETY: closed compilation retains the exclusive workspace until
+        // detach, including when its root function sits in the parent list.
+        fn attach<T>(buffer: &mut AstBuffer<T>, storage: &mut [std::mem::MaybeUninit<T>]) {
+            if buffer.capacity() == 0 {
+                unsafe {
+                    buffer.attach(
+                        std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                        storage.len(),
+                    );
+                }
+            }
+        }
+        attach(&mut self.strings, &mut workspace.strings);
+        attach(&mut self.slots, &mut workspace.slots);
+        attach(&mut self.source_ids, &mut workspace.source_ids);
+    }
+    pub(super) fn detach_workspace(&mut self) {
+        debug_assert!(
+            self.values.is_empty()
+                && self.strings.is_empty()
+                && self.slots.is_empty()
+                && self.source_ids.is_empty()
+        );
+        self.strings.detach();
+        self.slots.detach();
+        self.source_ids.detach();
+    }
+    #[cfg(test)]
+    pub(super) fn workspace_owned(&self) -> bool {
+        self.strings.capacity() == self.strings.allocated_capacity()
+            && self.slots.capacity() == self.slots.allocated_capacity()
+            && self.source_ids.capacity() == self.source_ids.allocated_capacity()
+    }
     pub(super) fn retain_source(&mut self, source: &[u8], name: ChunkName<'_>) {
         if let ChunkName::Shared(owner) = name
             && source.len() >= 4096
@@ -107,13 +204,23 @@ impl Constants {
         }
     }
 
+    pub(super) fn values_capacity(&self) -> usize {
+        self.values.capacity()
+    }
+
+    pub(super) fn reuse_empty_values(&mut self, other: &mut Self) {
+        debug_assert!(self.values.is_empty() && other.values.is_empty());
+        std::mem::swap(&mut self.values, &mut other.values);
+    }
+
     pub(super) fn take_lookup_slots(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.slots)
+        // Only the independent direct emitter transfers this owned index.
+        std::mem::take(&mut self.slots).into_vec()
     }
 
     pub(super) fn restore_lookup_slots(&mut self, mut slots: Vec<u32>) {
         slots.clear();
-        self.slots = slots;
+        self.slots = AstBuffer::from_vec(slots);
     }
 
     /// Publish the exact-size pools, keeping their work buffers for reuse.
@@ -150,7 +257,7 @@ impl Constants {
     fn rebuild(&mut self) -> Result<(), Error> {
         self.slots.clear();
         self.slots
-            .try_resize((self.values.len() * 2).next_power_of_two(), 0)?;
+            .try_resize_copy((self.values.len() * 2).next_power_of_two(), 0)?;
         let mask = self.slots.len() - 1;
         let tag_mask = !bucket_index_mask(self.slots.len());
         for (id, value) in self.values.iter().enumerate() {
@@ -174,20 +281,20 @@ impl Constants {
         Ok(())
     }
     #[inline]
-    fn lookup(&mut self, key: Key<'_>) -> Result<Entry, Error> {
+    fn lookup(&mut self, key: impl LookupKey) -> Result<Entry, Error> {
         // A zero slot reserves one encoding. Preserve the original complete
         // u32 ID range by using the linear path at its last representable ID.
         if self.values.len() < INDEX_AT || self.values.len() >= u32::MAX as usize {
             return Ok(self
                 .values
                 .iter()
-                .position(|v| key.matches(v, &self.strings))
+                .position(|v| key.matches_constant(v, &self.strings))
                 .map_or(Entry::Vacant(LINEAR, 0), |id| Entry::Present(id as u32)));
         }
         if self.slots.is_empty() {
             self.rebuild()?;
         }
-        let Some(hash) = key.hash() else {
+        let Some(hash) = key.lookup_hash() else {
             return Ok(Entry::Vacant(LINEAR, 0));
         };
         let mask = self.slots.len() - 1;
@@ -202,7 +309,7 @@ impl Constants {
             }
             if entry & tag_mask == tag {
                 let id = (entry & index_mask) - 1;
-                if key.matches(&self.values[id as usize], &self.strings) {
+                if key.matches_constant(&self.values[id as usize], &self.strings) {
                     return Ok(Entry::Present(id));
                 }
             }
@@ -228,14 +335,19 @@ impl Constants {
         if matches!(key, Key::String(_)) {
             self.enable_string_lookup();
         }
-        match self.lookup(key)? {
+        let entry = match key {
+            Key::Number(value) => self.lookup(value)?,
+            Key::String(bytes) => self.lookup(bytes)?,
+            key => self.lookup(key)?,
+        };
+        match entry {
             Entry::Present(id) => Ok(Some(id)),
             Entry::Vacant(slot, tag) => self.append(value, slot, tag),
         }
     }
     pub fn string(&mut self, bytes: &[u8]) -> Result<Option<u32>, Error> {
         self.enable_string_lookup();
-        match self.lookup(Key::String(bytes))? {
+        match self.lookup(bytes)? {
             Entry::Present(id) => Ok(Some(id)),
             Entry::Vacant(slot, tag) => self.append_string(bytes, slot, tag),
         }
@@ -301,7 +413,7 @@ impl Constants {
     fn remember_source(&mut self, slot: usize, id: Option<u32>) -> Result<(), Error> {
         if let Some(encoded) = id.and_then(|id| id.checked_add(1)) {
             if slot >= self.source_ids.len() {
-                self.source_ids.try_resize(slot + 1, 0)?;
+                self.source_ids.try_resize_copy(slot + 1, 0)?;
             }
             self.source_ids[slot] = encoded;
         }
@@ -350,3 +462,32 @@ impl Constants {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+#[allow(unsafe_code)]
+fn scoped_constant_indexes_publish_owned_data_and_detach() {
+    let mut workspace = Workspace::default();
+    let mut constants = Constants::default();
+    // SAFETY: the scope outlives the constant work buffers.
+    unsafe {
+        constants.attach_workspace(&mut workspace);
+    }
+    for n in 0..40 {
+        assert_eq!(
+            constants.intern(Constant::Number(n as f64)).unwrap(),
+            Some(n)
+        );
+    }
+    assert_eq!(constants.string(b"example").unwrap(), Some(40));
+    assert_eq!(constants.string(b"example").unwrap(), Some(40));
+    assert!(!constants.workspace_owned());
+    let pool = constants.finish().unwrap();
+    constants.detach_workspace();
+    assert!(constants.workspace_owned());
+    assert_eq!(pool.values().len(), 41);
+    assert_eq!(
+        pool.values()[40].string(pool.strings()),
+        Some(&b"example"[..])
+    );
+}

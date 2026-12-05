@@ -249,6 +249,7 @@ impl Vm {
         count: usize,
         wanted: usize,
         error_line: &mut u32,
+        carry_checkpoint: &mut bool,
     ) -> bool {
         let Value::Function(function) = self.registers[call] else {
             return false;
@@ -280,13 +281,19 @@ impl Vm {
                 (Value::Boolean(value), Value::Nil, leaf.registers, leaf.line)
             }
         };
-        let ready = if checkpoint_ready {
-            self.has_numeric_call_space(registers)
-        } else {
-            self.numeric_call_ready(registers)
-        };
-        if !ready {
+        if !self.has_numeric_call_space(registers) {
             return false;
+        }
+        if !checkpoint_ready {
+            // Evaluation above accepted numbers only and produced primitive
+            // values. No new reference or frame observer is introduced.
+            if !self.open_upvalues.is_empty() || !self.sort_fast_context() {
+                return false;
+            }
+            let Some(full) = self.scalar_call_checkpoint() else {
+                return false;
+            };
+            *carry_checkpoint = full;
         }
         if wanted != 0 {
             self.registers[call] = first;

@@ -210,7 +210,10 @@ fn fixed_literal_prototypes_match_general_compilation() {
             expected.debug.active_lines(),
             "{source:?}"
         );
-        assert_eq!(&*actual.gc_maps, &*expected.gc_maps, "{source:?}");
+        assert!(
+            actual.gc_maps.iter().eq(expected.gc_maps.iter()),
+            "{source:?}"
+        );
         for (i, j) in actual.code().iter().zip(expected.code().iter()) {
             assert_eq!((i.op, i.a, i.b, i.c), (j.op, j.a, j.b, j.c), "{source:?}");
         }
