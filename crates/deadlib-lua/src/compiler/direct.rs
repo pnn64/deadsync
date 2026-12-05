@@ -716,7 +716,10 @@ impl Frontend<'_> {
             (CallName::Text(name.bytes(c.source)), NameKind::Method)
         } else {
             match value {
-                Value::Global(index) => (CallName::Constant(index), NameKind::Global),
+                Value::Global(index) => (
+                    CallName::Stored(DebugName::constant(index)),
+                    NameKind::Global,
+                ),
                 Value::Local(_) => (CallName::Text(name.bytes(c.source)), NameKind::Local),
                 Value::Register(_) => (CallName::Text(name.bytes(c.source)), NameKind::Field),
                 _ => unreachable!("direct call name"),

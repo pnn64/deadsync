@@ -78,7 +78,7 @@ enum TargetKey {
 }
 
 enum CallName<'a> {
-    Constant(u32),
+    Stored(DebugName),
     Text(&'a [u8]),
 }
 
@@ -1269,11 +1269,18 @@ impl<'a> Compiler<'a> {
                 }
             }
             match &self.ast.exprs[function].0 {
-                Expr::Name(name) => {
-                    let name = name.bytes(self.source);
-                    let kind = if self.local_register(function).is_some() {
-                        NameKind::Local
-                    } else if self
+                Expr::Name(spelling) => {
+                    if let Some(slot) = self.ast.exprs[function].1.binding.local_index() {
+                        let local = &self.function.locals[slot];
+                        let name = self.function.debug_locals[local.debug].name;
+                        return self.record_call_site(
+                            CallName::Stored(name),
+                            NameKind::Local,
+                            base,
+                        );
+                    }
+                    let name = spelling.bytes(self.source);
+                    let kind = if self
                         .function
                         .upvalues
                         .iter()
@@ -1281,6 +1288,7 @@ impl<'a> Compiler<'a> {
                     {
                         NameKind::Upvalue
                     } else {
+                        constant = self.function.constants.emitted_string(spelling);
                         NameKind::Global
                     };
                     (name, kind)
@@ -1297,7 +1305,9 @@ impl<'a> Compiler<'a> {
                 _ => (b"".as_slice(), NameKind::Unknown),
             }
         };
-        let name = constant.map_or(CallName::Text(name), CallName::Constant);
+        let name = constant.map_or(CallName::Text(name), |id| {
+            CallName::Stored(DebugName::constant(id))
+        });
         self.record_call_site(name, kind, base)
     }
 
@@ -1328,7 +1338,7 @@ impl<'a> Compiler<'a> {
         let end = u32::try_from(self.function.debug_temporaries.len())
             .map_err(|_| self.error(ErrorKind::Limit, "too many debug temporaries"))?;
         let name = match name {
-            CallName::Constant(id) => DebugName::constant(id),
+            CallName::Stored(name) => name,
             CallName::Text(text) => DebugName::store(&mut self.function.debug_names, text)?,
         };
         self.function.debug_calls.try_push(DebugCall {
@@ -1407,4 +1417,27 @@ return result, key
         crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
     };
     assert_eq!(dump(&batched), dump(&whole));
+}
+
+#[cfg(test)]
+#[test]
+fn call_names_reuse_the_active_local_and_global_spelling() {
+    let source = br#"
+local function original() return debug.getinfo(1, 'n').name end
+local first = original
+local actual = first()
+do
+    local shadow = original
+    assert(shadow() == 'shadow')
+end
+local shadow = original
+local observed = shadow()
+global_alias = original
+assert(global_alias() == 'global_alias')
+assert(actual == 'first' and observed == 'shadow')
+return 42
+"#;
+    let mut vm = crate::Vm::new();
+    let program = crate::compile(source).unwrap();
+    assert_eq!(vm.execute(&program).unwrap(), &[crate::Value::Number(42.0)]);
 }
