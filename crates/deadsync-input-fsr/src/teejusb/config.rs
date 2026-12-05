@@ -1,18 +1,15 @@
 use super::protocol::{MAX_SENSORS, MAX_THRESHOLD, Protocol};
-use serde::{Deserialize, Serialize};
+use deadlib_serialize::{
+    json::{self, Encode, Writer},
+    json_decode_default, json_field,
+};
 use std::path::Path;
 
-fn yes() -> bool {
-    true
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Config {
     pub auto_detect: bool,
     /// Once a USB serial is known to be duplicated, never restore a shared
     /// serial-keyed profile even when only one of those boards is plugged in.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ambiguous_serials: Vec<String>,
     pub devices: Vec<DeviceConfig>,
 }
@@ -27,8 +24,23 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+json_decode_default!(Config, "Config", {
+    auto_detect => "auto_detect", ambiguous_serials => "ambiguous_serials", devices => "devices",
+});
+
+impl Encode for Config {
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        writer.object(|object| {
+            object.field_name(json_field!("auto_detect"), &self.auto_detect);
+            if !self.ambiguous_serials.is_empty() {
+                object.field_name(json_field!("ambiguous_serials"), &self.ambiguous_serials);
+            }
+            object.field_name(json_field!("devices"), &self.devices);
+        });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     /// Generated from USB serial identity, or the port if no unique serial exists.
     pub id: Option<String>,
@@ -40,7 +52,6 @@ pub struct DeviceConfig {
     pub groups: Vec<Vec<usize>>,
     /// Only confirmed threshold writes are recorded. Empty means read the board.
     pub thresholds: Vec<u16>,
-    #[serde(default = "yes")]
     pub save_to_board: bool,
 }
 
@@ -55,6 +66,25 @@ impl Default for DeviceConfig {
             thresholds: Vec::new(),
             save_to_board: true,
         }
+    }
+}
+
+json_decode_default!(DeviceConfig, "DeviceConfig", {
+    id => "id", port => "port", name => "name", protocol => "protocol", groups => "groups",
+    thresholds => "thresholds", save_to_board => "save_to_board",
+});
+
+impl Encode for DeviceConfig {
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        writer.object(|object| {
+            object.field_name(json_field!("id"), &self.id);
+            object.field_name(json_field!("port"), &self.port);
+            object.field_name(json_field!("name"), &self.name);
+            object.field_name(json_field!("protocol"), &self.protocol);
+            object.field_name(json_field!("groups"), &self.groups);
+            object.field_name(json_field!("thresholds"), &self.thresholds);
+            object.field_name(json_field!("save_to_board"), &self.save_to_board);
+        });
     }
 }
 
@@ -127,8 +157,8 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
         };
-        let config: Self = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        let config: Self =
+            json::decode_slice(&bytes).map_err(|e| format!("invalid {}: {e}", path.display()))?;
         for (i, device) in config.devices.iter().enumerate() {
             device.validate()?;
             if config.devices[..i].iter().any(|other| {
@@ -147,7 +177,7 @@ impl Config {
         let Some(path) = path else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let bytes = json::to_vec_pretty(self);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -158,6 +188,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_wire_defaults_and_schema_errors() {
+        let default = Config::default();
+        assert_eq!(
+            json::to_string(&default),
+            r#"{"auto_detect":true,"devices":[]}"#
+        );
+        assert_eq!(json::decode_str::<Config>("{}").unwrap(), default);
+        assert_eq!(json::decode_str::<Config>("[]").unwrap(), default);
+        assert!(!json::decode_str::<Config>("[false]").unwrap().auto_detect);
+        assert!(
+            json::decode_str::<Config>(r#"{"devices":[{"id":"a"}]}"#)
+                .unwrap()
+                .devices[0]
+                .save_to_board
+        );
+        assert!(
+            json::decode_str::<Config>(r#"{"auto_detect":true,"auto_detect":false}"#)
+                .unwrap_err()
+                .is_data()
+        );
+        assert!(
+            json::decode_str::<Config>(r#"{"unknown":true}"#)
+                .unwrap_err()
+                .is_data()
+        );
+    }
 
     #[test]
     fn groups_preserve_firmware_indices_and_include_omitted_sensors() {

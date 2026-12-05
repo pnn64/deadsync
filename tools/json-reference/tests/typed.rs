@@ -1,0 +1,251 @@
+//! Typed decoder differential coverage against the pinned Serde implementation.
+#![cfg(feature = "native")]
+
+use deadlib_serialize::json::{self, Decode, DecodeResult, Reader};
+use serde::Deserialize;
+use std::{collections::BTreeMap, fmt::Debug};
+
+fn same<T: Decode + serde::de::DeserializeOwned + PartialEq + Debug>(input: &[u8]) {
+    match (
+        serde_json::from_slice::<T>(input),
+        json::decode_slice::<T>(input),
+    ) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "{:?}", String::from_utf8_lossy(input)),
+        (Err(a), Err(b)) => {
+            assert_eq!(
+                a.to_string(),
+                b.to_string(),
+                "{}: {:?}",
+                std::any::type_name::<T>(),
+                String::from_utf8_lossy(input)
+            );
+            assert_eq!(
+                (a.line(), a.column(), a.is_data(), a.is_eof(), a.is_syntax()),
+                (b.line(), b.column(), b.is_data(), b.is_eof(), b.is_syntax())
+            );
+        }
+        (a, b) => panic!(
+            "{} {:?}: reference {a:?}, native {b:?}",
+            std::any::type_name::<T>(),
+            String::from_utf8_lossy(input)
+        ),
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Example {
+    value: u16,
+    flags: [bool; 2],
+    items: Vec<String>,
+    mode: Mode,
+    maybe: Option<i32>,
+}
+
+deadlib_serialize::json_decode_default!(Example,"Example",{
+    value=>"value", flags=>"flags", items=>"items", mode=>"mode", maybe=>"maybe",
+});
+
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    #[default]
+    Off,
+    On,
+    Auto,
+}
+
+impl Decode for Mode {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.unit_enum(&["off", "on", "auto"], |name| match name {
+            "off" => Some(Self::Off),
+            "on" => Some(Self::On),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        })
+    }
+}
+
+#[test]
+fn typed_struct_defaults_and_errors() {
+    for input in [
+        "{}",
+        "[]",
+        "[4]",
+        "[4,[true,false]]",
+        "[4,[true,false],[\"a\"],\"on\",-2]",
+        "[4,[true,false],[],\"on\",null,0]",
+        r#"{"value":3,"flags":[true,false],"items":["caf\u00e9"],"mode":{"auto":null},"maybe":-2}"#,
+        r#"{"\u0076alue":8,"mode":"off"}"#,
+        r#"{"value":3,"\u0076alue":4}"#,
+        r#"{"unknown":4}"#,
+        r#"{"value":65536}"#,
+        r#"{"value":-1}"#,
+        r#"{"value":-0}"#,
+        r#"{"value":2.0}"#,
+        r#"{"flags":[true]}"#,
+        r#"{"flags":[true,false,true]}"#,
+        r#"{"mode":"bogus"}"#,
+        r#"{"mode":{"off":false}}"#,
+        r#"{"mode":{"off":null,"on":null}}"#,
+        r#"{"mode":0}"#,
+        r#"{"mode":{}}"#,
+        r#"{"mode":[]}"#,
+        r#"{"items":null}"#,
+        r#"{"items":[2]}"#,
+        "null",
+        "true",
+        "3",
+        "\"x\"",
+        "{",
+        "{\"value\"",
+        "{\"value\":",
+        "{\"value\":0,",
+        "{\"unknown\"",
+        "[",
+        "[0,",
+        "[0,]",
+    ] {
+        same::<Example>(input.as_bytes());
+    }
+    for text in [
+        r#"{"value":5,"flags":[false,true],"items":["日本語","a\n"],"mode":"auto","maybe":3}"#,
+        r#"[5,[true,false],["a","\uD83C\uDF95"],{"on":null},null]"#,
+    ] {
+        for end in 0..=text.len() {
+            same::<Example>(&text.as_bytes()[..end]);
+        }
+    }
+}
+
+#[test]
+fn typed_single_byte_mutations_match_reference() {
+    for input in [
+        r#"{"value":65535,"flags":[true,false],"items":["a\n"],"mode":{"on":null},"maybe":-3}"#,
+        r#"[7,[false,true],["a"],"auto",null]"#,
+    ] {
+        let mut bytes = input.as_bytes().to_vec();
+        for i in 0..bytes.len() {
+            let original = bytes[i];
+            for replacement in [
+                b' ', b'\n', b'0', b'-', b'.', b'e', b',', b':', b'}', b']', b'"', b'\\', b'n',
+                b'x', 0, 0xff,
+            ] {
+                bytes[i] = replacement;
+                same::<Example>(&bytes);
+            }
+            bytes[i] = original;
+        }
+    }
+}
+
+#[test]
+fn typed_primitives_and_containers() {
+    for input in [
+        "0",
+        "-0",
+        "1",
+        "-1",
+        "255",
+        "256",
+        "65535",
+        "65536",
+        "-128",
+        "-129",
+        "127",
+        "128",
+        "9223372036854775807",
+        "9223372036854775808",
+        "-9223372036854775808",
+        "18446744073709551615",
+        "18446744073709551616",
+        "1.0",
+        "1e0",
+        "-2.5",
+        "null",
+        "true",
+        "[]",
+        "{}",
+        "\"9\"",
+        "[",
+        "{",
+        "",
+        "00",
+        "1.",
+        "1e309",
+    ] {
+        let b = input.as_bytes();
+        same::<u8>(b);
+        same::<i8>(b);
+        same::<u16>(b);
+        same::<i16>(b);
+        same::<u32>(b);
+        same::<i32>(b);
+        same::<u64>(b);
+        same::<i64>(b);
+        same::<usize>(b);
+        same::<isize>(b);
+        same::<bool>(b);
+        same::<String>(b);
+        same::<Option<u16>>(b);
+        same::<()>(b);
+    }
+    for input in [
+        "[]", "[1]", "[1,2]", "[1,2,3]", "[1,2,]", "[1,]", "[1 2]", "[1,null]", "[1,256]", "[1,2,",
+        "[", "null", "{}",
+    ] {
+        same::<Vec<u8>>(input.as_bytes());
+        same::<[u8; 0]>(input.as_bytes());
+        same::<[u8; 2]>(input.as_bytes());
+    }
+    for input in [
+        r#"{"x":1,"x":2}"#,
+        r#"{"x":null}"#,
+        r#"{"a":2,"\u0061":3}"#,
+        r#"{"a":1,}"#,
+        "{}",
+        "{1:2}",
+        "[]",
+        "null",
+    ] {
+        same::<BTreeMap<String, u8>>(input.as_bytes());
+    }
+}
+
+#[test]
+fn typed_float32_does_not_double_round() {
+    let mut seed = 0xa598_e54b_0736_2ca1u64;
+    for _ in 0..50_000 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let number = f32::from_bits(seed as u32);
+        if number.is_finite() {
+            let input = serde_json::to_string(&number).unwrap();
+            let old: f32 = serde_json::from_str(&input).unwrap();
+            let new: f32 = json::decode_str(&input).unwrap();
+            assert_eq!(old.to_bits(), new.to_bits(), "{input}");
+        }
+    }
+    for input in [
+        "-0",
+        "-0.0",
+        "1.0000000596046447753906250000001",
+        "1e-1000",
+        "-1e-1000",
+        "1e39",
+        "1e309",
+        "2.2250738585072014e-308",
+        "null",
+        "3.4028234663852886e38",
+    ] {
+        same::<f32>(input.as_bytes());
+        same::<f64>(input.as_bytes());
+        if let Ok(old) = serde_json::from_str::<f32>(input) {
+            assert_eq!(
+                old.to_bits(),
+                json::decode_str::<f32>(input).unwrap().to_bits()
+            );
+        }
+    }
+}

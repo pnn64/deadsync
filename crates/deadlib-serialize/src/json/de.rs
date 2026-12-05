@@ -2,7 +2,7 @@ use super::{Map, Number, Value, scan::first_special, value::Representation};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     EofValue,
     EofArray,
     EofObject,
@@ -127,13 +127,13 @@ pub fn from_slice(input: &[u8]) -> Result<Value, Error> {
     }
 }
 
-struct Parser<'a, const UTF8: bool> {
+pub(super) struct Parser<'a, const UTF8: bool> {
     full: &'a [u8],
-    rest: &'a [u8],
+    pub(super) rest: &'a [u8],
 }
 
 impl<'a, const UTF8: bool> Parser<'a, UTF8> {
-    fn new(input: &'a [u8]) -> Self {
+    pub(super) fn new(input: &'a [u8]) -> Self {
         Self {
             full: input,
             rest: input,
@@ -141,29 +141,29 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
     }
 
     #[inline]
-    fn peek(&self) -> Option<u8> {
+    pub(super) fn peek(&self) -> Option<u8> {
         self.rest.first().copied()
     }
 
     #[inline]
-    fn advance(&mut self, n: usize) {
+    pub(super) fn advance(&mut self, n: usize) {
         self.rest = &self.rest[n..];
     }
 
     #[inline]
-    fn skip_ws(&mut self) {
+    pub(super) fn skip_ws(&mut self) {
         while let [b' ' | b'\n' | b'\r' | b'\t', rest @ ..] = self.rest {
             self.rest = rest;
         }
     }
 
     #[cold]
-    fn error(&self, kind: Kind) -> Error {
+    pub(super) fn error(&self, kind: Kind) -> Error {
         Error::at(kind, self.full, self.full.len() - self.rest.len())
     }
 
     #[cold]
-    fn unexpected(&self, kind: Kind) -> Error {
+    pub(super) fn unexpected(&self, kind: Kind) -> Error {
         Error::at(
             kind,
             self.full,
@@ -172,7 +172,7 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
     }
 
     #[cold]
-    fn error_after(&self, kind: Kind, n: usize) -> Error {
+    pub(super) fn error_after(&self, kind: Kind, n: usize) -> Error {
         Error::at(kind, self.full, self.full.len() - self.rest.len() + n)
     }
 
@@ -187,7 +187,7 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
     }
 
     #[inline]
-    fn value(&mut self, depth: u8) -> Result<Value, Error> {
+    pub(super) fn value(&mut self, depth: u8) -> Result<Value, Error> {
         self.skip_ws();
         match self.peek() {
             Some(b'"') => self.string().map(Value::String),
@@ -213,7 +213,7 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
     }
 
     #[inline]
-    fn literal(&mut self, word: &[u8]) -> Result<(), Error> {
+    pub(super) fn literal(&mut self, word: &[u8]) -> Result<(), Error> {
         if self.rest.starts_with(word) {
             self.advance(word.len());
             return Ok(());
@@ -307,7 +307,7 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
     }
 
     #[inline]
-    fn string(&mut self) -> Result<String, Error> {
+    pub(super) fn string(&mut self) -> Result<String, Error> {
         self.advance(1);
         let run = first_special(self.rest);
         match self.rest.get(run) {
@@ -317,6 +317,23 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
                 Ok(text)
             }
             Some(b'\\') => self.escaped_string(run),
+            Some(_) => Err(self.error_after(Kind::StringControl, run + 1)),
+            None => Err(self.error_after(Kind::EofString, run)),
+        }
+    }
+
+    // Typed field names do not have to allocate when they contain no escapes.
+    #[inline]
+    pub(super) fn borrowed_string(&mut self) -> Result<std::borrow::Cow<'a, str>, Error> {
+        self.advance(1);
+        let run = first_special(self.rest);
+        match self.rest.get(run) {
+            Some(b'"') => {
+                let text = self.raw_text(run)?;
+                self.advance(run + 1);
+                Ok(std::borrow::Cow::Borrowed(text))
+            }
+            Some(b'\\') => self.escaped_string(run).map(std::borrow::Cow::Owned),
             Some(_) => Err(self.error_after(Kind::StringControl, run + 1)),
             None => Err(self.error_after(Kind::EofString, run)),
         }
@@ -337,6 +354,9 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
 
     #[cold]
     fn escaped_string(&mut self, first: usize) -> Result<String, Error> {
+        if !UTF8 {
+            return self.escaped_byte_string(first);
+        }
         let mut out = String::with_capacity(first + 16);
         let mut run = first;
         loop {
@@ -363,6 +383,56 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
                         b'u' => self.unicode_escape()?,
                         _ => return Err(self.error(Kind::InvalidEscape)),
                     });
+                }
+                Some(_) => return Err(self.unexpected(Kind::StringControl)),
+                None => return Err(self.error(Kind::EofString)),
+            }
+            run = first_special(self.rest);
+        }
+    }
+
+    // Byte input containing invalid UTF-8 is rare. Validate the decoded
+    // string only at its closing quote, preserving the reference's escape
+    // error precedence and decoded-byte-based Unicode error column.
+    #[cold]
+    fn escaped_byte_string(&mut self, first: usize) -> Result<String, Error> {
+        let mut out = Vec::with_capacity(first + 16);
+        let mut run = first;
+        loop {
+            out.extend_from_slice(&self.rest[..run]);
+            self.advance(run);
+            match self.peek() {
+                Some(b'"') => {
+                    self.advance(1);
+                    return String::from_utf8(out).map_err(|err| {
+                        let mut position = self.error(Kind::InvalidUnicode);
+                        position.column = position
+                            .column
+                            .saturating_sub(err.as_bytes().len() - err.utf8_error().valid_up_to());
+                        position
+                    });
+                }
+                Some(b'\\') => {
+                    self.advance(1);
+                    let Some(c) = self.peek() else {
+                        return Err(self.error(Kind::EofString));
+                    };
+                    self.advance(1);
+                    match c {
+                        b'"' | b'\\' | b'/' => out.push(c),
+                        b'b' => out.push(8),
+                        b'f' => out.push(12),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            let mut buf = [0; 4];
+                            out.extend_from_slice(
+                                self.unicode_escape()?.encode_utf8(&mut buf).as_bytes(),
+                            );
+                        }
+                        _ => return Err(self.error(Kind::InvalidEscape)),
+                    }
                 }
                 Some(_) => return Err(self.unexpected(Kind::StringControl)),
                 None => return Err(self.error(Kind::EofString)),
@@ -417,7 +487,7 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
     }
 
     #[inline]
-    fn number(&mut self) -> Result<Number, Error> {
+    pub(super) fn number(&mut self) -> Result<Number, Error> {
         let bytes = self.rest;
         let negative = bytes[0] == b'-';
         let mut i = usize::from(negative);

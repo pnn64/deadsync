@@ -10,10 +10,16 @@ publish = false
 [features]
 default = ["native"]
 native = ["dep:deadlib-serialize"]
+device-schemas = ["native", "dep:deadlib-platform"]
 
 [dependencies]
 deadlib-serialize = { path = "../../crates/deadlib-serialize", optional = true }
+deadlib-platform = { path = "../../crates/deadlib-platform", optional = true }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+tempfile = "3.27.0"
 
 [profile.release]
 lto = true

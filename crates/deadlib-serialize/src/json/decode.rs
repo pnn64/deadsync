@@ -1,0 +1,729 @@
+//! Typed reading directly from the JSON input, without a temporary value tree.
+
+use super::{
+    Error, Number, Value,
+    de::{Kind, Parser},
+    value::Representation,
+};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    fmt,
+    hash::BuildHasher,
+    mem::MaybeUninit,
+};
+
+/// Syntax errors retain the value reader's diagnostics. Schema errors are
+/// allocated only on the error path; the successful reader carries no scratch
+/// error storage or dynamically dispatched visitor.
+#[derive(Debug)]
+pub struct DecodeError(Box<DecodeErrorInner>);
+
+#[derive(Debug)]
+enum DecodeErrorInner {
+    Syntax(Error),
+    Data(DataError),
+}
+
+#[derive(Debug)]
+struct DataError {
+    message: Box<str>,
+    line: usize,
+    column: usize,
+}
+
+pub type DecodeResult<T> = Result<T, DecodeError>;
+
+impl From<Error> for DecodeError {
+    #[cold]
+    fn from(value: Error) -> Self {
+        Self(Box::new(DecodeErrorInner::Syntax(value)))
+    }
+}
+
+impl DecodeError {
+    pub fn line(&self) -> usize {
+        match self.0.as_ref() {
+            DecodeErrorInner::Syntax(e) => e.line(),
+            DecodeErrorInner::Data(e) => e.line,
+        }
+    }
+    pub fn column(&self) -> usize {
+        match self.0.as_ref() {
+            DecodeErrorInner::Syntax(e) => e.column(),
+            DecodeErrorInner::Data(e) => e.column,
+        }
+    }
+    pub fn is_eof(&self) -> bool {
+        matches!(self.0.as_ref(), DecodeErrorInner::Syntax(e) if e.is_eof())
+    }
+    pub fn is_syntax(&self) -> bool {
+        matches!(self.0.as_ref(), DecodeErrorInner::Syntax(e) if e.is_syntax())
+    }
+    pub fn is_data(&self) -> bool {
+        matches!(self.0.as_ref(), DecodeErrorInner::Data(_))
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.as_ref() {
+            DecodeErrorInner::Syntax(e) => e.fmt(f),
+            DecodeErrorInner::Data(e) => {
+                write!(f, "{} at line {} column {}", e.message, e.line, e.column)
+            }
+        }
+    }
+}
+impl std::error::Error for DecodeError {}
+
+/// Read one typed value directly. `UTF8` selects the fast path for validated
+/// input. It is chosen by the top-level reader, not by the `Decode` implementor.
+pub trait Decode: Sized {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self>;
+}
+
+#[inline]
+pub fn decode_str<T: Decode>(input: &str) -> DecodeResult<T> {
+    Reader::<true>::new(input.as_bytes()).document()
+}
+
+#[inline]
+pub fn decode_slice<T: Decode>(input: &[u8]) -> DecodeResult<T> {
+    match std::str::from_utf8(input) {
+        Ok(text) => decode_str(text),
+        Err(_) => Reader::<false>::new(input).document(),
+    }
+}
+
+/// A typed schema reader. `object` and `sequence` borrow this reader until
+/// their closure returns; field/element reads consume exactly one value.
+/// A returned error aborts the document.
+pub struct Reader<'a, const UTF8: bool> {
+    parser: Parser<'a, UTF8>,
+    depth: u8,
+}
+
+impl<'a, const UTF8: bool> Reader<'a, UTF8> {
+    fn new(input: &'a [u8]) -> Self {
+        Self {
+            parser: Parser::new(input),
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    fn document<T: Decode>(mut self) -> DecodeResult<T> {
+        let result = T::decode(&mut self)?;
+        self.parser.skip_ws();
+        if self.parser.rest.is_empty() {
+            Ok(result)
+        } else {
+            Err(self.parser.unexpected(Kind::TrailingCharacters).into())
+        }
+    }
+
+    #[inline]
+    pub fn read<T: Decode>(&mut self) -> DecodeResult<T> {
+        T::decode(self)
+    }
+
+    #[inline]
+    pub fn is_sequence(&mut self) -> bool {
+        self.parser.skip_ws();
+        self.parser.peek() == Some(b'[')
+    }
+
+    #[cold]
+    pub fn data_error(&self, message: impl Into<Box<str>>) -> DecodeError {
+        self.data_after(message, 0)
+    }
+
+    #[cold]
+    fn data_after(&self, message: impl Into<Box<str>>, advance: usize) -> DecodeError {
+        let position = self.parser.error_after(Kind::ExpectedValue, advance);
+        DecodeError(Box::new(DecodeErrorInner::Data(DataError {
+            message: message.into(),
+            line: position.line(),
+            column: position.column(),
+        })))
+    }
+
+    #[cold]
+    fn invalid_type(&mut self, expected: impl fmt::Display) -> DecodeError {
+        let result: Result<String, Error> = match self.parser.peek() {
+            Some(b'n') => self.parser.literal(b"null").map(|()| "null".into()),
+            Some(b't') => self
+                .parser
+                .literal(b"true")
+                .map(|()| "boolean `true`".into()),
+            Some(b'f') => self
+                .parser
+                .literal(b"false")
+                .map(|()| "boolean `false`".into()),
+            Some(b'0'..=b'9' | b'-') => self.parser.number().map(number_description),
+            Some(b'"') => self
+                .parser
+                .borrowed_string()
+                .map(|value| format!("string {value:?}")),
+            Some(b'[') => Ok("sequence".into()),
+            Some(b'{') => Ok("map".into()),
+            Some(_) => Err(self.parser.unexpected(Kind::ExpectedValue)),
+            None => Err(self.parser.error(Kind::EofValue)),
+        };
+        match result {
+            Ok(actual) => self.data_error(format!("invalid type: {actual}, expected {expected}")),
+            Err(e) => e.into(),
+        }
+    }
+
+    #[cold]
+    fn invalid_integer(&self, number: Number, expected: &str) -> DecodeError {
+        let kind = if number.is_f64() { "type" } else { "value" };
+        self.data_error(format!(
+            "invalid {kind}: {}, expected {expected}",
+            number_description(number)
+        ))
+    }
+
+    #[inline]
+    fn number(&mut self, expected: &str) -> DecodeResult<Number> {
+        self.parser.skip_ws();
+        if matches!(self.parser.peek(), Some(b'0'..=b'9' | b'-')) {
+            Ok(self.parser.number()?)
+        } else {
+            Err(self.invalid_type(expected))
+        }
+    }
+
+    #[inline]
+    pub fn string(&mut self) -> DecodeResult<Cow<'a, str>> {
+        self.parser.skip_ws();
+        if self.parser.peek() == Some(b'"') {
+            Ok(self.parser.borrowed_string()?)
+        } else {
+            Err(self.invalid_type("a string"))
+        }
+    }
+
+    #[inline]
+    fn open(&mut self, byte: u8, expected: impl fmt::Display) -> DecodeResult<()> {
+        self.parser.skip_ws();
+        if self.parser.peek() != Some(byte) {
+            return Err(self.invalid_type(expected));
+        }
+        if self.depth >= 127 {
+            return Err(self.parser.unexpected(Kind::RecursionLimit).into());
+        }
+        self.depth += 1;
+        self.parser.advance(1);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn object<T>(
+        &mut self,
+        expected: impl fmt::Display,
+        read: impl FnOnce(&mut ObjectReader<'_, 'a, UTF8>) -> DecodeResult<T>,
+    ) -> DecodeResult<T> {
+        self.open(b'{', expected)?;
+        let mut object = ObjectReader {
+            reader: self,
+            first: true,
+            pending: false,
+        };
+        let value = read(&mut object)?;
+        assert!(!object.pending, "object field value was not read");
+        self.depth -= 1;
+        self.parser.skip_ws();
+        match self.parser.peek() {
+            Some(b'}') => {
+                self.parser.advance(1);
+                Ok(value)
+            }
+            Some(b',') => Err(self.parser.unexpected(Kind::TrailingComma).into()),
+            Some(_) => Err(self.parser.unexpected(Kind::TrailingCharacters).into()),
+            None => Err(self.parser.error(Kind::EofObject).into()),
+        }
+    }
+
+    #[inline]
+    pub fn sequence<T>(
+        &mut self,
+        expected: impl fmt::Display,
+        read: impl FnOnce(&mut ArrayReader<'_, 'a, UTF8>) -> DecodeResult<T>,
+    ) -> DecodeResult<T> {
+        self.open(b'[', expected)?;
+        let mut array = ArrayReader {
+            reader: self,
+            first: true,
+        };
+        let value = read(&mut array)?;
+        self.depth -= 1;
+        self.parser.skip_ws();
+        match self.parser.peek() {
+            Some(b']') => {
+                self.parser.advance(1);
+                Ok(value)
+            }
+            Some(b',') => {
+                self.parser.advance(1);
+                self.parser.skip_ws();
+                Err(self
+                    .parser
+                    .unexpected(if self.parser.peek() == Some(b']') {
+                        Kind::TrailingComma
+                    } else {
+                        Kind::TrailingCharacters
+                    })
+                    .into())
+            }
+            Some(_) => Err(self.parser.unexpected(Kind::TrailingCharacters).into()),
+            None => Err(self.parser.error(Kind::EofArray).into()),
+        }
+    }
+
+    #[inline]
+    fn colon(&mut self) -> DecodeResult<()> {
+        self.parser.skip_ws();
+        match self.parser.peek() {
+            Some(b':') => {
+                self.parser.advance(1);
+                Ok(())
+            }
+            Some(_) => Err(self.parser.unexpected(Kind::ExpectedColon).into()),
+            None => Err(self.parser.error(Kind::EofObject).into()),
+        }
+    }
+
+    /// Read a unit-valued externally tagged enum, either its string spelling
+    /// or the single-field `{"variant":null}` representation.
+    #[inline]
+    pub fn unit_enum<T>(
+        &mut self,
+        variants: &'static [&'static str],
+        lookup: impl FnOnce(&str) -> Option<T>,
+    ) -> DecodeResult<T> {
+        self.parser.skip_ws();
+        let object = match self.parser.peek() {
+            Some(b'"') => false,
+            Some(b'{') => {
+                self.open(b'{', "an enum")?;
+                self.parser.skip_ws();
+                match self.parser.peek() {
+                    Some(b'"') => true,
+                    Some(b'}') => return Err(self.parser.unexpected(Kind::ExpectedValue).into()),
+                    Some(_) => return Err(self.parser.unexpected(Kind::ExpectedKey).into()),
+                    None => return Err(self.parser.error(Kind::EofObject).into()),
+                }
+            }
+            Some(_) => return Err(self.parser.unexpected(Kind::ExpectedValue).into()),
+            None => return Err(self.parser.error(Kind::EofValue).into()),
+        };
+        let name = self.parser.borrowed_string()?;
+        let value = lookup(&name)
+            .ok_or_else(|| self.data_error(unknown_name("variant", &name, variants)))?;
+        if object {
+            self.colon()?;
+            <()>::decode(self)?;
+            self.parser.skip_ws();
+            match self.parser.peek() {
+                Some(b'}') => {
+                    self.parser.advance(1);
+                    self.depth -= 1;
+                }
+                Some(_) => return Err(self.parser.error(Kind::ExpectedValue).into()),
+                None => return Err(self.parser.error(Kind::EofObject).into()),
+            }
+        }
+        Ok(value)
+    }
+}
+
+#[cold]
+fn number_description(number: Number) -> String {
+    if number.is_f64() {
+        format!("floating point `{number}`")
+    } else {
+        format!("integer `{number}`")
+    }
+}
+
+#[cold]
+fn unknown_name(kind: &str, name: &str, expected: &[&str]) -> String {
+    use std::fmt::Write;
+    let mut text = format!("unknown {kind} `{name}`, ");
+    if expected.is_empty() {
+        write!(text, "there are no {kind}s").unwrap();
+    } else if expected.len() == 1 {
+        write!(text, "expected `{}`", expected[0]).unwrap();
+    } else if expected.len() == 2 {
+        write!(text, "expected `{}` or `{}`", expected[0], expected[1]).unwrap();
+    } else {
+        text.push_str("expected one of ");
+        for (i, name) in expected.iter().enumerate() {
+            if i != 0 {
+                text.push_str(", ");
+            }
+            write!(text, "`{name}`").unwrap();
+        }
+    }
+    text
+}
+
+pub struct ObjectReader<'r, 'a, const UTF8: bool> {
+    reader: &'r mut Reader<'a, UTF8>,
+    first: bool,
+    pending: bool,
+}
+
+impl<'a, const UTF8: bool> ObjectReader<'_, 'a, UTF8> {
+    /// Borrow an unescaped key; escaped keys are decoded into owned storage.
+    /// The colon is deliberately consumed by `value`, so duplicate/unknown
+    /// fields report their position at the end of the actual key.
+    #[inline]
+    pub fn next_key(&mut self) -> DecodeResult<Option<Cow<'a, str>>> {
+        assert!(!self.pending, "previous object field was not read");
+        let p = &mut self.reader.parser;
+        p.skip_ws();
+        match p.peek() {
+            Some(b'}') => return Ok(None),
+            None => return Err(p.error(Kind::EofObject).into()),
+            _ => {}
+        }
+        if !self.first {
+            if p.peek() != Some(b',') {
+                return Err(p.unexpected(Kind::ExpectedObjectEnd).into());
+            }
+            p.advance(1);
+            p.skip_ws();
+            match p.peek() {
+                Some(b'}') => return Err(p.unexpected(Kind::TrailingComma).into()),
+                None => return Err(p.error(Kind::EofValue).into()),
+                _ => {}
+            }
+        }
+        self.first = false;
+        if p.peek() != Some(b'"') {
+            return Err(p.unexpected(Kind::ExpectedKey).into());
+        }
+        self.pending = true;
+        Ok(Some(p.borrowed_string()?))
+    }
+
+    #[inline]
+    pub fn value<T: Decode>(&mut self) -> DecodeResult<T> {
+        assert!(self.pending, "read a field key before its value");
+        self.pending = false;
+        self.reader.colon()?;
+        self.reader.read()
+    }
+
+    #[cold]
+    pub fn duplicate_field(&self, name: &str) -> DecodeError {
+        self.reader.data_error(format!("duplicate field `{name}`"))
+    }
+
+    #[cold]
+    pub fn unknown_field(&self, name: &str, fields: &'static [&'static str]) -> DecodeError {
+        self.reader.data_error(unknown_name("field", name, fields))
+    }
+
+    #[cold]
+    pub fn missing_field(&self, name: &str) -> DecodeError {
+        self.reader.data_after(
+            format!("missing field `{name}`"),
+            usize::from(self.reader.parser.peek() == Some(b'}')),
+        )
+    }
+}
+
+pub struct ArrayReader<'r, 'a, const UTF8: bool> {
+    reader: &'r mut Reader<'a, UTF8>,
+    first: bool,
+}
+
+impl<const UTF8: bool> ArrayReader<'_, '_, UTF8> {
+    #[inline]
+    pub fn next_element<T: Decode>(&mut self) -> DecodeResult<Option<T>> {
+        let p = &mut self.reader.parser;
+        p.skip_ws();
+        match p.peek() {
+            Some(b']') => return Ok(None),
+            None => return Err(p.error(Kind::EofArray).into()),
+            _ => {}
+        }
+        if !self.first {
+            if p.peek() != Some(b',') {
+                return Err(p.unexpected(Kind::ExpectedArrayEnd).into());
+            }
+            p.advance(1);
+            p.skip_ws();
+            match p.peek() {
+                Some(b']') => return Err(p.unexpected(Kind::TrailingComma).into()),
+                None => return Err(p.error(Kind::EofValue).into()),
+                _ => {}
+            }
+        }
+        self.first = false;
+        self.reader.read::<T>().map(Some)
+    }
+
+    #[cold]
+    pub fn invalid_length(&self, length: usize, expected: impl fmt::Display) -> DecodeError {
+        self.reader.data_after(
+            format!("invalid length {length}, expected {expected}"),
+            usize::from(self.reader.parser.peek() == Some(b']')),
+        )
+    }
+}
+
+impl Decode for Value {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        Ok(reader.parser.value(reader.depth)?)
+    }
+}
+
+impl Decode for Number {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.number("a JSON number")
+    }
+}
+
+impl Decode for () {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.parser.skip_ws();
+        if reader.parser.peek() == Some(b'n') {
+            Ok(reader.parser.literal(b"null")?)
+        } else {
+            Err(reader.invalid_type("unit"))
+        }
+    }
+}
+
+impl Decode for bool {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.parser.skip_ws();
+        match reader.parser.peek() {
+            Some(b't') => {
+                reader.parser.literal(b"true")?;
+                Ok(true)
+            }
+            Some(b'f') => {
+                reader.parser.literal(b"false")?;
+                Ok(false)
+            }
+            _ => Err(reader.invalid_type("a boolean")),
+        }
+    }
+}
+
+impl Decode for String {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.parser.skip_ws();
+        if reader.parser.peek() == Some(b'"') {
+            Ok(reader.parser.string()?)
+        } else {
+            Err(reader.invalid_type("a string"))
+        }
+    }
+}
+
+macro_rules! integer_decode {
+    ($access:ident; $($t:ty),+) => {$(
+        impl Decode for $t {
+            #[inline]
+            fn decode<const UTF8: bool>(reader: &mut Reader<'_,UTF8>) -> DecodeResult<Self> {
+                let number = reader.number(stringify!($t))?;
+                number.$access().and_then(|n| Self::try_from(n).ok())
+                    .ok_or_else(|| reader.invalid_integer(number, stringify!($t)))
+            }
+        }
+    )+};
+}
+integer_decode!(as_u64; u8,u16,u32,u64,usize);
+integer_decode!(as_i64; i8,i16,i32,i64,isize);
+
+impl Decode for f64 {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        Ok(reader.number("f64")?.as_f64().unwrap())
+    }
+}
+
+impl Decode for f32 {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.parser.skip_ws();
+        let start = reader.parser.rest;
+        let number = reader.number("f32")?;
+        match number.0 {
+            Representation::Unsigned(n) => Ok(n as f32),
+            Representation::Signed(n) => Ok(n as f32),
+            Representation::Float(_) => {
+                // Parse the original decimal directly at f32 precision rather
+                // than round a previously rounded f64 a second time.
+                let len = start.len() - reader.parser.rest.len();
+                // SAFETY: successful numeric scanning accepts ASCII only.
+                let token = unsafe { std::str::from_utf8_unchecked(&start[..len]) };
+                let value = token
+                    .parse::<f32>()
+                    .map_err(|_| reader.parser.error(Kind::InvalidNumber))?;
+                if value.is_finite() {
+                    Ok(value)
+                } else {
+                    Err(reader.parser.error(Kind::NumberOutOfRange).into())
+                }
+            }
+        }
+    }
+}
+
+impl<T: Decode> Decode for Option<T> {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.parser.skip_ws();
+        if reader.parser.peek() == Some(b'n') {
+            reader.parser.literal(b"null")?;
+            Ok(None)
+        } else {
+            reader.read().map(Some)
+        }
+    }
+}
+
+impl<T: Decode> Decode for Vec<T> {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.sequence("a sequence", |array| {
+            let mut values = Vec::new();
+            while let Some(value) = array.next_element()? {
+                values.push(value);
+            }
+            Ok(values)
+        })
+    }
+}
+
+struct ExpectedArray<const N: usize>;
+impl<const N: usize> fmt::Display for ExpectedArray<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if N == 0 {
+            f.write_str("an empty array")
+        } else {
+            write!(f, "an array of length {N}")
+        }
+    }
+}
+
+// Fixed arrays are initialized in their final stack storage. The guard drops
+// exactly the initialized prefix on both malformed-input errors and unwind.
+struct ArrayInit<T, const N: usize> {
+    values: [MaybeUninit<T>; N],
+    initialized: usize,
+}
+impl<T, const N: usize> Drop for ArrayInit<T, N> {
+    fn drop(&mut self) {
+        for value in &mut self.values[..self.initialized] {
+            // SAFETY: the prefix is initialized, the suffix is untouched.
+            unsafe {
+                value.assume_init_drop();
+            }
+        }
+    }
+}
+
+impl<T: Decode, const N: usize> Decode for [T; N] {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.sequence(ExpectedArray::<N>, |array| {
+            let mut guard = ArrayInit {
+                values: [const { MaybeUninit::uninit() }; N],
+                initialized: 0,
+            };
+            while guard.initialized < N {
+                let Some(value) = array.next_element::<T>()? else {
+                    return Err(array.invalid_length(guard.initialized, ExpectedArray::<N>));
+                };
+                guard.values[guard.initialized].write(value);
+                guard.initialized += 1;
+            }
+            // SAFETY: every element is initialized, MaybeUninit has the same
+            // layout as T, and disarming the guard transfers ownership.
+            let values = unsafe {
+                (&guard.values as *const [MaybeUninit<T>; N])
+                    .cast::<[T; N]>()
+                    .read()
+            };
+            guard.initialized = 0;
+            Ok(values)
+        })
+    }
+}
+
+impl<V: Decode> Decode for BTreeMap<String, V> {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.object("a map", |object| {
+            let mut map = BTreeMap::new();
+            while let Some(key) = object.next_key()? {
+                map.insert(key.into_owned(), object.value()?);
+            }
+            Ok(map)
+        })
+    }
+}
+
+impl<V: Decode, S: BuildHasher + Default> Decode for HashMap<String, V, S> {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.object("a map", |object| {
+            let mut map = HashMap::with_hasher(S::default());
+            while let Some(key) = object.next_key()? {
+                map.insert(key.into_owned(), object.value()?);
+            }
+            Ok(map)
+        })
+    }
+}
+
+/// Implement direct decoding for a defaulted struct with a fixed schema and
+/// unknown-field rejection. The field order also defines the legacy sequence
+/// form; missing trailing sequence elements and absent object fields use Default.
+#[macro_export]
+macro_rules! json_decode_default {
+    ($ty:ty, $name:literal, { $($field:ident => $wire:literal),+ $(,)? }) => {
+        impl $crate::json::Decode for $ty {
+            fn decode<const UTF8: bool>(reader: &mut $crate::json::Reader<'_,UTF8>) -> $crate::json::DecodeResult<Self> {
+                if reader.is_sequence() {
+                    reader.sequence(concat!("struct ", $name), |sequence| {
+                        let mut result = Self::default();
+                        $(if let Some(value) = sequence.next_element()? { result.$field = value; } else { return Ok(result); })+
+                        Ok(result)
+                    })
+                } else {
+                    reader.object(concat!("struct ", $name), |object| {
+                        let mut result = Self::default();
+                        $(let mut $field = false;)+
+                        while let Some(key) = object.next_key()? {
+                            match key.as_ref() {
+                                $($wire => {
+                                    if $field { return Err(object.duplicate_field($wire)); }
+                                    $field = true;
+                                    result.$field = object.value()?;
+                                })+
+                                _ => return Err(object.unknown_field(&key, &[$($wire),+])),
+                            }
+                        }
+                        Ok(result)
+                    })
+                }
+            }
+        }
+    };
+}

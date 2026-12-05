@@ -18,7 +18,8 @@ Their existing sparse-array rules, error fallback, conversions, and table
 iteration remain unchanged. RE:Flex configuration saving writes its typed
 schema directly with compile-time field prefixes, preserving field order and
 the exact pretty-printed file format. Its typed deserialization remains on
-Serde. Other Serde-derived types and JSON callers remain on the reference
+Serde at this stage (see [typed reader migration](2026-12-05-deadlib-json-decode.md)
+for the subsequent change). Other Serde-derived types and JSON callers remain on the reference
 implementation until separately validated; this is not a claim of whole-app
 Serde removal or a drop-in implementation of the Serde derive framework.
 
