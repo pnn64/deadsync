@@ -356,6 +356,8 @@ impl NameKind {
 }
 
 #[derive(Clone, Debug)]
+// The call workspace can become the word-aligned published debug block.
+#[cfg_attr(target_pointer_width = "64", repr(align(8)))]
 pub(crate) struct DebugCall {
     pub pc: u32,
     pub name: DebugName,

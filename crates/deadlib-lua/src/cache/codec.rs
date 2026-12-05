@@ -454,24 +454,24 @@ impl<'a> Reader<'a> {
             metadata.hook_line = u32::from_le_bytes(line);
         }
         let temporaries = self.bytes()?;
-        // Record arrays can now end at a four-byte boundary on 64-bit hosts.
-        // The final packed block rounds the combined arrays and pools up to
-        // a word; the earlier reader charges cover the other bytes.
-        let covered = size_of_val(names.as_slice())
-            + size_of_val(locals.as_slice())
-            + size_of_val(calls.as_slice())
-            + size_of_val(debug_names.wide.as_slice())
-            + size_of_val(active_lines.as_ref())
-            + debug_names.bytes.len();
-        if covered.checked_add(temporaries.len())? > u32::MAX as usize {
+        // The call records start at word alignment. Earlier reader charges
+        // cover the record arrays and names, but not the alignment padding or
+        // the borrowed temporary bytes that will be copied into the block.
+        let prefix = size_of_val(names.as_slice())
+            .checked_add(size_of_val(locals.as_slice()))?
+            .checked_add(size_of_val(debug_names.wide.as_slice()))?;
+        let padding = prefix.checked_next_multiple_of(align_of::<DebugCall>())? - prefix;
+        let covered = prefix
+            .checked_add(size_of_val(calls.as_slice()))?
+            .checked_add(size_of_val(active_lines.as_ref()))?
+            .checked_add(debug_names.bytes.len())?;
+        let packed = covered
+            .checked_add(padding)?
+            .checked_add(temporaries.len())?;
+        if packed > u32::MAX as usize {
             self.charge(size_of::<[usize; 7]>())?;
         }
-        self.charge(
-            covered
-                .checked_add(temporaries.len())?
-                .checked_next_multiple_of(size_of::<usize>())?
-                - covered,
-        )?;
+        self.charge(packed.checked_next_multiple_of(size_of::<usize>())? - covered)?;
         let native = if self.boolean()? {
             self.charge(size_of::<NativeDebug>())?;
             Some(Box::new(NativeDebug {
