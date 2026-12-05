@@ -457,11 +457,49 @@ impl<'a> Compiler<'a> {
         self.tasks.try_push(Task::Expr(right, dst))?;
         Ok(())
     }
+    #[inline]
+    pub(super) fn try_rk_right(
+        &mut self,
+        id: ExprId,
+        dst: u8,
+        left: u8,
+        right: ExprId,
+        reg: u8,
+    ) -> Result<bool, Error> {
+        let Some(literal) = self.ast.constant_operand(right) else {
+            return Ok(false);
+        };
+        if matches!(literal, ConstantOperand::Number(_, None)) {
+            return Ok(false);
+        }
+        let constant = self.intern_operand(literal)?;
+        if constant > u32::from(u16::MAX) - RK {
+            return Ok(false);
+        }
+        self.line = self.ast.exprs[right].1.discharge;
+        // The Load was never observable: the consuming op folds it before
+        // publication. Keep the same register high-water and hidden bit;
+        // its unused temporary live map need not be generated.
+        self.function.debug_hidden[usize::from(reg) / 64] |= 1u64 << (reg % 64);
+        self.result = reg;
+        self.binary_right_operand(id, dst, u16::from(left), RK + constant)?;
+        Ok(true)
+    }
+
     pub(super) fn binary_right(&mut self, id: ExprId, dst: u8, left: u16) -> Result<(), Error> {
+        self.binary_right_operand(id, dst, left, u32::from(self.result))
+    }
+
+    fn binary_right_operand(
+        &mut self,
+        id: ExprId,
+        dst: u8,
+        left: u16,
+        right: u32,
+    ) -> Result<(), Error> {
         let Expr::Binary(op, _, right_id, _, ..) = self.ast.exprs[id].0 else {
             unreachable!()
         };
-        let right = self.result;
         self.line = self.ast.exprs[id].1.end;
         // Only a direct right-hand concatenation can be extended: a logical
         // expression may jump past its last CONCAT on another path.
@@ -473,7 +511,7 @@ impl<'a> Compiler<'a> {
             && let Some(tail) = self.function.code.last().copied()
             && (tail.op == Op::ConcatRange
                 || (tail.op == Op::Concat && tail.c == u32::from(tail.b) + 1))
-            && tail.a == right
+            && u32::from(tail.a) == right
             && tail.b == left + 1
         {
             let pc = self.function.code.len() - 1;
@@ -510,13 +548,13 @@ impl<'a> Compiler<'a> {
         };
         if matches!(op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge) {
             let boolean = self.alloc(1)?;
-            self.emit(op, boolean, left, u32::from(right))?;
+            self.emit(op, boolean, left, right)?;
             self.function.live[usize::from(boolean) / 64] &= !(1u64 << (boolean % 64));
             self.function.gc_last = None;
             self.line = self.ast.exprs[id].1.discharge;
             self.emit(Op::Bool, dst, u16::from(boolean), 0)?;
         } else {
-            self.emit(op, dst, left, u32::from(right))?;
+            self.emit(op, dst, left, right)?;
         }
         Ok(())
     }
