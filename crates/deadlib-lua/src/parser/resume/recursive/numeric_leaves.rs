@@ -290,7 +290,7 @@ impl Parser {
                 Expr::Method(receiver, name, args, line) => {
                     let args = *args;
                     let start = u32::try_from(self.ast.ids.len()).map_err(|_| Error::memory())?;
-                    fallible::reserve(&mut self.ast.ids, args.len())?;
+                    self.ast.ids.try_reserve(args.len())?;
                     for index in args.range() {
                         self.ast.ids.push(remap(self.ast.ids[index]));
                     }
