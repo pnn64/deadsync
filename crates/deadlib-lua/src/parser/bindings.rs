@@ -3,7 +3,10 @@ use super::{NameBinding, RootText, Text, hash};
 use crate::lexer::Lexeme;
 use crate::{
     Error, ErrorKind,
-    memory::fallible::{self, VecExt},
+    memory::{
+        AstBuffer,
+        fallible::{self, VecExt},
+    },
 };
 const NONE: u32 = u32::MAX;
 const MAX_UPVALUES: u8 = 60;
@@ -49,37 +52,110 @@ struct Capture {
     next: u32,
 }
 
+/// Bounded temporary storage for a synchronous closed-source compilation.
+pub(super) struct Workspace {
+    names: [std::mem::MaybeUninit<Name>; 64],
+    buckets: [std::mem::MaybeUninit<u32>; 128],
+    locals: [std::mem::MaybeUninit<Local>; 64],
+    captures: [std::mem::MaybeUninit<Capture>; 32],
+}
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            names: [const { std::mem::MaybeUninit::uninit() }; 64],
+            buckets: [const { std::mem::MaybeUninit::uninit() }; 128],
+            locals: [const { std::mem::MaybeUninit::uninit() }; 64],
+            captures: [const { std::mem::MaybeUninit::uninit() }; 32],
+        }
+    }
+}
+
 /// Names borrow offsets in the retained source prefix. Scopes share one local
 /// stack; linked capture indices allow parent captures to survive child scopes.
 #[derive(Debug)]
 pub(super) struct Bindings {
-    names: Vec<Name>,
-    buckets: Vec<u32>,
-    locals: Vec<Local>,
+    names: AstBuffer<Name>,
+    buckets: AstBuffer<u32>,
+    locals: AstBuffer<Local>,
     scopes: Vec<Scope>,
-    captures: Vec<Capture>,
+    captures: AstBuffer<Capture>,
     free: u32,
     last_token: Option<u32>,
 }
 impl Bindings {
     pub(super) fn try_new() -> Result<Self, Error> {
         Ok(Self {
-            names: Vec::new(),
-            buckets: Vec::new(),
-            locals: Vec::new(),
+            names: AstBuffer::default(),
+            buckets: AstBuffer::default(),
+            locals: AstBuffer::default(),
             scopes: fallible::vec([Scope {
                 base: 0,
                 head: NONE,
                 count: 0,
                 line: 0,
             }])?,
-            captures: Vec::new(),
+            captures: AstBuffer::default(),
             free: NONE,
             last_token: None,
         })
     }
 }
 impl Bindings {
+    pub(super) fn workspace_ready(&self) -> bool {
+        self.names.capacity() != 0
+            && self.buckets.capacity() != 0
+            && self.locals.capacity() != 0
+            && self.captures.capacity() != 0
+    }
+    /// The exclusive storage must outlive this attachment, and all indexes
+    /// into its arrays must be retired before the caller leaves the scope.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn attach_workspace(&mut self, workspace: &mut Workspace) {
+        // SAFETY: this parser exclusively borrows all four disjoint arrays.
+        fn attach<T>(buffer: &mut AstBuffer<T>, storage: &mut [std::mem::MaybeUninit<T>]) {
+            if buffer.capacity() == 0 {
+                // SAFETY: the caller retains the scoped storage.
+                unsafe {
+                    buffer.attach(
+                        std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                        storage.len(),
+                    );
+                }
+            }
+        }
+        attach(&mut self.names, &mut workspace.names);
+        attach(&mut self.buckets, &mut workspace.buckets);
+        attach(&mut self.locals, &mut workspace.locals);
+        attach(&mut self.captures, &mut workspace.captures);
+    }
+    pub(super) fn detach_workspace(&mut self) {
+        if self.names.capacity() != self.names.allocated_capacity()
+            || self.buckets.capacity() != self.buckets.allocated_capacity()
+            || self.locals.capacity() != self.locals.allocated_capacity()
+            || self.captures.capacity() != self.captures.allocated_capacity()
+        {
+            // A closed compilation consumes the descriptors before this
+            // point. Retire the entire interdependent symbol/capture state;
+            // buffers which spilled retain their owned capacity.
+            self.names.clear();
+            self.buckets.clear();
+            self.locals.clear();
+            self.captures.clear();
+            self.free = NONE;
+            self.last_token = None;
+            self.scopes.truncate(1);
+            self.scopes[0] = Scope {
+                base: 0,
+                head: NONE,
+                count: 0,
+                line: 0,
+            };
+            self.names.detach();
+            self.buckets.detach();
+            self.locals.detach();
+            self.captures.detach();
+        }
+    }
     /// Return to the state of `try_new`, keeping storage.
     pub(super) fn reset(&mut self) -> Result<(), Error> {
         self.names.clear();
@@ -97,11 +173,11 @@ impl Bindings {
         })
     }
     pub(super) fn heap_bytes(&self) -> usize {
-        self.names.capacity() * size_of::<Name>()
-            + self.buckets.capacity() * size_of::<u32>()
-            + self.locals.capacity() * size_of::<Local>()
+        self.names.allocated_capacity() * size_of::<Name>()
+            + self.buckets.allocated_capacity() * size_of::<u32>()
+            + self.locals.allocated_capacity() * size_of::<Local>()
             + self.scopes.capacity() * size_of::<Scope>()
-            + self.captures.capacity() * size_of::<Capture>()
+            + self.captures.allocated_capacity() * size_of::<Capture>()
     }
     fn lookup(&self, input: &[u8], bytes: &[u8], hash: u64) -> Option<u32> {
         if bytes == b"arg" {
@@ -141,7 +217,7 @@ impl Bindings {
         if (self.names.len() + 1) * 2 >= self.buckets.len() {
             let size = (self.buckets.len() * 2).max(16);
             self.buckets.clear();
-            self.buckets.try_resize(size, 0)?;
+            self.buckets.try_resize_copy(size, 0)?;
             for (index, name) in self.names.iter().enumerate() {
                 let mut slot = name.hash as usize & (self.buckets.len() - 1);
                 while self.buckets[slot] != 0 {
@@ -232,7 +308,7 @@ impl Bindings {
     }
     pub(super) fn hidden(&mut self, count: usize) -> Result<(), Error> {
         let visible = self.next_visible();
-        self.locals.try_resize(
+        self.locals.try_resize_copy(
             self.locals.len() + count,
             Local {
                 symbol: NONE,
@@ -347,4 +423,40 @@ impl Bindings {
         }
         Ok(Reference::Upvalue)
     }
+}
+
+#[cfg(test)]
+#[test]
+#[allow(unsafe_code)]
+fn closed_binding_workspace_spills_and_detaches_all_symbol_state() {
+    let mut workspace = Workspace::default();
+    let mut bindings = Bindings::try_new().unwrap();
+    // SAFETY: the workspace outlives this synchronous test and detach.
+    unsafe {
+        bindings.attach_workspace(&mut workspace);
+    }
+    let mut source = String::new();
+    for i in 0..100 {
+        let start = source.len();
+        source.push_str(&format!("name{i}"));
+        let end = source.len();
+        source.push(' ');
+        assert_eq!(
+            bindings.intern(source.as_bytes(), start, end).unwrap(),
+            i + 2
+        );
+    }
+    assert!(bindings.names.allocated_capacity() >= 100);
+    assert_eq!(bindings.bytes(source.as_bytes(), 101), b"name99");
+    bindings.detach_workspace();
+    assert!(bindings.names.is_empty() && bindings.buckets.is_empty() && bindings.locals.is_empty());
+    assert_eq!(
+        bindings.names.capacity(),
+        bindings.names.allocated_capacity()
+    );
+    assert_eq!(
+        bindings.buckets.capacity(),
+        bindings.buckets.allocated_capacity()
+    );
+    assert_eq!(bindings.intern(b"new", 0, 3).unwrap(), 2);
 }
