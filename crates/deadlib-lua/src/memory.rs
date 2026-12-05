@@ -34,7 +34,7 @@ pub(crate) mod fallible;
 mod packed_code;
 mod packed_constants;
 mod packed_debug;
-pub(crate) use packed_code::PackedCode;
+pub(crate) use packed_code::{CompactMetadata, EncodedLines, LinePool, MetadataView, PackedCode};
 pub(crate) use packed_constants::PackedConstants;
 pub(crate) use packed_debug::{ActiveLines, PackedDebug};
 

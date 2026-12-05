@@ -78,8 +78,8 @@ impl Layouts {
         // The Lua instruction awaits its native yield frame. Its before-map
         // owns the Lua slots. The yield frame's arguments have been moved,
         // and its native scratch starts above the physical stack cutoff.
-        let map = prototype.metadata()[pc].gc_live as u16 as usize;
-        let slots = prototype.gc_maps[map][0]
+        let map = prototype.instructions.live_at(pc) as u16 as usize;
+        let slots = prototype.gc_maps.word(map, 0)
             .checked_shl(u32::from(stack.base))
             .unwrap_or(0);
         let args = below(stack.args_end) & !below(stack.args_start);

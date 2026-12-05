@@ -464,7 +464,12 @@ pub(crate) struct InstructionMetadata {
 /// borrow the same immutable masks, regardless of which function uses them.
 #[derive(Clone, Debug)]
 pub(crate) enum RegisterMaps {
-    Prefix { start: u8, len: u8 },
+    Prefix {
+        start: u8,
+        len: u8,
+    },
+    /// Sparse liveness for functions that never allocate a high register.
+    Narrow(Box<[u64]>),
     Owned(Box<[[u64; 4]]>),
 }
 
@@ -485,6 +490,42 @@ impl RegisterMaps {
         &MASKS[start..start + usize::from(len)]
     }
 
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Prefix { len, .. } => usize::from(*len),
+            Self::Narrow(maps) => maps.len(),
+            Self::Owned(maps) => maps.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mask(&self, index: usize) -> [u64; 4] {
+        match self {
+            &Self::Prefix { start, len } => Self::prefix(start, len)[index],
+            Self::Narrow(maps) => [maps[index], 0, 0, 0],
+            Self::Owned(maps) => maps[index],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn word(&self, index: usize, word: usize) -> u64 {
+        match self {
+            &Self::Prefix { start, len } => Self::prefix(start, len)[index][word],
+            Self::Narrow(maps) => {
+                if word == 0 {
+                    maps[index]
+                } else {
+                    0
+                }
+            }
+            Self::Owned(maps) => maps[index][word],
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = [u64; 4]> + '_ {
+        (0..self.len()).map(|index| self.mask(index))
+    }
+
     fn verified_len(&self, registers: u16) -> Option<usize> {
         match self {
             &Self::Prefix { start, len } => {
@@ -493,6 +534,10 @@ impl RegisterMaps {
                 let end = usize::from(start) + len;
                 (end <= Self::PREFIX_CAPACITY && (len == 0 || end - 1 <= usize::from(registers)))
                     .then_some(len)
+            }
+            Self::Narrow(maps) => {
+                let valid = registers >= 64 || maps.iter().all(|bits| bits >> registers == 0);
+                valid.then_some(maps.len())
             }
             Self::Owned(maps) => {
                 let invalid = maps.iter().any(|mask| {
@@ -510,6 +555,7 @@ impl RegisterMaps {
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
             Self::Prefix { .. } => 0,
+            Self::Narrow(maps) => std::mem::size_of_val(maps.as_ref()),
             Self::Owned(maps) => std::mem::size_of_val(maps.as_ref()),
         }
     }
@@ -521,22 +567,11 @@ impl Default for RegisterMaps {
     }
 }
 
-impl std::ops::Deref for RegisterMaps {
-    type Target = [[u64; 4]];
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        match self {
-            &Self::Prefix { start, len } => Self::prefix(start, len),
-            Self::Owned(maps) => maps,
-        }
-    }
-}
-
 #[cfg(test)]
-impl std::ops::DerefMut for RegisterMaps {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        if let &mut Self::Prefix { start, len } = self {
-            *self = Self::Owned(Self::prefix(start, len).into());
+impl RegisterMaps {
+    fn owned_mut(&mut self) -> &mut [[u64; 4]] {
+        if !matches!(self, Self::Owned(_)) {
+            *self = Self::Owned(self.iter().collect());
         }
         match self {
             Self::Owned(maps) => maps,
@@ -567,7 +602,7 @@ impl PrototypeBody {
     }
 
     #[inline]
-    pub(crate) fn metadata(&self) -> &[InstructionMetadata] {
+    pub(crate) fn metadata(&self) -> crate::memory::MetadataView<'_> {
         self.instructions.metadata()
     }
 
@@ -648,7 +683,7 @@ impl std::ops::DerefMut for Prototype {
             {
                 body.replace_test_constants(constants.into_vec());
             }
-            Self::shift_metadata(&mut body, self.line_bias);
+            Self::shift_metadata(&mut body, self.line_bias).unwrap();
             self.line_bias = 0;
             self.storage = PrototypeStorage::Owned(body);
         }
@@ -669,29 +704,24 @@ impl Prototype {
         }
     }
 
-    fn shift_metadata(body: &mut PrototypeBody, bias: u32) {
-        for metadata in body.instructions.metadata_mut() {
-            if metadata.line != 0 {
-                metadata.line = metadata.line.wrapping_add(bias);
-            }
-            if metadata.hook_line != 0 {
-                metadata.hook_line = metadata.hook_line.wrapping_add(bias);
-            }
-        }
+    fn shift_metadata(body: &mut PrototypeBody, bias: u32) -> Result<(), Error> {
+        body.instructions.shift_lines(bias)?;
         for line in body.debug.storage.active_lines_mut() {
             *line = line.wrapping_add(bias);
         }
+        Ok(())
     }
 
     /// An AST template which missed the code cache was emitted with the
     /// original definition's lines. Move its freshly generated metadata.
-    pub(crate) fn relocate(&mut self, end: u32) {
+    pub(crate) fn relocate(&mut self, end: u32) -> Result<(), Error> {
         let bias = end.wrapping_sub(self.defined[1]);
         let PrototypeStorage::Owned(body) = &mut self.storage else {
             unreachable!("freshly generated prototype");
         };
-        Self::shift_metadata(body, bias);
+        Self::shift_metadata(body, bias)?;
         self.defined = [self.defined[0].wrapping_add(bias), end];
+        Ok(())
     }
 
     /// A shared prototype has real source lines for all its instructions.
@@ -707,12 +737,12 @@ impl Prototype {
 
     #[inline]
     pub(crate) fn instruction_line(&self, pc: usize) -> u32 {
-        self.adjust_line(self.metadata()[pc].line)
+        self.adjust_line(self.instructions.line_at(pc))
     }
 
     #[inline]
     pub(crate) fn hook_line(&self, pc: usize) -> u32 {
-        self.adjust_hook_line(self.metadata()[pc].hook_line)
+        self.adjust_hook_line(self.instructions.hook_at(pc))
     }
 
     pub(crate) fn template_lines_valid(&self) -> bool {
@@ -1368,10 +1398,7 @@ impl Prototype {
                 n.stack == 0 || n.stack > registers || n.wire.names > self.debug.upvalues().len()
             })
             || metadata.len() != code.len()
-            || metadata.iter().any(|m| {
-                (m.gc_live as u16 as usize) >= gc_map_count
-                    || ((m.gc_live >> 16) as usize) >= gc_map_count
-            })
+            || metadata.invalid_live_maps(gc_map_count)
             || code.is_empty()
             || constants.iter().any(|constant| {
                 matches!(constant, Constant::PooledString { start, end }
@@ -1411,9 +1438,10 @@ impl Prototype {
                         .any(|&r| {
                             r >= i.a
                                 || u16::from(r) >= registers
-                                || self.gc_maps[metadata[c.pc as usize].gc_live as u16 as usize]
-                                    [usize::from(r) / 64]
-                                    & (1u64 << (r % 64))
+                                || self.gc_maps.word(
+                                    metadata.live_at(c.pc as usize) as u16 as usize,
+                                    usize::from(r) / 64,
+                                ) & (1u64 << (r % 64))
                                     == 0
                         })
             })
@@ -1673,8 +1701,11 @@ mod tests {
         let b = crate::compile(b"return true").unwrap();
         let a_maps = &a.data.prototypes[a.data.entry as usize].gc_maps;
         let b_maps = &b.data.prototypes[b.data.entry as usize].gc_maps;
-        assert!(matches!(a_maps, RegisterMaps::Prefix { .. }));
-        assert!(std::ptr::eq(&**a_maps, &**b_maps));
+        let prefix = |maps: &RegisterMaps| match *maps {
+            RegisterMaps::Prefix { start, len } => RegisterMaps::prefix(start, len),
+            _ => panic!("expected shared prefix"),
+        };
+        assert!(std::ptr::eq(prefix(a_maps), prefix(b_maps)));
 
         // The early masks fit a prefix. The wide function adds another word
         // after the dense map index has passed its linear-search threshold.
@@ -1690,6 +1721,21 @@ mod tests {
         assert!(matches!(maps, RegisterMaps::Owned(_)));
         assert!(maps.iter().any(|map| map[1] != 0));
         wide.verify().unwrap();
+    }
+
+    #[test]
+    fn narrow_register_maps_preserve_sparse_masks_and_bounds() {
+        let mut maps = RegisterMaps::Narrow(Box::new([0, 0b100010, 1 << 63]));
+        assert_eq!(maps.len(), 3);
+        assert_eq!(maps.heap_bytes(), 3 * size_of::<u64>());
+        assert_eq!(maps.mask(1), [0b100010, 0, 0, 0]);
+        assert_eq!(maps.word(2, 0), 1 << 63);
+        assert_eq!(maps.word(2, 1), 0);
+        assert_eq!(maps.verified_len(64), Some(3));
+        assert_eq!(maps.verified_len(63), None);
+        maps.owned_mut()[2][3] = 1;
+        assert_eq!(maps.verified_len(64), None);
+        assert_eq!(maps.verified_len(193), Some(3));
     }
 
     #[test]
@@ -1724,7 +1770,7 @@ mod tests {
         assert_eq!(second.defined, [2; 2]);
         assert_eq!(first.instruction_line(0), 1);
         assert_eq!(second.instruction_line(0), 2);
-        assert!(std::ptr::eq(first.metadata(), second.metadata()));
+        assert!(first.metadata().as_ptr() == second.metadata().as_ptr());
 
         let data = program.data_mut();
         data.prototypes[1].line_bias = 0;
@@ -1896,8 +1942,8 @@ mod tests {
             let prototype = &mut data.prototypes[data.entry as usize];
             match corrupt {
                 0 => prototype.instructions.omit_metadata(),
-                1 => prototype.instructions.metadata_mut()[0].gc_live = u32::MAX,
-                _ => prototype.gc_maps[0][3] = 1u64 << 63,
+                1 => prototype.instructions.set_test_gc_live(0, u32::MAX),
+                _ => prototype.gc_maps.owned_mut()[0][3] = 1u64 << 63,
             }
             assert_eq!(p.verify().unwrap_err().kind(), ErrorKind::Bytecode);
         }

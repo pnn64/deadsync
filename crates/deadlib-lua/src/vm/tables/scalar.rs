@@ -123,7 +123,7 @@ impl Vm {
             });
             changed = Some((usize::from(get.a), Value::Number(number)));
             code = &code[3..];
-            metadata = &metadata[3..];
+            metadata = metadata.skip(3);
         }
         let first = *code.first()?;
         let initial = |index: usize| {
@@ -146,11 +146,11 @@ impl Vm {
         };
         if first.op == Op::Return {
             return match first.c {
-                0 => Some((Value::Nil, 0, prototype.adjust_line(metadata[0].line))),
+                0 => Some((Value::Nil, 0, prototype.adjust_line(metadata.line_at(0)))),
                 1 => Some((
                     initial(usize::from(first.a)),
                     1,
-                    prototype.adjust_line(metadata[0].line),
+                    prototype.adjust_line(metadata.line_at(0)),
                 )),
                 _ => None,
             };
@@ -169,12 +169,12 @@ impl Vm {
                         initial(usize::from(first.a))
                     },
                     1,
-                    prototype.adjust_line(metadata[1].line),
+                    prototype.adjust_line(metadata.line_at(1)),
                 )),
                 Op::Move if first.c != OPEN => Some((
                     initial(usize::from(first.b)),
                     1,
-                    prototype.adjust_line(metadata[1].line),
+                    prototype.adjust_line(metadata.line_at(1)),
                 )),
                 _ => None,
             };
@@ -212,14 +212,14 @@ impl Vm {
                 return Some((
                     Value::Boolean(if second.c == 0 { result } else { !result }),
                     1,
-                    prototype.adjust_line(metadata[2].line),
+                    prototype.adjust_line(metadata.line_at(2)),
                 ));
             }
             if second.op == Op::Return && second.c == 1 && second.a == first.a {
                 return Some((
                     Value::Boolean(result),
                     1,
-                    prototype.adjust_line(metadata[1].line),
+                    prototype.adjust_line(metadata.line_at(1)),
                 ));
             }
         }

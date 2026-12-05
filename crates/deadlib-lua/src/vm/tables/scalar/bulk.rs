@@ -89,7 +89,7 @@ impl Vm {
             });
             changed = Some(get.a);
             code = &code[3..];
-            metadata = &metadata[3..];
+            metadata = metadata.skip(3);
         }
         let initial = |register: u16| -> Option<bool> {
             if changed.is_some_and(|r| u16::from(r) == register) {
@@ -105,7 +105,7 @@ impl Vm {
             return Some(Plan {
                 predicate: Predicate::Always(first.c == 1 && initial(u16::from(first.a))?),
                 counter,
-                line: prototype.adjust_line(metadata[0].line),
+                line: prototype.adjust_line(metadata.line_at(0)),
             });
         }
         let second = *code.get(1)?;
@@ -122,7 +122,7 @@ impl Vm {
             return Some(Plan {
                 predicate: Predicate::Always(value),
                 counter,
-                line: prototype.adjust_line(metadata[1].line),
+                line: prototype.adjust_line(metadata.line_at(1)),
             });
         }
         self.bulk_numeric_plan(first, second, code, metadata, prototype, counter)
@@ -132,7 +132,7 @@ impl Vm {
         first: Instruction,
         second: Instruction,
         code: &[Instruction],
-        metadata: &[crate::bytecode::InstructionMetadata],
+        metadata: crate::memory::MetadataView<'_>,
         prototype: &crate::bytecode::Prototype,
         counter: Option<Counter>,
     ) -> Option<Plan> {
@@ -143,13 +143,13 @@ impl Vm {
             return None;
         }
         let line = if second.op == Op::Return && second.c == 1 && second.a == first.a {
-            metadata[1].line
+            metadata.line_at(1)
         } else if second.op == Op::Bool && second.c == 0 {
             let third = *code.get(2)?;
             if third.op != Op::Return || third.c != 1 || third.a != second.a {
                 return None;
             }
-            metadata[2].line
+            metadata.line_at(2)
         } else {
             return None;
         };

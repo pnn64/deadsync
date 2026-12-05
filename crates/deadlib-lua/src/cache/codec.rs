@@ -142,6 +142,18 @@ impl Writer {
         self.count(bytes.len())?;
         self.put(bytes)
     }
+    fn metadata_list(
+        &mut self,
+        metadata: crate::memory::MetadataView<'_>,
+        mut write: impl FnMut(&mut Self, InstructionMetadata) -> Option<()>,
+    ) -> Option<()> {
+        self.u32(u32::try_from(metadata.len()).ok()?)?;
+        for record in metadata.iter() {
+            write(self, record)?;
+        }
+        Some(())
+    }
+
     fn list<T>(
         &mut self,
         values: &[T],
@@ -181,16 +193,16 @@ impl Writer {
             w.u16(i.b)?;
             w.u32(i.c)
         })?;
-        self.list(p.metadata(), |w, metadata| {
+        self.metadata_list(p.metadata(), |w, metadata| {
             w.u32(p.adjust_line(metadata.line))
         })?;
-        self.list(p.metadata(), |w, metadata| w.u32(metadata.gc_live))?;
-        self.list(&p.gc_maps, |w, mask| {
-            for &word in mask {
-                w.u64(word)?;
+        self.metadata_list(p.metadata(), |w, metadata| w.u32(metadata.gc_live))?;
+        self.count(p.gc_maps.len())?;
+        for mask in p.gc_maps.iter() {
+            for word in mask {
+                self.u64(word)?;
             }
-            Some(())
-        })?;
+        }
         self.list(p.constants(), |w, k| match k {
             Constant::Nil => w.u8(0),
             Constant::Boolean(value) => {
@@ -240,7 +252,7 @@ impl Writer {
         self.list(p.debug.active_lines(), |w, line| {
             w.u32(p.adjust_line(*line))
         })?;
-        self.list(p.metadata(), |w, metadata| {
+        self.metadata_list(p.metadata(), |w, metadata| {
             w.u32(p.adjust_hook_line(metadata.hook_line))
         })?;
         self.bytes(d.temporaries())?;
@@ -349,15 +361,36 @@ impl<'a> Reader<'a> {
         Some(self.take(count.checked_mul(4)?)?.as_chunks::<4>().0)
     }
 
-    fn instructions(&mut self) -> Option<PackedCode> {
+    fn instruction_columns(&mut self) -> Option<(&'a [[u8; 8]], &'a [[u8; 4]], &'a [[u8; 4]])> {
         let count = self.u32()? as usize;
         let code = self.take(count.checked_mul(8)?)?.as_chunks::<8>().0;
         let lines = self.metadata_words(count)?;
         let live = self.metadata_words(count)?;
         self.charge(PackedCode::byte_count(count)?)?;
+        Some((code, lines, live))
+    }
+
+    fn packed_instructions(
+        &mut self,
+        code: &[[u8; 8]],
+        lines: &[[u8; 4]],
+        live: &[[u8; 4]],
+        hooks: &[[u8; 4]],
+    ) -> Option<PackedCode> {
+        // Charge the complete overflow storage before constructing it.
+        let extra = lines
+            .iter()
+            .zip(hooks)
+            .try_fold(0usize, |bytes, (&line, &hook)| {
+                bytes.checked_add(PackedCode::line_pair_bytes(
+                    u32::from_le_bytes(line),
+                    u32::from_le_bytes(hook),
+                ))
+            })?;
+        self.charge(extra)?;
         let mut instructions = PackedCode::default();
         instructions
-            .try_write(count, |pc| {
+            .try_write(code.len(), |pc| {
                 let [op, a, b0, b1, c0, c1, c2, c3] = code[pc];
                 let op = *OPS.get(op as usize).ok_or_else(|| {
                     Error::new_static(ErrorKind::Bytecode, 0, "invalid cached opcode")
@@ -371,8 +404,8 @@ impl<'a> Reader<'a> {
                     },
                     InstructionMetadata {
                         line: u32::from_le_bytes(lines[pc]),
+                        hook_line: u32::from_le_bytes(hooks[pc]),
                         gc_live: u32::from_le_bytes(live[pc]),
-                        ..InstructionMetadata::default()
                     },
                 ))
             })
@@ -397,7 +430,7 @@ impl<'a> Reader<'a> {
         let vararg = self.boolean()?;
         let compat_arg = self.boolean()?;
         let upvalues = self.upvalues()?;
-        let mut instructions = self.instructions()?;
+        let (code, lines, live) = self.instruction_columns()?;
         let gc_maps = self.list(32, |r| Some([r.u64()?, r.u64()?, r.u64()?, r.u64()?]))?;
         let constants = self.list(1, |r| match r.u8()? {
             0 => Some(Constant::Nil),
@@ -445,10 +478,8 @@ impl<'a> Reader<'a> {
             DebugCall::new(pc, name, kind, r.u32()?..r.u32()?)
         })?;
         let active_lines = self.words()?;
-        let hooks = self.metadata_words(instructions.code().len())?;
-        for (metadata, &line) in instructions.metadata_mut().iter_mut().zip(hooks) {
-            metadata.hook_line = u32::from_le_bytes(line);
-        }
+        let hooks = self.metadata_words(code.len())?;
+        let instructions = self.packed_instructions(code, lines, live, hooks)?;
         let temporaries = self.bytes()?;
         // The call records start at word alignment. Earlier reader charges
         // cover the record arrays and names, but not the alignment padding or
@@ -531,7 +562,7 @@ fn decoded_bytes(data: &ProgramOwner) -> usize {
     for p in &data.prototypes {
         bytes += p.instructions.heap_bytes()
             // Cache decoding materializes the full map array.
-            + size_of_val(&*p.gc_maps)
+            + p.gc_maps.len() * size_of::<[u64; 4]>()
             + size_of_val(p.upvalues.as_ref())
             + size_of_val(p.constants())
             + p.constant_strings().len()
