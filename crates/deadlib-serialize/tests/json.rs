@@ -1,0 +1,116 @@
+use deadlib_serialize::json::{self, Number, Value};
+
+#[test]
+fn values_keep_types_and_integer_precision() {
+    let value = json::from_str(
+        r#"{"u":18446744073709551615,"i":-9223372036854775808,"f":1.0,"z":-0,"n":null}"#,
+    )
+    .unwrap();
+    assert_eq!(value["u"].as_u64(), Some(u64::MAX));
+    assert_eq!(value["i"].as_i64(), Some(i64::MIN));
+    assert_eq!(value["f"].as_i64(), None);
+    assert!(value["z"].as_f64().unwrap().is_sign_negative());
+    assert!(value["n"].is_null());
+    assert!(value["unknown"].is_null());
+    assert_eq!(
+        json::to_string(&value),
+        r#"{"f":1.0,"i":-9223372036854775808,"n":null,"u":18446744073709551615,"z":-0.0}"#
+    );
+    assert!(Number::from_f64(f64::NAN).is_none());
+    assert!(Number::from_f64(f64::INFINITY).is_none());
+    assert_eq!(Value::from(f64::NEG_INFINITY), Value::Null);
+}
+
+#[test]
+fn objects_sorted_and_last_duplicate_wins() {
+    let value = json::from_str(r#" { "z": 1, "a": [], "z": 2, "b": {} } "#).unwrap();
+    assert_eq!(json::to_string(&value), r#"{"a":[],"b":{},"z":2}"#);
+    assert_eq!(
+        json::to_string_pretty(&value),
+        "{\n  \"a\": [],\n  \"b\": {},\n  \"z\": 2\n}"
+    );
+    let mut out = String::from("prefix");
+    json::append(&mut out, &value);
+    assert_eq!(out, "prefix{\"a\":[],\"b\":{},\"z\":2}");
+    let mut bytes = Vec::new();
+    json::to_writer_pretty(&mut bytes, &value).unwrap();
+    assert_eq!(bytes, json::to_vec_pretty(&value));
+}
+
+#[test]
+fn escapes_and_utf8_are_exact() {
+    let text = "\0\u{001f}\u{0008}\n\r\t\u{000c}\"\\/ café 日本語 🎵";
+    let expected = r#""\u0000\u001f\b\n\r\t\f\"\\/ café 日本語 🎵""#;
+    assert_eq!(json::to_string(&Value::from(text)), expected);
+    assert_eq!(json::from_str(expected).unwrap().as_str(), Some(text));
+    assert_eq!(
+        json::from_str(r#""\uD83C\uDFB5""#).unwrap().as_str(),
+        Some("🎵")
+    );
+    assert!(json::from_slice(&[b'"', 255, b'"']).is_err());
+    assert!(json::from_str(r#""\uD800""#).is_err());
+    assert!(json::from_str(r#""\uDC00""#).is_err());
+    assert!(json::from_str("\"\u{001f}\"").is_err());
+}
+
+#[test]
+fn strict_grammar_errors_and_nesting() {
+    for (text, error) in [
+        ("0. ", "invalid number at line 1 column 3"),
+        ("00", "invalid number at line 1 column 2"),
+        ("1e", "EOF while parsing a value at line 1 column 2"),
+        ("[1,]", "trailing comma at line 1 column 4"),
+        ("{\"a\":1,}", "trailing comma at line 1 column 8"),
+        ("{}null", "trailing characters at line 1 column 3"),
+        (
+            "\"\n\"",
+            "control character (\\u0000-\\u001F) found while parsing a string at line 2 column 0",
+        ),
+        ("1e309", "number out of range at line 1 column 5"),
+    ] {
+        assert_eq!(json::from_str(text).unwrap_err().to_string(), error);
+    }
+    let valid = "[".repeat(127) + "0" + &"]".repeat(127);
+    assert!(json::from_str(&valid).is_ok());
+    let invalid = "[".repeat(128) + "0" + &"]".repeat(128);
+    assert!(
+        json::from_str(&invalid)
+            .unwrap_err()
+            .to_string()
+            .starts_with("recursion limit exceeded")
+    );
+}
+
+#[test]
+fn direct_typed_writer_preserves_field_order_and_pretty_nesting() {
+    use json::{Encode, Writer};
+    struct Example {
+        values: [u16; 3],
+        flags: [bool; 2],
+        optional: Option<String>,
+    }
+    impl Encode for Example {
+        fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+            writer.object(|object| {
+                object.field("values", &self.values);
+                object.field("flags", &self.flags);
+                if let Some(text) = &self.optional {
+                    object.field("optional", text);
+                }
+            });
+        }
+    }
+    let example = Example {
+        values: [1, 1000, 65535],
+        flags: [true, false],
+        optional: None,
+    };
+    assert_eq!(
+        json::to_string(&example),
+        r#"{"values":[1,1000,65535],"flags":[true,false]}"#
+    );
+    assert_eq!(
+        json::to_string_pretty(&example),
+        "{\n  \"values\": [\n    1,\n    1000,\n    65535\n  ],\n  \"flags\": [\n    true,\n    false\n  ]\n}"
+    );
+}

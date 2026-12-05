@@ -1765,6 +1765,7 @@ version = "0.1.0"
 dependencies = [
  "deadlib-hid",
  "deadlib-platform",
+ "deadlib-serialize",
  "deadsync-input",
  "log",
  "serde",

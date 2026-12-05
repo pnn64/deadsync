@@ -1,6 +1,6 @@
 //! Existing JSON/BinaryToHex host conversions, including their depth and sparse-array rules.
 use super::*;
-use serde_json::Value as Json;
+use deadlib_serialize::json::{self, Value as Json};
 
 #[derive(Clone, Copy)]
 enum Operation {
@@ -23,9 +23,7 @@ fn dispatch(call: &mut HostCall<'_>) -> Result<(), Error> {
     match *call.function_data::<Operation>().unwrap() {
         Operation::Decode => {
             let value = match arg(call, 0) {
-                Value::String(id) => {
-                    serde_json::from_slice::<Json>(call.string_bytes(id).unwrap()).ok()
-                }
+                Value::String(id) => json::from_slice(call.string_bytes(id).unwrap()).ok(),
                 _ => None,
             };
             let mut stack = call.native_stack()?;
@@ -38,7 +36,7 @@ fn dispatch(call: &mut HostCall<'_>) -> Result<(), Error> {
         }
         Operation::Encode => {
             let value = encode(call, arg(call, 0), 0)?;
-            let text = serde_json::to_string(&value).unwrap_or_default();
+            let text = json::to_string(&value);
             let text = call.try_intern(text.as_bytes())?;
             call.push(text)
         }
@@ -96,7 +94,7 @@ fn encode(call: &mut HostCall<'_>, value: Value, depth: usize) -> Result<Json, E
         Value::Nil => Json::Null,
         Value::Boolean(value) => Json::Bool(value),
         Value::Number(value) => native_integer(value).map_or_else(
-            || serde_json::Number::from_f64(value).map_or(Json::Null, Json::Number),
+            || json::Number::from_f64(value).map_or(Json::Null, Json::Number),
             |value| Json::Number(value.into()),
         ),
         Value::String(id) => {
@@ -109,7 +107,7 @@ fn encode(call: &mut HostCall<'_>, value: Value, depth: usize) -> Result<Json, E
 fn encode_table(call: &mut HostCall<'_>, table: TableId, depth: usize) -> Result<Json, Error> {
     let len = call.raw_table_len(table)?;
     let mut array = vec![Json::Null; len];
-    let mut object = serde_json::Map::new();
+    let mut object = json::Map::new();
     let mut is_array = len > 0;
     let entries = rows(call, table)?;
     let roots: Vec<_> = entries.iter().flat_map(|&(k, v)| [k, v]).collect();

@@ -1,0 +1,555 @@
+use super::{Map, Number, Value, scan::first_special, value::Representation};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    EofValue,
+    EofArray,
+    EofObject,
+    EofString,
+    ExpectedValue,
+    ExpectedIdent,
+    ExpectedColon,
+    ExpectedArrayEnd,
+    ExpectedObjectEnd,
+    ExpectedKey,
+    TrailingComma,
+    TrailingCharacters,
+    InvalidNumber,
+    NumberOutOfRange,
+    InvalidEscape,
+    InvalidUnicode,
+    StringControl,
+    LoneSurrogate,
+    EndHexEscape,
+    RecursionLimit,
+}
+
+impl Kind {
+    const fn message(self) -> &'static str {
+        match self {
+            Self::EofValue => "EOF while parsing a value",
+            Self::EofArray => "EOF while parsing a list",
+            Self::EofObject => "EOF while parsing an object",
+            Self::EofString => "EOF while parsing a string",
+            Self::ExpectedValue => "expected value",
+            Self::ExpectedIdent => "expected ident",
+            Self::ExpectedColon => "expected `:`",
+            Self::ExpectedArrayEnd => "expected `,` or `]`",
+            Self::ExpectedObjectEnd => "expected `,` or `}`",
+            Self::ExpectedKey => "key must be a string",
+            Self::TrailingComma => "trailing comma",
+            Self::TrailingCharacters => "trailing characters",
+            Self::InvalidNumber => "invalid number",
+            Self::NumberOutOfRange => "number out of range",
+            Self::InvalidEscape => "invalid escape",
+            Self::InvalidUnicode => "invalid unicode code point",
+            Self::StringControl => {
+                "control character (\\u0000-\\u001F) found while parsing a string"
+            }
+            Self::LoneSurrogate => "lone leading surrogate in hex escape",
+            Self::EndHexEscape => "unexpected end of hex escape",
+            Self::RecursionLimit => "recursion limit exceeded",
+        }
+    }
+}
+
+/// A JSON syntax or representation error, including its byte-based line and column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error {
+    kind: Kind,
+    line: usize,
+    column: usize,
+}
+
+impl Error {
+    pub const fn line(&self) -> usize {
+        self.line
+    }
+    pub const fn column(&self) -> usize {
+        self.column
+    }
+    pub const fn is_eof(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::EofValue | Kind::EofArray | Kind::EofObject | Kind::EofString
+        )
+    }
+    pub const fn is_syntax(&self) -> bool {
+        !self.is_eof()
+    }
+
+    #[cold]
+    fn at(kind: Kind, input: &[u8], offset: usize) -> Self {
+        let mut line = 1;
+        let mut start = 0;
+        for (i, &b) in input[..offset].iter().enumerate() {
+            if b == b'\n' {
+                line += 1;
+                start = i + 1;
+            }
+        }
+        Self {
+            kind,
+            line,
+            column: offset - start,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} at line {} column {}",
+            self.kind.message(),
+            self.line,
+            self.column
+        )
+    }
+}
+impl std::error::Error for Error {}
+
+/// Parse a complete UTF-8 document into owned JSON values.
+#[inline]
+pub fn from_str(input: &str) -> Result<Value, Error> {
+    Parser::<true>::new(input.as_bytes()).document()
+}
+
+/// Parse a complete JSON document from bytes. Invalid UTF-8 is rejected.
+#[inline]
+pub fn from_slice(input: &[u8]) -> Result<Value, Error> {
+    match std::str::from_utf8(input) {
+        Ok(text) => from_str(text),
+        // Retain the syntax error ordering of byte input: invalid UTF-8 may
+        // occur after an earlier, independently invalid JSON token.
+        Err(_) => Parser::<false>::new(input).document(),
+    }
+}
+
+struct Parser<'a, const UTF8: bool> {
+    full: &'a [u8],
+    rest: &'a [u8],
+}
+
+impl<'a, const UTF8: bool> Parser<'a, UTF8> {
+    fn new(input: &'a [u8]) -> Self {
+        Self {
+            full: input,
+            rest: input,
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.rest.first().copied()
+    }
+
+    #[inline]
+    fn advance(&mut self, n: usize) {
+        self.rest = &self.rest[n..];
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while let [b' ' | b'\n' | b'\r' | b'\t', rest @ ..] = self.rest {
+            self.rest = rest;
+        }
+    }
+
+    #[cold]
+    fn error(&self, kind: Kind) -> Error {
+        Error::at(kind, self.full, self.full.len() - self.rest.len())
+    }
+
+    #[cold]
+    fn unexpected(&self, kind: Kind) -> Error {
+        Error::at(
+            kind,
+            self.full,
+            self.full.len() - self.rest.len() + usize::from(!self.rest.is_empty()),
+        )
+    }
+
+    #[cold]
+    fn error_after(&self, kind: Kind, n: usize) -> Error {
+        Error::at(kind, self.full, self.full.len() - self.rest.len() + n)
+    }
+
+    fn document(mut self) -> Result<Value, Error> {
+        let value = self.value(0)?;
+        self.skip_ws();
+        if self.rest.is_empty() {
+            Ok(value)
+        } else {
+            Err(self.unexpected(Kind::TrailingCharacters))
+        }
+    }
+
+    #[inline]
+    fn value(&mut self, depth: u8) -> Result<Value, Error> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => self.string().map(Value::String),
+            Some(b'0'..=b'9' | b'-') => self.number().map(Value::Number),
+            Some(b'{') if depth < 127 => self.object(depth + 1),
+            Some(b'[') if depth < 127 => self.array(depth + 1),
+            Some(b'{' | b'[') => Err(self.unexpected(Kind::RecursionLimit)),
+            Some(b'n') => {
+                self.literal(b"null")?;
+                Ok(Value::Null)
+            }
+            Some(b't') => {
+                self.literal(b"true")?;
+                Ok(Value::Bool(true))
+            }
+            Some(b'f') => {
+                self.literal(b"false")?;
+                Ok(Value::Bool(false))
+            }
+            Some(_) => Err(self.unexpected(Kind::ExpectedValue)),
+            None => Err(self.error(Kind::EofValue)),
+        }
+    }
+
+    #[inline]
+    fn literal(&mut self, word: &[u8]) -> Result<(), Error> {
+        if self.rest.starts_with(word) {
+            self.advance(word.len());
+            return Ok(());
+        }
+        for &expected in word {
+            match self.peek() {
+                Some(actual) if actual == expected => self.advance(1),
+                Some(_) => return Err(self.unexpected(Kind::ExpectedIdent)),
+                None => return Err(self.error(Kind::EofValue)),
+            }
+        }
+        Ok(())
+    }
+
+    fn array(&mut self, depth: u8) -> Result<Value, Error> {
+        self.advance(1);
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.advance(1);
+            return Ok(Value::Array(Vec::new()));
+        }
+        if self.rest.is_empty() {
+            return Err(self.error(Kind::EofArray));
+        }
+        let mut array = Vec::new();
+        loop {
+            array.push(self.value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b']') => {
+                    self.advance(1);
+                    return Ok(Value::Array(array));
+                }
+                Some(b',') => {
+                    self.advance(1);
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        return Err(self.unexpected(Kind::TrailingComma));
+                    }
+                }
+                Some(_) => return Err(self.unexpected(Kind::ExpectedArrayEnd)),
+                None => return Err(self.error(Kind::EofArray)),
+            }
+        }
+    }
+
+    fn object(&mut self, depth: u8) -> Result<Value, Error> {
+        self.advance(1);
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.advance(1);
+            return Ok(Value::Object(Map::new()));
+        }
+        if self.rest.is_empty() {
+            return Err(self.error(Kind::EofObject));
+        }
+        let mut object = Map::new();
+        loop {
+            if self.peek() != Some(b'"') {
+                return Err(self.unexpected(Kind::ExpectedKey));
+            }
+            let key = self.string()?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b':') => self.advance(1),
+                Some(_) => return Err(self.unexpected(Kind::ExpectedColon)),
+                None => return Err(self.error(Kind::EofObject)),
+            }
+            let value = self.value(depth)?;
+            object.insert(key, value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b'}') => {
+                    self.advance(1);
+                    return Ok(Value::Object(object));
+                }
+                Some(b',') => {
+                    self.advance(1);
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        return Err(self.unexpected(Kind::TrailingComma));
+                    }
+                    if self.rest.is_empty() {
+                        return Err(self.error(Kind::EofValue));
+                    }
+                }
+                Some(_) => return Err(self.unexpected(Kind::ExpectedObjectEnd)),
+                None => return Err(self.error(Kind::EofObject)),
+            }
+        }
+    }
+
+    #[inline]
+    fn string(&mut self) -> Result<String, Error> {
+        self.advance(1);
+        let run = first_special(self.rest);
+        match self.rest.get(run) {
+            Some(b'"') => {
+                let text = self.raw_text(run)?.to_owned();
+                self.advance(run + 1);
+                Ok(text)
+            }
+            Some(b'\\') => self.escaped_string(run),
+            Some(_) => Err(self.error_after(Kind::StringControl, run + 1)),
+            None => Err(self.error_after(Kind::EofString, run)),
+        }
+    }
+
+    #[inline]
+    fn raw_text(&self, n: usize) -> Result<&'a str, Error> {
+        let bytes = &self.rest[..n];
+        if UTF8 {
+            // SAFETY: input UTF-8 was validated once; ASCII delimiters bound
+            // every text run on UTF-8 character boundaries.
+            Ok(unsafe { std::str::from_utf8_unchecked(bytes) })
+        } else {
+            std::str::from_utf8(bytes)
+                .map_err(|err| self.error_after(Kind::InvalidUnicode, err.valid_up_to() + 1))
+        }
+    }
+
+    #[cold]
+    fn escaped_string(&mut self, first: usize) -> Result<String, Error> {
+        let mut out = String::with_capacity(first + 16);
+        let mut run = first;
+        loop {
+            out.push_str(self.raw_text(run)?);
+            self.advance(run);
+            match self.peek() {
+                Some(b'"') => {
+                    self.advance(1);
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    self.advance(1);
+                    let Some(c) = self.peek() else {
+                        return Err(self.error(Kind::EofString));
+                    };
+                    self.advance(1);
+                    out.push(match c {
+                        b'"' | b'\\' | b'/' => char::from(c),
+                        b'b' => '\x08',
+                        b'f' => '\x0c',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => self.unicode_escape()?,
+                        _ => return Err(self.error(Kind::InvalidEscape)),
+                    });
+                }
+                Some(_) => return Err(self.unexpected(Kind::StringControl)),
+                None => return Err(self.error(Kind::EofString)),
+            }
+            run = first_special(self.rest);
+        }
+    }
+
+    #[cold]
+    fn unicode_escape(&mut self) -> Result<char, Error> {
+        let first = self.hex4()?;
+        if (0xdc00..=0xdfff).contains(&first) {
+            return Err(self.error(Kind::LoneSurrogate));
+        }
+        let code = if (0xd800..=0xdbff).contains(&first) {
+            for expected in *b"\\u" {
+                let Some(b) = self.peek() else {
+                    return Err(self.error(Kind::EofString));
+                };
+                self.advance(1);
+                if b != expected {
+                    return Err(self.error(Kind::EndHexEscape));
+                }
+            }
+            let second = self.hex4()?;
+            if !(0xdc00..=0xdfff).contains(&second) {
+                return Err(self.error(Kind::LoneSurrogate));
+            }
+            0x1_0000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00)
+        } else {
+            u32::from(first)
+        };
+        char::from_u32(code).ok_or_else(|| self.error(Kind::InvalidUnicode))
+    }
+
+    fn hex4(&mut self) -> Result<u16, Error> {
+        let Some(hex) = self.rest.get(..4) else {
+            return Err(self.error_after(Kind::EofString, self.rest.len()));
+        };
+        let mut value = 0_u16;
+        for &b in hex {
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return Err(self.error_after(Kind::InvalidEscape, 4)),
+            };
+            value = value * 16 + u16::from(digit);
+        }
+        self.advance(4);
+        Ok(value)
+    }
+
+    #[inline]
+    fn number(&mut self) -> Result<Number, Error> {
+        let bytes = self.rest;
+        let negative = bytes[0] == b'-';
+        let mut i = usize::from(negative);
+        let first = match bytes.get(i) {
+            Some(b @ b'0'..=b'9') => *b - b'0',
+            Some(_) => return Err(self.error_after(Kind::InvalidNumber, i + 1)),
+            None => return Err(self.error_after(Kind::EofValue, i)),
+        };
+        i += 1;
+        let mut magnitude = u64::from(first);
+        let mut overflow = false;
+        if first == 0 {
+            if bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                return Err(self.error_after(Kind::InvalidNumber, i + 1));
+            }
+        } else {
+            digits(bytes, &mut i, &mut magnitude, &mut overflow);
+        }
+        let mut decimal = false;
+        let mut exponent = 0_i32;
+        if bytes.get(i) == Some(&b'.') {
+            decimal = true;
+            i += 1;
+            if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                return Err(self.error_after(
+                    if i == bytes.len() {
+                        Kind::EofValue
+                    } else {
+                        Kind::InvalidNumber
+                    },
+                    i + usize::from(i < bytes.len()),
+                ));
+            }
+            let before = i;
+            digits(bytes, &mut i, &mut magnitude, &mut overflow);
+            exponent = -((i - before).min(i32::MAX as usize) as i32);
+        }
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            decimal = true;
+            i += 1;
+            let exp_negative = bytes.get(i) == Some(&b'-');
+            if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                return Err(self.error_after(
+                    if i == bytes.len() {
+                        Kind::EofValue
+                    } else {
+                        Kind::InvalidNumber
+                    },
+                    i + usize::from(i < bytes.len()),
+                ));
+            }
+            let mut exp = 0_i32;
+            while let Some(d @ b'0'..=b'9') = bytes.get(i) {
+                i += 1;
+                if let Some(n) = exp
+                    .checked_mul(10)
+                    .and_then(|n| n.checked_add(i32::from(*d - b'0')))
+                {
+                    exp = n;
+                } else {
+                    if !exp_negative && magnitude != 0 && !overflow {
+                        return Err(self.error_after(Kind::NumberOutOfRange, i));
+                    }
+                    exp = i32::MAX;
+                    overflow = true;
+                }
+            }
+            exponent = if exp_negative {
+                exponent.saturating_sub(exp)
+            } else {
+                exponent.saturating_add(exp)
+            };
+        }
+
+        if !decimal && !overflow {
+            if !negative {
+                self.advance(i);
+                return Ok(Number(Representation::Unsigned(magnitude)));
+            }
+            if magnitude != 0 && magnitude <= (i64::MAX as u64) + 1 {
+                self.advance(i);
+                return Ok(Number(Representation::Signed(
+                    (magnitude as i64).wrapping_neg(),
+                )));
+            }
+        }
+        let value = if !overflow && magnitude <= (1_u64 << 53) && exponent.unsigned_abs() <= 22 {
+            // Clinger's exact short-decimal path. Both operands are exactly
+            // representable, so the one multiplication/division performs
+            // the only rounding. Longer tokens use the standard parser.
+            let power = POW10[exponent.unsigned_abs() as usize];
+            let value = if exponent < 0 {
+                magnitude as f64 / power
+            } else {
+                magnitude as f64 * power
+            };
+            if negative { -value } else { value }
+        } else {
+            // SAFETY: the number scanner consumes only ASCII number syntax.
+            let text = unsafe { std::str::from_utf8_unchecked(&bytes[..i]) };
+            text.parse::<f64>()
+                .map_err(|_| self.error_after(Kind::InvalidNumber, i))?
+        };
+        if !value.is_finite() {
+            return Err(self.error_after(Kind::NumberOutOfRange, i));
+        }
+        self.advance(i);
+        Ok(Number(Representation::Float(value)))
+    }
+}
+
+#[inline]
+fn digits(bytes: &[u8], i: &mut usize, magnitude: &mut u64, overflow: &mut bool) {
+    while let Some(b @ b'0'..=b'9') = bytes.get(*i) {
+        if !*overflow {
+            if let Some(n) = magnitude
+                .checked_mul(10)
+                .and_then(|n| n.checked_add(u64::from(*b - b'0')))
+            {
+                *magnitude = n;
+            } else {
+                *overflow = true;
+            }
+        }
+        *i += 1;
+    }
+}
+
+const POW10: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
