@@ -184,12 +184,23 @@ impl<T> Arena<T> {
         marks: usize,
     ) -> Result<(), Error> {
         let capacity = self.values.capacity();
-        let compact = COMPACT && capacity >= 4096 && self.memory().uses_global_allocator();
+        let compact = COMPACT && capacity >= 512 && self.memory().uses_global_allocator();
         // Intern arenas retain their high-water mark across sweeps. Grow
         // their large columns together in smaller increments.
         let total = if compact {
             if total > capacity {
-                total.max(capacity.saturating_add(capacity / 4).min(u32::MAX as usize))
+                let next = if capacity < 4096 {
+                    // One intermediate capacity limits slack in medium
+                    // arenas without repeatedly copying small increments.
+                    if capacity.is_power_of_two() {
+                        capacity + capacity / 2
+                    } else {
+                        capacity.next_power_of_two()
+                    }
+                } else {
+                    capacity.saturating_add(capacity / 4).min(u32::MAX as usize)
+                };
+                total.max(next)
             } else {
                 capacity
             }

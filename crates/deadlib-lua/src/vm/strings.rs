@@ -66,7 +66,7 @@ impl PlainFormat {
             plan.fields += 1;
             start = at + 2;
         }
-        (plan.fields >= 2).then_some(plan)
+        (plan.fields != 0).then_some(plan)
     }
 
     fn write(
@@ -1595,6 +1595,9 @@ impl Vm {
         let Some(plan) = plan.filter(|plan| plan.fields < count) else {
             return Ok(false);
         };
+        if plan.fields == 1 {
+            return self.try_long_plain_field(base, count, id, usize::from(plan.ends[0]));
+        }
         let mut arguments = [None; FORMAT_ARGUMENTS];
         let mut total = format.len() - 2 * plan.fields;
         let values = &self.registers[base + 2..base + 2 + plan.fields];
@@ -1648,6 +1651,49 @@ impl Vm {
         self.registers[base] = Value::String(self.strings.try_intern_owned(output)?);
         Ok(true)
     }
+
+    #[cold]
+    #[inline(never)]
+    fn try_long_plain_field(
+        &mut self,
+        base: usize,
+        count: usize,
+        format: StringId,
+        field: usize,
+    ) -> Result<bool, Error> {
+        // Long string fields benefit from allocating the complete output
+        // once. Keep small single fields on the ordinary formatter.
+        let Value::String(argument) = self.argument(base, count, 1) else {
+            return Ok(false);
+        };
+        let bytes = &self.strings.bytes[slot_index(argument.0)];
+        if bytes.len() < 512 {
+            return Ok(false);
+        }
+        let format = &self.strings.bytes[slot_index(format.0)];
+        if format.len() == 2 {
+            // An unmodified long %s copies every byte, including NULs.
+            self.strings.bytes.preserve_new_reference(argument.0);
+            self.registers[base] = Value::String(argument);
+            return Ok(true);
+        }
+        let Some(capacity) = (format.len() - 2)
+            .checked_add(bytes.len())
+            .and_then(|n| n.checked_add(1))
+        else {
+            return Ok(false);
+        };
+        let mut output = Buffer::new_in(self.registers.memory().clone());
+        output
+            .try_reserve_exact(capacity)
+            .map_err(|_| self.memory_failure())?;
+        output.extend_from_slice(&format[..field]);
+        output.extend_from_slice(bytes);
+        output.extend_from_slice(&format[field + 2..]);
+        self.registers[base] = Value::String(self.strings.try_intern_owned(output)?);
+        Ok(true)
+    }
+
     fn string_format_inner(
         &mut self,
         base: usize,

@@ -157,7 +157,9 @@ fn serialize(data: &ProgramOwner, entry: usize, blocks: bool) -> Result<Output, 
                             output.block(&[3])?;
                             output.block(&n.to_ne_bytes())?;
                         }
-                        Constant::String(_) | Constant::PooledString { .. } => {
+                        Constant::String(_)
+                        | Constant::PooledString { .. }
+                        | Constant::SharedString(_) => {
                             output.block(&[4])?;
                             let bytes = k
                                 .string(p.constant_strings())

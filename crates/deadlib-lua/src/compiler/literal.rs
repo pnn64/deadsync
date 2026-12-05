@@ -154,7 +154,7 @@ pub(crate) fn compile_literal_return(
         &mut Vec::new(),
         &mut Vec::new(),
         active,
-        &[],
+        &DebugNames::default(),
         &[],
     )?;
     reused

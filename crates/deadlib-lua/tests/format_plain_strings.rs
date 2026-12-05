@@ -107,6 +107,24 @@ fn cached_plain_fields_handle_binary_literals_and_argument_lengths() {
 }
 
 #[test]
+fn one_plain_field_can_reuse_a_plan_for_long_binary_strings() {
+    let actual = string_results(
+        br#"
+        local fmt = '<%s>'
+        local short = string.format(fmt, 'small')
+        local long = string.rep('a', 800)..'\0b'
+        return short, string.format(fmt, long), string.format('%s', long)
+        "#,
+    );
+    let mut long = vec![b'a'; 800];
+    long.extend_from_slice(b"\0b");
+    let mut framed = vec![b'<'];
+    framed.extend_from_slice(&long);
+    framed.push(b'>');
+    assert_eq!(actual, [b"<small>".to_vec(), framed, long]);
+}
+
+#[test]
 fn plain_s_matches_generic_integer_coercion() {
     let actual = string_results(
         br#"

@@ -1668,6 +1668,46 @@ mod tests {
     }
 
     #[test]
+    fn a_long_constant_shares_the_source_through_collection_and_dump() {
+        let mut vm = Vm::new();
+        let mut source = vec![b'a'; 16 * 1024];
+        let length = source.len();
+        source.extend_from_slice(b" = 5");
+        let Value::String(source_id) = vm.try_intern(&source).unwrap() else {
+            unreachable!()
+        };
+        let original = vm.strings.bytes[slot_index(source_id.0)].as_ptr();
+        let function = vm
+            .load_string_program(source_id, source_id, 0, false)
+            .unwrap();
+        let data = vm.programs[vm.functions[slot_index(function.0)].program]
+            .data
+            .clone();
+        let entry = &data.prototypes[data.entry as usize];
+        let constant = entry
+            .constants()
+            .iter()
+            .find(|c| matches!(c, Constant::SharedString(_)))
+            .unwrap();
+        assert_eq!(
+            constant.string(entry.constant_strings()).unwrap().as_ptr(),
+            original
+        );
+        vm.collect_garbage().unwrap();
+        assert!(!vm.strings.bytes.contains(source_id.0));
+        assert_eq!(
+            constant.string(entry.constant_strings()),
+            Some(&source[..length])
+        );
+
+        let general = crate::compile_named(&source, &source).unwrap();
+        assert_eq!(
+            crate::chunk51::dump(&data, data.entry as usize).unwrap(),
+            crate::chunk51::dump(&general.data, general.data.entry as usize).unwrap(),
+        );
+    }
+
+    #[test]
     fn streamed_templates_preserve_observed_parser_roots_and_reuse_code_after_eof() {
         let program = crate::compile(br#"
             local function read(number)

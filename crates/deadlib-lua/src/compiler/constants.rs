@@ -1,7 +1,7 @@
 //! Append-ordered constants with a temporary index for larger function pools.
 use crate::{
     Error,
-    bytecode::Constant,
+    bytecode::{ChunkName, Constant, SharedChunkName},
     lexer::Lexeme,
     memory::{PackedConstants, fallible::VecExt},
 };
@@ -15,6 +15,7 @@ pub(super) struct Constants {
     source_ids: Vec<u32>,
     /// A string without a parser slot requires lookup by content for this pool.
     lookup_strings: bool,
+    shared_source: Option<SharedChunkName>,
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +48,7 @@ impl<'a> Key<'a> {
             Constant::Nil => Key::Nil,
             Constant::Boolean(v) => Key::Boolean(*v),
             Constant::Number(v) => Key::Number(*v),
-            Constant::String(_) | Constant::PooledString { .. } => {
+            Constant::String(_) | Constant::PooledString { .. } | Constant::SharedString(_) => {
                 Key::String(value.string(strings).expect("constant string"))
             }
         }
@@ -79,6 +80,14 @@ impl<'a> Key<'a> {
 }
 
 impl Constants {
+    pub(super) fn retain_source(&mut self, source: &[u8], name: ChunkName<'_>) {
+        if let ChunkName::Shared(owner) = name
+            && source.len() >= 4096
+            && std::ptr::eq(source, name.bytes())
+        {
+            self.shared_source = Some(owner.clone());
+        }
+    }
     pub(super) fn len(&self) -> usize {
         self.values.len()
     }
@@ -132,6 +141,7 @@ impl Constants {
         self.slots.clear();
         self.source_ids.clear();
         self.lookup_strings = false;
+        self.shared_source = None;
     }
     fn rebuild(&mut self) -> Result<(), Error> {
         self.slots.clear();
@@ -141,7 +151,10 @@ impl Constants {
         let tag_mask = !bucket_index_mask(self.slots.len());
         for (id, value) in self.values.iter().enumerate() {
             if !self.lookup_strings
-                && matches!(value, Constant::String(_) | Constant::PooledString { .. })
+                && matches!(
+                    value,
+                    Constant::String(_) | Constant::PooledString { .. } | Constant::SharedString(_)
+                )
             {
                 continue;
             }
@@ -233,6 +246,11 @@ impl Constants {
     }
 
     fn append_string(&mut self, bytes: &[u8], slot: usize, tag: u32) -> Result<Option<u32>, Error> {
+        if bytes.len() >= 4096
+            && let Some(value) = self.shared_string(bytes)?
+        {
+            return self.append(value, slot, tag);
+        }
         let start = self.strings.len();
         let end = start
             .checked_add(bytes.len())
@@ -247,6 +265,25 @@ impl Constants {
             Constant::try_string(bytes)?
         };
         self.append(value, slot, tag)
+    }
+
+    #[cold]
+    fn shared_string(&self, bytes: &[u8]) -> Result<Option<Constant>, Error> {
+        let Some(source) = &self.shared_source else {
+            return Ok(None);
+        };
+        // The name's buffer includes the Lua string terminator. The byte
+        // span has to come from this actual source, even for escaped strings.
+        let Some(start) = (bytes.as_ptr() as usize).checked_sub(source.as_ptr() as usize) else {
+            return Ok(None);
+        };
+        let Some(end) = start.checked_add(bytes.len()) else {
+            return Ok(None);
+        };
+        if end > source.len() - 1 || !std::ptr::eq(bytes, &source[start..end]) {
+            return Ok(None);
+        }
+        Ok(Some(Constant::try_shared_string(source, start..end)?))
     }
 
     fn source_id(&self, slot: usize) -> Option<u32> {

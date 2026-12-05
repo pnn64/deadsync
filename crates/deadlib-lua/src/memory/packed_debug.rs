@@ -1,32 +1,75 @@
 use super::fallible;
 use crate::{
     Error,
-    bytecode::{DebugCall, DebugLocal, DebugName},
+    bytecode::{DebugCall, DebugLocal, DebugName, DebugNames},
 };
-use std::{fmt, marker::PhantomData, mem::MaybeUninit, ptr, slice};
+use std::{fmt, mem::MaybeUninit, ops::Range, ptr, slice};
 
 type Word = MaybeUninit<usize>;
 
 // The record arrays precede the active lines and byte pools. Each record
 // leaves the next array suitably aligned without padding.
 const _: () = {
-    assert!(align_of::<DebugName>() <= align_of::<Word>());
-    assert!(align_of::<DebugLocal>() <= align_of::<Word>());
-    assert!(align_of::<DebugCall>() <= align_of::<Word>());
+    assert!(align_of::<Range<usize>>() <= align_of::<Word>());
+    assert!(align_of::<DebugName>() <= align_of::<u32>());
+    assert!(align_of::<DebugLocal>() <= align_of::<u32>());
+    assert!(align_of::<DebugCall>() <= align_of::<u32>());
     assert!(align_of::<u32>() <= align_of::<Word>());
-    assert!(size_of::<DebugName>() % align_of::<Word>() == 0);
-    assert!(size_of::<DebugLocal>() % align_of::<Word>() == 0);
-    assert!(size_of::<DebugCall>() % align_of::<Word>() == 0);
+    assert!(size_of::<Range<usize>>() % align_of::<u32>() == 0);
+    assert!(size_of::<DebugName>() % align_of::<u32>() == 0);
+    assert!(size_of::<DebugLocal>() % align_of::<u32>() == 0);
+    assert!(size_of::<DebugCall>() % align_of::<u32>() == 0);
+    // The packed block contains no separately owned records.
+    assert!(!std::mem::needs_drop::<Range<usize>>());
+    assert!(!std::mem::needs_drop::<DebugName>());
+    assert!(!std::mem::needs_drop::<DebugLocal>());
+    assert!(!std::mem::needs_drop::<DebugCall>());
 };
 
-#[derive(Default)]
-struct Ends {
-    upvalues: usize,
-    locals: usize,
-    calls: usize,
-    lines: usize,
-    names: usize,
-    temporaries: usize,
+const WIDE_NAMES: usize = 0;
+const UPVALUES: usize = 1;
+const LOCALS: usize = 2;
+const CALLS: usize = 3;
+const LINES: usize = 4;
+const NAMES: usize = 5;
+const TEMPORARIES: usize = 6;
+
+#[derive(Clone)]
+enum Ends {
+    Narrow([u32; 7]),
+    Wide(Box<[usize; 7]>),
+}
+
+impl Default for Ends {
+    fn default() -> Self {
+        Self::Narrow([0; 7])
+    }
+}
+
+impl Ends {
+    fn try_new(ends: [usize; 7]) -> Result<Self, Error> {
+        // All sections are ordered, so the last end bounds every offset.
+        if ends[TEMPORARIES] <= u32::MAX as usize {
+            Ok(Self::Narrow(ends.map(|end| end as u32)))
+        } else {
+            Ok(Self::Wide(fallible::boxed(ends)?))
+        }
+    }
+
+    #[inline]
+    fn get(&self, section: usize) -> usize {
+        match self {
+            Self::Narrow(ends) => ends[section] as usize,
+            Self::Wide(ends) => ends[section],
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Narrow(_) => 0,
+            Self::Wide(ends) => size_of_val(ends.as_ref()),
+        }
+    }
 }
 
 pub(crate) enum ActiveLines<'a> {
@@ -47,10 +90,9 @@ impl ActiveLines<'_> {
 #[derive(Default)]
 pub(crate) struct PackedDebug {
     // Keep the Vec empty. Its capacity owns the storage, and the offsets
-    // identify the initialized values whose destructors this type runs.
+    // identify the initialized records within it.
     words: Vec<Word>,
     ends: Ends,
-    records: PhantomData<(DebugName, DebugLocal, DebugCall)>,
 }
 
 impl PackedDebug {
@@ -98,7 +140,7 @@ impl PackedDebug {
         locals: &mut Vec<DebugLocal>,
         calls: &mut Vec<DebugCall>,
         lines: &[u32],
-        names: &[u8],
+        names: &DebugNames,
         temporaries: &[u8],
     ) -> Result<(), Error> {
         self.try_replace_with_lines(
@@ -117,7 +159,7 @@ impl PackedDebug {
         locals: &mut Vec<DebugLocal>,
         calls: &mut Vec<DebugCall>,
         lines: ActiveLines<'_>,
-        names: &[u8],
+        names: &DebugNames,
         temporaries: &[u8],
     ) -> Result<(), Error> {
         fn end<T>(start: usize, count: usize) -> Result<usize, Error> {
@@ -127,19 +169,25 @@ impl PackedDebug {
                 .ok_or_else(Error::memory)
         }
 
-        let upvalue_end = end::<DebugName>(0, upvalues.len())?;
+        let wide_end = end::<Range<usize>>(0, names.wide.len())?;
+        let upvalue_end = end::<DebugName>(wide_end, upvalues.len())?;
         let local_end = end::<DebugLocal>(upvalue_end, locals.len())?;
         let call_end = end::<DebugCall>(local_end, calls.len())?;
         let line_end = end::<u32>(call_end, lines.len())?;
-        let name_end = end::<u8>(line_end, names.len())?;
+        let name_end = end::<u8>(line_end, names.bytes.len())?;
         let temporary_end = end::<u8>(name_end, temporaries.len())?;
+        let ends = Ends::try_new([
+            wide_end,
+            upvalue_end,
+            local_end,
+            call_end,
+            line_end,
+            name_end,
+            temporary_end,
+        ])?;
         let capacity = temporary_end.div_ceil(size_of::<Word>());
         if capacity > self.words.capacity() {
-            let words = fallible::with_capacity(capacity)?;
-            self.clear();
-            self.words = words;
-        } else {
-            self.clear();
+            self.words = fallible::with_capacity(capacity)?;
         }
 
         let base = self.words.as_mut_ptr().cast::<u8>();
@@ -148,7 +196,8 @@ impl PackedDebug {
         // The buffers are borrowed separately from this allocation. Moving
         // their records leaves the scratch allocations empty and reusable.
         unsafe {
-            Self::move_records(upvalues, base.cast());
+            ptr::copy_nonoverlapping(names.wide.as_ptr(), base.cast(), names.wide.len());
+            Self::move_records(upvalues, base.add(wide_end).cast());
             Self::move_records(locals, base.add(upvalue_end).cast());
             Self::move_records(calls, base.add(local_end).cast());
             let mut line = base.add(call_end).cast::<u32>();
@@ -164,17 +213,10 @@ impl PackedDebug {
                     }
                 }
             }
-            ptr::copy_nonoverlapping(names.as_ptr(), base.add(line_end), names.len());
+            ptr::copy_nonoverlapping(names.bytes.as_ptr(), base.add(line_end), names.bytes.len());
             ptr::copy_nonoverlapping(temporaries.as_ptr(), base.add(name_end), temporaries.len());
         }
-        self.ends = Ends {
-            upvalues: upvalue_end,
-            locals: local_end,
-            calls: call_end,
-            lines: line_end,
-            names: name_end,
-            temporaries: temporary_end,
-        };
+        self.ends = ends;
         Ok(())
     }
 
@@ -189,31 +231,36 @@ impl PackedDebug {
     }
 
     pub(crate) fn upvalues(&self) -> &[DebugName] {
-        self.view(0, self.ends.upvalues)
+        self.view(self.ends.get(WIDE_NAMES), self.ends.get(UPVALUES))
+    }
+
+    pub(crate) fn wide_names(&self) -> &[Range<usize>] {
+        self.view(0, self.ends.get(WIDE_NAMES))
     }
 
     pub(crate) fn locals(&self) -> &[DebugLocal] {
-        self.view(self.ends.upvalues, self.ends.locals)
+        self.view(self.ends.get(UPVALUES), self.ends.get(LOCALS))
     }
 
     pub(crate) fn calls(&self) -> &[DebugCall] {
-        self.view(self.ends.locals, self.ends.calls)
+        self.view(self.ends.get(LOCALS), self.ends.get(CALLS))
     }
 
     pub(crate) fn active_lines(&self) -> &[u32] {
-        self.view(self.ends.calls, self.ends.lines)
+        self.view(self.ends.get(CALLS), self.ends.get(LINES))
     }
 
     pub(crate) fn active_lines_mut(&mut self) -> &mut [u32] {
-        self.view_mut(self.ends.calls, self.ends.lines)
+        let (start, end) = (self.ends.get(CALLS), self.ends.get(LINES));
+        self.view_mut(start, end)
     }
 
     pub(crate) fn names(&self) -> &[u8] {
-        self.view(self.ends.lines, self.ends.names)
+        self.view(self.ends.get(LINES), self.ends.get(NAMES))
     }
 
     pub(crate) fn temporaries(&self) -> &[u8] {
-        self.view(self.ends.names, self.ends.temporaries)
+        self.view(self.ends.get(NAMES), self.ends.get(TEMPORARIES))
     }
 
     fn view<T>(&self, start: usize, end: usize) -> &[T] {
@@ -234,55 +281,35 @@ impl PackedDebug {
         }
     }
 
-    fn clear(&mut self) {
-        // SAFETY: the three initialized record ranges each have sole ownership
-        // of their elements. The line and byte ranges need no drop.
-        unsafe {
-            ptr::drop_in_place(self.view_mut::<DebugName>(0, self.ends.upvalues));
-            ptr::drop_in_place(self.view_mut::<DebugLocal>(self.ends.upvalues, self.ends.locals));
-            ptr::drop_in_place(self.view_mut::<DebugCall>(self.ends.locals, self.ends.calls));
-        }
-        self.ends = Ends::default();
-    }
-
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.words.capacity() * size_of::<Word>()
+        self.words.capacity() * size_of::<Word>() + self.ends.heap_bytes()
     }
 
     #[cfg(test)]
     pub(crate) fn locals_mut(&mut self) -> &mut [DebugLocal] {
-        self.view_mut(self.ends.upvalues, self.ends.locals)
+        let (start, end) = (self.ends.get(UPVALUES), self.ends.get(LOCALS));
+        self.view_mut(start, end)
     }
 
     #[cfg(test)]
     pub(crate) fn calls_mut(&mut self) -> &mut [DebugCall] {
-        self.view_mut(self.ends.locals, self.ends.calls)
-    }
-}
-
-impl Drop for PackedDebug {
-    fn drop(&mut self) {
-        self.clear();
+        let (start, end) = (self.ends.get(LOCALS), self.ends.get(CALLS));
+        self.view_mut(start, end)
     }
 }
 
 impl Clone for PackedDebug {
     fn clone(&self) -> Self {
-        let mut copy = Self {
-            words: Vec::with_capacity(self.ends.temporaries.div_ceil(size_of::<Word>())),
-            ends: Ends::default(),
-            records: PhantomData,
-        };
-        copy.try_replace(
-            &mut self.upvalues().to_vec(),
-            &mut self.locals().to_vec(),
-            &mut self.calls().to_vec(),
-            self.active_lines(),
-            self.names(),
-            self.temporaries(),
-        )
-        .expect("debug storage allocation");
-        copy
+        let count = self.ends.get(TEMPORARIES).div_ceil(size_of::<Word>());
+        let mut words = Vec::with_capacity(count);
+        // SAFETY: every record contains only offsets or other scalar values.
+        // Both allocations cover count words; MaybeUninit permits copying
+        // the uninitialized alignment padding along with the records.
+        unsafe { ptr::copy_nonoverlapping(self.words.as_ptr(), words.as_mut_ptr(), count) };
+        Self {
+            words,
+            ends: self.ends.clone(),
+        }
     }
 }
 
@@ -304,18 +331,42 @@ mod tests {
     use super::*;
     use crate::bytecode::NameKind;
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
-    fn packed_records_keep_ownership_across_clone_and_reuse() {
-        let mut upvalues = vec![DebugName::Owned(b"upvalue".to_vec().into_boxed_slice())];
+    fn debug_section_offsets_use_the_wide_layout_when_needed() {
+        for last in [u32::MAX as usize, u32::MAX as usize + 1] {
+            let expected = [0, 0, 12, 24, 48, last, last];
+            let ends = Ends::try_new(expected).unwrap();
+            for (section, end) in expected.into_iter().enumerate() {
+                assert_eq!(ends.get(section), end);
+            }
+            assert_eq!(
+                ends.heap_bytes(),
+                if last > u32::MAX as usize {
+                    size_of::<[usize; 7]>()
+                } else {
+                    0
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn packed_records_keep_name_offsets_across_clone_and_reuse() {
+        let mut names = DebugNames {
+            bytes: b"name".to_vec(),
+            ..DebugNames::default()
+        };
+        let mut upvalues = vec![DebugName::store(&mut names, b"upvalue").unwrap()];
         let mut locals = vec![DebugLocal {
-            name: DebugName::Owned(b"local".to_vec().into_boxed_slice()),
+            name: DebugName::store(&mut names, b"local").unwrap(),
             start: 0,
             end: 1,
             register: 0,
         }];
         let mut calls = vec![DebugCall {
             pc: 1,
-            name: DebugName::Owned(b"call".to_vec().into_boxed_slice()),
+            name: DebugName::store(&mut names, b"call").unwrap(),
             kind: NameKind::Local,
             temporaries: 0..2,
         }];
@@ -326,7 +377,7 @@ mod tests {
                 &mut locals,
                 &mut calls,
                 &[3, 17],
-                b"name",
+                &names,
                 &[1, 2],
             )
             .unwrap();
@@ -342,7 +393,10 @@ mod tests {
                     first: 3,
                     bits: (1 << 6) | (1 << 17),
                 },
-                b"other",
+                &DebugNames {
+                    bytes: b"other".to_vec(),
+                    ..DebugNames::default()
+                },
                 &[],
             )
             .unwrap();
@@ -357,11 +411,11 @@ mod tests {
             (&copy.locals()[0].name, &b"local"[..]),
             (&copy.calls()[0].name, &b"call"[..]),
         ] {
-            assert!(matches!(name, DebugName::Owned(bytes) if bytes.as_ref() == expected));
+            assert_eq!(name.bytes(&copy), Some(expected));
         }
         assert_eq!(packed.active_lines(), [9, 20]);
         assert_eq!(copy.active_lines(), [3, 17]);
-        assert_eq!(copy.names(), b"name");
+        assert_eq!(copy.names(), names.bytes);
         assert_eq!(copy.temporaries(), [1, 2]);
     }
 }

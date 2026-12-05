@@ -5,8 +5,8 @@ use crate::{
     Error, ErrorKind,
     bytecode::{
         BOOLEAN_SKIP, COMPARE_BRANCH, ChunkName, Constant, DebugCall, DebugInfo, DebugLocal,
-        DebugName, Instruction, InstructionMetadata, NUMERIC_WHILE, NameKind, OPEN, OPEN_ARGS, Op,
-        Program, Prototype, PrototypeBody, RK, RegisterMaps, Upvalue,
+        DebugName, DebugNames, Instruction, InstructionMetadata, NUMERIC_WHILE, NameKind, OPEN,
+        OPEN_ARGS, Op, Program, Prototype, PrototypeBody, RK, RegisterMaps, Upvalue,
     },
     lexer::{Kind, Lexeme},
     parser::{
@@ -137,7 +137,7 @@ struct Function {
     debug_upvalues: Vec<DebugName>,
     debug_locals: Vec<DebugLocal>,
     debug_calls: Vec<DebugCall>,
-    debug_names: Vec<u8>,
+    debug_names: DebugNames,
     debug_temporaries: Vec<u8>,
     active_lines: Vec<u32>,
     hook_visible: usize,
@@ -982,7 +982,7 @@ impl<'a> Compiler<'a> {
         let pc = self.function.code.len();
         if !self.function.pending_jumps.is_empty() {
             let pending = std::mem::take(&mut self.function.pending_jumps);
-            self.list_patch(pending, pc);
+            direct::resolve_edges(&mut self.function.code, pending, pc);
         }
         if pc >= u32::MAX as usize {
             return Err(self.error(ErrorKind::Limit, "function has too many instructions"));
