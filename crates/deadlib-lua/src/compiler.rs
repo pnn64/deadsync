@@ -416,7 +416,22 @@ fn compile_closed_statements_inner(
         // child's cleared emitter for the next chunk's root.
         let next = std::mem::take(&mut child.code);
         let program = c.finish_root::<true>(spare, false, name, scratch)?;
-        spare.functions.last_mut().expect("root emitter").code = next;
+        let (root, children) = spare.functions.split_last_mut().expect("root emitter");
+        root.code = next;
+        if root.debug_calls.capacity() == 0
+            && let Some(child) = children
+                .iter_mut()
+                .max_by_key(|child| child.debug_calls.capacity())
+        {
+            std::mem::swap(&mut root.debug_calls, &mut child.debug_calls);
+        }
+        if root.constants.values_capacity() == 0
+            && let Some(child) = children
+                .iter_mut()
+                .max_by_key(|child| child.constants.values_capacity())
+        {
+            root.constants.reuse_empty_values(&mut child.constants);
+        }
         return Ok(program);
     }
     c.finish_root::<false>(spare, recycle_root, name, &mut [])
@@ -683,13 +698,14 @@ impl<'a> Compiler<'a> {
             .as_mut()
             .map_or_else(DebugInfo::default, |p| std::mem::take(&mut p.debug));
         debug.stack = f.debug_stack;
-        debug.storage.try_replace_with_lines(
+        debug.storage.try_replace_with_lines_reusing_calls(
             &mut f.debug_upvalues,
             &mut f.debug_locals,
             &mut f.debug_calls,
             active_lines,
             &f.debug_names,
             &f.debug_temporaries,
+            REUSE && f.file_code_estimate != 0 && !self.prototypes.is_empty(),
         )?;
         let old_constants = old_body
             .as_mut()
@@ -698,7 +714,9 @@ impl<'a> Compiler<'a> {
             });
         // The large entry function has no later siblings that can use its
         // constant workspace. Keep reusable buffers for small source loads.
-        let constants = if NUMERIC_TABLE {
+        let constants = if NUMERIC_TABLE
+            || (REUSE && f.file_code_estimate != 0 && !self.prototypes.is_empty())
+        {
             f.constants.finish_transferring::<true>(old_constants)?
         } else if self.source.len() > SOURCE_REUSE_LIMIT && self.parents.is_empty() {
             f.constants.finish_transferring::<false>(old_constants)?
