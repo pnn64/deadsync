@@ -85,6 +85,14 @@ impl<T> Buffer<T> {
 }
 
 impl<T, const EMBEDDED: bool> Buffer<T, EMBEDDED> {
+    pub(crate) fn allocated_capacity(&self) -> usize {
+        if self.raw.embedded() {
+            0
+        } else {
+            self.capacity()
+        }
+    }
+
     const fn new_raw(memory: Memory) -> Self {
         Self {
             raw: Raw {
@@ -282,6 +290,62 @@ impl<T, const EMBEDDED: bool> Buffer<T, EMBEDDED> {
         Ok(())
     }
 }
+impl Buffer<u8, true> {
+    pub(crate) fn from_owned_bytes(source: Buffer<u8>) -> Self {
+        let source = std::mem::ManuallyDrop::new(source);
+        // SAFETY: the original buffer is not dropped. Transfer its one
+        // allocation and allocator owner without copying any elements.
+        let memory = unsafe { std::ptr::read(&source.raw.memory) };
+        Self {
+            raw: Raw {
+                pointer: source.raw.pointer,
+                capacity: source.raw.capacity,
+                memory,
+                marker: PhantomData,
+            },
+            len: source.len,
+        }
+    }
+
+    pub(crate) fn into_owned_bytes(self) -> Buffer<u8> {
+        assert!(!self.raw.embedded());
+        let source = std::mem::ManuallyDrop::new(self);
+        // SAFETY: only an independently owned buffer reaches this conversion.
+        // Its allocation domain and initialized prefix transfer exactly once.
+        let memory = unsafe { std::ptr::read(&source.raw.memory) };
+        Buffer {
+            raw: Raw {
+                pointer: source.raw.pointer,
+                capacity: source.raw.capacity,
+                memory,
+                marker: PhantomData,
+            },
+            len: source.len,
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn detach_bytes(&mut self) {
+        if self.raw.embedded() {
+            self.len = 0;
+            self.raw.pointer = NonNull::dangling();
+            self.raw.capacity = 0;
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn own_bytes(&mut self) -> Result<(), Error> {
+        if self.raw.embedded() {
+            if self.len == 0 {
+                self.detach_bytes();
+            } else {
+                self.raw.grow(self.len, self.len)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<T> Buffer<T, true> {
     pub(crate) const fn empty_embeddable_global() -> Self {
         Self::new_raw(Memory(None))
@@ -302,13 +366,6 @@ impl<T> Buffer<T, true> {
         self.raw.capacity = capacity | Raw::<T, true>::EMBEDDED_CAPACITY;
     }
 
-    pub(crate) fn allocated_capacity(&self) -> usize {
-        if self.raw.embedded() {
-            0
-        } else {
-            self.capacity()
-        }
-    }
 }
 
 impl<T, const EMBEDDED: bool> Deref for Buffer<T, EMBEDDED> {

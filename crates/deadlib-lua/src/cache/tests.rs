@@ -374,7 +374,7 @@ fn cache_bytecode_verification_and_decode_budgets_are_enforced() {
         let p = &mut data.prototypes[data.entry as usize];
         match change {
             0 => p.instructions.code_mut()[0].c = u32::MAX,
-            1 => p.instructions.metadata_mut()[0].gc_live = u32::MAX,
+            1 => p.instructions.set_test_gc_live(0, u32::MAX),
             2 => p.instructions.omit_metadata(),
             _ => p.registers = 0,
         }

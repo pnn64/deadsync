@@ -6,7 +6,7 @@ use std::{
     ptr,
 };
 mod map;
-pub(crate) use map::{Map, hash as index_hash};
+pub(crate) use map::Map;
 
 /// Reserve growth before allocating. In a bounded compiler workspace the exact
 /// requested layout is charged, including the old storage until the job ends.

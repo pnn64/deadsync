@@ -107,6 +107,15 @@ impl Constants {
         }
     }
 
+    pub(super) fn values_capacity(&self) -> usize {
+        self.values.capacity()
+    }
+
+    pub(super) fn reuse_empty_values(&mut self, other: &mut Self) {
+        debug_assert!(self.values.is_empty() && other.values.is_empty());
+        std::mem::swap(&mut self.values, &mut other.values);
+    }
+
     pub(super) fn take_lookup_slots(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.slots)
     }

@@ -192,11 +192,17 @@ def compare(rows: list[dict], files: list[str], samples: int, allocations: bool)
                 median_ratio=None if None in ratios else statistics.median(ratios),
             )
         else:
-            # Growth is reported separately. An allocation request is an
-            # allocation or a resize, regardless of its requested byte size.
-            ratio = metrics["requests" if allocations else "cycles"]["median_ratio"]
-            status = "within-1-percent" if ratio is not None and ratio <= 1.01 else "over-1-percent"
-            result[name] = dict(status=status, samples=len(passed), metrics=metrics)
+            # A request count alone does not establish allocation parity:
+            # the same number of requests can grow far more memory.
+            metric_status = {
+                metric: "within-1-percent" if values["median_ratio"] is not None
+                and values["median_ratio"] <= 1.01 else "over-1-percent"
+                for metric, values in metrics.items()
+            }
+            status = ("within-1-percent" if all(s == "within-1-percent"
+                      for s in metric_status.values()) else "over-1-percent")
+            result[name] = dict(status=status, samples=len(passed), metrics=metrics,
+                                metric_status=metric_status)
     return result
 
 
@@ -420,6 +426,8 @@ def main() -> None:
                "_U=true, T=nil, seeded RNG, C locale; no soft-mode workload reduction",
         source=manifest, source_hashes=hashes, build_command=command,
         binary=str(binary), binary_sha256=sha256(binary), target=args.target, cpu=args.cpu, rows=rows,
+        build_rustflags={key: environment[key] for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")
+                         if key in environment},
     )
     if pgo is not None:
         metadata["profile_guided"] = pgo

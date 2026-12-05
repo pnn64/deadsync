@@ -1,26 +1,28 @@
 use super::fallible;
 use crate::{
     Error,
-    bytecode::{DebugCall, DebugLocal, DebugName, DebugNames},
+    bytecode::{DebugCall, DebugLocal, DebugName, DebugNames, WideNameRange},
 };
-use std::{fmt, mem::MaybeUninit, ops::Range, ptr, slice};
+use std::{fmt, mem::MaybeUninit, ptr, slice};
 
-type Word = MaybeUninit<usize>;
+type Word = MaybeUninit<u32>;
 
 // The record arrays precede the active lines and byte pools. Each record
 // leaves the next array suitably aligned without padding.
 const _: () = {
-    assert!(align_of::<Range<usize>>() <= align_of::<Word>());
+    assert!(align_of::<WideNameRange>() <= align_of::<Word>());
     assert!(align_of::<DebugName>() <= align_of::<u32>());
     assert!(align_of::<DebugLocal>() <= align_of::<u32>());
-    assert!(align_of::<DebugCall>() <= align_of::<u32>());
+    assert!(align_of::<DebugCall>() == align_of::<Word>());
+    assert!(size_of::<DebugCall>() % size_of::<Word>() == 0);
+    assert!(size_of::<DebugLocal>() >= align_of::<DebugCall>());
     assert!(align_of::<u32>() <= align_of::<Word>());
-    assert!(size_of::<Range<usize>>() % align_of::<u32>() == 0);
+    assert!(size_of::<WideNameRange>() % align_of::<u32>() == 0);
     assert!(size_of::<DebugName>() % align_of::<u32>() == 0);
     assert!(size_of::<DebugLocal>() % align_of::<u32>() == 0);
     assert!(size_of::<DebugCall>() % align_of::<u32>() == 0);
     // The packed block contains no separately owned records.
-    assert!(!std::mem::needs_drop::<Range<usize>>());
+    assert!(!std::mem::needs_drop::<WideNameRange>());
     assert!(!std::mem::needs_drop::<DebugName>());
     assert!(!std::mem::needs_drop::<DebugLocal>());
     assert!(!std::mem::needs_drop::<DebugCall>());
@@ -162,6 +164,27 @@ impl PackedDebug {
         names: &DebugNames,
         temporaries: &[u8],
     ) -> Result<(), Error> {
+        self.try_replace_with_lines_reusing_calls(
+            upvalues,
+            locals,
+            calls,
+            lines,
+            names,
+            temporaries,
+            false,
+        )
+    }
+
+    pub(crate) fn try_replace_with_lines_reusing_calls(
+        &mut self,
+        upvalues: &mut Vec<DebugName>,
+        locals: &mut Vec<DebugLocal>,
+        calls: &mut Vec<DebugCall>,
+        lines: ActiveLines<'_>,
+        names: &DebugNames,
+        temporaries: &[u8],
+        transfer_calls: bool,
+    ) -> Result<(), Error> {
         fn end<T>(start: usize, count: usize) -> Result<usize, Error> {
             count
                 .checked_mul(size_of::<T>())
@@ -169,7 +192,7 @@ impl PackedDebug {
                 .ok_or_else(Error::memory)
         }
 
-        let wide_end = end::<Range<usize>>(0, names.wide.len())?;
+        let wide_end = end::<WideNameRange>(0, names.wide.len())?;
         let upvalue_end = end::<DebugName>(wide_end, upvalues.len())?;
         let local_end = end::<DebugLocal>(upvalue_end, locals.len())?;
         let call_end = end::<DebugCall>(local_end, calls.len())?;
@@ -186,8 +209,38 @@ impl PackedDebug {
             temporary_end,
         ])?;
         let capacity = temporary_end.div_ceil(size_of::<Word>());
+        let mut transferred = false;
         if capacity > self.words.capacity() {
-            self.words = fallible::with_capacity(capacity)?;
+            let call_bytes = calls.capacity() * size_of::<DebugCall>();
+            if transfer_calls
+                && calls.len() >= 32
+                && call_bytes >= temporary_end / 2
+                && call_bytes <= temporary_end.saturating_mul(2)
+            {
+                let needed = temporary_end.div_ceil(size_of::<DebugCall>());
+                fallible::reserve_exact(calls, needed)?;
+                assert!(calls.capacity() >= needed);
+                let (data, len, capacity) = std::mem::take(calls).into_raw_parts();
+                // SAFETY: both allocation types have the same alignment and
+                // an exact size ratio, and DebugCall has no drop glue. Move
+                // the existing initialized calls into their final aligned
+                // interval, allowing overlap with the original prefix.
+                unsafe {
+                    ptr::copy(
+                        data,
+                        data.cast::<u8>().add(local_end).cast::<DebugCall>(),
+                        len,
+                    );
+                    self.words = Vec::from_raw_parts(
+                        data.cast::<Word>(),
+                        0,
+                        capacity * size_of::<DebugCall>() / size_of::<Word>(),
+                    );
+                }
+                transferred = true;
+            } else {
+                self.words = fallible::with_capacity(capacity)?;
+            }
         }
 
         let base = self.words.as_mut_ptr().cast::<u8>();
@@ -199,7 +252,9 @@ impl PackedDebug {
             ptr::copy_nonoverlapping(names.wide.as_ptr(), base.cast(), names.wide.len());
             Self::move_records(upvalues, base.add(wide_end).cast());
             Self::move_records(locals, base.add(upvalue_end).cast());
-            Self::move_records(calls, base.add(local_end).cast());
+            if !transferred {
+                Self::move_records(calls, base.add(local_end).cast());
+            }
             let mut line = base.add(call_end).cast::<u32>();
             match lines {
                 ActiveLines::Slice(lines) => {
@@ -234,7 +289,7 @@ impl PackedDebug {
         self.view(self.ends.get(WIDE_NAMES), self.ends.get(UPVALUES))
     }
 
-    pub(crate) fn wide_names(&self) -> &[Range<usize>] {
+    pub(crate) fn wide_names(&self) -> &[WideNameRange] {
         self.view(0, self.ends.get(WIDE_NAMES))
     }
 
@@ -352,6 +407,54 @@ mod tests {
     }
 
     #[test]
+    fn call_workspace_becomes_the_aligned_debug_block() {
+        // Exercise both transferring existing capacity and growing it first.
+        for initial_capacity in [64, 128] {
+            let mut names = DebugNames::default();
+            let name = DebugName::store(&mut names, b"call").unwrap();
+            let mut calls = Vec::with_capacity(initial_capacity);
+            for pc in 1..=64 {
+                calls.push(DebugCall::new(pc, name, NameKind::Local, 0..1).unwrap());
+            }
+            let original = calls.as_ptr().cast::<Word>();
+            let mut locals = vec![DebugLocal {
+                name,
+                start: 0,
+                end: 65,
+                register: 0,
+            }];
+            let mut upvalues = vec![name];
+            let mut packed = PackedDebug::default();
+            packed
+                .try_replace_with_lines_reusing_calls(
+                    &mut upvalues,
+                    &mut locals,
+                    &mut calls,
+                    ActiveLines::Slice(&[1, 2]),
+                    &names,
+                    &[0],
+                    true,
+                )
+                .unwrap();
+            if initial_capacity == 128 {
+                assert_eq!(packed.words.as_ptr(), original);
+            }
+            assert_eq!(calls.capacity(), 0);
+            assert_eq!(packed.locals().len(), 1);
+            assert_eq!(packed.calls().len(), 64);
+            for (index, call) in packed.calls().iter().enumerate() {
+                assert_eq!(call.pc, index as u32 + 1);
+                assert_eq!(call.name.bytes(&packed), Some(&b"call"[..]));
+                assert_eq!(call.temporary_range(), Some(0..1));
+            }
+            let cloned = packed.clone();
+            assert_eq!(cloned.calls()[63].pc, 64);
+            assert_eq!(cloned.locals()[0].register, 0);
+            assert_eq!(cloned.temporaries(), &[0]);
+        }
+    }
+
+    #[test]
     fn packed_records_keep_name_offsets_across_clone_and_reuse() {
         let mut names = DebugNames {
             bytes: b"name".to_vec(),
@@ -364,12 +467,15 @@ mod tests {
             end: 1,
             register: 0,
         }];
-        let mut calls = vec![DebugCall {
-            pc: 1,
-            name: DebugName::store(&mut names, b"call").unwrap(),
-            kind: NameKind::Local,
-            temporaries: 0..2,
-        }];
+        let mut calls = vec![
+            DebugCall::new(
+                1,
+                DebugName::store(&mut names, b"call").unwrap(),
+                NameKind::Local,
+                0..2,
+            )
+            .unwrap(),
+        ];
         let mut packed = PackedDebug::default();
         packed
             .try_replace(

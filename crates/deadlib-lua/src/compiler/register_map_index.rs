@@ -1,9 +1,17 @@
 //! Temporary lookup for register masks already owned by the compiler.
-use crate::{
-    Error,
-    memory::fallible::{VecExt, index_hash},
-};
+use crate::{Error, memory::fallible::VecExt};
 
+/// Hash the fixed-width register mask without a serial generic Hash state.
+/// Multiplication mixes all four words independently before the avalanche.
+#[inline]
+fn mask_hash(key: &[u64; 4]) -> usize {
+    let hash = key[0].wrapping_mul(0x9e37_79b1_85eb_ca87)
+        ^ key[1].wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(13)
+        ^ key[2].wrapping_mul(0x1656_67b1_9e37_79f9).rotate_left(31)
+        ^ key[3].wrapping_mul(0x85eb_ca77_c2b2_ae63).rotate_left(47);
+    let hash = (hash ^ (hash >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (hash ^ (hash >> 32)) as usize
+}
 #[derive(Default)]
 pub(super) struct Index {
     slots: Vec<u32>,
@@ -20,7 +28,7 @@ impl Index {
     }
 
     pub(super) fn get(&self, maps: &[[u64; 4]], key: &[u64; 4]) -> Option<u16> {
-        let hash = index_hash(key);
+        let hash = mask_hash(key);
         let tag = hash as u32 & !Self::INDEX_MASK;
         let mask = self.slots.len() - 1;
         let mut slot = hash & mask;
@@ -52,7 +60,7 @@ impl Index {
     }
 
     pub(super) fn insert(&mut self, key: &[u64; 4], index: u16) {
-        let hash = index_hash(key);
+        let hash = mask_hash(key);
         let mask = self.slots.len() - 1;
         let mut slot = hash & mask;
         while self.slots[slot] != 0 {

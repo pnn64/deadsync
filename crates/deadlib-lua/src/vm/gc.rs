@@ -564,7 +564,7 @@ fn frames_roots(
                     register_roots_span(registers, frame.base.min(end)..end, live, work);
                 }
                 let pc = frame.pc().saturating_sub(1).min(proto.code().len() - 1);
-                let maps = proto.metadata()[pc].gc_live;
+                let maps = proto.instructions.live_at(pc);
                 // Finalization interrupts an already completed opcode. Its
                 // destination/results are live, unlike an outstanding Lua call.
                 let interrupt = frames
@@ -578,7 +578,7 @@ fn frames_roots(
                 };
                 let end = registers.len().min(return_top);
                 let shift = frame.base % 64;
-                for (word, &bits) in proto.gc_maps[map].iter().enumerate() {
+                for (word, bits) in proto.gc_maps.mask(map).into_iter().enumerate() {
                     let start = frame.base + word * 64;
                     if start >= end {
                         break;

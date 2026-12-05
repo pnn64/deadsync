@@ -1517,9 +1517,16 @@ impl Vm {
     #[inline(never)]
     fn grow_registers(&mut self, len: usize) -> Result<(), Error> {
         let before = self.registers.capacity();
-        self.registers
-            .try_reserve(len.saturating_sub(self.registers.len()))
-            .map_err(|_| self.memory_failure())?;
+        let result = if (256..1024).contains(&before) && self.registers.memory().uses_global_allocator() {
+            // Medium register windows are often shared by several nested
+            // Lua frames. A 1.5x class reduces unused reserved values while
+            // preserving geometric growth and the requested minimum.
+            let next = len.max(before + before / 2);
+            self.registers.try_reserve_exact(next.saturating_sub(self.registers.len()))
+        } else {
+            self.registers.try_reserve(len.saturating_sub(self.registers.len()))
+        };
+        result.map_err(|_| self.memory_failure())?;
         self.gc_note_control((self.registers.capacity() - before) * std::mem::size_of::<Value>());
         Ok(())
     }
@@ -3233,6 +3240,8 @@ impl Vm {
                                         native_fast::SourceLoad::Collect => continue 'frames,
                                     }
                                 }
+                                Value::Native(8) => self
+                                    .try_inline_unpack(a, i, prototype, base, &mut pc, error_line),
                                 Value::Native(NEXT | PAIRS_NEXT) if i.b == 2 && i.c == 2 => {
                                     self.try_inline_next_pair(a, checkpoint_ready)
                                 }
@@ -3552,4 +3561,16 @@ impl Vm {
             )),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn medium_register_growth_preserves_the_requested_minimum() {
+    let mut vm = Vm::new();
+    vm.reserve_registers(480).unwrap();
+    assert_eq!(vm.registers.capacity(), 480);
+    vm.reserve_registers(481).unwrap();
+    assert_eq!(vm.registers.capacity(), 720);
+    vm.reserve_registers(1100).unwrap();
+    assert!(vm.registers.capacity() >= 1100);
 }

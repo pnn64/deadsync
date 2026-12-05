@@ -135,6 +135,16 @@ impl<T> AstBuffer<T> {
         self.len += len;
         Ok(())
     }
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        // SAFETY: the removed initialized value is transferred to the caller.
+        Some(unsafe { self.pointer.as_ptr().add(self.len).read() })
+    }
+
     pub(crate) fn clear(&mut self) {
         self.truncate(0);
     }

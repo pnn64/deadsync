@@ -301,7 +301,7 @@ impl<'a> Compiler<'a> {
                 self.line = self.ast.exprs[id].1.discharge;
                 self.emit(Op::Load, dst, RK_LOAD, constant)?;
                 self.function.debug_hidden[usize::from(dst) / 64] |= 1u64 << (dst % 64);
-                self.debug_line(0);
+                self.debug_line(0)?;
                 self.result = dst;
                 return Ok(());
             }
@@ -368,8 +368,8 @@ impl<'a> Compiler<'a> {
             let after = self.live_map()?;
             self.function.code[pc].live =
                 (self.function.code[pc].live & 0xffff) | (u32::from(after) << 16);
-            self.function.code[pc].line = self.line;
-            self.debug_line(self.line);
+            self.function.set_code_line(pc, self.line)?;
+            self.debug_line(self.line)?;
             return Ok(());
         }
         self.emit(
@@ -419,7 +419,7 @@ impl<'a> Compiler<'a> {
         let Expr::Binary(op, left, right, op_line, ..) = self.ast.exprs[id].0 else {
             unreachable!()
         };
-        self.discharge_line(left, op_line, LineUse::Condition);
+        self.discharge_line(left, op_line, LineUse::Condition)?;
         self.line = op_line;
         let and = op == Kind::And;
         let mut first = left;
@@ -434,7 +434,7 @@ impl<'a> Compiler<'a> {
         };
         let omitted = truth == Some(and);
         if omitted {
-            self.debug_line(0);
+            self.debug_line(0)?;
         }
         let done = self.emit(if and { Op::JumpFalse } else { Op::JumpTrue }, dst, 0, 0)?;
         self.function.logical_tests.try_push(done)?;
@@ -447,7 +447,7 @@ impl<'a> Compiler<'a> {
                 )
             )
         {
-            self.debug_line(0);
+            self.debug_line(0)?;
         }
         self.function.debug_hidden[usize::from(dst) / 64] |= 1u64 << (dst % 64);
         self.tasks.try_push(Task::LogicalEnd(
@@ -490,8 +490,8 @@ impl<'a> Compiler<'a> {
             let after = self.live_map()?;
             self.function.code[pc].live =
                 (self.function.code[pc].live & 0xffff) | (u32::from(after) << 16);
-            self.function.code[pc].line = self.line;
-            self.debug_line(self.line);
+            self.function.set_code_line(pc, self.line)?;
+            self.debug_line(self.line)?;
             return Ok(());
         }
         let op = match op {
@@ -751,14 +751,12 @@ impl<'a> Compiler<'a> {
                     }
                 };
                 entry.instruction.c = slot;
-                entry.line = self.line;
-                entry.hook = self.line;
+                entry.lines = self.function.line_pairs.initial(self.line, true)?;
                 visible += usize::from(self.line != 0);
             }
             let store = &mut batch[BATCH];
             store.instruction.c = state.flushed + 1;
-            store.line = self.line;
-            store.hook = self.line;
+            store.lines = self.function.line_pairs.initial(self.line, true)?;
             visible += usize::from(self.line != 0);
             self.function.code.try_extend_from_slice(&batch)?;
             self.function.hook_visible += visible;
@@ -840,19 +838,16 @@ impl<'a> Compiler<'a> {
             self.line = key_line;
             let key_id = self.string_constant(text)?;
             let mut key_code = first;
-            key_code.line = self.line;
-            key_code.hook = self.line;
+            key_code.lines = self.function.line_pairs.initial(self.line, true)?;
             key_code.instruction.c = key_id;
 
             self.line = value_line;
             let value_id = self.constant(literal)?;
             let mut value_code = second;
-            value_code.line = self.line;
-            value_code.hook = self.line;
+            value_code.lines = self.function.line_pairs.initial(self.line, true)?;
             value_code.instruction.c = value_id;
             let mut set_code = store;
-            set_code.line = self.line;
-            set_code.hook = self.line;
+            set_code.lines = self.function.line_pairs.initial(self.line, true)?;
 
             self.function
                 .code
@@ -922,7 +917,7 @@ impl<'a> Compiler<'a> {
             self.line = self.ast.exprs[key_expr.expect("constant key")].1.discharge;
             self.emit(Op::Load, key, 0, constant)?;
             self.function.debug_hidden[usize::from(key) / 64] |= 1u64 << (key % 64);
-            self.debug_line(0);
+            self.debug_line(0)?;
             self.line = line;
             u16::from(key)
         };

@@ -94,7 +94,7 @@ impl<'a> Compiler<'a> {
                     .any(|l| u16::from(l.reg) >= next && l.captured)
                 {
                     self.close(next)?;
-                    self.debug_line(self.line);
+                    self.debug_line(self.line)?;
                 }
                 let pc = self.emit(Op::Jump, 0, 0, 0)?;
                 let f = &mut *self.function;
@@ -241,12 +241,15 @@ impl<'a> Compiler<'a> {
         for i in 0..3 {
             self.emit(Op::Move, results + i, u16::from(base + i), 0)?;
         }
-        self.function.debug_calls.try_push(DebugCall {
-            pc: self.function.code.len() as u32,
-            name: DebugName::store(&mut self.function.debug_names, b"(for generator)")?,
-            kind: NameKind::Local,
-            temporaries: 0..0,
-        })?;
+        self.function.debug_calls.try_push(
+            DebugCall::new(
+                self.function.code.len() as u32,
+                DebugName::store(&mut self.function.debug_names, b"(for generator)")?,
+                NameKind::Local,
+                0..0,
+            )
+            .expect("empty temporary range"),
+        )?;
         self.emit(Op::CallIter, results, 2, names.len() as u32)?;
         self.load(test, Constant::Nil)?;
         self.emit(Op::Eq, test, u16::from(results), u32::from(test))?;

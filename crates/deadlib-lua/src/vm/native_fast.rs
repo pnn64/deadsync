@@ -33,6 +33,38 @@ pub(super) fn next_pair(tables: &Arena<Table>, registers: &mut [Value], call: us
     true
 }
 
+fn whole_long_literal_body(open: &[u8], body: &[u8], close: &[u8]) -> bool {
+    let Some(opener) = open
+        .trim_ascii_start()
+        .strip_prefix(b"return")
+        .and_then(|tail| tail.trim_ascii_start().strip_prefix(b"["))
+    else {
+        return false;
+    };
+    let Some(equals) = opener.iter().position(|&byte| byte != b'=') else {
+        return false;
+    };
+    // The unfinished first newline is immediately after the opener. Lua strips
+    // that newline, so the first byte of the middle segment is always retained.
+    if &opener[equals..] != b"[\n" {
+        return false;
+    }
+    let close = close.trim_ascii_end();
+    if close.len() != equals + 2
+        || close.first() != Some(&b']')
+        || close.last() != Some(&b']')
+        || close[1..equals + 1] != opener[..equals]
+    {
+        return false;
+    }
+    // A carriage return needs conversion by the scanner. Also reject early
+    // closers, including one completed by the first byte of the final segment.
+    !body.contains(&b'\r')
+        && (equals != 0 || !body.windows(2).any(|window| window == b"[["))
+        && !body.ends_with(&close[..close.len() - 1])
+        && !body.windows(close.len()).any(|window| window == close)
+}
+
 impl Vm {
     #[inline(never)]
     pub(super) fn try_inline_source_load(
@@ -150,7 +182,7 @@ impl Vm {
         }
         // The generated closure cannot escape through a live caller slot.
         let register = usize::from(instruction.a);
-        let live = &prototype.gc_maps[(prototype.metadata()[final_pc].gc_live >> 16) as usize];
+        let live = prototype.gc_maps.mask((prototype.instructions.live_at(final_pc) >> 16) as usize);
         let is_live = |reg: usize| live[reg / 64] & (1u64 << (reg % 64)) != 0;
         if (target != call && is_live(register))
             || (result == 0 && is_live(register - usize::from(target != call)))
@@ -230,60 +262,64 @@ impl Vm {
         {
             return false;
         }
-        let map = &prototype.gc_maps[(prototype.metadata()[*pc + 1].gc_live >> 16) as usize];
+        let map = prototype.gc_maps.mask((prototype.instructions.live_at(*pc + 1) >> 16) as usize);
         let reg = usize::from(register);
         if map[reg / 64] & (1 << (reg % 64)) != 0 {
             return false;
         }
-        let mut bytes = [0u8; 128];
-        let mut size = 0;
-        for &value in &self.registers[first..=last] {
-            let Value::String(id) = value else {
-                return false;
-            };
-            let part = &self.strings.bytes[slot_index(id.0)];
-            if part.len() >= bytes.len() - size {
-                return false;
-            }
-            let end = size + part.len();
-            bytes[size..end].copy_from_slice(part);
-            size = end;
-        }
-        let bytes = &bytes[..size];
-        if !bytes.trim_ascii_start().starts_with(b"return") {
-            return false;
-        }
-        let Ok(Some((literal, _, _))) = scan_literal_return(bytes) else {
-            return false;
-        };
-        let value = match literal {
-            Literal::Scalar(Constant::Nil) => Value::Nil,
-            Literal::Scalar(Constant::Boolean(value)) => Value::Boolean(value),
-            Literal::Scalar(Constant::Number(value)) => Value::Number(value),
-            Literal::String(text) => {
-                // A source-borrowed literal can already be a complete input
-                // segment. Reuse its identity without hashing again.
-                let mut existing = None;
-                if let Lexeme::Source { start, end, .. } = &text {
-                    let mut offset = 0;
-                    for &value in &self.registers[first..=last] {
-                        let Value::String(id) = value else {
-                            unreachable!()
-                        };
-                        let next = offset + self.strings.bytes[slot_index(id.0)].len();
-                        if offset == *start as usize && next == *end as usize {
-                            existing = Some(id);
-                            break;
-                        }
-                        offset = next;
-                    }
-                }
-                let Some(id) = existing.or_else(|| self.strings.find(text.bytes(bytes))) else {
+        let value = if let Some(id) = self.segmented_long_literal(first, last) {
+            Value::String(id)
+        } else {
+            let mut bytes = [0u8; 128];
+            let mut size = 0;
+            for &value in &self.registers[first..=last] {
+                let Value::String(id) = value else {
                     return false;
                 };
-                Value::String(id)
+                let part = &self.strings.bytes[slot_index(id.0)];
+                if part.len() >= bytes.len() - size {
+                    return false;
+                }
+                let end = size + part.len();
+                bytes[size..end].copy_from_slice(part);
+                size = end;
             }
-            _ => return false,
+            let bytes = &bytes[..size];
+            if !bytes.trim_ascii_start().starts_with(b"return") {
+                return false;
+            }
+            let Ok(Some((literal, _, _))) = scan_literal_return(bytes) else {
+                return false;
+            };
+            match literal {
+                Literal::Scalar(Constant::Nil) => Value::Nil,
+                Literal::Scalar(Constant::Boolean(value)) => Value::Boolean(value),
+                Literal::Scalar(Constant::Number(value)) => Value::Number(value),
+                Literal::String(text) => {
+                    // A source-borrowed literal can already be a complete input
+                    // segment. Reuse its identity without hashing again.
+                    let mut existing = None;
+                    if let Lexeme::Source { start, end, .. } = &text {
+                        let mut offset = 0;
+                        for &value in &self.registers[first..=last] {
+                            let Value::String(id) = value else {
+                                unreachable!()
+                            };
+                            let next = offset + self.strings.bytes[slot_index(id.0)].len();
+                            if offset == *start as usize && next == *end as usize {
+                                existing = Some(id);
+                                break;
+                            }
+                            offset = next;
+                        }
+                    }
+                    let Some(id) = existing.or_else(|| self.strings.find(text.bytes(bytes))) else {
+                        return false;
+                    };
+                    Value::String(id)
+                }
+                _ => return false,
+            }
         };
         if !self.literal_source_depth_is_shallow() || self.gc_may_call_out() {
             return false;
@@ -299,6 +335,29 @@ impl Vm {
         *pc += 2;
         self.frames.last_mut().expect("Lua caller").pc = *pc as u32;
         true
+    }
+
+    /// A long literal whose opener and closer are separate complete strings
+    /// can return the already interned middle segment without joining or hashing.
+    #[inline]
+    fn segmented_long_literal(&self, first: usize, last: usize) -> Option<StringId> {
+        let [
+            Value::String(open),
+            Value::String(text),
+            Value::String(close),
+        ] = self.registers[first..=last]
+        else {
+            return None;
+        };
+        let open = &self.strings.bytes[slot_index(open.0)];
+        let body = &self.strings.bytes[slot_index(text.0)];
+        let close = &self.strings.bytes[slot_index(close.0)];
+        (open.len() < 128
+            && body.len() < 128
+            && close.len() < 128
+            && open.len() + body.len() + close.len() < 128
+            && whole_long_literal_body(open, body, close))
+        .then_some(text)
     }
 
     // A literal needs only a conservative bound, not the precise parser
@@ -757,6 +816,203 @@ impl Vm {
         Some(1)
     }
 
+    /// Derive the range of a plain unpack without coercing strings or
+    /// changing the error path. The ordinary call handles every rejected case.
+    fn unpack_range(&self, call: usize, count: usize) -> Option<(TableId, i64, usize)> {
+        let Value::Table(id) = self.registers[call + 1] else {
+            return None;
+        };
+        let table = self.tables.get(id.0)?;
+        let start = if count < 2 || self.registers[call + 2] == Value::Nil {
+            1
+        } else if let Value::Number(number) = self.registers[call + 2] {
+            lua_integer(number) as i32
+        } else {
+            return None;
+        };
+        let end = if count < 3 || self.registers[call + 3] == Value::Nil {
+            table.len() as i32
+        } else if let Value::Number(number) = self.registers[call + 3] {
+            lua_integer(number) as i32
+        } else {
+            return None;
+        };
+        let results = (i64::from(end) - i64::from(start) + 1).max(0);
+        (results <= limits::MAX_CSTACK.saturating_sub(count) as i64).then_some((
+            id,
+            i64::from(start),
+            results as usize,
+        ))
+    }
+
+    fn unpack_fixed_results(
+        &mut self,
+        id: TableId,
+        start: i64,
+        results: usize,
+        destination: usize,
+        wanted: usize,
+    ) -> bool {
+        if destination + wanted > self.registers.len() {
+            return false;
+        }
+        let results = results.min(wanted);
+        let slots = &mut self.registers[destination..destination + wanted];
+        let table = &self.tables[slot_index(id.0)];
+        if results != 0 {
+            if let Some(values) = table.array_slice(start, start + results as i64 - 1) {
+                slots[..results].copy_from_slice(values);
+            } else {
+                for (offset, value) in slots[..results].iter_mut().enumerate() {
+                    *value = table.get_integer(start + offset as i64);
+                }
+            }
+        }
+        slots[results..].fill(Value::Nil);
+        self.top = destination + wanted;
+        true
+    }
+
+    // A fixed consumer needs no materialized open unpack result window.
+    // Keep the normal builtin whenever its arguments, observers, or the
+    // next instruction require the full C-call behavior.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn try_inline_unpack(
+        &mut self,
+        call: usize,
+        instruction: Instruction,
+        prototype: &Prototype,
+        base: usize,
+        pc: &mut usize,
+        error_line: &mut u32,
+    ) -> bool {
+        use crate::bytecode::{OPEN_ARGS, Op};
+        if !(1..=3).contains(&instruction.b)
+            || prototype.debug.native.is_some()
+            || self.frames.len() == self.frames.capacity()
+            || self.frames.len() + 1 >= usize::from(self.call_slots)
+            || !self.registers.memory().uses_global_allocator()
+            || !self.loads.is_empty()
+            || !self.sort_fast_context()
+            || !self.can_skip_gc_checkpoint()
+        {
+            return false;
+        }
+        let Some((id, start, results)) = self.unpack_range(call, usize::from(instruction.b)) else {
+            return false;
+        };
+        let dirty = call..call + results.max(1);
+        if self.open_upvalues.iter().any(|&id| {
+            matches!(self.upvalues[id as usize], Cell::Open(thread, slot)
+                if thread == self.thread && dirty.contains(&slot))
+        }) {
+            return false;
+        }
+
+        if instruction.c != OPEN {
+            if !self.unpack_fixed_results(id, start, results, call, instruction.c as usize) {
+                return false;
+            }
+        } else {
+            let Some(next) = prototype.code().get(*pc).copied() else {
+                return false;
+            };
+            let destination = base + usize::from(next.a);
+            let live = prototype.gc_maps.mask((prototype.instructions.live_at(*pc) >> 16) as usize);
+            let dead = |live: &[u64; 4], first: usize, end: usize| {
+                (first.max(base)..end.min(base + usize::from(prototype.registers))).all(|slot| {
+                    let register = slot - base;
+                    live[register / 64] & (1u64 << (register % 64)) == 0
+                })
+            };
+            if next.op == Op::Call
+                && next.b == OPEN_ARGS
+                && next.c != OPEN
+                && destination + 2 == call
+                && self.registers[destination] == Value::Native(7)
+                && dead(
+                    &live,
+                    (destination + next.c as usize).max(call),
+                    call + results,
+                )
+            {
+                let wanted = next.c as usize;
+                let selected = match self.registers[destination + 1] {
+                    Value::String(id)
+                        if self
+                            .string_bytes(id)
+                            .is_some_and(|s| s.first() == Some(&b'#')) =>
+                    {
+                        if destination + wanted > self.registers.len() {
+                            return false;
+                        }
+                        if wanted != 0 {
+                            self.registers[destination] = Value::Number(results as f64);
+                            self.registers[destination + 1..destination + wanted].fill(Value::Nil);
+                        }
+                        self.top = destination + wanted;
+                        true
+                    }
+                    Value::Number(number) => {
+                        let Some(offset) =
+                            native::select_start(lua_integer(number) as i32, results)
+                        else {
+                            return false;
+                        };
+                        self.unpack_fixed_results(
+                            id,
+                            start + offset as i64,
+                            results - offset,
+                            destination,
+                            wanted,
+                        )
+                    }
+                    _ => false,
+                };
+                if !selected {
+                    return false;
+                }
+            } else if next.op == Op::SetList
+                && next.b == OPEN_ARGS
+                && next.c == 1
+                && destination + 1 == call
+                && results != 0
+                && prototype.metadata().get(*pc + 1).is_some_and(|following| {
+                    // SETLIST does not itself change the compiler's live map.
+                    // The next instruction records the retired list temporaries.
+                    let after = &prototype.gc_maps.mask(following.gc_live as u16 as usize);
+                    dead(after, call, call + results)
+                })
+                && let Value::Table(target) = self.registers[destination]
+                && target != id
+                && self.tables.contains(target.0)
+            {
+                let (source, target) = self
+                    .tables
+                    .distinct_slots_mut(slot_index(id.0), slot_index(target.0));
+                let Some(values) = source.array_slice(start, start + results as i64 - 1) else {
+                    return false;
+                };
+                if !target.share_open_list_sequence(values) {
+                    return false;
+                }
+                let frame_end = base + usize::from(prototype.registers);
+                self.top = (call + results).min(frame_end);
+                if call + results > frame_end && self.registers.len() > frame_end {
+                    self.truncate_registers(frame_end);
+                }
+            } else {
+                return false;
+            }
+            *error_line = prototype.instruction_line(*pc);
+            *pc += 1;
+            self.frames.last_mut().expect("Lua caller").pc = *pc as u32;
+        }
+        self.gc.pending = false;
+        true
+    }
+
     #[inline(never)]
     pub(super) fn try_fast_select(&mut self, call: usize, count: usize) -> Option<usize> {
         if count == 0 || !self.sort_fast_context() {
@@ -859,4 +1115,78 @@ fn joined_literal_return_does_not_materialize_a_dead_source() {
     vm.set_instruction_limit(Some(u64::MAX));
     assert_eq!(vm.execute(&program).unwrap(), &[Value::Number(42.)]);
     assert!(vm.strings.find(source).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn long_literal_segments_keep_the_exact_middle_bytes() {
+    use crate::compiler::{Literal, scan_literal_return};
+    for (open, close) in [
+        (b"return [[\n".as_slice(), b"]]".as_slice()),
+        (b"  return[=[\n", b"]=]  "),
+        (b"return [==[\n", b"]==]"),
+    ] {
+        for body in [
+            b"".as_slice(),
+            b"\n",
+            b"a\0b",
+            b"\r",
+            b"]",
+            b"]=",
+            b"]==",
+            b"]]x",
+            b"z]=]x",
+            b"z]==]x",
+            b"foo\nbar",
+        ] {
+            if whole_long_literal_body(open, body, close) {
+                let source = [open, body, close].concat();
+                let (Literal::String(text), _, _) = scan_literal_return(&source).unwrap().unwrap()
+                else {
+                    panic!("expected exact string literal")
+                };
+                assert_eq!(text.bytes(&source), body);
+            }
+        }
+    }
+    assert!(!whole_long_literal_body(b"return [[\n", b"]", b"]]"));
+    assert!(!whole_long_literal_body(b"return [[\n", b"[[nested", b"]]"));
+    assert!(!whole_long_literal_body(b"return [=[\n", b"]=", b"]=]"));
+    assert!(!whole_long_literal_body(b"return [==[\n", b"]==", b"]==]"));
+    assert!(!whole_long_literal_body(b"return [[\n", b"a\rb", b"]]"));
+    assert!(!whole_long_literal_body(b"return [[", b"\n", b"]]"));
+    assert!(whole_long_literal_body(b"return [==[\n", b"\na]b", b"]==]"));
+}
+
+#[cfg(test)]
+#[test]
+fn unpack_consumers_preserve_bounds_results_and_independent_tables() {
+    let source = br#"
+local items = {}
+for i = 1, 2048 do items[i] = i end
+assert(select('#', unpack(items)) == 2048)
+assert(select(-1, unpack(items)) == 2048)
+assert(select(2048, unpack(items)) == 2048)
+local first, second = unpack(items)
+assert(first == 1 and second == 2)
+local a, b, c = unpack(items, 2048, 2048)
+assert(a == 2048 and b == nil and c == nil)
+local copy = { unpack(items) }
+assert(#copy == 2048 and copy[2048] == 2048)
+copy[1] = 44
+assert(copy[1] == 44 and items[1] == 1)
+assert(not pcall(unpack, items, 1, 9000))
+assert(not pcall(function() return select(0, unpack(items)) end))
+local absent = { unpack(items, 3, 2) }
+assert(next(absent) == nil)
+local text = { "one", false, "three" }
+local duplicate = { unpack(text) }
+assert(duplicate[1] == "one" and duplicate[2] == false and duplicate[3] == "three")
+return #items, #copy
+"#;
+    let mut vm = crate::Vm::new();
+    assert_eq!(
+        vm.execute(&crate::compile(source).unwrap()).unwrap(),
+        &[crate::Value::Number(2048.0), crate::Value::Number(2048.0)]
+    );
 }

@@ -129,7 +129,7 @@ impl Frontend<'_> {
             {
                 let call = &mut self.compiler.function.code[pc];
                 call.c = OPEN;
-                self.compiler.line = call.line;
+                self.compiler.line = self.compiler.function.line_pairs.line(call.lines);
                 self.compiler
                     .emit_direct(Op::SetList, table, OPEN_ARGS, flushed + 1)?;
                 self.compiler.reset(list_base);
