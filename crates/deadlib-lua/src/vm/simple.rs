@@ -12,7 +12,18 @@ use std::ops::Deref;
 
 mod counted_tails;
 
-pub(super) const FIELD_HINTS: usize = 32;
+pub(super) const FIELD_HINTS: usize = 128;
+
+// Position hints are verified against the actual key on every use. Group
+// accesses to the same interned field across functions, rather than forcing
+// unrelated fields at the same instruction offset to compete for a slot.
+#[inline(always)]
+fn field_hint(key: Value, pc: usize) -> usize {
+    match key {
+        Value::String(id) => slot_index(id.0) % FIELD_HINTS,
+        _ => pc % FIELD_HINTS,
+    }
+}
 
 /// The registers, constants and tables one simple instruction can touch.
 pub(super) struct Context<'a, Threads = &'a Arena<threads::Thread>> {
@@ -172,7 +183,7 @@ pub(super) fn step(
             let key = cx.constant(i.c as usize);
             let mut value = match key {
                 Value::String(id) => {
-                    table.get_string_cached(id, &mut cx.field_hints[pc % FIELD_HINTS][0])
+                    table.get_string_cached(id, &mut cx.field_hints[field_hint(key, pc)][0])
                 }
                 key => table.get(key),
             };
@@ -186,7 +197,7 @@ pub(super) fn step(
                     cx.env,
                     metatable,
                     key,
-                    Some(&mut cx.field_hints[pc % FIELD_HINTS]),
+                    Some(&mut cx.field_hints[field_hint(key, pc)]),
                 )?;
             }
             cx.registers[a] = value;
@@ -198,7 +209,7 @@ pub(super) fn step(
             if !cx.tables[slot_index(cx.env.0)].set_cached_global_scalar(
                 name,
                 cx.registers[a],
-                &mut cx.field_hints[pc % FIELD_HINTS][0],
+                &mut cx.field_hints[field_hint(Value::String(name), pc)][0],
                 cx.can_change_field_liveness,
             ) {
                 return None;
@@ -211,7 +222,7 @@ pub(super) fn step(
                 (Value::Table(id), _) => id,
                 (Value::String(_), Value::String(name)) => {
                     let metatable = cx.string_metatable?;
-                    let hints = &mut cx.field_hints[pc % FIELD_HINTS];
+                    let hints = &mut cx.field_hints[field_hint(key, pc)];
                     let Value::Table(methods) = cx.tables[slot_index(metatable.0)]
                         .get_string_cached(cx.index_name, &mut hints[1])
                     else {
@@ -230,7 +241,7 @@ pub(super) fn step(
             let table = &cx.tables[slot_index(id.0)];
             let mut value = match key {
                 Value::String(id) => {
-                    table.get_string_cached(id, &mut cx.field_hints[pc % FIELD_HINTS][0])
+                    table.get_string_cached(id, &mut cx.field_hints[field_hint(key, pc)][0])
                 }
                 key => table.get(key),
             };
@@ -244,7 +255,7 @@ pub(super) fn step(
                     id,
                     metatable,
                     key,
-                    Some(&mut cx.field_hints[pc % FIELD_HINTS]),
+                    Some(&mut cx.field_hints[field_hint(key, pc)]),
                 )?;
             }
             cx.registers[a] = value;
@@ -294,7 +305,7 @@ pub(super) fn step(
                 Value::String(name) => table.set_string_scalar_in_place(
                     name,
                     value,
-                    &mut cx.field_hints[pc % FIELD_HINTS][0],
+                    &mut cx.field_hints[field_hint(key, pc)][0],
                     cx.can_change_field_liveness,
                 ),
                 _ if table.metatable().is_none() => table.set_array_scalar_in_place(key, value),

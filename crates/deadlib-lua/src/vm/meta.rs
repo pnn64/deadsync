@@ -99,12 +99,25 @@ impl Vm {
         }
     }
     fn shared_handler(&self, left: Value, right: Value, event: Meta) -> Value {
-        let first = self.metafield(left, event);
-        if first != Value::Nil && first == self.metafield(right, event) {
+        let Some(left_mt) = self.metatable(left) else {
+            return Value::Nil;
+        };
+        let name = self.meta_names[event as usize];
+        let first = self.tables[slot_index(left_mt.0)].get_string(name);
+        if first == Value::Nil {
+            return Value::Nil;
+        }
+        let Some(right_mt) = self.metatable(right) else {
+            return Value::Nil;
+        };
+        // The same metatable already supplies both values. Preserve the raw
+        // equality rule for NaN handlers, which are not equal to themselves.
+        let second = if left_mt == right_mt {
             first
         } else {
-            Value::Nil
-        }
+            self.tables[slot_index(right_mt.0)].get_string(name)
+        };
+        if first == second { first } else { Value::Nil }
     }
     pub(super) fn get_table(
         &mut self,

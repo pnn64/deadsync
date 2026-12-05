@@ -1971,19 +1971,33 @@ impl Vm {
         self.gc.natives.fill(0);
         let mut work = std::mem::take(&mut self.gc.work);
         work.clear();
-        self.seed_gc_roots(&mut work);
+        let direct = measure_for_sweep && self.registers.memory().uses_global_allocator();
+        self.seed_gc_roots(&mut work, direct);
         self.gc.work = work;
         Ok(thread_payload)
     }
-    fn seed_gc_roots(&self, work: &mut Work) {
+    fn seed_gc_roots(&mut self, work: &mut Work, direct: bool) {
         work.push(Trace::Thread(self.main, false));
         work.push(Trace::Table(self.registry, false));
-        work.push(Trace::String(self.memory_error));
-        if let Some(tag) = self.io.file_tag {
-            work.push(Trace::String(tag));
+        if direct {
+            // Full global marking has no visit budget to charge for leaves.
+            // All work was reserved before we publish any of these marks.
+            self.strings.bytes.mark(self.memory_error.0);
+            if let Some(tag) = self.io.file_tag {
+                self.strings.bytes.mark(tag.0);
+            }
+            for id in self.meta_names {
+                self.strings.bytes.mark(id.0);
+            }
+            work.push(Trace::Thread(self.thread, false));
+        } else {
+            work.push(Trace::String(self.memory_error));
+            if let Some(tag) = self.io.file_tag {
+                work.push(Trace::String(tag));
+            }
+            work.push(Trace::Thread(self.thread, false));
+            work.extend(self.meta_names.iter().copied().map(Trace::String));
         }
-        work.push(Trace::Thread(self.thread, false));
-        work.extend(self.meta_names.iter().copied().map(|s| Trace::String(s)));
         work.extend(
             self.type_metatables
                 .iter()
@@ -1991,7 +2005,17 @@ impl Vm {
                 .copied()
                 .map(|t| Trace::Table(t, false)),
         );
-        work.extend(self.roots.iter().copied().filter_map(edge));
+        if direct {
+            for &value in self.roots.iter() {
+                if let Value::String(id) = value {
+                    self.strings.bytes.mark(id.0);
+                } else {
+                    work.extend(edge(value));
+                }
+            }
+        } else {
+            work.extend(self.roots.iter().copied().filter_map(edge));
+        }
         if self.standalone != 0 {
             work.push(Trace::Native(self.standalone, false));
         }
@@ -2142,7 +2166,8 @@ impl Vm {
                 work.push(Trace::CellAgain(index));
             }
         }
-        self.seed_gc_roots(work);
+        let direct = self.registers.memory().uses_global_allocator();
+        self.seed_gc_roots(work, direct);
         self.trace_graph(work)
     }
     fn clear_weak_tables(&mut self) -> u32 {
