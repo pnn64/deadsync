@@ -349,7 +349,7 @@ fn debug_name_ranges_cover_pool_constants_and_wide_offsets() {
     assert_eq!(DebugName { start: 1, end: 1 }.bytes(&storage), None);
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct DebugLocal {
     pub name: DebugName,
     pub start: u32,
@@ -379,7 +379,7 @@ impl NameKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 // The four-byte aligned call workspace can become the published debug block.
 pub(crate) struct DebugCall {
     pub pc: u32,
