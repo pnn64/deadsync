@@ -177,7 +177,7 @@ fn compile_direct_mode<const EVALUATE: bool>(
             templates: templates::Templates::default(),
             numeric_templates: numeric_templates::NumericTemplates::default(),
             template_locale: None,
-            tasks: Vec::new(),
+            tasks: crate::memory::AstBuffer::default(),
             assignment_targets: Vec::new(),
             result: 0,
             boolean: boolean::Boolean::default(),

@@ -324,6 +324,7 @@ impl Buffer<u8, true> {
         }
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn detach_bytes(&mut self) {
         if self.raw.embedded() {
             self.len = 0;
@@ -332,6 +333,7 @@ impl Buffer<u8, true> {
         }
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn own_bytes(&mut self) -> Result<(), Error> {
         if self.raw.embedded() {
             if self.len == 0 {

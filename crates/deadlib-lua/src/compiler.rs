@@ -209,7 +209,7 @@ struct Compiler<'a> {
     templates: templates::Templates,
     numeric_templates: numeric_templates::NumericTemplates,
     template_locale: Option<u64>,
-    tasks: Vec<Task<'a>>,
+    tasks: crate::memory::AstBuffer<Task<'a>>,
     /// Assignment targets nest if a target or value contains a function.
     assignment_targets: Vec<Target>,
     result: u8,
@@ -223,7 +223,7 @@ pub(crate) struct Spare {
     functions: Vec<Box<Function>>,
     parents: Vec<Box<Function>>,
     names: Vec<u8>,
-    tasks: Vec<Task<'static>>,
+    tasks: crate::memory::AstBuffer<Task<'static>>,
     assignment_targets: Vec<Target>,
     templates: templates::Templates,
     numeric_templates: numeric_templates::NumericTemplates,
@@ -237,10 +237,15 @@ impl Spare {
 }
 
 /// Reuse an empty continuation stack for a borrow of a different syntax tree.
-fn recycle<'b>(mut tasks: Vec<Task<'_>>) -> Vec<Task<'b>> {
+#[allow(unsafe_code)]
+fn recycle<'b>(
+    mut tasks: crate::memory::AstBuffer<Task<'_>>,
+) -> crate::memory::AstBuffer<Task<'b>> {
     tasks.clear();
-    // An empty source yields nothing; in-place collection keeps the allocation.
-    tasks.into_iter().map(|_| unreachable!()).collect()
+    // SAFETY: the buffer contains no initialized Task and changing its
+    // lifetime changes neither element layout nor ownership of the storage.
+    // A borrowed workspace remains within the same synchronous compilation.
+    unsafe { std::mem::transmute(tasks) }
 }
 
 fn copy_boxed<T: Copy>(values: &[T], old: Option<Box<[T]>>) -> Result<Box<[T]>, Error> {
@@ -300,7 +305,7 @@ fn compile_with_templates(
             .saturating_add_signed(ast.entry_code_adjustment)
             + 8;
         fallible::reserve(&mut c.function.code, estimate)?;
-        fallible::reserve(&mut c.tasks, 64)?;
+        c.tasks.try_reserve(64)?;
         // The parser records one stack size for each nested function.
         if !recycle_root {
             c.prototypes = fallible::with_capacity(ast.functions.len() + 1)?;
@@ -318,12 +323,7 @@ fn compile_with_templates(
         && crate::memory::PackedCode::fits_ast_scratch(count, &ast.exprs)
     {
         let empty_ast = Ast::default();
-        let c = Compiler {
-            ast: &empty_ast,
-            tasks: recycle(c.tasks),
-            source,
-            ..c
-        };
+        let c = c.with_ast(&empty_ast, source);
         let scratch = crate::memory::PackedCode::ast_scratch_words(count, &mut ast.exprs);
         let result = c.finish_root::<true>(spare, recycle_root, name, scratch);
         ast.clear();
@@ -350,6 +350,7 @@ pub(crate) fn compile_closed_statements(
     }
 }
 
+#[allow(unsafe_code)]
 fn compile_closed_statements_inner(
     parser: &mut crate::parser::Parser,
     source: &[u8],
@@ -358,6 +359,9 @@ fn compile_closed_statements_inner(
     locale: u64,
 ) -> Result<Program, Error> {
     let empty = Ast::default();
+    // Declared before the compiler so unwinding or returning drops the
+    // attachment before this uninitialized workspace goes out of scope.
+    let mut task_workspace = [const { std::mem::MaybeUninit::<Task<'static>>::uninit() }; 64];
     let mut pending: Option<Compiler<'_>> = None;
     let mut scopes = Vec::new();
     let (end_line, stack) = parser.visit_statement_batches(source, |batch| {
@@ -369,7 +373,18 @@ fn compile_closed_statements_inner(
             Some(compiler) => compiler.with_ast(ast, source),
             None => {
                 let mut compiler = Compiler::begin(ast, source, spare, Some(locale))?;
-                fallible::reserve(&mut compiler.tasks, 64)?;
+                if compiler.tasks.capacity() == 0 && !crate::memory::compilation::active() {
+                    // SAFETY: only this compiler can access the workspace.
+                    // The Task lifetime is erased only while it is empty;
+                    // finish_root detaches before returning storage to Spare.
+                    unsafe {
+                        compiler.tasks.attach(
+                            std::ptr::NonNull::new(task_workspace.as_mut_ptr().cast()).unwrap(),
+                            task_workspace.len(),
+                        );
+                    }
+                }
+                compiler.tasks.try_reserve(64)?;
                 fallible::reserve(&mut compiler.function.code, source.len() / 8 + 8)?;
                 let capacity = compiler.function.code.capacity();
                 if (512..4096).contains(&capacity) {
@@ -512,6 +527,7 @@ impl<'a> Compiler<'a> {
         debug_assert!(self.parents.is_empty());
         spare.parents = self.parents;
         spare.names = self.names;
+        self.tasks.detach();
         spare.tasks = recycle(self.tasks);
         debug_assert!(self.assignment_targets.is_empty());
         spare.assignment_targets = self.assignment_targets;
@@ -743,58 +759,89 @@ impl<'a> Compiler<'a> {
         } else {
             f.constants.finish_reusing(old_constants)?
         };
-        self.prototypes.try_push(Prototype::new(
-            PrototypeBody {
-                instructions,
-                gc_maps: if f.gc_maps.is_empty() {
-                    RegisterMaps::Prefix {
-                        start: f.gc_prefix_start,
-                        len: f.gc_prefix_len,
-                    }
-                } else {
-                    let old_maps = old_body
-                        .as_mut()
-                        .map(|body| std::mem::take(&mut body.gc_maps));
-                    if f.max <= 64 {
-                        let maps = match old_maps {
-                            Some(RegisterMaps::Narrow(mut maps))
-                                if maps.len() == f.gc_maps.len() =>
-                            {
-                                for (target, source) in maps.iter_mut().zip(&f.gc_maps) {
-                                    *target = source[0];
-                                }
-                                maps
-                            }
-                            _ => {
-                                let mut maps = fallible::with_capacity(f.gc_maps.len())?;
-                                maps.extend(f.gc_maps.iter().map(|mask| mask[0]));
-                                maps.try_into_boxed_slice()?
-                            }
-                        };
-                        RegisterMaps::Narrow(maps)
+        Self::push_prototype(
+            &mut self.prototypes,
+            Prototype::new(
+                PrototypeBody {
+                    instructions,
+                    gc_maps: if f.gc_maps.is_empty() {
+                        RegisterMaps::Prefix {
+                            start: f.gc_prefix_start,
+                            len: f.gc_prefix_len,
+                        }
                     } else {
-                        let old_maps = match old_maps {
-                            Some(RegisterMaps::Owned(maps)) => Some(maps),
-                            _ => None,
-                        };
-                        RegisterMaps::Owned(copy_boxed(&f.gc_maps, old_maps)?)
-                    }
+                        let old_maps = old_body
+                            .as_mut()
+                            .map(|body| std::mem::take(&mut body.gc_maps));
+                        if f.max <= 64 {
+                            let maps = match old_maps {
+                                Some(RegisterMaps::Narrow(mut maps))
+                                    if maps.len() == f.gc_maps.len() =>
+                                {
+                                    for (target, source) in maps.iter_mut().zip(&f.gc_maps) {
+                                        *target = source[0];
+                                    }
+                                    maps
+                                }
+                                _ => {
+                                    let mut maps = fallible::with_capacity(f.gc_maps.len())?;
+                                    maps.extend(f.gc_maps.iter().map(|mask| mask[0]));
+                                    maps.try_into_boxed_slice()?
+                                }
+                            };
+                            RegisterMaps::Narrow(maps)
+                        } else {
+                            let old_maps = match old_maps {
+                                Some(RegisterMaps::Owned(maps)) => Some(maps),
+                                _ => None,
+                            };
+                            RegisterMaps::Owned(copy_boxed(&f.gc_maps, old_maps)?)
+                        }
+                    },
+                    constant_pool: constants,
+                    registers: f.max.max(f.debug_stack).max(2),
+                    params: f.params,
+                    vararg: f.vararg,
+                    compat_arg: f.compat_arg,
+                    upvalues: upvalues.try_into_boxed_slice()?,
+                    bindings: Box::default(),
+                    debug,
+                    ..PrototypeBody::default()
                 },
-                constant_pool: constants,
-                registers: f.max.max(f.debug_stack).max(2),
-                params: f.params,
-                vararg: f.vararg,
-                compat_arg: f.compat_arg,
-                upvalues: upvalues.try_into_boxed_slice()?,
-                bindings: Box::default(),
-                debug,
-                ..PrototypeBody::default()
-            },
-            f.defined,
-        ))?;
+                f.defined,
+            ),
+        )?;
         f.reset();
         Ok((id, name_storage))
     }
+    #[inline]
+    fn push_prototype(prototypes: &mut Vec<Prototype>, prototype: Prototype) -> Result<(), Error> {
+        if prototypes.len() == prototypes.capacity() {
+            Self::reserve_prototype(prototypes)?;
+        }
+        prototypes.push(prototype);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_prototype(prototypes: &mut Vec<Prototype>) -> Result<(), Error> {
+        let capacity = prototypes.capacity();
+        // Prototype records are relatively large. Use intermediate size
+        // classes for medium collections without inspecting source text.
+        // Bounded compiler arenas retain their original growth accounting.
+        if (16..128).contains(&capacity) && !crate::memory::compilation::active() {
+            let next = if capacity.is_power_of_two() {
+                capacity + capacity / 2
+            } else {
+                capacity.next_power_of_two()
+            };
+            fallible::reserve_exact(prototypes, next)
+        } else {
+            fallible::reserve(prototypes, 1)
+        }
+    }
+
     fn intern_name(&mut self, name: &[u8]) -> Result<Name, Error> {
         let start = u32::try_from(self.names.len()).map_err(|_| Error::memory())?;
         let len = u32::try_from(name.len()).map_err(|_| Error::memory())?;
@@ -1452,11 +1499,12 @@ return result, key
     let whole = crate::compile_named(&source, name).unwrap();
     let mut parser =
         crate::parser::Parser::try_new_in(&mut crate::parser::Spare::default(), 0).unwrap();
+    let mut spare = Spare::default();
     let batched = compile_closed_statements(
         &mut parser,
         &source,
         ChunkName::Bytes(name),
-        &mut Spare::default(),
+        &mut spare,
         crate::locale::revision(),
     )
     .unwrap();
@@ -1464,6 +1512,8 @@ return result, key
         crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
     };
     assert_eq!(dump(&batched), dump(&whole));
+    // Spare must never retain the scoped stack allocation.
+    assert_eq!(spare.tasks.capacity(), spare.tasks.allocated_capacity());
 }
 
 #[cfg(test)]
