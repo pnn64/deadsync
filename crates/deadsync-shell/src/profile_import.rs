@@ -8,7 +8,7 @@ use deadsync_profile as profile_data;
 use deadsync_profile::compat as profile;
 use deadsync_simfile::runtime_cache::get_song_cache;
 use deadsync_theme::app_requests::{ItgImportSummary, ItgProfileCandidate as CandidateView, ProfileImportEvent};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

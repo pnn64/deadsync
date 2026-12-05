@@ -3,7 +3,7 @@ use crate::{anim, font, space};
 use deadlib_render_core as renderer;
 use deadlib_render_core::{BlendMode, RenderFrame};
 use deadlib_math::{Mat4 as Matrix4, Vec2 as Vector2, Vec3 as Vector3, Vec4 as Vector4};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use space::Metrics;
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, hash_map::Entry};

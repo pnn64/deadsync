@@ -163,7 +163,7 @@ use deadlib_window::{
 };
 
 use log::{debug, error, info, trace, warn};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 use std::{
     error::Error,

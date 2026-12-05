@@ -7,7 +7,7 @@ use crate::{
     SpriteDefinition, TweenType,
 };
 use log::warn;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;

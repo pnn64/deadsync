@@ -7,7 +7,7 @@ use deadsync_theme::app_requests::{
     ScoreImportRequest,
     ScoreImportSummary,
 };
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 

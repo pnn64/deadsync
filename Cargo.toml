@@ -57,6 +57,7 @@ members = [
     "crates/deadlib-bincode",
     "crates/deadlib-compress",
     "crates/deadlib-hash",
+    "crates/deadlib-collection",
     "crates/deadlib-image",
     "crates/deadlib-image-io",
     "crates/deadlib-image/png",

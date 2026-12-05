@@ -28,7 +28,7 @@ use deadsync_input::fsr::{
     ValueCurve,
 };
 use deadsync_input::{InputEvent, VirtualAction};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::time::Duration;
 
 mod host;

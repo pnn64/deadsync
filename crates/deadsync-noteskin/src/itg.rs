@@ -1,5 +1,5 @@
 use log::warn;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};

@@ -2,7 +2,7 @@ use deadlib_hash::Xxh64;
 #[cfg(test)]
 use deadlib_image::Rgba;
 use deadlib_image::RgbaImage;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::hash::Hasher;
 use std::sync::LazyLock;
 

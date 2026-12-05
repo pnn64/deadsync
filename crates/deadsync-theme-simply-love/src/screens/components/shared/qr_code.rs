@@ -3,7 +3,7 @@ use deadlib_present::actors::{Actor, SizeSpec};
 use deadlib_render_core::{BlendMode, MeshVertex};
 use qrcodegen::{QrCode, QrCodeEcc};
 use rustc_hash::FxHashMap;
-use smallvec::{SmallVec, smallvec};
+use deadlib_collection::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::sync::Arc;
 

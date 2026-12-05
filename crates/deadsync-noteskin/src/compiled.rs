@@ -245,7 +245,7 @@ impl CompiledActors {
             + color.map_or(0, |color| "|color=".len() + color.len());
         // Normal manifest keys stay inline. Reuse the same buffer for every
         // fallback; unusually long user-supplied names may spill once.
-        let mut key = smallvec::SmallVec::<[u8; 256]>::with_capacity(capacity);
+        let mut key = deadlib_collection::SmallVec::<[u8; 256]>::with_capacity(capacity);
         for part in [game, "/", skin, "/", filename] {
             key.extend_from_slice(part.as_bytes());
         }

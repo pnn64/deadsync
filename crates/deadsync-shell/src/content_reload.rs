@@ -4,7 +4,7 @@ use deadsync_assets::progress::{LibraryLoadProgress, LibraryLoadView};
 use deadsync_config as config;
 use deadsync_simfile::scan::SongScanMode;
 use log::info;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

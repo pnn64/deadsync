@@ -21,7 +21,7 @@ use deadsync_theme::main_menu::MenuBackgroundMovie;
 use deadsync_theme::select_music::{WHEEL_OUTGOING_BANNERS, WheelBannerFade};
 use log::{debug, warn};
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},

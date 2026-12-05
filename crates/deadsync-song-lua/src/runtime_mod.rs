@@ -273,7 +273,7 @@ pub fn extend_runtime_mod_sustains(windows: &mut [SongLuaEaseWindow]) {
 
     // Typical and unusually dense mod charts fit inline, including 7th Gear.
     // Pathological charts spill once during compilation, then release the index.
-    let mut order = smallvec::SmallVec::<[usize; 1024]>::with_capacity(windows.len());
+    let mut order = deadlib_collection::SmallVec::<[usize; 1024]>::with_capacity(windows.len());
     order.extend(0..windows.len());
     order.sort_unstable_by(|&left, &right| {
         windows[left]

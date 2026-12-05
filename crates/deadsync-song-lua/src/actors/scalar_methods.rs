@@ -1,7 +1,7 @@
 //! Original setter identities and captured targets for existing input snapshots.
 use super::*;
 use deadlib_lua::IndexView;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::sync::Weak;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

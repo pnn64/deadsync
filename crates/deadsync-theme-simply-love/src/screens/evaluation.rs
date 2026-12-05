@@ -7195,7 +7195,7 @@ fn push_visit_overlays(
             &progress_single
         };
         // At most one panel per player, held inline.
-        let mut panels = smallvec::SmallVec::<[_; 2]>::new();
+        let mut panels = deadlib_collection::SmallVec::<[_; 2]>::new();
         for &(player_idx, side) in progress_players {
             let Some((progress, page_idx)) = event_progress_page(
                 state.event_progress[player_idx].as_slice(),

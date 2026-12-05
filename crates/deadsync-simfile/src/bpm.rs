@@ -1,4 +1,4 @@
-use arrayvec::ArrayVec;
+use deadlib_collection::ArrayVec;
 use deadsync_core::timing::ROWS_PER_BEAT;
 use std::cmp::Ordering;
 

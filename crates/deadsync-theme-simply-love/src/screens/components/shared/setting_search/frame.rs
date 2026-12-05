@@ -1,6 +1,6 @@
 use crate::i18n_runtime::format_translation_template;
 use deadlib_present::actors::TextContent;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 

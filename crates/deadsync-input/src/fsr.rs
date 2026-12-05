@@ -1,4 +1,4 @@
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::sync::Arc;
 
 /// Common controllers fit inline; custom serial firmware can expose more.

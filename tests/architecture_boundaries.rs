@@ -5057,6 +5057,35 @@ fn winit_is_private_to_the_window_backend() {
 }
 
 #[test]
+fn internal_inline_collections_are_owned_by_deadlib_collection() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let crates = root.join("crates");
+    let owner = crates.join("deadlib-collection");
+    let mut failures = Vec::new();
+    for entry in fs::read_dir(&crates).unwrap() {
+        let path = entry.unwrap().path();
+        let manifest = path.join("Cargo.toml");
+        if path == owner || !manifest.is_file() {
+            continue;
+        }
+        if read_source(&manifest).unwrap().lines().any(|line| {
+            line.split_once('=').is_some_and(|(name, _)| matches!(name.trim(), "smallvec" | "arrayvec"))
+        }) {
+            failures.push(rel_path(&root, &manifest));
+        }
+        for directory in ["src", "tests", "examples"] {
+            for file in rust_files(&path.join(directory)) {
+                let source = read_source(&file).unwrap();
+                if source.contains("smallvec::") || source.contains("arrayvec::") {
+                    failures.push(rel_path(&root, &file));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "internal inline collections bypass deadlib-collection: {failures:?}");
+}
+
+#[test]
 fn lighting_consumes_prepared_inputs_without_gameplay_or_chart_catalog_dependencies() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, forbidden_crate, forbidden_import) in [

@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 
 use log::{debug, trace, warn};
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 
 const FONT_DEFAULT_CHAR: char = '\u{F8FF}'; // SM default glyph (private use)
 const DEFAULT_FONT_IMPORT: &str = "Common default";

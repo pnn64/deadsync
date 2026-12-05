@@ -8,7 +8,7 @@ license = "GPL-3.0"
 deadlib-hash = { path = "../deadlib-hash" }
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-text = { path = "../deadlib-text" }
-arrayvec = "0.7.8"
+deadlib-collection = { path = "../deadlib-collection" }
 bincode = { package = "deadlib-bincode", version = "=2.0.1", path = "../deadlib-bincode" }
 deadsync-chart = { path = "../deadsync-chart" }
 deadsync-core = { path = "../deadsync-core" }
@@ -18,7 +18,6 @@ memchr = "2.8.3"
 rssp = { git = "https://github.com/pnn64/rssp", branch = "main" }
 rustc-hash = "2.1.3"
 serde = { version = "1.0.229", features = ["derive"] }
-smallvec = "1.16.5"
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]

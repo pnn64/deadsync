@@ -1,5 +1,5 @@
 use deadsync_assets::language::LanguageBundle;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};

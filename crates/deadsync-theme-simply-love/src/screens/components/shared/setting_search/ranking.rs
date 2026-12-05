@@ -55,7 +55,7 @@ fn build_row_text(label: &str, focused: bool) -> Arc<str> {
     let prefix = if focused { "\u{25b8} " } else { "  " };
     // Short labels need only the final Arc allocation. Longer translations
     // reserve exact scratch capacity and never grow it while concatenating.
-    let mut text = smallvec::SmallVec::<[u8; 128]>::with_capacity(prefix.len() + label.len());
+    let mut text = deadlib_collection::SmallVec::<[u8; 128]>::with_capacity(prefix.len() + label.len());
     text.extend_from_slice(prefix.as_bytes());
     text.extend_from_slice(label.as_bytes());
     Arc::from(std::str::from_utf8(&text).expect("concatenating UTF-8 strings preserves UTF-8"))

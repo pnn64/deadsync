@@ -471,7 +471,7 @@ pub(crate) fn with_normalized_player_option_key<T>(
     }
     // Mod names are usually short; discard non-ASCII bytes just as the public
     // normalizer discards non-ASCII characters, without allocating a String.
-    let mut key = smallvec::SmallVec::<[u8; 64]>::new();
+    let mut key = deadlib_collection::SmallVec::<[u8; 64]>::new();
     key.extend(
         text.bytes()
             .filter(u8::is_ascii_alphanumeric)
@@ -491,7 +491,7 @@ pub fn parse_player_speed_option(text: &str) -> Option<(&'static str, f32)> {
     }
     // FromString checks every mod token, including non-speed modifiers. Most
     // need no copy; spaced tokens fit inline, with a heap fallback for long input.
-    let mut compact = smallvec::SmallVec::<[u8; 64]>::new();
+    let mut compact = deadlib_collection::SmallVec::<[u8; 64]>::new();
     if text.is_ascii() {
         compact.extend(
             text.bytes()

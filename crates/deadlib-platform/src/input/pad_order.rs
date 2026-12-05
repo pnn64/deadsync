@@ -2,7 +2,7 @@
 
 use std::sync::{LazyLock, Mutex};
 
-use arrayvec::ArrayVec;
+use deadlib_collection::ArrayVec;
 
 use super::{NATIVE_PAD_ID_COUNT_CAP, PAD_ORDER_BACKENDS, PadOrderBackend};
 

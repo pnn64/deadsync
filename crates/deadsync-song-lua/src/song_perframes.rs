@@ -21,7 +21,7 @@ pub(super) struct Active {
     base: State,
     includes_queued: bool,
     can_restart_motion: bool,
-    preserved_writes: smallvec::SmallVec<[(usize, u128); 4]>,
+    preserved_writes: deadlib_collection::SmallVec<[(usize, u128); 4]>,
 }
 impl Active {
     pub(super) fn new(
@@ -33,7 +33,7 @@ impl Active {
         let includes_queued = command.message.starts_with("__songlua_");
         let mut duration = 0.0_f32;
         let mut can_restart_motion = false;
-        let mut preserved_writes = smallvec::SmallVec::new();
+        let mut preserved_writes = deadlib_collection::SmallVec::new();
         for (index, block) in command.blocks.iter().enumerate() {
             // Motion replay has always examined queued blocks too.
             can_restart_motion |= matches!(

@@ -10,7 +10,7 @@ mod imp {
     use super::protocol::{
         ConfigReport, Configuration, SENSOR_COUNT, Transport, parse_config_report,
     };
-    use arrayvec::ArrayVec;
+    use deadlib_collection::ArrayVec;
     use deadlib_hid::{DeviceInfo, HidApi, HidDevice};
     use deadsync_input::fsr::{
         BackendKind, ButtonLabel, ButtonView, ButtonViews, PadDeviceId, PadView, SensorView,

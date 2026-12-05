@@ -73,7 +73,7 @@ pub use prepare::{
     reload_song_lua, song_lua_sound_paths,
 };
 use prepare::{SongLuaOverlayEaseWindowRuntime, SongLuaSoundEvent};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 static NEXT_SONG_LUA_AFT_ID: AtomicU64 = AtomicU64::new(1);
 const SONG_LUA_CHILD_ORDER_STATIC: u8 = 0;
 const SONG_LUA_CHILD_ORDER_DRAW: u8 = 1;

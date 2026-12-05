@@ -24,7 +24,7 @@
 //! assert_eq!([s.x, s.y, s.w, s.h], [760.0, 360.0, 256.0, 256.0]);
 //! assert_eq!(s.tint, [1.0, 0.25, 0.25, 1.0]);
 //! ```
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq)] // <-- removed Eq

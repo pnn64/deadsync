@@ -126,7 +126,7 @@ fn invoke(
     args: &[Value],
 ) -> Result<Value, Error> {
     // The receiver and the arguments: kept alive, then passed.
-    let values: smallvec::SmallVec<[Value; 4]> = std::iter::once(Value::Table(actor))
+    let values: deadlib_collection::SmallVec<[Value; 4]> = std::iter::once(Value::Table(actor))
         .chain(args.iter().copied())
         .collect();
     call.with_roots(&values, |call| {
