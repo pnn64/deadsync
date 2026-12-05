@@ -845,6 +845,19 @@ impl Loading {
     }
     fn read_file_inner(&mut self, stream: &mut io::Stream, whole: bool) -> Result<(), (i32, bool)> {
         let file = self.file.as_mut().expect("active file reader");
+        #[cfg(not(windows))]
+        if file.owned
+            && whole
+            && file.phase == 0
+            && !crate::memory::compilation::active()
+            && stream
+                .read_closed_text(&mut self.source)
+                .map_err(|e| (e, false))?
+        {
+            file.phase = 4;
+            self.closed = true;
+            return Ok(());
+        }
         if !file.prepare(stream, &self.name, &mut self.source, &mut self.binary_mode)? {
             return Ok(());
         }

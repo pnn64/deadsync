@@ -436,6 +436,80 @@ impl Stream {
             self.peek = None;
         }
     }
+    /// Read an owned, initially untouched Unix source file directly into its
+    /// final parser buffer. Headers and binary signatures keep the ordinary
+    /// prelude: their first block is restored to the buffered stream.
+    #[cfg(not(windows))]
+    pub(in crate::vm) fn read_closed_text(&mut self, out: &mut Buffer<u8>) -> Result<bool, i32> {
+        if !self.readable
+            || self.writable
+            || !self.read.is_empty()
+            || self.position != 0
+            || self.peek.is_some()
+            || self.lookahead.is_some()
+            || self.eof
+            || self.control_eof
+            || self.buffering != 1
+            || self.size != BUFFER
+            || !out.is_empty()
+            || !out.memory().uses_global_allocator()
+        {
+            return Ok(false);
+        }
+        let Some(Resource::File(file)) = &mut self.resource else {
+            return Ok(false);
+        };
+        let mut block = [0; BUFFER];
+        let mut filled = file.read(&mut block).map_err(errno)?;
+        // The ordinary buffer is useful for small sources. Only switch
+        // after observing a full block and a regular file large enough
+        // to benefit from reading directly into its final allocation.
+        const MAX_DIRECT: usize = 64 * 1024;
+        let size = if filled == BUFFER && !matches!(block[0], b'#' | 27) {
+            file.metadata()
+                .ok()
+                .filter(|meta| meta.is_file())
+                .and_then(|meta| usize::try_from(meta.len()).ok())
+                .filter(|size| (2 * BUFFER..=MAX_DIRECT).contains(size))
+        } else {
+            None
+        };
+        let Some(size) = size else {
+            self.read.try_reserve(BUFFER).map_err(|_| 12)?;
+            self.read.extend_from_slice(&block[..filled]);
+            self.raw_len = filled;
+            self.eof = filled == 0;
+            return Ok(false);
+        };
+        // Large sources already use the ordinary streaming size hint.
+        // Here the first full block bounds this medium-file reservation.
+        let _ = out.try_reserve_exact(size);
+        let mut eof = false;
+        loop {
+            // A short OS read is not necessarily EOF. Fill the block before
+            // reserving it, and use exact growth only for the confirmed tail.
+            while !eof && filled < BUFFER {
+                let count = file.read(&mut block[filled..]).map_err(errno)?;
+                if count == 0 {
+                    eof = true;
+                } else {
+                    filled += count;
+                }
+            }
+            if eof {
+                out.try_reserve_exact(filled).map_err(|_| 12)?;
+            }
+            out.try_extend_from_slice(&block[..filled])
+                .map_err(|_| 12)?;
+            if eof {
+                break;
+            }
+            filled = 0;
+        }
+        self.eof = true;
+        Ok(true)
+    }
+
     pub fn read_chars(&mut self, out: &mut impl ByteOutput, mut count: usize) -> Result<bool, i32> {
         self.flush()?;
         if count == 0 {
@@ -745,6 +819,65 @@ impl Drop for Stream {
 mod tests {
     use super::*;
     use crate::memory::tests::with_memory;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn closed_text_reads_keep_exact_tails_and_restore_special_prefixes() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        fn source(bytes: &[u8]) -> Stream {
+            let path = std::env::temp_dir().join(format!(
+                "deadlua-closed-source-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            std::fs::remove_file(path).unwrap();
+            Stream::new(Resource::File(file), true, false, true)
+        }
+        for length in [
+            0,
+            1,
+            BUFFER,
+            BUFFER + 1,
+            2 * BUFFER,
+            2 * BUFFER + 7,
+            64 * 1024 + 7,
+        ] {
+            let bytes = vec![b'a'; length];
+            let mut stream = source(&bytes);
+            let mut output = Buffer::default();
+            let direct = (2 * BUFFER..=64 * 1024).contains(&length);
+            assert_eq!(stream.read_closed_text(&mut output), Ok(direct));
+            if direct {
+                assert_eq!(output.capacity(), length);
+                assert!(stream.read.is_empty());
+            } else {
+                assert!(output.is_empty());
+                stream.read_chars(&mut output, length).unwrap();
+            }
+            assert_eq!(&*output, bytes.as_slice());
+            assert_eq!(stream.get(), Ok(None));
+        }
+        for prefix in [b'#', 27] {
+            let mut bytes = vec![b'x'; BUFFER + 11];
+            bytes[0] = prefix;
+            let mut stream = source(&bytes);
+            let mut output = Buffer::default();
+            assert_eq!(stream.read_closed_text(&mut output), Ok(false));
+            assert!(output.is_empty());
+            assert_eq!(stream.peek(), Ok(Some(prefix)));
+            assert_eq!(stream.read_chars(&mut output, bytes.len()), Ok(true));
+            assert_eq!(&*output, bytes.as_slice());
+        }
+    }
 
     #[test]
     fn numeric_run_leaves_the_first_uncopied_byte_on_growth_failure() {
