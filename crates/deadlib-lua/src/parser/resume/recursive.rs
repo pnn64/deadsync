@@ -72,6 +72,68 @@ impl Parser {
         Ok(std::mem::take(&mut self.ast))
     }
 
+    pub(crate) fn can_visit_statements(&self) -> bool {
+        !self.started && self.keep && self.native_events.is_none()
+    }
+
+    /// Parse batches of complete root statements before recycling their syntax
+    /// nodes. Keep lexical scopes and resource accounting live across batches.
+    pub(crate) fn visit_statement_batches(
+        &mut self,
+        input: &[u8],
+        mut visit: impl FnMut(&Ast) -> Result<(), Error>,
+    ) -> Result<(u32, u16), Error> {
+        debug_assert!(self.can_visit_statements());
+        self.started = true;
+        self.scanner.begin_closed(input);
+        self.token = Some(self.rtoken(input)?);
+        // A single return may be a reusable constructor template.
+        if matches!(self.kind(), Kind::Return | Kind::Eof) {
+            return Err(abandon());
+        }
+        // A fraction of the normal arena estimate handles most individual
+        // statements without reserving space for the whole syntax tree.
+        let expressions = input.len() / 32 + 8;
+        fallible::reserve(&mut self.ast.exprs, expressions)?;
+        fallible::reserve(&mut self.ast.stmts, input.len() / 64 + 4)?;
+        fallible::reserve(&mut self.ast.ids, input.len() / 16 + 8)?;
+        fallible::reserve(&mut self.ast.names, input.len() / 64 + 4)?;
+        self.resources.reserve_values(expressions.min(256))?;
+        self.resources.begin_statements();
+        self.renter()?;
+        let mut stack = 2;
+        let batch_nodes = (input.len() / 64).max(128);
+        while !self.end_block() {
+            let terminal = matches!(self.kind(), Kind::Break | Kind::Return);
+            let id = self.rstatement(input)?;
+            self.resources.reset();
+            self.resources.discard_values(self.ast.exprs.len());
+            self.scratch.ids.try_push(id)?;
+            if self.kind() == Kind::Semi {
+                self.bump(input)?;
+            }
+            if terminal || self.end_block() || self.ast.node_count() >= batch_nodes {
+                self.ast.body = self.publish_ids(0)?;
+                self.resources.finish(&mut self.ast);
+                stack = self.ast.root_stack;
+                visit(&self.ast)?;
+                self.resources.retire_statement_batch(&mut self.ast)?;
+                self.parsed_leaves.fill(None);
+                self.numeric_leaves.clear();
+            }
+            if terminal {
+                break;
+            }
+        }
+        if self.kind() != Kind::Eof {
+            return Err(abandon());
+        }
+        self.depth -= 1;
+        self.restore_locals(0);
+        self.finished = true;
+        Ok((self.previous_line, stack))
+    }
+
     /// Return to the initial state after an abandoned attempt.
     pub(super) fn restart(&mut self) -> Result<(), Error> {
         self.scanner.restart();

@@ -660,6 +660,31 @@ impl Loading {
             };
             playback.reconstruct(&mut self.parser, &self.source, self.native_depth)?;
         }
+        // Owned, complete files have no reader callbacks that can observe
+        // parser state while the compiler consumes the syntax in batches.
+        if self.closed
+            && (512..=SPARE_SOURCE_LIMIT).contains(&self.source.len())
+            && self.file.is_some_and(|file| file.owned)
+            && self.source.memory().uses_global_allocator()
+            && self.parse_locale == crate::locale::revision()
+            && self.parser.can_visit_statements()
+            && source_templates::Preamble::scan(&self.source).is_none()
+        {
+            match crate::compiler::compile_closed_statements(
+                &mut self.parser,
+                &self.source,
+                ChunkName::Bytes(&self.name),
+                &mut spare.compiler,
+                self.parse_locale,
+            ) {
+                Ok(program) => {
+                    spare.parser.keep_ast(self.parser.take_reader_input());
+                    return Ok(Some(program));
+                }
+                Err(error) if error.kind() == ErrorKind::Memory => return Err(error),
+                Err(_) => self.parser.discard_reader_input()?,
+            }
+        }
         let Some(mut ast) = self.parser.resume(&self.source, self.closed)? else {
             return Ok(None);
         };

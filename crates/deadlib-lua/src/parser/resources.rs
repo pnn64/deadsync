@@ -117,7 +117,8 @@ impl Key {
     const KIND_SHIFT: u32 = 61;
     const HASH_MASK: u64 = (1 << Self::KIND_SHIFT) - 1;
 
-    // Kinds are 0 number, 1 nil, 2 false, 3 true, 4 AST string, 5 interned name.
+    // Kinds are 0 number, 1 nil, 2 false, 3 true, 4 AST string, 5 interned name,
+    // and 6 a string retained from an earlier root statement.
     fn new(hash: u64, data: u64, kind: u8) -> Self {
         Self {
             hash_and_kind: (hash & Self::HASH_MASK) | (u64::from(kind) << Self::KIND_SHIFT),
@@ -143,7 +144,7 @@ impl Key {
             }),
             1 => Constant::Nil,
             2 | 3 => Constant::Boolean(self.kind() == 3),
-            4 => {
+            4 | 6 => {
                 let text = RootText::from_lexeme(self.string(cx.ast))?;
                 return Ok(NativeRootEvent::ConstantText(text));
             }
@@ -156,6 +157,9 @@ impl Key {
         Ok(NativeRootEvent::Constant(constant))
     }
     fn string(self, ast: &Ast) -> &Lexeme {
+        if self.kind() == 6 {
+            return &ast.names[self.data as usize];
+        }
         let Expr::String(bytes) = &ast.exprs[self.data as usize].0 else {
             unreachable!()
         };
@@ -393,6 +397,9 @@ pub(super) struct Resources {
     values: Values,
     tables: Vec<Table>,
     constants: Vec<(ExprId, ConstantOperand)>,
+    /// Root constant slots touched in the current statement and their retained
+    /// name indices. The sentinel denotes a previously unretained spelling.
+    statement_strings: Option<Vec<(u32, u32)>>,
 }
 impl Resources {
     pub(super) fn initializer_numbers(&self, first: f64) -> Option<impl Iterator<Item = f64> + '_> {
@@ -427,6 +434,35 @@ impl Resources {
         self.discard_values(0);
         self.tables.clear();
         self.constants.clear();
+        self.statement_strings = None;
+    }
+
+    pub(super) fn begin_statements(&mut self) {
+        self.statement_strings = Some(Vec::new());
+    }
+
+    pub(super) fn retire_statement_batch(&mut self, ast: &mut Ast) -> Result<(), Error> {
+        // Keep only the root pool's spellings. Child pools have already
+        // closed, and all other expression references end with this batch.
+        let touched = self.statement_strings.as_mut().expect("root statements");
+        for (slot, retained) in touched.drain(..) {
+            let key = &mut self.function.pool.entries[slot as usize];
+            let Expr::String(text) = &mut ast.exprs[key.data as usize].0 else {
+                unreachable!("root literal")
+            };
+            let text = std::mem::take(text);
+            let index = if retained == u32::MAX {
+                u32::try_from(ast.add_name(text)?).map_err(|_| Error::memory())?
+            } else {
+                ast.names[retained as usize] = text;
+                retained
+            };
+            *key = Key::new(key.hash(), index as u64, 6);
+        }
+        ast.clear_statement();
+        self.reuse_operands(ast);
+        self.discard_values(0);
+        Ok(())
     }
 
     pub(super) fn reuse_operands(&mut self, ast: &mut Ast) {
@@ -497,6 +533,10 @@ impl Resources {
             + self.values.earlier.capacity() * size_of::<ValueRange>()
             + self.tables.capacity() * size_of::<Table>()
             + self.constants.capacity() * size_of::<(ExprId, ConstantOperand)>()
+            + self
+                .statement_strings
+                .as_ref()
+                .map_or(0, |slots| slots.capacity() * size_of::<(u32, u32)>())
             + self.function.pool.heap_bytes()
             + self.child_pools.capacity() * size_of::<Pool>()
             + self.child_pools.iter().map(Pool::heap_bytes).sum::<usize>()
@@ -612,7 +652,10 @@ impl Resources {
         match (left, right) {
             (ConstantOperand::Nil, ConstantOperand::Nil) => true,
             (ConstantOperand::Boolean(left), ConstantOperand::Boolean(right)) => left == right,
-            (ConstantOperand::String(left), ConstantOperand::String(right)) => left == right,
+            (ConstantOperand::String(left), ConstantOperand::String(right))
+            | (ConstantOperand::RetainedString(left), ConstantOperand::RetainedString(right)) => {
+                left == right
+            }
             (ConstantOperand::Number(left, a), ConstantOperand::Number(right, b)) => {
                 left.to_bits() == right.to_bits() && a == b
             }
@@ -645,6 +688,7 @@ impl Resources {
             1 => ConstantOperand::Nil,
             2 | 3 => ConstantOperand::Boolean(key.kind() == 3),
             4 => ConstantOperand::String(key.data as ExprId),
+            6 => ConstantOperand::RetainedString(key.data as usize),
             _ => unreachable!("a constant string operand has an AST literal"),
         };
         self.constants.try_push((id, constant))?;
@@ -1173,11 +1217,24 @@ impl Resources {
         cx: &Context<'_>,
     ) -> Check<u32> {
         let key = Key::new(hash(text.bytes(cx.input)), id as u64, 4);
+        let previous_count = self.function.pool.entries.len();
         let slot = self.function.pool.insert_with::<RK_ONLY>(key, cx)?;
         // An identifier or method may have interned these bytes first.
         // Retain this literal as an allocation-free compiler source.
         if !RK_ONLY || slot != UNTRACKED_SLOT {
-            self.function.pool.entries[slot as usize] = key;
+            let entry = &mut self.function.pool.entries[slot as usize];
+            if self.parents.is_empty()
+                && let Some(touched) = &mut self.statement_strings
+                && (slot as usize == previous_count || entry.kind() != 4)
+            {
+                let retained = if entry.kind() == 6 {
+                    entry.data as u32
+                } else {
+                    u32::MAX
+                };
+                touched.try_push((slot, retained))?;
+            }
+            *entry = key;
         }
         Ok(slot)
     }

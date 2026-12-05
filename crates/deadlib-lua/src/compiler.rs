@@ -277,53 +277,21 @@ fn compile_with_templates(
     spare: &mut Spare,
     template_locale: Option<u64>,
 ) -> Result<Program, Error> {
-    let mut templates = std::mem::take(&mut spare.templates);
-    templates.begin(template_locale);
-    let mut numeric_templates = std::mem::take(&mut spare.numeric_templates);
-    numeric_templates.begin(template_locale);
-    let mut functions = std::mem::take(&mut spare.functions);
-    let mut function = match functions.pop() {
-        Some(function) => function,
-        None => fallible::boxed(Function::default())?,
-    };
-    function.vararg = true;
-    function.zero_sign = ast.root_zero_sign;
-    function.debug_stack = ast.root_stack;
-    let mut names = std::mem::take(&mut spare.names);
-    names.clear();
-    let mut tasks = recycle(std::mem::take(&mut spare.tasks));
-    let mut prototypes = Vec::new();
+    let mut c = Compiler::begin(ast, source, spare, template_locale)?;
     let recycle_root = template_locale.is_some() && ast.functions.is_empty();
     if !crate::memory::compilation::active() {
         let estimate = ast
             .node_count()
             .saturating_add_signed(ast.entry_code_adjustment)
             + 8;
-        fallible::reserve(&mut function.code, estimate)?;
-        fallible::reserve(&mut tasks, 64)?;
+        fallible::reserve(&mut c.function.code, estimate)?;
+        fallible::reserve(&mut c.tasks, 64)?;
         // The parser records one stack size for each nested function.
         if !recycle_root {
-            prototypes = fallible::with_capacity(ast.functions.len() + 1)?;
+            c.prototypes = fallible::with_capacity(ast.functions.len() + 1)?;
         }
     }
-    tasks.try_push(Task::Block(ast.ids(ast.body)))?;
-    let mut c = Compiler {
-        ast,
-        source,
-        function,
-        parents: std::mem::take(&mut spare.parents),
-        spare: functions,
-        names,
-        prototypes,
-        templates,
-        numeric_templates,
-        template_locale,
-        tasks,
-        assignment_targets: std::mem::take(&mut spare.assignment_targets),
-        result: 0,
-        boolean: boolean::Boolean::default(),
-        line: 1,
-    };
+    c.tasks.try_push(Task::Block(ast.ids(ast.body)))?;
     c.run()?;
     c.line = ast.end_line;
     c.emit(Op::Return, 0, 0, 0)?;
@@ -349,7 +317,100 @@ fn compile_with_templates(
     c.finish_root::<false>(spare, recycle_root, name, &mut [])
 }
 
+pub(crate) fn compile_closed_statements(
+    parser: &mut crate::parser::Parser,
+    source: &[u8],
+    name: ChunkName<'_>,
+    spare: &mut Spare,
+    locale: u64,
+) -> Result<Program, Error> {
+    let empty = Ast::default();
+    let mut pending: Option<Compiler<'_>> = None;
+    let (end_line, stack) = parser.visit_statement_batches(source, |ast| {
+        let mut running = match pending.take() {
+            Some(compiler) => compiler.with_ast(ast, source),
+            None => {
+                let mut compiler = Compiler::begin(ast, source, spare, Some(locale))?;
+                fallible::reserve(&mut compiler.tasks, 64)?;
+                fallible::reserve(&mut compiler.function.code, source.len() / 8 + 8)?;
+                compiler
+            }
+        };
+        if running.function.zero_sign.is_none()
+            && let Some(negative) = ast.root_zero_sign
+        {
+            running.function.constants.set_zero_sign(negative);
+        }
+        running.function.zero_sign = ast.root_zero_sign;
+        running.tasks.try_push(Task::Block(ast.ids(ast.body)))?;
+        running.run()?;
+        pending = Some(running.with_ast(&empty, source));
+        Ok(())
+    })?;
+    if locale != crate::locale::revision() {
+        return Err(Error::new_static(
+            ErrorKind::Unsupported,
+            0,
+            "locale changed during parsing",
+        ));
+    }
+    let mut c = pending.expect("root compiler");
+    c.line = end_line;
+    c.function.debug_stack = stack;
+    c.emit(Op::Return, 0, 0, 0)?;
+    let recycle_root = c.prototypes.is_empty();
+    c.finish_root::<false>(spare, recycle_root, name, &mut [])
+}
+
 impl<'a> Compiler<'a> {
+    fn begin(
+        ast: &'a Ast,
+        source: &'a [u8],
+        spare: &mut Spare,
+        template_locale: Option<u64>,
+    ) -> Result<Self, Error> {
+        let mut templates = std::mem::take(&mut spare.templates);
+        templates.begin(template_locale);
+        let mut numeric_templates = std::mem::take(&mut spare.numeric_templates);
+        numeric_templates.begin(template_locale);
+        let mut functions = std::mem::take(&mut spare.functions);
+        let mut function = match functions.pop() {
+            Some(function) => function,
+            None => fallible::boxed(Function::default())?,
+        };
+        function.vararg = true;
+        function.zero_sign = ast.root_zero_sign;
+        function.debug_stack = ast.root_stack;
+        let mut names = std::mem::take(&mut spare.names);
+        names.clear();
+        Ok(Self {
+            ast,
+            source,
+            function,
+            parents: std::mem::take(&mut spare.parents),
+            spare: functions,
+            names,
+            prototypes: Vec::new(),
+            templates,
+            numeric_templates,
+            template_locale,
+            tasks: recycle(std::mem::take(&mut spare.tasks)),
+            assignment_targets: std::mem::take(&mut spare.assignment_targets),
+            result: 0,
+            boolean: boolean::Boolean::default(),
+            line: 1,
+        })
+    }
+
+    fn with_ast<'b>(self, ast: &'b Ast, source: &'b [u8]) -> Compiler<'b> {
+        Compiler {
+            ast,
+            source,
+            tasks: recycle(self.tasks),
+            ..self
+        }
+    }
+
     fn finish_root<const REUSE: bool>(
         mut self,
         spare: &mut Spare,
@@ -1205,4 +1266,42 @@ impl<'a> Compiler<'a> {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn closed_statement_batches_preserve_literals_and_captures() {
+    let mut source = br#"
+local count = 0
+local text = "\110ame"
+local function tally(value) return count + value, text end
+local object = {name = 'old'}
+"#
+    .to_vec();
+    source.extend(std::iter::repeat_n(b"count = count + 1\n".as_slice(), 140).flatten());
+    source.extend_from_slice(
+        br#"
+name = 'new'
+object["n\097me"] = name
+local result, key = tally(2)
+assert(object[key] == "new" and 1/count > 0)
+return result, key
+"#,
+    );
+    let name = b"=statement batches";
+    let whole = crate::compile_named(&source, name).unwrap();
+    let mut parser =
+        crate::parser::Parser::try_new_in(&mut crate::parser::Spare::default(), 0).unwrap();
+    let batched = compile_closed_statements(
+        &mut parser,
+        &source,
+        ChunkName::Bytes(name),
+        &mut Spare::default(),
+        crate::locale::revision(),
+    )
+    .unwrap();
+    let dump = |program: &Program| {
+        crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
+    };
+    assert_eq!(dump(&batched), dump(&whole));
 }
