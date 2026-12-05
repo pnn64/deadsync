@@ -184,8 +184,6 @@ impl Parser {
         self.bindings.reset()?;
         self.resources.clear();
         self.tasks.clear();
-        self.tasks.try_push(Task::RootEnd)?;
-        self.tasks.try_push(Task::Block)?;
         self.ast.clear();
         self.scratch.ids.clear();
         self.scratch.names.clear();

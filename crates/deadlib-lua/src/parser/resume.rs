@@ -217,10 +217,9 @@ impl Parser {
     pub(crate) fn try_new_in(spare: &mut Spare, native_depth: usize) -> Result<Self, Error> {
         let mut ast = std::mem::take(&mut spare.ast);
         let mut tasks = std::mem::take(&mut spare.tasks);
+        // Complete-source descent and statement visiting do not need the
+        // resumable grammar stack. Keep an existing buffer if available.
         tasks.clear();
-        fallible::reserve(&mut tasks, 64)?;
-        tasks.push(Task::RootEnd);
-        tasks.push(Task::Block);
         let bindings = match spare.bindings.take() {
             Some(mut bindings) => {
                 bindings.reset()?;
@@ -420,7 +419,6 @@ impl Parser {
         let auxiliary_source = source.min(SOURCE_REUSE_LIMIT);
         fallible::reserve(&mut self.ast.stmts, auxiliary_source / 32 + 4)?;
         fallible::reserve(&mut self.ast.ids, auxiliary_source / 8 + 8)?;
-        fallible::reserve(&mut self.tasks, 64)?;
         Ok(())
     }
     /// Publish a one-element identifier list directly; no list is being moved.
@@ -810,11 +808,17 @@ impl Parser {
         if presize && !recursive {
             self.presized = true;
             self.presize(input.len(), false)?;
+            fallible::reserve(&mut self.tasks, 64)?;
         }
         // A failed complete parse restarts in the resumable grammar, which
         // reports the reference diagnostic.
         if recursive && let Some(ast) = self.try_recursive(input, presize)? {
             return Ok(Some(ast));
+        }
+        if self.tasks.is_empty() {
+            debug_assert!(first && !self.finished);
+            fallible::reserve(&mut self.tasks, if unbudgeted { 64 } else { 2 })?;
+            self.tasks.extend([Task::RootEnd, Task::Block]);
         }
         self.resume_inner(input, closed).map_err(|mut error| {
             if !error.near {
@@ -1854,6 +1858,32 @@ mod tests {
             }
         }
         panic!("input never closed")
+    }
+    #[test]
+    fn reusable_complete_parsers_defer_the_continuation_stack() {
+        let source = b"local a = 1; return a + 2";
+        let mut spare = Spare::default();
+        let mut parser = Parser::try_new_in(&mut spare, 0).unwrap();
+        assert_eq!(parser.tasks.capacity(), 0);
+        assert!(parser.resume(source, true).unwrap().is_some());
+        assert_eq!(parser.tasks.capacity(), 0);
+        parser.recycle(&mut spare);
+
+        let mut parser = Parser::try_new_in(&mut spare, 0).unwrap();
+        let expected = streamed(source, [source.len()]).unwrap();
+        assert!(parser.resume(&source[..7], false).unwrap().is_none());
+        assert!(parser.tasks.capacity() > 0);
+        let ast = parser.resume(source, true).unwrap().unwrap();
+        assert_eq!(format!("{ast:?}"), expected);
+
+        let mut parser = Parser::try_new_in(&mut Spare::default(), 0).unwrap();
+        let bad = b"local a = )";
+        let expected = streamed(bad, [bad.len()]).unwrap_err();
+        let error = parser.resume(bad, true).unwrap_err();
+        assert_eq!(
+            (error.kind(), error.line(), error.message().to_owned()),
+            expected
+        );
     }
     #[test]
     fn grammar_resumes_across_all_split_positions() {
