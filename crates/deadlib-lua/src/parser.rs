@@ -496,10 +496,15 @@ impl Ast {
 
     /// Remove every node, keeping storage for another parse.
     pub(crate) fn clear(&mut self) {
+        self.clear_statement();
+        self.names.clear();
+    }
+
+    /// Recycle a root batch while keeping names used by its function's constant pool.
+    fn clear_statement(&mut self) {
         self.exprs.clear();
         self.stmts.clear();
         self.ids.clear();
-        self.names.clear();
         self.fields.clear();
         self.overflow_fields.clear();
         self.number_records.clear();
@@ -629,6 +634,8 @@ pub(crate) enum ConstantOperand {
     /// when the reference must materialize it in a register.
     Number(f64, Option<u8>),
     String(ExprId),
+    /// A spelling retained in the name arena after its expression was released.
+    RetainedString(usize),
 }
 
 #[cfg(target_pointer_width = "64")]

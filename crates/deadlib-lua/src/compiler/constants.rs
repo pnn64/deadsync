@@ -83,6 +83,17 @@ impl Constants {
         self.values.len()
     }
 
+    /// The parser can first learn the root's zero sign in a later batch.
+    pub(super) fn set_zero_sign(&mut self, negative: bool) {
+        if let Some(constant) = self
+            .values
+            .iter_mut()
+            .find(|constant| matches!(constant, Constant::Number(number) if *number == 0.0))
+        {
+            *constant = Constant::Number(if negative { -0.0 } else { 0.0 });
+        }
+    }
+
     /// Publish the exact-size pools, keeping their work buffers for reuse.
     #[cfg(test)]
     pub fn finish(&mut self) -> Result<PackedConstants, Error> {

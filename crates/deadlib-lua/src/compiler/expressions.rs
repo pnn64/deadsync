@@ -978,6 +978,9 @@ impl<'a> Compiler<'a> {
                 };
                 return self.string_constant(bytes);
             }
+            ConstantOperand::RetainedString(index) => {
+                return self.string_constant(&self.ast.names[index]);
+            }
         };
         self.constant(constant)
     }
