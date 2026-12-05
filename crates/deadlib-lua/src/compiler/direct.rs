@@ -734,7 +734,7 @@ impl Frontend<'_> {
         dst: u8,
         line: u32,
         depth: u8,
-    ) -> ParseResult<Expression> {
+    ) -> ParseResult<Value> {
         let mut value = self.lookup(&name)?;
         self.compiler.line = line;
         while self.take(Kind::Dot)? {
@@ -756,29 +756,30 @@ impl Frontend<'_> {
         if self.take(Kind::Colon)? {
             self.needs_table = true;
             let method = self.name()?;
-            return self
-                .call(&method, value, dst, 1, depth, true)
-                .map(Into::into);
+            return self.call(&method, value, dst, 1, depth, true);
         }
         if matches!(self.token.kind, Kind::LParen | Kind::LBrace) {
-            return self
-                .call(&name, value, dst, 1, depth, false)
-                .map(Into::into);
+            return self.call(&name, value, dst, 1, depth, false);
         }
-        Ok(value.into())
+        Ok(value)
     }
 
-    fn primary(&mut self, dst: u8, depth: u8) -> ParseResult<Expression> {
+    fn primary_into(&mut self, dst: u8, depth: u8, result: &mut Expression) -> ParseResult<()> {
         let line = self.token.line;
         let value = match self.token.kind {
             Kind::Name => {
                 let name = self.name()?;
-                return self.name_expression(name, dst, line, depth);
+                *result = self.name_expression(name, dst, line, depth)?.into();
+                return Ok(());
             }
-            Kind::LBrace => return self.table(dst, depth).map(Into::into),
+            Kind::LBrace => {
+                *result = self.table(dst, depth)?.into();
+                return Ok(());
+            }
             Kind::LParen => {
                 self.advance()?;
-                let mut expression = self.expression(dst, 0, depth + 1)?;
+                self.expression_into(dst, 0, depth + 1, result)?;
+                let expression = &mut *result;
                 self.expect(Kind::RParen)?;
                 if matches!(expression.value, Value::Binary(op, ..) if comparison(op)) {
                     // Parentheses give the inner comparison its own debug
@@ -788,11 +789,12 @@ impl Frontend<'_> {
                 if let Value::Call(reg, _) = expression.value {
                     expression.value = Value::Register(reg);
                 }
-                return Ok(expression);
+                return Ok(());
             }
             Kind::Not => {
                 self.advance()?;
-                let mut expression = self.expression(dst, 7, depth + 1)?;
+                self.expression_into(dst, 7, depth + 1, result)?;
+                let expression = &mut *result;
                 expression.value = match expression.value {
                     Value::Comparison(reg, negate) => Value::Comparison(reg, !negate),
                     Value::Binary(..) => return Err(DirectError::Fallback),
@@ -821,13 +823,17 @@ impl Frontend<'_> {
                     }
                 }
                 std::mem::swap(&mut expression.no, &mut expression.yes);
-                return Ok(expression);
+                return Ok(());
             }
             Kind::Minus if self.short_arithmetic => {
                 self.advance()?;
-                let value = self.expression(dst, 7, depth + 1)?;
+                self.expression_into(dst, 7, depth + 1, result)?;
+                let value = *result;
                 return match value.value {
-                    Value::Number(number) => Ok(Value::Number(-number).into()),
+                    Value::Number(number) => {
+                        *result = Value::Number(-number).into();
+                        Ok(())
+                    }
                     _ => Err(DirectError::Fallback),
                 };
             }
@@ -838,7 +844,8 @@ impl Frontend<'_> {
                 }
                 self.advance()?;
                 self.compiler.line = self.previous_line;
-                return Ok(Value::Number(number).into());
+                *result = Value::Number(number).into();
+                return Ok(());
             }
             Kind::Nil => self.compiler.constant(Constant::Nil)?,
             Kind::True => self.compiler.constant(Constant::Boolean(true))?,
@@ -861,15 +868,28 @@ impl Frontend<'_> {
         };
         self.advance()?;
         self.compiler.line = self.previous_line;
-        Ok(literal.into())
+        *result = literal.into();
+        Ok(())
     }
 
     fn expression(&mut self, dst: u8, limit: u8, depth: u8) -> ParseResult<Expression> {
+        let mut result = Value::Register(dst).into();
+        self.expression_into(dst, limit, depth, &mut result)?;
+        Ok(result)
+    }
+
+    fn expression_into(
+        &mut self,
+        dst: u8,
+        limit: u8,
+        depth: u8,
+        result: &mut Expression,
+    ) -> ParseResult<Option<(u8, u8, Op)>> {
         if depth >= MAX_DEPTH {
             return Err(DirectError::Fallback);
         }
-        let left = self.primary(dst, depth)?;
-        self.expression_tail(left, dst, limit, depth)
+        self.primary_into(dst, depth, result)?;
+        self.expression_tail_into(result, dst, limit, depth)
     }
 
     fn expression_tail(
@@ -879,7 +899,19 @@ impl Frontend<'_> {
         limit: u8,
         depth: u8,
     ) -> ParseResult<Expression> {
-        while let Some((precedence, right_power, op)) = binary(self.token.kind) {
+        self.expression_tail_into(&mut left, dst, limit, depth)?;
+        Ok(left)
+    }
+
+    fn expression_tail_into(
+        &mut self,
+        left: &mut Expression,
+        dst: u8,
+        limit: u8,
+        depth: u8,
+    ) -> ParseResult<Option<(u8, u8, Op)>> {
+        let mut operator = binary(self.token.kind);
+        while let Some((precedence, right_power, op)) = operator {
             if precedence <= limit {
                 break;
             }
@@ -892,61 +924,59 @@ impl Frontend<'_> {
                 if !self.short_arithmetic {
                     return Err(DirectError::Fallback);
                 }
-                let right = self.expression(dst, right_power, depth + 1)?;
+                let mut right = Value::Register(dst).into();
+                operator = self.expression_into(dst, right_power, depth + 1, &mut right)?;
                 if let (Value::Number(x), Value::Number(y)) = (left.value, right.value) {
                     let number = crate::optimizer::fold_arithmetic(kind, x, y)
                         .ok_or_else(|| DirectError::Fallback)?;
-                    left = Value::Number(number).into();
+                    *left = Value::Number(number).into();
                 } else {
-                    // Keeping a register operation pending lets the consumer
-                    // emit straight into its assignment destination.
                     let right = self.arithmetic_operand(right)?;
-                    let lhs = self.arithmetic_operand(left)?;
-                    left = Value::Binary(op, lhs, right, self.previous_line).into();
+                    let lhs = self.arithmetic_operand(*left)?;
+                    *left = Value::Binary(op, lhs, right, self.previous_line).into();
                 }
             } else if matches!(op, Op::JumpFalse | Op::JumpTrue) {
                 if self.short_arithmetic {
                     return Err(DirectError::Fallback);
                 }
                 let taken_when = op == Op::JumpTrue;
-                let pending = self.branch(left, dst, taken_when, self.previous_line)?;
-                let mut right = self.expression(dst, right_power, depth + 1)?;
+                let pending = self.branch(*left, dst, taken_when, self.previous_line)?;
+                operator = self.expression_into(dst, right_power, depth + 1, left)?;
                 self.compiler.list_join(
                     if taken_when {
-                        &mut right.yes
+                        &mut left.yes
                     } else {
-                        &mut right.no
+                        &mut left.no
                     },
                     pending,
                 );
-                if let Value::Call(reg, _) = right.value {
-                    right.value = Value::Register(reg);
+                if let Value::Call(reg, _) = left.value {
+                    left.value = Value::Register(reg);
                 }
-                left = right;
             } else if self.short_arithmetic {
-                let lhs = self.arithmetic_operand(left)?;
-                let right = self.expression(dst, right_power, depth + 1)?;
-                let rhs = self.arithmetic_operand(right)?;
+                let lhs = self.arithmetic_operand(*left)?;
+                operator = self.expression_into(dst, right_power, depth + 1, left)?;
+                let rhs = self.arithmetic_operand(*left)?;
                 self.compiler.line = self.previous_line;
-                left = Value::Binary(op, lhs, rhs, self.previous_line).into();
+                *left = Value::Binary(op, lhs, rhs, self.previous_line).into();
             } else {
-                let lhs = self.operand(left, dst)?;
+                let lhs = self.operand(*left, dst)?;
                 let saved = self.compiler.function.next;
                 let temp = if lhs == u16::from(dst) {
                     self.alloc()?
                 } else {
                     dst
                 };
-                let right = self.expression(temp, right_power, depth + 1)?;
-                let rhs = self.operand(right, temp)?;
+                operator = self.expression_into(temp, right_power, depth + 1, left)?;
+                let rhs = self.operand(*left, temp)?;
                 let c = &mut self.compiler;
                 c.line = self.previous_line;
                 c.emit_direct(op, dst, lhs, u32::from(rhs))?;
                 c.reset(saved);
-                left = Value::Comparison(dst, false).into();
+                *left = Value::Comparison(dst, false).into();
             }
         }
-        Ok(left)
+        Ok(operator)
     }
 
     fn arithmetic_operand(&mut self, expression: Expression) -> ParseResult<u16> {

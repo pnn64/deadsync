@@ -83,7 +83,10 @@ impl Frontend<'_> {
                         )
                     } else {
                         let left = self.name_expression(name, scratch, field_line, depth + 1)?;
-                        (None, self.expression_tail(left, scratch, 0, depth + 1)?)
+                        (
+                            None,
+                            self.expression_tail(left.into(), scratch, 0, depth + 1)?,
+                        )
                     }
                 }
                 _ => (None, self.expression(scratch, 0, depth + 1)?),
