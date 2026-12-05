@@ -1,7 +1,7 @@
 //! Register allocation and Lua 5.1 bytecode emission.
 
 use crate::memory::{
-    CompactMetadata, EncodedLines, LinePool,
+    CompactMetadata, MetadataPool,
     fallible::{self, SliceExt, VecExt},
 };
 use crate::{
@@ -98,10 +98,9 @@ enum LineUse {
 #[repr(C)]
 struct Emission {
     instruction: Instruction,
-    lines: EncodedLines,
-    live: u32,
+    metadata: CompactMetadata,
 }
-const _: () = assert!(size_of::<Emission>() == 16);
+const _: () = assert!(size_of::<Emission>() == 12);
 impl std::ops::Deref for Emission {
     type Target = Instruction;
     fn deref(&self) -> &Instruction {
@@ -116,7 +115,7 @@ impl std::ops::DerefMut for Emission {
 #[derive(Default)]
 struct Function {
     code: Vec<Emission>,
-    line_pairs: LinePool,
+    line_pairs: MetadataPool,
     file_code_estimate: u16,
     /// The direct parser can redirect these exits through a source jump.
     pending_jumps: boolean::List,
@@ -153,9 +152,15 @@ struct Function {
 
 impl Function {
     #[inline]
+    fn set_after_map(&mut self, pc: usize, after: u16) -> Result<(), Error> {
+        self.code[pc].metadata = self
+            .line_pairs
+            .replace_after(self.code[pc].metadata, after)?;
+        Ok(())
+    }
     fn set_code_line(&mut self, pc: usize, line: u32) -> Result<(), Error> {
-        let old = self.code[pc].lines;
-        self.code[pc].lines = self.line_pairs.replace_line(old, line)?;
+        let old = self.code[pc].metadata;
+        self.code[pc].metadata = self.line_pairs.replace_line(old, line)?;
         Ok(())
     }
     /// Restore the default state while keeping every buffer's capacity.
@@ -614,97 +619,89 @@ impl<'a> Compiler<'a> {
         let mut previous: Option<Instruction> = None;
         let first_line = f.defined[0].clamp(1, u32::MAX - 63);
         let mut nearby_lines = 0u64;
-        let mut lower = |code: &[Emission], pc: usize, lines: &mut LinePool| -> Result<_, Error> {
-            let emitted = &code[pc];
-            let original_hook = lines.hook(emitted.lines);
-            let mut instruction = emitted.instruction;
-            // Active lines include comparisons and branches whose individual
-            // hook events are coalesced below.
-            if original_hook != 0 {
-                let offset = original_hook.wrapping_sub(first_line);
-                if offset < 64 {
-                    nearby_lines |= 1 << offset;
-                } else if f.active_lines.last().copied() != Some(original_hook) {
-                    f.active_lines.try_push(original_hook)?;
+        let mut lower =
+            |code: &[Emission], pc: usize, lines: &mut MetadataPool| -> Result<_, Error> {
+                let emitted = &code[pc];
+                let original_hook = lines.hook(emitted.metadata);
+                let mut instruction = emitted.instruction;
+                // Active lines include comparisons and branches whose individual
+                // hook events are coalesced below.
+                if original_hook != 0 {
+                    let offset = original_hook.wrapping_sub(first_line);
+                    if offset < 64 {
+                        nearby_lines |= 1 << offset;
+                    } else if f.active_lines.last().copied() != Some(original_hook) {
+                        f.active_lines.try_push(original_hook)?;
+                    }
                 }
-            }
-            let hook = match instruction.op {
-                Op::JumpFalse | Op::JumpTrue
-                    if previous.is_some_and(|p| {
-                        matches!(
-                            p.op,
-                            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Bool
-                        ) && p.a == instruction.a
-                    }) =>
-                {
-                    0
-                }
-                Op::Bool
-                    if code[pc + 1..]
-                        .iter()
-                        .find(|next| next.op != Op::Close)
-                        .is_some_and(|next| {
-                            matches!(next.op, Op::JumpFalse | Op::JumpTrue)
-                                && next.a == instruction.a
+                let hook = match instruction.op {
+                    Op::JumpFalse | Op::JumpTrue
+                        if previous.is_some_and(|p| {
+                            matches!(
+                                p.op,
+                                Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Bool
+                            ) && p.a == instruction.a
                         }) =>
-                {
-                    0
+                    {
+                        0
+                    }
+                    Op::Bool
+                        if code[pc + 1..]
+                            .iter()
+                            .find(|next| next.op != Op::Close)
+                            .is_some_and(|next| {
+                                matches!(next.op, Op::JumpFalse | Op::JumpTrue)
+                                    && next.a == instruction.a
+                            }) =>
+                    {
+                        0
+                    }
+                    _ => original_hook,
+                };
+                if instruction.op == Op::Load {
+                    instruction.b &= 1;
                 }
-                _ => original_hook,
+                if instruction.op == Op::Jump
+                    && instruction.b == 0
+                    && let Some([compare, branch, update, body @ ..]) =
+                        code.get(instruction.c as usize..pc)
+                    && matches!(compare.op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
+                    && branch.op == Op::JumpFalse
+                    && branch.b == COMPARE_BRANCH
+                    && branch.c as usize == pc + 1
+                    && matches!(update.op, Op::Add | Op::Sub)
+                    && body.len() <= 32
+                    && body.iter().all(|i| {
+                        matches!(i.op, Op::Add | Op::Call | Op::Close | Op::Load | Op::Move)
+                    })
+                    && body
+                        .iter()
+                        .any(|i| i.op == Op::Call && i.b == 2 && i.c == 1)
+                {
+                    instruction.b = NUMERIC_WHILE;
+                }
+                if instruction.op != Op::Close {
+                    previous = Some(instruction);
+                }
+                if instruction.op == Op::Jump && instruction.b == direct::HOOK_JUMP {
+                    instruction.b = 0;
+                }
+                let encoded = if hook == original_hook {
+                    emitted.metadata
+                } else {
+                    debug_assert_eq!(hook, 0);
+                    lines.without_hook(emitted.metadata)?
+                };
+                Ok((instruction, encoded))
             };
-            if instruction.op == Op::Load {
-                instruction.b &= 1;
-            }
-            if instruction.op == Op::Jump
-                && instruction.b == 0
-                && let Some([compare, branch, update, body @ ..]) =
-                    code.get(instruction.c as usize..pc)
-                && matches!(compare.op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
-                && branch.op == Op::JumpFalse
-                && branch.b == COMPARE_BRANCH
-                && branch.c as usize == pc + 1
-                && matches!(update.op, Op::Add | Op::Sub)
-                && body.len() <= 32
-                && body
-                    .iter()
-                    .all(|i| matches!(i.op, Op::Add | Op::Call | Op::Close | Op::Load | Op::Move))
-                && body
-                    .iter()
-                    .any(|i| i.op == Op::Call && i.b == 2 && i.c == 1)
-            {
-                instruction.b = NUMERIC_WHILE;
-            }
-            if instruction.op != Op::Close {
-                previous = Some(instruction);
-            }
-            if instruction.op == Op::Jump && instruction.b == direct::HOOK_JUMP {
-                instruction.b = 0;
-            }
-            let encoded = if hook == original_hook {
-                emitted.lines
-            } else {
-                debug_assert_eq!(hook, 0);
-                lines.without_hook(emitted.lines)?
-            };
-            Ok((
-                instruction,
-                CompactMetadata {
-                    lines: encoded,
-                    gc_live: emitted.live,
-                },
-            ))
-        };
         if REUSE {
             instructions.try_write_reusing(
                 &mut f.code,
                 scratch,
                 &mut f.line_pairs,
                 lower,
-                |emitted, metadata| emitted.lines = metadata.lines,
-                |emitted| CompactMetadata {
-                    lines: emitted.lines,
-                    gc_live: emitted.live,
-                },
+                |emitted, metadata| emitted.metadata = metadata,
+                |emitted| emitted.metadata,
             )?;
         } else {
             instructions.try_write_compact(instruction_count, &mut f.line_pairs, |pc, lines| {
@@ -1091,7 +1088,7 @@ impl<'a> Compiler<'a> {
                     c = value;
                 }
                 let removed = self.function.code.pop().unwrap();
-                let before = removed.live as u16 as usize;
+                let before = self.function.line_pairs.live(removed.metadata) as u16 as usize;
                 let f = &mut self.function;
                 f.live = if f.gc_maps.is_empty() {
                     RegisterMaps::prefix(f.gc_prefix_start, f.gc_prefix_len)[before]
@@ -1099,7 +1096,7 @@ impl<'a> Compiler<'a> {
                     f.gc_maps[before]
                 };
                 f.gc_last = Some(before as u16);
-                assert_eq!(f.line_pairs.hook(removed.lines), 0);
+                assert_eq!(f.line_pairs.hook(removed.metadata), 0);
             }
         }
         let pc = self.function.code.len();
@@ -1169,14 +1166,13 @@ impl<'a> Compiler<'a> {
         if code.len() == code.capacity() {
             self.reserve_emission()?;
         }
-        let lines = self
-            .function
-            .line_pairs
-            .initial(self.line, op != Op::Close)?;
+        let metadata =
+            self.function
+                .line_pairs
+                .initial(self.line, op != Op::Close, before, after)?;
         self.function.code.push(Emission {
             instruction: Instruction { op, a, b, c },
-            lines,
-            live: u32::from(before) | (u32::from(after) << 16),
+            metadata,
         });
         self.function.hook_visible += usize::from(op != Op::Close && self.line != 0);
         if op == Op::Move
@@ -1223,8 +1219,8 @@ impl<'a> Compiler<'a> {
     fn debug_line(&mut self, line: u32) -> Result<(), Error> {
         let f = &mut self.function;
         let emitted = f.code.last_mut().expect("emitted hook line");
-        let (lines, previous) = f.line_pairs.replace_hook(emitted.lines, line)?;
-        emitted.lines = lines;
+        let (lines, previous) = f.line_pairs.replace_hook(emitted.metadata, line)?;
+        emitted.metadata = lines;
         f.hook_visible = f.hook_visible + usize::from(line != 0) - usize::from(previous);
         Ok(())
     }

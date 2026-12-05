@@ -378,15 +378,16 @@ impl<'a> Reader<'a> {
         hooks: &[[u8; 4]],
     ) -> Option<PackedCode> {
         // Charge the complete overflow storage before constructing it.
-        let extra = lines
-            .iter()
-            .zip(hooks)
-            .try_fold(0usize, |bytes, (&line, &hook)| {
-                bytes.checked_add(PackedCode::line_pair_bytes(
+        let extra = lines.iter().zip(hooks).zip(live).try_fold(
+            0usize,
+            |bytes, ((&line, &hook), &map)| {
+                bytes.checked_add(PackedCode::metadata_extra_bytes(
                     u32::from_le_bytes(line),
                     u32::from_le_bytes(hook),
+                    u32::from_le_bytes(map),
                 ))
-            })?;
+            },
+        )?;
         self.charge(extra)?;
         let mut instructions = PackedCode::default();
         instructions

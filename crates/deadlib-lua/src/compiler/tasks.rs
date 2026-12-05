@@ -455,7 +455,7 @@ impl<'a> Compiler<'a> {
                             .function
                             .code
                             .last()
-                            .map(|i| self.function.line_pairs.hook(i.lines))
+                            .map(|i| self.function.line_pairs.hook(i.metadata))
                             .filter(|&l| l != 0)
                     {
                         // A copied concat operand is discharged at the operator;

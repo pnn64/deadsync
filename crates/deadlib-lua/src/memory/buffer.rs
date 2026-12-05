@@ -365,7 +365,6 @@ impl<T> Buffer<T, true> {
         self.raw.pointer = pointer;
         self.raw.capacity = capacity | Raw::<T, true>::EMBEDDED_CAPACITY;
     }
-
 }
 
 impl<T, const EMBEDDED: bool> Deref for Buffer<T, EMBEDDED> {

@@ -73,8 +73,7 @@ fn jump_threading_preserves_cycles_and_boolean_skips() {
     ]
     .map(|(op, b, c)| Emission {
         instruction: Instruction { op, a: 0, b, c },
-        lines: LinePool::default().encode(1, 1).unwrap(),
-        live: 0,
+        metadata: MetadataPool::default().encode(1, 1, 0).unwrap(),
     });
     thread_jumps(&mut code);
     assert_eq!(code.map(|i| i.c), [2, 0, 2, 2, 2, 4, 9, 4, 9, 0]);
@@ -84,7 +83,8 @@ fn jump_threading_preserves_cycles_and_boolean_skips() {
     );
     assert!(
         code.iter()
-            .all(|i| LinePool::default().decode(i.lines) == [1, 1])
+            .all(|i| MetadataPool::default().line(i.metadata) == 1
+                && MetadataPool::default().hook(i.metadata) == 1)
     );
 }
 
@@ -169,7 +169,7 @@ impl Compiler<'_> {
     fn pop_boolean_code(&mut self) -> Instruction {
         let removed = self.function.code.pop().unwrap();
         self.function.hook_visible -=
-            usize::from(self.function.line_pairs.hook(removed.lines) != 0);
+            usize::from(self.function.line_pairs.hook(removed.metadata) != 0);
         removed.instruction
     }
     pub(super) fn boolean_node(&mut self, id: ExprId, work: u8) -> Result<(), Error> {
@@ -374,8 +374,7 @@ impl Compiler<'_> {
                     self.function.code[pc].a = dst;
                     self.live_register(u16::from(dst));
                     let after = self.live_map()?;
-                    self.function.code[pc].live =
-                        (self.function.code[pc].live & 0xffff) | (u32::from(after) << 16);
+                    self.function.set_after_map(pc, after)?;
                 }
                 _ => unreachable!("negated boolean result"),
             }
