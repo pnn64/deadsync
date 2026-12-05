@@ -470,8 +470,8 @@ const _: () = assert!(size_of::<FunctionMetadata>() == 16);
 
 #[derive(Debug, Default)]
 pub(crate) struct Ast {
-    pub exprs: Vec<(Expr, SourceSpan)>,
-    pub stmts: Vec<(Stmt, u32)>,
+    pub exprs: crate::memory::AstBuffer<(Expr, SourceSpan)>,
+    pub stmts: crate::memory::AstBuffer<(Stmt, u32)>,
     /// Statement and expression identifier lists.
     pub ids: Vec<usize>,
     pub names: Vec<Lexeme>,

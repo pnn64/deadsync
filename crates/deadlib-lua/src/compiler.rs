@@ -303,7 +303,7 @@ fn compile_with_templates(
         && count > SOURCE_REUSE_LIMIT / size_of::<Emission>()
         && c.function.code.capacity() - count <= count / 8
         && !crate::memory::compilation::active()
-        && crate::memory::PackedCode::fits_scratch(count, &ast.exprs)
+        && crate::memory::PackedCode::fits_ast_scratch(count, &ast.exprs)
     {
         let empty_ast = Ast::default();
         let c = Compiler {
@@ -312,7 +312,7 @@ fn compile_with_templates(
             source,
             ..c
         };
-        let scratch = crate::memory::PackedCode::scratch_words(count, &mut ast.exprs);
+        let scratch = crate::memory::PackedCode::ast_scratch_words(count, &mut ast.exprs);
         let result = c.finish_root::<true>(spare, recycle_root, name, scratch);
         ast.clear();
         return result;
@@ -320,7 +320,25 @@ fn compile_with_templates(
     c.finish_root::<false>(spare, recycle_root, name, &mut [])
 }
 
+#[allow(unsafe_code)]
 pub(crate) fn compile_closed_statements(
+    parser: &mut crate::parser::Parser,
+    source: &[u8],
+    name: ChunkName<'_>,
+    spare: &mut Spare,
+    locale: u64,
+) -> Result<Program, Error> {
+    // SAFETY: the inner compiler borrows each published statement batch and
+    // may use the cleared expression arena as code scratch. Neither the AST
+    // nor its attached storage leaves the parser during this synchronous call.
+    unsafe {
+        parser.with_closed_scratch(source.len(), |parser| {
+            compile_closed_statements_inner(parser, source, name, spare, locale)
+        })
+    }
+}
+
+fn compile_closed_statements_inner(
     parser: &mut crate::parser::Parser,
     source: &[u8],
     name: ChunkName<'_>,

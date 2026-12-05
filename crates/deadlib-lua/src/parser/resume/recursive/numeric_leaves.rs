@@ -271,7 +271,7 @@ impl Parser {
         let remap = |id: ExprId| new_first + id - leaf.first_expr;
         let mut numbers = numbers.into_iter();
         let count = leaf.parsed.id - leaf.first_expr;
-        fallible::reserve(&mut self.ast.exprs, count)?;
+        self.ast.exprs.try_reserve(count)?;
         self.resources.skip_child_values(count)?;
         for id in leaf.first_expr..leaf.parsed.id {
             let (expr, span) = &self.ast.exprs[id];

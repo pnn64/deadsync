@@ -1,0 +1,264 @@
+//! Fallible syntax arenas with optional scoped caller-owned storage.
+use super::fallible;
+use crate::Error;
+use std::{
+    fmt,
+    mem::ManuallyDrop,
+    ops::{Deref, DerefMut},
+    ptr::{self, NonNull},
+    slice,
+};
+
+/// Nonempty owned storage has the same layout and allocator as Vec. The high
+/// capacity bit is spare for non-ZST vectors and marks a borrowed workspace.
+/// This keeps the ordinary parser's arena header at three machine words.
+pub(crate) struct AstBuffer<T> {
+    pointer: NonNull<T>,
+    len: usize,
+    capacity: usize,
+}
+const _: () = assert!(size_of::<AstBuffer<u32>>() == size_of::<Vec<u32>>());
+
+// SAFETY: initialized items and owned backing storage have a single owner;
+// a scoped attachment cannot outlive or leave its exclusive caller storage.
+unsafe impl<T: Send> Send for AstBuffer<T> {}
+unsafe impl<T: Sync> Sync for AstBuffer<T> {}
+
+impl<T> Default for AstBuffer<T> {
+    fn default() -> Self {
+        assert_ne!(size_of::<T>(), 0);
+        Self {
+            pointer: NonNull::dangling(),
+            len: 0,
+            capacity: 0,
+        }
+    }
+}
+impl<T: fmt::Debug> fmt::Debug for AstBuffer<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.deref().fmt(f)
+    }
+}
+
+impl<T> AstBuffer<T> {
+    const BORROWED: usize = 1 << (usize::BITS - 1);
+    #[inline]
+    fn borrowed(&self) -> bool {
+        self.capacity & Self::BORROWED != 0
+    }
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity & !Self::BORROWED
+    }
+    pub(crate) fn allocated_capacity(&self) -> usize {
+        if self.borrowed() { 0 } else { self.capacity }
+    }
+    pub(crate) fn allocation_ptr(&mut self) -> *mut T {
+        self.pointer.as_ptr()
+    }
+
+    fn from_vec(values: Vec<T>) -> Self {
+        debug_assert_ne!(size_of::<T>(), 0);
+        debug_assert!(values.capacity() < Self::BORROWED);
+        let mut values = ManuallyDrop::new(values);
+        Self {
+            pointer: NonNull::new(values.as_mut_ptr()).unwrap(),
+            len: values.len(),
+            capacity: values.capacity(),
+        }
+    }
+    fn into_vec(self) -> Vec<T> {
+        assert!(!self.borrowed());
+        let this = ManuallyDrop::new(self);
+        // SAFETY: owned storage originated from Vec with these exact parts.
+        unsafe { Vec::from_raw_parts(this.pointer.as_ptr(), this.len, this.capacity) }
+    }
+    #[inline]
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), Error> {
+        if additional <= self.capacity() - self.len {
+            return Ok(());
+        }
+        self.grow(additional)
+    }
+    #[cold]
+    fn grow(&mut self, additional: usize) -> Result<(), Error> {
+        if !self.borrowed() {
+            // Preserve the same allocation and bounded compilation charges as
+            // an ordinary Vec, even if allocation fails.
+            let mut values = std::mem::take(self).into_vec();
+            let result = fallible::reserve(&mut values, additional);
+            *self = Self::from_vec(values);
+            return result;
+        }
+        let needed = self.len.checked_add(additional).ok_or_else(Error::memory)?;
+        let capacity = needed.max(self.capacity().saturating_mul(2));
+        let mut values = Vec::new();
+        fallible::reserve_exact(&mut values, capacity)?;
+        // SAFETY: reservation covers the initialized source; the allocation is
+        // disjoint from the borrowed workspace. Transfer every live value.
+        unsafe {
+            ptr::copy_nonoverlapping(self.pointer.as_ptr(), values.as_mut_ptr(), self.len);
+            values.set_len(self.len);
+        }
+        self.len = 0;
+        *self = Self::from_vec(values);
+        Ok(())
+    }
+    #[inline]
+    pub(crate) fn try_push(&mut self, element: T) -> Result<(), Error> {
+        self.try_reserve(1)?;
+        self.push(element);
+        Ok(())
+    }
+    #[inline]
+    pub(crate) fn push(&mut self, element: T) {
+        assert!(self.len < self.capacity());
+        // SAFETY: the reserved tail slot is uninitialized and exclusive.
+        unsafe { self.pointer.as_ptr().add(self.len).write(element) };
+        self.len += 1;
+    }
+    pub(crate) fn clear(&mut self) {
+        self.truncate(0);
+    }
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if len >= self.len {
+            return;
+        }
+        let removed = self.len - len;
+        self.len = len;
+        // SAFETY: remove the initialized tail before dropping it, so unwind
+        // or destruction never drops it a second time.
+        unsafe {
+            ptr::drop_in_place(slice::from_raw_parts_mut(
+                self.pointer.as_ptr().add(len),
+                removed,
+            ))
+        };
+    }
+
+    /// The exclusive, uninitialized workspace must outlive the attachment,
+    /// including any unwinding cleanup. Only synchronous compilation uses it.
+    pub(crate) unsafe fn attach(&mut self, pointer: NonNull<T>, capacity: usize) {
+        assert_eq!(self.capacity, 0);
+        assert!(capacity < Self::BORROWED);
+        self.pointer = pointer;
+        self.capacity = capacity | Self::BORROWED;
+    }
+    pub(crate) fn detach(&mut self) {
+        if self.borrowed() {
+            self.clear();
+            self.pointer = NonNull::dangling();
+            self.capacity = 0;
+        }
+    }
+}
+impl<T> Drop for AstBuffer<T> {
+    fn drop(&mut self) {
+        if self.borrowed() {
+            self.clear();
+        } else {
+            // SAFETY: return the sole owned allocation to its original Vec
+            // representation exactly once, including its initialized items.
+            unsafe {
+                drop(Vec::from_raw_parts(
+                    self.pointer.as_ptr(),
+                    self.len,
+                    self.capacity,
+                ))
+            };
+        }
+    }
+}
+impl<T> Deref for AstBuffer<T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        // SAFETY: only len initialized elements are exposed.
+        unsafe { slice::from_raw_parts(self.pointer.as_ptr(), self.len) }
+    }
+}
+impl<T> DerefMut for AstBuffer<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        // SAFETY: the exclusive borrow covers every initialized item.
+        unsafe { slice::from_raw_parts_mut(self.pointer.as_ptr(), self.len) }
+    }
+}
+impl<'a, T> IntoIterator for &'a AstBuffer<T> {
+    type Item = &'a T;
+    type IntoIter = slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl<'a, T> IntoIterator for &'a mut AstBuffer<T> {
+    type Item = &'a mut T;
+    type IntoIter = slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocation_probe::probe;
+    use std::mem::MaybeUninit;
+
+    #[test]
+    fn scoped_storage_can_spill_without_losing_live_values() {
+        let mut storage = [const { MaybeUninit::<u32>::uninit() }; 2];
+        let mut arena = AstBuffer::default();
+        // SAFETY: this test retains the exclusive array until after detach.
+        unsafe {
+            arena.attach(
+                NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                storage.len(),
+            )
+        };
+        let (result, stats) = probe(1, || -> Result<(), Error> {
+            arena.try_push(11)?;
+            arena.try_push(22)?;
+            Ok(())
+        });
+        result.unwrap();
+        assert_eq!(stats.attempts, 0);
+        assert_eq!(arena.allocated_capacity(), 0);
+        let (result, stats) = probe(1, || arena.try_push(33));
+        assert!(result.is_err());
+        assert_eq!(stats.attempts, 1);
+        assert_eq!(&*arena, &[11, 22]);
+        arena.try_push(33).unwrap();
+        assert!(arena.allocated_capacity() >= 3);
+        arena.detach();
+        assert_eq!(&*arena, &[11, 22, 33]);
+    }
+
+    #[test]
+    fn detaching_drops_initialized_syntax_and_releases_the_borrow() {
+        use std::cell::Cell;
+        struct Item<'a>(&'a Cell<u32>);
+        impl Drop for Item<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let dropped = Cell::new(0);
+        let mut storage = [const { MaybeUninit::<Item<'_>>::uninit() }; 2];
+        let mut arena = AstBuffer::default();
+        // SAFETY: both initialized items are dropped by detach before the
+        // exclusive stack workspace goes out of scope.
+        unsafe {
+            arena.attach(
+                NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                storage.len(),
+            )
+        };
+        arena.try_push(Item(&dropped)).unwrap();
+        arena.try_push(Item(&dropped)).unwrap();
+        arena.detach();
+        assert_eq!(dropped.get(), 2);
+        assert_eq!(arena.capacity(), 0);
+        assert!(arena.is_empty());
+    }
+}
