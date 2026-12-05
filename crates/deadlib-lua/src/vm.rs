@@ -2960,6 +2960,23 @@ impl Vm {
                         }
                     }
                     Op::ConcatRange => {
+                        // A concatenated argument used only by loadstring()()
+                        // need not be interned when it is a closed literal.
+                        if i.a != 0
+                            && usize::from(i.a) == usize::from(i.b)
+                            && self.registers[a - 1] == Value::Native(LOAD_STRING)
+                            && self.try_concat_source_literal(
+                                a,
+                                base + c,
+                                i.a,
+                                prototype,
+                                &mut pc,
+                                error_line,
+                            )
+                        {
+                            numeric_checkpoint_ready = self.open_upvalues.is_empty();
+                            continue;
+                        }
                         self.concat_range(a, b, base + c)?;
                         if self.frames.len() == frame_index + 1 {
                             self.maybe_gc()?;

@@ -55,20 +55,20 @@ impl Vm {
         {
             return Ok(SourceLoad::Fallback);
         }
-        // This immediate builtin contributes no C boundary of its own.
-        let depth = usize::from(self.native_calls_for(self.thread, self.frames.len()));
         if prototype.code().get(*pc).is_some_and(|next| {
             next.op == Op::Call
                 && next.a == instruction.a
                 && next.b == 0
                 && matches!(next.c, 1 | OPEN)
-        }) && self.try_return_source_literal(call, source, depth)
+        }) && self.try_return_source_literal(call, source)
         {
             *error_line = prototype.instruction_line(*pc);
             *pc += 1;
             self.frames.last_mut().expect("Lua caller").pc = *pc as u32;
             return Ok(SourceLoad::Ready);
         }
+        // This immediate builtin contributes no C boundary of its own.
+        let depth = usize::from(self.native_calls_for(self.thread, self.frames.len()));
         let (value, failure) = match self.try_inline_scalar_source(
             call,
             instruction,
@@ -193,7 +193,129 @@ impl Vm {
         ScalarSource::Executed
     }
 
-    fn try_return_source_literal(&mut self, call: usize, source: StringId, depth: usize) -> bool {
+    /// Fuse an allocation-free literal load when the source is a short string
+    /// concatenation in a dead temporary. No observer can see either call or
+    /// the materialized source between these adjacent instructions.
+    #[inline(never)]
+    pub(super) fn try_concat_source_literal(
+        &mut self,
+        first: usize,
+        last: usize,
+        register: u8,
+        prototype: &Prototype,
+        pc: &mut usize,
+        error_line: &mut u32,
+    ) -> bool {
+        use crate::{
+            bytecode::Constant,
+            compiler::{Literal, scan_literal_return},
+            lexer::Lexeme,
+        };
+        if !matches!(prototype.code().get(*pc..*pc + 2), Some([load, invoke])
+            if load.op == Op::Call && load.a == register - 1 && load.b == 1 && load.c == 1
+            && invoke.op == Op::Call && invoke.a == load.a && invoke.b == 0 && matches!(invoke.c, 1 | OPEN))
+            || !(1..=23).contains(&last.saturating_sub(first))
+            || prototype.debug.native.is_some()
+            || self.open_upvalues.iter().any(|&id| {
+                matches!(self.upvalues[id as usize], Cell::Open(thread, slot)
+                    if thread == self.thread && (first - 1..=last).contains(&slot))
+            })
+            || self.frames.len() == self.frames.capacity()
+            || self.frames.len() + 1 >= usize::from(self.call_slots)
+            || self.registers.capacity() - self.registers.len() < 3
+            || !self.registers.memory().uses_global_allocator()
+            || !self.loads.is_empty()
+            || !self.sort_fast_context()
+            || !self.can_skip_gc_checkpoint()
+        {
+            return false;
+        }
+        let map = &prototype.gc_maps[(prototype.metadata()[*pc + 1].gc_live >> 16) as usize];
+        let reg = usize::from(register);
+        if map[reg / 64] & (1 << (reg % 64)) != 0 {
+            return false;
+        }
+        let mut bytes = [0u8; 128];
+        let mut size = 0;
+        for &value in &self.registers[first..=last] {
+            let Value::String(id) = value else {
+                return false;
+            };
+            let part = &self.strings.bytes[slot_index(id.0)];
+            if part.len() >= bytes.len() - size {
+                return false;
+            }
+            let end = size + part.len();
+            bytes[size..end].copy_from_slice(part);
+            size = end;
+        }
+        let bytes = &bytes[..size];
+        if !bytes.trim_ascii_start().starts_with(b"return") {
+            return false;
+        }
+        let Ok(Some((literal, _, _))) = scan_literal_return(bytes) else {
+            return false;
+        };
+        let value = match literal {
+            Literal::Scalar(Constant::Nil) => Value::Nil,
+            Literal::Scalar(Constant::Boolean(value)) => Value::Boolean(value),
+            Literal::Scalar(Constant::Number(value)) => Value::Number(value),
+            Literal::String(text) => {
+                // A source-borrowed literal can already be a complete input
+                // segment. Reuse its identity without hashing again.
+                let mut existing = None;
+                if let Lexeme::Source { start, end, .. } = &text {
+                    let mut offset = 0;
+                    for &value in &self.registers[first..=last] {
+                        let Value::String(id) = value else {
+                            unreachable!()
+                        };
+                        let next = offset + self.strings.bytes[slot_index(id.0)].len();
+                        if offset == *start as usize && next == *end as usize {
+                            existing = Some(id);
+                            break;
+                        }
+                        offset = next;
+                    }
+                }
+                let Some(id) = existing.or_else(|| self.strings.find(text.bytes(bytes))) else {
+                    return false;
+                };
+                Value::String(id)
+            }
+            _ => return false,
+        };
+        if !self.literal_source_depth_is_shallow() || self.gc_may_call_out() {
+            return false;
+        }
+        if let Value::String(id) = value {
+            self.strings.bytes.preserve_new_reference(id.0);
+        }
+        self.registers[first - 1] = value;
+        self.registers[first] = Value::Nil;
+        self.top = first;
+        self.gc.pending = false;
+        *error_line = prototype.instruction_line(*pc + 1);
+        *pc += 2;
+        self.frames.last_mut().expect("Lua caller").pc = *pc as u32;
+        true
+    }
+
+    // A literal needs only a conservative bound, not the precise parser
+    // nesting level. Each frame contributes at most one C boundary and one
+    // iterator boundary; without an active loader the parser nesting is zero.
+    #[inline]
+    fn literal_source_depth_is_shallow(&self) -> bool {
+        debug_assert!(self.loads.is_empty());
+        let thread = &self.threads[slot_index(self.thread.0)];
+        let bound = usize::from(thread.depth)
+            .saturating_add(usize::from(thread.native_bias))
+            .saturating_add(self.frames.len().saturating_mul(2))
+            .saturating_add(1);
+        bound <= 96 || self.native_calls_for(self.thread, self.frames.len()) <= 96
+    }
+
+    fn try_return_source_literal(&mut self, call: usize, source: StringId) -> bool {
         use crate::{
             bytecode::Constant,
             compiler::{Literal, scan_literal_return},
@@ -201,7 +323,7 @@ impl Vm {
 
         let bytes = &self.strings.bytes[slot_index(source.0)];
         if bytes.len() >= 128
-            || depth > 96
+            || !self.literal_source_depth_is_shallow()
             || self.registers.capacity() - self.registers.len() < 3
             || !bytes
                 .iter()
@@ -705,4 +827,36 @@ impl Vm {
         self.registers[call] = Value::Number(Self::math_binary(id, left, right));
         Some(1)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn joined_literal_return_does_not_materialize_a_dead_source() {
+    let mut vm = Vm::new();
+    vm.reserve_registers(128).unwrap();
+    vm.reserve_frames(8).unwrap();
+    vm.gc_control(GcOperation::Stop).unwrap();
+    let program = crate::compile(
+        br#"
+        local prefix='return [=[\n'
+        local body='joined-literal-body-42'
+        local suffix=']=]'
+        local function keep() return body end
+        local result=loadstring(prefix..body..suffix)()
+        assert(result==keep())
+        return 42
+    "#,
+    )
+    .unwrap();
+    let source = b"return [=[\njoined-literal-body-42]=]";
+    assert!(vm.strings.find(source).is_none());
+    assert_eq!(vm.execute(&program).unwrap(), &[Value::Number(42.)]);
+    assert!(
+        vm.strings.find(source).is_none(),
+        "the joined source should never be interned"
+    );
+    // An instruction budget forces ordinary dispatch and materializes it.
+    vm.set_instruction_limit(Some(u64::MAX));
+    assert_eq!(vm.execute(&program).unwrap(), &[Value::Number(42.)]);
+    assert!(vm.strings.find(source).is_some());
 }
