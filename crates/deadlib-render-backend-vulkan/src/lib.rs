@@ -23,6 +23,8 @@ use deadlib_window::{
     window::Window,
 };
 
+mod native_surface;
+
 // --- Constants ---
 const MAX_FRAMES_IN_FLIGHT: usize = 3;
 const DESCRIPTOR_POOL_SET_CAPACITY: u32 = 1024;
@@ -418,6 +420,8 @@ pub struct State {
     debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
     debug_loader: Option<ash::ext::debug_utils::Instance>,
     surface: vk::SurfaceKHR,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    _metal_layer: Option<objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>>,
     surface_loader: surface::Instance,
     pdevice: vk::PhysicalDevice,
     device: Option<Arc<Device>>,
@@ -523,7 +527,8 @@ pub fn init_with_instance_names(
         create_instance(&entry, window, gfx_debug_enabled, names)?;
     let (debug_loader, debug_messenger) =
         setup_debug_messenger(&entry, &instance, debug_utils_enabled)?;
-    let surface = create_surface(&entry, &instance, window)?;
+    let created_surface = create_surface(&entry, &instance, window)?;
+    let surface = created_surface.handle;
     let surface_loader = surface::Instance::new(&entry, &instance);
     let pdevice = select_physical_device(&instance, &surface_loader, surface)?;
     log_selected_device(&instance, pdevice);
@@ -609,6 +614,8 @@ pub fn init_with_instance_names(
         debug_messenger,
         debug_loader,
         surface,
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        _metal_layer: created_surface.layer,
         surface_loader,
         pdevice,
         device: device.clone(),
@@ -3956,15 +3963,13 @@ fn create_instance(
 ) -> Result<(Instance, bool), Box<dyn Error>> {
     let app_info = application_info(names);
     let mut extension_names =
-        ash_window::enumerate_required_extensions(window.display_handle()?.as_raw())?.to_vec();
+        native_surface::InstanceExtensions::new(window.display_handle()?.as_raw())?;
     let mut debug_utils_enabled = false;
-    let mut layers_names_raw: Vec<*const ffi::c_char> = vec![];
+    let validation_layer = [VALIDATION_LAYER_NAME.as_ptr()];
+    let mut validation_enabled = false;
     if gfx_debug_enabled {
         if supports_instance_extension(entry, ash::ext::debug_utils::NAME)? {
-            let debug_ptr = ash::ext::debug_utils::NAME.as_ptr();
-            if !extension_names.contains(&debug_ptr) {
-                extension_names.push(debug_ptr);
-            }
+            extension_names.push(ash::ext::debug_utils::NAME);
             debug_utils_enabled = true;
         } else {
             warn!(
@@ -3973,7 +3978,7 @@ fn create_instance(
         }
 
         if supports_instance_layer(entry, VALIDATION_LAYER_NAME)? {
-            layers_names_raw.push(VALIDATION_LAYER_NAME.as_ptr());
+            validation_enabled = true;
         } else {
             warn!(
                 "Vulkan debug requested but '{}' is unavailable; validation layers disabled.",
@@ -3984,23 +3989,23 @@ fn create_instance(
 
     let mut create_flags = vk::InstanceCreateFlags::empty();
     if cfg!(target_os = "macos") {
-        extension_names.push(ash::khr::portability_enumeration::NAME.as_ptr());
+        extension_names.push(ash::khr::portability_enumeration::NAME);
         create_flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
     }
 
     let create_info = vk::InstanceCreateInfo::default()
         .application_info(&app_info)
-        .enabled_extension_names(&extension_names)
-        .enabled_layer_names(&layers_names_raw)
+        .enabled_extension_names(extension_names.as_slice())
+        .enabled_layer_names(&validation_layer[..usize::from(validation_enabled)])
         .flags(create_flags);
 
-    // SAFETY: All extension/layer name pointers come from static `CStr`s or winit-provided
-    // extension arrays and stay valid for the duration of the call.
+    // SAFETY: All extension/layer name pointers refer to static C strings;
+    // the stack arrays remain live for the duration of the call.
     let instance = unsafe { entry.create_instance(&create_info, None)? };
     if gfx_debug_enabled {
         debug!(
             "Vulkan debug config: validation_layers={}, debug_messenger={}.",
-            !layers_names_raw.is_empty(),
+            validation_enabled,
             debug_utils_enabled
         );
     }
@@ -4044,16 +4049,16 @@ fn create_surface(
     entry: &Entry,
     instance: &Instance,
     window: &Window,
-) -> Result<vk::SurfaceKHR, Box<dyn Error>> {
-    // SAFETY: The raw display/window handles come directly from `window` and remain valid for the
-    // duration of the call; the returned surface is owned by `instance`.
+) -> Result<native_surface::CreatedSurface, Box<dyn Error>> {
+    // SAFETY: The host keeps the window/display alive until renderer cleanup,
+    // which destroys the surface before its instance. The instance was
+    // created with this display's required extensions.
     unsafe {
-        Ok(ash_window::create_surface(
+        Ok(native_surface::create_surface(
             entry,
             instance,
             window.display_handle()?.as_raw(),
             window.window_handle()?.as_raw(),
-            None,
         )?)
     }
 }

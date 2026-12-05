@@ -5102,6 +5102,20 @@ fn software_presentation_is_owned_by_the_native_backend() {
 }
 
 #[test]
+fn vulkan_window_surfaces_are_owned_by_the_native_backend() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend = root.join("crates/deadlib-render-backend-vulkan");
+    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let renderer = read_source(backend.join("src/lib.rs")).unwrap();
+    assert!(!manifest.contains("ash-window ="));
+    assert!(!lock.contains("name = \"ash-window\""));
+    assert!(!renderer.contains("ash_window::"));
+    assert!(renderer.contains("native_surface::InstanceExtensions::new"));
+    assert!(renderer.contains("native_surface::create_surface"));
+}
+
+#[test]
 fn lighting_consumes_prepared_inputs_without_gameplay_or_chart_catalog_dependencies() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, forbidden_crate, forbidden_import) in [
