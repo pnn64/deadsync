@@ -383,6 +383,20 @@ impl Parser {
         }
         bytes
     }
+    #[cold]
+    #[inline(never)]
+    fn presize_reader_suffix(&mut self, len: usize) -> Result<(), Error> {
+        // The retained syntax and tasks cover the consumed reader chunks.
+        // Only the unread suffix can introduce more of either arena.
+        let remaining = len.saturating_sub(self.scanner.position());
+        if remaining != 0 {
+            self.presize(remaining, false)?;
+        }
+        if remaining >= 512 {
+            fallible::reserve_exact(&mut self.tasks, 64)?;
+        }
+        Ok(())
+    }
     /// Reserve node storage before parsing a complete source.
     fn presize(&mut self, source: usize, recycle_values: bool) -> Result<(), Error> {
         // Wide literal fields leave fewer expressions in the arena.
@@ -813,8 +827,12 @@ impl Parser {
         let presize = closed && !self.presized && unbudgeted;
         if presize && !recursive {
             self.presized = true;
-            self.presize(input.len(), false)?;
-            fallible::reserve(&mut self.tasks, 64)?;
+            if first {
+                self.presize(input.len(), false)?;
+                fallible::reserve(&mut self.tasks, 64)?;
+            } else {
+                self.presize_reader_suffix(input.len())?;
+            }
         }
         // A failed complete parse restarts in the resumable grammar, which
         // reports the reference diagnostic.
@@ -1978,6 +1996,24 @@ return outer(2)
         assert_eq!(streamed(source, 0..=source.len()), expected);
     }
 
+    #[test]
+    fn reader_eof_keeps_existing_continuation_and_syntax_capacity() {
+        let source = b"local function bump(x) return x + 1 end; return bump(41)  ";
+        let mut parser = Parser::try_new().unwrap();
+        for end in 1..=source.len() {
+            assert!(parser.resume(&source[..end], false).unwrap().is_none());
+        }
+        let tasks = parser.tasks.capacity();
+        let expressions = parser.ast.exprs.capacity();
+        let statements = parser.ast.stmts.capacity();
+        let ast = parser.resume(source, true).unwrap().unwrap();
+        assert_eq!(parser.tasks.capacity(), tasks);
+        assert_eq!(ast.exprs.capacity(), expressions);
+        assert_eq!(ast.stmts.capacity(), statements);
+        let program = crate::compiler::compile(ast, source, b"=reader EOF").unwrap();
+        let mut vm = crate::Vm::new();
+        assert_eq!(vm.execute(&program).unwrap(), &[crate::Value::Number(42.)]);
+    }
     #[test]
     fn syntax_errors_stop_before_requesting_unused_input() {
         let mut vm = crate::Vm::new();
