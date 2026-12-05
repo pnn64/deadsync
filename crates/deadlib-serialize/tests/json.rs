@@ -114,3 +114,57 @@ fn direct_typed_writer_preserves_field_order_and_pretty_nesting() {
         "{\n  \"values\": [\n    1,\n    1000,\n    65535\n  ],\n  \"flags\": [\n    true,\n    false\n  ]\n}"
     );
 }
+
+#[test]
+fn typed_fixed_arrays_drop_initialized_values_on_failure() {
+    use json::{Decode, DecodeResult, Reader};
+    use std::cell::Cell;
+
+    thread_local! {
+        static DROPS: Cell<usize> = const { Cell::new(0) };
+    }
+    struct Probe;
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            DROPS.with(|count| count.set(count.get() + 1));
+        }
+    }
+    impl Decode for Probe {
+        fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+            reader.read::<bool>()?;
+            Ok(Self)
+        }
+    }
+    for (input, expected) in [
+        ("[true,false,null]", 2),
+        ("[true]", 1),
+        ("[true,false,true,false]", 3),
+    ] {
+        DROPS.with(|count| count.set(0));
+        assert!(json::decode_str::<[Probe; 3]>(input).is_err());
+        assert_eq!(DROPS.with(Cell::get), expected);
+    }
+    DROPS.with(|count| count.set(0));
+    let array = json::decode_str::<[Probe; 3]>("[true,false,true]").unwrap();
+    assert_eq!(DROPS.with(Cell::get), 0);
+    drop(array);
+    assert_eq!(DROPS.with(Cell::get), 3);
+}
+
+#[test]
+fn invalid_utf8_in_escaped_string_preserves_error_precedence() {
+    let bytes = b"\"\xff\\n\"";
+    let expected = "invalid unicode code point at line 1 column 3";
+    assert_eq!(
+        json::decode_slice::<String>(bytes).unwrap_err().to_string(),
+        expected
+    );
+    assert_eq!(json::from_slice(bytes).unwrap_err().to_string(), expected);
+    let invalid_escape = b"\"\xff\\q\"";
+    assert_eq!(
+        json::decode_slice::<String>(invalid_escape)
+            .unwrap_err()
+            .to_string(),
+        "invalid escape at line 1 column 4"
+    );
+}

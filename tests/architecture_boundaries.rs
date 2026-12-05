@@ -5117,11 +5117,36 @@ fn json_codec_and_reference_tests_have_separate_dependency_graphs() {
     assert!(lua.contains("deadlib_serialize::json"));
     let reference = root.join("tools/json-reference");
     assert!(reference.join("tests/parity.rs").is_file());
+    assert!(reference.join("tests/typed.rs").is_file());
+    assert!(reference.join("tests/device_schemas.rs").is_file());
     let manifest = read_source(reference.join("Cargo.toml")).unwrap();
     assert!(manifest.contains("[workspace]"));
     assert!(manifest.contains("serde_json ="));
     let workspace = read_source(root.join("Cargo.toml")).unwrap();
     assert!(workspace.contains("exclude = [\"tools/vulkan-shaders\", \"tools/json-reference\"]"));
+}
+
+#[test]
+fn migrated_device_configs_use_native_serialization() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for (name, config) in [
+        ("deadsync-reflex", "src/config.rs"),
+        ("deadsync-input-fsr", "src/teejusb/config.rs"),
+    ] {
+        let owner = root.join("crates").join(name);
+        let manifest = read_source(owner.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("deadlib-serialize"));
+        assert!(!manifest.lines().any(|line| line.split_once('=').is_some_and(
+            |(key, _)| matches!(key.trim(), "serde" | "serde_json")
+        )));
+        let source = read_source(owner.join(config)).unwrap();
+        assert!(source.contains("json::decode_slice"));
+        assert!(source.contains("json::to_vec_pretty"));
+        for file in rust_files(&owner.join("src")) {
+            let source = read_source(file).unwrap();
+            assert!(!source.contains("serde::") && !source.contains("serde_json::"));
+        }
+    }
 }
 
 #[test]

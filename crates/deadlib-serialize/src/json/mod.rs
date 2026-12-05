@@ -6,6 +6,7 @@
 //! exactly one document and limits nesting to 127 containers.
 
 mod de;
+mod decode;
 mod encode;
 mod float;
 mod scan;
@@ -13,6 +14,9 @@ mod ser;
 mod value;
 
 pub use de::{Error, from_slice, from_str};
+pub use decode::{
+    ArrayReader, Decode, DecodeError, DecodeResult, ObjectReader, Reader, decode_slice, decode_str,
+};
 pub use encode::{ArrayWriter, Encode, FieldName, ObjectWriter, Writer};
 pub use ser::{
     append, append_string, to_string, to_string_pretty, to_vec, to_vec_pretty, to_writer,

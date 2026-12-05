@@ -9,6 +9,8 @@ Run from the repository root:
 
 ```powershell
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test parity -- --test-threads=1 --nocapture
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test typed
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features device-schemas --test device_schemas
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -21,6 +23,16 @@ suite covers additional Serde-specific visitors, derives, streaming, and other
 features which the native value codec does not claim to implement. The pinned
 upstream crate and its original tests remain the comparison reference; run or
 adapt those tests as further interfaces are migrated.
+
+The typed suite compares native decoding against Serde-derived schemas and
+primitive/container deserialization, including exact error text and position,
+defaulted struct sequence forms, duplicate and unknown fields, escaped keys,
+fixed arrays, and independently generated f32 bit patterns. The optional
+`device-schemas` suite compiles the actual migrated RE:Flex and TeeJUSB
+configuration implementations alongside reference-only snapshots of their
+previous schemas. It compares compact and pretty output bytes and every prefix
+of representative persisted configuration files. Its platform and test
+dependencies remain confined to this isolated workspace.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

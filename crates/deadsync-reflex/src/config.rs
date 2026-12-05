@@ -1,16 +1,11 @@
 use crate::protocol::{ADC_MAX, SENSORS};
 use deadlib_serialize::{
-    json::{self, Encode, Writer},
-    json_field,
+    json::{self, Decode, DecodeResult, Encode, Reader, Writer},
+    json_decode_default, json_field,
 };
-use serde::Deserialize;
-#[cfg(test)]
-use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LightMode {
     Off,
     #[default]
@@ -49,9 +44,19 @@ impl Encode for LightMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-#[serde(default, deny_unknown_fields)]
+impl Decode for LightMode {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.unit_enum(&["off", "input", "chart", "judgment"], |name| match name {
+            "off" => Some(Self::Off),
+            "input" => Some(Self::Input),
+            "chart" => Some(Self::Chart),
+            "judgment" => Some(Self::Judgment),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     /// Zero-based player slot, independent of USB enumeration order.
     pub player: usize,
@@ -77,6 +82,12 @@ impl Default for DeviceConfig {
         }
     }
 }
+
+json_decode_default!(DeviceConfig, "DeviceConfig", {
+    player => "player", enabled => "enabled", baseline => "baseline",
+    press => "press", release => "release", sensors_enabled => "sensors_enabled",
+    brightness => "brightness", lights => "lights",
+});
 
 impl Encode for DeviceConfig {
     fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
@@ -115,9 +126,7 @@ impl DeviceConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
     pub mapping_initialized: [bool; 2],
@@ -134,6 +143,11 @@ impl Default for Config {
         }
     }
 }
+
+json_decode_default!(Config, "Config", {
+    enabled => "enabled", mapping_initialized => "mapping_initialized",
+    ambiguous_serials => "ambiguous_serials", devices => "devices",
+});
 
 impl Encode for Config {
     fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
@@ -155,7 +169,7 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e.to_string()),
         };
-        let config: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let config: Self = json::decode_slice(&bytes).map_err(|e| e.to_string())?;
         for (serial, device) in &config.devices {
             if serial.trim().is_empty() {
                 return Err("empty RE:Flex serial".into());
@@ -178,13 +192,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_config_writer_matches_serde_wire_bytes() {
+    fn native_config_wire_format_round_trips() {
         let mut config = Config::default();
-        assert_eq!(json::to_vec(&config), serde_json::to_vec(&config).unwrap());
         assert_eq!(
-            json::to_vec_pretty(&config),
-            serde_json::to_vec_pretty(&config).unwrap()
+            json::to_string(&config),
+            r#"{"enabled":true,"mapping_initialized":[false,false],"ambiguous_serials":[],"devices":{}}"#
         );
+        assert_eq!(json::decode_str::<Config>("{}").unwrap(), config);
+        assert_eq!(json::decode_str::<Config>("[]").unwrap(), config);
         config.ambiguous_serials = vec!["CHIP\"123".into(), "café\n".into()];
         for (i, mode) in [
             LightMode::Off,
@@ -204,10 +219,8 @@ mod tests {
                 },
             );
         }
-        assert_eq!(json::to_vec(&config), serde_json::to_vec(&config).unwrap());
         let output = json::to_vec_pretty(&config);
-        assert_eq!(output, serde_json::to_vec_pretty(&config).unwrap());
-        assert_eq!(serde_json::from_slice::<Config>(&output).unwrap(), config);
+        assert_eq!(json::decode_slice::<Config>(&output).unwrap(), config);
     }
     #[test]
     fn settings_round_trip_and_invalid_settings_are_preserved() {

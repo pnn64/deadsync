@@ -1,5 +1,5 @@
 //! teejusb/fsr's line protocol. No HID input is synthesized from these readings.
-use serde::{Deserialize, Serialize};
+use deadlib_serialize::json::{Decode, DecodeResult, Encode, Reader, Writer};
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
@@ -8,13 +8,33 @@ pub const MAX_THRESHOLD: u16 = 1023;
 const MAX_LINE: usize = 2048;
 const RESPONSE_TIMEOUT: Duration = Duration::from_millis(350);
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Protocol {
     #[default]
     Auto,
     Modern,
     Legacy,
+}
+
+impl Encode for Protocol {
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        writer.string(match self {
+            Self::Auto => "auto",
+            Self::Modern => "modern",
+            Self::Legacy => "legacy",
+        });
+    }
+}
+
+impl Decode for Protocol {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+        reader.unit_enum(&["auto", "modern", "legacy"], |name| match name {
+            "auto" => Some(Self::Auto),
+            "modern" => Some(Self::Modern),
+            "legacy" => Some(Self::Legacy),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

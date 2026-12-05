@@ -1647,12 +1647,11 @@ dependencies = [
  "deadlib-collection",
  "deadlib-hid",
  "deadlib-platform",
+ "deadlib-serialize",
  "deadsync-input",
  "deadsync-reflex",
  "deadsync-smx",
  "log",
- "serde",
- "serde_json",
  "serialport",
  "tempfile",
 ]
@@ -1768,8 +1767,6 @@ dependencies = [
  "deadlib-serialize",
  "deadsync-input",
  "log",
- "serde",
- "serde_json",
  "tempfile",
 ]
 
