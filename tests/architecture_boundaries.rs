@@ -5033,6 +5033,22 @@ fn winit_is_private_to_the_window_backend() {
     let crates = root.join("crates");
     let window = crates.join("deadlib-window");
     let backend = window.join("src/backend");
+    let manifest = read_source(window.join("Cargo.toml")).unwrap();
+    let mut section = "";
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            section = line;
+        } else if line.split_once('=').is_some_and(|(name, _)| name.trim() == "winit") {
+            assert_eq!(section, "[target.'cfg(not(windows))'.dependencies]");
+        }
+    }
+    let selection = read_source(backend.join("mod.rs")).unwrap();
+    assert!(selection.contains("#[cfg(windows)]\nmod win32;"));
+    assert!(selection.contains("#[cfg(not(windows))]\nmod winit;"));
+    for file in rust_files(&backend.join("win32")) {
+        assert!(!read_source(&file).unwrap().contains("winit::"), "native Win32 backend depends on winit: {}", file.display());
+    }
     let mut failures = Vec::new();
     for entry in fs::read_dir(&crates).unwrap() {
         let path = entry.unwrap().path();
