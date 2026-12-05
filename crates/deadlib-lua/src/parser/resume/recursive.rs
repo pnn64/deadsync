@@ -76,12 +76,12 @@ impl Parser {
         !self.started && self.keep && self.native_events.is_none()
     }
 
-    /// Parse batches of complete root statements before recycling their syntax
-    /// nodes. Keep lexical scopes and resource accounting live across batches.
+    /// Parse batches of statements at the root and within unconditional
+    /// blocks, recycling syntax while preserving scopes and resource counts.
     pub(crate) fn visit_statement_batches(
         &mut self,
         input: &[u8],
-        mut visit: impl FnMut(&Ast) -> Result<(), Error>,
+        mut visit: impl FnMut(StatementBatch<'_>) -> Result<(), Error>,
     ) -> Result<(u32, u16), Error> {
         debug_assert!(self.can_visit_statements());
         self.started = true;
@@ -100,38 +100,72 @@ impl Parser {
         fallible::reserve(&mut self.ast.names, input.len() / 64 + 4)?;
         self.resources.reserve_values(expressions.min(256))?;
         self.resources.begin_statements();
-        self.renter()?;
         let mut stack = 2;
         let batch_nodes = (input.len() / 64).max(128);
+        self.visit_closed_block(input, batch_nodes, &mut stack, &mut visit)?;
+        if self.kind() != Kind::Eof {
+            return Err(abandon());
+        }
+        self.finished = true;
+        Ok((self.previous_line, stack))
+    }
+
+    fn visit_closed_block(
+        &mut self,
+        input: &[u8],
+        batch_nodes: usize,
+        stack: &mut u16,
+        visit: &mut impl FnMut(StatementBatch<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.renter()?;
+        let locals = self.locals;
         while !self.end_block() {
             let terminal = matches!(self.kind(), Kind::Break | Kind::Return);
-            let id = self.rstatement(input)?;
+            if self.kind() == Kind::Do {
+                self.visit_closed_batch(stack, visit)?;
+                let line = self.line();
+                self.bump(input)?;
+                visit(StatementBatch::EnterScope(line))?;
+                self.visit_closed_block(input, batch_nodes, stack, visit)?;
+                self.rexpect(input, Kind::End)?;
+                visit(StatementBatch::LeaveScope)?;
+            } else {
+                let id = self.rstatement(input)?;
+                self.scratch.ids.try_push(id)?;
+            }
             self.resources.reset();
             self.resources.discard_values(self.ast.exprs.len());
-            self.scratch.ids.try_push(id)?;
             if self.kind() == Kind::Semi {
                 self.bump(input)?;
-            }
-            if terminal || self.end_block() || self.ast.node_count() >= batch_nodes {
-                self.ast.body = self.publish_ids(0)?;
-                self.resources.finish(&mut self.ast);
-                stack = self.ast.root_stack;
-                visit(&self.ast)?;
-                self.resources.retire_statement_batch(&mut self.ast)?;
-                self.parsed_leaves.fill(None);
-                self.numeric_leaves.clear();
             }
             if terminal {
                 break;
             }
+            if self.ast.node_count() >= batch_nodes {
+                self.visit_closed_batch(stack, visit)?;
+            }
         }
-        if self.kind() != Kind::Eof {
-            return Err(abandon());
-        }
+        self.visit_closed_batch(stack, visit)?;
         self.depth -= 1;
-        self.restore_locals(0);
-        self.finished = true;
-        Ok((self.previous_line, stack))
+        self.restore_locals(locals);
+        Ok(())
+    }
+
+    fn visit_closed_batch(
+        &mut self,
+        stack: &mut u16,
+        visit: &mut impl FnMut(StatementBatch<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if !self.scratch.ids.is_empty() {
+            self.ast.body = self.publish_ids(0)?;
+            self.resources.finish(&mut self.ast);
+            *stack = self.ast.root_stack;
+            visit(StatementBatch::Statements(&self.ast))?;
+            self.resources.retire_statement_batch(&mut self.ast)?;
+            self.parsed_leaves.fill(None);
+            self.numeric_leaves.clear();
+        }
+        Ok(())
     }
 
     /// Return to the initial state after an abandoned attempt.
