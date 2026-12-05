@@ -256,6 +256,36 @@ fn files_can_be_reloaded_rewritten_and_outlive_their_source_data() {
 }
 
 #[test]
+fn owned_file_batches_preserve_nested_scopes_and_captured_locals() {
+    let mut source = String::from(
+        "do end\nlocal result\ndo\nlocal x = 9\ndo\nlocal y = 6\n\
+         result = function() x = x + 1; return x + y end\nend\n",
+    );
+    source.push_str(&"do local y = 16; assert(x + y == 25) end\n".repeat(80));
+    source.push_str("end\ndo local x = 100; assert(x == 100) end\nreturn result\n");
+    let file = Fixture::new(source.as_bytes());
+    let script = file.script(
+        r#"
+        local path = @FILE@
+        local handle = assert(io.open(path, 'rb'))
+        local text = assert(handle:read('*a'))
+        handle:close()
+        local file = assert(loadfile(path))
+        local reference = assert(loadstring(text, '@' .. path))
+        assert(string.dump(file) == string.dump(reference))
+        local fn = file()
+        collectgarbage()
+        return fn(), fn(), reference()()
+    "#,
+    );
+    let mut vm = Vm::new();
+    assert_eq!(
+        vm.execute(&compile(&script).unwrap()).unwrap(),
+        [Value::Number(16.0), Value::Number(17.0), Value::Number(16.0)]
+    );
+}
+
+#[test]
 fn nested_files_use_flat_scheduling_and_native_call_boundaries() {
     let file =
         Fixture::new(b"depth=depth+1;if depth<limit then return dofile(path)end;return depth");

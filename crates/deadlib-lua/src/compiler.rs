@@ -10,7 +10,8 @@ use crate::{
     },
     lexer::{Kind, Lexeme},
     parser::{
-        Ast, Expr, ExprId, NameBinding, SOURCE_REUSE_LIMIT, Stmt, StmtId, WIDE_CONSTRUCTOR_FIELDS,
+        Ast, Expr, ExprId, NameBinding, SOURCE_REUSE_LIMIT, StatementBatch, Stmt, StmtId,
+        WIDE_CONSTRUCTOR_FIELDS,
     },
 };
 
@@ -326,7 +327,12 @@ pub(crate) fn compile_closed_statements(
 ) -> Result<Program, Error> {
     let empty = Ast::default();
     let mut pending: Option<Compiler<'_>> = None;
-    let (end_line, stack) = parser.visit_statement_batches(source, |ast| {
+    let mut scopes = Vec::new();
+    let (end_line, stack) = parser.visit_statement_batches(source, |batch| {
+        let ast = match batch {
+            StatementBatch::Statements(ast) => ast,
+            _ => &empty,
+        };
         let mut running = match pending.take() {
             Some(compiler) => compiler.with_ast(ast, source),
             None => {
@@ -336,17 +342,31 @@ pub(crate) fn compile_closed_statements(
                 compiler
             }
         };
-        if running.function.zero_sign.is_none()
-            && let Some(negative) = ast.root_zero_sign
-        {
-            running.function.constants.set_zero_sign(negative);
+        match batch {
+            StatementBatch::Statements(ast) => {
+                if running.function.zero_sign.is_none()
+                    && let Some(negative) = ast.root_zero_sign
+                {
+                    running.function.constants.set_zero_sign(negative);
+                }
+                running.function.zero_sign = ast.root_zero_sign;
+                running.tasks.try_push(Task::Block(ast.ids(ast.body)))?;
+                running.run()?;
+            }
+            StatementBatch::EnterScope(line) => {
+                running.line = line;
+                scopes.try_push((running.function.locals.len(), running.function.next))?;
+            }
+            StatementBatch::LeaveScope => {
+                let (locals, next) = scopes.pop().expect("compiler scope");
+                running.tasks.try_push(Task::ScopeEnd(locals, next))?;
+                running.run()?;
+            }
         }
-        running.function.zero_sign = ast.root_zero_sign;
-        running.tasks.try_push(Task::Block(ast.ids(ast.body)))?;
-        running.run()?;
         pending = Some(running.with_ast(&empty, source));
         Ok(())
     })?;
+    debug_assert!(scopes.is_empty());
     if locale != crate::locale::revision() {
         return Err(Error::new_static(
             ErrorKind::Unsupported,

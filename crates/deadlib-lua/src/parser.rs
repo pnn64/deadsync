@@ -649,6 +649,12 @@ pub(crate) const SOURCE_REUSE_LIMIT: usize = 64 * 1024;
 
 pub(crate) use resume::{Parser, Spare};
 
+pub(crate) enum StatementBatch<'a> {
+    Statements(&'a Ast),
+    EnterScope(u32),
+    LeaveScope,
+}
+
 use crate::hash::hash_bytes as hash;
 
 pub(crate) fn parse(source: &[u8]) -> Result<Ast, Error> {
