@@ -1937,20 +1937,47 @@ impl Table {
         let Some(values) = ARRAY_SEQUENCE.get(..end) else {
             return false;
         };
-        if self.native51
-            || self.metatable != 0
-            || self.hash.is_some()
-            || self.array.allocated_capacity() != 0
-            || !self.array.is_empty()
-        {
+        if self.native51 || !self.can_share_dense_sequence() {
             return false;
         }
+        self.store_dense_sequence(values);
+        true
+    }
+
+    fn can_share_dense_sequence(&self) -> bool {
+        self.metatable == 0
+            && self.hash.is_none()
+            && self.array.allocated_capacity() == 0
+            && self.array.is_empty()
+    }
+
+    fn store_dense_sequence(&mut self, values: &'static [Value]) {
         self.array = ArrayStorage::SharedScalars {
             memory: self.array.memory().clone(),
             values,
             sorted: true,
         };
         self.touch_array();
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn share_open_list_sequence(&mut self, list: &[Value]) -> bool {
+        let Some(values) = ARRAY_SEQUENCE.get(..list.len()) else {
+            return false;
+        };
+        if list.len() < COMPACT_ARRAY_THRESHOLD
+            || !self.can_share_dense_sequence()
+            || !self.array.memory().uses_global_allocator()
+            || list != values
+        {
+            return false;
+        }
+        self.invalidate_trace();
+        self.store_dense_sequence(values);
+        if self.native51 {
+            self.touch_fields();
+        }
         true
     }
     /// Plan a contiguous write using the same capacities as successive pushes.

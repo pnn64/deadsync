@@ -1,6 +1,33 @@
 use deadlib_lua::{Value, Vm, compile};
 
 #[test]
+fn open_sequence_constructors_keep_writes_and_gc_local_to_each_table() {
+    let program = compile(
+        br#"
+        local source = {}
+        for i = 1, 512 do source[i] = i end
+        local a, b = {unpack(source)}, {unpack(source)}
+        assert(a ~= b and #a == 512 and #b == 512)
+        assert(a[17] == 17 and b[512] == 512)
+        a[17] = false
+        assert(source[17] == 17 and b[17] == 17)
+        local mixed = {unpack(a)}
+        assert(mixed[17] == false and mixed[512] == 512)
+        setmetatable(a, {__mode = 'v'})
+        a[17] = {}
+        collectgarbage()
+        assert(a[17] == nil and b[17] == 17)
+        return #b
+    "#,
+    )
+    .unwrap();
+    for create in [Vm::try_new, Vm::try_new_with_lua51_table_order] {
+        let mut vm = create().unwrap();
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Number(512.0)]);
+    }
+}
+
+#[test]
 fn batched_overwrites_keep_the_field_version_and_final_values() {
     let program = compile(
         br#"

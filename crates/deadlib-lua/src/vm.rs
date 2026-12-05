@@ -2742,13 +2742,14 @@ impl Vm {
                             .and_then(|end| end.checked_sub(1))
                             .ok_or_else(|| self.memory_failure())?;
                         let target = &mut self.tables[slot_index(id.0)];
-                        if c == 0
-                            || end > u32::MAX as usize
-                            || !target.set_scalar_list_in_place(
-                                c - 1,
-                                &self.registers[a + 1..a + 1 + count],
-                            )
-                        {
+                        let filled = c != 0 && end <= u32::MAX as usize && {
+                            let list = &self.registers[a + 1..a + 1 + count];
+                            target.set_scalar_list_in_place(c - 1, list)
+                                || (i.b == OPEN_ARGS
+                                    && c == 1
+                                    && target.share_open_list_sequence(list))
+                        };
+                        if !filled {
                             let before = target.heap_bytes();
                             let result = target.grow_list_array(end);
                             let after = target.heap_bytes();
