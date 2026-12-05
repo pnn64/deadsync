@@ -16,6 +16,17 @@ const MAX_GENERAL_SOURCE: usize = 2048;
 const BOOLEAN_EDGE: u16 = 4;
 pub(super) const HOOK_JUMP: u16 = 5;
 
+/// Normalize a pending branch once, when its final target becomes known.
+pub(super) fn resolve_edges(code: &mut [Emission], mut edges: boolean::List, target: usize) {
+    while let Some(pc) = edges.take(code) {
+        let jump = &mut code[pc];
+        if jump.b == BOOLEAN_EDGE {
+            jump.b = 0;
+        }
+        jump.c = target as u32;
+    }
+}
+
 // The full parser supplies diagnostics when the direct path cannot compile
 // a chunk. Only the fixed allocation error needs to escape this parser.
 #[derive(Clone, Copy)]
@@ -113,6 +124,7 @@ pub(crate) fn compile_direct(
         None => fallible::boxed(Function::default())?,
     };
     function.vararg = true;
+    function.constants.retain_source(source, name);
     let mut names = std::mem::take(&mut spare.names);
     names.clear();
     let mut parser = Frontend {
@@ -470,19 +482,10 @@ impl Frontend<'_> {
     fn patch_edges(&mut self, list: boolean::List, target: usize) {
         self.last_label = self.last_label.max(Some(target));
         let f = &mut *self.compiler.function;
-        let at_next_instruction = target == f.code.len();
-        let mut edges = list;
-        while let Some(pc) = edges.take(&f.code) {
-            let jump = &mut f.code[pc];
-            if jump.b == BOOLEAN_EDGE {
-                jump.b = 0;
-            }
-            if !at_next_instruction {
-                jump.c = target as u32;
-            }
-        }
-        if at_next_instruction {
+        if target == f.code.len() {
             f.pending_jumps.join(&mut f.code, list);
+        } else {
+            resolve_edges(&mut f.code, list, target);
         }
     }
 

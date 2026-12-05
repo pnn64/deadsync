@@ -1,5 +1,6 @@
 //! Reuse identical short leaf functions in the compiler workspace.
 use super::*;
+use crate::bytecode::SharedLeaf;
 
 #[derive(Clone, Copy)]
 pub(super) struct Source {
@@ -26,7 +27,7 @@ impl Source {
 
 struct CachedLeaf {
     source: Box<[u8]>,
-    prototype: Prototype,
+    shared: SharedLeaf,
 }
 
 #[derive(Default)]
@@ -78,10 +79,9 @@ impl Templates {
                 // still compare every byte of the source fragment.
                 if slot.seen == Some(key) {
                     let bytes = source.bytes(input).try_boxed()?;
-                    prototype.share_leaf(id)?;
                     slot.cached = Some(CachedLeaf {
                         source: bytes,
-                        prototype: prototype.clone(),
+                        shared: prototype.retain_leaf(id)?,
                     });
                 } else {
                     slot.seen = Some(key);
@@ -118,7 +118,7 @@ impl Compiler<'_> {
             && slot.seen == Some((locale, source.fingerprint))
             && *cached.source == *source.bytes(self.source)
         {
-            let prototype = cached.prototype.shared_leaf_for_owner(id, line);
+            let prototype = cached.shared.for_owner(id, line);
             self.prototypes.try_push(prototype)?;
             slot.current = Some((source, id));
             return Ok(Some(id));

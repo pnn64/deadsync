@@ -201,7 +201,7 @@ impl Writer {
                 w.u8(2)?;
                 w.u64(value.to_bits())
             }
-            Constant::String(_) | Constant::PooledString { .. } => {
+            Constant::String(_) | Constant::PooledString { .. } | Constant::SharedString(_) => {
                 w.u8(3)?;
                 w.bytes(k.string(p.constant_strings())?)
             }
@@ -307,6 +307,14 @@ impl<'a> Reader<'a> {
         self.charge(bytes.len())?;
         Some(bytes.into())
     }
+    fn debug_name(&mut self, pool: &mut DebugNames) -> Option<DebugName> {
+        let bytes = self.bytes()?;
+        self.charge(bytes.len())?;
+        let before = pool.wide.len();
+        let name = DebugName::store(pool, bytes).ok()?;
+        self.charge((pool.wide.len() - before) * size_of::<std::ops::Range<usize>>())?;
+        Some(name)
+    }
     fn list<T>(
         &mut self,
         minimum: usize,
@@ -411,10 +419,11 @@ impl<'a> Reader<'a> {
         })?;
         let stack = self.u16()?;
         let defined = [self.u32()?, self.u32()?];
-        let mut names = self.list_vec(4, |r| Some(DebugName::Owned(r.boxed()?)))?;
+        let mut debug_names = DebugNames::default();
+        let mut names = self.list_vec(4, |r| r.debug_name(&mut debug_names))?;
         let mut locals = self.list_vec(14, |r| {
             Some(DebugLocal {
-                name: DebugName::Owned(r.boxed()?),
+                name: r.debug_name(&mut debug_names)?,
                 start: r.u32()?,
                 end: r.u32()?,
                 register: r.u16()?,
@@ -422,7 +431,7 @@ impl<'a> Reader<'a> {
         })?;
         let mut calls = self.list_vec(17, |r| {
             let pc = r.u32()?;
-            let name = DebugName::Owned(r.boxed()?);
+            let name = r.debug_name(&mut debug_names)?;
             let kind = match r.u8()? {
                 0 => NameKind::Unknown,
                 1 => NameKind::Local,
@@ -445,9 +454,23 @@ impl<'a> Reader<'a> {
             metadata.hook_line = u32::from_le_bytes(line);
         }
         let temporaries = self.bytes()?;
-        let line_bytes = std::mem::size_of_val(active_lines.as_ref());
+        // Record arrays can now end at a four-byte boundary on 64-bit hosts.
+        // The final packed block rounds the combined arrays and pools up to
+        // a word; the earlier reader charges cover the other bytes.
+        let covered = size_of_val(names.as_slice())
+            + size_of_val(locals.as_slice())
+            + size_of_val(calls.as_slice())
+            + size_of_val(debug_names.wide.as_slice())
+            + size_of_val(active_lines.as_ref())
+            + debug_names.bytes.len();
+        if covered.checked_add(temporaries.len())? > u32::MAX as usize {
+            self.charge(size_of::<[usize; 7]>())?;
+        }
         self.charge(
-            (line_bytes + temporaries.len()).next_multiple_of(size_of::<usize>()) - line_bytes,
+            covered
+                .checked_add(temporaries.len())?
+                .checked_next_multiple_of(size_of::<usize>())?
+                - covered,
         )?;
         let native = if self.boolean()? {
             self.charge(size_of::<NativeDebug>())?;
@@ -475,7 +498,7 @@ impl<'a> Reader<'a> {
                 &mut locals,
                 &mut calls,
                 &active_lines,
-                &[],
+                &debug_names,
                 temporaries,
             )
             .ok()?;

@@ -1743,11 +1743,12 @@ impl Vm {
             Constant::Nil => Value::Nil,
             Constant::Boolean(v) => Value::Boolean(*v),
             Constant::Number(v) => Value::Number(*v),
-            Constant::String(_) | Constant::PooledString { .. } => self.bind_constant_string(
-                constant
-                    .string(prototype.constant_strings())
-                    .expect("verified constant string"),
-            )?,
+            Constant::String(_) | Constant::PooledString { .. } | Constant::SharedString(_) => self
+                .bind_constant_string(
+                    constant
+                        .string(prototype.constant_strings())
+                        .expect("verified constant string"),
+                )?,
         })
     }
 
@@ -1780,7 +1781,12 @@ impl Vm {
             let strings = remaining
                 .iter()
                 .filter(|value| {
-                    matches!(value, Constant::String(_) | Constant::PooledString { .. })
+                    matches!(
+                        value,
+                        Constant::String(_)
+                            | Constant::PooledString { .. }
+                            | Constant::SharedString(_)
+                    )
                 })
                 .count();
             // Leave room for strings interned after binding so the first

@@ -1,7 +1,7 @@
 //! Translate verified native words once, then use the shared register VM.
 use super::{Chunk, Prototype as Native, invalid};
 use crate::bytecode::{
-    ClosureBinding, Constant, DebugCall, DebugInfo, DebugLocal, DebugName, Instruction,
+    ClosureBinding, Constant, DebugCall, DebugInfo, DebugLocal, DebugName, DebugNames, Instruction,
     InstructionMetadata, NameKind, NativeDebug, OPEN, OPEN_ARGS, Op, Program, Prototype,
     PrototypeBody, RegisterMaps, Upvalue,
 };
@@ -144,6 +144,7 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
     let mut bindings = Vec::new();
     let mut calls = Vec::new();
     let mut temporaries = Vec::new();
+    let mut debug_names = DebugNames::default();
     let mut payload = false;
     for (pc, mapped) in map[..n].iter_mut().enumerate() {
         let first = out.code.len();
@@ -285,7 +286,7 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
                     pc,
                     call,
                     a,
-                    (&mut calls, &mut temporaries),
+                    (&mut calls, &mut temporaries, &mut debug_names),
                 )?;
             }
             30 => {
@@ -315,7 +316,7 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
                     pc,
                     call,
                     a + 3,
-                    (&mut calls, &mut temporaries),
+                    (&mut calls, &mut temporaries, &mut debug_names),
                 )?;
                 let k = out.constant(Constant::Nil)?;
                 out.emit(Op::Load, scratch + 1, 0, k)?;
@@ -387,20 +388,21 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
     for (local, register) in p.locals.into_iter().zip(local_registers) {
         let start = map[local.start as usize];
         locals.try_push(DebugLocal {
-            name: DebugName::Owned(local.name.unwrap_or_default()),
+            name: DebugName::store(&mut debug_names, local.name.as_deref().unwrap_or_default())?,
             start,
             end: map[local.end as usize],
             register,
         })?;
     }
     let mut names = fallible::with_capacity(usize::from(p.nups))?;
-    names.try_extend(
-        p.names
-            .into_iter()
-            .map(|name| DebugName::Owned(name.unwrap_or_default())),
-    )?;
+    for name in p.names {
+        names.try_push(DebugName::store(
+            &mut debug_names,
+            name.as_deref().unwrap_or_default(),
+        )?)?;
+    }
     while names.len() < usize::from(p.nups) {
-        names.try_push(DebugName::Owned(b"?".try_boxed()?))?;
+        names.try_push(DebugName::store(&mut debug_names, b"?")?)?;
     }
     let mut active_lines = p.lines.try_to_vec()?;
     active_lines.retain(|&l| l != 0);
@@ -456,7 +458,7 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
         &mut locals,
         &mut calls,
         &active_lines,
-        &[],
+        &debug_names,
         &temporaries,
     )?;
     let mut instructions = crate::memory::PackedCode::default();
@@ -549,9 +551,9 @@ fn call_info(
     pc: usize,
     call: usize,
     register: u8,
-    output: (&mut Vec<DebugCall>, &mut Vec<u8>),
+    output: (&mut Vec<DebugCall>, &mut Vec<u8>, &mut DebugNames),
 ) -> Result<(), Error> {
-    let (calls, temporaries) = output;
+    let (calls, temporaries, names) = output;
     let (name, kind) = if fields(p.code[pc]).0 == 33 {
         (b"(for generator)".as_slice(), NameKind::Local)
     } else {
@@ -565,7 +567,7 @@ fn call_info(
     temporaries.try_extend((named as u8..register).filter(|&r| r < p.stack))?;
     calls.try_push(DebugCall {
         pc: call as u32,
-        name: DebugName::Owned(name.try_boxed()?),
+        name: DebugName::store(names, name)?,
         kind,
         temporaries: start..temporaries.len() as u32,
     })?;

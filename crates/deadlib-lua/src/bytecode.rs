@@ -1,8 +1,7 @@
 //! Register instructions and structural verification of immutable compiled programs.
 
 use crate::memory::{
-    Buffer, Memory, PackedConstants, PackedDebug, Shared, SharedOriginal,
-    fallible::{SliceExt, VecExt},
+    Buffer, Memory, PackedConstants, PackedDebug, Shared, SharedOriginal, fallible::VecExt,
     text::OwnedBytes,
 };
 use crate::{Error, ErrorKind};
@@ -154,29 +153,56 @@ pub(crate) enum Constant {
     Number(f64),
     String(OwnedBytes),
     PooledString { start: u32, end: u32 },
+    SharedString(SharedOriginal<SourceString>),
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Constant>() == 16);
+
+/// A long constant can be a contiguous span of an already owned source.
+#[derive(Debug)]
+pub(crate) struct SourceString {
+    source: SharedChunkName,
+    range: std::ops::Range<usize>,
+}
 
 impl Constant {
     pub(crate) fn try_string(bytes: &[u8]) -> Result<Self, Error> {
         Ok(Self::String(OwnedBytes::try_new(bytes)?))
     }
 
+    pub(crate) fn try_shared_string(
+        source: &SharedChunkName,
+        range: std::ops::Range<usize>,
+    ) -> Result<Self, Error> {
+        assert!(range.start <= range.end && range.end < source.len());
+        Ok(Self::SharedString(SharedOriginal::try_new_in(
+            SourceString {
+                source: source.clone(),
+                range,
+            },
+            Memory::default(),
+        )?))
+    }
+
     pub(crate) fn string<'a>(&'a self, pool: &'a [u8]) -> Option<&'a [u8]> {
         match self {
             Self::String(bytes) => Some(bytes),
             Self::PooledString { start, end } => pool.get(*start as usize..*end as usize),
+            Self::SharedString(bytes) => bytes.source.get(bytes.range.clone()),
             _ => None,
         }
     }
 
     pub(crate) fn owned_bytes(&self) -> usize {
-        if let Self::String(bytes) = self {
-            bytes.heap_bytes()
-        } else {
-            0
+        match self {
+            Self::String(bytes) => bytes.heap_bytes(),
+            // A retired prototype may be the sole owner of this source.
+            // Charge its complete retained allocation even when shared.
+            Self::SharedString(bytes) => {
+                bytes.heap_bytes() + bytes.source.heap_bytes() + bytes.source.capacity()
+            }
+            _ => 0,
         }
     }
 }
@@ -202,69 +228,101 @@ pub(crate) struct NativeDebug {
     pub wire: crate::chunk51::Wire,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum DebugName {
-    Owned(Box<[u8]>),
-    Reference(DebugNameRef),
+/// All debug names belong to the prototype's packed debug storage. Only a
+/// pool larger than the ordinary 32-bit offsets needs an extra range table.
+#[derive(Default)]
+pub(crate) struct DebugNames {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) wide: Vec<std::ops::Range<usize>>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum DebugNameRef {
-    // Bias the end by one to keep both reference forms in eight bytes.
-    Pool {
-        start: u32,
-        end: std::num::NonZeroU32,
-    },
-    Constant(u32),
+impl DebugNames {
+    pub(crate) fn clear(&mut self) {
+        self.bytes.clear();
+        self.wide.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DebugName {
+    start: u32,
+    // Zero selects a constant; one selects a wide range. Other values are
+    // the end of a range in the byte pool, biased by two.
+    end: u32,
 }
 
 impl DebugName {
-    pub(crate) fn store(pool: &mut Vec<u8>, bytes: &[u8]) -> Result<Self, Error> {
-        let start = pool.len();
-        if let Some(end) = start
-            .checked_add(bytes.len())
-            .and_then(|end| end.checked_add(1))
-            .and_then(|end| u32::try_from(end).ok())
-            .and_then(std::num::NonZeroU32::new)
-        {
-            pool.try_extend_from_slice(bytes)?;
-            Ok(Self::Reference(DebugNameRef::Pool {
+    pub(crate) fn store(pool: &mut DebugNames, bytes: &[u8]) -> Result<Self, Error> {
+        let start = pool.bytes.len();
+        pool.bytes.try_extend_from_slice(bytes)?;
+        let end = pool.bytes.len();
+        if let Some(end) = u32::try_from(end).ok().and_then(|end| end.checked_add(2)) {
+            Ok(Self {
                 start: start as u32,
                 end,
-            }))
+            })
         } else {
-            Ok(Self::Owned(bytes.try_boxed()?))
+            let index = u32::try_from(pool.wide.len()).map_err(|_| Error::memory())?;
+            pool.wide.try_push(start..end)?;
+            Ok(Self {
+                start: index,
+                end: 1,
+            })
         }
     }
 
     pub(crate) fn constant(index: u32) -> Self {
-        Self::Reference(DebugNameRef::Constant(index))
+        Self {
+            start: index,
+            end: 0,
+        }
     }
 
     pub(crate) fn constant_index(&self) -> Option<u32> {
-        if let Self::Reference(DebugNameRef::Constant(index)) = self {
-            Some(*index)
-        } else {
-            None
-        }
+        (self.end == 0).then_some(self.start)
     }
 
-    fn bytes<'a>(&'a self, pool: &'a [u8]) -> Option<&'a [u8]> {
-        match self {
-            Self::Owned(bytes) => Some(bytes),
-            Self::Reference(DebugNameRef::Pool { start, end }) => {
-                pool.get(*start as usize..(end.get() - 1) as usize)
-            }
-            Self::Reference(DebugNameRef::Constant(_)) => None,
-        }
+    pub(crate) fn bytes<'a>(&self, storage: &'a PackedDebug) -> Option<&'a [u8]> {
+        let range = match self.end {
+            0 => return None,
+            1 => storage.wide_names().get(self.start as usize)?.clone(),
+            end => self.start as usize..(end - 2) as usize,
+        };
+        storage.names().get(range)
     }
+}
 
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Owned(bytes) => bytes.len(),
-            Self::Reference(_) => 0,
-        }
-    }
+#[cfg(test)]
+#[test]
+fn debug_name_ranges_cover_pool_constants_and_wide_offsets() {
+    let mut names = DebugNames::default();
+    let empty = DebugName::store(&mut names, b"").unwrap();
+    let text = DebugName::store(&mut names, b"abc\0def").unwrap();
+    names.wide.push(1..4);
+    let wide = DebugName { start: 0, end: 1 };
+    let constant = DebugName::constant(u32::MAX);
+    let mut upvalues = vec![empty, text, wide];
+    let mut storage = PackedDebug::default();
+    storage
+        .try_replace(
+            &mut upvalues,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &[],
+            &names,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(size_of::<DebugName>(), 8);
+    assert_eq!(storage.upvalues()[0].bytes(&storage), Some(&b""[..]));
+    assert_eq!(
+        storage.upvalues()[1].bytes(&storage),
+        Some(&b"abc\0def"[..])
+    );
+    assert_eq!(storage.upvalues()[2].bytes(&storage), Some(&b"bc\0"[..]));
+    assert_eq!(constant.bytes(&storage), None);
+    assert_eq!(constant.constant_index(), Some(u32::MAX));
+    assert_eq!(DebugName { start: 1, end: 1 }.bytes(&storage), None);
 }
 
 #[derive(Clone, Debug)]
@@ -321,7 +379,7 @@ impl std::ops::Deref for DebugInfo {
 }
 impl DebugInfo {
     pub(crate) fn name<'a>(&'a self, name: &'a DebugName) -> &'a [u8] {
-        name.bytes(self.names()).expect("verified debug name")
+        name.bytes(self).expect("verified debug name")
     }
 
     pub(crate) fn upvalue_names(&self) -> &[DebugName] {
@@ -336,21 +394,6 @@ impl DebugInfo {
         self.native.as_ref().map_or(0, |n| {
             std::mem::size_of_val(n.as_ref()) + n.wire.heap_bytes()
         }) + self.storage.heap_bytes()
-            + self
-                .upvalues()
-                .iter()
-                .map(DebugName::heap_bytes)
-                .sum::<usize>()
-            + self
-                .locals()
-                .iter()
-                .map(|l| l.name.heap_bytes())
-                .sum::<usize>()
-            + self
-                .calls()
-                .iter()
-                .map(|c| c.name.heap_bytes())
-                .sum::<usize>()
     }
 }
 
@@ -512,6 +555,19 @@ pub(crate) struct Prototype {
     bound_constant_range: std::ops::Range<usize>,
 }
 
+/// A cached leaf needs its shared body and source location only.
+pub(crate) struct SharedLeaf {
+    body: Shared<PrototypeBody>,
+    defined: [u32; 2],
+    line_bias: u32,
+}
+
+impl SharedLeaf {
+    pub(crate) fn for_owner(&self, owner: u32, end: u32) -> Prototype {
+        Prototype::from_shared_leaf(&self.body, self.defined, self.line_bias, owner, end)
+    }
+}
+
 impl std::ops::Deref for Prototype {
     type Target = PrototypeBody;
 
@@ -645,7 +701,7 @@ impl Prototype {
                 .get(index as usize)?
                 .string(self.constant_strings())
         } else {
-            call.name.bytes(self.debug.names())
+            call.name.bytes(&self.debug)
         }
     }
 
@@ -690,7 +746,16 @@ impl Prototype {
 
     pub(crate) fn reuse_leaf(&mut self, id: u32, end: u32) -> Result<Self, Error> {
         self.share_leaf(id)?;
-        Ok(self.shared_leaf_for_owner(id, end))
+        let PrototypeStorage::Shared { body, .. } = &self.storage else {
+            unreachable!("reuse of a shared leaf");
+        };
+        Ok(Self::from_shared_leaf(
+            body,
+            self.defined,
+            self.line_bias,
+            id,
+            end,
+        ))
     }
 
     pub(crate) fn share_leaf(&mut self, id: u32) -> Result<(), Error> {
@@ -704,18 +769,33 @@ impl Prototype {
         Ok(())
     }
 
-    pub(crate) fn shared_leaf_for_owner(&self, owner: u32, end: u32) -> Self {
-        let delta = end.wrapping_sub(self.defined[1]);
+    pub(crate) fn retain_leaf(&mut self, owner: u32) -> Result<SharedLeaf, Error> {
+        self.share_leaf(owner)?;
         let PrototypeStorage::Shared { body, .. } = &self.storage else {
-            unreachable!("reuse of a shared leaf");
+            unreachable!("retention of a shared leaf");
         };
+        Ok(SharedLeaf {
+            body: body.clone(),
+            defined: self.defined,
+            line_bias: self.line_bias,
+        })
+    }
+
+    fn from_shared_leaf(
+        body: &Shared<PrototypeBody>,
+        defined: [u32; 2],
+        line_bias: u32,
+        owner: u32,
+        end: u32,
+    ) -> Self {
+        let delta = end.wrapping_sub(defined[1]);
         Self {
             storage: PrototypeStorage::Shared {
                 body: body.clone(),
                 owner,
             },
-            defined: [self.defined[0].wrapping_add(delta), end],
-            line_bias: self.line_bias.wrapping_add(delta),
+            defined: [defined[0].wrapping_add(delta), end],
+            line_bias: line_bias.wrapping_add(delta),
             bound_constant_range: 0..0,
         }
     }
@@ -1246,7 +1326,7 @@ impl Prototype {
                 .debug
                 .upvalues()
                 .iter()
-                .any(|name| name.bytes(self.debug.names()).is_none())
+                .any(|name| name.bytes(&self.debug).is_none())
             || self.defined[0] > self.defined[1]
             || self.debug.active_lines().first() == Some(&0)
             || self.debug.active_lines().windows(2).any(|l| l[0] >= l[1])
@@ -1254,7 +1334,7 @@ impl Prototype {
                 l.start > l.end
                     || l.end as usize > code.len()
                     || l.register >= registers
-                    || l.name.bytes(self.debug.names()).is_none()
+                    || l.name.bytes(&self.debug).is_none()
             })
             || self.debug.calls().windows(2).any(|c| c[0].pc >= c[1].pc)
             || self.debug.calls().iter().any(|c| {
@@ -1310,7 +1390,12 @@ impl Prototype {
                         .get(i.c as usize)
                         .ok_or_else(|| fail(pc, "constant out of bounds"))?;
                     if i.op != Op::Load
-                        && !matches!(k, Constant::String(_) | Constant::PooledString { .. })
+                        && !matches!(
+                            k,
+                            Constant::String(_)
+                                | Constant::PooledString { .. }
+                                | Constant::SharedString(_)
+                        )
                     {
                         return Err(fail(pc, "global name must be a string"));
                     }
@@ -1791,7 +1876,10 @@ mod tests {
                     let mut upvalues = debug.upvalues().to_vec();
                     let mut locals = debug.locals().to_vec();
                     let mut calls = debug.calls().to_vec();
-                    let names = debug.names().to_vec();
+                    let names = DebugNames {
+                        bytes: debug.names().to_vec(),
+                        wide: debug.wide_names().to_vec(),
+                    };
                     let mut lines = debug.active_lines().to_vec();
                     let mut temporaries = debug.temporaries().to_vec();
                     if corrupt == 6 {
@@ -1814,11 +1902,7 @@ mod tests {
                         .unwrap();
                 }
                 10 => {
-                    proto.debug.storage.locals_mut()[0].name =
-                        DebugName::Reference(DebugNameRef::Pool {
-                            start: 2,
-                            end: std::num::NonZeroU32::new(2).unwrap(),
-                        })
+                    proto.debug.storage.locals_mut()[0].name = DebugName { start: 2, end: 2 };
                 }
                 _ => {
                     proto.debug.storage.calls_mut()[0].name = DebugName::constant(u32::MAX);
