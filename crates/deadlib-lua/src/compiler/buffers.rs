@@ -1,12 +1,18 @@
 //! Keep a bounded amount of retired prototype storage in the VM compiler spare.
 use crate::bytecode::{ProgramOwner, RecycledPrototype};
 use crate::memory::fallible::VecExt;
+use std::num::NonZeroU16;
 
 const MIN_INSTRUCTIONS: usize = 1;
 const MAX_INSTRUCTIONS: usize = 256;
 const MAX_PER_SIZE: usize = 64;
 const MAX_RETAINED_BYTES: usize = 1024 * 1024;
-type Entries = [Vec<RecycledPrototype>; MAX_INSTRUCTIONS - MIN_INSTRUCTIONS + 1];
+const SIZE_CLASSES: usize = MAX_INSTRUCTIONS - MIN_INSTRUCTIONS + 1;
+
+struct Entries {
+    slots: [Option<NonZeroU16>; SIZE_CLASSES],
+    buffers: Vec<Vec<RecycledPrototype>>,
+}
 
 #[derive(Default)]
 pub(super) struct Pool {
@@ -17,7 +23,9 @@ pub(super) struct Pool {
 impl Pool {
     pub(super) fn take(&mut self, capacity: usize) -> Option<RecycledPrototype> {
         let index = capacity.checked_sub(MIN_INSTRUCTIONS)?;
-        let buffers = self.entries.as_mut()?.get_mut(index)?.pop()?;
+        let entries = self.entries.as_mut()?;
+        let slot = entries.slots.get(index)?.as_ref()?.get() as usize - 1;
+        let buffers = entries.buffers[slot].pop()?;
         self.retained -= buffers.bytes;
         Some(buffers)
     }
@@ -39,7 +47,11 @@ impl Pool {
         if self
             .entries
             .as_ref()
-            .is_some_and(|entries| entries[index].len() == MAX_PER_SIZE)
+            .is_some_and(|entries| {
+                entries.slots[index].is_some_and(|slot| {
+                    entries.buffers[usize::from(slot.get()) - 1].len() == MAX_PER_SIZE
+                })
+            })
         {
             return;
         }
@@ -48,13 +60,28 @@ impl Pool {
             return;
         };
         if self.entries.is_none() {
-            self.entries = crate::memory::fallible::boxed(std::array::from_fn(|_| Vec::new())).ok();
+            self.entries = crate::memory::fallible::boxed(Entries {
+                slots: [None; SIZE_CLASSES],
+                buffers: Vec::new(),
+            })
+            .ok();
         }
         let Some(entries) = &mut self.entries else {
             return;
         };
+        let slot = match entries.slots[index] {
+            Some(slot) => usize::from(slot.get()) - 1,
+            None => {
+                let slot = entries.buffers.len();
+                if entries.buffers.try_push(Vec::new()).is_err() {
+                    return;
+                }
+                entries.slots[index] = NonZeroU16::new((slot + 1) as u16);
+                slot
+            }
+        };
         let bytes = recycled.bytes;
-        if entries[index].try_push(recycled).is_ok() {
+        if entries.buffers[slot].try_push(recycled).is_ok() {
             self.retained += bytes;
         }
     }

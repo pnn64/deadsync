@@ -117,34 +117,42 @@ impl Vm {
         // Dispatch the last body so scratch registers and the stack top are
         // written normally. A prefix we cannot prove leaves the VM untouched.
         let mut current = first as i64;
-        for _ in 1..count as u64 {
-            let Value::Number(value) = table.get_integer(current) else {
-                return None;
-            };
-            let expected = expected.unwrap_or(current as f64);
-            let (left, right) = if indexed_on_left {
-                (value, expected)
-            } else {
-                (expected, value)
-            };
-            let passes = match compare.op {
-                Op::Eq => left == right,
-                Op::Ne => left != right,
-                Op::Lt => left < right,
-                Op::Le => left <= right,
-                Op::Gt => left > right,
-                Op::Ge => left >= right,
-                _ => unreachable!(),
-            };
-            if passes == (boolean.c != 0) {
-                return None;
+        let prefix = count as u64 - 1;
+        if expected.is_none()
+            && compare.op == Op::Eq
+            && boolean.c == 0
+            && let Ok(length) = usize::try_from(prefix)
+            && table.matches_integer_identity(current, step as i64, length)
+        {
+            current += (prefix as i64) * step as i64;
+        } else {
+            for _ in 0..prefix {
+                let Value::Number(value) = table.get_integer(current) else {
+                    return None;
+                };
+                let expected = expected.unwrap_or(current as f64);
+                let (left, right) = if indexed_on_left {
+                    (value, expected)
+                } else {
+                    (expected, value)
+                };
+                let passes = match compare.op {
+                    Op::Eq => left == right,
+                    Op::Ne => left != right,
+                    Op::Lt => left < right,
+                    Op::Le => left <= right,
+                    Op::Gt => left > right,
+                    Op::Ge => left >= right,
+                    _ => unreachable!(),
+                };
+                if passes == (boolean.c != 0) {
+                    return None;
+                }
+                current += step as i64;
             }
-            current += step as i64;
         }
         self.gc.pending = false;
         self.registers[internal] = Value::Number((current - step as i64) as f64);
-        Some(Reduction::Applied(
-            (count as u64 - 1) * (body.len() as u64 + 1),
-        ))
+        Some(Reduction::Applied(prefix * (body.len() as u64 + 1)))
     }
 }

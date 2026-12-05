@@ -1573,6 +1573,67 @@ impl Table {
         }
         self.get_key(Key::Number((index as f64).to_bits()))
     }
+
+    /// Check an exact integer run against the shared array and adjacent hash
+    /// records. The caller can use ordinary lookups if the run has other storage.
+    #[inline(never)]
+    pub(crate) fn matches_integer_identity(
+        &self,
+        mut first: i64,
+        step: i64,
+        mut count: usize,
+    ) -> bool {
+        debug_assert!(step != 0 && count != 0);
+        if first > 0 {
+            let len = match &self.array {
+                ArrayStorage::SharedScalars { values, .. }
+                    if values.as_ptr() == ARRAY_SEQUENCE.as_ptr() =>
+                {
+                    values.len()
+                }
+                ArrayStorage::Heap {
+                    values,
+                    is_sequence: true,
+                } => values.len(),
+                _ => return false,
+            } as i64;
+            if first > len {
+                return false;
+            }
+            let steps_in_array = if step > 0 {
+                (len - first) / step
+            } else {
+                (first - 1) / -step
+            };
+            let covered = count.min(steps_in_array as usize + 1);
+            if covered == count {
+                return true;
+            }
+            first += (covered as i64) * step;
+            count -= covered;
+        }
+        if first > 0 || first + (count as i64 - 1) * step > 0 {
+            return false;
+        }
+        let Some(part) = &self.hash else {
+            return false;
+        };
+        let Some((_, Some(index))) = self.slot(Key::Number((first as f64).to_bits())) else {
+            return false;
+        };
+        let Some(entries) = part.entries.get(index..).and_then(|tail| tail.get(..count)) else {
+            return false;
+        };
+        for entry in entries {
+            let number = first as f64;
+            if !entry.matches_key(number.to_bits(), 2) || entry.value != Value::Number(number) {
+                return false;
+            }
+            first += step;
+        }
+        true
+    }
+
     /// Return the inclusive range of one-based indices when it fits in the array.
     pub(crate) fn array_slice(&self, first: i64, last: i64) -> Option<&[Value]> {
         self.array.as_values()?.get(array_range(first, last)?)
@@ -3444,6 +3505,21 @@ mod allocation_tests {
                 assert_eq!(bulk.get(key), ordinary.get(key));
             }
         }
+    }
+
+    #[test]
+    fn integer_identity_checks_writes_in_the_shared_array_and_hash() {
+        let mut table = Table::default();
+        assert!(table.share_dense_sequence(40));
+        assert!(table.reserve_fresh_numeric_hash(40, usize::MAX));
+        assert_eq!(table.fill_reserved_numeric_hash(0, -1, 40, None), 40);
+        assert!(table.matches_integer_identity(40, -1, 80));
+        assert!(!table.matches_integer_identity(40, -1, 81));
+        table.set(Value::Number(-17.0), Value::Nil).unwrap();
+        assert!(!table.matches_integer_identity(40, -1, 80));
+        assert!(table.matches_integer_identity(40, -1, 57));
+        table.set(Value::Number(17.0), Value::Boolean(false)).unwrap();
+        assert!(!table.matches_integer_identity(40, -1, 57));
     }
 
     #[test]

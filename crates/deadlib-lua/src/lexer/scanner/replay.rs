@@ -78,13 +78,19 @@ impl ClosedTokens {
             return;
         }
 
-        // Record only after a second similar source. Independent chunks pay
-        // for comparing and retaining the bytes without building a token list.
+        // Retain the minimum matching suffix on first sight. The next
+        // matching chunk supplies the complete source and token offsets.
+        let record = suffix >= MIN_SUFFIX;
+        let retained = if record {
+            input
+        } else {
+            &input[input.len() - MIN_SUFFIX..]
+        };
         self.active.source.clear();
         self.active.tokens.clear();
-        if self.active.source.try_reserve_exact(input.len()).is_ok() {
-            self.active.source.extend_from_slice(input);
-            if suffix >= MIN_SUFFIX {
+        if self.active.source.try_reserve_exact(retained.len()).is_ok() {
+            self.active.source.extend_from_slice(retained);
+            if record {
                 self.mode = Mode::Record;
             }
         }

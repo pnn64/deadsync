@@ -112,6 +112,7 @@ impl std::ops::DerefMut for Emission {
 #[derive(Default)]
 struct Function {
     code: Vec<Emission>,
+    file_code_estimate: u16,
     /// The direct parser can redirect these exits through a source jump.
     pending_jumps: boolean::List,
     // An empty dense table keeps the function in consecutive-prefix mode.
@@ -149,6 +150,7 @@ impl Function {
     /// Restore the default state while keeping every buffer's capacity.
     fn reset(&mut self) {
         self.code.clear();
+        self.file_code_estimate = 0;
         self.pending_jumps = boolean::List::default();
         self.gc_maps.clear();
         self.gc_prefix_start = 0;
@@ -339,6 +341,10 @@ pub(crate) fn compile_closed_statements(
                 let mut compiler = Compiler::begin(ast, source, spare, Some(locale))?;
                 fallible::reserve(&mut compiler.tasks, 64)?;
                 fallible::reserve(&mut compiler.function.code, source.len() / 8 + 8)?;
+                let capacity = compiler.function.code.capacity();
+                if (512..4096).contains(&capacity) {
+                    compiler.function.file_code_estimate = capacity as u16;
+                }
                 compiler
             }
         };
@@ -1037,12 +1043,16 @@ impl<'a> Compiler<'a> {
             before
         };
         let hook = if op == Op::Close { 0 } else { self.line };
-        self.function.code.try_push(Emission {
+        let code = &mut self.function.code;
+        if code.len() == code.capacity() {
+            self.reserve_emission()?;
+        }
+        self.function.code.push(Emission {
             instruction: Instruction { op, a, b, c },
             line: self.line,
             live: u32::from(before) | (u32::from(after) << 16),
             hook,
-        })?;
+        });
         self.function.hook_visible += usize::from(op != Op::Close && self.line != 0);
         if op == Op::Move
             && (c == OPEN
@@ -1053,6 +1063,25 @@ impl<'a> Compiler<'a> {
             self.debug_line(0);
         }
         Ok(pc)
+    }
+
+    #[cold]
+    fn reserve_emission(&mut self) -> Result<(), Error> {
+        let function = &mut self.function;
+        let code = &mut function.code;
+        let estimate = usize::from(function.file_code_estimate);
+        // A closed file root can publish this allocation as its code block.
+        // Take one intermediate step before reaching twice the initial size.
+        if code.capacity() < 2 * estimate {
+            let capacity = if code.capacity() == estimate {
+                estimate + estimate / 2
+            } else {
+                2 * estimate
+            };
+            fallible::reserve_exact(code, capacity)
+        } else {
+            fallible::reserve(code, 1)
+        }
     }
     fn patch(&mut self, pc: usize) {
         self.function.code[pc].c = self.function.code.len() as u32;
