@@ -735,6 +735,10 @@ pub struct AppState {
     play_input_policy: InputRoutePolicy,
 }
 
+// Gameplay preparation loads Lua and builds the stage on the worker stack.
+// Debug builds need room for the stage's large temporaries as well as Lua calls.
+const GAMEPLAY_PREPARE_STACK_BYTES: usize = 32 * 1024 * 1024;
+
 struct PendingGameplayInit {
     receiver: std::sync::mpsc::Receiver<Result<GameplayState, String>>,
     finish: PendingGameplayFinish,
@@ -3037,6 +3041,7 @@ impl App {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let spawn = std::thread::Builder::new()
             .name("select-music-gameplay-preload".to_string())
+            .stack_size(GAMEPLAY_PREPARE_STACK_BYTES)
             .spawn(move || {
                 space::set_current_metrics(metrics);
                 let started = Instant::now();
@@ -10099,6 +10104,7 @@ impl App {
                     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
                     std::thread::Builder::new()
                         .name("practice-song-lua-prepare".to_string())
+                        .stack_size(GAMEPLAY_PREPARE_STACK_BYTES)
                         .spawn(move || {
                             let _ = sender.send(init());
                         })
@@ -10549,6 +10555,7 @@ impl App {
                     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
                     std::thread::Builder::new()
                         .name("song-lua-prepare".to_string())
+                        .stack_size(GAMEPLAY_PREPARE_STACK_BYTES)
                         .spawn(move || {
                             let _ = sender.send(init());
                         })

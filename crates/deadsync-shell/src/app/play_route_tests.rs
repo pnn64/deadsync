@@ -31,6 +31,7 @@ fn configured_themes_complete_song_route() {
         let child = ProcessCommand::new(&executable)
             .args(["--exact", TEST_NAME, "--nocapture"])
             .env(CHILD_THEME, theme)
+            .env_remove("RUST_MIN_STACK")
             .output()
             .expect("start the isolated play route");
         let output = String::from_utf8_lossy(&child.stdout);
