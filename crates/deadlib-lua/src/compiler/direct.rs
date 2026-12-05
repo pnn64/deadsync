@@ -20,7 +20,7 @@ pub(super) const HOOK_JUMP: u16 = 5;
 /// The ordinary parser handles syntax and resource checks this path cannot model.
 pub(crate) fn compile_direct(
     source: &[u8],
-    name: &[u8],
+    name: ChunkName<'_>,
     spare: &mut Spare,
 ) -> Result<Option<Program>, Error> {
     if source.len() > u32::MAX as usize {
@@ -1202,7 +1202,9 @@ mod tests {
         let mut spare = Spare::default();
         for &source in inputs {
             let general = crate::compile_named(source, name).unwrap();
-            let direct = compile_direct(source, name, &mut spare).unwrap().unwrap();
+            let direct = compile_direct(source, ChunkName::Bytes(name), &mut spare)
+                .unwrap()
+                .unwrap();
             let dump = |program: &Program| {
                 crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
             };
@@ -1237,7 +1239,9 @@ mod tests {
         let name = b"=fixed-return";
         for &source in inputs {
             let general = crate::compile_named(source, name).unwrap();
-            let direct = compile_direct(source, name, &mut spare).unwrap().unwrap();
+            let direct = compile_direct(source, ChunkName::Bytes(name), &mut spare)
+                .unwrap()
+                .unwrap();
             let dump = |program: &Program| {
                 crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
             };
@@ -1250,7 +1254,7 @@ mod tests {
         let mut source = vec![b'a'; 16 * 1024];
         source.extend_from_slice(b" = 5");
         let name = b"=long-name";
-        let direct = compile_direct(&source, name, &mut Spare::default())
+        let direct = compile_direct(&source, ChunkName::Bytes(name), &mut Spare::default())
             .unwrap()
             .unwrap();
         let general = crate::compile_named(&source, name).unwrap();
@@ -1273,7 +1277,9 @@ mod tests {
         let source = source.as_bytes();
         let name = b"=numeric-table";
         let mut spare = Spare::default();
-        let direct = compile_direct(source, name, &mut spare).unwrap().unwrap();
+        let direct = compile_direct(source, ChunkName::Bytes(name), &mut spare)
+            .unwrap()
+            .unwrap();
         let general = crate::compile_named(source, name).unwrap();
         let dump = |program: &Program| {
             crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
@@ -1283,7 +1289,7 @@ mod tests {
         let mut extra_statement = source.to_vec();
         extra_statement.extend_from_slice(b"data[1][1] = -1");
         assert!(
-            compile_direct(&extra_statement, name, &mut spare)
+            compile_direct(&extra_statement, ChunkName::Bytes(name), &mut spare)
                 .unwrap()
                 .is_none()
         );
@@ -1317,7 +1323,8 @@ mod tests {
         for &source in inputs {
             let name = b"=constructor";
             let general = crate::compile_named(source, name).unwrap();
-            let Some(direct) = compile_direct(source, name, &mut spare).unwrap() else {
+            let Some(direct) = compile_direct(source, ChunkName::Bytes(name), &mut spare).unwrap()
+            else {
                 eprintln!("direct fallback for {:?}", String::from_utf8_lossy(source));
                 failed = true;
                 continue;
@@ -1361,9 +1368,13 @@ mod tests {
             b"local x=1+2; f(\n(x==3\n)\n)",
         ] {
             assert!(
-                compile_direct(source, b"=unfolded", &mut Spare::default())
-                    .unwrap()
-                    .is_none()
+                compile_direct(
+                    source,
+                    ChunkName::Bytes(b"=unfolded"),
+                    &mut Spare::default()
+                )
+                .unwrap()
+                .is_none()
             );
         }
     }

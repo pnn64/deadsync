@@ -156,7 +156,7 @@ impl Spare {
         &mut self,
         mut ast: crate::parser::Ast,
         source: &[u8],
-        name: &[u8],
+        name: ChunkName<'_>,
         depth: usize,
         locale: u64,
         candidate: Option<source_templates::Candidate>,
@@ -261,14 +261,17 @@ impl Vm {
             return Ok(function);
         }
 
-        let program = Workspace::new(memory)?.run(|| {
-            compile(
-                bytes,
-                &self.strings.bytes[slot_index(name.0)],
-                depth,
-                &mut self.compile_spare,
-            )
-        })?;
+        let name_index = slot_index(name.0);
+        if !binary
+            && self.strings.bytes[name_index].len() > 512
+            && memory.uses_global_allocator()
+        {
+            self.strings.bytes[name_index].share_chunk_name()?;
+        }
+        let bytes = &self.strings.bytes[slot_index(source.0)];
+        let name = self.strings.bytes[name_index].chunk_name();
+        let program = Workspace::new(memory)?
+            .run(|| compile_named(bytes, name, depth, &mut self.compile_spare))?;
         let function = self.load_fresh(&program)?;
         if let Some(key) = key
             && key.locale == crate::locale::revision()
@@ -313,13 +316,24 @@ pub(super) fn compile(
     depth: usize,
     spare: &mut Spare,
 ) -> Result<Program, Error> {
+    compile_named(source, ChunkName::Bytes(name), depth, spare)
+}
+
+fn compile_named(
+    source: &[u8],
+    name: ChunkName<'_>,
+    depth: usize,
+    spare: &mut Spare,
+) -> Result<Program, Error> {
     if source.first() == Some(&27) {
-        return crate::chunk51::compile(source, name, depth);
+        return crate::chunk51::compile(source, name.bytes(), depth);
     }
     if crate::memory::compilation::active() || source.len() > SPARE_SOURCE_LIMIT {
         return crate::parser::Parser::with_native_depth(depth)?
             .resume(source, true)
-            .and_then(|ast| crate::compiler::compile(ast.expect("closed source"), source, name));
+            .and_then(|ast| {
+                crate::compiler::compile_named(ast.expect("closed source"), source, name)
+            });
     }
     if source.len() < 128
         && depth <= 96
@@ -334,7 +348,9 @@ pub(super) fn compile(
     }
     let parse_locale = crate::locale::revision();
     let preamble = source_templates::Preamble::scan(source);
-    if let Some(program) = spare.find_text(source, name, depth, parse_locale, preamble.as_ref()) {
+    if let Some(program) =
+        spare.find_text(source, name.bytes(), depth, parse_locale, preamble.as_ref())
+    {
         return program;
     }
     // Large sources qualify only for direct numeric table emission.
@@ -675,7 +691,7 @@ impl Loading {
                 .finish_text(
                     ast,
                     &self.source,
-                    &self.name,
+                    ChunkName::Bytes(&self.name),
                     self.native_depth,
                     self.parse_locale,
                     candidate,
@@ -685,7 +701,7 @@ impl Loading {
         let program = crate::compiler::compile_in(
             &mut ast,
             &self.source,
-            &self.name,
+            ChunkName::Bytes(&self.name),
             &mut spare.compiler,
             self.parse_locale,
         );
@@ -1314,7 +1330,7 @@ impl Vm {
                     self.compile_spare.finish_text(
                         job.parser.take_reader_input(),
                         bytes,
-                        &job.name,
+                        ChunkName::Bytes(&job.name),
                         job.native_depth,
                         job.parse_locale,
                         candidate,
@@ -1514,7 +1530,7 @@ impl Vm {
         let result = self.compile_spare.finish_text(
             ast,
             bytes,
-            &job.name,
+            ChunkName::Bytes(&job.name),
             job.native_depth,
             job.parse_locale,
             candidate,
@@ -1604,6 +1620,27 @@ mod allocation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_retains_a_long_chunk_name_after_its_string_is_collected() {
+        let mut vm = Vm::new();
+        let name = b"source name ".repeat(128);
+        let Value::String(source) = vm.try_intern(b"return 42").unwrap() else {
+            unreachable!("interned source")
+        };
+        let Value::String(name_id) = vm.try_intern(&name).unwrap() else {
+            unreachable!("interned name")
+        };
+        let original = vm.strings.bytes[slot_index(name_id.0)].as_ptr();
+        let function = vm.load_string_program(source, name_id, 0, false).unwrap();
+        let program = vm.functions[slot_index(function.0)].program;
+        let data = vm.programs[program].data.clone();
+        assert_eq!(data.name().as_ptr(), original);
+
+        vm.collect_garbage().unwrap();
+        assert!(!vm.strings.bytes.contains(name_id.0));
+        assert_eq!(data.name(), name);
+    }
 
     #[test]
     fn streamed_templates_preserve_observed_parser_roots_and_reuse_code_after_eof() {

@@ -26,7 +26,7 @@ pub(crate) mod short_strings;
 mod unique;
 pub(crate) use unique::Unique;
 pub(crate) mod text;
-pub(crate) use shared::Shared;
+pub(crate) use shared::{Shared, SharedOriginal};
 pub(crate) mod compilation;
 pub(crate) mod fallible;
 mod packed_code;

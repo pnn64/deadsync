@@ -278,6 +278,15 @@ impl<T: Send + Sync + 'static> SharedOriginal<T> {
     pub(crate) fn is_sole_owner(&self) -> bool {
         self.borrowed_shared().is_sole_owner()
     }
+
+    pub(crate) fn get_mut(&mut self) -> Option<&mut T> {
+        if !self.is_sole_owner() {
+            return None;
+        }
+        // SAFETY: this is the original value and the only owner. No weak
+        // references can create another owner during the exclusive borrow.
+        Some(unsafe { self.pointer().as_mut() })
+    }
 }
 
 impl<T: Send + Sync + 'static> Clone for SharedOriginal<T> {

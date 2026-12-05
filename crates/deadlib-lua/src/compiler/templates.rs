@@ -147,7 +147,14 @@ mod tests {
                 }
             }
             let mut ast = parser.resume(source.as_bytes(), true).unwrap().unwrap();
-            compile_in(&mut ast, source.as_bytes(), b"=leaf", spare, locale).unwrap()
+            compile_in(
+                &mut ast,
+                source.as_bytes(),
+                ChunkName::Bytes(b"=leaf"),
+                spare,
+                locale,
+            )
+            .unwrap()
         }
 
         let padding = "a".repeat(2048);
