@@ -192,6 +192,7 @@ fn compile_direct_mode<const EVALUATE: bool>(
         nil_run: None,
         has_table: false,
         needs_table: small_table,
+        global_names: [ShortGlobal::default(); 8],
     };
     let emitted = match parser.emit_root(large_numeric_table) {
         Ok(()) => true,
@@ -267,6 +268,15 @@ impl From<Value> for Expression {
     }
 }
 
+/// A small direct-mapped spelling cache. Eight bytes and their exact length
+/// identify a short name without hashing or visiting the constant pool again.
+#[derive(Clone, Copy, Default)]
+struct ShortGlobal {
+    head: u64,
+    length: u32,
+    one_based: u32,
+}
+
 struct Frontend<'a> {
     compiler: Compiler<'a>,
     scanner: DirectScanner,
@@ -278,6 +288,7 @@ struct Frontend<'a> {
     nil_run: Option<(usize, u8, u8)>,
     has_table: bool,
     needs_table: bool,
+    global_names: [ShortGlobal; 8],
 }
 
 impl Frontend<'_> {
@@ -382,6 +393,23 @@ impl Frontend<'_> {
             .find(|local| local.name.equals(&c.names, name, head))
         {
             return Ok(Value::Local(local.reg));
+        }
+        if name.len() <= 8 {
+            let slot = (head.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize;
+            let cached = self.global_names[slot];
+            if cached.one_based != 0 && cached.head == head && cached.length as usize == name.len()
+            {
+                return Ok(Value::Global(cached.one_based - 1));
+            }
+            let index = c.string_constant(spelling)?;
+            if let Some(one_based) = index.checked_add(1) {
+                self.global_names[slot] = ShortGlobal {
+                    head,
+                    length: name.len() as u32,
+                    one_based,
+                };
+            }
+            return Ok(Value::Global(index));
         }
         Ok(Value::Global(c.string_constant(spelling)?))
     }
