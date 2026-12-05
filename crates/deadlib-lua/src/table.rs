@@ -638,10 +638,51 @@ const _: () = {
     assert!(HashSlots::INITIAL * size_of::<u32>() % align_of::<Entry>() == 0);
 };
 
+/// A contiguous run of nonpositive integer keys whose values equal their keys.
+/// The first and last keys retain insertion order. Additional ordinary keyed
+/// entries follow this run, and changing a member materializes it.
+#[derive(Clone, Copy, Debug)]
+struct IdentityRange {
+    first: i64,
+    last: i64,
+}
+impl IdentityRange {
+    fn contains(self, number: i64) -> bool {
+        (self.first.min(self.last)..=self.first.max(self.last)).contains(&number)
+    }
+    fn key(self, key: Key) -> Option<i64> {
+        let Key::Number(bits) = key else {
+            return None;
+        };
+        let number = f64::from_bits(bits);
+        let integer = number as i64;
+        (integer as f64 == number && self.contains(integer)).then_some(integer)
+    }
+    fn len(self) -> usize {
+        self.first.abs_diff(self.last) as usize + 1
+    }
+    fn step(self) -> i64 {
+        if self.first <= self.last { 1 } else { -1 }
+    }
+    fn number_at(self, index: usize) -> i64 {
+        self.first + index as i64 * self.step()
+    }
+    fn pair(number: i64) -> (Value, Value) {
+        let value = Value::Number(number as f64);
+        (value, value)
+    }
+    fn pairs(self) -> impl Iterator<Item = (Value, Value)> {
+        (0..self.len()).map(move |index| Self::pair(self.number_at(index)))
+    }
+}
+
 #[derive(Debug)]
 struct HashPart {
     entries: Buffer<Entry, true>,
     slots: HashSlots,
+    // Native tables use these for the dead-key count and descending free
+    // position. Ordinary tables can instead encode an implicit range; the
+    // tag bit is above the maximum representable native node index.
     native_dead_keys: u32,
     last_free: u32,
     // In ordinary tables, a positive integer in the hash can migrate during
@@ -653,6 +694,24 @@ struct HashPart {
 }
 
 impl HashPart {
+    const IDENTITY_RANGE: u32 = 1 << 31;
+
+    #[inline]
+    fn identity_range(&self) -> Option<IdentityRange> {
+        if self.native_dead_keys & Self::IDENTITY_RANGE == 0 {
+            return None;
+        }
+        Some(IdentityRange {
+            first: -i64::from(self.native_dead_keys & !Self::IDENTITY_RANGE),
+            last: -i64::from(self.last_free),
+        })
+    }
+
+    #[inline]
+    fn has_native_dead_keys(&self) -> bool {
+        (self.native_dead_keys as i32) > 0
+    }
+
     #[inline]
     fn needs_rebuild(&self, entries: usize) -> bool {
         entries * 4 >= self.slots.len() * 3
@@ -1265,6 +1324,9 @@ impl Table {
 
     pub(crate) fn capture_parser_layout(&self, limit: usize) -> Option<ParserTableLayout> {
         let part = self.hash_part();
+        if part.identity_range().is_some() {
+            return None;
+        }
         let array = self.array.as_values()?;
         let bytes = size_of_val(array) + size_of_val(&*part.entries) + size_of_val(&*part.slots);
         if bytes > limit
@@ -1334,6 +1396,12 @@ impl Table {
             .map(|(i, v)| (Value::Number((i + 1) as f64), v))
             .chain(
                 self.hash_part()
+                    .identity_range()
+                    .into_iter()
+                    .flat_map(|range| range.pairs()),
+            )
+            .chain(
+                self.hash_part()
                     .entries
                     .iter()
                     .filter(|e| e.value != Value::Nil)
@@ -1344,7 +1412,7 @@ impl Table {
         let hash = self.hash_part();
         (self.metatable == 0
             && self.host_state == 0
-            && hash.native_dead_keys == 0
+            && !hash.has_native_dead_keys()
             && self.array.len() + hash.entries.len() <= budget)
             .then(|| (self.array.as_values().unwrap_or(&[]), &hash.entries[..]))
     }
@@ -1699,6 +1767,12 @@ impl Table {
         let Some(part) = &self.hash else {
             return false;
         };
+        if let Some(range) = part.identity_range()
+            && range.contains(first)
+            && range.contains(first + (count as i64 - 1) * step)
+        {
+            return true;
+        }
         let Some((_, Some(index))) = self.slot(Key::Number((first as f64).to_bits())) else {
             return false;
         };
@@ -1810,6 +1884,11 @@ impl Table {
         let Some(part) = &self.hash else {
             return Value::Nil;
         };
+        if let Some(range) = part.identity_range()
+            && let Some(number) = range.key(key)
+        {
+            return Value::Number(number as f64);
+        }
         if part.slots.is_empty() {
             return Value::Nil;
         }
@@ -1920,6 +1999,15 @@ impl Table {
 
     #[inline(never)]
     fn set_reserved_scalar_hash(&mut self, key: Key, value: Value, array_key: bool) -> bool {
+        if let Some(range) = self.hash_part().identity_range()
+            && let Some(number) = range.key(key)
+        {
+            if matches!(value, Value::Number(v) if v.to_bits() == (number as f64).to_bits()) {
+                self.touch_fields();
+                return true;
+            }
+            return false;
+        }
         let hash = key.hash();
         let Some((slot, entry)) = self.slot_hashed(key, hash) else {
             return value == Value::Nil;
@@ -1943,6 +2031,73 @@ impl Table {
         part.may_have_array_keys |= array_key;
         self.append_hash_entry(key, value, slot, index, hash);
         true
+    }
+
+    /// Record a new contiguous identity sequence without individual hash nodes.
+    /// The reservation is a bounded allocation, just like a fresh hash reserve.
+    pub(crate) fn install_identity_range(
+        &mut self,
+        first: i64,
+        step: i64,
+        count: usize,
+        growth: usize,
+    ) -> bool {
+        if !self.can_reserve_fresh_numeric_hash()
+            || !matches!(step, -1 | 1)
+            || !(32..=1 << 18).contains(&count)
+        {
+            return false;
+        }
+        let Some(last) = first.checked_add((count as i64 - 1) * step) else {
+            return false;
+        };
+        // Two spare native counters hold magnitudes up to i32::MAX.
+        // Larger or nonintegral keys retain the ordinary hash path.
+        if first > 0 || last > 0 || first < -i64::from(i32::MAX) || last < -i64::from(i32::MAX) {
+            return false;
+        }
+        let memory = self.array.memory().clone();
+        if !memory.uses_global_allocator() {
+            return false;
+        }
+        let bytes = Unique::<HashPart, HASH_STORAGE_WORDS>::allocation_bytes(&memory);
+        if bytes > growth {
+            return false;
+        }
+        let Ok(part) = self.ensure_hash_part() else {
+            return false;
+        };
+        part.native_dead_keys = HashPart::IDENTITY_RANGE | (-first) as u32;
+        part.last_free = (-last) as u32;
+        self.advance_fields_version(count as u32);
+        true
+    }
+
+    #[cold]
+    fn materialize_identity_range(&mut self) -> Result<(), Error> {
+        let part = self.hash_part_mut();
+        let range = part.identity_range().expect("identity range");
+        let count = range.len();
+        let old = part.entries.len();
+        let total = old.checked_add(count).ok_or_else(Error::memory)?;
+        let slots = Self::record_slots(total).ok_or_else(Error::memory)?;
+        // Preserve existing records and the implicit prefix until both
+        // reservations succeed; a failed write leaves their values unchanged.
+        part.entries.try_reserve_exact(count)?;
+        part.slots
+            .try_reserve_exact(slots.saturating_sub(part.slots.len()))?;
+        part.entries.resize(total, Entry::EMPTY);
+        part.entries.copy_within(0..old, count);
+        for index in 0..count {
+            let number = range.number_at(index) as f64;
+            part.entries[index] = Entry::new(Key::Number(number.to_bits()), Value::Number(number));
+        }
+        part.native_dead_keys = 0;
+        part.last_free = 0;
+        part.next_hash_hint.store(0, Ordering::Relaxed);
+        self.invalidate_trace();
+        self.rebuild(slots, total);
+        Ok(())
     }
 
     /// Fill a just-reserved hash with distinct, nonpositive integer keys.
@@ -2521,6 +2676,15 @@ impl Table {
         if self.native51 {
             return self.native_set(k, value, string_hash);
         }
+        if let Some(range) = self.hash_part().identity_range()
+            && let Some(number) = range.key(k)
+        {
+            if matches!(value, Value::Number(v) if v.to_bits() == (number as f64).to_bits()) {
+                self.touch_fields();
+                return Ok(());
+            }
+            self.materialize_identity_range()?;
+        }
         let array = array_index(key);
         if let Some(i) = array {
             let migrate = i == self.array.len() && self.hash_part().may_have_array_keys;
@@ -2904,48 +3068,57 @@ impl Table {
             .map_err(|_| Error::new(ErrorKind::Runtime, 0, "invalid key to 'next'"))
     }
     pub(crate) fn next_entry(&self, key: Value) -> Result<Option<(Value, Value)>, InvalidNextKey> {
-        let (array, hash) = if key == Value::Nil {
-            (0, 0)
+        let (array, hash, begin_identity) = if key == Value::Nil {
+            (0, 0, true)
         } else if let Some(i) = array_index(key).filter(|&i| i < self.array.len()) {
-            (i + 1, 0)
+            (i + 1, 0, true)
         } else {
             let key = Key::from_value(key).ok_or(InvalidNextKey)?;
-            let (bits, kind) = key.identity();
-            let hints = self.hash_part().next_hash_hint.load(Ordering::Relaxed);
-            let first = hints as u32 as usize;
-            let second = (hints >> 32) as u32 as usize;
-            let index = if first != 0
-                && self
-                    .hash_part()
-                    .entries
-                    .get(first - 1)
-                    .is_some_and(|entry| entry.matches_next(bits, kind))
+            if let Some(range) = self.hash_part().identity_range()
+                && let Some(number) = range.key(key)
             {
-                first - 1
-            } else if second != 0
-                && self
-                    .hash_part()
-                    .entries
-                    .get(second - 1)
-                    .is_some_and(|entry| entry.matches_next(bits, kind))
-            {
-                second - 1
+                if number != range.last {
+                    return Ok(Some(IdentityRange::pair(number + range.step())));
+                }
+                (self.array.len(), 0, false)
             } else {
-                self.slot(key)
-                    .and_then(|(_, index)| index)
-                    .or_else(|| {
-                        self.native51
-                            .then(|| {
-                                self.hash_part()
-                                    .entries
-                                    .iter()
-                                    .position(|entry| entry.matches_next(bits, kind))
-                            })
-                            .flatten()
-                    })
-                    .ok_or(InvalidNextKey)?
-            };
-            (self.array.len(), index + 1)
+                let (bits, kind) = key.identity();
+                let hints = self.hash_part().next_hash_hint.load(Ordering::Relaxed);
+                let first = hints as u32 as usize;
+                let second = (hints >> 32) as u32 as usize;
+                let index = if first != 0
+                    && self
+                        .hash_part()
+                        .entries
+                        .get(first - 1)
+                        .is_some_and(|entry| entry.matches_next(bits, kind))
+                {
+                    first - 1
+                } else if second != 0
+                    && self
+                        .hash_part()
+                        .entries
+                        .get(second - 1)
+                        .is_some_and(|entry| entry.matches_next(bits, kind))
+                {
+                    second - 1
+                } else {
+                    self.slot(key)
+                        .and_then(|(_, index)| index)
+                        .or_else(|| {
+                            self.native51
+                                .then(|| {
+                                    self.hash_part()
+                                        .entries
+                                        .iter()
+                                        .position(|entry| entry.matches_next(bits, kind))
+                                })
+                                .flatten()
+                        })
+                        .ok_or(InvalidNextKey)?
+                };
+                (self.array.len(), index + 1, false)
+            }
         };
         if let ArrayStorage::Scalars(ScalarArray::Values(values)) = &self.array {
             if let Some(offset) = values[array..]
@@ -2982,6 +3155,9 @@ impl Table {
         let Some(part) = &self.hash else {
             return Ok(None);
         };
+        if begin_identity && let Some(range) = part.identity_range() {
+            return Ok(Some(IdentityRange::pair(range.first)));
+        }
         let Some(entry) = part.entries.get(hash) else {
             return Ok(None);
         };
@@ -3009,6 +3185,82 @@ mod allocation_tests {
     use crate::allocation_probe::probe;
     fn hash_key(n: i32) -> Value {
         Value::Number(-f64::from(n))
+    }
+
+    #[test]
+    fn implicit_integer_hashes_retain_lookup_iteration_and_mutation_order() {
+        let mut table = Table::default();
+        table.set(Value::Number(1.), Value::Boolean(true)).unwrap();
+        assert!(table.install_identity_range(0, -1, 64, usize::MAX));
+        assert!(table.hash_part().identity_range().is_some());
+        assert!(table.matches_integer_identity(0, -1, 64));
+        for number in -63..=0 {
+            assert_eq!(table.get_integer(number), Value::Number(number as f64));
+        }
+        assert_eq!(table.get(Value::Number(-64.)), Value::Nil);
+        table.set(Value::Boolean(false), Value::Number(7.)).unwrap();
+        assert!(table.hash_part().identity_range().is_some());
+        let expected: Vec<_> = std::iter::once((Value::Number(1.), Value::Boolean(true)))
+            .chain((0..64).map(|offset| IdentityRange::pair(-offset)))
+            .chain(std::iter::once((Value::Boolean(false), Value::Number(7.))))
+            .collect();
+        assert_eq!(table.pairs().collect::<Vec<_>>(), expected);
+        let mut key = Value::Nil;
+        for &(expected_key, expected_value) in &expected {
+            assert_eq!(
+                table.next(key).unwrap(),
+                Some((expected_key, expected_value))
+            );
+            key = expected_key;
+        }
+        assert_eq!(table.next(key).unwrap(), None);
+        let (result, stats) = probe(1, || table.set(Value::Number(-31.), Value::Nil));
+        assert!(result.is_err());
+        assert_eq!(stats.attempts, 1);
+        assert_eq!(table.pairs().collect::<Vec<_>>(), expected);
+        table.set(Value::Number(-31.), Value::Nil).unwrap();
+        assert!(table.hash_part().identity_range().is_none());
+        assert_eq!(
+            table.next(Value::Number(-31.)).unwrap(),
+            Some(IdentityRange::pair(-32))
+        );
+        assert_eq!(table.get(Value::Number(-31.)), Value::Nil);
+        assert_eq!(table.get(Value::Boolean(false)), Value::Number(7.));
+        assert_eq!(table.pairs().count(), expected.len() - 1);
+    }
+
+    #[test]
+    fn ascending_implicit_integer_hashes_have_the_first_insertion_order() {
+        let mut table = Table::default();
+        assert!(table.install_identity_range(-80, 1, 81, usize::MAX));
+        assert_eq!(
+            table.next(Value::Nil).unwrap(),
+            Some(IdentityRange::pair(-80))
+        );
+        assert_eq!(
+            table.next(Value::Number(-1.)).unwrap(),
+            Some(IdentityRange::pair(0))
+        );
+        assert_eq!(table.next(Value::Number(0.)).unwrap(), None);
+        assert_eq!(table.get(Value::Number(-0.)), Value::Number(0.));
+        // Zero keys are canonical, but assigning a negative-zero value
+        // must retain its sign, which is observable in Lua arithmetic.
+        table.set(Value::Number(0.), Value::Number(-0.)).unwrap();
+        assert!(matches!(
+            table.get(Value::Number(0.)),
+            Value::Number(v) if v.to_bits() == (-0.0f64).to_bits()
+        ));
+        assert!(table.hash_part().identity_range().is_none());
+        let mut table = Table::default();
+        assert!(table.install_identity_range(-80, 1, 81, usize::MAX));
+        table
+            .set(Value::Number(-42.), Value::Boolean(true))
+            .unwrap();
+        assert_eq!(table.get(Value::Number(-42.)), Value::Boolean(true));
+        assert_eq!(
+            table.next(Value::Number(-43.)).unwrap(),
+            Some((Value::Number(-42.), Value::Boolean(true)))
+        );
     }
 
     #[test]

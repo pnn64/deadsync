@@ -71,7 +71,7 @@ impl Table {
     }
 
     pub(crate) fn retire_native_keys_in_trace_slice(&mut self, cursor: usize, budget: usize) {
-        if self.hash_part().native_dead_keys == 0 {
+        if !self.hash_part().has_native_dead_keys() {
             return;
         }
         let start = cursor >> 1;
