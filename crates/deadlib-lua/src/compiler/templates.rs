@@ -110,7 +110,7 @@ impl Compiler<'_> {
                 || cached.bytes(self.source) == source.bytes(self.source))
         {
             let prototype = self.prototypes[origin as usize].reuse_leaf(origin, line)?;
-            self.prototypes.try_push(prototype)?;
+            Self::push_prototype(&mut self.prototypes, prototype)?;
             return Ok(Some(id));
         }
         if let Some(locale) = self.template_locale
@@ -119,7 +119,7 @@ impl Compiler<'_> {
             && *cached.source == *source.bytes(self.source)
         {
             let prototype = cached.shared.for_owner(id, line);
-            self.prototypes.try_push(prototype)?;
+            Self::push_prototype(&mut self.prototypes, prototype)?;
             slot.current = Some((source, id));
             return Ok(Some(id));
         }

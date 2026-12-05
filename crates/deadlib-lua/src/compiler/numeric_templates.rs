@@ -185,7 +185,7 @@ impl Compiler<'_> {
             cached
                 .prototype
                 .substitute_leaf_constants(owner, line, values.try_into_boxed_slice()?);
-        self.prototypes.try_push(prototype)?;
+        Self::push_prototype(&mut self.prototypes, prototype)?;
         Ok(Some(id))
     }
 
