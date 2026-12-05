@@ -34,7 +34,9 @@ struct CachedLeaf {
 struct Slot {
     current: Option<(Source, u32)>,
     seen: Option<(u64, u64)>,
-    cached: Option<CachedLeaf>,
+    // Retained bodies are much less common than one-compile observations.
+    // Allocate their larger owner only on the second sighting.
+    cached: Option<Box<CachedLeaf>>,
 }
 
 #[derive(Default)]
@@ -79,10 +81,10 @@ impl Templates {
                 // still compare every byte of the source fragment.
                 if slot.seen == Some(key) {
                     let bytes = source.bytes(input).try_boxed()?;
-                    slot.cached = Some(CachedLeaf {
+                    slot.cached = Some(fallible::boxed(CachedLeaf {
                         source: bytes,
                         shared: prototype.retain_leaf(id)?,
-                    });
+                    })?);
                 } else {
                     slot.seen = Some(key);
                     slot.cached = None;
@@ -221,3 +223,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Slot>() <= 64);

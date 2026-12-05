@@ -1691,7 +1691,7 @@ impl Vm {
                 self.gc_new_value(Value::Function(old_entry));
                 return Ok(old_entry);
             }
-            self.functions.try_reserve(1)?;
+            self.functions.try_reserve_medium(1)?;
             let upvalues = self.entry_upvalues(program)?;
             let entry = self.insert_closure(Closure {
                 program: index,
@@ -1765,7 +1765,7 @@ impl Vm {
         // All fallible work precedes publishing a program, closure or cell.
         // No collection or callback occurs between these reserved insertions.
         self.programs.try_reserve(1)?;
-        self.functions.try_reserve(1)?;
+        self.functions.try_reserve_medium(1)?;
         let upvalues = self.entry_upvalues(program)?;
         let bytes = gc::program_bytes(&loaded);
         let index = slot_index(self.programs.insert(loaded));
@@ -2858,7 +2858,7 @@ impl Vm {
                             .len();
                         let mut upvalues = self.take_captures(len)?;
                         self.functions
-                            .try_reserve(1)
+                            .try_reserve_medium(1)
                             .map_err(|_| self.memory_failure())?;
                         for index in 0..len {
                             let capture = if i.b == 0 {

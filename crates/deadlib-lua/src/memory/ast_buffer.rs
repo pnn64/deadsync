@@ -104,6 +104,30 @@ impl<T> AstBuffer<T> {
         *self = Self::from_vec(values);
         Ok(())
     }
+    pub(crate) fn try_resize_copy(&mut self, len: usize, value: T) -> Result<(), Error>
+    where
+        T: Copy,
+    {
+        if len <= self.len {
+            self.truncate(len);
+            return Ok(());
+        }
+        let additional = len - self.len;
+        self.try_reserve(additional)?;
+        // SAFETY: the reserved tail consists of uninitialized exclusive slots.
+        let tail = unsafe {
+            slice::from_raw_parts_mut(
+                self.pointer
+                    .as_ptr()
+                    .add(self.len)
+                    .cast::<std::mem::MaybeUninit<T>>(),
+                additional,
+            )
+        };
+        tail.fill(std::mem::MaybeUninit::new(value));
+        self.len = len;
+        Ok(())
+    }
     #[inline]
     pub(crate) fn try_push(&mut self, element: T) -> Result<(), Error> {
         self.try_reserve(1)?;

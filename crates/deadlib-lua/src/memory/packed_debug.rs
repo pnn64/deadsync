@@ -38,7 +38,7 @@ const TEMPORARIES: usize = 6;
 
 #[derive(Clone)]
 enum Ends {
-    Narrow([u32; 7]),
+    Narrow([u16; 7]),
     Wide(Box<[usize; 7]>),
 }
 
@@ -51,8 +51,8 @@ impl Default for Ends {
 impl Ends {
     fn try_new(ends: [usize; 7]) -> Result<Self, Error> {
         // All sections are ordered, so the last end bounds every offset.
-        if ends[TEMPORARIES] <= u32::MAX as usize {
-            Ok(Self::Narrow(ends.map(|end| end as u32)))
+        if ends[TEMPORARIES] <= u16::MAX as usize {
+            Ok(Self::Narrow(ends.map(|end| end as u16)))
         } else {
             Ok(Self::Wide(fallible::boxed(ends)?))
         }
@@ -389,7 +389,12 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn debug_section_offsets_use_the_wide_layout_when_needed() {
-        for last in [u32::MAX as usize, u32::MAX as usize + 1] {
+        for last in [
+            u16::MAX as usize,
+            u16::MAX as usize + 1,
+            u32::MAX as usize,
+            u32::MAX as usize + 1,
+        ] {
             let expected = [0, 0, 12, 24, 48, last, last];
             let ends = Ends::try_new(expected).unwrap();
             for (section, end) in expected.into_iter().enumerate() {
@@ -397,7 +402,7 @@ mod tests {
             }
             assert_eq!(
                 ends.heap_bytes(),
-                if last > u32::MAX as usize {
+                if last > u16::MAX as usize {
                     size_of::<[usize; 7]>()
                 } else {
                     0
@@ -523,5 +528,29 @@ mod tests {
         assert_eq!(copy.active_lines(), [3, 17]);
         assert_eq!(copy.names(), names.bytes);
         assert_eq!(copy.temporaries(), [1, 2]);
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Ends>() == 16);
+
+#[cfg(test)]
+#[test]
+fn narrow_debug_ends_retain_large_offsets() {
+    for end in [0, u16::MAX as usize, u16::MAX as usize + 1, usize::MAX] {
+        let values = [
+            0,
+            1.min(end),
+            2.min(end),
+            3.min(end),
+            4.min(end),
+            5.min(end),
+            end,
+        ];
+        let ends = Ends::try_new(values).unwrap();
+        assert_eq!(matches!(ends, Ends::Narrow(_)), end <= u16::MAX as usize);
+        for (i, value) in values.into_iter().enumerate() {
+            assert_eq!(ends.get(i), value);
+        }
     }
 }

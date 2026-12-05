@@ -275,7 +275,7 @@ impl Vm {
             let program = slot_index(program);
             let prototype = self.programs[program].data.entry as usize;
             self.functions
-                .try_reserve(1)
+                .try_reserve_medium(1)
                 .map_err(|_| self.memory_failure())?;
             self.reserve_gc_new_value()?;
             let function = self.insert_closure(Closure {

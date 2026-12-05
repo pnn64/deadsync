@@ -133,9 +133,10 @@ impl<T> Arena<T> {
             && total <= self.generations.capacity()
             && total <= self.free.capacity()
             && total.div_ceil(64) <= self.marks.capacity()
-            && self.identities.as_ref().is_none_or(|identities| {
-                total.div_ceil(IDENTITY_PAGE) <= identities.pages.len()
-            })
+            && self
+                .identities
+                .as_ref()
+                .is_none_or(|identities| total.div_ceil(IDENTITY_PAGE) <= identities.pages.len())
     }
 
     pub fn insert(&mut self, value: T) -> u64 {
@@ -144,15 +145,20 @@ impl<T> Arena<T> {
     /// Reserve several future insertions without publishing any identities.
     #[inline]
     pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), Error> {
-        self.reserve_slots::<false, false>(additional)
-    }
-
-    pub(crate) fn try_reserve_exact(&mut self, additional: usize) -> Result<(), Error> {
-        self.reserve_slots::<true, false>(additional)
+        self.reserve_slots::<false, false, false>(additional)
     }
 
     #[inline]
-    fn reserve_slots<const EXACT: bool, const COMPACT: bool>(
+    pub(crate) fn try_reserve_medium(&mut self, additional: usize) -> Result<(), Error> {
+        self.reserve_slots::<false, false, true>(additional)
+    }
+
+    pub(crate) fn try_reserve_exact(&mut self, additional: usize) -> Result<(), Error> {
+        self.reserve_slots::<true, false, false>(additional)
+    }
+
+    #[inline]
+    fn reserve_slots<const EXACT: bool, const COMPACT: bool, const MEDIUM: bool>(
         &mut self,
         additional: usize,
     ) -> Result<(), Error> {
@@ -172,21 +178,22 @@ impl<T> Arena<T> {
         if self.has_reserved_slots(total) {
             return Ok(());
         }
-        self.grow_slots::<EXACT, COMPACT>(additional, total, marks)
+        self.grow_slots::<EXACT, COMPACT, MEDIUM>(additional, total, marks)
     }
 
     /// The free list covers every slot, so removing objects never allocates.
     #[cold]
-    fn grow_slots<const EXACT: bool, const COMPACT: bool>(
+    fn grow_slots<const EXACT: bool, const COMPACT: bool, const MEDIUM: bool>(
         &mut self,
         additional: usize,
         total: usize,
         marks: usize,
     ) -> Result<(), Error> {
         let capacity = self.values.capacity();
-        let compact = COMPACT && capacity >= 512 && self.memory().uses_global_allocator();
-        // Intern arenas retain their high-water mark across sweeps. Grow
-        // their large columns together in smaller increments.
+        let compact = ((COMPACT && capacity >= 512) || (MEDIUM && (32..256).contains(&capacity)))
+            && self.memory().uses_global_allocator();
+        // Intern and closure arenas retain their high-water mark across
+        // sweeps. Grow their columns together in smaller size classes.
         let total = if compact {
             if total > capacity {
                 let next = if capacity < 4096 {
@@ -207,7 +214,11 @@ impl<T> Arena<T> {
         } else {
             total
         };
-        let additional = if compact { total - self.values.len() } else { additional };
+        let additional = if compact {
+            total - self.values.len()
+        } else {
+            additional
+        };
         let marks = if compact { total.div_ceil(64) } else { marks };
         let exact = EXACT || compact;
         let before = self.storage_bytes();
@@ -240,7 +251,7 @@ impl<T> Arena<T> {
             self.values[slot as usize] = Some(value);
             slot as usize
         } else {
-            self.reserve_slots::<false, COMPACT>(1)?;
+            self.reserve_slots::<false, COMPACT, false>(1)?;
             let slot = self.values.len();
             self.values.push(Some(value));
             self.generations.push(1);
@@ -634,4 +645,21 @@ mod tests {
         assert_eq!(arena.sweep_some(&mut cursor, usize::MAX), count as u64);
         assert_eq!(arena.live_len(), 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn medium_arena_reservations_keep_all_columns_ready() {
+    let mut arena = Arena::<u64>::default();
+    arena.try_reserve_exact(32).unwrap();
+    arena.try_reserve_medium(33).unwrap();
+    assert_eq!(arena.values.capacity(), 48);
+    assert!(arena.has_reserved_slots(48));
+    for value in 0..48 {
+        let id = arena.try_insert(value).unwrap();
+        assert_eq!(arena.get(id), Some(&value));
+    }
+    arena.try_reserve_medium(1).unwrap();
+    assert_eq!(arena.values.capacity(), 64);
+    assert!(arena.has_reserved_slots(64));
 }
