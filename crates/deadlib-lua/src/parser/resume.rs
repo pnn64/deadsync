@@ -760,6 +760,16 @@ impl Parser {
         std::mem::take(&mut self.ast)
     }
 
+    pub(crate) fn closed_code_workspace(
+        &mut self,
+        count: usize,
+    ) -> Option<&mut [std::mem::MaybeUninit<u32>]> {
+        use crate::memory::PackedCode;
+        debug_assert!(self.finished && self.ast.exprs.is_empty());
+        PackedCode::fits_scratch(count, &self.ast.exprs)
+            .then(|| PackedCode::scratch_words(count, &mut self.ast.exprs))
+    }
+
     pub(crate) fn discard_reader_input(&mut self) -> Result<(), Error> {
         self.started = false;
         self.finished = false;
