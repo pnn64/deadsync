@@ -418,20 +418,20 @@ impl Parser {
         // at the usual rate only up to the source-reuse limit.
         let auxiliary_source = source.min(SOURCE_REUSE_LIMIT);
         self.ast.stmts.try_reserve(auxiliary_source / 32 + 4)?;
-        fallible::reserve(&mut self.ast.ids, auxiliary_source / 8 + 8)?;
+        self.ast.ids.try_reserve(auxiliary_source / 8 + 8)?;
         Ok(())
     }
     /// Publish a one-element identifier list directly; no list is being moved.
     fn one(&mut self, id: usize) -> Result<Span, Error> {
         let mark = self.scratch.ids.len();
         self.scratch.ids.try_push(id)?;
-        publish(&mut self.ast.ids, &mut self.scratch.ids, mark)
+        publish_syntax(&mut self.ast.ids, &mut self.scratch.ids, mark)
     }
     fn publish_ids(&mut self, mark: usize) -> Result<Span, Error> {
-        publish(&mut self.ast.ids, &mut self.scratch.ids, mark)
+        publish_syntax(&mut self.ast.ids, &mut self.scratch.ids, mark)
     }
     fn publish_names(&mut self, mark: usize) -> Result<Span, Error> {
-        publish(&mut self.ast.names, &mut self.scratch.names, mark)
+        publish_syntax(&mut self.ast.names, &mut self.scratch.names, mark)
     }
     fn for_values(
         &mut self,

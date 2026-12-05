@@ -473,8 +473,8 @@ pub(crate) struct Ast {
     pub exprs: crate::memory::AstBuffer<(Expr, SourceSpan)>,
     pub stmts: crate::memory::AstBuffer<(Stmt, u32)>,
     /// Statement and expression identifier lists.
-    pub ids: Vec<usize>,
-    pub names: Vec<Lexeme>,
+    pub ids: crate::memory::AstBuffer<usize>,
+    pub names: crate::memory::AstBuffer<Lexeme>,
     pub fields: Vec<TableField>,
     overflow_fields: Vec<(Option<ExprId>, ExprId)>,
     number_records: Vec<NumberRecord>,
@@ -566,8 +566,6 @@ impl Ast {
     }
 
     fn add_name(&mut self, name: Lexeme) -> Result<usize, Error> {
-        use crate::memory::fallible::VecExt;
-
         let index = self.names.len();
         self.names.try_push(name)?;
         Ok(index)
@@ -595,8 +593,8 @@ impl Ast {
     }
     /// Pool storage, including owned names.
     pub(crate) fn list_bytes(&self) -> usize {
-        self.ids.capacity() * size_of::<usize>()
-            + self.names.capacity() * size_of::<Lexeme>()
+        self.ids.allocated_capacity() * size_of::<usize>()
+            + self.names.allocated_capacity() * size_of::<Lexeme>()
             + self.names.iter().map(|n| n.heap_bytes()).sum::<usize>()
             + self.fields.capacity() * size_of::<TableField>()
             + self.overflow_fields.capacity() * size_of::<(Option<ExprId>, ExprId)>()
@@ -618,6 +616,23 @@ pub(crate) fn publish<T>(
     u32::try_from(end).map_err(|_| Error::memory())?;
     crate::memory::fallible::reserve(pool, len)?;
     pool.extend(scratch.drain(mark..));
+    Ok(Span {
+        start,
+        len: len as u32,
+    })
+}
+
+/// Publish a completed list into the optionally scoped syntax arena.
+fn publish_syntax<T>(
+    pool: &mut crate::memory::AstBuffer<T>,
+    scratch: &mut Vec<T>,
+    mark: usize,
+) -> Result<Span, Error> {
+    let len = scratch.len() - mark;
+    let start = u32::try_from(pool.len()).map_err(|_| Error::memory())?;
+    let end = pool.len().checked_add(len).ok_or_else(Error::memory)?;
+    u32::try_from(end).map_err(|_| Error::memory())?;
+    pool.move_tail_from(scratch, mark)?;
     Ok(Span {
         start,
         len: len as u32,

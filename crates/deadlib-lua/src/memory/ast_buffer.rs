@@ -117,6 +117,24 @@ impl<T> AstBuffer<T> {
         unsafe { self.pointer.as_ptr().add(self.len).write(element) };
         self.len += 1;
     }
+    /// Transfer a completed tail without allocating another intermediate list.
+    pub(crate) fn move_tail_from(&mut self, source: &mut Vec<T>, mark: usize) -> Result<(), Error> {
+        let len = source.len().checked_sub(mark).expect("scratch tail");
+        self.try_reserve(len)?;
+        // SAFETY: the destination has enough uninitialized, disjoint capacity,
+        // and the source tail consists of len initialized values. Transfer their
+        // ownership by shortening the source before publishing the new length.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                source.as_ptr().add(mark),
+                self.pointer.as_ptr().add(self.len),
+                len,
+            );
+            source.set_len(mark);
+        }
+        self.len += len;
+        Ok(())
+    }
     pub(crate) fn clear(&mut self) {
         self.truncate(0);
     }
