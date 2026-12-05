@@ -316,7 +316,7 @@ mod tests {
         let mut input_samples = Vec::new();
         for cue in UiCue::ALL
             .into_iter()
-            .filter(|cue| *cue != UiCue::Screenshot)
+            .filter(|cue| !matches!(cue, UiCue::Screenshot | UiCue::TitleMove))
         {
             let Some(UiSound::EmbeddedWav { bytes, .. }) = OpenItgTheme::SOUNDS.cue(cue) else {
                 panic!("{cue:?} should own embedded audio");
@@ -376,5 +376,22 @@ mod tests {
         ] {
             assert_eq!(output_mode_choice(output_mode(choice)), choice);
         }
+    }
+
+    #[test]
+    fn openitg_title_move_loads_from_the_bundled_ogg() {
+        use deadlib_audio::stream::{OutputFormat, load_and_resample_sfx};
+        use deadsync_theme_openitg::OpenItgTheme;
+
+        let Some(UiSound::File(path)) = OpenItgTheme::SOUNDS.cue(UiCue::TitleMove) else {
+            panic!("expected a dedicated title movement sound");
+        };
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path);
+        let format = OutputFormat {
+            sample_rate_hz: 48_000,
+            channels: 2,
+        };
+        let samples = load_and_resample_sfx(&path, format, Default::default()).unwrap();
+        assert!(samples.iter().any(|&sample| sample.abs() > 500));
     }
 }

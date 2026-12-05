@@ -9520,18 +9520,6 @@ impl App {
     }
 
     fn prepare_screen_state(&mut self, prev: CurrentScreen, target: CurrentScreen) {
-        if prev == CurrentScreen::Init && target != CurrentScreen::Init
-            && let Some(intro) = self.state.screens.attract.as_mut()
-        {
-            self.audio.stop_music();
-            if intro.demo.is_some() {
-                self.audio.stop_mine_sfx();
-            }
-            if let Some(backend) = self.backend.as_mut() {
-                self.dynamic_media.set_background(&mut self.asset_manager, backend, None, 0.0, false);
-            }
-            intro.reset();
-        }
         // A preview's audio stops with the screen; its download stops here,
         // and so does a pack sync measure that is still running. So does a
         // rip still looking for songs -- every counted request it would go on
