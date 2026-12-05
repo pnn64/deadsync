@@ -379,6 +379,22 @@ pub(crate) fn compile_closed_statements(
     c.function.debug_stack = stack;
     c.emit(Op::Return, 0, 0, 0)?;
     let recycle_root = c.prototypes.is_empty();
+    let count = c.function.code.len();
+    // Publish roots with children from their emission block when the
+    // allocation is close to the size of the finished code.
+    if !recycle_root
+        && count >= 1024
+        && c.function.code.capacity() - count <= count * 2 / 3
+        && let Some(scratch) = parser.closed_code_workspace(count)
+        && let Some(child) = c.spare.iter_mut().max_by_key(|child| child.code.capacity())
+    {
+        // The root emitter becomes the published code. Keep a finished
+        // child's cleared emitter for the next chunk's root.
+        let next = std::mem::take(&mut child.code);
+        let program = c.finish_root::<true>(spare, false, name, scratch)?;
+        spare.functions.last_mut().expect("root emitter").code = next;
+        return Ok(program);
+    }
     c.finish_root::<false>(spare, recycle_root, name, &mut [])
 }
 
