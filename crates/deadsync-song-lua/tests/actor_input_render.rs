@@ -119,15 +119,11 @@ mod renderer {
             SongLuaCompileContext, SongLuaInputEvent, SongLuaInputType, SongLuaNoteskinResolver,
             compile_song_lua_layers,
         };
-        use winit::{
-            dpi::PhysicalSize, event_loop::EventLoop,
-            platform::windows::EventLoopBuilderExtWindows, window::Window,
-        };
+        use deadlib_window::{dpi::PhysicalSize, event_loop::EventLoop, window::Window};
         let metrics = deadlib_present::space::Metrics::centered(64.0, 48.0);
         deadlib_present::space::set_current_metrics(metrics);
         deadlib_present::space::set_current_window_px(64, 48);
         let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
-        #[expect(deprecated, reason = "hidden pixel fixture needs no event dispatch")]
         let window = Arc::new(
             event_loop
                 .create_window(

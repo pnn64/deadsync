@@ -53,7 +53,7 @@ serde_json = "1.0.154"
 sha2 = "0.11.1"
 smallvec = "1.16.5"
 ureq = { version = "3.5.2", features = ["rustls"] }
-winit = "0.30.13"
+deadlib-window = { path = "../deadlib-window" }
 zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]

@@ -155,9 +155,9 @@ use deadsync_theme_simply_love::{
         select_course, select_mode, select_music, select_style, test_lights,
     },
 };
-use winit::{
+use deadlib_window::{
     application::ApplicationHandler,
-    event::{StartCause, WindowEvent},
+    event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::Window,
 };
@@ -9316,25 +9316,19 @@ impl App {
     fn handle_unix_window_keyboard_fallback(
         &mut self,
         event_loop: &ActiveEventLoop,
-        key_event: &winit::event::KeyEvent,
+        key_event: &deadlib_window::event::KeyEvent<'_>,
     ) {
-        use winit::event::ElementState;
-        use winit::keyboard::PhysicalKey;
-
         if deadlib_input_native::unix_raw_keyboard_backend_active() || !self.accepts_live_input() {
             return;
         }
-        let PhysicalKey::Code(code) = key_event.physical_key else {
-            return;
-        };
-        let Some(code) = deadlib_platform::input::key_code_from_winit(code) else {
+        let Some(code) = key_event.code else {
             return;
         };
         self.handle_live_key_event(
             event_loop,
             RawKeyboardEvent {
                 code,
-                pressed: key_event.state == ElementState::Pressed,
+                pressed: key_event.pressed,
                 repeat: key_event.repeat,
                 timestamp: Instant::now(),
                 host_nanos: host_time::now_nanos(),
@@ -11100,7 +11094,7 @@ impl App {
 }
 
 impl ApplicationHandler<UserEvent> for App {
-    fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop) {
         self.state
             .shell
             .gameplay_input_trace
@@ -11237,7 +11231,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        window_id: winit::window::WindowId,
+        window_id: deadlib_window::window::WindowId,
         event: WindowEvent,
     ) {
         let Some(window) = self.window.clone() else {
@@ -11309,22 +11303,12 @@ impl ApplicationHandler<UserEvent> for App {
                     self.request_redraw(&window, reason);
                 }
             }
-            WindowEvent::KeyboardInput {
-                event: key_event, ..
-            } => {
+            WindowEvent::KeyboardInput { event: key_event } => {
                 if !self.accepts_live_input() {
                     return;
                 }
-                if key_event.state == winit::event::ElementState::Pressed
-                    && let Some(text) = key_event.text.as_deref()
-                {
-                    let typed_by = match key_event.physical_key {
-                        winit::keyboard::PhysicalKey::Code(code) => {
-                            deadlib_platform::input::key_code_from_winit(code)
-                        }
-                        winit::keyboard::PhysicalKey::Unidentified(_) => None,
-                    };
-                    self.handle_key_text(event_loop, text, typed_by, key_event.repeat);
+                if key_event.pressed && let Some(text) = key_event.text {
+                    self.handle_key_text(event_loop, text, key_event.code, key_event.repeat);
                 }
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 self.handle_unix_window_keyboard_fallback(event_loop, &key_event);
@@ -11341,7 +11325,6 @@ impl ApplicationHandler<UserEvent> for App {
                     redraw_request_reason,
                 );
             }
-            _ => {}
         }
     }
 

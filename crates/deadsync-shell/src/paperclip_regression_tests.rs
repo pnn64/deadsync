@@ -164,7 +164,6 @@ mod paperclip {
     #[test]
     #[ignore = "requires a window system; run alone with the software renderer"]
     fn live_song_images_upload_after_delayed_load_and_replacement() {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
         std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(|| {
             with_session(profile_data::PlayStyle::Single, profile_data::PlayerSide::P1,
                 true, false, || {
@@ -202,11 +201,10 @@ return Def.ActorFrame {
                     std::array::from_fn(|_| profile_data::Profile::default()),
                     "Software", Some(4.0), true);
                 assert!(state.song_lua.is_some());
-                let event_loop = winit::event_loop::EventLoop::builder().with_any_thread(true)
+                let event_loop = deadlib_window::event_loop::EventLoop::builder().with_any_thread(true)
                     .build().unwrap();
-                #[expect(deprecated, reason = "hidden software upload fixture needs no event loop")]
-                let window = event_loop.create_window(winit::window::Window::default_attributes()
-                    .with_visible(false).with_inner_size(winit::dpi::PhysicalSize::new(640, 480))).unwrap();
+                let window = event_loop.create_window(deadlib_window::window::Window::default_attributes()
+                    .with_visible(false).with_inner_size(deadlib_window::dpi::PhysicalSize::new(640, 480))).unwrap();
                 let mut backend = deadlib_render::create_backend(
                     deadlib_render_core::BackendType::Software, Arc::new(window), metrics.projection(),
                     false, deadlib_render_core::PresentModePolicy::Immediate, false, false).unwrap();

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use deadlib_assets::{AssetManifest, TextureAssetSpec};
-use deadlib_platform::display::{self, FullscreenType, MonitorSpec};
+use deadlib_window::display::{self, FullscreenType, MonitorSpec};
 use deadlib_present::space::{self, Metrics};
 use deadlib_render::{
     Backend, BackendOptions, VulkanInstanceNames, create_backend_with_options,
@@ -11,9 +11,9 @@ use deadlib_render::{
 };
 use deadlib_render_core::{BackendType, PresentModePolicy};
 use deadsync_config::app_config::DisplayMode;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event_loop::ActiveEventLoop;
-use winit::window::Window;
+use deadlib_window::dpi::{PhysicalPosition, PhysicalSize};
+use deadlib_window::event_loop::ActiveEventLoop;
+use deadlib_window::window::Window;
 
 use crate::dynamic_media::DynamicMedia;
 use crate::window::{AppWindowConfig, AppWindowSetup, DisplayModeChange, ResolutionChange};

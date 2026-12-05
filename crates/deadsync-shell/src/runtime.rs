@@ -13,7 +13,7 @@ use deadsync_config::frame_pacing::{
 use deadsync_profile::PlayerSide;
 use deadsync_theme::Screen as Screen;
 use std::time::{Duration, Instant};
-use winit::dpi::PhysicalPosition;
+use deadlib_window::dpi::PhysicalPosition;
 
 /// Mutable process-shell state shared with the root runtime adapter.
 pub struct ShellState {
@@ -42,7 +42,7 @@ pub struct ShellState {
     pub display_width: u32,
     pub display_height: u32,
     pub refresh_rate_millihertz: u32,
-    pub fullscreen_state: deadlib_platform::display::FullscreenState,
+    pub fullscreen_state: deadlib_window::display::FullscreenState,
     pub display_aspect_ratio: f32,
     pub pending_window_position: Option<PhysicalPosition<i32>>,
     pub interaction: ShellInteractionState,
@@ -85,7 +85,7 @@ impl ShellState {
             display_width: cfg.display_width,
             display_height: cfg.display_height,
             refresh_rate_millihertz: cfg.refresh_rate_millihertz,
-            fullscreen_state: deadlib_platform::display::FullscreenState::default(),
+            fullscreen_state: deadlib_window::display::FullscreenState::default(),
             display_aspect_ratio: cfg.display_aspect_ratio,
             display_monitor: cfg.display_monitor,
             pending_window_position: None,

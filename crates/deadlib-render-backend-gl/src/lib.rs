@@ -29,7 +29,7 @@ use std::{
     },
     time::Instant,
 };
-use winit::window::Window;
+use deadlib_window::window::Window;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 use glutin::context::{ContextApi, GlProfile, Version};

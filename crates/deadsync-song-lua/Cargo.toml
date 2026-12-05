@@ -48,7 +48,7 @@ deadsync-profile-gameplay = { path = "../deadsync-profile-gameplay" }
 deadsync-simfile = { path = "../deadsync-simfile" }
 deadlib-render-core = { path = "../deadlib-render-core", features = ["test-util"] }
 deadlib-render = { path = "../deadlib-render" }
-winit = "0.30.13"
+deadlib-window = { path = "../deadlib-window" }
 
 [[test]]
 name = "performance"

@@ -483,25 +483,23 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires a GPU display; run alongside Technique's catalog regression"]
-    #[allow(deprecated)] // A hidden window exercises the real startup/upload/draw path.
     fn technique_arrow_renders_and_rotates() {
         use deadlib_present::{compose::build_screen_with_texture_context, space};
         use deadlib_render_core::{BackendType, PresentModePolicy};
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
         crate::tests::init_paths();
         let metrics = space::Metrics::centered(854.0, 480.0);
         space::set_current_metrics(metrics);
         space::set_current_window_px(854, 480);
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("test event loop");
         let window = event_loop
             .create_window(
-                winit::window::Window::default_attributes()
+                deadlib_window::window::Window::default_attributes()
                     .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(854, 480)),
+                    .with_inner_size(deadlib_window::dpi::PhysicalSize::new(854, 480)),
             )
             .expect("hidden Technique window");
         let backend_kind = match std::env::var("DEADSYNC_TECHNIQUE_BACKEND").as_deref() {

@@ -22,9 +22,8 @@ use deadsync_theme::{
 };
 use deadsync_theme_stepmania_395::StepManiaStartup;
 use deadsync_theme_stepmania_395::{StepManiaIntro, StepManiaTheme};
-use winit::{
-    dpi::PhysicalSize, event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
-    window::Window,
+use deadlib_window::{
+    dpi::PhysicalSize, event_loop::EventLoop, window::Window,
 };
 
 type RenderAssets = deadlib_assets::AssetManager<deadlib_render::Texture>;
@@ -33,7 +32,6 @@ type RenderAssets = deadlib_assets::AssetManager<deadlib_render::Texture>;
 #[ignore = "requires a graphics device; writes reference captures under target"]
 fn native_attract_captures() {
     let events = EventLoop::builder().with_any_thread(true).build().unwrap();
-    #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
     let window = Arc::new(
         events
             .create_window(

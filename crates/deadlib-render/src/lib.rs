@@ -27,7 +27,7 @@ pub use deadlib_render_core::{
 };
 use deadlib_image::RgbaImage;
 use std::{error::Error, sync::Arc};
-use winit::window::Window;
+use deadlib_window::window::Window;
 
 mod window_size;
 pub use window_size::{

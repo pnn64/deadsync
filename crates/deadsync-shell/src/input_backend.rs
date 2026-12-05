@@ -3,7 +3,7 @@ use crate::input_delivery::PendingInputs;
 #[cfg(windows)]
 use deadlib_platform::input::WindowsPadBackend;
 use deadsync_input::devices::GamepadBackend;
-use winit::event_loop::EventLoopProxy;
+use deadlib_window::event_loop::EventLoopProxy;
 
 /// Startup settings for the platform and `StepManiaX` input backends.
 pub struct InputBackendConfig {

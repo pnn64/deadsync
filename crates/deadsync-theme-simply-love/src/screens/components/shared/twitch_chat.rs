@@ -582,10 +582,9 @@ mod tests {
             |path| root.join(path),
         )
         .unwrap();
-        let mut builder = winit::event_loop::EventLoop::builder();
+        let mut builder = deadlib_window::event_loop::EventLoop::builder();
         #[cfg(target_os = "windows")]
         {
-            use winit::platform::windows::EventLoopBuilderExtWindows;
             builder.with_any_thread(true);
         }
         let event_loop = builder.build().unwrap();
@@ -593,9 +592,9 @@ mod tests {
         let window = Arc::new(
             event_loop
                 .create_window(
-                    winit::window::Window::default_attributes()
+                    deadlib_window::window::Window::default_attributes()
                         .with_visible(false)
-                        .with_inner_size(winit::dpi::PhysicalSize::new(854, 480)),
+                        .with_inner_size(deadlib_window::dpi::PhysicalSize::new(854, 480)),
                 )
                 .unwrap(),
         );

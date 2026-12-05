@@ -24,7 +24,7 @@ use deadsync_theme_simply_love::views::OverscanAdjustmentView;
 use deadsync_theme::app_requests::QrLoginService;
 use deadsync_theme_simply_love::screens;
 use log::{debug, info, warn};
-use winit::event_loop::ActiveEventLoop;
+use deadlib_window::event_loop::ActiveEventLoop;
 
 pub(super) fn overscan_view() -> OverscanAdjustmentView {
     let config = config::runtime::get();

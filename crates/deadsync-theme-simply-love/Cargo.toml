@@ -56,7 +56,7 @@ deadlib-render-core = { path = "../deadlib-render-core", features = ["test-util"
 deadlib-render = { path = "../deadlib-render" }
 deadsync-notefield = { path = "../deadsync-notefield" }
 serde_json = "1.0.154"
-winit = "0.30.13"
+deadlib-window = { path = "../deadlib-window" }
 tempfile = "3.27.0"
 
 [lints.clippy]

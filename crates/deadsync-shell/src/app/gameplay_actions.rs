@@ -8,7 +8,7 @@ use deadsync_online::lobbies;
 use deadsync_song_lua::gameplay_session::SongLuaGameplayEffect;
 use deadsync_theme::app_requests::gameplay_exit_screen;
 use log::warn;
-use winit::event_loop::ActiveEventLoop;
+use deadlib_window::event_loop::ActiveEventLoop;
 
 const MAX_TRANSITION_LOBBY_EFFECTS: usize = 3;
 

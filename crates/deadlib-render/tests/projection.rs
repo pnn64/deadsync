@@ -10,9 +10,8 @@ use deadlib_render_core::{
     RenderFrame, TextureHandleMap,
 };
 use std::sync::Arc;
-use winit::{
-    dpi::PhysicalSize, event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
-    window::Window,
+use deadlib_window::{
+    dpi::PhysicalSize, event_loop::EventLoop, window::Window,
 };
 
 #[test]
@@ -54,7 +53,6 @@ fn gpu_resize_preserves_caller_projection() {
         0.1, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ]);
     for kind in [BackendType::OpenGL, BackendType::Vulkan] {
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = Arc::new(
             event_loop
                 .create_window(

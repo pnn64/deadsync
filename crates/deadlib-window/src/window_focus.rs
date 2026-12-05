@@ -1,6 +1,6 @@
 //! Startup focus policy for unmanaged platform windows.
 
-use winit::window::Window;
+use crate::window::Window;
 
 /// Give a newly shown window focus when no desktop window manager can do it.
 ///
@@ -42,7 +42,7 @@ fn focus_unmanaged_x11(window: &Window) -> bool {
         return false;
     };
 
-    // The ID comes from winit's live raw X11 handle, not from this auxiliary
+    // The ID comes from the live window's raw X11 handle, not from this auxiliary
     // connection's allocator. XIDs are server-global and valid across clients.
     let xwindow = x::Window::new(window_id);
     let tree = match conn.wait_for_reply(conn.send_request(&x::QueryTree { window: xwindow })) {

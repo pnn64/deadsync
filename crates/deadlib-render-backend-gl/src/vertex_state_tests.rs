@@ -8,9 +8,8 @@ use deadlib_render_core::{
 };
 use deadlib_image::{Rgba, RgbaImage};
 use std::sync::Arc;
-use winit::{
-    dpi::PhysicalSize, event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
-    window::Window,
+use deadlib_window::{
+    dpi::PhysicalSize, event_loop::EventLoop, window::Window,
 };
 
 #[allow(dead_code)]
@@ -90,7 +89,6 @@ fn capture(state: &mut State, frame: &RenderFrame, textures: &TestTexture) -> Rg
 fn mesh_face_modes_select_opposite_winding() {
     use deadlib_render_core::{CullMode, INVALID_TMESH_CACHE_KEY};
     let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
-    #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
     let window = Arc::new(
         event_loop
             .create_window(
@@ -161,7 +159,6 @@ fn mesh_face_modes_select_opposite_winding() {
 #[ignore = "requires modern OpenGL and a window system"]
 fn interleaved_vertex_buffers_preserve_pixels() {
     let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
-    #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
     let window = Arc::new(
         event_loop
             .create_window(

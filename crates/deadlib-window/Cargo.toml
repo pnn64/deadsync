@@ -1,0 +1,33 @@
+[package]
+name = "deadlib-window"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0"
+
+[dependencies]
+deadlib-platform = { path = "../deadlib-platform" }
+log = "0.4.35"
+raw-window-handle = "0.6.2"
+winit = "0.30.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+smithay-client-toolkit = { version = "0.21.1", default-features = false }
+xcb = { version = "1.7.1", features = ["randr"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", features = ["relax-sign-encoding"] }
+objc2-app-kit = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-foundation = "0.3.2"
+
+[lints.clippy]
+perf = { level = "warn", priority = -1 }
+inline_always = "allow"

@@ -24,7 +24,7 @@ use std::{
     time::Instant,
 };
 use wgpu::util::DeviceExt;
-use winit::window::Window;
+use deadlib_window::window::Window;
 
 const WGPU_IMAGE_WAIT_THRESHOLD_US: u32 = 1_000;
 const WGPU_BACK_PRESSURE_THRESHOLD_US: u32 = 1_000;
@@ -3770,13 +3770,11 @@ mod tests {
     #[ignore = "requires a Vulkan device and a window system"]
     fn texture_upload_recovers() {
         use super::{Api, PresentModePolicy, SamplerDesc, Window, create_texture, init};
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("test event loop");
-        #[expect(deprecated, reason = "hidden upload fixture needs no event loop")]
         let window = event_loop
             .create_window(Window::default_attributes().with_visible(false))
             .expect("hidden test window");
@@ -3814,19 +3812,14 @@ mod tests {
     #[ignore = "requires OpenGL, Vulkan, and DirectX devices and a window system"]
     fn surface_resize_preserves_caller_projection() {
         use super::{Api, PresentModePolicy, Window, init, resize, set_default_projection};
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("test event loop");
         let projection =
             deadlib_math::Mat4::orthographic_rh_gl(-10.0, 10.0, -5.0, 5.0, -1.0, 1.0);
         for api in [Api::OpenGL, Api::Vulkan, Api::DirectX] {
-            #[expect(
-                deprecated,
-                reason = "hidden fixture checks surface state without presenting"
-            )]
             let window = event_loop
                 .create_window(Window::default_attributes().with_visible(false))
                 .expect("hidden test window");
@@ -3912,23 +3905,21 @@ mod tests {
             BlendMode, DrawOp, RenderFrame, TexturedMeshGeometry, TexturedMeshInstanceRaw,
             TexturedMeshRun, TexturedMeshVertex, TexturedMeshVertices,
         };
-        use winit::platform::windows::EventLoopBuilderExtWindows;
         struct Textures(Texture);
         impl TextureLookup for Textures {
             fn wgpu_texture(&self, _: deadlib_render_core::TextureHandle) -> Option<&Texture> {
                 Some(&self.0)
             }
         }
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("test event loop");
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = event_loop
             .create_window(
                 Window::default_attributes()
                     .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(64, 64)),
+                    .with_inner_size(deadlib_window::dpi::PhysicalSize::new(64, 64)),
             )
             .expect("hidden test window");
         let mut state = init(

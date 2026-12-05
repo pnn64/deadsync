@@ -141,7 +141,7 @@ Native folder browsing on Linux and FreeBSD uses the desktop's XDG FileChooser
 portal, with `zenity` as a fallback when the portal is unavailable. FreeBSD
 installations also need the `dbus` runtime package. To smoke-test selection and
 cancellation independently of profile importing, run
-`cargo run -p deadlib-platform --example pick_folder` on a desktop session.
+`cargo run -p deadlib-window --example pick_folder` on a desktop session.
 
 ### Editing Vulkan shaders
 

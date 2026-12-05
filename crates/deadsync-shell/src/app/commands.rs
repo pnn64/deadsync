@@ -11,7 +11,7 @@ use log::warn;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use winit::event_loop::ActiveEventLoop;
+use deadlib_window::event_loop::ActiveEventLoop;
 
 impl App {
     pub(super) fn run_commands(&mut self, commands: Vec<Command>, event_loop: &ActiveEventLoop) {

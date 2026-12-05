@@ -66,6 +66,7 @@ members = [
     "crates/deadlib-lua",
     "crates/deadlib-os",
     "crates/deadlib-platform",
+    "crates/deadlib-window",
     "crates/deadlib-present",
     "crates/deadsync-profile",
     "crates/deadsync-profile-gameplay",

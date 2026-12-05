@@ -2509,7 +2509,6 @@ pub(super) mod tests {
             texture::{TextureContext, TextureMeta},
         };
         use deadlib_render::{BackendType, PresentModePolicy, SamplerDesc, TextureHandleMap};
-        use winit::platform::windows::EventLoopBuilderExtWindows;
         struct WhiteTexture;
         impl TextureContext for WhiteTexture {
             fn texture_registry_generation(&self) -> u64 {
@@ -2531,7 +2530,7 @@ pub(super) mod tests {
             .noteskin
             .cache
             .insert("depth-fixture".into(), Arc::new(mine_depth_skin()));
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .unwrap();
@@ -2541,13 +2540,12 @@ pub(super) mod tests {
             BackendType::OpenGL,
             BackendType::Vulkan,
         ] {
-            #[expect(deprecated, reason = "hidden GPU fixture needs no event dispatch")]
             let window = Arc::new(
                 event_loop
                     .create_window(
-                        winit::window::Window::default_attributes()
+                        deadlib_window::window::Window::default_attributes()
                             .with_visible(false)
-                            .with_inner_size(winit::dpi::PhysicalSize::new(400, 400)),
+                            .with_inner_size(deadlib_window::dpi::PhysicalSize::new(400, 400)),
                     )
                     .unwrap(),
             );
@@ -3150,21 +3148,19 @@ pub(super) mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    #[allow(deprecated)] // One hidden window exercises transition texture uploads.
     fn workshop_components_animate_in_rows_and_picker() {
         use super::super::{pack_options, render};
         use deadlib_present::actors::Actor;
         use deadsync_profile::NoteSkin;
-        use winit::platform::windows::EventLoopBuilderExtWindows;
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .unwrap();
         let window = event_loop
             .create_window(
-                winit::window::Window::default_attributes()
+                deadlib_window::window::Window::default_attributes()
                     .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(64, 64)),
+                    .with_inner_size(deadlib_window::dpi::PhysicalSize::new(64, 64)),
             )
             .unwrap();
         let mut backend = deadlib_render::create_backend(
@@ -3792,20 +3788,19 @@ pub(super) mod tests {
         use deadlib_present::{actors::TextAlign, compose::build_screen_with_texture_context, space};
         use deadlib_render_core::{BackendType, PresentModePolicy};
         use deadsync_config::theme::MachineFont;
-        use winit::platform::windows::EventLoopBuilderExtWindows;
         ensure_i18n();
         let metrics = space::Metrics::centered(854.0, 480.0);
         space::set_current_metrics(metrics);
         space::set_current_window_px(1920, 1080);
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .unwrap();
         let window = event_loop
             .create_window(
-                winit::window::Window::default_attributes()
+                deadlib_window::window::Window::default_attributes()
                     .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(1920, 1080)),
+                    .with_inner_size(deadlib_window::dpi::PhysicalSize::new(1920, 1080)),
             )
             .unwrap();
         let mut backend = deadlib_render::create_backend(

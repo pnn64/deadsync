@@ -448,21 +448,19 @@ mod tests {
     // or a mock renderer. Keep the sequence together to share the OS event loop.
     #[cfg(target_os = "windows")]
     #[test]
-    #[allow(deprecated)] // EventLoop::create_window avoids a running UI loop in this test.
     fn renderer_uploads_preserve_budgets_recycling_and_formats() {
         use deadlib_render_core::{BackendType, PresentModePolicy};
         use std::sync::{Arc, mpsc::sync_channel};
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("create test event loop");
         let window = event_loop
             .create_window(
-                winit::window::Window::default_attributes()
+                deadlib_window::window::Window::default_attributes()
                     .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(64, 64)),
+                    .with_inner_size(deadlib_window::dpi::PhysicalSize::new(64, 64)),
             )
             .expect("create hidden test window");
         let mut backend = deadlib_render::create_backend(

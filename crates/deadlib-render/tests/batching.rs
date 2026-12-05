@@ -8,9 +8,8 @@ use deadlib_render::{Backend, Texture, create_backend};
 use deadlib_render_core::*;
 use deadlib_image::{Rgba, RgbaImage};
 use std::sync::Arc;
-use winit::{
-    dpi::PhysicalSize, event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
-    window::Window,
+use deadlib_window::{
+    dpi::PhysicalSize, event_loop::EventLoop, window::Window,
 };
 
 #[path = "../../../tests/support/draw_batching.rs"]
@@ -34,7 +33,6 @@ fn compatible_batches_preserve_backend_pixels() {
     // Select one graphics API per process to isolate device lifetimes.
     let selected = std::env::var("DEADSYNC_BATCH_BACKEND").unwrap_or_else(|_| "opengl".into());
     let backend_kind = selected.parse::<BackendType>().unwrap();
-    #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
     let window = Arc::new(
         event_loop
             .create_window(

@@ -1,0 +1,22 @@
+# deadlib-window
+
+Owns the desktop window contract shared by the application shell and render
+backends: window and monitor discovery, window sizing and fullscreen state,
+event-loop dispatch, keyboard text from the window system, and native handle
+lifetimes.
+
+The private `backend/winit` adapter is transitional. Consumers use the crate's
+own event, geometry, window, monitor, and event-loop types, and renderers receive
+native handles through `raw-window-handle`. Replacing a platform backend should
+not require migrating those consumers again.
+
+Physical gameplay input remains in `deadlib-platform` and `deadlib-input-native`;
+the window event loop is not the authoritative timestamped gameplay input path.
+The platform's pure display preferences remain independent of the window backend
+so non-window code does not acquire its dependencies.
+
+Backend changes must preserve application callback order, redraw scheduling,
+cross-thread event delivery, text input and repeat behavior, native handle
+ownership, and the existing display-mode restoration semantics. Validate them
+with the window's unit tests, the renderer pixel regressions, and equivalent
+release-build gameplay captures using `--perf-case` before accepting a replacement.

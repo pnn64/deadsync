@@ -2092,8 +2092,8 @@ end
     }
 
     #[cfg(target_os = "windows")]
-    impl winit::application::ApplicationHandler for GpuCaptureApp {
-        fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+    impl deadlib_window::application::ApplicationHandler for GpuCaptureApp {
+        fn resumed(&mut self, event_loop: &deadlib_window::event_loop::ActiveEventLoop) {
             if self.result.is_some() {
                 return;
             }
@@ -2108,11 +2108,11 @@ end
 
         fn window_event(
             &mut self,
-            event_loop: &winit::event_loop::ActiveEventLoop,
-            _window_id: winit::window::WindowId,
-            event: winit::event::WindowEvent,
+            event_loop: &deadlib_window::event_loop::ActiveEventLoop,
+            _window_id: deadlib_window::window::WindowId,
+            event: deadlib_window::event::WindowEvent,
         ) {
-            if matches!(event, winit::event::WindowEvent::CloseRequested) {
+            if matches!(event, deadlib_window::event::WindowEvent::CloseRequested) {
                 event_loop.exit();
             }
         }
@@ -2517,16 +2517,16 @@ end
 
     #[cfg(target_os = "windows")]
     fn capture_sprite_core_gpu(
-        event_loop: &winit::event_loop::ActiveEventLoop,
+        event_loop: &deadlib_window::event_loop::ActiveEventLoop,
         backend_type: deadlib_render_core::BackendType,
         simfile: &Path,
         output_dir: &Path,
     ) -> Result<GpuCaptureArtifacts, String> {
-        let attributes = winit::window::Window::default_attributes()
+        let attributes = deadlib_window::window::Window::default_attributes()
             .with_title("DeadSync F0 GPU capture")
             .with_visible(false)
             .with_resizable(false)
-            .with_inner_size(winit::dpi::PhysicalSize::new(640, 480));
+            .with_inner_size(deadlib_window::dpi::PhysicalSize::new(640, 480));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -2639,7 +2639,6 @@ end
     #[test]
     #[ignore = "requires an explicitly selected real GPU backend and writes PNG artifacts"]
     fn sprite_core_gpu_capture_writes_baseline() {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
         let backend_name = std::env::var("DEADSYNC_F0_BACKEND")
             .expect("set DEADSYNC_F0_BACKEND to opengl, vulkan, or vulkan-wgpu");
@@ -2664,7 +2663,7 @@ end
             true,
             false,
             || {
-                let mut builder = winit::event_loop::EventLoop::builder();
+                let mut builder = deadlib_window::event_loop::EventLoop::builder();
                 builder.with_any_thread(true);
                 let event_loop = builder
                     .build()
@@ -5717,18 +5716,16 @@ return Def.ActorFrame{
     fn lake_hold_bodies_draw_under_lua_player_callback() {
         let fixture = song_fixture::from_source("Lake of Lost Nostalgia/Lake of Lost Nostalgia.ssc");
         let simfile = fixture.simfile.clone();
-        use winit::platform::windows::EventLoopBuilderExtWindows;
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("capture event loop");
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = Arc::new(
             event_loop
                 .create_window(
-                    winit::window::Window::default_attributes()
+                    deadlib_window::window::Window::default_attributes()
                         .with_visible(false)
-                        .with_inner_size(winit::dpi::PhysicalSize::new(1280, 720)),
+                        .with_inner_size(deadlib_window::dpi::PhysicalSize::new(1280, 720)),
                 )
                 .expect("hidden capture window"),
         );
@@ -6465,25 +6462,23 @@ return Def.ActorFrame {
     struct SongLuaNotePixelCapture {
         backend: deadlib_render::Backend,
         assets: RenderAssets,
-        _event_loop: winit::event_loop::EventLoop<()>,
+        _event_loop: deadlib_window::event_loop::EventLoop<()>,
         output: PathBuf,
     }
 
     #[cfg(target_os = "windows")]
     impl SongLuaNotePixelCapture {
         fn new(state: &screen_gameplay::State, metrics: &space::Metrics, output: PathBuf) -> Self {
-            use winit::platform::windows::EventLoopBuilderExtWindows;
-            let event_loop = winit::event_loop::EventLoop::builder()
+            let event_loop = deadlib_window::event_loop::EventLoop::builder()
                 .with_any_thread(true)
                 .build()
                 .unwrap();
-            #[expect(deprecated, reason = "hidden GPU regression needs no event dispatch")]
             let window = Arc::new(
                 event_loop
                     .create_window(
-                        winit::window::Window::default_attributes()
+                        deadlib_window::window::Window::default_attributes()
                             .with_visible(false)
-                            .with_inner_size(winit::dpi::PhysicalSize::new(1600, 900)),
+                            .with_inner_size(deadlib_window::dpi::PhysicalSize::new(1600, 900)),
                     )
                     .unwrap(),
             );
@@ -7479,18 +7474,16 @@ return Def.ActorFrame {
 
     #[cfg(target_os = "windows")]
     fn assert_bank_stack_pixels(state: &mut screen_gameplay::State, metrics: &space::Metrics) {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("capture loop");
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = Arc::new(
             event_loop
                 .create_window(
-                    winit::window::Window::default_attributes()
+                    deadlib_window::window::Window::default_attributes()
                         .with_visible(false)
-                        .with_inner_size(winit::dpi::PhysicalSize::new(1280, 720)),
+                        .with_inner_size(deadlib_window::dpi::PhysicalSize::new(1280, 720)),
                 )
                 .expect("capture window"),
         );
@@ -7664,18 +7657,16 @@ return Def.ActorFrame {
         state: &mut screen_gameplay::State,
         metrics: &space::Metrics,
     ) {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("capture loop");
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = Arc::new(
             event_loop
                 .create_window(
-                    winit::window::Window::default_attributes()
+                    deadlib_window::window::Window::default_attributes()
                         .with_visible(false)
-                        .with_inner_size(winit::dpi::PhysicalSize::new(1280, 720)),
+                        .with_inner_size(deadlib_window::dpi::PhysicalSize::new(1280, 720)),
                 )
                 .expect("capture window"),
         );

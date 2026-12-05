@@ -24,7 +24,7 @@ use objc::{
     sel, sel_impl,
 };
 use std::{error::Error, mem, ptr, sync::Arc, time::Instant};
-use winit::{
+use deadlib_window::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::Window,
 };

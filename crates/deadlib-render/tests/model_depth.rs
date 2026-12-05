@@ -9,9 +9,8 @@ use deadlib_render::*;
 use deadlib_render_core::ProjectionMatrix as Mat4;
 use deadlib_image::{Rgba, RgbaImage};
 use std::sync::Arc;
-use winit::{
-    dpi::PhysicalSize, event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
-    window::Window,
+use deadlib_window::{
+    dpi::PhysicalSize, event_loop::EventLoop, window::Window,
 };
 
 fn quad(radius: f32, z: f32) -> TexturedMeshGeometry {
@@ -89,7 +88,6 @@ fn model_depth_isolation() {
         BackendType::OpenGL,
         BackendType::Vulkan,
     ] {
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = Arc::new(
             event_loop
                 .create_window(
