@@ -122,9 +122,8 @@ impl Table {
         if array > MAX_ARRAY {
             return Err(Error::new(ErrorKind::Runtime, 0, "table overflow"));
         }
-        let array = if array == 3 && memory.allocator().is_none() {
+        let array = if array == 3 && memory.uses_global_allocator() {
             ArrayStorage::Triplet {
-                memory,
                 values: [Value::Nil; 3],
             }
         } else {

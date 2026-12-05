@@ -177,8 +177,8 @@ fn compile_direct_mode<const EVALUATE: bool>(
             templates: templates::Templates::default(),
             numeric_templates: numeric_templates::NumericTemplates::default(),
             template_locale: None,
-            tasks: Vec::new(),
-            assignment_targets: Vec::new(),
+            tasks: crate::memory::AstBuffer::default(),
+            assignment_targets: crate::memory::AstBuffer::default(),
             result: 0,
             boolean: boolean::Boolean::default(),
             line: 1,
@@ -192,6 +192,7 @@ fn compile_direct_mode<const EVALUATE: bool>(
         nil_run: None,
         has_table: false,
         needs_table: small_table,
+        global_names: [ShortGlobal::default(); 8],
     };
     let emitted = match parser.emit_root(large_numeric_table) {
         Ok(()) => true,
@@ -267,6 +268,15 @@ impl From<Value> for Expression {
     }
 }
 
+/// A small direct-mapped spelling cache. Eight bytes and their exact length
+/// identify a short name without hashing or visiting the constant pool again.
+#[derive(Clone, Copy, Default)]
+struct ShortGlobal {
+    head: u64,
+    length: u32,
+    one_based: u32,
+}
+
 struct Frontend<'a> {
     compiler: Compiler<'a>,
     scanner: DirectScanner,
@@ -278,6 +288,7 @@ struct Frontend<'a> {
     nil_run: Option<(usize, u8, u8)>,
     has_table: bool,
     needs_table: bool,
+    global_names: [ShortGlobal; 8],
 }
 
 impl Frontend<'_> {
@@ -383,6 +394,23 @@ impl Frontend<'_> {
         {
             return Ok(Value::Local(local.reg));
         }
+        if name.len() <= 8 {
+            let slot = (head.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize;
+            let cached = self.global_names[slot];
+            if cached.one_based != 0 && cached.head == head && cached.length as usize == name.len()
+            {
+                return Ok(Value::Global(cached.one_based - 1));
+            }
+            let index = c.string_constant(spelling)?;
+            if let Some(one_based) = index.checked_add(1) {
+                self.global_names[slot] = ShortGlobal {
+                    head,
+                    length: name.len() as u32,
+                    one_based,
+                };
+            }
+            return Ok(Value::Global(index));
+        }
         Ok(Value::Global(c.string_constant(spelling)?))
     }
 
@@ -460,9 +488,9 @@ impl Frontend<'_> {
             c.load(dst, Constant::Nil)?;
         }
         if let Some((_, first, last)) = previous {
-            c.debug_line(0);
+            c.debug_line(0)?;
             self.nil_run = Some((pc + 1, first, last.max(dst)));
-        } else if c.function.code[pc].hook != 0 {
+        } else if c.function.line_pairs.hook(c.function.code[pc].metadata) != 0 {
             self.nil_run = Some((pc + 1, dst, dst));
         } else {
             self.nil_run = None;
@@ -524,7 +552,7 @@ impl Frontend<'_> {
         c.line = line;
         let pc = c.emit_direct(op, reg, flags, 0)?;
         if flags == COMPARE_BRANCH {
-            c.debug_line(0);
+            c.debug_line(0)?;
         }
         c.list_push(
             if taken_when {
@@ -586,7 +614,7 @@ impl Frontend<'_> {
             let op = if invert { Op::JumpFalse } else { Op::JumpTrue };
             let c = &mut self.compiler;
             let pc = c.emit_direct(op, reg, COMPARE_BRANCH, 0)?;
-            c.debug_line(0);
+            c.debug_line(0)?;
             c.list_push(&mut expression.yes, pc);
         } else {
             self.write_value(expression.value, dst)?;
@@ -600,7 +628,7 @@ impl Frontend<'_> {
         } else if !comparison && copy {
             let mut skip = boolean::List::default();
             let pc = self.compiler.emit_direct(Op::Jump, 0, 0, 0)?;
-            self.compiler.debug_line(0);
+            self.compiler.debug_line(0)?;
             self.compiler.list_push(&mut skip, pc);
             skip
         } else {
@@ -611,13 +639,13 @@ impl Frontend<'_> {
             let no = self.compiler.function.code.len();
             self.compiler.load(dst, Constant::Boolean(false))?;
             let over_true = self.compiler.emit_direct(Op::Jump, 0, BOOLEAN_SKIP, 0)?;
-            self.compiler.debug_line(0);
+            self.compiler.debug_line(0)?;
             let yes = self.compiler.function.code.len();
             self.compiler.load(dst, Constant::Boolean(true))?;
             self.compiler.patch(over_true);
             if copy {
                 let pc = self.compiler.emit_direct(Op::Jump, 0, 0, 0)?;
-                self.compiler.debug_line(0);
+                self.compiler.debug_line(0)?;
                 self.compiler.list_push(&mut exits, pc);
             }
             (no, yes)
@@ -639,9 +667,9 @@ impl Frontend<'_> {
                     self.compiler.patch(pc);
                     self.compiler
                         .emit_direct(Op::Move, dst, u16::from(i.a), 0)?;
-                    self.compiler.debug_line(0);
+                    self.compiler.debug_line(0)?;
                     let exit = self.compiler.emit_direct(Op::Jump, 0, 0, 0)?;
-                    self.compiler.debug_line(0);
+                    self.compiler.debug_line(0)?;
                     self.compiler.list_push(&mut exits, exit);
                 }
             }
@@ -716,7 +744,10 @@ impl Frontend<'_> {
             (CallName::Text(name.bytes(c.source)), NameKind::Method)
         } else {
             match value {
-                Value::Global(index) => (CallName::Constant(index), NameKind::Global),
+                Value::Global(index) => (
+                    CallName::Stored(DebugName::constant(index)),
+                    NameKind::Global,
+                ),
                 Value::Local(_) => (CallName::Text(name.bytes(c.source)), NameKind::Local),
                 Value::Register(_) => (CallName::Text(name.bytes(c.source)), NameKind::Field),
                 _ => unreachable!("direct call name"),
@@ -1074,9 +1105,11 @@ impl Frontend<'_> {
             let call = &mut self.compiler.function.code[pc];
             call.op = Op::TailCall;
             call.c = 0;
-            self.compiler.line = call.line;
+            self.compiler.line = self.compiler.function.line_pairs.line(call.metadata);
             let ret = self.compiler.emit_direct(Op::Return, base, 0, OPEN)?;
-            self.compiler.function.code[ret].line = self.previous_line;
+            self.compiler
+                .function
+                .set_code_line(ret, self.previous_line)?;
             self.compiler.reset(saved);
             return Ok(());
         }

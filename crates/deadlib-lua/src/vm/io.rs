@@ -411,34 +411,51 @@ impl Vm {
         if !self.gc.finalizers.is_empty() || self.userdata.len() > 64 {
             return true;
         }
-        let file_metatable = self.file_metatable();
         let gc = self.meta_names[Meta::Gc as usize];
-        let close = self.strings.find(b"__close");
-        self.userdata.iter().any(|user| {
+        let mut no_handler = None;
+        let mut builtin_file_meta = None;
+        let mut no_close_env = None;
+        for user in self.userdata.iter() {
             if user.finalized {
-                return false;
+                continue;
             }
-            let Some(meta) = user.metatable else {
-                return false;
-            };
-            let handler = self.tables[slot_index(meta.0)].get_string(gc);
-            if handler == Value::Nil {
-                return false;
+            let Some(meta) = user.metatable else { continue };
+            if no_handler == Some(meta) {
+                continue;
             }
-            if handler != Value::Native(GC) || Some(meta) != file_metatable {
-                return true;
+            // Standard streams share a file metatable and an environment.
+            // Within this immutable scan, neither table can change. Reuse
+            // successful lookups but recompute them on every later scan.
+            if builtin_file_meta != Some(meta) {
+                let handler = self.tables[slot_index(meta.0)].get_string(gc);
+                if handler == Value::Nil {
+                    no_handler = Some(meta);
+                    continue;
+                }
+                if handler != Value::Native(GC) || Some(meta) != self.file_metatable() {
+                    return true;
+                }
+                builtin_file_meta = Some(meta);
             }
             let Some(stream) = user.file.and_then(|key| self.io.files.get(key.get())) else {
                 return true;
             };
-            // A closed file returns directly. Standard streams use a
-            // built-in close handler that neither runs Lua nor closes them.
-            stream.resource.is_some()
-                && close.is_none_or(|name| {
-                    let env = &self.tables[slot_index(user.env.0)];
-                    env.metatable().is_some() || env.get_string(name) != Value::Native(NO_CLOSE)
-                })
-        })
+            // A closed file returns directly. Standard streams use a built-in
+            // close handler that neither runs Lua nor closes them.
+            if stream.resource.is_some() && no_close_env != Some(user.env) {
+                let env = &self.tables[slot_index(user.env.0)];
+                if env.metatable().is_some()
+                    || self
+                        .strings
+                        .find(b"__close")
+                        .is_none_or(|name| env.get_string(name) != Value::Native(NO_CLOSE))
+                {
+                    return true;
+                }
+                no_close_env = Some(user.env);
+            }
+        }
+        false
     }
 
     pub(super) fn builtin_file_finalizer(&self) -> Option<TableId> {
@@ -1011,4 +1028,35 @@ impl Vm {
             .note_alloc(self.io.files[slot].heap_bytes().saturating_sub(before));
         result
     }
+}
+
+#[cfg(test)]
+#[test]
+fn file_finalizer_scan_rechecks_shared_tables_after_mutation() {
+    let mut vm = Vm::new();
+    assert!(!vm.gc_may_call_out());
+    let meta = vm.file_metatable().unwrap();
+    let gc = Value::String(vm.meta_names[Meta::Gc as usize]);
+    let close = Value::String(vm.strings.find(b"__close").unwrap());
+    let env = vm
+        .userdata
+        .iter()
+        .find(|user| user.file.is_some())
+        .unwrap()
+        .env;
+    vm.raw_set(meta, gc, Value::Native(0)).unwrap();
+    assert!(vm.gc_may_call_out());
+    vm.raw_set(meta, gc, Value::Native(GC)).unwrap();
+    vm.raw_set(env, close, Value::Nil).unwrap();
+    assert!(vm.gc_may_call_out());
+    vm.raw_set(meta, gc, Value::Nil).unwrap();
+    assert!(!vm.gc_may_call_out());
+    vm.raw_set(meta, gc, Value::Native(GC)).unwrap();
+    vm.raw_set(env, close, Value::Native(NO_CLOSE)).unwrap();
+    assert!(!vm.gc_may_call_out());
+    vm.execute(
+        &crate::compile(b"proxy=newproxy(true);getmetatable(proxy).__gc=function()end").unwrap(),
+    )
+    .unwrap();
+    assert!(vm.gc_may_call_out());
 }

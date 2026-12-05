@@ -440,7 +440,10 @@ impl Stream {
     /// final parser buffer. Headers and binary signatures keep the ordinary
     /// prelude: their first block is restored to the buffered stream.
     #[cfg(not(windows))]
-    pub(in crate::vm) fn read_closed_text(&mut self, out: &mut Buffer<u8>) -> Result<bool, i32> {
+    pub(in crate::vm) fn read_closed_text<const EMBEDDED: bool>(
+        &mut self,
+        out: &mut Buffer<u8, EMBEDDED>,
+    ) -> Result<bool, i32> {
         if !self.readable
             || self.writable
             || !self.read.is_empty()
@@ -463,14 +466,21 @@ impl Stream {
         let mut filled = file.read(&mut block).map_err(errno)?;
         // The ordinary buffer is useful for small sources. Only switch
         // after observing a full block and a regular file large enough
-        // to benefit from reading directly into its final allocation.
+        // to benefit from reading directly into its final storage. A
+        // scoped destination already has storage: use it when at least
+        // half the next block is expected, but keep short tails streaming.
         const MAX_DIRECT: usize = 64 * 1024;
+        let minimum = if out.capacity() >= BUFFER && out.allocated_capacity() == 0 {
+            BUFFER + BUFFER / 2
+        } else {
+            2 * BUFFER
+        };
         let size = if filled == BUFFER && !matches!(block[0], b'#' | 27) {
             file.metadata()
                 .ok()
                 .filter(|meta| meta.is_file())
                 .and_then(|meta| usize::try_from(meta.len()).ok())
-                .filter(|size| (2 * BUFFER..=MAX_DIRECT).contains(size))
+                .filter(|size| (minimum..=MAX_DIRECT).contains(size))
         } else {
             None
         };
@@ -822,6 +832,7 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    #[allow(unsafe_code)]
     fn closed_text_reads_keep_exact_tails_and_restore_special_prefixes() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -865,6 +876,43 @@ mod tests {
             }
             assert_eq!(&*output, bytes.as_slice());
             assert_eq!(stream.get(), Ok(None));
+        }
+        {
+            let bytes = vec![b'a'; BUFFER + BUFFER / 2 - 1];
+            let mut stream = source(&bytes);
+            let mut storage = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 1024];
+            let mut output = Buffer::<u8, true>::from_owned_bytes(Buffer::default());
+            // SAFETY: output is dropped before its exclusive stack storage.
+            unsafe {
+                output.attach(std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(), storage.len());
+            }
+            assert_eq!(stream.read_closed_text(&mut output), Ok(false));
+            assert!(output.is_empty());
+            stream.read_chars(&mut output, bytes.len()).unwrap();
+            assert_eq!(&*output, bytes.as_slice());
+        }
+        for length in [BUFFER + BUFFER / 2 + 7, 2 * BUFFER + 7, 32 * 1024 + 7] {
+            let bytes = vec![b'a'; length];
+            let mut stream = source(&bytes);
+            let mut storage = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 1024];
+            let mut output = Buffer::<u8, true>::from_owned_bytes(Buffer::default());
+            // SAFETY: output is dropped or detached before its exclusive stack storage.
+            unsafe {
+                output.attach(
+                    std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                    storage.len(),
+                );
+            }
+            assert_eq!(stream.read_closed_text(&mut output), Ok(true));
+            assert_eq!(&*output, bytes.as_slice());
+            if length <= storage.len() {
+                assert_eq!(output.allocated_capacity(), 0);
+            } else {
+                assert!(output.allocated_capacity() >= length);
+            }
+            output.own_bytes().unwrap();
+            let owned = output.into_owned_bytes();
+            assert_eq!(&*owned, bytes.as_slice());
         }
         for prefix in [b'#', 27] {
             let mut bytes = vec![b'x'; BUFFER + 11];

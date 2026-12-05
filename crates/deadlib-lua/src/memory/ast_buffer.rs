@@ -57,7 +57,7 @@ impl<T> AstBuffer<T> {
         self.pointer.as_ptr()
     }
 
-    fn from_vec(values: Vec<T>) -> Self {
+    pub(crate) fn from_vec(values: Vec<T>) -> Self {
         debug_assert_ne!(size_of::<T>(), 0);
         debug_assert!(values.capacity() < Self::BORROWED);
         let mut values = ManuallyDrop::new(values);
@@ -67,11 +67,23 @@ impl<T> AstBuffer<T> {
             capacity: values.capacity(),
         }
     }
-    fn into_vec(self) -> Vec<T> {
+    /// Transfer an owned allocation. Scoped storage must be detached first.
+    pub(crate) fn into_vec(self) -> Vec<T> {
         assert!(!self.borrowed());
         let this = ManuallyDrop::new(self);
         // SAFETY: owned storage originated from Vec with these exact parts.
         unsafe { Vec::from_raw_parts(this.pointer.as_ptr(), this.len, this.capacity) }
+    }
+    /// Transfer owned storage after reserving a complete logical capacity.
+    /// A scoped allocation is never eligible for publication.
+    pub(crate) fn try_take_owned_reserving(&mut self, capacity: usize) -> Result<Vec<T>, Error> {
+        assert!(!self.borrowed());
+        let mut values = std::mem::take(self).into_vec();
+        if let Err(error) = fallible::reserve_exact(&mut values, capacity) {
+            *self = Self::from_vec(values);
+            return Err(error);
+        }
+        Ok(values)
     }
     #[inline]
     pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), Error> {
@@ -104,10 +116,57 @@ impl<T> AstBuffer<T> {
         *self = Self::from_vec(values);
         Ok(())
     }
+    pub(crate) fn try_resize_copy(&mut self, len: usize, value: T) -> Result<(), Error>
+    where
+        T: Copy,
+    {
+        if len <= self.len {
+            self.truncate(len);
+            return Ok(());
+        }
+        let additional = len - self.len;
+        self.try_reserve(additional)?;
+        // SAFETY: the reserved tail consists of uninitialized exclusive slots.
+        let tail = unsafe {
+            slice::from_raw_parts_mut(
+                self.pointer
+                    .as_ptr()
+                    .add(self.len)
+                    .cast::<std::mem::MaybeUninit<T>>(),
+                additional,
+            )
+        };
+        tail.fill(std::mem::MaybeUninit::new(value));
+        self.len = len;
+        Ok(())
+    }
+    pub(crate) fn try_extend_from_slice(&mut self, values: &[T]) -> Result<(), Error>
+    where
+        T: Copy,
+    {
+        self.try_reserve(values.len())?;
+        // SAFETY: the cleared tail is exclusive and adequately reserved;
+        // Copy elements need no ownership transfer from the source slice.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                values.as_ptr(),
+                self.pointer.as_ptr().add(self.len),
+                values.len(),
+            );
+        }
+        self.len += values.len();
+        Ok(())
+    }
     #[inline]
     pub(crate) fn try_push(&mut self, element: T) -> Result<(), Error> {
-        self.try_reserve(1)?;
-        self.push(element);
+        if self.len == self.capacity() {
+            self.grow(1)?;
+        }
+        // SAFETY: the successful reservation covers the exclusive next slot.
+        unsafe {
+            self.pointer.as_ptr().add(self.len).write(element);
+        }
+        self.len += 1;
         Ok(())
     }
     #[inline]
@@ -135,6 +194,16 @@ impl<T> AstBuffer<T> {
         self.len += len;
         Ok(())
     }
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        // SAFETY: the removed initialized value is transferred to the caller.
+        Some(unsafe { self.pointer.as_ptr().add(self.len).read() })
+    }
+
     pub(crate) fn clear(&mut self) {
         self.truncate(0);
     }

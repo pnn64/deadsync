@@ -435,7 +435,9 @@ impl Vm {
             .filter(|&(i, _)| usize::from(i) == index)
             .map_or_else(
                 || {
-                    proto.metadata()[..pc]
+                    proto
+                        .metadata()
+                        .prefix(pc)
                         .iter()
                         .rposition(|m| m.hook_line != 0)
                         .unwrap_or(0)
