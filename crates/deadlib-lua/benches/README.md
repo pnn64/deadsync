@@ -84,8 +84,20 @@ training set, compiler version and profile checksum. The two builds and profile
 artifacts are stored with the other ignored benchmark output.
 [Rust profile-guided optimization](https://doc.rust-lang.org/rustc/profile-guided-optimization.html)
 
-To evaluate a profile trained on application workloads, use the merged profile
-and the Rust toolchain that generated it.
+For a profile trained without any official-suite fixtures, use
+`--pgo-independent`. The independent corpus includes short generated chunks,
+large record and list constructors, a generated statement-heavy source file,
+large binary strings, and the repository's table, string, math and comparison
+workloads. Short-chunk and large-constructor profiles have explicit merge
+weights; all input checksums, pass counts and weights are recorded in the JSON.
+
+```sh
+python crates/deadlib-lua/benches/run_lua51.py --pgo-independent --luajit-source /path/to/luajit --samples 31
+```
+
+The ordinary release benchmark is unchanged. To evaluate a profile trained on
+other application workloads, use the merged profile and the Rust toolchain that
+generated it.
 
 ```sh
 python crates/deadlib-lua/benches/run_lua51.py --pgo-profile path/to/merged.profdata --samples 9

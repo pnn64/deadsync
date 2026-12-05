@@ -26,6 +26,30 @@ RETURNS = {"locals.lua": 5, "events.lua": 12, "attrib.lua": 27, "verybig.lua": 1
 PGO_TRAINING = [name for name in FILES if name not in ("constructs.lua", "files.lua")]
 PGO_DYNAMIC = "independent_chunks.lua"
 PGO_ITERATIONS = 3
+# Independent application-style workloads. Short and wide source generation
+# receive more weight so both compiler paths have representative hot code.
+PGO_INDEPENDENT = {
+    "independent_chunks.lua": (3, 8, None),
+    "large_constructors.lua": (2, 8, None),
+    "many_statements.lua": (1, 1, None),
+    "repeat_binary.lua": (1, 1, None),
+    "repeat_nul.lua": (1, 1, None),
+}
+PGO_GENERAL = {
+    "distinct-table-equality.lua": 3_000_000,
+    "math-extrema.lua": 1_300_000_500_000,
+    "metatable-overwrite.lua": 1_200_000,
+    "primitive-equality.lua": 5_000_000,
+    "scalar-global-overwrites.lua": 3_200_006,
+    "scalar-table-overwrites.lua": 3_200_006,
+    "string-length.lua": 256_000_000,
+    "table-reads.lua": 20_000_000,
+}
+PGO_MARKERS = {
+    PGO_DYNAMIC: "compiled 8192 independent chunks",
+    "large_constructors.lua": "large independent constructors OK",
+    "many_statements.lua": "OK",
+}
 
 
 def sha256(path: Path) -> str:
@@ -37,6 +61,7 @@ def run_sample(
     environment: dict[str, str], timeout: float, cpu: int | None = None,
     allocations: bool = False,
     engine: str = "deadlua",
+    expected_number: float | None = None,
 ) -> dict:
     cwd = directory / name / str(sample)
     shutil.copytree(source, cwd)
@@ -77,7 +102,8 @@ def run_sample(
     passed = (not expired and child.returncode == 0 and record is not None
               and len(record) == 5 and record[1] == name)
     if passed:
-        expected = struct.pack(">d", float(RETURNS[name])).hex() if name in RETURNS else "none"
+        number = RETURNS.get(name) if expected_number is None else expected_number
+        expected = struct.pack(">d", float(number)).hex() if number is not None else "none"
         passed = record[4] == expected
     counts = None
     if allocations and passed:
@@ -168,10 +194,30 @@ def compare(rows: list[dict], files: list[str], samples: int, allocations: bool)
     return result
 
 
+def independent_training(bench: Path, directory: Path) -> dict:
+    """Stage a corpus that contains no official suite sources."""
+    directory.mkdir()
+    for name in PGO_INDEPENDENT:
+        if name == "many_statements.lua":
+            # Generate the large source itself, not a loop that runs at load
+            # time. This exercises parsing and root emission at file scale.
+            (directory / name).write_text(
+                "local a=0\n" + "a = a + 1;\n" * 18_000
+                + "assert(a == 18000)\nprint('OK')\n",
+                encoding="utf-8", newline="\n",
+            )
+        else:
+            shutil.copyfile(bench / "pgo" / name, directory / name)
+    for name in PGO_GENERAL:
+        shutil.copyfile(bench / name, directory / name)
+    return {**PGO_INDEPENDENT, **{name: (1, 1, result) for name, result in PGO_GENERAL.items()}}
+
+
 def profiled_build(
     root: Path, source: Path, directory: Path, suffix: str, command: list[str],
     environment: dict[str, str], timeout: float, allocations: bool = False,
     profile: Path | None = None, explicit_target: bool = False, target: str | None = None,
+    independent: bool = False,
 ) -> tuple[Path, list[str], dict]:
     rustc = environment.get("RUSTC", "rustc")
     version = subprocess.check_output([rustc, "-vV"], cwd=root, text=True)
@@ -206,25 +252,43 @@ def profiled_build(
         raw = directory / "profiles"
         raw.mkdir()
         instrumented, instrument_command = build(f"-Cprofile-generate={raw}", directory / "generate")
-        training_env = dict(environment, LLVM_PROFILE_FILE=str(raw / "fixture-%p-%m.profraw"))
-        training_files = [*PGO_TRAINING, PGO_DYNAMIC]
-        jobs = [(name, trial) for trial in range(PGO_ITERATIONS) for name in training_files]
+        metadata = dict(instrument_command=instrument_command)
+        if independent:
+            training_inputs = directory / "training-inputs"
+            corpus = independent_training(source.parent, training_inputs)
+            metadata.update(
+                training_files=list(corpus),
+                training_samples={name: samples for name, (samples, _, _) in corpus.items()},
+                training_weights={name: weight for name, (_, weight, _) in corpus.items()},
+                training_source_hashes={name: sha256(training_inputs / name) for name in corpus},
+                independent=True,
+            )
+        else:
+            corpus = {name: (PGO_ITERATIONS, 1, None) for name in [*PGO_TRAINING, PGO_DYNAMIC]}
+            metadata.update(training_files=list(corpus), training_samples=PGO_ITERATIONS)
+        jobs = [(name, trial) for name, (samples, _, _) in corpus.items() for trial in range(samples)]
         random.Random(51051).shuffle(jobs)
-        for name, trial in jobs:
-            training_source = source.parent / "pgo" if name == PGO_DYNAMIC else source
+        profiles = []
+        for job, (name, trial) in enumerate(jobs):
+            if independent:
+                training_source = training_inputs
+            else:
+                training_source = source.parent / "pgo" if name == PGO_DYNAMIC else source
+            _, weight, expected = corpus[name]
+            stem = f"fixture-{job}-"
+            training_env = dict(environment, LLVM_PROFILE_FILE=str(raw / f"{stem}%p-%m.profraw"))
             row = run_sample(instrumented, training_source, directory / "training", name, trial,
-                             training_env, timeout, allocations=allocations)
+                             training_env, timeout, allocations=allocations, expected_number=expected)
             if row["status"] != "pass":
                 raise SystemExit(f"PGO training failed on {name} (sample {trial})\n{row['stderr']}")
-            if name == PGO_DYNAMIC and row["stdout"].splitlines() != ["compiled 8192 independent chunks"]:
+            if name in PGO_MARKERS and row["stdout"].splitlines() != [PGO_MARKERS[name]]:
                 raise SystemExit(f"PGO training produced unexpected output on {name} (sample {trial})")
-        profiles = sorted(raw.glob("fixture-*.profraw"))
-        if len(profiles) != len(jobs):
-            raise SystemExit(f"PGO expected {len(jobs)} fixture profiles, found {len(profiles)}")
-        subprocess.run([str(profdata), "merge", "-o", str(merged), *map(str, profiles)],
+            generated = list(raw.glob(f"{stem}*.profraw"))
+            if len(generated) != 1:
+                raise SystemExit(f"PGO expected one profile from {name} (sample {trial}), found {len(generated)}")
+            profiles.append(f"--weighted-input={weight},{generated[0]}" if weight != 1 else str(generated[0]))
+        subprocess.run([str(profdata), "merge", "-o", str(merged), *profiles],
                        cwd=root, check=True)
-        metadata = dict(training_files=training_files, training_samples=PGO_ITERATIONS,
-                        instrument_command=instrument_command)
     else:
         shutil.copyfile(profile, merged)
         metadata = dict(input_profile=str(profile))
@@ -245,6 +309,8 @@ def main() -> None:
     pgo_options = parser.add_mutually_exclusive_group()
     pgo_options.add_argument("--pgo", action="store_true",
                              help="Train on the portable suite and short generated chunks with constructs.lua held out")
+    pgo_options.add_argument("--pgo-independent", action="store_true",
+                             help="Train only on independent compiler and application-style workloads")
     pgo_options.add_argument("--pgo-profile", type=Path,
                              help="Build with an existing merged LLVM profile")
     parser.add_argument("--pgo-profile-explicit-target", action="store_true",
@@ -293,6 +359,9 @@ def main() -> None:
         paths.append(bench / "official_luajit.c")
     if args.pgo:
         paths.append(bench / "pgo" / PGO_DYNAMIC)
+    if args.pgo_independent:
+        paths += [bench / "pgo" / name for name in PGO_INDEPENDENT if name != "many_statements.lua"]
+        paths += [bench / name for name in PGO_GENERAL]
     if args.allocations:
         paths.append(crate / "examples/official_suite/allocations.rs")
     elif sys.platform == "linux" and os.uname().machine == "x86_64":
@@ -314,11 +383,12 @@ def main() -> None:
     environment = {k: v for k, v in os.environ.items()
                    if not k.upper().startswith(("LUA_", "LUAJIT_", "LUNA_", "COMPARISON_SETUP"))}
     pgo = None
-    if args.pgo or args.pgo_profile is not None:
+    if args.pgo or args.pgo_independent or args.pgo_profile is not None:
         built, command, pgo = profiled_build(root, source, directory, suffix, command,
                                             environment, args.timeout, args.allocations,
                                             args.pgo_profile.resolve() if args.pgo_profile is not None else None,
-                                            args.pgo_profile_explicit_target, args.target)
+                                            args.pgo_profile_explicit_target, args.target,
+                                            args.pgo_independent)
     else:
         if args.target is not None:
             command += ["--target", args.target]
