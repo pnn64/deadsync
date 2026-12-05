@@ -34,6 +34,10 @@ impl ThemeResources for OpenItgTheme {
         effects: &[],
         cues: &[
             (UiCue::Change, wav!("menu-move")),
+            (
+                UiCue::TitleMove,
+                UiSound::File("assets/media/openitg/title-change.ogg"),
+            ),
             (UiCue::Confirm, wav!("confirm")),
             (UiCue::Wheel, wav!("wheel")),
             (UiCue::NextRow, wav!("row-next")),

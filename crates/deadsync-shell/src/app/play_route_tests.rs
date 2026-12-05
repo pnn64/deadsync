@@ -172,7 +172,28 @@ impl ApplicationHandler for RouteTest {
 fn play_route(app: &mut App, event_loop: &ActiveEventLoop, theme: ThemeFlag) {
     use deadsync_gameplay::music_wheel::WheelRandomAction;
 
-    app.on_fade_complete(CurrentScreen::Menu, event_loop);
+    if theme == ThemeFlag::OpenItg {
+        app.state.screens.startup_load = crate::content_reload::StartupLoad::Ready;
+        let intro = app.state.screens.attract.as_mut().unwrap();
+        assert!(!intro.timeline.advance(6.0));
+        let music = intro.update_media().unwrap().music.unwrap();
+        app.audio.play_music(
+            deadsync_assets::resolve_asset_path(music),
+            deadlib_audio::stream::Cut::default(),
+            false,
+            1.0,
+        );
+        // The fixture uses no audio device. Mark the stream active as the output would.
+        deadlib_audio_core::activate_music_track();
+        assert!(deadlib_audio_core::music_track_active());
+
+        press(app, event_loop, VirtualAction::p1_start);
+
+        assert_eq!(app.state.screens.current_screen, CurrentScreen::Menu);
+        assert!(!deadlib_audio_core::music_track_active());
+    } else {
+        app.on_fade_complete(CurrentScreen::Menu, event_loop);
+    }
     settle(app, event_loop, CurrentScreen::Menu);
     press(app, event_loop, VirtualAction::p2_start);
     settle(app, event_loop, CurrentScreen::SelectProfile);

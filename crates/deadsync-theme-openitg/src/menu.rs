@@ -15,9 +15,7 @@ use deadsync_theme::main_menu::{
     MainMenuFrame, MainMenuItem, MainMenuPhase, MainMenuRuntimeView, MainMenuSelection, MenuBackgroundMovie,
     ThemeMainMenu, main_menu_items,
 };
-use deadsync_theme::{Screen, ThemeEffect, ThemeInputResult, TransitionState};
-#[cfg(test)]
-use deadsync_theme::UiCue;
+use deadsync_theme::{Screen, ThemeEffect, ThemeInputResult, TransitionState, UiCue};
 use std::sync::Arc;
 
 type Effect<R> = ThemeEffect<Screen, R>;
@@ -108,6 +106,7 @@ impl ThemeMainMenu for OpenItgTheme {
         let effect = state.selection.input(input, items);
         if state.selection.index() != selected {
             state.focus_elapsed = 0.0;
+            return Effect::UiCue(UiCue::TitleMove);
         }
         effect
     }
@@ -388,7 +387,7 @@ mod tests {
         let mut state = OpenItgTheme::init_menu(0);
         assert!(matches!(
             press(&mut state, VirtualAction::p1_menu_right),
-            Effect::UiCue(UiCue::Change)
+            Effect::UiCue(UiCue::TitleMove)
         ));
         assert_activation(
             press(&mut state, VirtualAction::p1_start),

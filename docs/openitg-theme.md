@@ -419,9 +419,9 @@ The company clip runs for six seconds, the In The Groove 2 intro for
 30.5 seconds, and the OpenITG logo for six seconds. The first two play their
 original audio. The logo uses the home theme layers and plays the background
 film at double speed. The attract screen owns these videos for the duration
-of each phase. Start or Back leaves attract for the title menu. When video
-backgrounds are disabled or unavailable, embedded still frames carry the
-intro and logo overlays.
+of each phase. Start or Back stops attract music and opens the title menu.
+When video backgrounds are disabled or unavailable, embedded still frames
+carry the intro and logo overlays.
 
 After 30 seconds of inactivity on the title menu, the theme plays up to
 30 seconds of autoplay and 41 seconds of Beginner training. Both use real
@@ -624,10 +624,12 @@ confirmation. `ScreenOptions.cpp` plays different row and value cues. The
 music wheel has its own movement and section expansion sounds. Difficulty
 changes use their own feedback, and Player Options retains the song preview.
 
-The OpenITG theme bundles original WAVs for those interactions. Each cue is
-prepared once at startup for the output device and played by its retained
-handle. Both themes use the same wheel, option, and chart controllers. The
-OpenITG tap atlas also loads from the selected theme's manifest. Menus and
+The title uses the default theme's `ScreenTitleMenu change.ogg`, bundled as
+`assets/media/openitg/title-change.ogg`. Other interactions use the theme's
+embedded WAV cues. Each cue is prepared once at startup for the output device
+and played by its retained handle. Both themes use the same wheel, option,
+and chart controllers. The OpenITG tap atlas also loads from the selected
+theme's manifest. Menus and
 overlays still use Simply Love's fallback assets for effects outside the
 installed cue set. Sort and lock feedback, Evaluation entry audio, and
 comparisons with the reference audio remain open.

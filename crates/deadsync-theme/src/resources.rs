@@ -23,10 +23,11 @@ pub enum UiCue {
     Expand,
     StageFailed,
     OpenPlayerOptions,
+    TitleMove,
 }
 
 impl UiCue {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Change,
         Self::Confirm,
         Self::Screenshot,
@@ -39,6 +40,7 @@ impl UiCue {
         Self::Expand,
         Self::StageFailed,
         Self::OpenPlayerOptions,
+        Self::TitleMove,
     ];
 
     pub const fn index(self) -> usize {
