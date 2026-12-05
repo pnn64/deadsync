@@ -611,7 +611,7 @@ impl Vm {
                         LocalSlot::Register(frame.base + usize::from(register)),
                     ));
                 }
-                let live = &proto.gc_maps[proto.metadata()[pc].gc_live as u16 as usize];
+                let live = proto.gc_maps.mask(proto.instructions.live_at(pc) as u16 as usize);
                 let mut wanted = n.checked_sub(named)?;
                 for r in 0..limit {
                     if live[r / 64] & !active[r / 64] & (1u64 << (r % 64)) != 0 {

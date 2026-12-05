@@ -182,7 +182,7 @@ impl Vm {
         }
         // The generated closure cannot escape through a live caller slot.
         let register = usize::from(instruction.a);
-        let live = &prototype.gc_maps[(prototype.metadata()[final_pc].gc_live >> 16) as usize];
+        let live = prototype.gc_maps.mask((prototype.instructions.live_at(final_pc) >> 16) as usize);
         let is_live = |reg: usize| live[reg / 64] & (1u64 << (reg % 64)) != 0;
         if (target != call && is_live(register))
             || (result == 0 && is_live(register - usize::from(target != call)))
@@ -262,7 +262,7 @@ impl Vm {
         {
             return false;
         }
-        let map = &prototype.gc_maps[(prototype.metadata()[*pc + 1].gc_live >> 16) as usize];
+        let map = prototype.gc_maps.mask((prototype.instructions.live_at(*pc + 1) >> 16) as usize);
         let reg = usize::from(register);
         if map[reg / 64] & (1 << (reg % 64)) != 0 {
             return false;
@@ -919,7 +919,7 @@ impl Vm {
                 return false;
             };
             let destination = base + usize::from(next.a);
-            let live = &prototype.gc_maps[(prototype.metadata()[*pc].gc_live >> 16) as usize];
+            let live = prototype.gc_maps.mask((prototype.instructions.live_at(*pc) >> 16) as usize);
             let dead = |live: &[u64; 4], first: usize, end: usize| {
                 (first.max(base)..end.min(base + usize::from(prototype.registers))).all(|slot| {
                     let register = slot - base;
@@ -932,7 +932,7 @@ impl Vm {
                 && destination + 2 == call
                 && self.registers[destination] == Value::Native(7)
                 && dead(
-                    live,
+                    &live,
                     (destination + next.c as usize).max(call),
                     call + results,
                 )
@@ -981,7 +981,7 @@ impl Vm {
                 && prototype.metadata().get(*pc + 1).is_some_and(|following| {
                     // SETLIST does not itself change the compiler's live map.
                     // The next instruction records the retired list temporaries.
-                    let after = &prototype.gc_maps[following.gc_live as u16 as usize];
+                    let after = &prototype.gc_maps.mask(following.gc_live as u16 as usize);
                     dead(after, call, call + results)
                 })
                 && let Value::Table(target) = self.registers[destination]

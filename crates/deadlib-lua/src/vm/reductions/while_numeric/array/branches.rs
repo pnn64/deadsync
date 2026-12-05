@@ -97,8 +97,10 @@ impl<'a> Plan<'a> {
             return None;
         }
         let sum = usize::from(update.a);
-        let live =
-            prototype.gc_maps[prototype.metadata().get(edge + 1)?.gc_live as u16 as usize][0];
+        let live = prototype.gc_maps.word(
+            prototype.metadata().get(edge + 1)?.gc_live as u16 as usize,
+            0,
+        );
         let mut captures = [None; MAX_CAPTURES];
         let mut tables = [TableId(0); MAX_CAPTURES];
         let mut table_count = 0;

@@ -1,6 +1,9 @@
 //! Register allocation and Lua 5.1 bytecode emission.
 
-use crate::memory::fallible::{self, SliceExt, VecExt};
+use crate::memory::{
+    CompactMetadata, EncodedLines, LinePool,
+    fallible::{self, SliceExt, VecExt},
+};
 use crate::{
     Error, ErrorKind,
     bytecode::{
@@ -92,12 +95,13 @@ enum LineUse {
 // Keep the instruction and its temporary metadata together during emission.
 // Projecting the instruction lets lowering and jump patching share their fields.
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Emission {
     instruction: Instruction,
-    line: u32,
+    lines: EncodedLines,
     live: u32,
-    hook: u32,
 }
+const _: () = assert!(size_of::<Emission>() == 16);
 impl std::ops::Deref for Emission {
     type Target = Instruction;
     fn deref(&self) -> &Instruction {
@@ -112,6 +116,7 @@ impl std::ops::DerefMut for Emission {
 #[derive(Default)]
 struct Function {
     code: Vec<Emission>,
+    line_pairs: LinePool,
     file_code_estimate: u16,
     /// The direct parser can redirect these exits through a source jump.
     pending_jumps: boolean::List,
@@ -147,9 +152,16 @@ struct Function {
 }
 
 impl Function {
+    #[inline]
+    fn set_code_line(&mut self, pc: usize, line: u32) -> Result<(), Error> {
+        let old = self.code[pc].lines;
+        self.code[pc].lines = self.line_pairs.replace_line(old, line)?;
+        Ok(())
+    }
     /// Restore the default state while keeping every buffer's capacity.
     fn reset(&mut self) {
         self.code.clear();
+        self.line_pairs.clear();
         self.file_code_estimate = 0;
         self.pending_jumps = boolean::List::default();
         self.gc_maps.clear();
@@ -586,17 +598,18 @@ impl<'a> Compiler<'a> {
         let mut previous: Option<Instruction> = None;
         let first_line = f.defined[0].clamp(1, u32::MAX - 63);
         let mut nearby_lines = 0u64;
-        let mut lower = |code: &[Emission], pc: usize| -> Result<_, Error> {
+        let mut lower = |code: &[Emission], pc: usize, lines: &mut LinePool| -> Result<_, Error> {
             let emitted = &code[pc];
+            let original_hook = lines.hook(emitted.lines);
             let mut instruction = emitted.instruction;
             // Active lines include comparisons and branches whose individual
             // hook events are coalesced below.
-            if emitted.hook != 0 {
-                let offset = emitted.hook.wrapping_sub(first_line);
+            if original_hook != 0 {
+                let offset = original_hook.wrapping_sub(first_line);
                 if offset < 64 {
                     nearby_lines |= 1 << offset;
-                } else if f.active_lines.last().copied() != Some(emitted.hook) {
-                    f.active_lines.try_push(emitted.hook)?;
+                } else if f.active_lines.last().copied() != Some(original_hook) {
+                    f.active_lines.try_push(original_hook)?;
                 }
             }
             let hook = match instruction.op {
@@ -621,7 +634,7 @@ impl<'a> Compiler<'a> {
                 {
                     0
                 }
-                _ => emitted.hook,
+                _ => original_hook,
             };
             if instruction.op == Op::Load {
                 instruction.b &= 1;
@@ -651,11 +664,16 @@ impl<'a> Compiler<'a> {
             if instruction.op == Op::Jump && instruction.b == direct::HOOK_JUMP {
                 instruction.b = 0;
             }
+            let encoded = if hook == original_hook {
+                emitted.lines
+            } else {
+                debug_assert_eq!(hook, 0);
+                lines.without_hook(emitted.lines)?
+            };
             Ok((
                 instruction,
-                InstructionMetadata {
-                    line: emitted.line,
-                    hook_line: hook,
+                CompactMetadata {
+                    lines: encoded,
                     gc_live: emitted.live,
                 },
             ))
@@ -664,16 +682,18 @@ impl<'a> Compiler<'a> {
             instructions.try_write_reusing(
                 &mut f.code,
                 scratch,
+                &mut f.line_pairs,
                 lower,
-                |emitted, metadata| emitted.hook = metadata.hook_line,
-                |emitted| InstructionMetadata {
-                    line: emitted.line,
-                    hook_line: emitted.hook,
+                |emitted, metadata| emitted.lines = metadata.lines,
+                |emitted| CompactMetadata {
+                    lines: emitted.lines,
                     gc_live: emitted.live,
                 },
             )?;
         } else {
-            instructions.try_write(instruction_count, |pc| lower(&f.code, pc))?;
+            instructions.try_write_compact(instruction_count, &mut f.line_pairs, |pc, lines| {
+                lower(&f.code, pc, lines)
+            })?;
         }
         let active_lines = if f.active_lines.is_empty() {
             crate::memory::ActiveLines::Mask {
@@ -732,13 +752,33 @@ impl<'a> Compiler<'a> {
                         len: f.gc_prefix_len,
                     }
                 } else {
-                    let old_maps = old_body.as_mut().and_then(|body| {
-                        match std::mem::take(&mut body.gc_maps) {
-                            RegisterMaps::Owned(maps) => Some(maps),
-                            RegisterMaps::Prefix { .. } => None,
-                        }
-                    });
-                    RegisterMaps::Owned(copy_boxed(&f.gc_maps, old_maps)?)
+                    let old_maps = old_body
+                        .as_mut()
+                        .map(|body| std::mem::take(&mut body.gc_maps));
+                    if f.max <= 64 {
+                        let maps = match old_maps {
+                            Some(RegisterMaps::Narrow(mut maps))
+                                if maps.len() == f.gc_maps.len() =>
+                            {
+                                for (target, source) in maps.iter_mut().zip(&f.gc_maps) {
+                                    *target = source[0];
+                                }
+                                maps
+                            }
+                            _ => {
+                                let mut maps = fallible::with_capacity(f.gc_maps.len())?;
+                                maps.extend(f.gc_maps.iter().map(|mask| mask[0]));
+                                maps.try_into_boxed_slice()?
+                            }
+                        };
+                        RegisterMaps::Narrow(maps)
+                    } else {
+                        let old_maps = match old_maps {
+                            Some(RegisterMaps::Owned(maps)) => Some(maps),
+                            _ => None,
+                        };
+                        RegisterMaps::Owned(copy_boxed(&f.gc_maps, old_maps)?)
+                    }
                 },
                 constant_pool: constants,
                 registers: f.max.max(f.debug_stack).max(2),
@@ -1011,8 +1051,8 @@ impl<'a> Compiler<'a> {
                 } else {
                     f.gc_maps[before]
                 };
-                self.function.gc_last = Some(before as u16);
-                assert_eq!(removed.hook, 0);
+                f.gc_last = Some(before as u16);
+                assert_eq!(f.line_pairs.hook(removed.lines), 0);
             }
         }
         let pc = self.function.code.len();
@@ -1078,16 +1118,18 @@ impl<'a> Compiler<'a> {
         } else {
             before
         };
-        let hook = if op == Op::Close { 0 } else { self.line };
         let code = &mut self.function.code;
         if code.len() == code.capacity() {
             self.reserve_emission()?;
         }
+        let lines = self
+            .function
+            .line_pairs
+            .initial(self.line, op != Op::Close)?;
         self.function.code.push(Emission {
             instruction: Instruction { op, a, b, c },
-            line: self.line,
+            lines,
             live: u32::from(before) | (u32::from(after) << 16),
-            hook,
         });
         self.function.hook_visible += usize::from(op != Op::Close && self.line != 0);
         if op == Op::Move
@@ -1096,7 +1138,7 @@ impl<'a> Compiler<'a> {
                 || (self.function.debug_named[usize::from(a) / 64] & (1u64 << (a % 64)) == 0
                     && self.function.debug_named[usize::from(b) / 64] & (1u64 << (b % 64)) == 0))
         {
-            self.debug_line(0);
+            self.debug_line(0)?;
         }
         Ok(pc)
     }
@@ -1131,15 +1173,13 @@ impl<'a> Compiler<'a> {
     fn patch(&mut self, pc: usize) {
         self.function.code[pc].c = self.function.code.len() as u32;
     }
-    fn debug_line(&mut self, line: u32) {
-        let previous = self.function.code.last().expect("emitted hook line").hook;
-        self.function.hook_visible =
-            self.function.hook_visible + usize::from(line != 0) - usize::from(previous != 0);
-        self.function
-            .code
-            .last_mut()
-            .expect("emitted hook line")
-            .hook = line;
+    fn debug_line(&mut self, line: u32) -> Result<(), Error> {
+        let f = &mut self.function;
+        let emitted = f.code.last_mut().expect("emitted hook line");
+        let (lines, previous) = f.line_pairs.replace_hook(emitted.lines, line)?;
+        emitted.lines = lines;
+        f.hook_visible = f.hook_visible + usize::from(line != 0) - usize::from(previous);
+        Ok(())
     }
     fn normalized_number(&self, number: f64) -> f64 {
         if number == 0.0
@@ -1178,7 +1218,7 @@ impl<'a> Compiler<'a> {
         let id = self.constant(k)?;
         self.emit(Op::Load, dst, u16::from(initial_nil), id)?;
         if initial_nil {
-            self.debug_line(0);
+            self.debug_line(0)?;
         }
         Ok(())
     }
@@ -1357,7 +1397,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn discharge_line(&mut self, mut id: ExprId, line: u32, usage: LineUse) {
+    fn discharge_line(&mut self, mut id: ExprId, line: u32, usage: LineUse) -> Result<(), Error> {
         loop {
             match &self.ast.exprs[id].0 {
                 Expr::Paren(inner, ..) | Expr::Binary(Kind::And | Kind::Or, _, inner, _, ..) => {
@@ -1366,23 +1406,23 @@ impl<'a> Compiler<'a> {
                 Expr::Name(_) => {
                     let local = self.local_register(id).is_some();
                     if matches!(usage, LineUse::Condition) && local {
-                        self.debug_line(0);
+                        self.debug_line(0)?;
                     } else if matches!(usage, LineUse::Copy) || !local {
-                        self.debug_line(line);
+                        self.debug_line(line)?;
                     }
-                    return;
+                    return Ok(());
                 }
                 Expr::Nil | Expr::Boolean(_) | Expr::Number(_) | Expr::String(_) => {
                     if !matches!(usage, LineUse::Operand) {
-                        self.debug_line(line);
+                        self.debug_line(line)?;
                     }
-                    return;
+                    return Ok(());
                 }
                 Expr::Index(..) => {
-                    self.debug_line(line);
-                    return;
+                    self.debug_line(line)?;
+                    return Ok(());
                 }
-                _ => return,
+                _ => return Ok(()),
             }
         }
     }

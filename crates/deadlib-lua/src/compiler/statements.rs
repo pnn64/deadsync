@@ -94,7 +94,7 @@ impl<'a> Compiler<'a> {
                     .any(|l| u16::from(l.reg) >= next && l.captured)
                 {
                     self.close(next)?;
-                    self.debug_line(self.line);
+                    self.debug_line(self.line)?;
                 }
                 let pc = self.emit(Op::Jump, 0, 0, 0)?;
                 let f = &mut *self.function;
