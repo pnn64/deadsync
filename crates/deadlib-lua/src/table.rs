@@ -326,9 +326,9 @@ enum ArrayStorage {
         is_sequence: bool,
     },
     Scalars(ScalarArray),
-    // A dense native triplet needs no separate allocation for its values.
+    // Only the default unbounded domain uses inline triplets. Custom and
+    // bounded domains keep their allocation owner in the heap array.
     Triplet {
-        memory: Memory,
         values: [Value; 3],
     },
     SharedScalars {
@@ -418,6 +418,8 @@ impl ScalarArray {
     }
 }
 
+static GLOBAL_ARRAY_MEMORY: Memory = Memory::GLOBAL;
+
 impl ArrayStorage {
     fn heap(values: Buffer<Value>) -> Self {
         Self::Heap {
@@ -431,7 +433,8 @@ impl ArrayStorage {
             Self::Heap { values, .. } => values.memory(),
             Self::Scalars(ScalarArray::Values(values)) => values.memory(),
             Self::Scalars(ScalarArray::Fractions(array)) => array.values.memory(),
-            Self::Triplet { memory, .. } | Self::SharedScalars { memory, .. } => memory,
+            Self::Triplet { .. } => &GLOBAL_ARRAY_MEMORY,
+            Self::SharedScalars { memory, .. } => memory,
         }
     }
 
@@ -903,6 +906,9 @@ pub(crate) enum TableTrace {
     Pending(bool, bool),
     Restart,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Table>() <= 88);
 
 impl Table {
     pub(crate) fn new_in(memory: Memory) -> Self {
@@ -2927,7 +2933,6 @@ impl Table {
             && self.array.memory().uses_global_allocator()
         {
             self.array = ArrayStorage::Triplet {
-                memory: self.array.memory().clone(),
                 values: [Value::Nil; 3],
             };
             self.invalidate_trace();
@@ -4084,4 +4089,21 @@ mod allocation_tests {
         assert_eq!(table.get(Value::Number(1.)), Value::Number(42.));
         assert_eq!(table.get(hash_key(2)), Value::Nil);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn global_triplets_keep_bounded_native_arrays_in_their_domain() {
+    let memory = Memory::bounded(16384).unwrap();
+    let before = memory.budget_usage().unwrap().0;
+    let mut table = Table::with_native51_capacity(3, 0, memory.clone()).unwrap();
+    assert!(matches!(table.array, ArrayStorage::Heap { .. }));
+    assert!(memory.budget_usage().unwrap().0 >= before + 3 * size_of::<Value>());
+    table.set(Value::Number(3.0), Value::Number(42.0)).unwrap();
+    assert_eq!(table.get(Value::Number(3.0)), Value::Number(42.0));
+    drop(table);
+    assert_eq!(memory.budget_usage().unwrap().0, before);
+    let table = Table::with_native51_capacity(3, 0, Memory::default()).unwrap();
+    assert!(matches!(table.array, ArrayStorage::Triplet { .. }));
+    assert!(table.array.memory().uses_global_allocator());
 }

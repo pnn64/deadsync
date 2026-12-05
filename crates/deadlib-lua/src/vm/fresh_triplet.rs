@@ -225,4 +225,19 @@ mod tests {
         );
         assert_eq!(vm.host_state::<usize>(), Some(&3));
     }
+
+    #[test]
+    fn bounded_native_triplets_keep_the_observable_allocation_path() {
+        let mut vm = Vm::try_new_with_memory_limit(1024 * 1024).unwrap();
+        vm.lua51_table_order = true;
+        vm.execute(&compile(b"points={false,false,false,false}; for i=1,100 do local row={} end; collectgarbage('collect'); collectgarbage('stop')").unwrap()).unwrap();
+        vm.set_host_state(Box::new(0usize));
+        let points = vm.get_global(b"points").unwrap();
+        let put = vm.new_host_function(put, &[points]).unwrap();
+        vm.set_triplet_resolver(put, resolve).unwrap();
+        vm.set_global(b"put", put).unwrap();
+        let program = compile(b"local x=2; put(points,1,{x*2,2,3}); return points[1][1]").unwrap();
+        assert_eq!(vm.execute(&program).unwrap(), &[Value::Number(5.0)]);
+        assert_eq!(vm.host_state::<usize>(), Some(&1));
+    }
 }

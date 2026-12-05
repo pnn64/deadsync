@@ -74,6 +74,17 @@ impl<T> AstBuffer<T> {
         // SAFETY: owned storage originated from Vec with these exact parts.
         unsafe { Vec::from_raw_parts(this.pointer.as_ptr(), this.len, this.capacity) }
     }
+    /// Transfer owned storage after reserving a complete logical capacity.
+    /// A scoped allocation is never eligible for publication.
+    pub(crate) fn try_take_owned_reserving(&mut self, capacity: usize) -> Result<Vec<T>, Error> {
+        assert!(!self.borrowed());
+        let mut values = std::mem::take(self).into_vec();
+        if let Err(error) = fallible::reserve_exact(&mut values, capacity) {
+            *self = Self::from_vec(values);
+            return Err(error);
+        }
+        Ok(values)
+    }
     #[inline]
     pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), Error> {
         if additional <= self.capacity() - self.len {

@@ -129,9 +129,9 @@ struct Function {
     debug_hidden: [u64; 4],
     debug_named: [u64; 4],
     constants: constants::Constants,
-    locals: Vec<Local>,
+    locals: crate::memory::AstBuffer<Local>,
     upvalues: Vec<(Name, Upvalue)>,
-    loops: Vec<(u16, boolean::List)>,
+    loops: crate::memory::AstBuffer<(u16, boolean::List)>,
     next: u16,
     max: u16,
     params: u16,
@@ -139,8 +139,8 @@ struct Function {
     compat_arg: bool,
     defined: [u32; 2],
     debug_upvalues: Vec<DebugName>,
-    debug_locals: Vec<DebugLocal>,
-    debug_calls: Vec<DebugCall>,
+    debug_locals: crate::memory::AstBuffer<DebugLocal>,
+    debug_calls: crate::memory::AstBuffer<DebugCall>,
     debug_names: DebugNames,
     debug_temporaries: Vec<u8>,
     active_lines: Vec<u32>,
@@ -209,14 +209,14 @@ struct Compiler<'a> {
     /// Finished functions whose cleared buffers serve later nested functions.
     spare: Vec<Box<Function>>,
     /// Local and upvalue names of every function in this compilation.
-    names: Vec<u8>,
+    names: crate::memory::AstBuffer<u8>,
     prototypes: Vec<Prototype>,
     templates: templates::Templates,
     numeric_templates: numeric_templates::NumericTemplates,
     template_locale: Option<u64>,
     tasks: crate::memory::AstBuffer<Task<'a>>,
     /// Assignment targets nest if a target or value contains a function.
-    assignment_targets: Vec<Target>,
+    assignment_targets: crate::memory::AstBuffer<Target>,
     result: u8,
     boolean: boolean::Boolean,
     line: u32,
@@ -227,9 +227,9 @@ struct Compiler<'a> {
 pub(crate) struct Spare {
     functions: Vec<Box<Function>>,
     parents: Vec<Box<Function>>,
-    names: Vec<u8>,
+    names: crate::memory::AstBuffer<u8>,
     tasks: crate::memory::AstBuffer<Task<'static>>,
-    assignment_targets: Vec<Target>,
+    assignment_targets: crate::memory::AstBuffer<Target>,
     templates: templates::Templates,
     numeric_templates: numeric_templates::NumericTemplates,
     code: buffers::Pool,
@@ -370,8 +370,25 @@ fn compile_closed_statements_inner(
     let mut constant_workspace = constants::Workspace::default();
     let mut register_map_workspace = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; 64];
     let mut register_index_workspace = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];
+    let mut name_workspace = [const { std::mem::MaybeUninit::<u8>::uninit() }; 1024];
+    let mut local_workspace = [const { std::mem::MaybeUninit::<Local>::uninit() }; 48];
+    let mut loop_workspace =
+        [const { std::mem::MaybeUninit::<(u16, boolean::List)>::uninit() }; 16];
+    let mut target_workspace = [const { std::mem::MaybeUninit::<Target>::uninit() }; 32];
+    let mut scope_workspace = [const { std::mem::MaybeUninit::<(usize, u16)>::uninit() }; 16];
+    let mut call_workspace = [const { std::mem::MaybeUninit::<DebugCall>::uninit() }; 256];
+    let mut debug_local_workspace = [const { std::mem::MaybeUninit::<DebugLocal>::uninit() }; 64];
     let mut pending: Option<Compiler<'_>> = None;
-    let mut scopes = Vec::new();
+    let mut scopes = crate::memory::AstBuffer::default();
+    if !crate::memory::compilation::active() {
+        // SAFETY: the scope stack is destroyed before its backing array.
+        unsafe {
+            scopes.attach(
+                std::ptr::NonNull::new(scope_workspace.as_mut_ptr().cast()).unwrap(),
+                scope_workspace.len(),
+            );
+        }
+    }
     let (end_line, stack) = parser.visit_statement_batches(source, |batch| {
         let ast = match batch {
             StatementBatch::Statements(ast) => ast,
@@ -420,7 +437,60 @@ fn compile_closed_statements_inner(
                             .attach_empty(&mut register_index_workspace);
                     }
                 }
+                if !crate::memory::compilation::active() {
+                    // SAFETY: root storage remains in this synchronous call,
+                    // including while the root is parked in a parent stack.
+                    // finish_root detaches it before returning to Spare.
+                    unsafe {
+                        if compiler.function.debug_calls.capacity() == 0 {
+                            compiler.function.debug_calls.attach(
+                                std::ptr::NonNull::new(call_workspace.as_mut_ptr().cast()).unwrap(),
+                                call_workspace.len(),
+                            );
+                        }
+                        if compiler.function.debug_locals.capacity() == 0 {
+                            compiler.function.debug_locals.attach(
+                                std::ptr::NonNull::new(debug_local_workspace.as_mut_ptr().cast())
+                                    .unwrap(),
+                                debug_local_workspace.len(),
+                            );
+                        }
+                    }
+                }
                 compiler.tasks.try_reserve(64)?;
+                if !crate::memory::compilation::active() {
+                    // SAFETY: these arrays outlive the synchronous compiler,
+                    // including a root parked behind nested functions. None
+                    // of the attached allocations may be returned to Spare.
+                    unsafe {
+                        if compiler.names.capacity() == 0 {
+                            compiler.names.attach(
+                                std::ptr::NonNull::new(name_workspace.as_mut_ptr().cast()).unwrap(),
+                                name_workspace.len(),
+                            );
+                        }
+                        if compiler.assignment_targets.capacity() == 0 {
+                            compiler.assignment_targets.attach(
+                                std::ptr::NonNull::new(target_workspace.as_mut_ptr().cast())
+                                    .unwrap(),
+                                target_workspace.len(),
+                            );
+                        }
+                        if compiler.function.locals.capacity() == 0 {
+                            compiler.function.locals.attach(
+                                std::ptr::NonNull::new(local_workspace.as_mut_ptr().cast())
+                                    .unwrap(),
+                                local_workspace.len(),
+                            );
+                        }
+                        if compiler.function.loops.capacity() == 0 {
+                            compiler.function.loops.attach(
+                                std::ptr::NonNull::new(loop_workspace.as_mut_ptr().cast()).unwrap(),
+                                loop_workspace.len(),
+                            );
+                        }
+                    }
+                }
                 fallible::reserve(&mut compiler.function.code, source.len() / 8 + 8)?;
                 let capacity = compiler.function.code.capacity();
                 if (512..4096).contains(&capacity) {
@@ -559,8 +629,14 @@ impl<'a> Compiler<'a> {
         let pool = recycle_root.then_some(&mut spare.code);
         let (entry, name_storage) = self.finish_with_storage::<REUSE, false>(pool, scratch)?;
         self.function.constants.detach_workspace();
+        self.function.locals.detach();
+        self.function.loops.detach();
+        self.names.detach();
+        self.assignment_targets.detach();
         self.function.gc_maps.detach();
         self.function.gc_index.detach();
+        self.function.debug_calls.detach();
+        self.function.debug_locals.detach();
         self.spare.try_push(self.function)?;
         spare.functions = self.spare;
         debug_assert!(self.parents.is_empty());
@@ -1066,7 +1142,11 @@ impl<'a> Compiler<'a> {
         // hashing and an additional allocation until a larger index is useful.
         let maps = &self.function.gc_maps;
         let present = if maps.len() > register_map_index::Index::LINEAR_LIMIT {
-            self.function.gc_index.get(maps, &mask)
+            if narrow {
+                self.function.gc_index.get_narrow(maps, &mask)
+            } else {
+                self.function.gc_index.get(maps, &mask)
+            }
         } else {
             let index = if narrow {
                 maps.iter().position(|m| m[0] == mask[0])
@@ -1086,7 +1166,11 @@ impl<'a> Compiler<'a> {
         f.gc_index.reserve(&f.gc_maps, count)?;
         f.gc_maps.try_push(mask)?;
         if count > register_map_index::Index::LINEAR_LIMIT {
-            f.gc_index.insert(&mask, index);
+            if narrow {
+                f.gc_index.insert_narrow(mask[0], index);
+            } else {
+                f.gc_index.insert(&mask, index);
+            }
         }
         f.gc_last = Some(index);
         Ok(index)
@@ -1552,7 +1636,30 @@ return result, key
     assert_eq!(dump(&batched), dump(&whole));
     // Spare must never retain the scoped stack allocation.
     assert_eq!(spare.tasks.capacity(), spare.tasks.allocated_capacity());
+    assert_eq!(spare.names.capacity(), spare.names.allocated_capacity());
+    assert_eq!(
+        spare.assignment_targets.capacity(),
+        spare.assignment_targets.allocated_capacity()
+    );
     for function in &spare.functions {
+        assert_eq!(
+            function.locals.capacity(),
+            function.locals.allocated_capacity()
+        );
+        assert_eq!(
+            function.loops.capacity(),
+            function.loops.allocated_capacity()
+        );
+    }
+    for function in &spare.functions {
+        assert_eq!(
+            function.debug_calls.capacity(),
+            function.debug_calls.allocated_capacity()
+        );
+        assert_eq!(
+            function.debug_locals.capacity(),
+            function.debug_locals.allocated_capacity()
+        );
         assert_eq!(
             function.gc_maps.capacity(),
             function.gc_maps.allocated_capacity()

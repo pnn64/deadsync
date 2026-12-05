@@ -88,6 +88,37 @@ impl ActiveLines<'_> {
     }
 }
 
+/// Source records can be owned or attached to a synchronous compilation
+/// workspace. Only an owned allocation can become the published block.
+pub(crate) trait DebugRecords<T: Copy>: std::ops::Deref<Target = [T]> {
+    fn allocation_capacity(&self) -> usize;
+    fn clear_records(&mut self);
+    fn take_reserving(&mut self, capacity: usize) -> Result<Vec<T>, Error>;
+}
+impl<T: Copy> DebugRecords<T> for Vec<T> {
+    fn allocation_capacity(&self) -> usize {
+        self.capacity()
+    }
+    fn clear_records(&mut self) {
+        self.clear();
+    }
+    fn take_reserving(&mut self, capacity: usize) -> Result<Vec<T>, Error> {
+        fallible::reserve_exact(self, capacity)?;
+        Ok(std::mem::take(self))
+    }
+}
+impl<T: Copy> DebugRecords<T> for super::AstBuffer<T> {
+    fn allocation_capacity(&self) -> usize {
+        self.allocated_capacity()
+    }
+    fn clear_records(&mut self) {
+        self.clear();
+    }
+    fn take_reserving(&mut self, capacity: usize) -> Result<Vec<T>, Error> {
+        self.try_take_owned_reserving(capacity)
+    }
+}
+
 /// Debug records and byte pools published together from reusable compiler buffers.
 #[derive(Default)]
 pub(crate) struct PackedDebug {
@@ -178,8 +209,8 @@ impl PackedDebug {
     pub(crate) fn try_replace_with_lines_reusing_calls(
         &mut self,
         upvalues: &mut Vec<DebugName>,
-        locals: &mut Vec<DebugLocal>,
-        calls: &mut Vec<DebugCall>,
+        locals: &mut impl DebugRecords<DebugLocal>,
+        calls: &mut impl DebugRecords<DebugCall>,
         lines: ActiveLines<'_>,
         names: &DebugNames,
         temporaries: &[u8],
@@ -211,16 +242,15 @@ impl PackedDebug {
         let capacity = temporary_end.div_ceil(size_of::<Word>());
         let mut transferred = false;
         if capacity > self.words.capacity() {
-            let call_bytes = calls.capacity() * size_of::<DebugCall>();
+            let call_bytes = calls.allocation_capacity() * size_of::<DebugCall>();
             if transfer_calls
                 && calls.len() >= 32
                 && call_bytes >= temporary_end / 2
                 && call_bytes <= temporary_end.saturating_mul(2)
             {
                 let needed = temporary_end.div_ceil(size_of::<DebugCall>());
-                fallible::reserve_exact(calls, needed)?;
-                assert!(calls.capacity() >= needed);
-                let (data, len, capacity) = std::mem::take(calls).into_raw_parts();
+                let (data, len, capacity) = calls.take_reserving(needed)?.into_raw_parts();
+                assert!(capacity >= needed);
                 // SAFETY: both allocation types have the same alignment and
                 // an exact size ratio, and DebugCall has no drop glue. Move
                 // the existing initialized calls into their final aligned
@@ -276,12 +306,12 @@ impl PackedDebug {
     }
 
     /// `output` must cover `source.len()` aligned, uninitialized records.
-    unsafe fn move_records<T>(source: &mut Vec<T>, output: *mut T) {
+    unsafe fn move_records<T: Copy>(source: &mut impl DebugRecords<T>, output: *mut T) {
         // SAFETY: the caller supplies disjoint storage. Clearing the source
         // length transfers ownership of every copied record.
         unsafe {
             ptr::copy_nonoverlapping(source.as_ptr(), output, source.len());
-            source.set_len(0);
+            source.clear_records();
         }
     }
 
@@ -553,4 +583,60 @@ fn narrow_debug_ends_retain_large_offsets() {
             assert_eq!(ends.get(i), value);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_debug_records_publish_without_exposing_the_workspace() {
+    use crate::bytecode::NameKind;
+    let mut call_workspace = [const { MaybeUninit::<DebugCall>::uninit() }; 32];
+    let mut local_workspace = [const { MaybeUninit::<DebugLocal>::uninit() }; 2];
+    let mut calls = super::AstBuffer::default();
+    let mut locals = super::AstBuffer::default();
+    // SAFETY: both exclusive workspaces outlive the local lists.
+    unsafe {
+        calls.attach(
+            std::ptr::NonNull::new(call_workspace.as_mut_ptr().cast()).unwrap(),
+            call_workspace.len(),
+        );
+        locals.attach(
+            std::ptr::NonNull::new(local_workspace.as_mut_ptr().cast()).unwrap(),
+            local_workspace.len(),
+        );
+    }
+    let mut names = DebugNames::default();
+    let name = DebugName::store(&mut names, b"test").unwrap();
+    for pc in 0..32 {
+        calls
+            .try_push(DebugCall::new(pc, name, NameKind::Local, 0..0).unwrap())
+            .unwrap();
+    }
+    locals
+        .try_push(DebugLocal {
+            name,
+            start: 0,
+            end: 32,
+            register: 0,
+        })
+        .unwrap();
+    let mut packed = PackedDebug::default();
+    packed
+        .try_replace_with_lines_reusing_calls(
+            &mut Vec::new(),
+            &mut locals,
+            &mut calls,
+            ActiveLines::Slice(&[]),
+            &names,
+            &[],
+            true,
+        )
+        .unwrap();
+    assert!(calls.is_empty() && locals.is_empty());
+    assert_eq!(calls.allocated_capacity(), 0);
+    assert_eq!(locals.allocated_capacity(), 0);
+    calls.detach();
+    locals.detach();
+    assert_eq!(packed.calls().len(), 32);
+    assert_eq!(packed.calls()[31].pc, 31);
+    assert_eq!(packed.locals()[0].name.bytes(&packed), Some(&b"test"[..]));
 }

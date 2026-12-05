@@ -2723,7 +2723,9 @@ impl Vm {
                             && self.open_upvalues.is_empty()
                             && self.sort_fast_context()
                             && self.tables.has_free_slots(2)
-                            && self.tables.memory().allocator().is_none()
+                            // The fused triplet must not grow a bounded
+                            // array after the allocation-free GC preflight.
+                            && self.tables.memory().uses_global_allocator()
                             && self.can_defer_inline_triplet()
                         {
                             self.gc.pending = false;
