@@ -7,6 +7,7 @@ license = "GPL-3.0"
 [dependencies]
 deadlib-compress = { path = "../deadlib-compress" }
 deadlib-platform = { path = "../deadlib-platform" }
+deadlib-serialize = { path = "../deadlib-serialize" }
 deadsync-chart = { path = "../deadsync-chart" }
 deadsync-profile = { path = "../deadsync-profile" }
 deadsync-rules = { path = "../deadsync-rules" }

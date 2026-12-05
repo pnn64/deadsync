@@ -19,13 +19,13 @@ deadsync-noteskin = { path = "../deadsync-noteskin" }
 deadlib-math = { path = "../deadlib-math" }
 deadlib-assets = { path = "../deadlib-assets" }
 deadlib-present = { path = "../deadlib-present" }
+deadlib-serialize = { path = "../deadlib-serialize" }
 deadlib-text = { path = "../deadlib-text" }
 deadsync-rules = { path = "../deadsync-rules" }
 chrono = "0.4.45"
 deadlib-image = { path = "../deadlib-image" }
 log = "0.4.35"
 memchr = "2.8.3"
-quick-xml = "0.42.0"
 rustc-hash = "2.1.3"
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 deadlib-collection = { path = "../deadlib-collection" }
