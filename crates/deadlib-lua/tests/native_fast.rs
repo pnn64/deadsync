@@ -434,3 +434,67 @@ return 42
         [Value::Number(42.)]
     );
 }
+
+#[test]
+fn immediate_scalar_sources_preserve_results_side_effects_and_observers() {
+    check_both(
+        br#"
+collectgarbage('stop')
+local value = loadstring('local x=6; x=x*7; return x')()
+assert(value==42)
+local value = assert(loadstring('local x=6; x=x*7; return x'))()
+assert(value==42)
+assert(loadstring('local x=6; assert(x==6)'))()
+assert(select('#', loadstring('local x=1')())==0)
+assert(select('#', assert(loadstring('local x=1; return nil'))())==1)
+local missing = assert(loadstring('local x=1'))()
+assert(missing==nil)
+assert(1/assert(loadstring('local x=-0; return x'))()==-1/0)
+local flag = assert(loadstring('local x=3; return x==3'))()
+assert(flag==true)
+local count = 0
+local saved = assert
+assert = function(value) count=count+1; return value end
+local n = saved(loadstring('local x=6; assert(x==6); return x*7'))()
+saved(n==42 and count==1)
+assert = saved
+local calls = 0
+local other = function(f) calls=calls+1; return f end
+other(loadstring('local x=7; assert(x==7)'))()
+assert(calls==1)
+global_counter = 0
+assert(loadstring('local x=1; global_counter=global_counter+x'))()
+assert(global_counter==1)
+local function bad()
+  assert(loadstring('local x=1; assert(x==2)'))()
+end
+local ok,message=pcall(bad)
+assert(not ok and string.find(message,'assertion failed',1,true))
+local function invalid()
+  assert(loadstring('local x=1; @'))()
+end
+assert(not pcall(invalid))
+local effects, environment = 0, getfenv(0)
+local env = setmetatable({}, {__index=function(_,name)
+  if name=='assert' then effects=effects+1 end
+  return environment[name]
+end})
+setfenv(0,env)
+assert(loadstring('local x=1; assert(x==1)'))()
+setfenv(0,environment)
+assert(effects==1)
+
+local text='local x=7; assert(x==7)'
+local entered,returned=0,0
+debug.sethook(function(kind)
+  if debug.getinfo(2,'S').source==text then
+    if kind=='call' then entered=entered+1 elseif kind=='return' then returned=returned+1 end
+  end
+end,'cr')
+assert(loadstring(text))()
+debug.sethook()
+assert(entered==1 and returned==1)
+return 42
+"#,
+    );
+}

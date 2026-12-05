@@ -73,6 +73,33 @@ pub(super) struct Spare {
 }
 
 impl Spare {
+    pub(super) fn evaluate_direct_scalar(
+        &mut self,
+        bytes: &[u8],
+        builtin_assert: bool,
+        room: usize,
+    ) -> Result<Option<crate::compiler::DirectOutput>, Error> {
+        crate::compiler::evaluate_direct_scalar(bytes, &mut self.compiler, builtin_assert, room)
+    }
+
+    pub(super) fn has_recent_source(
+        &self,
+        source: StringId,
+        depth: usize,
+        programs: &Arena<LoadedProgram>,
+    ) -> bool {
+        let key = SourceKey {
+            source,
+            name: source,
+            depth,
+            locale: crate::locale::revision(),
+        };
+        self.recent_sources
+            .iter()
+            .flatten()
+            .any(|&(cached, program)| cached == key && programs.contains(program))
+    }
+
     pub(super) fn recycle_program(&mut self, program: &mut LoadedProgram) {
         self.bindings.recycle(program);
         self.compiler.recycle_code(&mut program.data);
@@ -262,10 +289,7 @@ impl Vm {
         }
 
         let name_index = slot_index(name.0);
-        if !binary
-            && self.strings.bytes[name_index].len() > 512
-            && memory.uses_global_allocator()
-        {
+        if !binary && self.strings.bytes[name_index].len() > 512 && memory.uses_global_allocator() {
             self.strings.bytes[name_index].share_chunk_name()?;
         }
         let bytes = &self.strings.bytes[slot_index(source.0)];
@@ -276,6 +300,84 @@ impl Vm {
         if let Some(key) = key
             && key.locale == crate::locale::revision()
         {
+            let index = self.functions[slot_index(function.0)].program;
+            let owner = self
+                .programs
+                .key(index)
+                .expect("loaded program has an identity");
+            let spare = &mut self.compile_spare;
+            spare.recent_sources[spare.next_source] = Some((key, owner));
+            spare.next_source = (spare.next_source + 1) % spare.recent_sources.len();
+        }
+        Ok(function)
+    }
+
+    /// Bind a direct parse that could not be evaluated or continue with the
+    /// ordinary parser. The caller has ruled out a recent source hit and
+    /// supplies the original short text as both source and chunk name.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn load_prepared_scalar_source(
+        &mut self,
+        source: StringId,
+        depth: usize,
+        prepared: Result<Option<Program>, Error>,
+    ) -> Result<(Value, Option<Value>), Error> {
+        let result = self.bind_prepared_scalar_source(source, depth, prepared);
+        match result {
+            Ok(function) => Ok((Value::Function(function), None)),
+            Err(error) => {
+                let value = if error.kind() == ErrorKind::Memory {
+                    Value::String(self.memory_error)
+                } else {
+                    let message =
+                        message(&self.strings.bytes[slot_index(source.0)], &error, false)?;
+                    self.try_intern(&message)?
+                };
+                Ok((Value::Nil, Some(value)))
+            }
+        }
+    }
+
+    fn bind_prepared_scalar_source(
+        &mut self,
+        source: StringId,
+        depth: usize,
+        prepared: Result<Option<Program>, Error>,
+    ) -> Result<FunctionId, Error> {
+        let bytes = &self.strings.bytes[slot_index(source.0)];
+        let name = bytes.chunk_name();
+        let locale = crate::locale::revision();
+        let key = SourceKey {
+            source,
+            name: source,
+            depth,
+            locale,
+        };
+        let program = Workspace::new(self.registers.memory())?.run(|| {
+            let spare = &mut self.compile_spare;
+            let preamble = source_templates::Preamble::scan(bytes);
+            if let Some(program) =
+                spare.find_text(bytes, name.bytes(), depth, locale, preamble.as_ref())
+            {
+                return program;
+            }
+            if let Some(program) = prepared? {
+                return Ok(program);
+            }
+            let mut parser = crate::parser::Parser::try_new_in(&mut spare.parser, depth)?;
+            let parsed = parser.resume(bytes, true);
+            let candidate = if parsed.is_ok() {
+                preamble.and_then(|preamble| preamble.check_resources(&parser))
+            } else {
+                None
+            };
+            parser.recycle(&mut spare.parser);
+            let ast = parsed?.expect("closed source");
+            spare.finish_text(ast, bytes, name, depth, locale, candidate)
+        })?;
+        let function = self.load_fresh(&program)?;
+        if key.locale == crate::locale::revision() {
             let index = self.functions[slot_index(function.0)].program;
             let owner = self
                 .programs
@@ -455,7 +557,10 @@ const INLINE_LOAD_NAME: usize = 23;
 
 #[derive(Debug)]
 pub(super) enum LoadingName {
-    Inline { bytes: [u8; INLINE_LOAD_NAME], len: u8 },
+    Inline {
+        bytes: [u8; INLINE_LOAD_NAME],
+        len: u8,
+    },
     Heap(Box<[u8]>),
 }
 
@@ -1078,7 +1183,10 @@ impl Vm {
             let workspace = Workspace::new(self.registers.memory())?;
             let (name, opened) = workspace.run(|| -> Result<_, Error> {
                 Ok(if self.argument(args, frame.argc(), 0) == Value::Nil {
-                    (LoadingName::file(b"=stdin", b"")?, self.open_file_reader(None)?)
+                    (
+                        LoadingName::file(b"=stdin", b"")?,
+                        self.open_file_reader(None)?,
+                    )
                 } else {
                     let path = self.string_argument(args, frame.argc(), 0)?;
                     self.registers[frame.vararg_start] = Value::String(path);

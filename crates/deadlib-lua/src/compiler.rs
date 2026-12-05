@@ -25,7 +25,7 @@ mod register_map_index;
 mod statements;
 mod tasks;
 mod templates;
-pub(crate) use direct::compile_direct;
+pub(crate) use direct::{DirectOutput, compile_direct, evaluate_direct_scalar};
 mod literal;
 pub(crate) use literal::{Literal, compile_literal_return, scan as scan_literal_return};
 use tasks::Task;
