@@ -10,7 +10,7 @@ fn definition(proto: &Prototype, end: usize, register: u8) -> Option<(usize, Ins
         let instruction = proto.code()[pc];
         let a = instruction.a;
         let test_only = matches!(instruction.op, Op::JumpFalse | Op::JumpTrue)
-            && (proto.metadata()[pc].hook_line == 0
+            && (proto.instructions.hook_at(pc) == 0
                 || last.is_some_and(|(_, previous): (usize, Instruction)| {
                     previous.c as usize == pc
                         && matches!(

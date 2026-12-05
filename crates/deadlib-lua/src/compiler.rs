@@ -1,6 +1,9 @@
 //! Register allocation and Lua 5.1 bytecode emission.
 
-use crate::memory::fallible::{self, SliceExt, VecExt};
+use crate::memory::{
+    CompactMetadata, MetadataPool,
+    fallible::{self, SliceExt, VecExt},
+};
 use crate::{
     Error, ErrorKind,
     bytecode::{
@@ -78,7 +81,7 @@ enum TargetKey {
 }
 
 enum CallName<'a> {
-    Constant(u32),
+    Stored(DebugName),
     Text(&'a [u8]),
 }
 
@@ -92,12 +95,12 @@ enum LineUse {
 // Keep the instruction and its temporary metadata together during emission.
 // Projecting the instruction lets lowering and jump patching share their fields.
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Emission {
     instruction: Instruction,
-    line: u32,
-    live: u32,
-    hook: u32,
+    metadata: CompactMetadata,
 }
+const _: () = assert!(size_of::<Emission>() == 12);
 impl std::ops::Deref for Emission {
     type Target = Instruction;
     fn deref(&self) -> &Instruction {
@@ -112,11 +115,12 @@ impl std::ops::DerefMut for Emission {
 #[derive(Default)]
 struct Function {
     code: Vec<Emission>,
+    line_pairs: MetadataPool,
     file_code_estimate: u16,
     /// The direct parser can redirect these exits through a source jump.
     pending_jumps: boolean::List,
     // An empty dense table keeps the function in consecutive-prefix mode.
-    gc_maps: Vec<[u64; 4]>,
+    gc_maps: crate::memory::AstBuffer<[u64; 4]>,
     gc_prefix_start: u8,
     gc_prefix_len: u8,
     gc_index: register_map_index::Index,
@@ -125,9 +129,9 @@ struct Function {
     debug_hidden: [u64; 4],
     debug_named: [u64; 4],
     constants: constants::Constants,
-    locals: Vec<Local>,
+    locals: crate::memory::AstBuffer<Local>,
     upvalues: Vec<(Name, Upvalue)>,
-    loops: Vec<(u16, boolean::List)>,
+    loops: crate::memory::AstBuffer<(u16, boolean::List)>,
     next: u16,
     max: u16,
     params: u16,
@@ -135,8 +139,8 @@ struct Function {
     compat_arg: bool,
     defined: [u32; 2],
     debug_upvalues: Vec<DebugName>,
-    debug_locals: Vec<DebugLocal>,
-    debug_calls: Vec<DebugCall>,
+    debug_locals: crate::memory::AstBuffer<DebugLocal>,
+    debug_calls: crate::memory::AstBuffer<DebugCall>,
     debug_names: DebugNames,
     debug_temporaries: Vec<u8>,
     active_lines: Vec<u32>,
@@ -147,9 +151,22 @@ struct Function {
 }
 
 impl Function {
+    #[inline]
+    fn set_after_map(&mut self, pc: usize, after: u16) -> Result<(), Error> {
+        self.code[pc].metadata = self
+            .line_pairs
+            .replace_after(self.code[pc].metadata, after)?;
+        Ok(())
+    }
+    fn set_code_line(&mut self, pc: usize, line: u32) -> Result<(), Error> {
+        let old = self.code[pc].metadata;
+        self.code[pc].metadata = self.line_pairs.replace_line(old, line)?;
+        Ok(())
+    }
     /// Restore the default state while keeping every buffer's capacity.
     fn reset(&mut self) {
         self.code.clear();
+        self.line_pairs.clear();
         self.file_code_estimate = 0;
         self.pending_jumps = boolean::List::default();
         self.gc_maps.clear();
@@ -192,14 +209,14 @@ struct Compiler<'a> {
     /// Finished functions whose cleared buffers serve later nested functions.
     spare: Vec<Box<Function>>,
     /// Local and upvalue names of every function in this compilation.
-    names: Vec<u8>,
+    names: crate::memory::AstBuffer<u8>,
     prototypes: Vec<Prototype>,
     templates: templates::Templates,
     numeric_templates: numeric_templates::NumericTemplates,
     template_locale: Option<u64>,
-    tasks: Vec<Task<'a>>,
+    tasks: crate::memory::AstBuffer<Task<'a>>,
     /// Assignment targets nest if a target or value contains a function.
-    assignment_targets: Vec<Target>,
+    assignment_targets: crate::memory::AstBuffer<Target>,
     result: u8,
     boolean: boolean::Boolean,
     line: u32,
@@ -210,9 +227,9 @@ struct Compiler<'a> {
 pub(crate) struct Spare {
     functions: Vec<Box<Function>>,
     parents: Vec<Box<Function>>,
-    names: Vec<u8>,
-    tasks: Vec<Task<'static>>,
-    assignment_targets: Vec<Target>,
+    names: crate::memory::AstBuffer<u8>,
+    tasks: crate::memory::AstBuffer<Task<'static>>,
+    assignment_targets: crate::memory::AstBuffer<Target>,
     templates: templates::Templates,
     numeric_templates: numeric_templates::NumericTemplates,
     code: buffers::Pool,
@@ -225,10 +242,15 @@ impl Spare {
 }
 
 /// Reuse an empty continuation stack for a borrow of a different syntax tree.
-fn recycle<'b>(mut tasks: Vec<Task<'_>>) -> Vec<Task<'b>> {
+#[allow(unsafe_code)]
+fn recycle<'b>(
+    mut tasks: crate::memory::AstBuffer<Task<'_>>,
+) -> crate::memory::AstBuffer<Task<'b>> {
     tasks.clear();
-    // An empty source yields nothing; in-place collection keeps the allocation.
-    tasks.into_iter().map(|_| unreachable!()).collect()
+    // SAFETY: the buffer contains no initialized Task and changing its
+    // lifetime changes neither element layout nor ownership of the storage.
+    // A borrowed workspace remains within the same synchronous compilation.
+    unsafe { std::mem::transmute(tasks) }
 }
 
 fn copy_boxed<T: Copy>(values: &[T], old: Option<Box<[T]>>) -> Result<Box<[T]>, Error> {
@@ -288,7 +310,7 @@ fn compile_with_templates(
             .saturating_add_signed(ast.entry_code_adjustment)
             + 8;
         fallible::reserve(&mut c.function.code, estimate)?;
-        fallible::reserve(&mut c.tasks, 64)?;
+        c.tasks.try_reserve(64)?;
         // The parser records one stack size for each nested function.
         if !recycle_root {
             c.prototypes = fallible::with_capacity(ast.functions.len() + 1)?;
@@ -306,12 +328,7 @@ fn compile_with_templates(
         && crate::memory::PackedCode::fits_ast_scratch(count, &ast.exprs)
     {
         let empty_ast = Ast::default();
-        let c = Compiler {
-            ast: &empty_ast,
-            tasks: recycle(c.tasks),
-            source,
-            ..c
-        };
+        let c = c.with_ast(&empty_ast, source);
         let scratch = crate::memory::PackedCode::ast_scratch_words(count, &mut ast.exprs);
         let result = c.finish_root::<true>(spare, recycle_root, name, scratch);
         ast.clear();
@@ -338,6 +355,7 @@ pub(crate) fn compile_closed_statements(
     }
 }
 
+#[allow(unsafe_code)]
 fn compile_closed_statements_inner(
     parser: &mut crate::parser::Parser,
     source: &[u8],
@@ -346,8 +364,31 @@ fn compile_closed_statements_inner(
     locale: u64,
 ) -> Result<Program, Error> {
     let empty = Ast::default();
+    // Declared before the compiler so unwinding or returning drops the
+    // attachment before this uninitialized workspace goes out of scope.
+    let mut task_workspace = [const { std::mem::MaybeUninit::<Task<'static>>::uninit() }; 64];
+    let mut constant_workspace = constants::Workspace::default();
+    let mut register_map_workspace = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; 64];
+    let mut register_index_workspace = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];
+    let mut name_workspace = [const { std::mem::MaybeUninit::<u8>::uninit() }; 1024];
+    let mut local_workspace = [const { std::mem::MaybeUninit::<Local>::uninit() }; 48];
+    let mut loop_workspace =
+        [const { std::mem::MaybeUninit::<(u16, boolean::List)>::uninit() }; 16];
+    let mut target_workspace = [const { std::mem::MaybeUninit::<Target>::uninit() }; 32];
+    let mut scope_workspace = [const { std::mem::MaybeUninit::<(usize, u16)>::uninit() }; 16];
+    let mut call_workspace = [const { std::mem::MaybeUninit::<DebugCall>::uninit() }; 256];
+    let mut debug_local_workspace = [const { std::mem::MaybeUninit::<DebugLocal>::uninit() }; 64];
     let mut pending: Option<Compiler<'_>> = None;
-    let mut scopes = Vec::new();
+    let mut scopes = crate::memory::AstBuffer::default();
+    if !crate::memory::compilation::active() {
+        // SAFETY: the scope stack is destroyed before its backing array.
+        unsafe {
+            scopes.attach(
+                std::ptr::NonNull::new(scope_workspace.as_mut_ptr().cast()).unwrap(),
+                scope_workspace.len(),
+            );
+        }
+    }
     let (end_line, stack) = parser.visit_statement_batches(source, |batch| {
         let ast = match batch {
             StatementBatch::Statements(ast) => ast,
@@ -357,7 +398,99 @@ fn compile_closed_statements_inner(
             Some(compiler) => compiler.with_ast(ast, source),
             None => {
                 let mut compiler = Compiler::begin(ast, source, spare, Some(locale))?;
-                fallible::reserve(&mut compiler.tasks, 64)?;
+                if compiler.tasks.capacity() == 0 && !crate::memory::compilation::active() {
+                    // SAFETY: only this compiler can access the workspace.
+                    // The Task lifetime is erased only while it is empty;
+                    // finish_root detaches before returning storage to Spare.
+                    unsafe {
+                        compiler.tasks.attach(
+                            std::ptr::NonNull::new(task_workspace.as_mut_ptr().cast()).unwrap(),
+                            task_workspace.len(),
+                        );
+                    }
+                }
+                if !crate::memory::compilation::active() {
+                    // SAFETY: this workspace outlives the synchronous root
+                    // compiler, and finish_root detaches before Spare reuse.
+                    unsafe {
+                        compiler
+                            .function
+                            .constants
+                            .attach_workspace(&mut constant_workspace);
+                    }
+                }
+                if !crate::memory::compilation::active() {
+                    // SAFETY: both workspaces outlive the synchronous root
+                    // compiler. Published maps copy their records, and both
+                    // temporary buffers detach before transfer to Spare.
+                    unsafe {
+                        if compiler.function.gc_maps.capacity() == 0 {
+                            compiler.function.gc_maps.attach(
+                                std::ptr::NonNull::new(register_map_workspace.as_mut_ptr().cast())
+                                    .unwrap(),
+                                register_map_workspace.len(),
+                            );
+                        }
+                        compiler
+                            .function
+                            .gc_index
+                            .attach_empty(&mut register_index_workspace);
+                    }
+                }
+                if !crate::memory::compilation::active() {
+                    // SAFETY: root storage remains in this synchronous call,
+                    // including while the root is parked in a parent stack.
+                    // finish_root detaches it before returning to Spare.
+                    unsafe {
+                        if compiler.function.debug_calls.capacity() == 0 {
+                            compiler.function.debug_calls.attach(
+                                std::ptr::NonNull::new(call_workspace.as_mut_ptr().cast()).unwrap(),
+                                call_workspace.len(),
+                            );
+                        }
+                        if compiler.function.debug_locals.capacity() == 0 {
+                            compiler.function.debug_locals.attach(
+                                std::ptr::NonNull::new(debug_local_workspace.as_mut_ptr().cast())
+                                    .unwrap(),
+                                debug_local_workspace.len(),
+                            );
+                        }
+                    }
+                }
+                compiler.tasks.try_reserve(64)?;
+                if !crate::memory::compilation::active() {
+                    // SAFETY: these arrays outlive the synchronous compiler,
+                    // including a root parked behind nested functions. None
+                    // of the attached allocations may be returned to Spare.
+                    unsafe {
+                        if compiler.names.capacity() == 0 {
+                            compiler.names.attach(
+                                std::ptr::NonNull::new(name_workspace.as_mut_ptr().cast()).unwrap(),
+                                name_workspace.len(),
+                            );
+                        }
+                        if compiler.assignment_targets.capacity() == 0 {
+                            compiler.assignment_targets.attach(
+                                std::ptr::NonNull::new(target_workspace.as_mut_ptr().cast())
+                                    .unwrap(),
+                                target_workspace.len(),
+                            );
+                        }
+                        if compiler.function.locals.capacity() == 0 {
+                            compiler.function.locals.attach(
+                                std::ptr::NonNull::new(local_workspace.as_mut_ptr().cast())
+                                    .unwrap(),
+                                local_workspace.len(),
+                            );
+                        }
+                        if compiler.function.loops.capacity() == 0 {
+                            compiler.function.loops.attach(
+                                std::ptr::NonNull::new(loop_workspace.as_mut_ptr().cast()).unwrap(),
+                                loop_workspace.len(),
+                            );
+                        }
+                    }
+                }
                 fallible::reserve(&mut compiler.function.code, source.len() / 8 + 8)?;
                 let capacity = compiler.function.code.capacity();
                 if (512..4096).contains(&capacity) {
@@ -416,7 +549,22 @@ fn compile_closed_statements_inner(
         // child's cleared emitter for the next chunk's root.
         let next = std::mem::take(&mut child.code);
         let program = c.finish_root::<true>(spare, false, name, scratch)?;
-        spare.functions.last_mut().expect("root emitter").code = next;
+        let (root, children) = spare.functions.split_last_mut().expect("root emitter");
+        root.code = next;
+        if root.debug_calls.capacity() == 0
+            && let Some(child) = children
+                .iter_mut()
+                .max_by_key(|child| child.debug_calls.capacity())
+        {
+            std::mem::swap(&mut root.debug_calls, &mut child.debug_calls);
+        }
+        if root.constants.values_capacity() == 0
+            && let Some(child) = children
+                .iter_mut()
+                .max_by_key(|child| child.constants.values_capacity())
+        {
+            root.constants.reuse_empty_values(&mut child.constants);
+        }
         return Ok(program);
     }
     c.finish_root::<false>(spare, recycle_root, name, &mut [])
@@ -480,11 +628,21 @@ impl<'a> Compiler<'a> {
     ) -> Result<Program, Error> {
         let pool = recycle_root.then_some(&mut spare.code);
         let (entry, name_storage) = self.finish_with_storage::<REUSE, false>(pool, scratch)?;
+        self.function.constants.detach_workspace();
+        self.function.locals.detach();
+        self.function.loops.detach();
+        self.names.detach();
+        self.assignment_targets.detach();
+        self.function.gc_maps.detach();
+        self.function.gc_index.detach();
+        self.function.debug_calls.detach();
+        self.function.debug_locals.detach();
         self.spare.try_push(self.function)?;
         spare.functions = self.spare;
         debug_assert!(self.parents.is_empty());
         spare.parents = self.parents;
         spare.names = self.names;
+        self.tasks.detach();
         spare.tasks = recycle(self.tasks);
         debug_assert!(self.assignment_targets.is_empty());
         spare.assignment_targets = self.assignment_targets;
@@ -571,94 +729,94 @@ impl<'a> Compiler<'a> {
         let mut previous: Option<Instruction> = None;
         let first_line = f.defined[0].clamp(1, u32::MAX - 63);
         let mut nearby_lines = 0u64;
-        let mut lower = |code: &[Emission], pc: usize| -> Result<_, Error> {
-            let emitted = &code[pc];
-            let mut instruction = emitted.instruction;
-            // Active lines include comparisons and branches whose individual
-            // hook events are coalesced below.
-            if emitted.hook != 0 {
-                let offset = emitted.hook.wrapping_sub(first_line);
-                if offset < 64 {
-                    nearby_lines |= 1 << offset;
-                } else if f.active_lines.last().copied() != Some(emitted.hook) {
-                    f.active_lines.try_push(emitted.hook)?;
+        let mut lower =
+            |code: &[Emission], pc: usize, lines: &mut MetadataPool| -> Result<_, Error> {
+                let emitted = &code[pc];
+                let original_hook = lines.hook(emitted.metadata);
+                let mut instruction = emitted.instruction;
+                // Active lines include comparisons and branches whose individual
+                // hook events are coalesced below.
+                if original_hook != 0 {
+                    let offset = original_hook.wrapping_sub(first_line);
+                    if offset < 64 {
+                        nearby_lines |= 1 << offset;
+                    } else if f.active_lines.last().copied() != Some(original_hook) {
+                        f.active_lines.try_push(original_hook)?;
+                    }
                 }
-            }
-            let hook = match instruction.op {
-                Op::JumpFalse | Op::JumpTrue
-                    if previous.is_some_and(|p| {
-                        matches!(
-                            p.op,
-                            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Bool
-                        ) && p.a == instruction.a
-                    }) =>
-                {
-                    0
-                }
-                Op::Bool
-                    if code[pc + 1..]
-                        .iter()
-                        .find(|next| next.op != Op::Close)
-                        .is_some_and(|next| {
-                            matches!(next.op, Op::JumpFalse | Op::JumpTrue)
-                                && next.a == instruction.a
+                let hook = match instruction.op {
+                    Op::JumpFalse | Op::JumpTrue
+                        if previous.is_some_and(|p| {
+                            matches!(
+                                p.op,
+                                Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Bool
+                            ) && p.a == instruction.a
                         }) =>
-                {
-                    0
+                    {
+                        0
+                    }
+                    Op::Bool
+                        if code[pc + 1..]
+                            .iter()
+                            .find(|next| next.op != Op::Close)
+                            .is_some_and(|next| {
+                                matches!(next.op, Op::JumpFalse | Op::JumpTrue)
+                                    && next.a == instruction.a
+                            }) =>
+                    {
+                        0
+                    }
+                    _ => original_hook,
+                };
+                if instruction.op == Op::Load {
+                    instruction.b &= 1;
                 }
-                _ => emitted.hook,
+                if instruction.op == Op::Jump
+                    && instruction.b == 0
+                    && let Some([compare, branch, update, body @ ..]) =
+                        code.get(instruction.c as usize..pc)
+                    && matches!(compare.op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
+                    && branch.op == Op::JumpFalse
+                    && branch.b == COMPARE_BRANCH
+                    && branch.c as usize == pc + 1
+                    && matches!(update.op, Op::Add | Op::Sub)
+                    && body.len() <= 32
+                    && body.iter().all(|i| {
+                        matches!(i.op, Op::Add | Op::Call | Op::Close | Op::Load | Op::Move)
+                    })
+                    && body
+                        .iter()
+                        .any(|i| i.op == Op::Call && i.b == 2 && i.c == 1)
+                {
+                    instruction.b = NUMERIC_WHILE;
+                }
+                if instruction.op != Op::Close {
+                    previous = Some(instruction);
+                }
+                if instruction.op == Op::Jump && instruction.b == direct::HOOK_JUMP {
+                    instruction.b = 0;
+                }
+                let encoded = if hook == original_hook {
+                    emitted.metadata
+                } else {
+                    debug_assert_eq!(hook, 0);
+                    lines.without_hook(emitted.metadata)?
+                };
+                Ok((instruction, encoded))
             };
-            if instruction.op == Op::Load {
-                instruction.b &= 1;
-            }
-            if instruction.op == Op::Jump
-                && instruction.b == 0
-                && let Some([compare, branch, update, body @ ..]) =
-                    code.get(instruction.c as usize..pc)
-                && matches!(compare.op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
-                && branch.op == Op::JumpFalse
-                && branch.b == COMPARE_BRANCH
-                && branch.c as usize == pc + 1
-                && matches!(update.op, Op::Add | Op::Sub)
-                && body.len() <= 32
-                && body
-                    .iter()
-                    .all(|i| matches!(i.op, Op::Add | Op::Call | Op::Close | Op::Load | Op::Move))
-                && body
-                    .iter()
-                    .any(|i| i.op == Op::Call && i.b == 2 && i.c == 1)
-            {
-                instruction.b = NUMERIC_WHILE;
-            }
-            if instruction.op != Op::Close {
-                previous = Some(instruction);
-            }
-            if instruction.op == Op::Jump && instruction.b == direct::HOOK_JUMP {
-                instruction.b = 0;
-            }
-            Ok((
-                instruction,
-                InstructionMetadata {
-                    line: emitted.line,
-                    hook_line: hook,
-                    gc_live: emitted.live,
-                },
-            ))
-        };
         if REUSE {
             instructions.try_write_reusing(
                 &mut f.code,
                 scratch,
+                &mut f.line_pairs,
                 lower,
-                |emitted, metadata| emitted.hook = metadata.hook_line,
-                |emitted| InstructionMetadata {
-                    line: emitted.line,
-                    hook_line: emitted.hook,
-                    gc_live: emitted.live,
-                },
+                |emitted, metadata| emitted.metadata = metadata,
+                |emitted| emitted.metadata,
             )?;
         } else {
-            instructions.try_write(instruction_count, |pc| lower(&f.code, pc))?;
+            instructions.try_write_compact(instruction_count, &mut f.line_pairs, |pc, lines| {
+                lower(&f.code, pc, lines)
+            })?;
         }
         let active_lines = if f.active_lines.is_empty() {
             crate::memory::ActiveLines::Mask {
@@ -683,13 +841,14 @@ impl<'a> Compiler<'a> {
             .as_mut()
             .map_or_else(DebugInfo::default, |p| std::mem::take(&mut p.debug));
         debug.stack = f.debug_stack;
-        debug.storage.try_replace_with_lines(
+        debug.storage.try_replace_with_lines_reusing_calls(
             &mut f.debug_upvalues,
             &mut f.debug_locals,
             &mut f.debug_calls,
             active_lines,
             &f.debug_names,
             &f.debug_temporaries,
+            REUSE && f.file_code_estimate != 0 && !self.prototypes.is_empty(),
         )?;
         let old_constants = old_body
             .as_mut()
@@ -698,45 +857,106 @@ impl<'a> Compiler<'a> {
             });
         // The large entry function has no later siblings that can use its
         // constant workspace. Keep reusable buffers for small source loads.
-        let constants = if NUMERIC_TABLE {
+        let constants = if NUMERIC_TABLE
+            || (REUSE && f.file_code_estimate != 0 && !self.prototypes.is_empty())
+        {
             f.constants.finish_transferring::<true>(old_constants)?
         } else if self.source.len() > SOURCE_REUSE_LIMIT && self.parents.is_empty() {
             f.constants.finish_transferring::<false>(old_constants)?
         } else {
             f.constants.finish_reusing(old_constants)?
         };
-        self.prototypes.try_push(Prototype::new(
-            PrototypeBody {
-                instructions,
-                gc_maps: if f.gc_maps.is_empty() {
-                    RegisterMaps::Prefix {
-                        start: f.gc_prefix_start,
-                        len: f.gc_prefix_len,
-                    }
-                } else {
-                    let old_maps = old_body.as_mut().and_then(|body| {
-                        match std::mem::take(&mut body.gc_maps) {
-                            RegisterMaps::Owned(maps) => Some(maps),
-                            RegisterMaps::Prefix { .. } => None,
+        Self::push_prototype(
+            &mut self.prototypes,
+            Prototype::new(
+                PrototypeBody {
+                    instructions,
+                    gc_maps: if f.gc_maps.is_empty() {
+                        RegisterMaps::Prefix {
+                            start: f.gc_prefix_start,
+                            len: f.gc_prefix_len,
                         }
-                    });
-                    RegisterMaps::Owned(copy_boxed(&f.gc_maps, old_maps)?)
+                    } else {
+                        let old_maps = old_body
+                            .as_mut()
+                            .map(|body| std::mem::take(&mut body.gc_maps));
+                        if f.max <= 64 {
+                            let maps = match old_maps {
+                                Some(RegisterMaps::Narrow(mut maps))
+                                    if maps.len() == f.gc_maps.len() =>
+                                {
+                                    for (target, source) in maps.iter_mut().zip(&f.gc_maps) {
+                                        *target = source[0];
+                                    }
+                                    maps
+                                }
+                                _ => {
+                                    let mut maps = fallible::with_capacity(f.gc_maps.len())?;
+                                    maps.extend(f.gc_maps.iter().map(|mask| mask[0]));
+                                    maps.try_into_boxed_slice()?
+                                }
+                            };
+                            RegisterMaps::Narrow(maps)
+                        } else {
+                            let old_maps = match old_maps {
+                                Some(RegisterMaps::Owned(maps)) => Some(maps),
+                                _ => None,
+                            };
+                            RegisterMaps::Owned(copy_boxed(&f.gc_maps, old_maps)?)
+                        }
+                    },
+                    constant_pool: constants,
+                    registers: f.max.max(f.debug_stack).max(2),
+                    params: f.params,
+                    vararg: f.vararg,
+                    compat_arg: f.compat_arg,
+                    upvalues: upvalues.try_into_boxed_slice()?,
+                    bindings: Box::default(),
+                    debug,
+                    ..PrototypeBody::default()
                 },
-                constant_pool: constants,
-                registers: f.max.max(f.debug_stack).max(2),
-                params: f.params,
-                vararg: f.vararg,
-                compat_arg: f.compat_arg,
-                upvalues: upvalues.try_into_boxed_slice()?,
-                bindings: Box::default(),
-                debug,
-                ..PrototypeBody::default()
-            },
-            f.defined,
-        ))?;
+                f.defined,
+            ),
+        )?;
         f.reset();
         Ok((id, name_storage))
     }
+    #[inline]
+    fn push_prototype(prototypes: &mut Vec<Prototype>, prototype: Prototype) -> Result<(), Error> {
+        if prototypes.len() == prototypes.capacity() {
+            Self::reserve_prototype(prototypes)?;
+        }
+        prototypes.push(prototype);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_prototype(prototypes: &mut Vec<Prototype>) -> Result<(), Error> {
+        let capacity = prototypes.capacity();
+        // Prototype records are relatively large. Use intermediate size
+        // classes for medium collections without inspecting source text.
+        // Bounded compiler arenas retain their original growth accounting.
+        if (16..128).contains(&capacity) && !crate::memory::compilation::active() {
+            let next = if capacity.is_power_of_two() {
+                // The first medium class leaves more room for a collection
+                // of relatively large prototype headers. Later classes keep
+                // the ordinary 1.5x intermediary.
+                capacity
+                    + if capacity == 16 {
+                        capacity * 3 / 4
+                    } else {
+                        capacity / 2
+                    }
+            } else {
+                capacity.next_power_of_two()
+            };
+            fallible::reserve_exact(prototypes, next)
+        } else {
+            fallible::reserve(prototypes, 1)
+        }
+    }
+
     fn intern_name(&mut self, name: &[u8]) -> Result<Name, Error> {
         let start = u32::try_from(self.names.len()).map_err(|_| Error::memory())?;
         let len = u32::try_from(name.len()).map_err(|_| Error::memory())?;
@@ -922,7 +1142,11 @@ impl<'a> Compiler<'a> {
         // hashing and an additional allocation until a larger index is useful.
         let maps = &self.function.gc_maps;
         let present = if maps.len() > register_map_index::Index::LINEAR_LIMIT {
-            self.function.gc_index.get(maps, &mask)
+            if narrow {
+                self.function.gc_index.get_narrow(maps, &mask)
+            } else {
+                self.function.gc_index.get(maps, &mask)
+            }
         } else {
             let index = if narrow {
                 maps.iter().position(|m| m[0] == mask[0])
@@ -942,7 +1166,11 @@ impl<'a> Compiler<'a> {
         f.gc_index.reserve(&f.gc_maps, count)?;
         f.gc_maps.try_push(mask)?;
         if count > register_map_index::Index::LINEAR_LIMIT {
-            f.gc_index.insert(&mask, index);
+            if narrow {
+                f.gc_index.insert_narrow(mask[0], index);
+            } else {
+                f.gc_index.insert(&mask, index);
+            }
         }
         f.gc_last = Some(index);
         Ok(index)
@@ -986,15 +1214,15 @@ impl<'a> Compiler<'a> {
                     c = value;
                 }
                 let removed = self.function.code.pop().unwrap();
-                let before = removed.live as u16 as usize;
+                let before = self.function.line_pairs.live(removed.metadata) as u16 as usize;
                 let f = &mut self.function;
                 f.live = if f.gc_maps.is_empty() {
                     RegisterMaps::prefix(f.gc_prefix_start, f.gc_prefix_len)[before]
                 } else {
                     f.gc_maps[before]
                 };
-                self.function.gc_last = Some(before as u16);
-                assert_eq!(removed.hook, 0);
+                f.gc_last = Some(before as u16);
+                assert_eq!(f.line_pairs.hook(removed.metadata), 0);
             }
         }
         let pc = self.function.code.len();
@@ -1060,16 +1288,17 @@ impl<'a> Compiler<'a> {
         } else {
             before
         };
-        let hook = if op == Op::Close { 0 } else { self.line };
         let code = &mut self.function.code;
         if code.len() == code.capacity() {
             self.reserve_emission()?;
         }
+        let metadata =
+            self.function
+                .line_pairs
+                .initial(self.line, op != Op::Close, before, after)?;
         self.function.code.push(Emission {
             instruction: Instruction { op, a, b, c },
-            line: self.line,
-            live: u32::from(before) | (u32::from(after) << 16),
-            hook,
+            metadata,
         });
         self.function.hook_visible += usize::from(op != Op::Close && self.line != 0);
         if op == Op::Move
@@ -1078,7 +1307,7 @@ impl<'a> Compiler<'a> {
                 || (self.function.debug_named[usize::from(a) / 64] & (1u64 << (a % 64)) == 0
                     && self.function.debug_named[usize::from(b) / 64] & (1u64 << (b % 64)) == 0))
         {
-            self.debug_line(0);
+            self.debug_line(0)?;
         }
         Ok(pc)
     }
@@ -1088,11 +1317,20 @@ impl<'a> Compiler<'a> {
         let function = &mut self.function;
         let code = &mut function.code;
         let estimate = usize::from(function.file_code_estimate);
-        // A closed file root can publish this allocation as its code block.
-        // Take one intermediate step before reaching twice the initial size.
-        if code.capacity() < 2 * estimate {
-            let capacity = if code.capacity() == estimate {
-                estimate + estimate / 2
+        // A medium closed file can publish this allocation as its code
+        // block. Intermediate size classes keep unused slots bounded while
+        // retaining geometric growth for code that outgrows the estimate.
+        let current = code.capacity();
+        if current < 2 * estimate {
+            let first = estimate + 3 * estimate / 8;
+            let half = estimate + estimate / 2;
+            let three_quarters = estimate + 3 * estimate / 4;
+            let capacity = if current < first {
+                first
+            } else if current < half {
+                half
+            } else if current < three_quarters {
+                three_quarters
             } else {
                 2 * estimate
             };
@@ -1104,15 +1342,13 @@ impl<'a> Compiler<'a> {
     fn patch(&mut self, pc: usize) {
         self.function.code[pc].c = self.function.code.len() as u32;
     }
-    fn debug_line(&mut self, line: u32) {
-        let previous = self.function.code.last().expect("emitted hook line").hook;
-        self.function.hook_visible =
-            self.function.hook_visible + usize::from(line != 0) - usize::from(previous != 0);
-        self.function
-            .code
-            .last_mut()
-            .expect("emitted hook line")
-            .hook = line;
+    fn debug_line(&mut self, line: u32) -> Result<(), Error> {
+        let f = &mut self.function;
+        let emitted = f.code.last_mut().expect("emitted hook line");
+        let (lines, previous) = f.line_pairs.replace_hook(emitted.metadata, line)?;
+        emitted.metadata = lines;
+        f.hook_visible = f.hook_visible + usize::from(line != 0) - usize::from(previous);
+        Ok(())
     }
     fn normalized_number(&self, number: f64) -> f64 {
         if number == 0.0
@@ -1151,7 +1387,7 @@ impl<'a> Compiler<'a> {
         let id = self.constant(k)?;
         self.emit(Op::Load, dst, u16::from(initial_nil), id)?;
         if initial_nil {
-            self.debug_line(0);
+            self.debug_line(0)?;
         }
         Ok(())
     }
@@ -1251,11 +1487,18 @@ impl<'a> Compiler<'a> {
                 }
             }
             match &self.ast.exprs[function].0 {
-                Expr::Name(name) => {
-                    let name = name.bytes(self.source);
-                    let kind = if self.local_register(function).is_some() {
-                        NameKind::Local
-                    } else if self
+                Expr::Name(spelling) => {
+                    if let Some(slot) = self.ast.exprs[function].1.binding.local_index() {
+                        let local = &self.function.locals[slot];
+                        let name = self.function.debug_locals[local.debug].name;
+                        return self.record_call_site(
+                            CallName::Stored(name),
+                            NameKind::Local,
+                            base,
+                        );
+                    }
+                    let name = spelling.bytes(self.source);
+                    let kind = if self
                         .function
                         .upvalues
                         .iter()
@@ -1263,6 +1506,7 @@ impl<'a> Compiler<'a> {
                     {
                         NameKind::Upvalue
                     } else {
+                        constant = self.function.constants.emitted_string(spelling);
                         NameKind::Global
                     };
                     (name, kind)
@@ -1279,7 +1523,9 @@ impl<'a> Compiler<'a> {
                 _ => (b"".as_slice(), NameKind::Unknown),
             }
         };
-        let name = constant.map_or(CallName::Text(name), CallName::Constant);
+        let name = constant.map_or(CallName::Text(name), |id| {
+            CallName::Stored(DebugName::constant(id))
+        });
         self.record_call_site(name, kind, base)
     }
 
@@ -1310,19 +1556,17 @@ impl<'a> Compiler<'a> {
         let end = u32::try_from(self.function.debug_temporaries.len())
             .map_err(|_| self.error(ErrorKind::Limit, "too many debug temporaries"))?;
         let name = match name {
-            CallName::Constant(id) => DebugName::constant(id),
+            CallName::Stored(name) => name,
             CallName::Text(text) => DebugName::store(&mut self.function.debug_names, text)?,
         };
-        self.function.debug_calls.try_push(DebugCall {
-            pc: self.function.code.len() as u32,
-            name,
-            kind,
-            temporaries: start..end,
-        })?;
+        self.function.debug_calls.try_push(
+            DebugCall::new(self.function.code.len() as u32, name, kind, start..end)
+                .ok_or_else(Error::memory)?,
+        )?;
         Ok(())
     }
 
-    fn discharge_line(&mut self, mut id: ExprId, line: u32, usage: LineUse) {
+    fn discharge_line(&mut self, mut id: ExprId, line: u32, usage: LineUse) -> Result<(), Error> {
         loop {
             match &self.ast.exprs[id].0 {
                 Expr::Paren(inner, ..) | Expr::Binary(Kind::And | Kind::Or, _, inner, _, ..) => {
@@ -1331,23 +1575,23 @@ impl<'a> Compiler<'a> {
                 Expr::Name(_) => {
                     let local = self.local_register(id).is_some();
                     if matches!(usage, LineUse::Condition) && local {
-                        self.debug_line(0);
+                        self.debug_line(0)?;
                     } else if matches!(usage, LineUse::Copy) || !local {
-                        self.debug_line(line);
+                        self.debug_line(line)?;
                     }
-                    return;
+                    return Ok(());
                 }
                 Expr::Nil | Expr::Boolean(_) | Expr::Number(_) | Expr::String(_) => {
                     if !matches!(usage, LineUse::Operand) {
-                        self.debug_line(line);
+                        self.debug_line(line)?;
                     }
-                    return;
+                    return Ok(());
                 }
                 Expr::Index(..) => {
-                    self.debug_line(line);
-                    return;
+                    self.debug_line(line)?;
+                    return Ok(());
                 }
-                _ => return,
+                _ => return Ok(()),
             }
         }
     }
@@ -1377,11 +1621,12 @@ return result, key
     let whole = crate::compile_named(&source, name).unwrap();
     let mut parser =
         crate::parser::Parser::try_new_in(&mut crate::parser::Spare::default(), 0).unwrap();
+    let mut spare = Spare::default();
     let batched = compile_closed_statements(
         &mut parser,
         &source,
         ChunkName::Bytes(name),
-        &mut Spare::default(),
+        &mut spare,
         crate::locale::revision(),
     )
     .unwrap();
@@ -1389,4 +1634,65 @@ return result, key
         crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
     };
     assert_eq!(dump(&batched), dump(&whole));
+    // Spare must never retain the scoped stack allocation.
+    assert_eq!(spare.tasks.capacity(), spare.tasks.allocated_capacity());
+    assert_eq!(spare.names.capacity(), spare.names.allocated_capacity());
+    assert_eq!(
+        spare.assignment_targets.capacity(),
+        spare.assignment_targets.allocated_capacity()
+    );
+    for function in &spare.functions {
+        assert_eq!(
+            function.locals.capacity(),
+            function.locals.allocated_capacity()
+        );
+        assert_eq!(
+            function.loops.capacity(),
+            function.loops.allocated_capacity()
+        );
+    }
+    for function in &spare.functions {
+        assert_eq!(
+            function.debug_calls.capacity(),
+            function.debug_calls.allocated_capacity()
+        );
+        assert_eq!(
+            function.debug_locals.capacity(),
+            function.debug_locals.allocated_capacity()
+        );
+        assert_eq!(
+            function.gc_maps.capacity(),
+            function.gc_maps.allocated_capacity()
+        );
+        assert!(function.gc_index.is_owned());
+    }
+    assert!(
+        spare
+            .functions
+            .iter()
+            .all(|function| function.constants.workspace_owned())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn call_names_reuse_the_active_local_and_global_spelling() {
+    let source = br#"
+local function original() return debug.getinfo(1, 'n').name end
+local first = original
+local actual = first()
+do
+    local shadow = original
+    assert(shadow() == 'shadow')
+end
+local shadow = original
+local observed = shadow()
+global_alias = original
+assert(global_alias() == 'global_alias')
+assert(actual == 'first' and observed == 'shadow')
+return 42
+"#;
+    let mut vm = crate::Vm::new();
+    let program = crate::compile(source).unwrap();
+    assert_eq!(vm.execute(&program).unwrap(), &[crate::Value::Number(42.0)]);
 }

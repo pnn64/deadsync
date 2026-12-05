@@ -27,7 +27,7 @@ impl ByteOutput for Vec<u8> {
     }
 }
 
-impl ByteOutput for Buffer<u8> {
+impl<const EMBEDDED: bool> ByteOutput for Buffer<u8, EMBEDDED> {
     fn clear_bytes(&mut self) {
         self.clear();
     }

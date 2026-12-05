@@ -73,9 +73,7 @@ fn jump_threading_preserves_cycles_and_boolean_skips() {
     ]
     .map(|(op, b, c)| Emission {
         instruction: Instruction { op, a: 0, b, c },
-        line: 1,
-        live: 0,
-        hook: 1,
+        metadata: MetadataPool::default().encode(1, 1, 0).unwrap(),
     });
     thread_jumps(&mut code);
     assert_eq!(code.map(|i| i.c), [2, 0, 2, 2, 2, 4, 9, 4, 9, 0]);
@@ -83,7 +81,11 @@ fn jump_threading_preserves_cycles_and_boolean_skips() {
         code.map(|i| i.b),
         [0, 0, 0, 0, 0, BOOLEAN_SKIP, direct::HOOK_JUMP, 0, 0, 0]
     );
-    assert!(code.iter().all(|i| i.line == 1 && i.hook == 1));
+    assert!(
+        code.iter()
+            .all(|i| MetadataPool::default().line(i.metadata) == 1
+                && MetadataPool::default().hook(i.metadata) == 1)
+    );
 }
 
 #[derive(Clone, Copy, Default)]
@@ -166,7 +168,8 @@ impl Compiler<'_> {
     }
     fn pop_boolean_code(&mut self) -> Instruction {
         let removed = self.function.code.pop().unwrap();
-        self.function.hook_visible -= usize::from(removed.hook != 0);
+        self.function.hook_visible -=
+            usize::from(self.function.line_pairs.hook(removed.metadata) != 0);
         removed.instruction
     }
     pub(super) fn boolean_node(&mut self, id: ExprId, work: u8) -> Result<(), Error> {
@@ -281,7 +284,7 @@ impl Compiler<'_> {
                     let instruction = self.pop_boolean_code();
                     (instruction.b as u8, true, false)
                 } else {
-                    self.discharge_line(value.origin, line, LineUse::Condition);
+                    self.discharge_line(value.origin, line, LineUse::Condition)?;
                     (reg, false, false)
                 }
             }
@@ -297,7 +300,7 @@ impl Compiler<'_> {
             0,
         )?;
         if comparison {
-            self.debug_line(0);
+            self.debug_line(0)?;
         }
         self.list_push(
             if wanted {
@@ -371,8 +374,7 @@ impl Compiler<'_> {
                     self.function.code[pc].a = dst;
                     self.live_register(u16::from(dst));
                     let after = self.live_map()?;
-                    self.function.code[pc].live =
-                        (self.function.code[pc].live & 0xffff) | (u32::from(after) << 16);
+                    self.function.set_after_map(pc, after)?;
                 }
                 _ => unreachable!("negated boolean result"),
             }
@@ -386,7 +388,7 @@ impl Compiler<'_> {
             let no = self.function.code.len();
             self.load(dst, Constant::Boolean(false))?;
             let skip = self.emit(Op::Jump, 0, BOOLEAN_SKIP, 0)?;
-            self.debug_line(0);
+            self.debug_line(0)?;
             let yes = self.function.code.len();
             self.load(dst, Constant::Boolean(true))?;
             self.patch(skip);

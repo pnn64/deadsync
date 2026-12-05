@@ -34,7 +34,7 @@ pub(crate) mod fallible;
 mod packed_code;
 mod packed_constants;
 mod packed_debug;
-pub(crate) use packed_code::PackedCode;
+pub(crate) use packed_code::{CompactMetadata, MetadataPool, MetadataView, PackedCode};
 pub(crate) use packed_constants::PackedConstants;
 pub(crate) use packed_debug::{ActiveLines, PackedDebug};
 
@@ -140,6 +140,9 @@ impl Drop for Release {
 }
 
 impl Memory {
+    /// An allocation-free handle for the unbounded default domain.
+    pub(crate) const GLOBAL: Self = Self(None);
+
     /// A Rust-owned allocation domain with a strict byte ceiling. Unlike the
     /// internal callback allocator, it supports each allocation's full alignment.
     pub(crate) fn bounded(limit: usize) -> Result<Self, Error> {
