@@ -620,6 +620,7 @@ fn init(
         label: Some("wgpu render device"),
         required_features,
         required_limits,
+        default_queue: wgpu::QueueDescriptor::default(),
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::default(),
         experimental_features: wgpu::ExperimentalFeatures::default(),
@@ -1126,6 +1127,7 @@ pub fn create_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
+        texture_binding_view_dimension: None,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
@@ -1242,6 +1244,7 @@ fn create_plane_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
+        texture_binding_view_dimension: None,
         format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
@@ -1359,6 +1362,7 @@ fn create_depth_target(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
+        texture_binding_view_dimension: None,
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
@@ -1387,6 +1391,7 @@ fn create_offscreen_target(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
+        texture_binding_view_dimension: None,
         format: if float_color {
             wgpu::TextureFormat::Rgba16Float
         } else {
@@ -1955,7 +1960,7 @@ pub fn draw(
     }
 
     ensure_offscreen_targets(state, frame);
-    stats.vertices = draw_offscreen_targets(state, frame, textures, &mut stats);
+    stats.vertices = draw_offscreen_targets(state, frame, textures, &mut stats)?;
 
     let backend_prepare_started = Instant::now();
     {
@@ -2171,12 +2176,15 @@ pub fn draw(
         .backend_record_us
         .saturating_add(elapsed_us_since(backend_record_started));
 
-    let submitted_present_id = next_present_id(state);
     let submit_started = Instant::now();
-    let submission_index = state.queue.submit(Some(encoder.finish()));
+    let submission_index = state
+        .queue
+        .submit(Some(encoder.finish()))
+        .ok_or_else(|| std::io::Error::other("wgpu frame submission failed"))?;
     stats.submit_us = stats
         .submit_us
         .saturating_add(elapsed_us_since(submit_started));
+    let submitted_present_id = next_present_id(state);
     let present_done = Arc::clone(&state.present_done);
     state.queue.on_submitted_work_done(move || {
         present_done.publish(submitted_present_id, current_host_nanos());
@@ -2309,9 +2317,9 @@ fn draw_offscreen_targets(
     frame: &RenderFrame,
     textures: &impl TextureLookup,
     stats: &mut DrawStats,
-) -> u32 {
+) -> Result<u32, std::io::Error> {
     if frame.render_targets.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let prepare_started = Instant::now();
     resolve_render_target_textured_mesh_geometries(
@@ -2485,7 +2493,6 @@ fn draw_offscreen_targets(
             ),
         ));
         drop(pass);
-        state.offscreen_targets[index].initialized = true;
         geometry_start += target_frame.tmesh_geometries.len();
         tmesh_instance_start += target_frame.tmesh_instances.len();
         instance_start += target_frame.sprite_instances.len();
@@ -2497,11 +2504,17 @@ fn draw_offscreen_targets(
         .saturating_add(elapsed_us(record_started.elapsed()));
 
     let submit_started = Instant::now();
-    state.queue.submit(Some(encoder.finish()));
+    state
+        .queue
+        .submit(Some(encoder.finish()))
+        .ok_or_else(|| std::io::Error::other("wgpu offscreen submission failed"))?;
     stats.submit_us = stats
         .submit_us
         .saturating_add(elapsed_us(submit_started.elapsed()));
-    vertices
+    for target in &mut state.offscreen_targets[..frame.render_targets.len()] {
+        target.initialized = true;
+    }
+    Ok(vertices)
 }
 
 #[inline(always)]
@@ -2918,7 +2931,7 @@ fn pick_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
     caps.formats
         .iter()
         .copied()
-        .find(|f| !f.is_srgb())
+        .find(|f| !f.has_srgb_suffix())
         .unwrap_or_else(|| caps.formats[0])
 }
 
