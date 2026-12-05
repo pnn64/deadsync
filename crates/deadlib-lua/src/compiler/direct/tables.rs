@@ -3,11 +3,11 @@ use super::*;
 use crate::compiler::expressions::constructor_hint;
 
 impl Frontend<'_> {
-    pub(super) fn table(&mut self, dst: u8, depth: u8) -> Result<Value, Error> {
+    pub(super) fn table(&mut self, dst: u8, depth: u8) -> ParseResult<Value> {
         self.table_fields::<false>(dst, depth)
     }
 
-    pub(super) fn numeric_table_assignment(&mut self) -> Result<(), Error> {
+    pub(super) fn numeric_table_assignment(&mut self) -> ParseResult<()> {
         let name = self.name()?;
         let global = self.compiler.string_constant(&name)?;
         let saved = self.compiler.function.next;
@@ -20,22 +20,22 @@ impl Frontend<'_> {
         Ok(())
     }
 
-    fn numeric_field(&mut self, dst: u8, depth: u8) -> Result<Expression, Error> {
+    fn numeric_field(&mut self, dst: u8, depth: u8) -> ParseResult<Expression> {
         if self.token.kind == Kind::LBrace {
             return self.table_fields::<true>(dst, depth).map(Into::into);
         }
         let negative = self.take(Kind::Minus)?;
         if self.token.kind != Kind::Number {
-            return Err(self.unsupported());
+            return Err(DirectError::Fallback);
         }
         let number = self.token.number();
         self.advance()?;
         Ok(Value::Number(if negative { -number } else { number }).into())
     }
 
-    fn table_fields<const NUMERIC: bool>(&mut self, dst: u8, depth: u8) -> Result<Value, Error> {
+    fn table_fields<const NUMERIC: bool>(&mut self, dst: u8, depth: u8) -> ParseResult<Value> {
         if depth >= MAX_DEPTH {
-            return Err(self.unsupported());
+            return Err(DirectError::Fallback);
         }
         self.has_table = true;
         let load_line = self.previous_line;
@@ -99,7 +99,7 @@ impl Frontend<'_> {
                     }
                 }
                 Kind::RBrace => {}
-                _ => return Err(self.unsupported()),
+                _ => return Err(DirectError::Fallback),
             }
 
             if let Some((key, reg)) = key {

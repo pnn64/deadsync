@@ -16,6 +16,28 @@ const MAX_GENERAL_SOURCE: usize = 2048;
 const BOOLEAN_EDGE: u16 = 4;
 pub(super) const HOOK_JUMP: u16 = 5;
 
+// The full parser supplies diagnostics when the direct path cannot compile
+// a chunk. Only the fixed allocation error needs to escape this parser.
+#[derive(Clone, Copy)]
+enum DirectError {
+    Memory,
+    Fallback,
+}
+
+type ParseResult<T> = Result<T, DirectError>;
+
+impl From<Error> for DirectError {
+    #[cold]
+    fn from(error: Error) -> Self {
+        if error.kind() == ErrorKind::Memory {
+            debug_assert_eq!(error, Error::memory());
+            Self::Memory
+        } else {
+            Self::Fallback
+        }
+    }
+}
+
 /// Emit a closed chunk while parsing simple statements and precedence expressions.
 /// The ordinary parser handles syntax and resource checks this path cannot model.
 pub(crate) fn compile_direct(
@@ -123,8 +145,8 @@ pub(crate) fn compile_direct(
     };
     let entry = match parser.compile(&mut spare.code, large_numeric_table) {
         Ok(entry) => Some(entry),
-        Err(error) if error.kind() == ErrorKind::Memory => return Err(error),
-        Err(_) => None,
+        Err(DirectError::Memory) => return Err(Error::memory()),
+        Err(DirectError::Fallback) => None,
     };
     let mut compiler = parser.compiler;
     if entry.is_none() {
@@ -192,7 +214,7 @@ impl Frontend<'_> {
         &mut self,
         pool: &mut buffers::Pool,
         large_numeric_table: bool,
-    ) -> Result<(u32, Box<[u8]>), Error> {
+    ) -> ParseResult<(u32, Box<[u8]>)> {
         if large_numeric_table {
             self.numeric_table_assignment()?;
         } else {
@@ -204,7 +226,7 @@ impl Frontend<'_> {
             || (!large_numeric_table && function.constants.len() > MAX_DIRECT_CONSTANTS)
             || (self.needs_table && !self.has_table)
         {
-            return Err(self.unsupported());
+            return Err(DirectError::Fallback);
         }
         self.compiler.line = self.previous_line;
         self.compiler.function.debug_stack = if self.has_table {
@@ -216,7 +238,7 @@ impl Frontend<'_> {
         if large_numeric_table && self.compiler.function.code.len() >= 1024 {
             return self.finish_numeric_table(pool);
         }
-        self.compiler.finish_with_buffers(Some(pool))
+        Ok(self.compiler.finish_with_buffers(Some(pool))?)
     }
 
     #[cold]
@@ -224,7 +246,7 @@ impl Frontend<'_> {
     fn finish_numeric_table(
         &mut self,
         pool: &mut buffers::Pool,
-    ) -> Result<(u32, Box<[u8]>), Error> {
+    ) -> ParseResult<(u32, Box<[u8]>)> {
         let count = self.compiler.function.code.len();
         let words = count * (size_of::<Instruction>() / size_of::<u32>());
         let mut slots = self.compiler.function.constants.take_lookup_slots();
@@ -238,29 +260,21 @@ impl Frontend<'_> {
             self.compiler.finish_with_buffers(Some(pool))
         };
         self.compiler.function.constants.restore_lookup_slots(slots);
-        result
+        Ok(result?)
     }
 
-    fn alloc(&mut self) -> Result<u8, Error> {
+    fn alloc(&mut self) -> ParseResult<u8> {
         let register = self.compiler.alloc(1)?;
         self.debug_stack = self.debug_stack.max(self.compiler.function.next);
         Ok(register)
     }
 
-    fn unsupported(&self) -> Error {
-        Error::new_static(
-            ErrorKind::Unsupported,
-            self.token.line,
-            "direct frontend fallback",
-        )
-    }
-
-    fn advance(&mut self) -> Result<(), Error> {
+    fn advance(&mut self) -> ParseResult<()> {
         self.previous_line = self.token.end_line;
-        self.scanner.next(self.compiler.source, &mut self.token)
+        Ok(self.scanner.next(self.compiler.source, &mut self.token)?)
     }
 
-    fn take(&mut self, kind: Kind) -> Result<bool, Error> {
+    fn take(&mut self, kind: Kind) -> ParseResult<bool> {
         if self.token.kind != kind {
             return Ok(false);
         }
@@ -268,23 +282,23 @@ impl Frontend<'_> {
         Ok(true)
     }
 
-    fn expect(&mut self, kind: Kind) -> Result<(), Error> {
+    fn expect(&mut self, kind: Kind) -> ParseResult<()> {
         if !self.take(kind)? {
-            return Err(self.unsupported());
+            return Err(DirectError::Fallback);
         }
         Ok(())
     }
 
-    fn name(&mut self) -> Result<Lexeme, Error> {
+    fn name(&mut self) -> ParseResult<Lexeme> {
         if self.token.kind != Kind::Name {
-            return Err(self.unsupported());
+            return Err(DirectError::Fallback);
         }
         let name = self.scanner.take_text(self.token);
         self.advance()?;
         Ok(name)
     }
 
-    fn lookup(&mut self, spelling: &Lexeme) -> Result<Value, Error> {
+    fn lookup(&mut self, spelling: &Lexeme) -> ParseResult<Value> {
         let c = &mut self.compiler;
         let name = spelling.bytes(c.source);
         let head = name_head(name);
@@ -297,16 +311,14 @@ impl Frontend<'_> {
         {
             return Ok(Value::Local(local.reg));
         }
-        c.string_constant(spelling).map(Value::Global)
+        Ok(Value::Global(c.string_constant(spelling)?))
     }
 
-    fn write_value(&mut self, value: Value, dst: u8) -> Result<(), Error> {
+    fn write_value(&mut self, value: Value, dst: u8) -> ParseResult<()> {
         if let Value::Number(number) = value {
             let index = self.number_constant(number)?;
-            return self
-                .compiler
-                .emit_direct(Op::Load, dst, 0, index)
-                .map(|_| ());
+            self.compiler.emit_direct(Op::Load, dst, 0, index)?;
+            return Ok(());
         }
         let c = &mut self.compiler;
         match value {
@@ -350,15 +362,15 @@ impl Frontend<'_> {
         Ok(())
     }
 
-    fn number_constant(&mut self, number: f64) -> Result<u32, Error> {
+    fn number_constant(&mut self, number: f64) -> ParseResult<u32> {
         let c = &mut self.compiler;
         if number == 0.0 && c.function.zero_sign.is_none() {
             c.function.zero_sign = Some(number.is_sign_negative());
         }
-        c.constant(Constant::Number(number))
+        Ok(c.constant(Constant::Number(number))?)
     }
 
-    fn load_nil(&mut self, dst: u8) -> Result<(), Error> {
+    fn load_nil(&mut self, dst: u8) -> ParseResult<()> {
         let c = &mut self.compiler;
         let pc = c.function.code.len();
         // Lua merges neighboring LOADNIL ranges when there is no branch
@@ -386,7 +398,7 @@ impl Frontend<'_> {
         Ok(())
     }
 
-    fn operand(&mut self, expression: Expression, dst: u8) -> Result<u16, Error> {
+    fn operand(&mut self, expression: Expression, dst: u8) -> ParseResult<u16> {
         if !expression.yes.is_empty() || !expression.no.is_empty() {
             self.write(expression, dst)?;
             return Ok(u16::from(dst));
@@ -394,7 +406,7 @@ impl Frontend<'_> {
         Ok(match expression.value {
             Value::Nil(index) | Value::Constant(index, _) => (RK + index) as u16,
             Value::Number(number) => (RK + self.number_constant(number)?) as u16,
-            Value::Binary(..) => return Err(self.unsupported()),
+            Value::Binary(..) => return Err(DirectError::Fallback),
             Value::Local(reg) | Value::Register(reg) | Value::Call(reg, _) => u16::from(reg),
             Value::Global(_) | Value::Comparison(..) | Value::Not(..) => {
                 self.write_value(expression.value, dst)?;
@@ -410,7 +422,7 @@ impl Frontend<'_> {
         work: u8,
         taken_when: bool,
         line: u32,
-    ) -> Result<boolean::List, Error> {
+    ) -> ParseResult<boolean::List> {
         let (reg, invert, flags) = match expression.value {
             Value::Comparison(reg, invert) => (reg, invert, COMPARE_BRANCH),
             Value::Not(reg, _) => (reg, true, BOOLEAN_EDGE),
@@ -474,7 +486,7 @@ impl Frontend<'_> {
         }
     }
 
-    fn source_jump(&mut self) -> Result<boolean::List, Error> {
+    fn source_jump(&mut self) -> ParseResult<boolean::List> {
         let c = &mut self.compiler;
         let mut exits = std::mem::take(&mut c.function.pending_jumps);
         let pc = c.emit_direct(Op::Jump, 0, HOOK_JUMP, 0)?;
@@ -501,7 +513,7 @@ impl Frontend<'_> {
         (boolean, copy)
     }
 
-    fn write(&mut self, mut expression: Expression, dst: u8) -> Result<(), Error> {
+    fn write(&mut self, mut expression: Expression, dst: u8) -> ParseResult<()> {
         if expression.yes.is_empty() && expression.no.is_empty() {
             return self.write_value(expression.value, dst);
         }
@@ -585,10 +597,10 @@ impl Frontend<'_> {
         wanted: u32,
         depth: u8,
         method: bool,
-    ) -> Result<Value, Error> {
+    ) -> ParseResult<Value> {
         let call_line = self.token.line;
         if self.token.kind == Kind::LParen && call_line != self.previous_line {
-            return Err(self.unsupported());
+            return Err(DirectError::Fallback);
         }
         let saved = self.compiler.function.next;
         self.write_value(value, dst)?;
@@ -659,7 +671,7 @@ impl Frontend<'_> {
         dst: u8,
         line: u32,
         depth: u8,
-    ) -> Result<Expression, Error> {
+    ) -> ParseResult<Expression> {
         let mut value = self.lookup(&name)?;
         self.compiler.line = line;
         while self.take(Kind::Dot)? {
@@ -693,7 +705,7 @@ impl Frontend<'_> {
         Ok(value.into())
     }
 
-    fn primary(&mut self, dst: u8, depth: u8) -> Result<Expression, Error> {
+    fn primary(&mut self, dst: u8, depth: u8) -> ParseResult<Expression> {
         let line = self.token.line;
         let value = match self.token.kind {
             Kind::Name => {
@@ -708,7 +720,7 @@ impl Frontend<'_> {
                 if matches!(expression.value, Value::Binary(op, ..) if comparison(op)) {
                     // Parentheses give the inner comparison its own debug
                     // line, even when an outer consumer changes that line.
-                    return Err(self.unsupported());
+                    return Err(DirectError::Fallback);
                 }
                 if let Value::Call(reg, _) = expression.value {
                     expression.value = Value::Register(reg);
@@ -720,7 +732,7 @@ impl Frontend<'_> {
                 let mut expression = self.expression(dst, 7, depth + 1)?;
                 expression.value = match expression.value {
                     Value::Comparison(reg, negate) => Value::Comparison(reg, !negate),
-                    Value::Binary(..) => return Err(self.unsupported()),
+                    Value::Binary(..) => return Err(DirectError::Fallback),
                     Value::Nil(_) | Value::Constant(_, false) => {
                         let id = self.compiler.constant(Constant::Boolean(true))?;
                         Value::Constant(id, true)
@@ -753,13 +765,13 @@ impl Frontend<'_> {
                 let value = self.expression(dst, 7, depth + 1)?;
                 return match value.value {
                     Value::Number(number) => Ok(Value::Number(-number).into()),
-                    _ => Err(self.unsupported()),
+                    _ => Err(DirectError::Fallback),
                 };
             }
             Kind::Number if self.short_arithmetic => {
                 let number = self.token.number();
                 if number.is_nan() {
-                    return Err(self.unsupported());
+                    return Err(DirectError::Fallback);
                 }
                 self.advance()?;
                 self.compiler.line = self.previous_line;
@@ -777,7 +789,7 @@ impl Frontend<'_> {
                 let text = self.scanner.take_text(self.token);
                 self.compiler.string_constant(&text)?
             }
-            _ => return Err(self.unsupported()),
+            _ => return Err(DirectError::Fallback),
         };
         let literal = match self.token.kind {
             Kind::Nil => Value::Nil(value),
@@ -789,9 +801,9 @@ impl Frontend<'_> {
         Ok(literal.into())
     }
 
-    fn expression(&mut self, dst: u8, limit: u8, depth: u8) -> Result<Expression, Error> {
+    fn expression(&mut self, dst: u8, limit: u8, depth: u8) -> ParseResult<Expression> {
         if depth >= MAX_DEPTH {
-            return Err(self.unsupported());
+            return Err(DirectError::Fallback);
         }
         let left = self.primary(dst, depth)?;
         self.expression_tail(left, dst, limit, depth)
@@ -803,7 +815,7 @@ impl Frontend<'_> {
         dst: u8,
         limit: u8,
         depth: u8,
-    ) -> Result<Expression, Error> {
+    ) -> ParseResult<Expression> {
         while let Some((precedence, right_power, op)) = binary(self.token.kind) {
             if precedence <= limit {
                 break;
@@ -815,12 +827,12 @@ impl Frontend<'_> {
                 Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod | Op::Pow
             ) {
                 if !self.short_arithmetic {
-                    return Err(self.unsupported());
+                    return Err(DirectError::Fallback);
                 }
                 let right = self.expression(dst, right_power, depth + 1)?;
                 if let (Value::Number(x), Value::Number(y)) = (left.value, right.value) {
                     let number = crate::optimizer::fold_arithmetic(kind, x, y)
-                        .ok_or_else(|| self.unsupported())?;
+                        .ok_or_else(|| DirectError::Fallback)?;
                     left = Value::Number(number).into();
                 } else {
                     // Keeping a register operation pending lets the consumer
@@ -831,7 +843,7 @@ impl Frontend<'_> {
                 }
             } else if matches!(op, Op::JumpFalse | Op::JumpTrue) {
                 if self.short_arithmetic {
-                    return Err(self.unsupported());
+                    return Err(DirectError::Fallback);
                 }
                 let taken_when = op == Op::JumpTrue;
                 let pending = self.branch(left, dst, taken_when, self.previous_line)?;
@@ -874,17 +886,17 @@ impl Frontend<'_> {
         Ok(left)
     }
 
-    fn arithmetic_operand(&mut self, expression: Expression) -> Result<u16, Error> {
+    fn arithmetic_operand(&mut self, expression: Expression) -> ParseResult<u16> {
         match expression.value {
             Value::Local(register) => Ok(u16::from(register)),
             Value::Number(number) => Ok((RK + self.number_constant(number)?) as u16),
-            _ => Err(self.unsupported()),
+            _ => Err(DirectError::Fallback),
         }
     }
 
-    fn block(&mut self, depth: u8) -> Result<(), Error> {
+    fn block(&mut self, depth: u8) -> ParseResult<()> {
         if depth >= MAX_DEPTH {
-            return Err(self.unsupported());
+            return Err(DirectError::Fallback);
         }
         while !matches!(
             self.token.kind,
@@ -894,7 +906,7 @@ impl Frontend<'_> {
             if self.short_arithmetic
                 && !matches!(self.token.kind, Kind::Local | Kind::Name | Kind::Return)
             {
-                return Err(self.unsupported());
+                return Err(DirectError::Fallback);
             }
             let terminal = match self.token.kind {
                 Kind::Local => {
@@ -930,7 +942,7 @@ impl Frontend<'_> {
                 }
                 Kind::Break => {
                     if self.compiler.function.loops.is_empty() {
-                        return Err(self.unsupported());
+                        return Err(DirectError::Fallback);
                     }
                     self.advance()?;
                     self.compiler.line = self.previous_line;
@@ -939,7 +951,7 @@ impl Frontend<'_> {
                     f.loops.last_mut().unwrap().1.join(&mut f.code, exits);
                     true
                 }
-                _ => return Err(self.unsupported()),
+                _ => return Err(DirectError::Fallback),
             };
             self.take(Kind::Semi)?;
             if terminal {
@@ -950,7 +962,7 @@ impl Frontend<'_> {
     }
 
     #[inline(never)]
-    fn fixed_return(&mut self, depth: u8) -> Result<(), Error> {
+    fn fixed_return(&mut self, depth: u8) -> ParseResult<()> {
         self.advance()?;
         if matches!(self.token.kind, Kind::Semi | Kind::Eof) {
             self.compiler.line = self.previous_line;
@@ -991,7 +1003,7 @@ impl Frontend<'_> {
         let (mut value, mut destination, mut count) = (first, base, 1);
         loop {
             if matches!(value.value, Value::Call(..)) {
-                return Err(self.unsupported());
+                return Err(DirectError::Fallback);
             }
             let line = self.previous_line;
             self.compiler.line = if self.token.kind == Kind::Comma {
@@ -1013,7 +1025,7 @@ impl Frontend<'_> {
         Ok(())
     }
 
-    fn local(&mut self, depth: u8) -> Result<(), Error> {
+    fn local(&mut self, depth: u8) -> ParseResult<()> {
         self.advance()?;
         let name = self.name()?;
         if self.short_arithmetic && self.token.kind == Kind::Comma {
@@ -1026,15 +1038,15 @@ impl Frontend<'_> {
         } else {
             self.load_nil(dst)?;
         }
-        self.compiler.bind(name.bytes(self.compiler.source), dst)
+        Ok(self.compiler.bind(name.bytes(self.compiler.source), dst)?)
     }
 
-    fn local_list(&mut self, first: Lexeme, depth: u8) -> Result<(), Error> {
+    fn local_list(&mut self, first: Lexeme, depth: u8) -> ParseResult<()> {
         let mut names = [const { None }; MAX_LOCAL_NAMES];
         names[0] = Some(first);
         let mut count = 1;
         while self.take(Kind::Comma)? {
-            let slot = names.get_mut(count).ok_or_else(|| self.unsupported())?;
+            let slot = names.get_mut(count).ok_or_else(|| DirectError::Fallback)?;
             *slot = Some(self.name()?);
             count += 1;
         }
@@ -1056,7 +1068,7 @@ impl Frontend<'_> {
         Ok(())
     }
 
-    fn assignment_or_call(&mut self, depth: u8) -> Result<(), Error> {
+    fn assignment_or_call(&mut self, depth: u8) -> ParseResult<()> {
         let name = self.name()?;
         let target = self.lookup(&name)?;
         let saved = self.compiler.function.next;
@@ -1080,13 +1092,13 @@ impl Frontend<'_> {
         } else if matches!(self.token.kind, Kind::LParen | Kind::LBrace) {
             self.call(&name, target, temp, 0, depth, false)?;
         } else {
-            return Err(self.unsupported());
+            return Err(DirectError::Fallback);
         }
         self.compiler.reset(saved);
         Ok(())
     }
 
-    fn scoped_block(&mut self, depth: u8) -> Result<(), Error> {
+    fn scoped_block(&mut self, depth: u8) -> ParseResult<()> {
         let saved = self.compiler.function.next;
         let locals = self.compiler.function.locals.len();
         self.block(depth + 1)?;
@@ -1095,7 +1107,7 @@ impl Frontend<'_> {
         Ok(())
     }
 
-    fn condition(&mut self, depth: u8) -> Result<boolean::List, Error> {
+    fn condition(&mut self, depth: u8) -> ParseResult<boolean::List> {
         let saved = self.compiler.function.next;
         let temp = self.alloc()?;
         let mut value = self.expression(temp, 0, depth)?;
@@ -1108,7 +1120,7 @@ impl Frontend<'_> {
         Ok(pc)
     }
 
-    fn if_statement(&mut self, depth: u8) -> Result<(), Error> {
+    fn if_statement(&mut self, depth: u8) -> ParseResult<()> {
         self.advance()?;
         let mut exits = boolean::List::default();
         loop {
@@ -1135,7 +1147,7 @@ impl Frontend<'_> {
         Ok(())
     }
 
-    fn while_statement(&mut self, depth: u8) -> Result<(), Error> {
+    fn while_statement(&mut self, depth: u8) -> ParseResult<()> {
         self.advance()?;
         let head = self.compiler.function.code.len() as u32;
         self.last_label = Some(head as usize);
@@ -1153,7 +1165,7 @@ impl Frontend<'_> {
         Ok(())
     }
 
-    fn repeat_statement(&mut self, depth: u8) -> Result<(), Error> {
+    fn repeat_statement(&mut self, depth: u8) -> ParseResult<()> {
         self.advance()?;
         let f = &mut *self.compiler.function;
         let head = f.code.len() as u32;
