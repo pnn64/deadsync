@@ -33,8 +33,9 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
+pub use super::wire::{Journal, JournalState, Op};
+use deadlib_serialize::json;
 use rand::RngExt;
-use serde::{Deserialize, Serialize};
 
 use super::UpdaterError;
 
@@ -68,62 +69,6 @@ pub const BACKUP_INFIX: &str = ".deadsync-bak-";
 /// collisions but trivially cheap and removes any debate around
 /// adversarial collisions if the token were ever made observable.
 pub const TOKEN_HEX_LEN: usize = 32;
-
-/// Lifecycle of a journal file.
-///
-/// * `Applying` — written before any filesystem mutation.  If a crash
-///   leaves the journal in this state, recovery rolls **back** any
-///   per-op work that did happen (restore backups, delete partially
-///   installed staged files), returning the install to its pre-apply
-///   state.
-/// * `Applied` — written after every per-op rename has succeeded.
-///   Recovery rolls **forward**: removes the backup files and the
-///   now-empty staging directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum JournalState {
-    Applying,
-    Applied,
-}
-
-/// A single planned (target, backup, staged) move triple.
-///
-/// All paths are absolute and validated by [`Journal::validate`] to
-/// live inside the install root, so a corrupted journal can never
-/// instruct recovery to touch a path outside the install tree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Op {
-    /// Where the new file currently lives (under the staging dir).
-    pub staged: PathBuf,
-    /// The final install location to overwrite.
-    pub target: PathBuf,
-    /// `<target>.deadsync-bak-<token>` — only meaningful when
-    /// `target_existed` is true.
-    pub backup: PathBuf,
-    /// Was there a file at `target` when planning ran?  When false,
-    /// recovery from `Applying` removes any newly-installed file at
-    /// `target`; it does not try to restore a backup that was never
-    /// created.
-    pub target_existed: bool,
-}
-
-/// Persistent record of one apply attempt.  Lives on disk at
-/// `{install_root}/.deadsync-update-journal.json` for the duration of
-/// the apply window and is removed by [`recover`] once the apply
-/// settles (forward or back).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Journal {
-    pub version: u32,
-    pub state: JournalState,
-    /// 32-hex-character per-apply random token.  Embedded in
-    /// `staging_dir`'s basename and in every `Op::backup` suffix; used
-    /// during validation to reject tampered or reused entries.
-    pub token: String,
-    /// Absolute path to the staging dir.  Must be a direct child of
-    /// the install root and named `STAGING_PREFIX + token`.
-    pub staging_dir: PathBuf,
-    pub ops: Vec<Op>,
-}
 
 impl Journal {
     /// Generates a fresh, validated journal with a freshly-rolled
@@ -159,7 +104,7 @@ impl Journal {
     pub fn write_atomic(&self, exe_dir: &Path) -> Result<(), UpdaterError> {
         let path = journal_path(exe_dir);
         let tmp = with_tmp_suffix(&path);
-        let bytes = serde_json::to_vec_pretty(self)
+        let bytes = super::wire::journal_bytes(self)
             .map_err(|e| super::io_err_op("serialize journal", e))?;
         {
             let mut f = File::create(&tmp).map_err(|e| super::io_err_at("create", &tmp, e))?;
@@ -200,7 +145,7 @@ impl Journal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(super::io_err_at("read", &path, e)),
         };
-        let parsed: Self = serde_json::from_slice(&bytes)
+        let parsed: Self = json::decode_slice(&bytes)
             .map_err(|e| UpdaterError::Io(format!("parse journal '{}': {e}", path.display())))?;
         Ok(Some(parsed))
     }
@@ -713,6 +658,33 @@ mod tests {
         j.write_atomic(&dir).unwrap();
         let loaded = Journal::load(&dir).unwrap().unwrap();
         assert_eq!(loaded, j);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn unrepresentable_path_does_not_replace_existing_journal() {
+        let dir = tempdir("invalid-path");
+        let mut j = make_journal(&dir);
+        j.write_atomic(&dir).unwrap();
+        let original = fs::read(journal_path(&dir)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            j.ops[0].staged = std::ffi::OsString::from_vec(vec![0xff]).into();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            j.ops[0].staged = std::ffi::OsString::from_wide(&[0xd800]).into();
+        }
+        let error = j.write_atomic(&dir).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "i/o error: serialize journal: path contains invalid UTF-8 characters"
+        );
+        assert_eq!(fs::read(journal_path(&dir)).unwrap(), original);
+        assert!(!with_tmp_suffix(&journal_path(&dir)).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

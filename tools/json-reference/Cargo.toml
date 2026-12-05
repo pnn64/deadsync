@@ -11,10 +11,12 @@ publish = false
 default = ["native"]
 native = ["dep:deadlib-serialize"]
 device-schemas = ["native", "dep:deadlib-platform"]
+updater-schemas = ["native", "dep:deadsync-version"]
 
 [dependencies]
 deadlib-serialize = { path = "../../crates/deadlib-serialize", optional = true }
 deadlib-platform = { path = "../../crates/deadlib-platform", optional = true }
+deadsync-version = { path = "../../crates/deadsync-version", optional = true }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 
 [dev-dependencies]

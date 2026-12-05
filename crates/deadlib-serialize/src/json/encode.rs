@@ -103,6 +103,61 @@ impl<'a, const PRETTY: bool> Writer<'a, PRETTY> {
         }
         self.output.push(']');
     }
+
+    /// Write an object whose fields can fail to encode. An error rolls back
+    /// this entire container, leaving the enclosing writer at its old depth.
+    #[inline]
+    pub fn try_object<E>(
+        &mut self,
+        fields: impl FnOnce(&mut ObjectWriter<'_, 'a, PRETTY>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let start = self.output.len();
+        self.output.push('{');
+        self.depth += 1;
+        let mut object = ObjectWriter {
+            writer: self,
+            first: true,
+        };
+        let result = fields(&mut object);
+        let empty = object.first;
+        self.depth -= 1;
+        if let Err(error) = result {
+            self.output.truncate(start);
+            return Err(error);
+        }
+        if PRETTY && !empty {
+            ser::indent(self.output, self.depth);
+        }
+        self.output.push('}');
+        Ok(())
+    }
+
+    /// Write an array with fallible elements, rolling back on error.
+    #[inline]
+    pub fn try_array<E>(
+        &mut self,
+        elements: impl FnOnce(&mut ArrayWriter<'_, 'a, PRETTY>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let start = self.output.len();
+        self.output.push('[');
+        self.depth += 1;
+        let mut array = ArrayWriter {
+            writer: self,
+            first: true,
+        };
+        let result = elements(&mut array);
+        let empty = array.first;
+        self.depth -= 1;
+        if let Err(error) = result {
+            self.output.truncate(start);
+            return Err(error);
+        }
+        if PRETTY && !empty {
+            ser::indent(self.output, self.depth);
+        }
+        self.output.push(']');
+        Ok(())
+    }
 }
 
 pub struct ObjectWriter<'w, 'a, const PRETTY: bool> {
@@ -174,6 +229,34 @@ impl<const PRETTY: bool> ObjectWriter<'_, '_, PRETTY> {
         }
         value.encode(writer);
     }
+
+    /// Encode a static named field with a fallible value. An error leaves
+    /// the field unwritten; the enclosing object may propagate it.
+    #[inline]
+    pub fn try_field_name<E>(
+        &mut self,
+        key: FieldName,
+        value: impl FnOnce(&mut Writer<'_, PRETTY>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let writer = &mut self.writer;
+        let start = writer.output.len();
+        if !self.first {
+            writer.output.push(',');
+        }
+        if PRETTY {
+            ser::indent(writer.output, writer.depth);
+        }
+        writer.output.push_str(key.0);
+        if PRETTY {
+            writer.output.push(' ');
+        }
+        if let Err(error) = value(writer) {
+            writer.output.truncate(start);
+            return Err(error);
+        }
+        self.first = false;
+        Ok(())
+    }
 }
 
 pub struct ArrayWriter<'w, 'a, const PRETTY: bool> {
@@ -193,6 +276,28 @@ impl<const PRETTY: bool> ArrayWriter<'_, '_, PRETTY> {
             ser::indent(writer.output, writer.depth);
         }
         value.encode(writer);
+    }
+
+    /// Encode a fallible array element, rolling back that element on error.
+    #[inline]
+    pub fn try_element<E>(
+        &mut self,
+        value: impl FnOnce(&mut Writer<'_, PRETTY>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let writer = &mut self.writer;
+        let start = writer.output.len();
+        if !self.first {
+            writer.output.push(',');
+        }
+        if PRETTY {
+            ser::indent(writer.output, writer.depth);
+        }
+        if let Err(error) = value(writer) {
+            writer.output.truncate(start);
+            return Err(error);
+        }
+        self.first = false;
+        Ok(())
     }
 }
 

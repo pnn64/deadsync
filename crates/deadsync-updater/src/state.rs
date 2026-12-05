@@ -14,33 +14,20 @@
 //! purpose.  The updater cache contains opaque `ETag` strings the user
 //! has no business seeing or editing.
 
+use deadlib_serialize::json;
 use deadsync_version::Version;
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{LazyLock, RwLock};
 use std::thread;
 
+pub use crate::wire::{CachedAsset, CachedRelease, UpdaterCache};
 use crate::{
     ENV_RELEASE_URL_OVERRIDE, FetchOutcome, ReleaseAsset, ReleaseInfo, UpdateState, UpdaterError,
     check_agent, classify, fetch_latest_release,
 };
+
 /// Filename inside `cache_dir` that persists the updater cache.
 pub const CACHE_FILENAME: &str = "updater_state.json";
-
-/// Minimal serializable mirror of [`ReleaseAsset`].  Lives in the
-/// persisted cache so a `304 Not Modified` on the next launch can
-/// restore the previously-seen [`UpdateState::Available`] without an
-/// extra network round-trip and without losing the `Available` snapshot
-/// to GitHub's 60/hr unauthenticated rate limit.
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CachedAsset {
-    pub name: String,
-    pub browser_download_url: String,
-    #[serde(default)]
-    pub size: u64,
-    #[serde(default)]
-    pub digest: Option<String>,
-}
 
 impl From<&ReleaseAsset> for CachedAsset {
     fn from(a: &ReleaseAsset) -> Self {
@@ -62,23 +49,6 @@ impl From<CachedAsset> for ReleaseAsset {
             digest: a.digest,
         }
     }
-}
-
-/// Minimal serializable mirror of [`ReleaseInfo`].  Excludes the
-/// derived [`Version`] (re-parsed from `tag` on load) so an
-/// out-of-band tag rename in the cache file just demotes us to "no
-/// snapshot available" rather than a deserialization failure.
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CachedRelease {
-    pub tag: String,
-    #[serde(default)]
-    pub html_url: String,
-    #[serde(default)]
-    pub body: String,
-    #[serde(default)]
-    pub published_at: Option<String>,
-    #[serde(default)]
-    pub assets: Vec<CachedAsset>,
 }
 
 impl CachedRelease {
@@ -106,26 +76,6 @@ impl CachedRelease {
             assets: self.assets.into_iter().map(ReleaseAsset::from).collect(),
         })
     }
-}
-
-/// Persisted-across-launches cache.  Hand-written serde so an unknown
-/// field in the JSON file from a future build doesn't crash startup.
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdaterCache {
-    /// Tag string of the last release we successfully classified.
-    /// Informational; persisted alongside the `ETag` so the cache file
-    /// records both the conditional-request key and the release it
-    /// applied to.
-    #[serde(default)]
-    pub last_seen_tag: Option<String>,
-    #[serde(default)]
-    pub etag: Option<String>,
-    /// Last release we classified as [`UpdateState::Available`].  Set
-    /// when a `Fresh` poll yields `Available`, cleared on `UpToDate`,
-    /// left untouched on `UnknownLatest`.  Lets a 304 (or an offline
-    /// startup) re-materialize the banner without re-fetching.
-    #[serde(default)]
-    pub cached_release: Option<CachedRelease>,
 }
 
 static CACHE: LazyLock<RwLock<UpdaterCache>> =
@@ -178,8 +128,7 @@ fn save_cache_to(path: &Path, cache: &UpdaterCache) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(cache)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let json = json::to_string_pretty(cache);
     std::fs::write(path, json)
 }
 
@@ -287,7 +236,7 @@ fn extract_host(url: &str) -> Option<&str> {
 
 fn load_cache_from(path: &Path) -> Option<UpdaterCache> {
     let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice::<UpdaterCache>(&bytes).ok()
+    json::decode_slice::<UpdaterCache>(&bytes).ok()
 }
 
 /// Reconcile a Fresh fetch outcome with the persisted cache.  Pure so
@@ -438,7 +387,7 @@ mod tests {
     #[test]
     fn legacy_cache_without_cached_release_loads_with_none() {
         // Files written by older builds (before cached_release was
-        // added) lack the key entirely; serde must not reject them.
+        // added) lack the key entirely; the native decoder must not reject them.
         let dir = tempdir_for("updater-cache-legacy");
         let path = dir.join(CACHE_FILENAME);
         std::fs::create_dir_all(&dir).unwrap();

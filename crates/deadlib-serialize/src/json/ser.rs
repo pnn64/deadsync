@@ -21,6 +21,24 @@ pub fn to_vec<T: Encode + ?Sized>(value: &T) -> Vec<u8> {
 pub fn to_vec_pretty<T: Encode + ?Sized>(value: &T) -> Vec<u8> {
     to_string_pretty(value).into_bytes()
 }
+
+/// Write a compact document whose native values may fail conversion.
+pub fn try_to_vec<E>(
+    encode: impl FnOnce(&mut Writer<'_, false>) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
+    let mut out = String::with_capacity(128);
+    encode(&mut Writer::new(&mut out))?;
+    Ok(out.into_bytes())
+}
+
+/// Write a pretty document whose native values may fail conversion.
+pub fn try_to_vec_pretty<E>(
+    encode: impl FnOnce(&mut Writer<'_, true>) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
+    let mut out = String::with_capacity(128);
+    encode(&mut Writer::new(&mut out))?;
+    Ok(out.into_bytes())
+}
 pub fn to_writer<T: Encode + ?Sized>(mut writer: impl io::Write, value: &T) -> io::Result<()> {
     writer.write_all(to_string(value).as_bytes())
 }

@@ -183,6 +183,18 @@ name = "deadlib-serialize"
 version = "0.1.0"
 
 [[package]]
+name = "deadlib-text"
+version = "0.1.0"
+
+[[package]]
+name = "deadsync-version"
+version = "0.6.177"
+dependencies = [
+ "deadlib-text",
+ "log",
+]
+
+[[package]]
 name = "dispatch2"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -485,6 +497,7 @@ version = "0.0.0"
 dependencies = [
  "deadlib-platform",
  "deadlib-serialize",
+ "deadsync-version",
  "serde",
  "serde_json",
  "tempfile",
