@@ -1517,15 +1517,18 @@ impl Vm {
     #[inline(never)]
     fn grow_registers(&mut self, len: usize) -> Result<(), Error> {
         let before = self.registers.capacity();
-        let result = if (256..1024).contains(&before) && self.registers.memory().uses_global_allocator() {
-            // Medium register windows are often shared by several nested
-            // Lua frames. A 1.5x class reduces unused reserved values while
-            // preserving geometric growth and the requested minimum.
-            let next = len.max(before + before / 2);
-            self.registers.try_reserve_exact(next.saturating_sub(self.registers.len()))
-        } else {
-            self.registers.try_reserve(len.saturating_sub(self.registers.len()))
-        };
+        let result =
+            if (256..1024).contains(&before) && self.registers.memory().uses_global_allocator() {
+                // Medium register windows are often shared by several nested
+                // Lua frames. A 1.5x class reduces unused reserved values while
+                // preserving geometric growth and the requested minimum.
+                let next = len.max(before + before / 2);
+                self.registers
+                    .try_reserve_exact(next.saturating_sub(self.registers.len()))
+            } else {
+                self.registers
+                    .try_reserve(len.saturating_sub(self.registers.len()))
+            };
         result.map_err(|_| self.memory_failure())?;
         self.gc_note_control((self.registers.capacity() - before) * std::mem::size_of::<Value>());
         Ok(())
@@ -3188,6 +3191,7 @@ impl Vm {
                         }
                         // A variable-result producer can still deliver exactly one input.
                         if i.op == Op::Call && i.b == OPEN_ARGS && self.top == a + 2 {
+                            let mut carry_checkpoint = true;
                             let completed = match self.registers[a] {
                                 Value::Native(LOAD_STRING) if matches!(i.c, 1 | OPEN) => match self
                                     .try_inline_source_load(a, i, prototype, &mut pc, error_line)?
@@ -3196,13 +3200,16 @@ impl Vm {
                                     native_fast::SourceLoad::Fallback => false,
                                     native_fast::SourceLoad::Collect => continue 'frames,
                                 },
-                                Value::Native(0) if i.c <= 1 => {
-                                    self.try_inline_assert(a, i.c == 1, checkpoint_ready)
-                                }
+                                Value::Native(0) if i.c <= 1 => self.try_inline_assert(
+                                    a,
+                                    i.c == 1,
+                                    checkpoint_ready,
+                                    &mut carry_checkpoint,
+                                ),
                                 _ => false,
                             };
                             if completed {
-                                numeric_checkpoint_ready = true;
+                                numeric_checkpoint_ready = carry_checkpoint;
                                 continue;
                             }
                         }
@@ -3228,6 +3235,7 @@ impl Vm {
                                 numeric_checkpoint_ready = self.open_upvalues.is_empty();
                                 continue;
                             }
+                            let mut carry_checkpoint = true;
                             let completed = match self.registers[a] {
                                 Value::Native(LOAD_STRING)
                                     if i.b == 1 && matches!(i.c, 1 | OPEN) =>
@@ -3245,9 +3253,12 @@ impl Vm {
                                 Value::Native(NEXT | PAIRS_NEXT) if i.b == 2 && i.c == 2 => {
                                     self.try_inline_next_pair(a, checkpoint_ready)
                                 }
-                                Value::Native(0) if i.b == 1 && i.c <= 1 => {
-                                    self.try_inline_assert(a, i.c == 1, checkpoint_ready)
-                                }
+                                Value::Native(0) if i.b == 1 && i.c <= 1 => self.try_inline_assert(
+                                    a,
+                                    i.c == 1,
+                                    checkpoint_ready,
+                                    &mut carry_checkpoint,
+                                ),
                                 Value::Native(id @ (32..=35 | math::MATH_FMOD)) if i.c <= 1 => self
                                     .try_inline_numeric_primitive(
                                         id,
@@ -3309,11 +3320,12 @@ impl Vm {
                                     usize::from(i.b),
                                     c,
                                     error_line,
+                                    &mut carry_checkpoint,
                                 ),
                                 _ => false,
                             };
                             if completed {
-                                numeric_checkpoint_ready = true;
+                                numeric_checkpoint_ready = carry_checkpoint;
                                 continue;
                             }
                             if let Value::Function(function) = self.registers[a]

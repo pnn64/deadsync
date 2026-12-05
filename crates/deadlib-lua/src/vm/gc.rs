@@ -1226,6 +1226,19 @@ impl Vm {
         }
     }
 
+    // A primitive call that performs no collection, allocation, callback or
+    // heap write does not require a completely idle collector. It may run
+    // between steps of a propagation/sweep, but cannot pass that permission
+    // on to the general call loop, which can move collectable roots.
+    #[inline]
+    pub(super) fn scalar_call_checkpoint(&mut self) -> Option<bool> {
+        if self.gc.phase == Phase::Finalize || !self.gc_checkpoint_idle() {
+            return None;
+        }
+        self.gc.pending = false;
+        Some(self.gc.phase == Phase::Pause)
+    }
+
     pub(super) fn can_reuse_loaded_program(&self) -> bool {
         self.gc.phase == Phase::Pause && self.gc.running == 0 && !self.gc.closing
     }
@@ -3644,4 +3657,49 @@ mod tests {
             vm.unpin(root).unwrap();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn primitive_calls_leave_an_idle_partial_mark_in_its_current_phase() {
+    let mut vm = Vm::new();
+    // Main chunks are vararg functions and intentionally not leaf candidates.
+    let program = crate::compile(b"return function() return 3 end").unwrap();
+    let Value::Function(function) = vm.execute(&program).unwrap()[0] else {
+        panic!("expected Lua leaf")
+    };
+    vm.reserve_frames(4).unwrap();
+    vm.reserve_registers(8).unwrap();
+    vm.resize_registers(2);
+    let threshold = vm.gc.threshold;
+    let phase = vm.gc.phase;
+    let pending = vm.gc.pending;
+    vm.gc.threshold = usize::MAX;
+    vm.gc.phase = Phase::Propagate;
+    vm.gc.pending = true;
+    vm.registers[0] = Value::Native(0);
+    vm.registers[1] = Value::Boolean(true);
+    let mut carry = true;
+    assert!(vm.try_inline_assert(0, true, false, &mut carry));
+    assert_eq!(vm.registers[0], Value::Boolean(true));
+    assert!(!carry && !vm.gc.pending);
+    assert_eq!(vm.gc.phase, Phase::Propagate);
+    // A collectable result still uses the full checkpoint guard.
+    vm.registers[1] = Value::Table(vm.globals);
+    vm.gc.pending = true;
+    carry = true;
+    assert!(!vm.try_inline_assert(0, true, false, &mut carry));
+    assert!(vm.gc.pending);
+    vm.registers[0] = Value::Function(function);
+    let mut cache = numeric_leaf::Cache::default();
+    let mut line = 0;
+    assert!(vm.try_numeric_leaf_call(&mut cache, false, 0, 0, 1, &mut line, &mut carry));
+    assert_eq!(vm.registers[0], Value::Number(3.0));
+    assert!(!carry && !vm.gc.pending);
+    assert_eq!(vm.gc.phase, Phase::Propagate);
+    vm.gc.phase = Phase::Finalize;
+    assert!(vm.scalar_call_checkpoint().is_none());
+    vm.gc.phase = phase;
+    vm.gc.threshold = threshold;
+    vm.gc.pending = pending;
 }

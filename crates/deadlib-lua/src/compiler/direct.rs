@@ -490,7 +490,7 @@ impl Frontend<'_> {
         if let Some((_, first, last)) = previous {
             c.debug_line(0)?;
             self.nil_run = Some((pc + 1, first, last.max(dst)));
-        } else if c.function.line_pairs.hook(c.function.code[pc].lines) != 0 {
+        } else if c.function.line_pairs.hook(c.function.code[pc].metadata) != 0 {
             self.nil_run = Some((pc + 1, dst, dst));
         } else {
             self.nil_run = None;
@@ -1105,7 +1105,7 @@ impl Frontend<'_> {
             let call = &mut self.compiler.function.code[pc];
             call.op = Op::TailCall;
             call.c = 0;
-            self.compiler.line = self.compiler.function.line_pairs.line(call.lines);
+            self.compiler.line = self.compiler.function.line_pairs.line(call.metadata);
             let ret = self.compiler.emit_direct(Op::Return, base, 0, OPEN)?;
             self.compiler
                 .function

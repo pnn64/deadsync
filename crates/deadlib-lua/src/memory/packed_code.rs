@@ -14,182 +14,368 @@ const _: () = {
     assert!((size_of::<Instruction>() + size_of::<InstructionMetadata>()) % size_of::<Word>() == 0);
 };
 
-/// Most compiler records either discharge their own line or no hook at all.
-/// Unequal small lines remain inline; arbitrary u32 pairs use a side table.
+/// The common record stores two eight-bit map IDs, a fourteen-bit source
+/// line and a flag for the usual hook at that same line. Larger IDs or
+/// lines and unequal hook lines retain every u32 bit in an overflow record.
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(transparent)]
-pub(crate) struct EncodedLines(u32);
+pub(crate) struct CompactMetadata(u32);
 
-impl EncodedLines {
-    const KIND: u32 = 1 << 30;
-    const MASK: u32 = Self::KIND - 1;
+impl CompactMetadata {
+    const EXTENDED: u32 = 1 << 31;
+    const WIDE: u32 = 3 << 30;
+    const INDEX_LIMIT: u32 = 1 << 30;
+    const HOOK: u32 = 1 << 30;
+    const EXT_HOOK: u32 = 1 << 29;
+    const EXT_LINE_MASK: u32 = 0x7ffff;
+    const EXT_MAP_MASK: u32 = 0x3ff;
+    const LINE_MASK: u32 = 0x3fff;
+    const MAP_MASK: u32 = 0xffff;
 
     #[inline]
-    fn common_hook(self, line: u32) -> u32 {
-        line & 0u32.wrapping_sub((self.0 >> 30) & 1)
+    fn common(line: u32, hook: u32, live: u32) -> Option<Self> {
+        if hook != 0 && hook != line {
+            return None;
+        }
+        if line <= Self::LINE_MASK && live & 0xff00_ff00 == 0 {
+            Some(Self(
+                (line << 16)
+                    | (u32::from(hook != 0) << 30)
+                    | (live & 0xff)
+                    | ((live >> 8) & 0xff00),
+            ))
+        } else if line <= Self::EXT_LINE_MASK && live & 0xffe0_ffe0 == 0 {
+            // Wide sources often reuse a handful of register maps. Keep
+            // nineteen line bits and two five-bit map IDs directly encoded.
+            Some(Self(
+                Self::EXTENDED
+                    | (line << 10)
+                    | (u32::from(hook != 0) << 29)
+                    | (live & 0x1f)
+                    | ((live >> 11) & 0x3e0),
+            ))
+        } else {
+            None
+        }
+    }
+    #[inline(always)]
+    fn narrow(self) -> bool {
+        self.0 < Self::EXTENDED
+    }
+    #[inline(always)]
+    fn extended(self) -> bool {
+        self.0 & Self::WIDE == Self::EXTENDED
+    }
+    #[inline(always)]
+    fn ext_line(self) -> u32 {
+        (self.0 >> 10) & Self::EXT_LINE_MASK
+    }
+    #[inline(always)]
+    fn ext_hook(self) -> u32 {
+        self.ext_line() & 0u32.wrapping_sub((self.0 >> 29) & 1)
+    }
+    #[inline(always)]
+    fn ext_live(self) -> u32 {
+        (self.0 & 0x1f) | ((self.0 & 0x3e0) << 11)
+    }
+    #[inline(always)]
+    fn common_line(self) -> u32 {
+        (self.0 >> 16) & Self::LINE_MASK
+    }
+    #[inline(always)]
+    fn common_hook(self) -> u32 {
+        self.common_line() & 0u32.wrapping_sub((self.0 >> 30) & 1)
+    }
+    #[inline(always)]
+    fn common_live(self) -> u32 {
+        (self.0 & 0xff) | ((self.0 & 0xff00) << 8)
+    }
+    #[inline(always)]
+    fn index(self) -> usize {
+        (self.0 & !Self::WIDE) as usize
     }
     #[inline]
-    fn decode(self, extra: &[[u32; 2]]) -> [u32; 2] {
-        let value = self.0 & Self::MASK;
-        if self.0 >> 31 == 0 {
-            [value, self.common_hook(value)]
-        } else if self.0 >> 30 == 2 {
-            [value & 0x7fff, value >> 15]
+    fn at(self, extra: &[[u32; 3]]) -> InstructionMetadata {
+        if self.narrow() {
+            InstructionMetadata {
+                line: self.common_line(),
+                hook_line: self.common_hook(),
+                gc_live: self.common_live(),
+            }
+        } else if self.extended() {
+            InstructionMetadata {
+                line: self.ext_line(),
+                hook_line: self.ext_hook(),
+                gc_live: self.ext_live(),
+            }
         } else {
-            extra[value as usize]
+            let [line, hook_line, gc_live] = extra[self.index()];
+            InstructionMetadata {
+                line,
+                hook_line,
+                gc_live,
+            }
         }
     }
     #[inline]
-    fn line(self, extra: &[[u32; 2]]) -> u32 {
-        let value = self.0 & Self::MASK;
-        if self.0 >> 31 == 0 {
-            value
-        } else if self.0 >> 30 == 2 {
-            value & 0x7fff
+    fn line(self, extra: &[[u32; 3]]) -> u32 {
+        if self.narrow() {
+            self.common_line()
+        } else if self.extended() {
+            self.ext_line()
         } else {
-            extra[value as usize][0]
+            extra[self.index()][0]
         }
     }
     #[inline]
-    fn hook(self, extra: &[[u32; 2]]) -> u32 {
-        let value = self.0 & Self::MASK;
-        if self.0 >> 31 == 0 {
-            self.common_hook(value)
-        } else if self.0 >> 30 == 2 {
-            value >> 15
+    fn hook(self, extra: &[[u32; 3]]) -> u32 {
+        if self.narrow() {
+            self.common_hook()
+        } else if self.extended() {
+            self.ext_hook()
         } else {
-            extra[value as usize][1]
+            extra[self.index()][1]
+        }
+    }
+    #[inline]
+    fn live(self, extra: &[[u32; 3]]) -> u32 {
+        if self.narrow() {
+            self.common_live()
+        } else if self.extended() {
+            self.ext_live()
+        } else {
+            extra[self.index()][2]
         }
     }
 }
 
 #[derive(Default)]
-pub(crate) struct LinePool {
-    extra: Vec<[u32; 2]>,
+pub(crate) struct MetadataPool {
+    extra: Vec<[u32; 3]>,
 }
-impl LinePool {
+impl MetadataPool {
     pub(crate) fn clear(&mut self) {
         self.extra.clear();
     }
     #[inline]
-    pub(crate) fn decode(&self, lines: EncodedLines) -> [u32; 2] {
-        lines.decode(&self.extra)
+    pub(crate) fn hook(&self, info: CompactMetadata) -> u32 {
+        info.hook(&self.extra)
     }
     #[inline]
-    pub(crate) fn hook(&self, lines: EncodedLines) -> u32 {
-        lines.hook(&self.extra)
+    pub(crate) fn line(&self, info: CompactMetadata) -> u32 {
+        info.line(&self.extra)
     }
     #[inline]
-    pub(crate) fn line(&self, lines: EncodedLines) -> u32 {
-        lines.line(&self.extra)
+    pub(crate) fn live(&self, info: CompactMetadata) -> u32 {
+        info.live(&self.extra)
     }
 
-    /// The common emitter changes only the presence of its own hook line.
-    /// Avoid decoding and re-encoding a complete pair for that case.
+    #[inline]
+    pub(crate) fn encode(
+        &mut self,
+        line: u32,
+        hook: u32,
+        live: u32,
+    ) -> Result<CompactMetadata, Error> {
+        if let Some(info) = CompactMetadata::common(line, hook, live) {
+            Ok(info)
+        } else {
+            self.encode_wide(line, hook, live)
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn encode_wide(&mut self, line: u32, hook: u32, live: u32) -> Result<CompactMetadata, Error> {
+        let index = u32::try_from(self.extra.len())
+            .ok()
+            .filter(|&i| i < CompactMetadata::INDEX_LIMIT)
+            .ok_or_else(Error::memory)?;
+        fallible::reserve(&mut self.extra, 1)?;
+        self.extra.push([line, hook, live]);
+        Ok(CompactMetadata(CompactMetadata::WIDE | index))
+    }
+    #[inline]
+    pub(crate) fn initial(
+        &mut self,
+        line: u32,
+        hook: bool,
+        before: u16,
+        after: u16,
+    ) -> Result<CompactMetadata, Error> {
+        if line <= CompactMetadata::LINE_MASK && (before | after) <= 0xff {
+            Ok(CompactMetadata(
+                (line << 16)
+                    | (u32::from(hook) << 30)
+                    | u32::from(before)
+                    | (u32::from(after) << 8),
+            ))
+        } else if line <= CompactMetadata::EXT_LINE_MASK && (before | after) <= 0x1f {
+            Ok(CompactMetadata(
+                CompactMetadata::EXTENDED
+                    | (line << 10)
+                    | (u32::from(hook) << 29)
+                    | u32::from(before)
+                    | (u32::from(after) << 5),
+            ))
+        } else {
+            self.encode_wide(
+                line,
+                if hook { line } else { 0 },
+                u32::from(before) | (u32::from(after) << 16),
+            )
+        }
+    }
     #[inline]
     pub(crate) fn replace_hook(
         &mut self,
-        old: EncodedLines,
+        old: CompactMetadata,
         hook: u32,
-    ) -> Result<(EncodedLines, bool), Error> {
-        let raw = old.0;
-        if raw >> 31 == 0 {
-            let line = raw & EncodedLines::MASK;
-            if hook == 0 || hook == line {
-                let previous = raw & EncodedLines::KIND != 0 && line != 0;
-                let encoded = line | (u32::from(hook != 0) << 30);
-                return Ok((EncodedLines(encoded), previous));
-            }
+    ) -> Result<(CompactMetadata, bool), Error> {
+        if old.narrow() && (hook == 0 || hook == old.common_line()) {
+            let previous = old.common_hook() != 0;
+            return Ok((
+                CompactMetadata((old.0 & !CompactMetadata::HOOK) | (u32::from(hook != 0) << 30)),
+                previous,
+            ));
+        }
+        if old.extended() && (hook == 0 || hook == old.ext_line()) {
+            return Ok((
+                CompactMetadata(
+                    (old.0 & !CompactMetadata::EXT_HOOK) | (u32::from(hook != 0) << 29),
+                ),
+                old.ext_hook() != 0,
+            ));
         }
         self.replace_hook_rare(old, hook)
     }
-
     #[cold]
     #[inline(never)]
     fn replace_hook_rare(
         &mut self,
-        old: EncodedLines,
+        old: CompactMetadata,
         hook: u32,
-    ) -> Result<(EncodedLines, bool), Error> {
-        let [line, previous] = self.decode(old);
-        Ok((self.encode(line, hook)?, previous != 0))
+    ) -> Result<(CompactMetadata, bool), Error> {
+        let info = old.at(&self.extra);
+        Ok((
+            self.encode(info.line, hook, info.gc_live)?,
+            info.hook_line != 0,
+        ))
     }
-
     #[inline]
     pub(crate) fn replace_line(
         &mut self,
-        old: EncodedLines,
+        old: CompactMetadata,
         line: u32,
-    ) -> Result<EncodedLines, Error> {
-        let raw = old.0;
-        if raw >> 31 == 0 {
-            let previous = raw & EncodedLines::MASK;
-            if raw & EncodedLines::KIND == 0 || previous == 0 {
-                return self.initial(line, false);
-            }
-            if previous == line {
+    ) -> Result<CompactMetadata, Error> {
+        if old.narrow() {
+            if old.common_line() == line {
                 return Ok(old);
+            }
+            if line <= CompactMetadata::LINE_MASK && old.common_hook() == 0 {
+                return Ok(CompactMetadata(
+                    (old.0 & CompactMetadata::MAP_MASK) | (line << 16),
+                ));
+            }
+        }
+        if old.extended() {
+            if old.ext_line() == line {
+                return Ok(old);
+            }
+            if line <= CompactMetadata::EXT_LINE_MASK && old.ext_hook() == 0 {
+                return Ok(CompactMetadata(
+                    CompactMetadata::EXTENDED
+                        | (old.0 & CompactMetadata::EXT_MAP_MASK)
+                        | (line << 10),
+                ));
             }
         }
         self.replace_line_rare(old, line)
     }
-
     #[cold]
     #[inline(never)]
-    fn replace_line_rare(&mut self, old: EncodedLines, line: u32) -> Result<EncodedLines, Error> {
-        let hook = self.hook(old);
-        self.encode(line, hook)
+    fn replace_line_rare(
+        &mut self,
+        old: CompactMetadata,
+        line: u32,
+    ) -> Result<CompactMetadata, Error> {
+        let info = old.at(&self.extra);
+        self.encode(line, info.hook_line, info.gc_live)
     }
-
     #[inline]
-    pub(crate) fn without_hook(&mut self, old: EncodedLines) -> Result<EncodedLines, Error> {
-        if old.0 >> 31 == 0 {
-            Ok(EncodedLines(old.0 & EncodedLines::MASK))
+    pub(crate) fn without_hook(&mut self, old: CompactMetadata) -> Result<CompactMetadata, Error> {
+        if old.narrow() {
+            Ok(CompactMetadata(old.0 & !CompactMetadata::HOOK))
+        } else if old.extended() {
+            Ok(CompactMetadata(old.0 & !CompactMetadata::EXT_HOOK))
         } else {
-            self.replace_hook_rare(old, 0).map(|(lines, _)| lines)
-        }
-    }
-
-    #[inline]
-    pub(crate) fn initial(&mut self, line: u32, hook: bool) -> Result<EncodedLines, Error> {
-        if line < EncodedLines::KIND {
-            Ok(EncodedLines(line | (u32::from(hook) << 30)))
-        } else {
-            self.encode_wide(line, if hook { line } else { 0 })
+            self.replace_hook_rare(old, 0).map(|(info, _)| info)
         }
     }
     #[inline]
-    pub(crate) fn encode(&mut self, line: u32, hook: u32) -> Result<EncodedLines, Error> {
-        if line < EncodedLines::KIND && (hook == 0 || hook == line) {
-            Ok(EncodedLines(
-                line | if hook == 0 { 0 } else { EncodedLines::KIND },
-            ))
-        } else if line < (1 << 15) && hook < (1 << 15) {
-            Ok(EncodedLines((2 << 30) | line | (hook << 15)))
-        } else {
-            self.encode_wide(line, hook)
+    pub(crate) fn reline_visible(
+        &mut self,
+        old: CompactMetadata,
+        line: u32,
+    ) -> Result<CompactMetadata, Error> {
+        if old.narrow() {
+            let maps = old.0 & CompactMetadata::MAP_MASK;
+            if line <= CompactMetadata::LINE_MASK {
+                return Ok(CompactMetadata(maps | (line << 16) | CompactMetadata::HOOK));
+            }
+            // A template copied into a later line of a large constructor
+            // can keep its small maps without decoding the full u32 pair.
+            if line <= CompactMetadata::EXT_LINE_MASK && maps & 0xe0e0 == 0 {
+                return Ok(CompactMetadata(
+                    CompactMetadata::EXTENDED
+                        | CompactMetadata::EXT_HOOK
+                        | (line << 10)
+                        | (maps & 0x1f)
+                        | ((maps >> 3) & 0x3e0),
+                ));
+            }
         }
+        if old.extended() && line <= CompactMetadata::EXT_LINE_MASK {
+            return Ok(CompactMetadata(
+                CompactMetadata::EXTENDED
+                    | (old.0 & CompactMetadata::EXT_MAP_MASK)
+                    | (line << 10)
+                    | CompactMetadata::EXT_HOOK,
+            ));
+        }
+        let live = self.live(old);
+        self.encode(line, line, live)
+    }
+    #[inline]
+    pub(crate) fn replace_after(
+        &mut self,
+        old: CompactMetadata,
+        after: u16,
+    ) -> Result<CompactMetadata, Error> {
+        if old.narrow() && after <= 0xff {
+            return Ok(CompactMetadata((old.0 & !0xff00) | (u32::from(after) << 8)));
+        }
+        if old.extended() && after <= 0x1f {
+            return Ok(CompactMetadata((old.0 & !0x3e0) | (u32::from(after) << 5)));
+        }
+        self.replace_after_rare(old, after)
     }
     #[cold]
     #[inline(never)]
-    fn encode_wide(&mut self, line: u32, hook: u32) -> Result<EncodedLines, Error> {
-        let index = u32::try_from(self.extra.len())
-            .ok()
-            .filter(|&i| i < EncodedLines::KIND)
-            .ok_or_else(Error::memory)?;
-        fallible::reserve(&mut self.extra, 1)?;
-        self.extra.push([line, hook]);
-        Ok(EncodedLines((3 << 30) | index))
+    fn replace_after_rare(
+        &mut self,
+        old: CompactMetadata,
+        after: u16,
+    ) -> Result<CompactMetadata, Error> {
+        let info = old.at(&self.extra);
+        self.encode(
+            info.line,
+            info.hook_line,
+            (info.gc_live & 0xffff) | (u32::from(after) << 16),
+        )
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub(crate) struct CompactMetadata {
-    pub(crate) lines: EncodedLines,
-    pub(crate) gc_live: u32,
-}
-const _: () = assert!(size_of::<CompactMetadata>() == 8);
+const _: () = assert!(size_of::<CompactMetadata>() == 4);
 
 fn biased_line(line: u32, bias: u32) -> u32 {
     if line == 0 {
@@ -203,7 +389,7 @@ fn biased_line(line: u32, bias: u32) -> u32 {
 #[derive(Clone, Copy)]
 pub(crate) struct MetadataView<'a> {
     values: &'a [CompactMetadata],
-    extra: &'a [[u32; 2]],
+    extra: &'a [[u32; 3]],
 }
 impl<'a> MetadataView<'a> {
     #[inline]
@@ -212,31 +398,32 @@ impl<'a> MetadataView<'a> {
     }
     #[inline]
     pub(crate) fn at(self, index: usize) -> InstructionMetadata {
-        let value = self.values[index];
-        let [line, hook] = value.lines.decode(self.extra);
-        InstructionMetadata {
-            line,
-            hook_line: hook,
-            gc_live: value.gc_live,
-        }
+        self.values[index].at(self.extra)
     }
     #[inline]
     pub(crate) fn live_at(self, index: usize) -> u32 {
-        self.values[index].gc_live
+        self.values[index].live(self.extra)
     }
     #[inline]
     pub(crate) fn line_at(self, index: usize) -> u32 {
-        self.values[index].lines.line(self.extra)
+        self.values[index].line(self.extra)
     }
     #[cfg(test)]
     #[inline]
     pub(crate) fn hook_at(self, index: usize) -> u32 {
-        self.values[index].lines.hook(self.extra)
+        self.values[index].hook(self.extra)
     }
     pub(crate) fn invalid_live_maps(self, count: usize) -> bool {
-        self.values
-            .iter()
-            .any(|m| (m.gc_live as u16 as usize) >= count || ((m.gc_live >> 16) as usize) >= count)
+        self.values.iter().any(|&m| {
+            if m.narrow() {
+                (m.0 & 0xff) as usize >= count || ((m.0 >> 8) & 0xff) as usize >= count
+            } else if m.extended() {
+                (m.0 & 0x1f) as usize >= count || ((m.0 >> 5) & 0x1f) as usize >= count
+            } else {
+                let live = self.extra[m.index()][2];
+                (live as u16 as usize) >= count || (live >> 16) as usize >= count
+            }
+        })
     }
     #[inline]
     pub(crate) fn get(self, index: usize) -> Option<InstructionMetadata> {
@@ -285,13 +472,11 @@ impl PackedCode {
     }
 
     /// Bound the complete packed layout for a cache reader before allocating.
-    pub(crate) fn line_pair_bytes(line: u32, hook: u32) -> usize {
-        if (line < EncodedLines::KIND && (hook == 0 || hook == line))
-            || (line < (1 << 15) && hook < (1 << 15))
-        {
+    pub(crate) fn metadata_extra_bytes(line: u32, hook: u32, live: u32) -> usize {
+        if CompactMetadata::common(line, hook, live).is_some() {
             0
         } else {
-            size_of::<[u32; 2]>()
+            size_of::<[u32; 3]>()
         }
     }
 
@@ -300,15 +485,12 @@ impl PackedCode {
         count: usize,
         mut emit: impl FnMut(usize) -> Result<(Instruction, InstructionMetadata), Error>,
     ) -> Result<(), Error> {
-        let mut lines = LinePool::default();
+        let mut lines = MetadataPool::default();
         self.try_write_compact(count, &mut lines, |pc, lines| {
             let (instruction, metadata) = emit(pc)?;
             Ok((
                 instruction,
-                CompactMetadata {
-                    lines: lines.encode(metadata.line, metadata.hook_line)?,
-                    gc_live: metadata.gc_live,
-                },
+                lines.encode(metadata.line, metadata.hook_line, metadata.gc_live)?,
             ))
         })
     }
@@ -316,16 +498,17 @@ impl PackedCode {
     const COMPACT_WORDS: usize =
         (size_of::<Instruction>() + size_of::<CompactMetadata>()) / size_of::<Word>();
 
-    fn append_line_pairs(words: &mut Vec<Word>, lines: &LinePool) -> Result<(), Error> {
-        let additional = lines.extra.len().checked_mul(2).ok_or_else(Error::memory)?;
+    fn append_overflow(words: &mut Vec<Word>, lines: &MetadataPool) -> Result<(), Error> {
+        let additional = lines.extra.len().checked_mul(3).ok_or_else(Error::memory)?;
         let required = words
             .len()
             .checked_add(additional)
             .ok_or_else(Error::memory)?;
         fallible::reserve_exact(words, required)?;
-        for &[line, hook] in &lines.extra {
+        for &[line, hook, live] in &lines.extra {
             words.push(Word::new(line));
             words.push(Word::new(hook));
+            words.push(Word::new(live));
         }
         Ok(())
     }
@@ -333,8 +516,8 @@ impl PackedCode {
     pub(crate) fn try_write_compact(
         &mut self,
         count: usize,
-        lines: &mut LinePool,
-        mut emit: impl FnMut(usize, &mut LinePool) -> Result<(Instruction, CompactMetadata), Error>,
+        lines: &mut MetadataPool,
+        mut emit: impl FnMut(usize, &mut MetadataPool) -> Result<(Instruction, CompactMetadata), Error>,
     ) -> Result<(), Error> {
         let words = count
             .checked_mul(Self::COMPACT_WORDS)
@@ -359,7 +542,7 @@ impl PackedCode {
             }
             self.words.set_len(words);
         }
-        Self::append_line_pairs(&mut self.words, lines)?;
+        Self::append_overflow(&mut self.words, lines)?;
         self.count = count;
         Ok(())
     }
@@ -409,11 +592,11 @@ impl PackedCode {
         &mut self,
         records: &mut Vec<T>,
         scratch: &mut [Word],
-        lines: &mut LinePool,
+        lines: &mut MetadataPool,
         mut emit: impl FnMut(
             &[T],
             usize,
-            &mut LinePool,
+            &mut MetadataPool,
         ) -> Result<(Instruction, CompactMetadata), Error>,
         store_metadata: impl Fn(&mut T, CompactMetadata),
         read_metadata: impl Fn(&T) -> CompactMetadata,
@@ -454,7 +637,7 @@ impl PackedCode {
             }
             start.copy_from_nonoverlapping(scratch.as_ptr(), code_words);
             storage.set_len(words);
-            Self::append_line_pairs(&mut storage, lines)?;
+            Self::append_overflow(&mut storage, lines)?;
             self.words = storage;
         }
         self.count = count;
@@ -496,45 +679,50 @@ impl PackedCode {
 
     #[cold]
     #[inline(never)]
-    fn overflow_pair(&self, index: usize) -> [u32; 2] {
-        let main = self.count * Self::COMPACT_WORDS;
-        let offset = main + index * 2;
-        let pair = &self.words[offset..offset + 2];
-        // SAFETY: appended overflow pairs consist of two initialized u32 words.
-        unsafe { [pair[0].assume_init(), pair[1].assume_init()] }
+    fn overflow(&self, index: usize) -> [u32; 3] {
+        let offset = self.count * Self::COMPACT_WORDS + index * 3;
+        let record = &self.words[offset..offset + 3];
+        // SAFETY: appended overflow records are three initialized u32 words.
+        unsafe {
+            [
+                record[0].assume_init(),
+                record[1].assume_init(),
+                record[2].assume_init(),
+            ]
+        }
     }
-
     #[inline]
     pub(crate) fn live_at(&self, pc: usize) -> u32 {
-        self.compact_record(pc).gc_live
+        let info = self.compact_record(pc);
+        if info.narrow() {
+            info.common_live()
+        } else if info.extended() {
+            info.ext_live()
+        } else {
+            self.overflow(info.index())[2]
+        }
     }
-
     #[inline]
     pub(crate) fn line_at(&self, pc: usize) -> u32 {
-        let encoded = self.compact_record(pc).lines.0;
-        let value = encoded & EncodedLines::MASK;
-        let line = if encoded >> 31 == 0 {
-            value
-        } else if encoded >> 30 == 2 {
-            value & 0x7fff
+        let info = self.compact_record(pc);
+        if info.narrow() {
+            info.common_line()
+        } else if info.extended() {
+            info.ext_line()
         } else {
-            self.overflow_pair(value as usize)[0]
-        };
-        line
+            self.overflow(info.index())[0]
+        }
     }
-
     #[inline]
     pub(crate) fn hook_at(&self, pc: usize) -> u32 {
-        let encoded = self.compact_record(pc).lines.0;
-        let value = encoded & EncodedLines::MASK;
-        let line = if encoded >> 31 == 0 {
-            EncodedLines(encoded).common_hook(value)
-        } else if encoded >> 30 == 2 {
-            value >> 15
+        let info = self.compact_record(pc);
+        if info.narrow() {
+            info.common_hook()
+        } else if info.extended() {
+            info.ext_hook()
         } else {
-            self.overflow_pair(value as usize)[1]
-        };
-        line
+            self.overflow(info.index())[1]
+        }
     }
     #[inline]
     pub(crate) fn metadata(&self) -> MetadataView<'_> {
@@ -551,12 +739,12 @@ impl PackedCode {
             let code = self.words.as_ptr().cast::<Instruction>();
             let main_words = self.count * Self::COMPACT_WORDS;
             let extra_words = self.words.len() - main_words;
-            debug_assert_eq!(extra_words % 2, 0);
+            debug_assert_eq!(extra_words % 3, 0);
             MetadataView {
                 values: slice::from_raw_parts(code.add(self.count).cast(), self.count),
                 extra: slice::from_raw_parts(
-                    self.words.as_ptr().add(main_words).cast::<[u32; 2]>(),
-                    extra_words / 2,
+                    self.words.as_ptr().add(main_words).cast::<[u32; 3]>(),
+                    extra_words / 3,
                 ),
             }
         }
@@ -568,54 +756,75 @@ impl PackedCode {
         }
         let start = self.count * Self::WORDS_PER_CODE;
         for pc in 0..self.count {
-            let offset = start + pc * 2;
-            // SAFETY: this is the initialized encoded-line column.
-            let raw = unsafe { self.words[offset].assume_init() };
-            if raw >> 31 == 0 {
-                let old = raw & EncodedLines::MASK;
-                let line = biased_line(old, bias);
-                if line < EncodedLines::KIND {
-                    self.words[offset] = Word::new(line | (raw & EncodedLines::KIND));
+            let offset = start + pc;
+            // SAFETY: this is an initialized compact metadata record.
+            let info = CompactMetadata(unsafe { self.words[offset].assume_init() });
+            if info.narrow() {
+                let line = biased_line(info.common_line(), bias);
+                if line <= CompactMetadata::LINE_MASK {
+                    self.words[offset] = Word::new(
+                        (info.0 & (CompactMetadata::MAP_MASK | CompactMetadata::HOOK))
+                            | (line << 16),
+                    );
                     continue;
                 }
             }
-            self.shift_rare_pair(pc, offset, bias)?;
+            if info.extended() {
+                let line = biased_line(info.ext_line(), bias);
+                if line <= CompactMetadata::EXT_LINE_MASK {
+                    self.words[offset] = Word::new(
+                        CompactMetadata::EXTENDED
+                            | (info.0
+                                & (CompactMetadata::EXT_MAP_MASK | CompactMetadata::EXT_HOOK))
+                            | (line << 10),
+                    );
+                    continue;
+                }
+            }
+            let old = self.metadata().at(pc);
+            self.replace_record(
+                offset,
+                biased_line(old.line, bias),
+                biased_line(old.hook_line, bias),
+                old.gc_live,
+            )?;
         }
         Ok(())
     }
-
     #[cold]
     #[inline(never)]
-    fn shift_rare_pair(&mut self, pc: usize, offset: usize, bias: u32) -> Result<(), Error> {
-        let old = self.metadata().at(pc);
-        let line = biased_line(old.line, bias);
-        let hook = biased_line(old.hook_line, bias);
-        let raw = if line < EncodedLines::KIND && (hook == 0 || hook == line) {
-            line | if hook == 0 { 0 } else { EncodedLines::KIND }
-        } else if line < (1 << 15) && hook < (1 << 15) {
-            (2 << 30) | line | (hook << 15)
+    fn replace_record(
+        &mut self,
+        offset: usize,
+        line: u32,
+        hook: u32,
+        live: u32,
+    ) -> Result<(), Error> {
+        let record = if let Some(info) = CompactMetadata::common(line, hook, live) {
+            info
         } else {
-            let index = u32::try_from((self.words.len() - self.count * Self::COMPACT_WORDS) / 2)
+            let index = u32::try_from((self.words.len() - self.count * Self::COMPACT_WORDS) / 3)
                 .ok()
-                .filter(|&index| index < EncodedLines::KIND)
+                .filter(|&i| i < CompactMetadata::INDEX_LIMIT)
                 .ok_or_else(Error::memory)?;
-            fallible::reserve(&mut self.words, 2)?;
-            self.words.push(Word::new(line));
-            self.words.push(Word::new(hook));
-            (3 << 30) | index
+            fallible::reserve(&mut self.words, 3)?;
+            self.words
+                .extend([Word::new(line), Word::new(hook), Word::new(live)]);
+            CompactMetadata(CompactMetadata::WIDE | index)
         };
-        self.words[offset] = Word::new(raw);
+        self.words[offset] = Word::new(record.0);
         Ok(())
     }
-
     #[cfg(test)]
     pub(crate) fn set_test_gc_live(&mut self, pc: usize, map: u32) {
-        assert!(pc < self.count);
-        // SAFETY: this is an initialized compact record in the allocation.
-        unsafe {
-            let code = self.words.as_mut_ptr().cast::<Instruction>();
-            (*code.add(self.count).cast::<CompactMetadata>().add(pc)).gc_live = map;
-        }
+        let old = self.metadata().at(pc);
+        self.replace_record(
+            self.count * Self::WORDS_PER_CODE + pc,
+            old.line,
+            old.hook_line,
+            map,
+        )
+        .unwrap();
     }
 
     #[cfg(test)]
@@ -645,25 +854,50 @@ impl fmt::Debug for PackedCode {
 
 #[cfg(test)]
 #[test]
-fn compact_line_pairs_preserve_all_u32_values_and_relocation() {
+fn compact_metadata_preserves_full_lines_and_map_ids() {
     use crate::bytecode::Op;
-    let mut pool = LinePool::default();
+    let mut pool = MetadataPool::default();
     let pairs = [
         [0, 0],
         [42, 0],
         [42, 42],
         [42, 37],
         [0, 7],
-        [1 << 29, 1 << 29],
+        [0x3fff, 0x3fff],
+        [0x4000, 0],
+        [0x7ffff, 0x7ffff],
+        [0x80000, 0],
         [u32::MAX, 0],
         [u32::MAX - 3, u32::MAX],
     ];
-    let records = pairs.map(|[line, hook]| pool.encode(line, hook).unwrap());
-    for (&encoded, &expected) in records.iter().zip(&pairs) {
-        assert_eq!(pool.decode(encoded), expected);
-        assert_eq!(pool.hook(encoded), expected[1]);
+    let maps = [
+        0,
+        1,
+        0x1f001f,
+        0x200020,
+        0xff00ff,
+        0x100,
+        0x1000000,
+        u32::MAX,
+    ];
+    let cases: Vec<_> = pairs
+        .into_iter()
+        .flat_map(|[line, hook]| maps.into_iter().map(move |live| (line, hook, live)))
+        .collect();
+    let records: Vec<_> = cases
+        .iter()
+        .map(|&(l, h, m)| pool.encode(l, h, m).unwrap())
+        .collect();
+    for (&record, &(line, hook, live)) in records.iter().zip(&cases) {
+        let info = record.at(&pool.extra);
+        assert_eq!(
+            (info.line, info.hook_line, info.gc_live),
+            (line, hook, live)
+        );
+        assert_eq!(pool.line(record), line);
+        assert_eq!(pool.hook(record), hook);
+        assert_eq!(pool.live(record), live);
     }
-    assert_eq!(pool.extra.len(), 2);
     let mut code = PackedCode::default();
     let instruction = Instruction {
         op: Op::Return,
@@ -672,42 +906,31 @@ fn compact_line_pairs_preserve_all_u32_values_and_relocation() {
         c: 0,
     };
     code.try_write_compact(records.len(), &mut pool, |pc, _| {
-        Ok((
-            instruction,
-            CompactMetadata {
-                lines: records[pc],
-                gc_live: pc as u32,
-            },
-        ))
+        Ok((instruction, records[pc]))
     })
     .unwrap();
-    for (pc, &[line, hook]) in pairs.iter().enumerate() {
-        let meta = code.metadata().at(pc);
+    for (pc, &(line, hook, live)) in cases.iter().enumerate() {
         assert_eq!(
-            [meta.line, meta.hook_line, meta.gc_live],
-            [line, hook, pc as u32]
+            (code.line_at(pc), code.hook_at(pc), code.live_at(pc)),
+            (line, hook, live)
         );
     }
-    code.shift_lines(19).unwrap();
-    for (pc, &[line, hook]) in pairs.iter().enumerate() {
-        let view = code.metadata();
-        assert_eq!(view.line_at(pc), biased_line(line, 19));
-        assert_eq!(view.hook_at(pc), biased_line(hook, 19));
-        assert_eq!(view.live_at(pc), pc as u32);
+    for bias in [19, u32::MAX - 18, 1] {
+        code.shift_lines(bias).unwrap();
     }
-    code.shift_lines(u32::MAX - 18).unwrap();
-    code.shift_lines(1).unwrap();
-    for (pc, &[line, hook]) in pairs.iter().enumerate() {
-        let view = code.metadata();
+    for (pc, &(line, hook, live)) in cases.iter().enumerate() {
         let shifted = |line| biased_line(biased_line(biased_line(line, 19), u32::MAX - 18), 1);
-        assert_eq!(view.line_at(pc), shifted(line));
-        assert_eq!(view.hook_at(pc), shifted(hook));
+        let view = code.metadata();
+        assert_eq!(
+            (view.line_at(pc), view.hook_at(pc), view.live_at(pc)),
+            (shifted(line), shifted(hook), live)
+        );
     }
 }
 
 #[cfg(test)]
 #[test]
-fn packed_emitter_transfer_keeps_overflow_pairs_and_live_maps() {
+fn compact_emitter_transfer_keeps_overflow_records() {
     use crate::bytecode::Op;
     #[derive(Clone, Copy)]
     #[repr(C)]
@@ -715,7 +938,7 @@ fn packed_emitter_transfer_keeps_overflow_pairs_and_live_maps() {
         instruction: Instruction,
         metadata: CompactMetadata,
     }
-    let mut pool = LinePool::default();
+    let mut pool = MetadataPool::default();
     let mut records = Vec::with_capacity(8);
     for pc in 0..4 {
         records.push(Record {
@@ -725,10 +948,7 @@ fn packed_emitter_transfer_keeps_overflow_pairs_and_live_maps() {
                 b: 0,
                 c: 0,
             },
-            metadata: CompactMetadata {
-                lines: pool.encode(u32::MAX - pc, pc + 1).unwrap(),
-                gc_live: pc,
-            },
+            metadata: pool.encode(u32::MAX - pc, pc + 1, pc << 16).unwrap(),
         });
     }
     let address = records.as_ptr().cast::<u8>();
@@ -746,40 +966,64 @@ fn packed_emitter_transfer_keeps_overflow_pairs_and_live_maps() {
     assert!(records.is_empty());
     assert_eq!(code.code().as_ptr().cast::<u8>(), address);
     for pc in 0..4 {
-        assert_eq!(code.code()[pc].a as usize, pc);
         let meta = code.metadata().at(pc);
+        assert_eq!(code.code()[pc].a as usize, pc);
         assert_eq!(
             [meta.line, meta.hook_line, meta.gc_live],
-            [u32::MAX - pc as u32, pc as u32 + 1, pc as u32]
+            [u32::MAX - pc as u32, pc as u32 + 1, (pc as u32) << 16]
         );
     }
 }
 
 #[cfg(test)]
 #[test]
-fn packed_line_mutations_preserve_full_width_pairs_and_visibility() {
-    let mut pool = LinePool::default();
-    for (line, hook) in [
-        (0, 0),
-        (1, 1),
-        (42, 0),
-        (42, 37),
-        (1 << 29, 1 << 29),
-        (u32::MAX, 0),
-        (u32::MAX - 1, u32::MAX),
+fn compact_metadata_mutations_preserve_full_values() {
+    let mut pool = MetadataPool::default();
+    for (line, hook, live) in [
+        (0, 0, 0),
+        (1, 1, 0xff00ff),
+        (42, 37, 0x100),
+        (42, 0, 0),
+        (0x4000, 0x4000, 0x1f001f),
+        (0x7ffff, 0, 0),
+        (1 << 29, 1 << 29, u32::MAX),
+        (u32::MAX, 0, 0),
+        (u32::MAX - 1, u32::MAX, 0xffff),
     ] {
-        let old = pool.encode(line, hook).unwrap();
-        assert_eq!(pool.line(old), line);
+        let old = pool.encode(line, hook, live).unwrap();
         for new_hook in [0, line, 9, u32::MAX] {
             let (new, previous) = pool.replace_hook(old, new_hook).unwrap();
             assert_eq!(previous, hook != 0);
-            assert_eq!(pool.decode(new), [line, new_hook]);
+            let m = new.at(&pool.extra);
+            assert_eq!((m.line, m.hook_line, m.gc_live), (line, new_hook, live));
         }
         for new_line in [0, line, 9, u32::MAX] {
-            let new = pool.replace_line(old, new_line).unwrap();
-            assert_eq!(pool.decode(new), [new_line, hook]);
+            let m = pool.replace_line(old, new_line).unwrap().at(&pool.extra);
+            assert_eq!((m.line, m.hook_line, m.gc_live), (new_line, hook, live));
         }
-        let new = pool.without_hook(old).unwrap();
-        assert_eq!(pool.decode(new), [line, 0]);
+        for after in [0, 0xff, 0x100, u16::MAX] {
+            let m = pool.replace_after(old, after).unwrap().at(&pool.extra);
+            assert_eq!(
+                (m.line, m.hook_line, m.gc_live),
+                (line, hook, (live & 0xffff) | (u32::from(after) << 16))
+            );
+        }
+        let m = pool.without_hook(old).unwrap().at(&pool.extra);
+        assert_eq!((m.line, m.hook_line, m.gc_live), (line, 0, live));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reline_template_keeps_maps_across_line_encoding_classes() {
+    let mut pool = MetadataPool::default();
+    for live in [0, 0x1f001f, 0x200020, 0xff00ff, u32::MAX] {
+        for old_line in [1, 0x4000, u32::MAX] {
+            let old = pool.encode(old_line, old_line, live).unwrap();
+            for line in [0, 0x3fff, 0x4000, 0x7ffff, 0x80000, u32::MAX] {
+                let new = pool.reline_visible(old, line).unwrap().at(&pool.extra);
+                assert_eq!((new.line, new.hook_line, new.gc_live), (line, line, live));
+            }
+        }
     }
 }

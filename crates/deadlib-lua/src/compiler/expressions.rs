@@ -366,8 +366,7 @@ impl<'a> Compiler<'a> {
             let pc = self.function.code.len() - 1;
             self.live_register(u16::from(dst));
             let after = self.live_map()?;
-            self.function.code[pc].live =
-                (self.function.code[pc].live & 0xffff) | (u32::from(after) << 16);
+            self.function.set_after_map(pc, after)?;
             self.function.set_code_line(pc, self.line)?;
             self.debug_line(self.line)?;
             return Ok(());
@@ -488,8 +487,7 @@ impl<'a> Compiler<'a> {
             // remain roots through callbacks. The result has the outer scope.
             self.live_register(u16::from(dst));
             let after = self.live_map()?;
-            self.function.code[pc].live =
-                (self.function.code[pc].live & 0xffff) | (u32::from(after) << 16);
+            self.function.set_after_map(pc, after)?;
             self.function.set_code_line(pc, self.line)?;
             self.debug_line(self.line)?;
             return Ok(());
@@ -700,7 +698,7 @@ impl<'a> Compiler<'a> {
                 && i.b == 0
                 && usize::from(i.a) == usize::from(state.table) + 1 + offset
         }) || template[BATCH].op != Op::SetList
-            || self.live_map()? != template[0].live as u16
+            || self.live_map()? != self.function.line_pairs.live(template[0].metadata) as u16
         {
             return Ok(());
         }
@@ -751,12 +749,18 @@ impl<'a> Compiler<'a> {
                     }
                 };
                 entry.instruction.c = slot;
-                entry.lines = self.function.line_pairs.initial(self.line, true)?;
+                entry.metadata = self
+                    .function
+                    .line_pairs
+                    .reline_visible(entry.metadata, self.line)?;
                 visible += usize::from(self.line != 0);
             }
             let store = &mut batch[BATCH];
             store.instruction.c = state.flushed + 1;
-            store.lines = self.function.line_pairs.initial(self.line, true)?;
+            store.metadata = self
+                .function
+                .line_pairs
+                .reline_visible(store.metadata, self.line)?;
             visible += usize::from(self.line != 0);
             self.function.code.try_extend_from_slice(&batch)?;
             self.function.hook_visible += visible;
@@ -791,7 +795,7 @@ impl<'a> Compiler<'a> {
             || store.b != u16::from(first.a)
             || store.c != u32::from(second.a)
             || first.a == second.a
-            || self.live_map()? != first.live as u16
+            || self.live_map()? != self.function.line_pairs.live(first.metadata) as u16
         {
             return Ok(());
         }
@@ -838,16 +842,25 @@ impl<'a> Compiler<'a> {
             self.line = key_line;
             let key_id = self.string_constant(text)?;
             let mut key_code = first;
-            key_code.lines = self.function.line_pairs.initial(self.line, true)?;
+            key_code.metadata = self
+                .function
+                .line_pairs
+                .reline_visible(key_code.metadata, self.line)?;
             key_code.instruction.c = key_id;
 
             self.line = value_line;
             let value_id = self.constant(literal)?;
             let mut value_code = second;
-            value_code.lines = self.function.line_pairs.initial(self.line, true)?;
+            value_code.metadata = self
+                .function
+                .line_pairs
+                .reline_visible(value_code.metadata, self.line)?;
             value_code.instruction.c = value_id;
             let mut set_code = store;
-            set_code.lines = self.function.line_pairs.initial(self.line, true)?;
+            set_code.metadata = self
+                .function
+                .line_pairs
+                .reline_visible(set_code.metadata, self.line)?;
 
             self.function
                 .code
