@@ -61,8 +61,9 @@ interface, using Rust's global allocator and LuaJIT's default `lua_Alloc`
 callback. It records allocation plus resize counts and growth bytes. These
 requests measure runtime work even when a runtime's allocator satisfies them
 from an existing heap. Use `--require-parity` to fail when any requested
-fixture lacks comparable results or its median paired cycles or request count,
-depending on the mode, exceeds 101% of LuaJIT's.
+fixture lacks comparable results, or when its median paired cycles (timing
+mode) or either request count or growth bytes (allocation mode) exceeds 101%
+of LuaJIT's. Each metric also has its own parity status in the JSON.
 
 For a 32-bit comparison, install Rust's `i686-unknown-linux-gnu` target and
 build a separate LuaJIT checkout with `make CC="cc -m32" HOST_CC="cc -m32" BUILDMODE=static`.
@@ -110,6 +111,17 @@ checksum. Every selected fixture runs only during measurement. Add
 If the profile came from a build with an explicit Cargo host target, including
 this runner's `--pgo` training mode, also pass `--pgo-profile-explicit-target`.
 Rust uses different function identifiers for native and explicit-target builds.
+
+To measure a build for the current machine (not the portable release), provide
+the same CPU flags during profile generation, profile use, and allocation
+measurement. The runner records explicit Rust flag overrides in each report.
+For example, on Linux x86-64:
+
+```sh
+RUSTFLAGS="-C target-cpu=native" python crates/deadlib-lua/benches/run_lua51.py --pgo-independent --luajit-source /path/to/luajit --samples 31
+```
+
+This does not change the repository's portable build configuration.
 
 The bootstrap uses the upstream `_U` flag for portable tests, disables the
 optional internal C test module `T`, seeds the RNG, and selects the C locale.

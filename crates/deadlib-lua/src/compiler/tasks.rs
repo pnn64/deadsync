@@ -105,7 +105,7 @@ impl<'a> Compiler<'a> {
                     self.end_locals(locals);
                     if captured {
                         self.close(next)?;
-                        self.debug_line(self.line);
+                        self.debug_line(self.line)?;
                     }
                     self.reset(next);
                 }
@@ -209,7 +209,7 @@ impl<'a> Compiler<'a> {
                                         )?;
                                         self.function.debug_hidden[usize::from(reg) / 64] |=
                                             1u64 << (reg % 64);
-                                        self.debug_line(0);
+                                        self.debug_line(0)?;
                                         reg
                                     }
                                 };
@@ -249,10 +249,7 @@ impl<'a> Compiler<'a> {
                 }
                 Task::TailEnd(line) => {
                     self.function
-                        .code
-                        .last_mut()
-                        .expect("tail call emits return")
-                        .line = line;
+                        .set_code_line(self.function.code.len() - 1, line)?;
                 }
                 Task::WhileCond(id, saved, start, reg) => {
                     let Stmt::While(cond, body) = &self.ast.stmts[id].0 else {
@@ -284,12 +281,12 @@ impl<'a> Compiler<'a> {
                     let again = self.predicate_finish(cond, reg)?;
                     if self.function.locals[locals..].iter().any(|l| l.captured) {
                         self.close(saved)?;
-                        self.debug_line(self.line);
+                        self.debug_line(self.line)?;
                         let done = self.emit(Op::Jump, 0, 0, 0)?;
                         self.list_patch(again, self.function.code.len());
                         self.end_locals(locals);
                         self.close(saved)?;
-                        self.debug_line(self.line);
+                        self.debug_line(self.line)?;
                         self.emit(Op::Jump, 0, 0, start)?;
                         self.patch(done);
                     } else {
@@ -426,7 +423,7 @@ impl<'a> Compiler<'a> {
                     self.result = dst;
                 }
                 Task::Operand(id, dst) => self.operand(id, dst)?,
-                Task::Paren(inner, line) => self.discharge_line(inner, line, LineUse::Copy),
+                Task::Paren(inner, line) => self.discharge_line(inner, line, LineUse::Copy)?,
                 Task::Unary(id, dst, work) => self.unary(id, dst, work)?,
                 Task::BooleanNode(id, work) => self.boolean_node(id, work)?,
                 Task::BooleanLeaf(id, work) => self.boolean_leaf(id, work),
@@ -436,7 +433,7 @@ impl<'a> Compiler<'a> {
                 Task::BooleanFinish(id, dst) => self.boolean_finish(id, dst)?,
                 Task::LogicalLeft(id, dst) => self.logical_left(id, dst)?,
                 Task::LogicalEnd(right, line, done) => {
-                    self.discharge_line(right, line, LineUse::Copy);
+                    self.discharge_line(right, line, LineUse::Copy)?;
                     self.patch(done);
                 }
                 Task::BinaryLeft(id, dst, work) => {
@@ -452,18 +449,19 @@ impl<'a> Compiler<'a> {
                         } else {
                             LineUse::Operand
                         },
-                    );
+                    )?;
                     if op == Kind::Concat
                         && let Some(line) = self
                             .function
                             .code
                             .last()
-                            .map(|i| i.hook)
+                            .map(|i| self.function.line_pairs.hook(i.metadata))
                             .filter(|&l| l != 0)
                     {
                         // A copied concat operand is discharged at the operator;
                         // callbacks and hook inspection must see that location.
-                        self.function.code.last_mut().expect("concat operand").line = line;
+                        self.function
+                            .set_code_line(self.function.code.len() - 1, line)?;
                     }
                     let right_reg =
                         self.right_register(right, left_reg, work, op == Kind::Concat)?;
@@ -516,7 +514,7 @@ impl<'a> Compiler<'a> {
                     self.emit(Op::Return, 0, 0, 0)?;
                     let child = self.finish()?;
                     if original_line != 0 {
-                        self.prototypes[child as usize].relocate(line);
+                        self.prototypes[child as usize].relocate(line)?;
                     }
                     self.line = line;
                     if let Some(source) = template {

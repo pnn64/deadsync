@@ -10,11 +10,34 @@ fn depth(frames: &[Frame]) -> usize {
 }
 
 impl Vm {
+    #[inline]
     pub(super) fn reserve_frames(&mut self, additional: usize) -> Result<(), Error> {
+        if additional <= self.frames.capacity() - self.frames.len() {
+            return Ok(());
+        }
+        self.grow_frames(additional)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_frames(&mut self, additional: usize) -> Result<(), Error> {
         let before = self.frames.capacity();
-        self.frames
-            .try_reserve(additional)
-            .map_err(|_| self.memory_failure())?;
+        let result =
+            if (128..1024).contains(&before) && self.frames.memory().uses_global_allocator() {
+                // A frame is substantially larger than a scalar register. For
+                // medium stacks, leave an intermediate three-quarter growth class
+                // before doubling without changing the logical call limit.
+                let next = if before.is_power_of_two() {
+                    before + 3 * before / 4
+                } else {
+                    before.next_power_of_two()
+                };
+                self.frames
+                    .try_reserve_exact(additional.max(next.saturating_sub(self.frames.len())))
+            } else {
+                self.frames.try_reserve(additional)
+            };
+        result.map_err(|_| self.memory_failure())?;
         self.gc_note_control((self.frames.capacity() - before) * size_of::<Frame>());
         Ok(())
     }
@@ -108,4 +131,17 @@ impl Vm {
             *slots /= 2;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_size_classes_preserve_requested_capacity() {
+    let mut vm = Vm::new();
+    let len = vm.frames.len();
+    vm.reserve_frames(128 - len).unwrap();
+    assert_eq!(vm.frames.capacity(), 128);
+    vm.reserve_frames(129 - len).unwrap();
+    assert_eq!(vm.frames.capacity(), 224);
+    vm.reserve_frames(225 - len).unwrap();
+    assert_eq!(vm.frames.capacity(), 256);
 }

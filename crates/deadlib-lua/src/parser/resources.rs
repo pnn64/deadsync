@@ -11,7 +11,10 @@ use super::{
 use crate::lexer::{Kind, Lexeme};
 use crate::{
     Error, ErrorKind,
-    memory::fallible::{self, VecExt},
+    memory::{
+        AstBuffer,
+        fallible::{self, VecExt},
+    },
 };
 
 type Check<T = ()> = Result<T, Error>;
@@ -41,7 +44,7 @@ enum Form {
     Jump,
 }
 #[derive(Clone, Copy, Debug)]
-struct Value {
+pub(super) struct Value {
     // Number descriptors use both words for the exact f64 bits. Other
     // descriptors use them for a register or constant slot and an index key.
     payload: [u32; 2],
@@ -94,7 +97,7 @@ impl Value {
     }
 }
 #[derive(Clone, Copy, Debug)]
-struct Key {
+pub(super) struct Key {
     // High bits identify the payload, leaving 61 bits of the original hash.
     hash_and_kind: u64,
     data: u64,
@@ -102,8 +105,8 @@ struct Key {
 const _: () = assert!(size_of::<Key>() == 16);
 #[derive(Debug, Default)]
 struct Pool {
-    entries: Vec<Key>,
-    buckets: Vec<u32>,
+    entries: AstBuffer<Key>,
+    buckets: AstBuffer<u32>,
     first_number_reused: bool,
     omitted_numbers: bool,
 }
@@ -264,7 +267,7 @@ impl Pool {
         if (self.entries.len() + 1) * 2 >= self.buckets.len() {
             let size = (self.buckets.len() * 2).max(16);
             self.buckets.clear();
-            self.buckets.try_resize(size, 0)?;
+            self.buckets.try_resize_copy(size, 0)?;
             index_mask = Self::bucket_index_mask(size);
             for (index, entry) in self.entries.iter().enumerate() {
                 let mut slot = entry.hash() as usize & (size - 1);
@@ -282,8 +285,20 @@ impl Pool {
         self.buckets[slot] = (index + 1) | (key.hash() as u32 & !index_mask);
         Ok(index)
     }
+    fn detach_workspace(&mut self) {
+        if (self.entries.capacity() != 0 && self.entries.allocated_capacity() == 0)
+            || (self.buckets.capacity() != 0 && self.buckets.allocated_capacity() == 0)
+        {
+            // The root's descriptor table cannot keep indexes into a cleared
+            // stack slice. Retain any owned spill capacity for later parsing.
+            self.clear();
+        }
+        self.entries.detach();
+        self.buckets.detach();
+    }
     fn heap_bytes(&self) -> usize {
-        self.entries.capacity() * size_of::<Key>() + self.buckets.capacity() * size_of::<u32>()
+        self.entries.allocated_capacity() * size_of::<Key>()
+            + self.buckets.allocated_capacity() * size_of::<u32>()
     }
 }
 #[derive(Debug, Default)]
@@ -307,7 +322,7 @@ struct Table {
 /// operands and the AST retain their original IDs after these slots are reused.
 #[derive(Debug, Default)]
 struct Values {
-    entries: Vec<Value>,
+    entries: AstBuffer<Value>,
     tail: ValueRange,
     earlier: Vec<ValueRange>,
 }
@@ -473,8 +488,65 @@ impl Resources {
     }
     /// Reserve per-expression accounting for an estimated expression count.
     pub(super) fn reserve_values(&mut self, expressions: usize) -> Result<(), Error> {
-        fallible::reserve(&mut self.values.entries, expressions)
+        self.values.entries.try_reserve(expressions)
     }
+    pub(super) fn value_capacity(&self) -> usize {
+        self.values.entries.capacity()
+    }
+    /// SAFETY: the caller keeps the exclusive storage live until detach.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn attach_values(&mut self, storage: &mut [std::mem::MaybeUninit<Value>]) {
+        if self.values.entries.capacity() == 0 {
+            // SAFETY: the scoped parser owns this storage exclusively.
+            unsafe {
+                self.values.entries.attach(
+                    std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                    storage.len(),
+                );
+            }
+        }
+    }
+    pub(super) fn detach_values(&mut self) {
+        self.values.entries.detach();
+    }
+    pub(super) fn pool_workspace_ready(&self) -> bool {
+        self.function.pool.entries.capacity() != 0 && self.function.pool.buckets.capacity() != 0
+    }
+    /// SAFETY: both caller-owned spans remain exclusive until detach_pools.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn attach_root_pool(
+        &mut self,
+        entries: &mut [std::mem::MaybeUninit<Key>],
+        buckets: &mut [std::mem::MaybeUninit<u32>],
+    ) {
+        assert!(self.parents.is_empty());
+        let pool = &mut self.function.pool;
+        // SAFETY: the caller keeps both disjoint spans alive throughout parsing.
+        unsafe {
+            if pool.entries.capacity() == 0 {
+                pool.entries.attach(
+                    std::ptr::NonNull::new(entries.as_mut_ptr().cast()).unwrap(),
+                    entries.len(),
+                );
+            }
+            if pool.buckets.capacity() == 0 {
+                pool.buckets.attach(
+                    std::ptr::NonNull::new(buckets.as_mut_ptr().cast()).unwrap(),
+                    buckets.len(),
+                );
+            }
+        }
+    }
+    pub(super) fn detach_pools(&mut self) {
+        self.function.pool.detach_workspace();
+        for function in &mut self.parents {
+            function.pool.detach_workspace();
+        }
+        for pool in &mut self.child_pools {
+            pool.detach_workspace();
+        }
+    }
+
     pub(super) fn discard_values(&mut self, next: ExprId) {
         self.values.entries.clear();
         self.values.earlier.clear();
@@ -529,7 +601,7 @@ impl Resources {
     }
     pub(super) fn heap_bytes(&self) -> usize {
         self.parents.capacity() * size_of::<Function>()
-            + self.values.entries.capacity() * size_of::<Value>()
+            + self.values.entries.allocated_capacity() * size_of::<Value>()
             + self.values.earlier.capacity() * size_of::<ValueRange>()
             + self.tables.capacity() * size_of::<Table>()
             + self.constants.capacity() * size_of::<(ExprId, ConstantOperand)>()
@@ -1246,15 +1318,12 @@ impl Resources {
     // A reused child body has already passed its register and constant checks.
     // The parent only needs the index of the resulting closure expression.
     pub(super) fn skip_child_values(&mut self, count: usize) -> Check {
-        let len = self
-            .values
-            .entries
-            .len()
-            .checked_add(count)
-            .ok_or_else(Error::memory)?;
-        self.values
-            .entries
-            .try_resize(len, Value::new(Form::Void, 0))
+        let entries = &mut self.values.entries;
+        entries.try_reserve(count)?;
+        for _ in 0..count {
+            entries.push(Value::new(Form::Void, 0));
+        }
+        Ok(())
     }
 
     pub(super) fn push_string<const RK_ONLY: bool>(
@@ -1352,19 +1421,19 @@ mod tests {
     #[test]
     fn value_ranges_preserve_outer_descriptors_across_nested_reuse() {
         let mut values = Values::default();
-        values.entries.push(Value::number(1.0));
+        values.entries.try_push(Value::number(1.0)).unwrap();
         let outer = values.mark();
         values.rewind(outer, 130).unwrap();
-        values.entries.push(Value::number(2.0));
+        values.entries.try_push(Value::number(2.0)).unwrap();
         let inner = values.mark();
         values.rewind(inner, 260).unwrap();
-        values.entries.push(Value::number(3.0));
+        values.entries.try_push(Value::number(3.0)).unwrap();
         assert_eq!(values[0].number_value(), 1.0);
         assert_eq!(values[130].number_value(), 2.0);
         assert_eq!(values[260].number_value(), 3.0);
 
         values.rewind(outer, 261).unwrap();
-        values.entries.push(Value::number(4.0));
+        values.entries.try_push(Value::number(4.0)).unwrap();
         assert_eq!(values[0].number_value(), 1.0);
         assert_eq!(values[261].number_value(), 4.0);
         assert_eq!(values.entries.len(), 2);
@@ -1410,7 +1479,7 @@ mod tests {
                 resources.enter(1).unwrap();
             }
             let pool = &mut resources.function.pool;
-            fallible::reserve(&mut pool.entries, capacity).unwrap();
+            pool.entries.try_reserve(capacity).unwrap();
             pool.entries.push(Key::number(depth as f64));
         }
 
@@ -1425,4 +1494,72 @@ mod tests {
             assert!(pool.entries.capacity() >= capacity);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[allow(unsafe_code)]
+fn scoped_value_descriptors_detach_or_spill_owned() {
+    use std::mem::MaybeUninit;
+    let mut storage = [const { MaybeUninit::<Value>::uninit() }; 4];
+    let mut resources = Resources::default();
+    // SAFETY: resources is detached or dropped before storage expires.
+    unsafe {
+        resources.attach_values(&mut storage);
+    }
+    resources
+        .values
+        .entries
+        .try_push(Value::number(1.0))
+        .unwrap();
+    assert_eq!(resources.values.entries.allocated_capacity(), 0);
+    resources.detach_values();
+    assert_eq!(resources.value_capacity(), 0);
+    unsafe {
+        resources.attach_values(&mut storage);
+    }
+    for n in 0..5 {
+        resources
+            .values
+            .entries
+            .try_push(Value::number(n as f64))
+            .unwrap();
+    }
+    let capacity = resources.values.entries.allocated_capacity();
+    assert!(capacity >= 5);
+    resources.detach_values();
+    assert_eq!(resources.value_capacity(), capacity);
+    assert_eq!(resources.values.entries[4].number_value(), 4.0);
+}
+
+#[cfg(test)]
+#[test]
+#[allow(unsafe_code)]
+fn scoped_root_pool_detaches_even_while_nested() {
+    use std::mem::MaybeUninit;
+    let mut entries = [const { MaybeUninit::<Key>::uninit() }; 16];
+    let mut buckets = [const { MaybeUninit::<u32>::uninit() }; 32];
+    let mut resources = Resources::default();
+    unsafe {
+        resources.attach_root_pool(&mut entries, &mut buckets);
+    }
+    resources
+        .function
+        .pool
+        .entries
+        .try_push(Key::number(1.0))
+        .unwrap();
+    resources
+        .function
+        .pool
+        .buckets
+        .try_resize_copy(16, 0)
+        .unwrap();
+    assert_eq!(resources.function.pool.heap_bytes(), 0);
+    resources.enter(0).unwrap();
+    resources.detach_pools();
+    assert_eq!(resources.parents[0].pool.entries.capacity(), 0);
+    assert_eq!(resources.parents[0].pool.buckets.capacity(), 0);
+    resources.leave();
+    assert!(resources.function.pool.entries.is_empty());
 }

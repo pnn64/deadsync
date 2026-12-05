@@ -2,7 +2,11 @@
 use super::*;
 use crate::bytecode::SharedLeaf;
 
-#[derive(Clone, Copy)]
+// A bounded direct-mapped hot leaf cache. Most closed chunks need only a
+// handful of distinct leaves; a collision is always an ordinary compile.
+const SLOTS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
 pub(super) struct Source {
     fingerprint: u64,
     offsets: [u32; 2],
@@ -21,7 +25,7 @@ impl Source {
     }
 
     fn slot(self) -> usize {
-        self.fingerprint as usize % 32
+        self.fingerprint as usize % SLOTS
     }
 }
 
@@ -32,27 +36,39 @@ struct CachedLeaf {
 
 #[derive(Default)]
 struct Slot {
-    current: Option<(Source, u32)>,
-    seen: Option<(u64, u64)>,
-    cached: Option<CachedLeaf>,
+    // A real Source always has distinct offsets. The empty span denotes
+    // no current observation without adding an Option discriminant.
+    current: Source,
+    origin: u32,
+    seen: u64,
+    seen_valid: bool,
+    // Retained bodies are much less common than one-compile observations.
+    // Allocate their larger owner only on the second sighting.
+    cached: Option<Box<CachedLeaf>>,
 }
 
 #[derive(Default)]
-pub(super) struct Templates(Vec<Slot>);
+pub(super) struct Templates {
+    slots: Vec<Slot>,
+    // Every retained observation belongs to the same compilation locale.
+    locale: Option<u64>,
+}
 
 impl Templates {
     pub(super) fn begin(&mut self, locale: Option<u64>) {
-        if let Some(locale) = locale {
-            for slot in &mut self.0 {
-                slot.current = None;
-                if slot.seen.is_some_and(|(revision, _)| revision != locale) {
-                    slot.seen = None;
+        if locale.is_some() {
+            let changed = self.locale != locale;
+            for slot in &mut self.slots {
+                slot.current.offsets = [0; 2];
+                if changed {
+                    slot.seen_valid = false;
                     slot.cached = None;
                 }
             }
         } else {
-            self.0.clear();
+            self.slots.clear();
         }
+        self.locale = locale;
     }
 
     pub(super) fn remember(
@@ -68,27 +84,29 @@ impl Templates {
             && prototype.code().iter().all(|i| i.op != Op::Closure)
             && prototype.template_lines_valid()
         {
-            if self.0.is_empty() {
-                fallible::reserve(&mut self.0, 32)?;
-                self.0.resize_with(32, Slot::default);
+            if self.slots.is_empty() {
+                fallible::reserve(&mut self.slots, SLOTS)?;
+                self.slots.resize_with(SLOTS, Slot::default);
             }
-            let slot = &mut self.0[source.slot()];
-            if let Some(locale) = locale {
-                let key = (locale, source.fingerprint);
+            debug_assert_eq!(locale, self.locale);
+            let slot = &mut self.slots[source.slot()];
+            if locale.is_some() {
                 // Allocate retained code after a second sighting. Cache hits
                 // still compare every byte of the source fragment.
-                if slot.seen == Some(key) {
+                if slot.seen_valid && slot.seen == source.fingerprint {
                     let bytes = source.bytes(input).try_boxed()?;
-                    slot.cached = Some(CachedLeaf {
+                    slot.cached = Some(fallible::boxed(CachedLeaf {
                         source: bytes,
                         shared: prototype.retain_leaf(id)?,
-                    });
+                    })?);
                 } else {
-                    slot.seen = Some(key);
+                    slot.seen = source.fingerprint;
+                    slot.seen_valid = true;
                     slot.cached = None;
                 }
             }
-            slot.current = Some((source, id));
+            slot.current = source;
+            slot.origin = id;
         }
         Ok(())
     }
@@ -100,27 +118,31 @@ impl Compiler<'_> {
         source: Source,
         line: u32,
     ) -> Result<Option<u32>, Error> {
-        let Some(slot) = self.templates.0.get_mut(source.slot()) else {
+        let Some(slot) = self.templates.slots.get_mut(source.slot()) else {
             return Ok(None);
         };
         let id = self.prototypes.len() as u32;
-        if let Some((cached, origin)) = slot.current
+        let cached = slot.current;
+        if cached.offsets[0] != cached.offsets[1]
             && cached.fingerprint == source.fingerprint
             && (cached.offsets == source.offsets
                 || cached.bytes(self.source) == source.bytes(self.source))
         {
+            let origin = slot.origin;
             let prototype = self.prototypes[origin as usize].reuse_leaf(origin, line)?;
-            self.prototypes.try_push(prototype)?;
+            Self::push_prototype(&mut self.prototypes, prototype)?;
             return Ok(Some(id));
         }
-        if let Some(locale) = self.template_locale
+        if self.template_locale.is_some()
             && let Some(cached) = &slot.cached
-            && slot.seen == Some((locale, source.fingerprint))
+            && slot.seen_valid
+            && slot.seen == source.fingerprint
             && *cached.source == *source.bytes(self.source)
         {
             let prototype = cached.shared.for_owner(id, line);
-            self.prototypes.try_push(prototype)?;
-            slot.current = Some((source, id));
+            Self::push_prototype(&mut self.prototypes, prototype)?;
+            slot.current = source;
+            slot.origin = id;
             return Ok(Some(id));
         }
         Ok(None)
@@ -221,3 +243,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Slot>() <= 40);

@@ -565,12 +565,15 @@ fn call_info(
         .take_while(|slot| local_at(p, slot, pc).is_some())
         .count();
     temporaries.try_extend((named as u8..register).filter(|&r| r < p.stack))?;
-    calls.try_push(DebugCall {
-        pc: call as u32,
-        name: DebugName::store(names, name)?,
-        kind,
-        temporaries: start..temporaries.len() as u32,
-    })?;
+    calls.try_push(
+        DebugCall::new(
+            call as u32,
+            DebugName::store(names, name)?,
+            kind,
+            start..temporaries.len() as u32,
+        )
+        .ok_or_else(Error::memory)?,
+    )?;
     Ok(())
 }
 
