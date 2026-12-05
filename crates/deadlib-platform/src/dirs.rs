@@ -1,56 +1,12 @@
 //! Native per-application roots and host-friendly path display.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(all(windows, test))]
+use std::path::PathBuf;
 
-/// Filesystem namespace supplied by the application, interpreted using host conventions.
-#[derive(Clone, Copy)]
-pub struct AppIdentity<'a> {
-    pub qualifier: &'a str,
-    pub organization: &'a str,
-    pub application: &'a str,
-}
+pub use deadlib_os::dirs::{AppIdentity, NativeDirs, native_dirs};
 
-/// Standard OS locations, without portable-mode or application layout policy.
-#[derive(Clone, Debug)]
-pub struct NativeDirs {
-    pub data_dir: PathBuf,
-    pub cache_dir: PathBuf,
-    pub config_dir: PathBuf,
-}
-
-/// Discover native roots for the supplied application identity.
-#[cfg(not(windows))]
-pub fn native_dirs(identity: AppIdentity<'_>) -> Option<NativeDirs> {
-    let dirs = directories::ProjectDirs::from(
-        identity.qualifier,
-        identity.organization,
-        identity.application,
-    )?;
-    Some(NativeDirs {
-        data_dir: dirs.data_dir().to_path_buf(),
-        cache_dir: dirs.cache_dir().to_path_buf(),
-        config_dir: dirs.config_dir().to_path_buf(),
-    })
-}
-
-/// Discover native roots for the supplied application identity.
-#[cfg(windows)]
-pub fn native_dirs(identity: AppIdentity<'_>) -> Option<NativeDirs> {
-    use crate::windows_shell_path::ComTaskAllocator;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
-
-    let allocator = ComTaskAllocator::new().ok()?;
-    let project_path = PathBuf::from_iter([identity.organization, identity.application]);
-    let local = known_folder(&FOLDERID_LocalAppData, &allocator)?.join(&project_path);
-    let roaming = known_folder(&FOLDERID_RoamingAppData, &allocator)?.join(&project_path);
-    Some(NativeDirs {
-        data_dir: roaming.join("data"),
-        cache_dir: local.join("cache"),
-        config_dir: roaming.join("config"),
-    })
-}
-
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn known_folder(
     id: &windows_sys::core::GUID,
     allocator: &crate::windows_shell_path::ComTaskAllocator,

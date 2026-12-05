@@ -5116,6 +5116,22 @@ fn vulkan_window_surfaces_are_owned_by_the_native_backend() {
 }
 
 #[test]
+fn native_directories_are_owned_by_dependency_free_deadlib_os() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let os = root.join("crates/deadlib-os");
+    let manifest = read_source(os.join("Cargo.toml")).unwrap();
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let platform = read_source(root.join("crates/deadlib-platform/src/dirs.rs")).unwrap();
+    assert!(!lock.contains("name = \"directories\""));
+    assert!(!lock.contains("name = \"dirs-sys\""));
+    assert!(!manifest.contains(".dependencies]"));
+    let deps = manifest.split_once("[dependencies]").unwrap().1.split('[').next().unwrap();
+    assert!(deps.trim().is_empty());
+    assert!(platform.contains("pub use deadlib_os::dirs"));
+    assert!(os.join("src/dirs.rs").is_file());
+}
+
+#[test]
 fn lighting_consumes_prepared_inputs_without_gameplay_or_chart_catalog_dependencies() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, forbidden_crate, forbidden_import) in [

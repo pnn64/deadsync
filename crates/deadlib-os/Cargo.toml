@@ -3,7 +3,7 @@ name = "deadlib-os"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0"
-description = "Dependency-free operating system primitives: the host clock and run-time libraries"
+description = "Dependency-free operating system primitives: native directories, host clock and run-time libraries"
 
 [dependencies]
 
