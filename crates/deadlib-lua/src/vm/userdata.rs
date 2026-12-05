@@ -147,7 +147,7 @@ impl Vm {
         self.reserve_registers(base + 3)?;
         self.reserve_frames(1)?;
         self.resize_registers(base + 3);
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_GC),
             pc: 0,
             base,
@@ -168,7 +168,7 @@ impl Vm {
     pub(super) fn discard_finalizers(&mut self, first: usize) {
         let count = self.frames[first..]
             .iter()
-            .filter(|f| matches!(f.function, FrameKind::Native(CONT_GC)))
+            .filter(|f| matches!(f.function(), FrameKind::Native(CONT_GC)))
             .count();
         self.gc.running -= count;
         self.hooks.finalizers -= count as u16;
@@ -263,7 +263,7 @@ impl Vm {
             && self
                 .frames
                 .get(index.wrapping_sub(1))
-                .is_some_and(|caller| matches!(caller.function, FrameKind::Lua(_)))
+                .is_some_and(|caller| matches!(caller.function(), FrameKind::Lua(_)))
         {
             self.registers[pushed] = self.registers[frame.base];
         }

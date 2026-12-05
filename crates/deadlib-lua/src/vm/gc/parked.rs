@@ -18,12 +18,12 @@ impl Stack {
         let [caller, suspension] = &*thread.frames else {
             return None;
         };
-        let FrameKind::Lua(function) = caller.function else {
+        let FrameKind::Lua(function) = caller.function() else {
             return None;
         };
         let len = thread.registers.len();
         let cutoff = thread.api_stack.end;
-        if !matches!(suspension.function, FrameKind::Native(threads::CO_YIELD))
+        if !matches!(suspension.function(), FrameKind::Native(threads::CO_YIELD))
             || suspension.pc() != 1
             || len > 64
             || cutoff > len

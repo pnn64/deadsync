@@ -86,7 +86,7 @@ impl Vm {
         }
         // The loop performs no allocations and only overwrites one existing
         // scalar. Even in an active GC phase, each omitted poll is idle.
-        let FrameKind::Lua(function) = self.frames.last()?.function else {
+        let FrameKind::Lua(function) = self.frames.last()?.function() else {
             return None;
         };
         let closure = &self.functions[slot_index(function.0)];

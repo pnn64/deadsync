@@ -116,7 +116,7 @@ impl Vm {
     }
 
     fn substring_result_cell(&self, prefix: &[Instruction], index: usize) -> Option<usize> {
-        let FrameKind::Lua(function) = self.frames.last()?.function else {
+        let FrameKind::Lua(function) = self.frames.last()?.function() else {
             return None;
         };
         let cells = &self.functions[slot_index(function.0)].upvalues;

@@ -29,7 +29,7 @@ impl Vm {
         self.tracebacks.retain(|j| {
             self.frames
                 .get(j.owner)
-                .is_some_and(|f| matches!(f.function, FrameKind::Native(debug::TRACEBACK)))
+                .is_some_and(|f| matches!(f.function(), FrameKind::Native(debug::TRACEBACK)))
         });
     }
     fn trace_row(
@@ -42,7 +42,7 @@ impl Vm {
         if let StackEntry::Frame(index) = entry {
             let frame = self.debug_frames(thread)[index];
             let mut source = [0; 60];
-            let (source_len, defined, line) = if let FrameKind::Lua(id) = frame.function {
+            let (source_len, defined, line) = if let FrameKind::Lua(id) = frame.function() {
                 let closure = &self.functions[slot_index(id.0)];
                 let program = &self.programs[closure.program].data;
                 let proto = &program.prototypes[closure.prototype];
@@ -239,7 +239,7 @@ impl Vm {
                 .debug_stack(thread, next.wrapping_add(LAST_LEVELS))
                 .is_some()
             {
-                let height: u64 = self.debug_frames(thread).iter().filter(|f| !matches!(f.function, FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))).map(|f| 1 + u64::from(f.tail_calls)).sum();
+                let height: u64 = self.debug_frames(thread).iter().filter(|f| !matches!(f.function(), FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))).map(|f| 1 + u64::from(f.tail_calls)).sum();
                 self.tracebacks[index].level = height
                     .saturating_sub(LAST_LEVELS as u64)
                     .min(i32::MAX as u64) as i32;

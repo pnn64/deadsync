@@ -68,11 +68,11 @@ fn frame_name<'a>(
     programs: &'a Arena<LoadedProgram>,
     index: usize,
 ) -> Option<(&'a [u8], &'static [u8])> {
-    if matches!(frames[index].function, FrameKind::Lua(_)) && frames[index].tail_calls != 0 {
+    if matches!(frames[index].function(), FrameKind::Lua(_)) && frames[index].tail_calls != 0 {
         return None;
     }
     let caller = frames.get(index.checked_sub(1)?)?;
-    let FrameKind::Lua(id) = caller.function else {
+    let FrameKind::Lua(id) = caller.function() else {
         return None;
     };
     let closure = &functions[slot_index(id.0)];
@@ -165,7 +165,7 @@ impl Vm {
             return Some(StackEntry::Tail);
         }
         for (i, frame) in self.debug_frames(thread).iter().enumerate().rev() {
-            if matches!(frame.function, FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
+            if matches!(frame.function(), FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
             {
                 continue;
             }
@@ -259,7 +259,7 @@ impl Vm {
                 }
                 Some(StackEntry::Tail) => (Value::Nil, None, true),
                 Some(StackEntry::Frame(i)) => {
-                    let function = match self.debug_frames(thread)[i].function {
+                    let function = match self.debug_frames(thread)[i].function() {
                         FrameKind::Lua(id) => Value::Function(id),
                         FrameKind::Native(id) => Value::Native(id),
                     };
@@ -522,13 +522,13 @@ impl Vm {
             .running
             .filter(|_| hooks.host_owner == Some(index))
             .and_then(|i| frames.get(usize::from(i)));
-        match frame.function {
+        match frame.function() {
             FrameKind::Lua(id) => {
                 let closure = &self.functions[slot_index(id.0)];
                 let proto = &self.programs[closure.program].data.prototypes[closure.prototype];
                 let pc = frame.pc.saturating_sub(1);
                 let hook = frames[index + 1..].iter().find(|f| {
-                    matches!(f.function, FrameKind::Native(CONT_HOOK)) && f.vararg_start == index
+                    matches!(f.function(), FrameKind::Native(CONT_HOOK)) && f.vararg_start == index
                 });
                 let window = native_hook
                     .map(|f| f.vararg_start + f.argc())
@@ -636,7 +636,7 @@ impl Vm {
                 }
                 if frames
                     .get(index + 1)
-                    .is_some_and(|f| matches!(f.function, FrameKind::Native(CONT_RETURN)))
+                    .is_some_and(|f| matches!(f.function(), FrameKind::Native(CONT_RETURN)))
                 {
                     if n < frame.argc() {
                         return Some((
@@ -645,7 +645,7 @@ impl Vm {
                         ));
                     }
                     let hook = frames[index + 1..].iter().find(|f| {
-                        matches!(f.function, FrameKind::Native(CONT_HOOK))
+                        matches!(f.function(), FrameKind::Native(CONT_HOOK))
                             && f.vararg_start == index
                     })?;
                     return (n == frame.argc())
@@ -670,7 +670,7 @@ impl Vm {
                     && n == frame.argc()
                 {
                     let hook = frames[index + 1..].iter().find(|f| {
-                        matches!(f.function, FrameKind::Native(CONT_HOOK))
+                        matches!(f.function(), FrameKind::Native(CONT_HOOK))
                             && f.vararg_start == index
                     })?;
                     return Some((LocalName::Temporary, LocalSlot::Register(hook.base)));
@@ -789,7 +789,7 @@ impl Vm {
                         == threads::NativeThreadStatus::Yielded
                     && usize::try_from(n)
                         == Ok(self.threads[slot_index(thread.0)].api_stack.len() + 1)
-                    && (matches!(frames[i].function, FrameKind::Native(threads::CO_YIELD))
+                    && (matches!(frames[i].function(), FrameKind::Native(threads::CO_YIELD))
                         || frames[i].pc == threads::HOST_YIELDED)
                 {
                     Some((

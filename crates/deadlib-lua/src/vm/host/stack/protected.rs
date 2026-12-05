@@ -92,7 +92,7 @@ impl NativeStack<'_, '_> {
             })
             .transpose()?;
         if matches!(
-            self.call.vm.frames[self.frame].function,
+            self.call.vm.frames[self.frame].function(),
             FrameKind::Native(CONT_NATIVE_WINDOW)
         ) {
             // A selected/root window has no C activation carrying luaD_call's

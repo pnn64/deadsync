@@ -83,7 +83,7 @@ impl Vm {
         let assert = match load.op {
             Op::Move if usize::from(load.b) < control => self.registers[base + usize::from(load.b)],
             Op::GetGlobal | Op::GetUpvalue => {
-                let FrameKind::Lua(function) = self.frames.last()?.function else {
+                let FrameKind::Lua(function) = self.frames.last()?.function() else {
                     return None;
                 };
                 let closure = &self.functions[slot_index(function.0)];

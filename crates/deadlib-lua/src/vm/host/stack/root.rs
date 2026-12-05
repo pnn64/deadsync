@@ -42,7 +42,7 @@ impl Vm {
         // Ordinary Rust execution includes its implicit root luaD_call charge.
         // Borrowing base_ci itself has no such call.
         self.set_thread_native_bias(thread, bias.wrapping_sub(1));
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_NATIVE_WINDOW),
             pc: 0,
             base: 0,

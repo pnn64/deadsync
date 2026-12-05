@@ -53,7 +53,7 @@ impl NativeStack<'_, '_> {
                 .iter()
                 .rev()
                 .find(|f| f.is_call())
-                .map_or(base, |f| match f.function {
+                .map_or(base, |f| match f.function() {
                     FrameKind::Lua(_) => f.base,
                     FrameKind::Native(_) => f.vararg_start,
                 });

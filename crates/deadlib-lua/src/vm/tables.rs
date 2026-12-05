@@ -376,7 +376,7 @@ impl Vm {
             let result = self.sort_step_once(frame, error_line)?;
             if result.is_some()
                 || self.frames.len() != owner + 1
-                || !matches!(self.frames[owner].function, FrameKind::Native(TAB_SORT))
+                || !matches!(self.frames[owner].function(), FrameKind::Native(TAB_SORT))
                 || self.transition.is_some()
                 || !self.sort_fast_context()
                 || !self.sort_gc_ready()

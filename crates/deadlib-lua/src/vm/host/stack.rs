@@ -129,7 +129,7 @@ impl NativeStack<'_, '_> {
 
     fn run_tag_action(&mut self, action: Action<'_>) -> Result<TagResult, Error> {
         let selected = matches!(
-            self.call.vm.frames[self.frame].function,
+            self.call.vm.frames[self.frame].function(),
             FrameKind::Native(CONT_NATIVE_WINDOW)
         );
         if selected {
@@ -194,7 +194,7 @@ impl NativeStack<'_, '_> {
         // A C hook executes inside the interrupted activation. HostCall.id
         // still identifies the registered Rust hook and its private binding.
         let window = matches!(
-            self.call.vm.frames[self.frame].function,
+            self.call.vm.frames[self.frame].function(),
             FrameKind::Native(CONT_NATIVE_WINDOW)
         );
         if self.call.hook.is_some() || window {
@@ -207,7 +207,7 @@ impl NativeStack<'_, '_> {
                 .iter()
                 .rev()
                 .find(|f| f.is_call())
-                .map(|frame| match frame.function {
+                .map(|frame| match frame.function() {
                     FrameKind::Lua(id) => Value::Function(id),
                     FrameKind::Native(id) => Value::Native(id),
                 })
@@ -250,7 +250,7 @@ impl NativeStack<'_, '_> {
     }
     fn restore_window_call_base(&mut self) {
         if !matches!(
-            self.call.vm.frames[self.frame].function,
+            self.call.vm.frames[self.frame].function(),
             FrameKind::Native(CONT_NATIVE_WINDOW)
         ) {
             return;
@@ -270,7 +270,7 @@ impl NativeStack<'_, '_> {
             .rev()
             .find(|f| f.is_call())
             .map_or(self.call.vm.frames[self.frame].result, |f| {
-                match f.function {
+                match f.function() {
                     FrameKind::Lua(_) => f.base,
                     FrameKind::Native(_) => f.vararg_start,
                 }
@@ -560,7 +560,7 @@ impl NativeStack<'_, '_> {
         }
         if !protected
             && matches!(
-                self.call.vm.frames[self.frame].function,
+                self.call.vm.frames[self.frame].function(),
                 FrameKind::Native(CONT_NATIVE_WINDOW)
             )
         {
@@ -600,7 +600,7 @@ impl NativeStack<'_, '_> {
         self.call.results = prefix;
         self.sync();
         let selected = matches!(
-            self.call.vm.frames[self.frame].function,
+            self.call.vm.frames[self.frame].function(),
             FrameKind::Native(CONT_NATIVE_WINDOW)
         );
         let thread = self.thread_id();

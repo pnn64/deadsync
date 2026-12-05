@@ -310,7 +310,7 @@ impl NativeStack<'_, '_> {
             match self.debug_entry(record)? {
                 StackEntry::Tail => (options, Value::Nil, None),
                 StackEntry::Frame(i) => {
-                    let f = match self.call.vm.debug_frames(record.thread)[i].function {
+                    let f = match self.call.vm.debug_frames(record.thread)[i].function() {
                         FrameKind::Lua(id) => Value::Function(id),
                         FrameKind::Native(id) => Value::Native(id),
                     };
@@ -397,7 +397,7 @@ impl NativeStack<'_, '_> {
                 let vm = &self.call.vm;
                 vm.debug_name(record.thread, i).map(|(_, kind)| {
                     let caller = vm.debug_frames(record.thread)[i - 1];
-                    let FrameKind::Lua(id) = caller.function else {
+                    let FrameKind::Lua(id) = caller.function() else {
                         unreachable!("debug name has Lua caller")
                     };
                     let c = &vm.functions[slot_index(id.0)];

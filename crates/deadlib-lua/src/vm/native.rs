@@ -33,7 +33,7 @@ impl Vm {
         tail: bool,
     ) -> Result<Option<usize>, Error> {
         debug_assert!(matches!(
-            self.frames.last().map(|f| f.function),
+            self.frames.last().map(|f| f.function()),
             Some(FrameKind::Native(_))
         ));
         if let Some(frame) = self.frames.last()
@@ -149,7 +149,7 @@ impl Vm {
                     let end = base + count.max(2) + 4;
                     self.reserve_registers(end)?;
                     self.resize_registers(end);
-                    self.push_record(Frame {
+                    self.push_record(frame! {
                         function: FrameKind::Native(id),
                         pc: 0,
                         base,
@@ -183,7 +183,7 @@ impl Vm {
                     self.registers
                         .copy_within(call + 1..call + count + 1, base + 1);
                 }
-                self.push_record(Frame {
+                self.push_record(frame! {
                     function: FrameKind::Native(id),
                     pc: 0,
                     base,
@@ -241,12 +241,12 @@ impl Vm {
         // A native API operation already crosses its host callback's C-call
         // boundary. Its result continuation must not count that boundary twice.
         let host_action = self.frames.last().is_some_and(|f| {
-            (matches!(f.function, FrameKind::Native(CONT_HOST_CALL))
+            (matches!(f.function(), FrameKind::Native(CONT_HOST_CALL))
                 && f.pc == 0
                 && f.wanted != FRAME_OPEN)
-                || (matches!(f.function, FrameKind::Native(CONT_CONCAT))
+                || (matches!(f.function(), FrameKind::Native(CONT_CONCAT))
                     && self.frames.iter().rev().nth(1).is_some_and(|parent| {
-                        matches!(parent.function, FrameKind::Native(CONT_HOST_CONCAT))
+                        matches!(parent.function(), FrameKind::Native(CONT_HOST_CONCAT))
                     }))
         });
         let base = self.registers.len();
@@ -254,7 +254,7 @@ impl Vm {
         self.reserve_frames(1)?;
         self.registers.push(function);
         self.registers.extend_from_slice(args);
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(if host_action {
                 CONT_HOST_META
             } else {
@@ -282,7 +282,7 @@ impl Vm {
     }
     pub(super) fn protected_failure(&mut self, index: usize, value: Value) {
         let frame = self.frames[index];
-        let kind = self.body_kind(index, frame.function);
+        let kind = self.body_kind(index, frame.function());
         self.set_thread_native_bias(self.thread, frame.c_level_bias);
         self.close_upvalues(frame.base);
         self.discard_finalizers(index + 1);
@@ -295,7 +295,7 @@ impl Vm {
         } else {
             frame.base
         };
-        if matches!(frame.function, FrameKind::Native(CONT_HOST_LOAD)) {
+        if matches!(frame.function(), FrameKind::Native(CONT_HOST_LOAD)) {
             self.resize_registers(frame.base);
         } else {
             self.truncate_registers(base);
@@ -310,7 +310,7 @@ impl Vm {
         if matches!(kind, FrameKind::Native(LOAD_READER)) {
             self.frames[index].vararg_count = 5;
         }
-        if matches!(frame.function, FrameKind::Native(CONT_HOST_PCALL)) {
+        if matches!(frame.function(), FrameKind::Native(CONT_HOST_PCALL)) {
             self.frames[index].vararg_count = 0;
         }
         self.trim_loads();
@@ -330,18 +330,18 @@ impl Vm {
         // function. Handler-free protection stops inheritance.
         (0..loader).rfind(|&i| {
             self.protection_active(i)
-                && (!loads::protected(self.body_kind(i, self.frames[i].function))
+                && (!loads::protected(self.body_kind(i, self.frames[i].function()))
                     || self.frames[i].pc == 3)
         })
     }
     fn has_error_handler(frame: Frame) -> bool {
-        matches!(frame.function, FrameKind::Native(XPCALL))
-            || (matches!(frame.function, FrameKind::Native(CONT_HOST_PCALL)) && frame.argc() != 0)
-            || (matches!(frame.function, FrameKind::Native(CONT_STANDALONE)) && frame.pc != 7)
+        matches!(frame.function(), FrameKind::Native(XPCALL))
+            || (matches!(frame.function(), FrameKind::Native(CONT_HOST_PCALL)) && frame.argc() != 0)
+            || (matches!(frame.function(), FrameKind::Native(CONT_STANDALONE)) && frame.pc != 7)
     }
     fn protected_error_handler(&self, index: usize) -> bool {
-        Self::has_error_handler(Frame {
-            function: self.body_kind(index, self.frames[index].function),
+        Self::has_error_handler(frame! {
+            function: self.body_kind(index, self.frames[index].function()),
             ..self.frames[index]
         })
     }
@@ -360,16 +360,17 @@ impl Vm {
         // with a protection scope that has finished executing.
         if frames
             .get(index + 1)
-            .is_some_and(|next| matches!(next.function, FrameKind::Native(CONT_RETURN)))
+            .is_some_and(|next| matches!(next.function(), FrameKind::Native(CONT_RETURN)))
         {
             return false;
         }
         let mut frame = frames[index];
-        frame.function = self
-            .body_code(thread, index)
-            .map_or(frame.function, FrameKind::Native);
+        frame.set_function(
+            self.body_code(thread, index)
+                .map_or(frame.function(), FrameKind::Native),
+        );
         (matches!(
-            frame.function,
+            frame.function(),
             FrameKind::Native(
                 PCALL
                     | XPCALL
@@ -379,7 +380,7 @@ impl Vm {
                     | debug::CONSOLE
             )
         ) && matches!(frame.pc, 1 | 3 | 7))
-            || (loads::protected(frame.function) && matches!(frame.pc, 1 | 3))
+            || (loads::protected(frame.function()) && matches!(frame.pc, 1 | 3))
     }
     pub(super) fn catch_error_from(
         &mut self,
@@ -400,7 +401,7 @@ impl Vm {
                 return Ok(false);
             };
             let mut frame = self.frames[index];
-            frame.function = self.body_kind(index, frame.function);
+            frame.set_function(self.body_kind(index, frame.function()));
             let value = match self.error_value(error, 1) {
                 Ok(value) => value,
                 Err(error) => {
@@ -417,7 +418,7 @@ impl Vm {
                 }
                 self.protected_failure(index, value);
                 if matches!(
-                    frame.function,
+                    frame.function(),
                     FrameKind::Native(CONT_HOST_PCALL | CONT_HOST_LOAD)
                 ) {
                     self.frames[index].pc = if error.kind() == ErrorKind::Memory {
@@ -431,7 +432,7 @@ impl Vm {
             // lua_load protects the parser while retaining the current error
             // function. An enclosing xpcall transforms reader runtime errors even
             // though the loader subsequently returns nil plus that transformed value.
-            let inherited = if loads::protected(frame.function) {
+            let inherited = if loads::protected(frame.function()) {
                 self.inherited_load_protection(index)
             } else {
                 None
@@ -446,7 +447,7 @@ impl Vm {
                 let handler_frame = self.frames[handler_index];
                 let handler = self
                     .registers
-                    .get(match handler_frame.function {
+                    .get(match handler_frame.function() {
                         FrameKind::Native(CONT_STANDALONE) => handler_frame.base,
                         FrameKind::Native(CONT_HOST_PCALL) => handler_frame.vararg_start,
                         _ => handler_frame.vararg_start + 1,
@@ -458,7 +459,7 @@ impl Vm {
                     // Preserve faulting frames until the error handler has returned.
                     let base = self.registers.len();
                     self.registers.extend_from_slice(&[handler, value]);
-                    self.push_record(Frame {
+                    self.push_record(frame! {
                         function: FrameKind::Native(CONT_HANDLER),
                         pc: 1,
                         base,
@@ -495,7 +496,7 @@ impl Vm {
             self.protected_failure(index, value);
             if handler_failed
                 && matches!(
-                    frame.function,
+                    frame.function(),
                     FrameKind::Native(CONT_HOST_PCALL | CONT_HOST_LOAD)
                 )
             {
@@ -750,7 +751,7 @@ impl Vm {
             if self.active_native == Some(index) || self.builtin_visible_owner() == Some(index) {
                 continue;
             }
-            if matches!(frame.function,FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
+            if matches!(frame.function(),FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
             {
                 continue;
             }
@@ -776,7 +777,7 @@ impl Vm {
             return Ok(FrameKind::Lua(id));
         }
         self.stack_frame(level)
-            .map(|index| index.map_or(FrameKind::Native(GET_ENV), |i| self.frames[i].function))
+            .map(|index| index.map_or(FrameKind::Native(GET_ENV), |i| self.frames[i].function()))
     }
     pub(super) fn try_located_error(&mut self, value: Value, level: isize) -> Result<Value, Error> {
         use crate::memory::fallible::{self, VecExt};
@@ -787,7 +788,7 @@ impl Vm {
             return Ok(value);
         };
         let frame = self.frames[index];
-        let FrameKind::Lua(function) = frame.function else {
+        let FrameKind::Lua(function) = frame.function() else {
             return Ok(value);
         };
         let closure = &self.functions[slot_index(function.0)];
@@ -826,7 +827,7 @@ impl Vm {
             return Vec::new();
         };
         let frame = self.frames[index];
-        let FrameKind::Lua(function) = frame.function else {
+        let FrameKind::Lua(function) = frame.function() else {
             return Vec::new();
         };
         let closure = &self.functions[slot_index(function.0)];

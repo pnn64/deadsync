@@ -154,7 +154,7 @@ impl NativeStack<'_, '_> {
             native_bias: self.call.vm.threads[slot_index(self.call.vm.thread.0)].native_bias,
         };
         let depth = if matches!(
-            self.call.vm.frames[self.frame].function,
+            self.call.vm.frames[self.frame].function(),
             FrameKind::Native(CONT_NATIVE_WINDOW)
         ) {
             // There is no current host callback to subtract in an idle or
@@ -164,7 +164,7 @@ impl NativeStack<'_, '_> {
             self.call.vm.native_depth(scope.depth)
         };
         self.call.vm.reserve_frames(1)?;
-        self.call.vm.push_record(Frame {
+        self.call.vm.push_record(frame! {
             function: FrameKind::Native(CONT_HOST_LOAD),
             pc: 1,
             base: scope.base,
@@ -282,7 +282,7 @@ impl NativeStack<'_, '_> {
     }
     fn restore_load_base(&mut self, scope: Scope) {
         if matches!(
-            self.call.vm.frames[self.frame].function,
+            self.call.vm.frames[self.frame].function(),
             FrameKind::Native(CONT_NATIVE_WINDOW)
         ) {
             self.base = scope.call_base;

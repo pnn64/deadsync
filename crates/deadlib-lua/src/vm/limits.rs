@@ -88,7 +88,7 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| f.is_call())
-            .is_some_and(|f| matches!(f.function, FrameKind::Native(_)))
+            .is_some_and(|f| matches!(f.function(), FrameKind::Native(_)))
         {
             let value = self.intern(message.as_bytes());
             error.with_value(value)

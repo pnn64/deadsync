@@ -81,7 +81,7 @@ struct Consumer {
 
 impl Consumer {
     fn decode(vm: &Vm, frame: Frame, pc: usize) -> Option<Self> {
-        let FrameKind::Lua(function) = frame.function else {
+        let FrameKind::Lua(function) = frame.function() else {
             return None;
         };
         let closure = &vm.functions[slot_index(function.0)];
@@ -186,7 +186,7 @@ struct Producer {
 impl Producer {
     fn decode(vm: &Vm, state: &Thread) -> Option<Self> {
         let (frame, suspended) = state.ordinary_yield()?;
-        let FrameKind::Lua(function) = frame.function else {
+        let FrameKind::Lua(function) = frame.function() else {
             return None;
         };
         let closure = &vm.functions[slot_index(function.0)];

@@ -87,7 +87,7 @@ impl<'a> Plan<'a> {
         bounds: (i64, i64),
         ascending: bool,
     ) -> Option<Self> {
-        let FrameKind::Lua(caller) = vm.frames.last()?.function else {
+        let FrameKind::Lua(caller) = vm.frames.last()?.function() else {
             return None;
         };
         let closure = &vm.functions[slot_index(caller.0)];

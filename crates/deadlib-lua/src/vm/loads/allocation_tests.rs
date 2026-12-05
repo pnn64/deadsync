@@ -8,7 +8,7 @@ fn loader_cleanup_preserves_active_jobs_and_borrowed_files_without_allocating() 
     for code in [LOAD_READER, LOAD_FILE, DO_FILE, CONT_FILE, CONT_HOST_LOAD] {
         for pc in 0..5 {
             let owner = vm.frames.len();
-            vm.frames.push(Frame {
+            vm.frames.push(frame! {
                 function: FrameKind::Native(code),
                 pc,
                 base: 0,

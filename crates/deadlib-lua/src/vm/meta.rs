@@ -384,7 +384,7 @@ impl Vm {
                     return Err(self.type_error(self.registers[r], "concatenate", Some(r)));
                 }
                 let base = self.registers.len();
-                self.push_record(Frame {
+                self.push_record(frame! {
                     function: FrameKind::Native(CONT_CONCAT),
                     pc: self.top as u32,
                     base,

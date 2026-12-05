@@ -534,14 +534,14 @@ fn frames_roots(
     work: &mut Work,
 ) {
     for (i, frame) in frames.iter().enumerate() {
-        match frame.function {
+        match frame.function() {
             FrameKind::Lua(function) => {
                 work.push(Trace::Function(function, false));
                 let closure = &functions[slot_index(function.0)];
                 let proto = &programs[closure.program].data.prototypes[closure.prototype];
                 let return_top = frames
                     .get(i + 1)
-                    .filter(|f| matches!(f.function, FrameKind::Native(CONT_RETURN)))
+                    .filter(|f| matches!(f.function(), FrameKind::Native(CONT_RETURN)))
                     .map_or(cutoff, |f| (f.vararg_start + f.argc()).min(cutoff));
                 let visible_top =
                     hooks::stack_top(proto, *frame, frames.get(i + 1)).or_else(|| {
@@ -569,7 +569,7 @@ fn frames_roots(
                 // destination/results are live, unlike an outstanding Lua call.
                 let interrupt = frames
                     .get(i + 1)
-                    .filter(|f| matches!(f.function, FrameKind::Native(CONT_GC)));
+                    .filter(|f| matches!(f.function(), FrameKind::Native(CONT_GC)));
                 let completed = frame.pc() != 0 && (i + 1 == frames.len() || interrupt.is_some());
                 let map = if completed {
                     (maps >> 16) as usize
@@ -641,8 +641,9 @@ fn frames_roots(
                 register_roots(registers, frame.base.min(end)..end, live, work);
             }
         }
-        if !matches!(frame.function, FrameKind::Native(CONT_HOOK | CONT_TRACE))
-            && (!matches!(frame.function, FrameKind::Native(threads::CO_YIELD)) || frame.pc() == 0)
+        if !matches!(frame.function(), FrameKind::Native(CONT_HOOK | CONT_TRACE))
+            && (!matches!(frame.function(), FrameKind::Native(threads::CO_YIELD))
+                || frame.pc() == 0)
         {
             let start = frame.vararg_start;
             let end = (start + frame.argc()).min(registers.len()).min(cutoff);
@@ -660,7 +661,7 @@ fn clear_popped_hook_slots(hooks: &mut hooks::Hooks, live: &[u64]) {
 }
 fn clear_unused_registers(registers: &mut [Value], frames: &[Frame], live: &[u64]) {
     for (index, frame) in frames.iter().enumerate() {
-        if !matches!(frame.function, FrameKind::Lua(_)) {
+        if !matches!(frame.function(), FrameKind::Lua(_)) {
             continue;
         }
         let end = frames
@@ -1376,7 +1377,7 @@ impl Vm {
         } else if t.status == threads::Status::Suspended {
             frames
                 .last()
-                .filter(|f| matches!(f.function, FrameKind::Native(threads::CO_YIELD)))
+                .filter(|f| matches!(f.function(), FrameKind::Native(threads::CO_YIELD)))
                 .map_or(registers.len(), |f| f.vararg_start)
         } else {
             registers.len()

@@ -44,7 +44,7 @@ fn native_hook_preparation_rejects_each_owned_window_before_publication() {
             vm.registers = registers;
             let mut frames = Buffer::new_in(vm.frames.memory().clone());
             frames.try_reserve_exact(1).unwrap();
-            frames.push(Frame {
+            frames.push(frame! {
                 function: FrameKind::Native(0),
                 pc: 7,
                 base: 0,

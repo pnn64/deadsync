@@ -685,7 +685,7 @@ impl Vm {
             return;
         }
         for frame in &mut self.frames {
-            if matches!(frame.function, FrameKind::Native(CONT_HOST_PCALL))
+            if matches!(frame.function(), FrameKind::Native(CONT_HOST_PCALL))
                 && frame.argc() != 0
                 && source.contains(&frame.vararg_start)
             {
@@ -699,7 +699,7 @@ impl Vm {
             return;
         }
         for frame in &self.frames {
-            if matches!(frame.function, FrameKind::Native(CONT_HOST_PCALL))
+            if matches!(frame.function(), FrameKind::Native(CONT_HOST_PCALL))
                 && frame.argc() != 0
                 && source.contains(&frame.vararg_start)
             {
@@ -982,9 +982,9 @@ impl HostCall<'_> {
                 action,
                 Action::Get(..) | Action::Set(..) | Action::Compare(..)
             ) && self.vm.frames.last().is_some_and(|frame| {
-                matches!(frame.function, FrameKind::Native(CONT_NATIVE_WINDOW))
+                matches!(frame.function(), FrameKind::Native(CONT_NATIVE_WINDOW))
             });
-        self.vm.push_record(Frame {
+        self.vm.push_record(frame! {
             function: FrameKind::Native(match action {
                 Action::Concat { .. } => CONT_HOST_CONCAT,
                 _ if c_protected => CONT_HOST_PCALL,
