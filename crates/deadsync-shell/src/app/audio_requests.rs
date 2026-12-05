@@ -314,12 +314,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("cue.wav");
         let mut input_samples = Vec::new();
-        for cue in UiCue::ALL
-            .into_iter()
-            .filter(|cue| !matches!(cue, UiCue::Screenshot | UiCue::TitleMove))
-        {
-            let Some(UiSound::EmbeddedWav { bytes, .. }) = OpenItgTheme::SOUNDS.cue(cue) else {
-                panic!("{cue:?} should own embedded audio");
+        for &(cue, sound) in OpenItgTheme::SOUNDS.cues {
+            let UiSound::EmbeddedWav { bytes, .. } = sound else {
+                continue;
             };
             assert!(!input_samples.contains(&bytes));
             input_samples.push(bytes);
@@ -379,19 +376,27 @@ mod tests {
     }
 
     #[test]
-    fn openitg_title_move_loads_from_the_bundled_ogg() {
+    fn openitg_title_and_wheel_cues_load_from_the_bundled_oggs() {
         use deadlib_audio::stream::{OutputFormat, load_and_resample_sfx};
         use deadsync_theme_openitg::OpenItgTheme;
 
-        let Some(UiSound::File(path)) = OpenItgTheme::SOUNDS.cue(UiCue::TitleMove) else {
-            panic!("expected a dedicated title movement sound");
-        };
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path);
-        let format = OutputFormat {
-            sample_rate_hz: 48_000,
-            channels: 2,
-        };
-        let samples = load_and_resample_sfx(&path, format, Default::default()).unwrap();
-        assert!(samples.iter().any(|&sample| sample.abs() > 500));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/media/openitg");
+        for (cue, file) in [
+            (UiCue::TitleMove, "title-change.ogg"),
+            (UiCue::Confirm, "common-start.ogg"),
+            (UiCue::Wheel, "wheel-change.ogg"),
+            (UiCue::Expand, "wheel-expand.ogg"),
+        ] {
+            let Some(UiSound::File(path)) = OpenItgTheme::SOUNDS.cue(cue) else {
+                panic!("expected a bundled Ogg for {cue:?}");
+            };
+            assert_eq!(path, format!("assets/media/openitg/{file}"));
+            for (sample_rate_hz, channels) in [(24_000, 1), (44_100, 2), (48_000, 2)] {
+                let format = OutputFormat { sample_rate_hz, channels };
+                let samples = load_and_resample_sfx(&root.join(file), format, Default::default())
+                    .unwrap();
+                assert!(samples.iter().any(|&sample| sample.abs() > 500), "{cue:?} at {sample_rate_hz}");
+            }
+        }
     }
 }

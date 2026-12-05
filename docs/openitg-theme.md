@@ -624,20 +624,20 @@ confirmation. `ScreenOptions.cpp` plays different row and value cues. The
 music wheel has its own movement and section expansion sounds. Difficulty
 changes use their own feedback, and Player Options retains the song preview.
 
-The title uses the default theme's `ScreenTitleMenu change.ogg`, bundled as
-`assets/media/openitg/title-change.ogg`. Other interactions use the theme's
-embedded WAV cues. Each cue is prepared once at startup for the output device
-and played by its retained handle. Both themes use the same wheel, option,
-and chart controllers. The OpenITG tap atlas also loads from the selected
-theme's manifest. Menus and
+Title movement uses `ScreenTitleMenu change.ogg` and confirmation uses
+`Common start.ogg`. Wheel movement uses `MusicWheel change.ogg` and opening or
+closing a pack uses `MusicWheel expand.ogg`. These files are bundled under
+`assets/media/openitg`. Each cue is prepared once at startup for the output
+device and played by its retained handle. Both themes use the same wheel,
+option, and chart controllers. The OpenITG tap atlas also loads from the
+selected theme's manifest. Menus and
 overlays still use Simply Love's fallback assets for effects outside the
 installed cue set. Sort and lock feedback, Evaluation entry audio, and
 comparisons with the reference audio remain open.
 
-All nine cues match the file-backed decoder sample for sample at 24 kHz mono,
-44.1 kHz stereo, and 48 kHz stereo. The Windows packager's development-build
-smoke archive contains the nine WAVs and the tap atlas inside the executable.
-Separate portable starts prepare the OpenITG cues only for the OpenITG setting.
+The embedded WAV cues match the file-backed decoder sample for sample at 24 kHz
+mono, 44.1 kHz stereo, and 48 kHz stereo. Separate portable starts prepare the
+OpenITG cues only for the OpenITG setting.
 
 Before and after the resource change, both themes rendered the same 600-frame
 fixture at 854×480 using Vulkan through wgpu and WASAPI shared at 48 kHz.
