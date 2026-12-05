@@ -751,6 +751,7 @@ mod tests {
         def: SpriteDefinition,
         key: Arc<str>,
         actor: Option<Arc<()>>,
+        model: Option<ModelMesh>,
     }
 
     impl TestSlot {
@@ -762,6 +763,7 @@ mod tests {
                 },
                 key: key.into(),
                 actor: None,
+                model: None,
             }
         }
     }
@@ -780,7 +782,11 @@ mod tests {
         }
 
         fn model(&self) -> Option<&ModelMesh> {
-            None
+            self.model.as_ref()
+        }
+
+        fn fixed_model_draw(&self) -> Option<ModelDrawState> {
+            self.model.as_ref().map(|_| ModelDrawState::default())
         }
 
         fn model_actor_id(&self) -> Option<usize> {
@@ -1481,6 +1487,7 @@ mod tests {
                 ..NotefieldSettings::default()
             },
             capture_requests: ProxyCaptureRequests::default(),
+            fast_note_rendering: false,
             edit_measure_text_slot_base: 0,
             arrow_effect_time_s: 0.1,
             arrow_tipsy_time_s: None,
@@ -4796,6 +4803,115 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn close_model_taps_isolate_depth_at_note_boundaries_by_default() {
+        use crate::{
+            CapturedActorScratch, HoldMeshScratch, NotefieldCameraCache, NotefieldFieldFrameView,
+            compose_notefield_field,
+        };
+        use deadsync_noteskin::{ModelVertex, NUM_QUANTIZATIONS};
+
+        // Like Cel, each arrow has two materials sharing one genuinely 3D model.
+        let mut ns = noteskin();
+        let actor = Arc::new(());
+        let mesh = ModelMesh {
+            vertices: Arc::from(
+                [[-32.0, -32.0, 0.0], [32.0, -32.0, 8.0], [0.0, 32.0, 4.0]].map(|pos| {
+                    ModelVertex {
+                        normal: [0.0, 0.0, 1.0],
+                        pos,
+                        uv: [0.5; 2],
+                        tex_matrix_scale: [1.0; 2],
+                    }
+                }),
+            ),
+            bounds: [-32.0, -32.0, 0.0, 32.0, 32.0, 8.0],
+            material: None,
+        };
+        let parts: Arc<[TestSlot]> = Arc::from(["border", "face"].map(|key| TestSlot {
+            actor: Some(Arc::clone(&actor)),
+            model: Some(mesh.clone()),
+            ..TestSlot::new(key)
+        }));
+        ns.note_layers = vec![parts; 2 * NUM_QUANTIZATIONS];
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let notes = [2.0, 2.25].map(|beat| Note {
+            beat,
+            row_index: (beat * 48.0) as usize,
+            note_type: NoteType::Tap,
+            ..note(0)
+        });
+        let lanes = [
+            [0, 1]
+                .map(|index| deadsync_gameplay::ChartNoteIndex::try_from_usize(index).unwrap())
+                .to_vec(),
+            vec![],
+        ];
+        let mut request = request(&ns, &timing, &notes, &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        request.chart.lane_note_row_indices = &lanes;
+        request.chart.note_itg_rows = &[96, 108];
+        request.geometry.scroll_speed = ScrollSpeedSetting::XMod(0.1);
+        let frame = NotefieldFieldFrameView {
+            feedback: spline_feedback(&[]),
+            completed_rows: Default::default(),
+        };
+
+        // Both the generic layer composer and the warmed fixed-model fast path
+        // must bracket a whole note, not clear between its materials.
+        for warmed in [false, true] {
+            let mut cache = if warmed {
+                ModelMeshCache::for_noteskins([Some(&ns), None, None, None])
+            } else {
+                ModelMeshCache::default()
+            };
+            for fast_note_rendering in [false, true] {
+                request.fast_note_rendering = fast_note_rendering;
+                let prepared = prepare_notefield(&request).expect("prepare field");
+                let mut draws = Vec::new();
+                compose_notefield_field(
+                    &mut Vec::new(),
+                    &mut draws,
+                    &mut Vec::new(),
+                    &mut cache,
+                    &mut HoldMeshScratch::with_columns(2),
+                    &mut CapturedActorScratch::with_capacities(32, 0),
+                    &mut NotefieldCameraCache::default(),
+                    &request,
+                    &prepared,
+                    &frame,
+                    &source,
+                );
+                let meshes: Vec<_> = draws
+                    .iter()
+                    .filter_map(|draw| match draw {
+                        FlatDraw::TexturedMesh(mesh)
+                            if matches!(mesh.texture.texture_key(), Some("border" | "face")) =>
+                        {
+                            Some(mesh)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(meshes.len(), 4);
+                assert!(
+                    (meshes[0].offset[1] - meshes[2].offset[1]).abs() < 8.0,
+                    "the notes must overlap at the low scroll rate"
+                );
+                assert_ne!(meshes[0].offset[1], meshes[2].offset[1]);
+                for (index, mesh) in meshes.into_iter().enumerate() {
+                    assert_eq!(
+                        mesh.texture.texture_key(),
+                        Some(if index % 2 == 0 { "border" } else { "face" })
+                    );
+                    assert!(mesh.depth_test && mesh.depth_write);
+                    assert_eq!(mesh.clear_depth, !fast_note_rendering && index % 2 == 0);
+                    assert_eq!(mesh.clear_depth_after, !fast_note_rendering && index % 2 == 1);
                 }
             }
         }

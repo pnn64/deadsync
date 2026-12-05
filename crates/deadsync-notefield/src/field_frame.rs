@@ -1,6 +1,6 @@
 use crate::holds::StaticHoldBodyPosition;
 use crate::note_layers::{NoteLayerPlan, TapLayers, select_tap_layers};
-use crate::notes::compose_flat_note_layers;
+use crate::notes::{compose_flat_note_layers, isolate_note_depth};
 use crate::noteskin_model::{
     SlotCacheIndex, compose_plain_model_note, rotated_model_note_offset, scaled_note_layer_size,
 };
@@ -1481,6 +1481,7 @@ fn compose_visible_notes<S, F>(
                 return;
             }
 
+            let note_start = flat_draws.len();
             let row_flags = if uses_row_flags && note.note_type != NoteType::Fake {
                 request.chart.tap_row_flags(note_index)
             } else {
@@ -1643,6 +1644,10 @@ fn compose_visible_notes<S, F>(
                         sprite_source,
                     );
                 }
+            }
+            // Depth is shared by a note's own materials, not by nearby notes.
+            if !request.fast_note_rendering {
+                isolate_note_depth(&mut flat_draws[note_start..]);
             }
         };
 

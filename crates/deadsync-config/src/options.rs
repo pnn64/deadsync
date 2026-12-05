@@ -327,6 +327,7 @@ pub struct SystemOptions {
     pub translated_titles: bool,
     pub bg_brightness: f32,
     pub song_lua_mode: SongLuaMode,
+    pub fast_note_rendering: bool,
     pub center_1player_notefield: bool,
     pub center_image_translate_x: i32,
     pub center_image_translate_y: i32,
@@ -402,6 +403,7 @@ impl Default for SystemOptions {
             translated_titles: DEFAULT_TRANSLATED_TITLES,
             bg_brightness: DEFAULT_BG_BRIGHTNESS,
             song_lua_mode: SongLuaMode::Baked,
+            fast_note_rendering: false,
             center_1player_notefield: DEFAULT_CENTER_1PLAYER_NOTEFIELD,
             center_image_translate_x: DEFAULT_CENTER_IMAGE_TRANSLATE_X,
             center_image_translate_y: DEFAULT_CENTER_IMAGE_TRANSLATE_Y,
@@ -767,6 +769,10 @@ pub fn load_system_options(conf: &SimpleIni, default: SystemOptions) -> SystemOp
             .get("Options", "SongLuaMode")
             .and_then(|value| value.parse().ok())
             .unwrap_or(default.song_lua_mode),
+        fast_note_rendering: conf
+            .get("Options", "FastNoteRendering")
+            .and_then(parse_loose_bool_str)
+            .unwrap_or(default.fast_note_rendering),
         center_1player_notefield: conf
             .get("Options", "Center1Player")
             .or_else(|| conf.get("Options", "CenteredP1Notefield"))
@@ -919,6 +925,7 @@ pub fn push_system_gameplay_option_lines(content: &mut String, options: SystemOp
         clamp_bg_brightness(options.bg_brightness),
     );
     push_line(content, "SongLuaMode", options.song_lua_mode.as_str());
+    push_bool(content, "FastNoteRendering", options.fast_note_rendering);
     push_line(content, "PadStickSeconds", options.pad_stick_seconds);
 }
 
@@ -2861,6 +2868,7 @@ mod tests {
             translated_titles: false,
             bg_brightness: 0.7,
             song_lua_mode: SongLuaMode::Baked,
+            fast_note_rendering: false,
             center_1player_notefield: false,
             center_image_translate_x: 0,
             center_image_translate_y: 0,
@@ -3531,6 +3539,7 @@ mod tests {
             concat!(
                 "BGBrightness=1\n",
                 "SongLuaMode=Baked\n",
+                "FastNoteRendering=0\n",
                 "PadStickSeconds=0\n",
                 "BannerCache=0\n",
                 "CDTitleCache=0\n",

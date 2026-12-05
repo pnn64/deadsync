@@ -286,6 +286,7 @@ pub struct GameplayConfig {
     pub machine_allow_per_player_global_offsets: bool,
     pub machine_enable_replays: bool,
     pub center_1player_notefield: bool,
+    pub fast_note_rendering: bool,
     pub delayed_back: bool,
 }
 
@@ -425,6 +426,7 @@ impl Default for GameplayConfig {
             machine_allow_per_player_global_offsets: false,
             machine_enable_replays: true,
             center_1player_notefield: false,
+            fast_note_rendering: false,
             delayed_back: true,
         }
     }

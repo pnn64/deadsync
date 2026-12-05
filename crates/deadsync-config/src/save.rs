@@ -479,6 +479,7 @@ const fn system_options(cfg: &Config) -> SystemOptions {
         translated_titles: cfg.translated_titles,
         bg_brightness: cfg.bg_brightness,
         song_lua_mode: cfg.song_lua_mode,
+        fast_note_rendering: cfg.fast_note_rendering,
         center_1player_notefield: cfg.center_1player_notefield,
         center_image_translate_x: cfg.center_image_translate_x,
         center_image_translate_y: cfg.center_image_translate_y,
@@ -1073,6 +1074,25 @@ mod tests {
             assert_eq!(
                 crate::load::load_app_config(&ini, Config::default()).song_lua_mode,
                 other
+            );
+        }
+    }
+
+    #[test]
+    fn fast_note_rendering_is_opt_in_and_round_trips() {
+        assert!(!Config::default().fast_note_rendering);
+        assert!(build_default_app_config_file().contains("FastNoteRendering=0\n"));
+        for enabled in [false, true] {
+            let mut cfg = Config::default();
+            cfg.fast_note_rendering = enabled;
+            let content =
+                build_saved_app_config_file(&cfg, &Keymap::default(), "", &[], &[], "", "", "", "");
+            assert!(content.contains(&format!("FastNoteRendering={}\n", u8::from(enabled))));
+            let mut ini = SimpleIni::new();
+            ini.load_str(&content);
+            assert_eq!(
+                crate::load::load_app_config(&ini, Config::default()).fast_note_rendering,
+                enabled
             );
         }
     }

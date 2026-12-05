@@ -188,6 +188,7 @@ where
                 settings: stage.notefield_settings(player),
                 options: style.hud_options,
                 capture_requests: frame.capture,
+                fast_note_rendering: stage.gameplay.setup.config.fast_note_rendering,
                 edit_measure_text_slot_base: style.edit_measure_text_slot_base,
                 arrow_effect_time_s: context.uptime_seconds,
                 #[cfg(feature = "test-support")]
