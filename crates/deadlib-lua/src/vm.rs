@@ -762,7 +762,7 @@ impl FrameKind {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Frame {
     function_id: u64,
     native: bool,
@@ -2433,9 +2433,9 @@ impl Vm {
                 self.merge_hook_tail(frame_index)?;
             }
             let frame_index = self.frames.len() - 1;
-            let mut frame = self.frames[frame_index];
-            let function = match frame.function() {
+            let function = match self.frames[frame_index].function() {
                 FrameKind::Native(id) => {
+                    let frame = self.frames[frame_index];
                     self.charge()?;
                     let id = self.body_code(self.thread, frame_index).unwrap_or(id);
                     let previous = self.active_native.replace(frame_index);
@@ -2479,8 +2479,14 @@ impl Vm {
             // The range is fixed for the activation. Borrow the buffer only
             // when reading a value so disjoint VM arenas can still grow.
             let constant_range = prototype.bound_constant_range();
-            let mut pc = frame.pc();
-            let base = frame.base;
+            // Only native activations and Lua return/tail operations consume
+            // the full frame record. Ordinary Lua dispatch keeps its entry PC
+            // and register base without copying the cold return metadata.
+            let mut entry_pc = self.frames[frame_index].pc;
+            let mut pc = entry_pc as usize;
+            let base = self.frames[frame_index].base;
+            #[cfg(debug_assertions)]
+            let mut expected_frame = self.frames[frame_index];
             if pc == 0
                 && matches!(prototype.code().len(), 19 | 20)
                 && prototype.params == 1
@@ -2490,6 +2496,12 @@ impl Vm {
                 self.frames[frame_index].pc = (return_pc + 1) as u32;
                 *error_line = prototype.instruction_line(return_pc);
                 self.registers[base] = value;
+                let frame = Frame {
+                    pc: entry_pc,
+                    ..self.frames[frame_index]
+                };
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(frame, expected_frame);
                 if let Some(count) = self.return_frame(frame, base, 1)? {
                     return Ok(count);
                 }
@@ -2901,11 +2913,21 @@ impl Vm {
                     }
                     Op::Close => self.close_upvalues(a),
                     Op::Vararg => {
-                        let wanted = if i.c == OPEN { frame.argc() } else { c };
-                        let copied = wanted.min(frame.argc());
+                        #[cfg(debug_assertions)]
+                        debug_assert_eq!(
+                            Frame {
+                                pc: entry_pc,
+                                ..self.frames[frame_index]
+                            },
+                            expected_frame
+                        );
+                        let argc = self.frames[frame_index].vararg_count as usize;
+                        let vararg_start = self.frames[frame_index].vararg_start;
+                        let wanted = if i.c == OPEN { argc } else { c };
+                        let copied = wanted.min(argc);
                         self.resize_registers(self.registers.len().max(a + wanted));
                         self.registers
-                            .copy_within(frame.vararg_start..frame.vararg_start + copied, a);
+                            .copy_within(vararg_start..vararg_start + copied, a);
                         self.registers[a + copied..a + wanted].fill(Value::Nil);
                         self.top = a + wanted;
                     }
@@ -3362,31 +3384,43 @@ impl Vm {
                             && !prototype.compat_arg
                             // The regular entry path can specialize these functions.
                             && (prototype.params != 1 || !matches!(prototype.code().len(), 19 | 20))
-                            && self.restart_fixed_tail(
+                        {
+                            let mut frame = Frame {
+                                pc: entry_pc,
+                                ..self.frames[frame_index]
+                            };
+                            #[cfg(debug_assertions)]
+                            debug_assert_eq!(frame, expected_frame);
+                            if self.restart_fixed_tail(
                                 frame_index,
                                 &mut frame,
                                 a + 1,
                                 count,
                                 base + usize::from(prototype.registers),
-                            )
-                        {
-                            pc = self.run_simple_tail_chain(
-                                &mut frame,
-                                prototype,
-                                function,
-                                &mut field_hints,
-                                reduction_retry
-                                    .as_ref()
-                                    .filter(|retry| retry.frame == frame_index)
-                                    .map(|retry| retry.pc),
-                            );
-                            numeric_checkpoint_ready = false;
-                            resume_hints.clear();
-                            ignored_numeric_while = None;
-                            continue;
+                            ) {
+                                pc = self.run_simple_tail_chain(
+                                    &mut frame,
+                                    prototype,
+                                    function,
+                                    &mut field_hints,
+                                    reduction_retry
+                                        .as_ref()
+                                        .filter(|retry| retry.frame == frame_index)
+                                        .map(|retry| retry.pc),
+                                );
+                                entry_pc = frame.pc;
+                                #[cfg(debug_assertions)]
+                                {
+                                    expected_frame = frame;
+                                }
+                                numeric_checkpoint_ready = false;
+                                resume_hints.clear();
+                                ignored_numeric_while = None;
+                                continue;
+                            }
                         }
                         if i.op == Op::CallIter
-                            && (usize::from(frame.barriers)
+                            && (usize::from(self.frames[frame_index].barriers)
                                 + usize::from(self.threads[slot_index(self.thread.0)].depth)
                                 >= 197
                                 || self.threads[slot_index(self.thread.0)].native_bias != 0
@@ -3420,6 +3454,12 @@ impl Vm {
                             continue 'frames;
                         };
                         if i.op == Op::TailCall {
+                            let frame = Frame {
+                                pc: entry_pc,
+                                ..self.frames[frame_index]
+                            };
+                            #[cfg(debug_assertions)]
+                            debug_assert_eq!(frame, expected_frame);
                             if let Some(count) = self.return_frame(frame, a, actual)? {
                                 return Ok(count);
                             }
@@ -3436,6 +3476,12 @@ impl Vm {
                         } else {
                             c
                         };
+                        let frame = Frame {
+                            pc: entry_pc,
+                            ..self.frames[frame_index]
+                        };
+                        #[cfg(debug_assertions)]
+                        debug_assert_eq!(frame, expected_frame);
                         if let Some(count) = self.return_frame(frame, a, count)? {
                             return Ok(count);
                         }
