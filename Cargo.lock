@@ -1417,14 +1417,13 @@ version = "0.1.0"
 dependencies = [
  "deadlib-image",
  "deadlib-render-core",
+ "deadlib-serialize",
  "deadlib-video-h264",
  "deadlib-video-hevc",
  "deadlib-video-mpeg2",
  "deadlib-video-mpeg4",
  "deadlib-video-vp9",
  "log",
- "serde",
- "serde_json",
 ]
 
 [[package]]

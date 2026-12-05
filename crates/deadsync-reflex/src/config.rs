@@ -44,8 +44,8 @@ impl Encode for LightMode {
     }
 }
 
-impl Decode for LightMode {
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+impl<'a> Decode<'a> for LightMode {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.unit_enum(&["off", "input", "chart", "judgment"], |name| match name {
             "off" => Some(Self::Off),
             "input" => Some(Self::Input),

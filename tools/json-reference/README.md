@@ -10,6 +10,7 @@ Run from the repository root:
 ```powershell
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test parity -- --test-threads=1 --nocapture
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test typed
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test probe
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features device-schemas --test device_schemas
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
@@ -33,6 +34,12 @@ configuration implementations alongside reference-only snapshots of their
 previous schemas. It compares compact and pretty output bytes and every prefix
 of representative persisted configuration files. Its platform and test
 dependencies remain confined to this isolated workspace.
+
+The FFprobe suite compiles the actual borrowed video metadata schema alongside
+its original Serde schema and compares captured probe output, every prefix and
+single-byte mutations, borrowed string addresses, mixed required/optional
+fields and skipped unknown values. It also verifies the reference's treatment
+of deeply nested ignored data and malformed ignored tokens.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

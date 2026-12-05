@@ -77,19 +77,20 @@ impl fmt::Display for DecodeError {
 }
 impl std::error::Error for DecodeError {}
 
-/// Read one typed value directly. `UTF8` selects the fast path for validated
+/// Read one typed value directly, optionally borrowing from the input.
+/// `UTF8` selects the fast path for validated
 /// input. It is chosen by the top-level reader, not by the `Decode` implementor.
-pub trait Decode: Sized {
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self>;
+pub trait Decode<'a>: Sized {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self>;
 }
 
 #[inline]
-pub fn decode_str<T: Decode>(input: &str) -> DecodeResult<T> {
+pub fn decode_str<'a, T: Decode<'a>>(input: &'a str) -> DecodeResult<T> {
     Reader::<true>::new(input.as_bytes()).document()
 }
 
 #[inline]
-pub fn decode_slice<T: Decode>(input: &[u8]) -> DecodeResult<T> {
+pub fn decode_slice<'a, T: Decode<'a>>(input: &'a [u8]) -> DecodeResult<T> {
     match std::str::from_utf8(input) {
         Ok(text) => decode_str(text),
         Err(_) => Reader::<false>::new(input).document(),
@@ -113,7 +114,7 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
     }
 
     #[inline]
-    fn document<T: Decode>(mut self) -> DecodeResult<T> {
+    fn document<T: Decode<'a>>(mut self) -> DecodeResult<T> {
         let result = T::decode(&mut self)?;
         self.parser.skip_ws();
         if self.parser.rest.is_empty() {
@@ -124,8 +125,16 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
     }
 
     #[inline]
-    pub fn read<T: Decode>(&mut self) -> DecodeResult<T> {
+    pub fn read<T: Decode<'a>>(&mut self) -> DecodeResult<T> {
         T::decode(self)
+    }
+
+    /// Consume a syntactically valid value without materializing it.
+    /// Ignored string contents and numbers do not need to be representable
+    /// as the native string/number types.
+    #[inline]
+    pub fn skip(&mut self) -> DecodeResult<()> {
+        Ok(self.parser.skip_value()?)
     }
 
     #[inline]
@@ -412,11 +421,20 @@ impl<'a, const UTF8: bool> ObjectReader<'_, 'a, UTF8> {
     }
 
     #[inline]
-    pub fn value<T: Decode>(&mut self) -> DecodeResult<T> {
+    pub fn value<T: Decode<'a>>(&mut self) -> DecodeResult<T> {
         assert!(self.pending, "read a field key before its value");
         self.pending = false;
         self.reader.colon()?;
         self.reader.read()
+    }
+
+    /// Consume an unknown field and its colon without allocating a value tree.
+    #[inline]
+    pub fn skip_value(&mut self) -> DecodeResult<()> {
+        assert!(self.pending, "read a field key before its value");
+        self.pending = false;
+        self.reader.colon()?;
+        self.reader.skip()
     }
 
     #[cold]
@@ -443,9 +461,9 @@ pub struct ArrayReader<'r, 'a, const UTF8: bool> {
     first: bool,
 }
 
-impl<const UTF8: bool> ArrayReader<'_, '_, UTF8> {
+impl<'a, const UTF8: bool> ArrayReader<'_, 'a, UTF8> {
     #[inline]
-    pub fn next_element<T: Decode>(&mut self) -> DecodeResult<Option<T>> {
+    pub fn next_element<T: Decode<'a>>(&mut self) -> DecodeResult<Option<T>> {
         let p = &mut self.reader.parser;
         p.skip_ws();
         match p.peek() {
@@ -478,23 +496,23 @@ impl<const UTF8: bool> ArrayReader<'_, '_, UTF8> {
     }
 }
 
-impl Decode for Value {
+impl<'a> Decode<'a> for Value {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         Ok(reader.parser.value(reader.depth)?)
     }
 }
 
-impl Decode for Number {
+impl<'a> Decode<'a> for Number {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.number("a JSON number")
     }
 }
 
-impl Decode for () {
+impl<'a> Decode<'a> for () {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.parser.skip_ws();
         if reader.parser.peek() == Some(b'n') {
             Ok(reader.parser.literal(b"null")?)
@@ -504,9 +522,9 @@ impl Decode for () {
     }
 }
 
-impl Decode for bool {
+impl<'a> Decode<'a> for bool {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.parser.skip_ws();
         match reader.parser.peek() {
             Some(b't') => {
@@ -522,9 +540,9 @@ impl Decode for bool {
     }
 }
 
-impl Decode for String {
+impl<'a> Decode<'a> for String {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.parser.skip_ws();
         if reader.parser.peek() == Some(b'"') {
             Ok(reader.parser.string()?)
@@ -534,11 +552,27 @@ impl Decode for String {
     }
 }
 
+impl<'a> Decode<'a> for &'a str {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
+        reader.parser.skip_ws();
+        if reader.parser.peek() != Some(b'"') {
+            return Err(reader.invalid_type("a borrowed string"));
+        }
+        match reader.parser.borrowed_string()? {
+            Cow::Borrowed(value) => Ok(value),
+            Cow::Owned(value) => Err(reader.data_error(format!(
+                "invalid type: string {value:?}, expected a borrowed string"
+            ))),
+        }
+    }
+}
+
 macro_rules! integer_decode {
     ($access:ident; $($t:ty),+) => {$(
-        impl Decode for $t {
+        impl<'a> Decode<'a> for $t {
             #[inline]
-            fn decode<const UTF8: bool>(reader: &mut Reader<'_,UTF8>) -> DecodeResult<Self> {
+            fn decode<const UTF8: bool>(reader: &mut Reader<'a,UTF8>) -> DecodeResult<Self> {
                 let number = reader.number(stringify!($t))?;
                 number.$access().and_then(|n| Self::try_from(n).ok())
                     .ok_or_else(|| reader.invalid_integer(number, stringify!($t)))
@@ -549,16 +583,16 @@ macro_rules! integer_decode {
 integer_decode!(as_u64; u8,u16,u32,u64,usize);
 integer_decode!(as_i64; i8,i16,i32,i64,isize);
 
-impl Decode for f64 {
+impl<'a> Decode<'a> for f64 {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         Ok(reader.number("f64")?.as_f64().unwrap())
     }
 }
 
-impl Decode for f32 {
+impl<'a> Decode<'a> for f32 {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.parser.skip_ws();
         let start = reader.parser.rest;
         let number = reader.number("f32")?;
@@ -584,9 +618,9 @@ impl Decode for f32 {
     }
 }
 
-impl<T: Decode> Decode for Option<T> {
+impl<'a, T: Decode<'a>> Decode<'a> for Option<T> {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.parser.skip_ws();
         if reader.parser.peek() == Some(b'n') {
             reader.parser.literal(b"null")?;
@@ -597,9 +631,9 @@ impl<T: Decode> Decode for Option<T> {
     }
 }
 
-impl<T: Decode> Decode for Vec<T> {
+impl<'a, T: Decode<'a>> Decode<'a> for Vec<T> {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.sequence("a sequence", |array| {
             let mut values = Vec::new();
             while let Some(value) = array.next_element()? {
@@ -638,9 +672,9 @@ impl<T, const N: usize> Drop for ArrayInit<T, N> {
     }
 }
 
-impl<T: Decode, const N: usize> Decode for [T; N] {
+impl<'a, T: Decode<'a>, const N: usize> Decode<'a> for [T; N] {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.sequence(ExpectedArray::<N>, |array| {
             let mut guard = ArrayInit {
                 values: [const { MaybeUninit::uninit() }; N],
@@ -666,9 +700,9 @@ impl<T: Decode, const N: usize> Decode for [T; N] {
     }
 }
 
-impl<V: Decode> Decode for BTreeMap<String, V> {
+impl<'a, V: Decode<'a>> Decode<'a> for BTreeMap<String, V> {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.object("a map", |object| {
             let mut map = BTreeMap::new();
             while let Some(key) = object.next_key()? {
@@ -679,9 +713,9 @@ impl<V: Decode> Decode for BTreeMap<String, V> {
     }
 }
 
-impl<V: Decode, S: BuildHasher + Default> Decode for HashMap<String, V, S> {
+impl<'a, V: Decode<'a>, S: BuildHasher + Default> Decode<'a> for HashMap<String, V, S> {
     #[inline]
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.object("a map", |object| {
             let mut map = HashMap::with_hasher(S::default());
             while let Some(key) = object.next_key()? {
@@ -698,8 +732,8 @@ impl<V: Decode, S: BuildHasher + Default> Decode for HashMap<String, V, S> {
 #[macro_export]
 macro_rules! json_decode_default {
     ($ty:ty, $name:literal, { $($field:ident => $wire:literal),+ $(,)? }) => {
-        impl $crate::json::Decode for $ty {
-            fn decode<const UTF8: bool>(reader: &mut $crate::json::Reader<'_,UTF8>) -> $crate::json::DecodeResult<Self> {
+        impl<'a> $crate::json::Decode<'a> for $ty {
+            fn decode<const UTF8: bool>(reader: &mut $crate::json::Reader<'a,UTF8>) -> $crate::json::DecodeResult<Self> {
                 if reader.is_sequence() {
                     reader.sequence(concat!("struct ", $name), |sequence| {
                         let mut result = Self::default();
@@ -725,5 +759,80 @@ macro_rules! json_decode_default {
                 }
             }
         }
+    };
+}
+
+/// Decode a struct with a mixed required/optional/defaulted schema. Unknown
+/// object fields are skipped and duplicate known fields remain errors.
+///
+/// - `required`: missing object fields and positional elements are errors.
+/// - `optional`: an omitted object field uses `Default` (typically `None`),
+///   but a positional element must be present.
+/// - `default`: omitted object fields and positional elements use `Default`.
+///
+/// The explicit lifetime allows the resulting type to borrow input strings.
+#[macro_export]
+macro_rules! json_decode_struct {
+    (impl<$input:lifetime> $ty:ty, $name:literal, {
+        $($field:ident : $mode:ident => $wire:literal),+ $(,)?
+    }) => {
+        impl<$input> $crate::json::Decode<$input> for $ty {
+            fn decode<const UTF8: bool>(reader: &mut $crate::json::Reader<$input, UTF8>) -> $crate::json::DecodeResult<Self> {
+                if reader.is_sequence() {
+                    reader.sequence(concat!("struct ", $name), |sequence| {
+                        const COUNT: usize = [$($wire),+].len();
+                        let mut index = 0;
+                        let result = Self {
+                            $($field: {
+                                let value = sequence.next_element()?;
+                                let field = $crate::json_decode_struct!(@element $mode, value, sequence, index, $name, COUNT);
+                                index += 1;
+                                field
+                            }),+
+                        };
+                        let _ = index;
+                        Ok(result)
+                    })
+                } else {
+                    reader.object(concat!("struct ", $name), |object| {
+                        $(let mut $field = None;)+
+                        while let Some(key) = object.next_key()? {
+                            match key.as_ref() {
+                                $($wire => {
+                                    if $field.is_some() {
+                                        return Err(object.duplicate_field($wire));
+                                    }
+                                    $field = Some(object.value()?);
+                                })+
+                                _ => object.skip_value()?,
+                            }
+                        }
+                        Ok(Self {
+                            $($field: $crate::json_decode_struct!(@field $mode, $field, object, $wire)),+
+                        })
+                    })
+                }
+            }
+        }
+    };
+    (@field required, $value:ident, $object:ident, $wire:literal) => {
+        $value.ok_or_else(|| $object.missing_field($wire))?
+    };
+    (@field optional, $value:ident, $object:ident, $wire:literal) => {
+        $value.unwrap_or_default()
+    };
+    (@field default, $value:ident, $object:ident, $wire:literal) => {
+        $value.unwrap_or_default()
+    };
+    (@element required, $value:ident, $array:ident, $index:ident, $name:literal, $count:ident) => {
+        $value.ok_or_else(|| $array.invalid_length(
+            $index, format_args!("struct {} with {} element{}", $name, $count, if $count == 1 { "" } else { "s" })
+        ))?
+    };
+    (@element optional, $value:ident, $array:ident, $index:ident, $name:literal, $count:ident) => {
+        $crate::json_decode_struct!(@element required, $value, $array, $index, $name, $count)
+    };
+    (@element default, $value:ident, $array:ident, $index:ident, $name:literal, $count:ident) => {
+        $value.unwrap_or_default()
     };
 }

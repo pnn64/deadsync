@@ -26,8 +26,8 @@ impl Encode for Protocol {
     }
 }
 
-impl Decode for Protocol {
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+impl<'a> Decode<'a> for Protocol {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.unit_enum(&["auto", "modern", "legacy"], |name| match name {
             "auto" => Some(Self::Auto),
             "modern" => Some(Self::Modern),

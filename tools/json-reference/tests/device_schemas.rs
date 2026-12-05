@@ -136,7 +136,7 @@ mod old_teej {
     }
 }
 
-fn same<A: serde::de::DeserializeOwned + Serialize, B: Decode + Encode>(input: &[u8]) {
+fn same<A: serde::de::DeserializeOwned + Serialize, B: for<'a> Decode<'a> + Encode>(input: &[u8]) {
     match (
         serde_json::from_slice::<A>(input),
         json::decode_slice::<B>(input),

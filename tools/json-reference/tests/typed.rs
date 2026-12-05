@@ -5,7 +5,7 @@ use deadlib_serialize::json::{self, Decode, DecodeResult, Reader};
 use serde::Deserialize;
 use std::{collections::BTreeMap, fmt::Debug};
 
-fn same<T: Decode + serde::de::DeserializeOwned + PartialEq + Debug>(input: &[u8]) {
+fn same<T: for<'a> Decode<'a> + serde::de::DeserializeOwned + PartialEq + Debug>(input: &[u8]) {
     match (
         serde_json::from_slice::<T>(input),
         json::decode_slice::<T>(input),
@@ -55,8 +55,8 @@ enum Mode {
     Auto,
 }
 
-impl Decode for Mode {
-    fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+impl<'a> Decode<'a> for Mode {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.unit_enum(&["off", "on", "auto"], |name| match name {
             "off" => Some(Self::Off),
             "on" => Some(Self::On),
@@ -247,5 +247,44 @@ fn typed_float32_does_not_double_round() {
                 json::decode_str::<f32>(input).unwrap().to_bits()
             );
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct Mixed {
+    required: String,
+    opt: Option<u16>,
+    #[serde(default)]
+    entries: Vec<u16>,
+    #[serde(default)]
+    flag: bool,
+}
+
+deadlib_serialize::json_decode_struct!(impl<'a> Mixed, "Mixed", {
+    required: required => "required",
+    opt: optional => "opt",
+    entries: default => "entries",
+    flag: default => "flag",
+});
+
+#[test]
+fn typed_mixed_required_optional_default_schema() {
+    for input in [
+        r#"{"required":"x"}"#,
+        r#"{"required":"x","opt":null,"unknown":{"foo":[1,2,3]}}"#,
+        r#"{"required":"x","opt":1,"entries":[5,6],"flag":true}"#,
+        r#"{"required":"x","opt":null,"opt":4}"#,
+        r#"{"required":"x","entries":[],"entries":[]}"#,
+        r#"{"required":"x","required":"y"}"#,
+        r#"{"flag":false}"#,
+        r#"{"required":null}"#,
+        r#"["x",null]"#,
+        r#"["x",null,[1]]"#,
+        r#"["x",null,[1],true]"#,
+        r#"["x"]"#,
+        "[]",
+        r#"["x",1,[],false,0]"#,
+    ] {
+        same::<Mixed>(input.as_bytes());
     }
 }
