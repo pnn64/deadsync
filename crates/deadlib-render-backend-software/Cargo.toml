@@ -10,8 +10,27 @@ deadlib-math = { path = "../deadlib-math" }
 deadlib-image = { path = "../deadlib-image" }
 log = "0.4.35"
 rayon = "1.12.0"
-softbuffer = "0.4.8"
 deadlib-window = { path = "../deadlib-window" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+as-raw-xcb-connection = "1.0.1"
+memmap2 = "0.9.12"
+rustix = { version = "1.1.6", features = ["fs", "shm"] }
+tiny-xlib = { version = "0.2.5", features = ["dlopen"] }
+wayland-client = "0.31.15"
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
+wayland-sys = { version = "0.31.11", features = ["dlopen"] }
+x11rb = { version = "0.13.2", features = ["allow-unsafe-code", "shm", "dl-libxcb"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", features = ["relax-sign-encoding"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CGColorSpace", "CGDataProvider", "CGImage"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSDictionary", "NSGeometry", "NSKeyValueObserving", "NSString", "NSThread", "NSValue"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "CALayer", "CATransaction"] }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

@@ -14,6 +14,7 @@ use std::{error::Error, num::NonZeroU32, sync::Arc, time::Instant};
 use deadlib_window::{dpi::PhysicalSize, window::Window};
 
 mod texture_upload;
+mod surface;
 use texture_upload::{texture_is_opaque, update_yuv420_image, yuv420_to_rgba};
 
 const SOFTWARE_ROW_CHUNK: usize = 32;
@@ -38,8 +39,7 @@ pub trait TextureLookup {
 }
 
 pub struct State {
-    _context: softbuffer::Context<Arc<Window>>,
-    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    surface: surface::Surface,
     window_size: PhysicalSize<u32>,
     surface_resize_pending: bool,
     projection: Matrix4,
@@ -530,19 +530,17 @@ pub fn init(
     projection: Matrix4,
     _vsync_enabled: bool,
 ) -> Result<State, Box<dyn Error>> {
-    info!("Initializing software renderer backend (softbuffer)...");
+    info!("Initializing native software renderer backend...");
 
     let window_size = window.inner_size();
 
-    let context = softbuffer::Context::new(window.clone())?;
-    let surface = softbuffer::Surface::new(&context, window)?;
+    let surface = surface::Surface::new(window)?;
     let available_threads = std::thread::available_parallelism()
         .map(std::num::NonZero::get)
         .unwrap_or(1)
         .max(1);
 
     Ok(State {
-        _context: context,
         surface,
         window_size,
         surface_resize_pending: true,
@@ -1029,7 +1027,7 @@ pub fn draw(
     } else {
         None
     };
-    let mut buffer = state.surface.buffer_mut()?;
+    let buffer = state.surface.buffer_mut()?;
     let backend_setup_us = elapsed_us_since(backend_setup_started);
     let backend_record_started = Instant::now();
     let clear = pack_rgba(frame.clear_color);
@@ -1039,7 +1037,7 @@ pub fn draw(
     let prepared_tmesh_triangles = state.prepared_tmesh_triangles.as_slice();
     let stripe_bins = &state.stripe_bins;
     let vertices = if let Some(worker_pool) = worker_pool {
-        let pixels: &mut [u32] = &mut buffer;
+        let pixels: &mut [u32] = buffer;
         worker_pool.install(|| {
             pixels
                 .par_chunks_mut(w * SOFTWARE_ROW_CHUNK)
@@ -1081,7 +1079,7 @@ pub fn draw(
             h,
             0,
             h,
-            &mut byte_writer(&mut buffer),
+            &mut byte_writer(buffer),
             fixed_vertices,
             depth,
         )
@@ -1089,7 +1087,7 @@ pub fn draw(
     let backend_record_us = elapsed_us_since(backend_record_started);
 
     let present_started = Instant::now();
-    buffer.present()?;
+    state.surface.present()?;
 
     // The software path retains its own prepared-object and projected-vertex storage.
     let mut storage = draw_storage_stats(frame, None);

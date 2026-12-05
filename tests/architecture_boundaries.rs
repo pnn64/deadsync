@@ -5086,6 +5086,22 @@ fn internal_inline_collections_are_owned_by_deadlib_collection() {
 }
 
 #[test]
+fn software_presentation_is_owned_by_the_native_backend() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend = root.join("crates/deadlib-render-backend-software");
+    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let renderer = read_source(backend.join("src/lib.rs")).unwrap();
+    assert!(!manifest.contains("softbuffer ="));
+    assert!(!lock.contains("name = \"softbuffer\""));
+    assert!(!renderer.contains("softbuffer::"));
+    assert!(renderer.contains("surface: surface::Surface"));
+    for platform in ["win32.rs", "macos.rs", "unix/x11.rs", "unix/wayland.rs"] {
+        assert!(backend.join("src/surface").join(platform).is_file());
+    }
+}
+
+#[test]
 fn lighting_consumes_prepared_inputs_without_gameplay_or_chart_catalog_dependencies() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, forbidden_crate, forbidden_import) in [
