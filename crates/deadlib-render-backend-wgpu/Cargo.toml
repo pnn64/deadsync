@@ -11,7 +11,6 @@ deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-math = { path = "../deadlib-math" }
 deadlib-image = { path = "../deadlib-image" }
 log = "0.4.35"
-pollster = "1.0.1"
 raw-window-handle = "0.6.2"
 deadlib-window = { path = "../deadlib-window" }
 

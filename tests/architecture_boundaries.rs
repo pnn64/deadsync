@@ -5073,6 +5073,20 @@ fn winit_is_private_to_the_window_backend() {
 }
 
 #[test]
+fn wgpu_synchronous_executor_is_dependency_free() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend = root.join("crates/deadlib-render-backend-wgpu");
+    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let source = read_source(backend.join("src/lib.rs")).unwrap();
+    assert!(!manifest.contains("pollster ="));
+    assert!(!lock.contains("name = \"pollster\""));
+    assert!(!source.contains("pollster::"));
+    assert!(source.contains("mod block_on;"));
+    assert!(backend.join("src/block_on.rs").is_file());
+}
+
+#[test]
 fn internal_inline_collections_are_owned_by_deadlib_collection() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");
