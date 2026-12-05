@@ -1118,10 +1118,23 @@ impl<'a> Compiler<'a> {
     }
 
     fn find_live_map(&mut self) -> Result<u16, Error> {
-        let mask = self.function.live;
-        // The high register words cannot have been set in any map of a
-        // function that fits in one word.
-        let narrow = self.function.max <= 64;
+        if self.function.max <= 64 {
+            self.find_live_map_mode::<true>()
+        } else {
+            self.find_live_map_mode::<false>()
+        }
+    }
+    #[inline]
+    fn find_live_map_mode<const NARROW: bool>(&mut self) -> Result<u16, Error> {
+        // All maps in a function that fits in one word have zero upper
+        // words. Keep the ordinary lookup and insertion independent of
+        // the wide mask loads.
+        let mask = if NARROW {
+            [self.function.live[0], 0, 0, 0]
+        } else {
+            self.function.live
+        };
+        let narrow = NARROW;
         if self.function.gc_maps.is_empty() {
             let low = mask[0];
             if low & low.wrapping_add(1) == 0 && (narrow || mask[1..] == [0; 3]) {
