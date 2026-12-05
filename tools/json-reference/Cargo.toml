@@ -1,0 +1,20 @@
+[package]
+name = "json-reference"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Deliberately isolated from the application's dependency graph.
+[workspace]
+
+[features]
+default = ["native"]
+native = ["dep:deadlib-serialize"]
+
+[dependencies]
+deadlib-serialize = { path = "../../crates/deadlib-serialize", optional = true }
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+
+[profile.release]
+lto = true
+panic = "abort"

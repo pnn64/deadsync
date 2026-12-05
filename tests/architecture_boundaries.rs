@@ -5106,6 +5106,25 @@ fn native_xml_readers_are_owned_by_dependency_free_deadlib_serialize() {
 }
 
 #[test]
+fn json_codec_and_reference_tests_have_separate_dependency_graphs() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let codec = root.join("crates/deadlib-serialize");
+    let manifest = read_source(codec.join("Cargo.toml")).unwrap();
+    assert!(!manifest.contains("dependencies]"));
+    assert!(codec.join("src/json/mod.rs").is_file());
+    let lua = read_source(root.join("crates/deadsync-song-lua/src/managers/compat/json.rs")).unwrap();
+    assert!(!lua.contains("serde_json::"));
+    assert!(lua.contains("deadlib_serialize::json"));
+    let reference = root.join("tools/json-reference");
+    assert!(reference.join("tests/parity.rs").is_file());
+    let manifest = read_source(reference.join("Cargo.toml")).unwrap();
+    assert!(manifest.contains("[workspace]"));
+    assert!(manifest.contains("serde_json ="));
+    let workspace = read_source(root.join("Cargo.toml")).unwrap();
+    assert!(workspace.contains("exclude = [\"tools/vulkan-shaders\", \"tools/json-reference\"]"));
+}
+
+#[test]
 fn internal_inline_collections_are_owned_by_deadlib_collection() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");

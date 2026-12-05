@@ -1,8 +1,15 @@
 use crate::protocol::{ADC_MAX, SENSORS};
-use serde::{Deserialize, Serialize};
+use deadlib_serialize::{
+    json::{self, Encode, Writer},
+    json_field,
+};
+use serde::Deserialize;
+#[cfg(test)]
+use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "snake_case")]
 pub enum LightMode {
     Off,
@@ -31,7 +38,19 @@ impl LightMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl Encode for LightMode {
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        writer.string(match self {
+            Self::Off => "off",
+            Self::Input => "input",
+            Self::Chart => "chart",
+            Self::Judgment => "judgment",
+        });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceConfig {
     /// Zero-based player slot, independent of USB enumeration order.
@@ -58,6 +77,21 @@ impl Default for DeviceConfig {
         }
     }
 }
+
+impl Encode for DeviceConfig {
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        writer.object(|object| {
+            object.field_name(json_field!("player"), &self.player);
+            object.field_name(json_field!("enabled"), &self.enabled);
+            object.field_name(json_field!("baseline"), &self.baseline);
+            object.field_name(json_field!("press"), &self.press);
+            object.field_name(json_field!("release"), &self.release);
+            object.field_name(json_field!("sensors_enabled"), &self.sensors_enabled);
+            object.field_name(json_field!("brightness"), &self.brightness);
+            object.field_name(json_field!("lights"), &self.lights);
+        });
+    }
+}
 impl DeviceConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.player > 1 || self.brightness > 100 {
@@ -81,7 +115,8 @@ impl DeviceConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub enabled: bool,
@@ -97,6 +132,20 @@ impl Default for Config {
             ambiguous_serials: Vec::new(),
             devices: BTreeMap::new(),
         }
+    }
+}
+
+impl Encode for Config {
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        writer.object(|object| {
+            object.field_name(json_field!("enabled"), &self.enabled);
+            object.field_name(
+                json_field!("mapping_initialized"),
+                &self.mapping_initialized,
+            );
+            object.field_name(json_field!("ambiguous_serials"), &self.ambiguous_serials);
+            object.field_name(json_field!("devices"), &self.devices);
+        });
     }
 }
 impl Config {
@@ -119,7 +168,7 @@ impl Config {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let bytes = json::to_vec_pretty(self);
         deadlib_platform::atomic_write::write_atomic(path, &bytes).map_err(|e| e.to_string())
     }
 }
@@ -127,6 +176,39 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_config_writer_matches_serde_wire_bytes() {
+        let mut config = Config::default();
+        assert_eq!(json::to_vec(&config), serde_json::to_vec(&config).unwrap());
+        assert_eq!(
+            json::to_vec_pretty(&config),
+            serde_json::to_vec_pretty(&config).unwrap()
+        );
+        config.ambiguous_serials = vec!["CHIP\"123".into(), "café\n".into()];
+        for (i, mode) in [
+            LightMode::Off,
+            LightMode::Input,
+            LightMode::Chart,
+            LightMode::Judgment,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            config.devices.insert(
+                format!("chip{i} 🎵"),
+                DeviceConfig {
+                    baseline: Some([1000; SENSORS]),
+                    lights: mode,
+                    ..DeviceConfig::default()
+                },
+            );
+        }
+        assert_eq!(json::to_vec(&config), serde_json::to_vec(&config).unwrap());
+        let output = json::to_vec_pretty(&config);
+        assert_eq!(output, serde_json::to_vec_pretty(&config).unwrap());
+        assert_eq!(serde_json::from_slice::<Config>(&output).unwrap(), config);
+    }
     #[test]
     fn settings_round_trip_and_invalid_settings_are_preserved() {
         let dir = tempfile::tempdir().unwrap();

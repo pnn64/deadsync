@@ -1,0 +1,21 @@
+//! Owned JSON values, strict UTF-8 parsing, and deterministic JSON writing.
+//!
+//! Objects use sorted string keys; repeated keys keep the last value. Numbers
+//! retain their unsigned, signed or floating-point representation (including
+//! negative zero), and floating point values must be finite. The reader accepts
+//! exactly one document and limits nesting to 127 containers.
+
+mod de;
+mod encode;
+mod float;
+mod scan;
+mod ser;
+mod value;
+
+pub use de::{Error, from_slice, from_str};
+pub use encode::{ArrayWriter, Encode, FieldName, ObjectWriter, Writer};
+pub use ser::{
+    append, append_string, to_string, to_string_pretty, to_vec, to_vec_pretty, to_writer,
+    to_writer_pretty,
+};
+pub use value::{Map, Number, Value};
