@@ -17,7 +17,7 @@ struct TemplateCandidate {
 
 /// Grammar continuations. List-building tasks hold a mark into one of the
 /// parser's scratch stacks; finished lists are published to the AST pools.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Task {
     RootEnd,
     Expect(Kind),
@@ -33,8 +33,8 @@ enum Task {
     LocalNames(u32, usize),
     LocalEnd(u32, usize),
     LocalFunctionName(u32),
-    LocalFunctionBody(u32, Lexeme),
-    LocalFunctionEnd(u32, Lexeme),
+    LocalFunctionBody(u32, usize),
+    LocalFunctionEnd(u32, usize),
     FunctionName(u32),
     FunctionTarget(u32, ExprId),
     FunctionField(u32, ExprId, bool),
@@ -51,11 +51,11 @@ enum Task {
     IfArm(u32, usize, ExprId),
     IfElse(u32, usize),
     ForName(u32),
-    ForChoice(u32, Lexeme),
-    ForStart(u32, Lexeme),
-    ForLimit(u32, Lexeme, ExprId),
-    ForStep(u32, Lexeme, ExprId, ExprId),
-    ForEnd(u32, Lexeme, ExprId, ExprId, Option<ExprId>, u32),
+    ForChoice(u32, usize),
+    ForStart(u32, usize),
+    ForLimit(u32, usize, ExprId),
+    ForStep(u32, usize, ExprId, ExprId),
+    ForEnd(u32, usize, ExprId, ExprId, Option<ExprId>, u32),
     ForNames(u32, usize),
     ForMoreName(u32, usize),
     ForBegin(u32, usize),
@@ -83,7 +83,7 @@ enum Task {
     ParenEnd(u32),
     Suffix(u32, ExprId),
     Field(u32, ExprId),
-    FieldName(u32, ExprId, Lexeme, Option<bool>),
+    FieldName(u32, ExprId, usize, Option<bool>),
     Index(u32, ExprId),
     IndexEnd(u32, ExprId, ExprId),
     FunctionFieldEnd(u32, ExprId, ExprId, bool),
@@ -91,8 +91,8 @@ enum Task {
     ResourceInfix(ExprId, Kind),
     ResourceKey(ExprId),
     MethodName(u32, ExprId),
-    MethodArgs(u32, ExprId, Lexeme),
-    MethodEnd(u32, ExprId, Lexeme, u32),
+    MethodArgs(u32, ExprId, usize),
+    MethodEnd(u32, ExprId, usize, u32),
     CallEnd(u32, ExprId, u32),
     Args,
     ArgsParen(u32),
@@ -106,6 +106,9 @@ enum Task {
     TableSeparator([u32; 2], usize),
     TableEnd([u32; 2], usize),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Task>() <= 48);
 
 /// Parser storage kept between compilations by one owner.
 #[derive(Debug, Default)]
@@ -375,21 +378,6 @@ impl Parser {
         for (stmt, _) in &self.ast.stmts {
             bytes += match stmt {
                 Stmt::LocalFunction(n, _) => n.heap_bytes(),
-                _ => 0,
-            };
-        }
-        for task in &self.tasks {
-            bytes += match task {
-                Task::LocalFunctionEnd(_, n)
-                | Task::LocalFunctionBody(_, n)
-                | Task::ForChoice(_, n)
-                | Task::ForStart(_, n)
-                | Task::ForLimit(_, n, _)
-                | Task::ForStep(_, n, ..)
-                | Task::ForEnd(_, n, ..)
-                | Task::MethodEnd(_, _, n, _)
-                | Task::MethodArgs(_, _, n)
-                | Task::FieldName(_, _, n, _) => n.heap_bytes(),
                 _ => 0,
             };
         }
@@ -715,11 +703,29 @@ impl Parser {
         self.tasks.try_push(Task::Block)?;
         Ok(())
     }
+    // A suspended name occupies the same LIFO scratch stack as open name
+    // lists. Nested lists publish only their own tail; the enclosing task
+    // consumes its parked name when those lists have finished.
+    fn park_task_name(&mut self, name: Lexeme) -> Result<usize, Error> {
+        let index = self.scratch.names.len();
+        self.scratch.names.try_push(name)?;
+        Ok(index)
+    }
+
+    fn take_task_name(&mut self, index: usize) -> Lexeme {
+        assert_eq!(
+            index + 1,
+            self.scratch.names.len(),
+            "pending parser name order"
+        );
+        self.scratch.names.pop().unwrap()
+    }
+
     fn for_body(
         &mut self,
         input: &[u8],
         line: u32,
-        name: Lexeme,
+        name: usize,
         start: ExprId,
         limit: ExprId,
         step: Option<ExprId>,
@@ -729,7 +735,7 @@ impl Parser {
         self.locals += 4;
         self.resources.locals(self.locals);
         self.bindings.hidden(3)?;
-        self.bindings.declare(input, &name)?;
+        self.bindings.declare(input, &self.scratch.names[name])?;
         self.tasks
             .try_push(Task::ForEnd(line, name, start, limit, step, do_line))?;
         self.tasks.try_push(Task::Block)?;
@@ -894,6 +900,7 @@ impl Parser {
         assert!(!self.finished, "a completed parser cannot be resumed");
         loop {
             if self.tasks.is_empty() {
+                debug_assert!(self.scratch.names.is_empty());
                 self.finished = true;
                 self.resources.finish(&mut self.ast);
                 if !self.keep {
@@ -1075,6 +1082,7 @@ impl Parser {
                 }
                 Task::LocalFunctionName(line) => {
                     let name = self.expect(Kind::Name)?.text;
+                    let name = self.park_task_name(name)?;
                     self.tasks.try_push(Task::LocalFunctionBody(line, name))?;
                 }
                 Task::LocalFunctionBody(line, name) => {
@@ -1082,12 +1090,13 @@ impl Parser {
                     self.account(input, |r, _| r.reserve(1))?;
                     self.locals += 1;
                     self.resources.locals(self.locals);
-                    self.bindings.declare(input, &name)?;
+                    self.bindings.declare(input, &self.scratch.names[name])?;
                     self.tasks.try_push(Task::LocalFunctionEnd(line, name))?;
                     self.tasks
                         .try_push(Task::Function(self.current().end_line, false))?;
                 }
                 Task::LocalFunctionEnd(line, name) => {
+                    let name = self.take_task_name(name);
                     self.statement(Stmt::LocalFunction(name, self.expr), line)?
                 }
                 Task::FunctionName(line) => {
@@ -1108,6 +1117,7 @@ impl Parser {
                 }
                 Task::FunctionField(line, id, method) => {
                     let name = self.expect(Kind::Name)?.text;
+                    let name = self.park_task_name(name)?;
                     self.tasks
                         .try_push(Task::FieldName(line, id, name, Some(method)))?;
                 }
@@ -1209,6 +1219,7 @@ impl Parser {
                 }
                 Task::ForName(line) => {
                     let name = self.expect(Kind::Name)?.text;
+                    let name = self.park_task_name(name)?;
                     self.tasks.try_push(Task::ForChoice(line, name))?;
                 }
                 Task::ForChoice(line, name) => {
@@ -1232,9 +1243,8 @@ impl Parser {
                                 events.try_push(NativeRootEvent::Anchor(RootText::Static(name)))?;
                             }
                         }
-                        let names = self.scratch.names.len();
-                        self.scratch.names.try_push(name)?;
-                        self.tasks.try_push(Task::ForNames(line, names))?;
+                        debug_assert_eq!(name + 1, self.scratch.names.len());
+                        self.tasks.try_push(Task::ForNames(line, name))?;
                     } else {
                         return Err(self.error("'=' or 'in' expected"));
                     }
@@ -1271,7 +1281,8 @@ impl Parser {
                     self.resources.locals(self.locals);
                     self.bindings.truncate(self.locals);
                     let body = std::mem::take(&mut self.body);
-                    let name = self.ast.add_name(name)?;
+                    let pending_name = self.take_task_name(name);
+                    let name = self.ast.add_name(pending_name)?;
                     let values = self.for_values(start, limit, step)?;
                     self.statement(
                         Stmt::For {
@@ -1680,9 +1691,11 @@ impl Parser {
                 },
                 Task::Field(line, id) => {
                     let name = self.expect(Kind::Name)?.text;
+                    let name = self.park_task_name(name)?;
                     self.tasks.try_push(Task::FieldName(line, id, name, None))?;
                 }
                 Task::FieldName(line, id, name, method) => {
+                    let name = self.take_task_name(name);
                     let key = self.expression(input, Expr::String(name), line)?;
                     self.tasks.try_push(match method {
                         Some(method) => Task::FunctionFieldEnd(line, id, key, method),
@@ -1701,12 +1714,15 @@ impl Parser {
                 }
                 Task::MethodName(line, id) => {
                     let name = self.expect(Kind::Name)?.text;
+                    let name = self.park_task_name(name)?;
                     self.tasks.try_push(Task::MethodArgs(line, id, name))?;
                 }
-                Task::MethodArgs(line, id, mut name) => {
-                    let symbol = self.bindings.name(input, name.bytes(input));
+                Task::MethodArgs(line, id, name) => {
+                    let symbol = self
+                        .bindings
+                        .name(input, self.scratch.names[name].bytes(input));
                     let slot = self.account(input, |r, cx| r.method(id, symbol, cx))?;
-                    name.set_string_slot(slot);
+                    self.scratch.names[name].set_string_slot(slot);
                     self.tasks.try_push(Task::MethodEnd(
                         line,
                         id,
@@ -1717,7 +1733,8 @@ impl Parser {
                 }
                 Task::MethodEnd(line, id, name, call_line) => {
                     let args = std::mem::take(&mut self.list);
-                    let name = self.ast.add_name(name)?;
+                    let pending_name = self.take_task_name(name);
+                    let name = self.ast.add_name(pending_name)?;
                     let call =
                         self.expression(input, Expr::Method(id, name, args, call_line), line)?;
                     self.tasks.try_push(Task::Suffix(line, call))?;
@@ -1934,6 +1951,33 @@ mod tests {
             streamed(source.as_bytes(), [source.len()])
         );
     }
+    #[test]
+    fn suspended_names_share_the_inner_list_stack() {
+        let source = br#"
+local function outer(n)
+    local t = {m = function(self, x) return x end}
+    local a,b = t:m((function(x)
+        local function inner(y) return y end
+        return inner(x)
+    end)(n)), n
+    for i=1,a do
+        for k,v in pairs({a,b}) do
+            local function nested(z) return t:m(z) end
+            n = n + nested(v)
+        end
+    end
+    return n
+end
+return outer(2)
+"#;
+        let expected = streamed(source, [source.len()]);
+        assert!(expected.is_ok());
+        for split in 0..=source.len() {
+            assert_eq!(streamed(source, [split, source.len()]), expected);
+        }
+        assert_eq!(streamed(source, 0..=source.len()), expected);
+    }
+
     #[test]
     fn syntax_errors_stop_before_requesting_unused_input() {
         let mut vm = crate::Vm::new();
