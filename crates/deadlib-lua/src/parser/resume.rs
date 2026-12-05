@@ -349,8 +349,8 @@ impl Parser {
     }
     pub(crate) fn arena_bytes(&self) -> usize {
         self.tasks.capacity() * std::mem::size_of::<Task>()
-            + self.ast.exprs.capacity() * std::mem::size_of::<(Expr, SourceSpan)>()
-            + self.ast.stmts.capacity() * std::mem::size_of::<(Stmt, u32)>()
+            + self.ast.exprs.allocated_capacity() * std::mem::size_of::<(Expr, SourceSpan)>()
+            + self.ast.stmts.allocated_capacity() * std::mem::size_of::<(Stmt, u32)>()
             + self.ast.list_bytes()
             + self.scratch.heap_bytes()
             + self.scanner.heap_bytes()
@@ -404,7 +404,7 @@ impl Parser {
             8
         };
         let expressions = source / stride + 8;
-        fallible::reserve(&mut self.ast.exprs, expressions)?;
+        self.ast.exprs.try_reserve(expressions)?;
         // The complete parser reuses accounting slots between root statements
         // and wide table fields. Short inputs keep the original size estimate.
         self.resources
@@ -417,7 +417,7 @@ impl Parser {
         // Its fields occupy a separate arena, so reserve statements and lists
         // at the usual rate only up to the source-reuse limit.
         let auxiliary_source = source.min(SOURCE_REUSE_LIMIT);
-        fallible::reserve(&mut self.ast.stmts, auxiliary_source / 32 + 4)?;
+        self.ast.stmts.try_reserve(auxiliary_source / 32 + 4)?;
         fallible::reserve(&mut self.ast.ids, auxiliary_source / 8 + 8)?;
         Ok(())
     }
@@ -764,8 +764,8 @@ impl Parser {
     ) -> Option<&mut [std::mem::MaybeUninit<u32>]> {
         use crate::memory::PackedCode;
         debug_assert!(self.finished && self.ast.exprs.is_empty());
-        PackedCode::fits_scratch(count, &self.ast.exprs)
-            .then(|| PackedCode::scratch_words(count, &mut self.ast.exprs))
+        PackedCode::fits_ast_scratch(count, &self.ast.exprs)
+            .then(|| PackedCode::ast_scratch_words(count, &mut self.ast.exprs))
     }
 
     pub(crate) fn discard_reader_input(&mut self) -> Result<(), Error> {

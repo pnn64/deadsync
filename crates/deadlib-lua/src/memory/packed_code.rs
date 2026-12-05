@@ -84,6 +84,26 @@ impl PackedCode {
         Ok(())
     }
 
+    pub(crate) fn fits_ast_scratch<T>(count: usize, arena: &super::AstBuffer<T>) -> bool {
+        align_of::<T>() >= align_of::<Word>()
+            && count
+                .checked_mul(size_of::<Instruction>())
+                .is_some_and(|bytes| bytes <= arena.capacity() * size_of::<T>())
+    }
+
+    pub(crate) fn ast_scratch_words<T>(
+        count: usize,
+        arena: &mut super::AstBuffer<T>,
+    ) -> &mut [Word] {
+        assert!(Self::fits_ast_scratch(count, arena));
+        arena.clear();
+        // SAFETY: the arena owns or exclusively borrows its aligned capacity.
+        // Its cleared length exposes no initialized values into this view.
+        unsafe {
+            slice::from_raw_parts_mut(arena.allocation_ptr().cast(), count * Self::WORDS_PER_CODE)
+        }
+    }
+
     pub(crate) fn fits_scratch<T>(count: usize, arena: &Vec<T>) -> bool {
         align_of::<T>() >= align_of::<Word>()
             && count

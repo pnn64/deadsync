@@ -14,6 +14,8 @@ use std::{
     },
 };
 
+mod ast_buffer;
+pub(crate) use ast_buffer::AstBuffer;
 mod buffer;
 pub(crate) mod capture_pool;
 mod hash_slots;

@@ -76,6 +76,62 @@ impl Parser {
         !self.started && self.keep && self.native_events.is_none()
     }
 
+    /// # Safety
+    /// The synchronous work must not move the AST or either syntax arena out
+    /// of this parser, or expose its storage to another thread. It may grow,
+    /// clear, read and write the arenas normally.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn with_closed_scratch<T>(
+        &mut self,
+        source_len: usize,
+        work: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if !(128..=512).contains(&(source_len / 32 + 8))
+            || source_len / 64 + 4 > 256
+            || crate::memory::compilation::active()
+            || (self.ast.exprs.capacity() != 0 && self.ast.stmts.capacity() != 0)
+        {
+            return work(self);
+        }
+        // SAFETY: the caller accepts the same scoped-workspace contract.
+        unsafe { self.with_stack_syntax(work) }
+    }
+
+    #[allow(unsafe_code)]
+    #[inline(never)]
+    unsafe fn with_stack_syntax<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        use std::{mem::MaybeUninit, ptr::NonNull};
+        let mut expressions = [const { MaybeUninit::<(Expr, SourceSpan)>::uninit() }; 512];
+        let mut statements = [const { MaybeUninit::<(Stmt, u32)>::uninit() }; 256];
+        struct Detach<'a>(&'a mut Parser);
+        impl Drop for Detach<'_> {
+            fn drop(&mut self) {
+                self.0.ast.exprs.detach();
+                self.0.ast.stmts.detach();
+            }
+        }
+        let attached = Detach(self);
+        // SAFETY: both arrays have stable addresses for this synchronous work.
+        // The guard clears any remaining attached values before the arrays go
+        // out of scope, including on errors and unwinding. A spilled arena
+        // owns its heap storage and is preserved for subsequent compilation.
+        unsafe {
+            if attached.0.ast.exprs.capacity() == 0 {
+                attached.0.ast.exprs.attach(
+                    NonNull::new(expressions.as_mut_ptr().cast()).unwrap(),
+                    expressions.len(),
+                );
+            }
+            if attached.0.ast.stmts.capacity() == 0 {
+                attached.0.ast.stmts.attach(
+                    NonNull::new(statements.as_mut_ptr().cast()).unwrap(),
+                    statements.len(),
+                );
+            }
+        }
+        work(&mut *attached.0)
+    }
+
     /// Parse batches of statements at the root and within unconditional
     /// blocks, recycling syntax while preserving scopes and resource counts.
     pub(crate) fn visit_statement_batches(
@@ -94,8 +150,8 @@ impl Parser {
         // A fraction of the normal arena estimate handles most individual
         // statements without reserving space for the whole syntax tree.
         let expressions = input.len() / 32 + 8;
-        fallible::reserve(&mut self.ast.exprs, expressions)?;
-        fallible::reserve(&mut self.ast.stmts, input.len() / 64 + 4)?;
+        self.ast.exprs.try_reserve(expressions)?;
+        self.ast.stmts.try_reserve(input.len() / 64 + 4)?;
         fallible::reserve(&mut self.ast.ids, input.len() / 16 + 8)?;
         fallible::reserve(&mut self.ast.names, input.len() / 64 + 4)?;
         self.resources.reserve_values(expressions.min(256))?;
