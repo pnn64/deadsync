@@ -802,6 +802,7 @@ pub struct Vm {
     call_slots: u16,
     strings: Strings,
     tables: Arena<Table>,
+    recycled_hashes: crate::table::RecycledHashes,
     globals: TableId,
     registry: TableId,
     top: usize,
@@ -945,6 +946,7 @@ impl Vm {
             call_slots: 8,
             strings: Strings::new_in(memory.clone()),
             tables,
+            recycled_hashes: crate::table::RecycledHashes::default(),
             globals,
             registry,
             top: 0,
@@ -1440,9 +1442,12 @@ impl Vm {
         self.reserve_gc_table_write(id, key, value)?;
         let table = &mut self.tables[slot_index(id.0)];
         let before = table.heap_bytes();
-        let result = table.set_with_native_hash(key, value, |id| {
-            Table::native_string_hash(&self.strings.bytes[slot_index(id.0)])
-        });
+        let result = table.set_with_recycled_hash(
+            key,
+            value,
+            |id| Table::native_string_hash(&self.strings.bytes[slot_index(id.0)]),
+            &mut self.recycled_hashes,
+        );
         let after = table.heap_bytes();
         self.note_table_resize(before, after);
         if let Err(error) = result {
@@ -1561,12 +1566,13 @@ impl Vm {
         records: usize,
         needs_trace: bool,
     ) -> Result<TableId, Error> {
-        let create = if self.lua51_table_order {
-            Table::with_native51_capacity
+        let memory = self.tables.memory().clone();
+        let table = if self.lua51_table_order {
+            Table::with_native51_capacity(array, records, memory)
         } else {
-            Table::with_capacity_in
-        };
-        let table = create(array, records, self.tables.memory().clone()).map_err(|error| {
+            Table::with_recycled_capacity(array, records, memory, &mut self.recycled_hashes)
+        }
+        .map_err(|error| {
             if error.kind() == ErrorKind::Memory {
                 self.memory_failure()
             } else {

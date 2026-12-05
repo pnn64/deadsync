@@ -812,6 +812,7 @@ impl Vm {
             + self.strings.packed.capacity() * size_of::<Shared<Buffer<u8>>>()
             + self.strings.short.heap_bytes();
         payload += self.object_payload_bytes;
+        payload += self.recycled_hashes.heap_bytes();
         payload += self.io.heap_bytes();
         let mut control = self.registers.capacity() * std::mem::size_of::<Value>()
             + self.frames.capacity() * std::mem::size_of::<Frame>()
@@ -2197,9 +2198,11 @@ impl Vm {
             let count = match self.gc.sweep_arena {
                 0 => {
                     let bytes = &mut self.object_payload_bytes;
+                    let recycled = &mut self.recycled_hashes;
                     self.tables
                         .sweep_with(&mut cursor, budget, |tables, index| {
                             *bytes -= tables[index].heap_bytes();
+                            recycled.recycle(&mut tables[index]);
                         })
                 }
                 1 => {

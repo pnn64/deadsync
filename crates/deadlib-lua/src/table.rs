@@ -674,7 +674,9 @@ impl HashPart {
             } else {
                 capacity.next_power_of_two()
             };
-            return self.entries.try_reserve_exact(next.max(needed) - self.entries.len());
+            return self
+                .entries
+                .try_reserve_exact(next.max(needed) - self.entries.len());
         }
         self.entries.try_reserve(needed - self.entries.len())
     }
@@ -716,6 +718,64 @@ impl HashPart {
             }
         }
         entry.value
+    }
+}
+
+/// Retain only the smallest keyed allocations from completed collections.
+/// Their initialized lengths are empty, so the spare owns no Lua references.
+#[derive(Debug)]
+pub(crate) struct RecycledHashes {
+    entries: [Option<Unique<HashPart, HASH_STORAGE_WORDS>>; 16],
+    len: usize,
+}
+
+impl Default for RecycledHashes {
+    fn default() -> Self {
+        Self {
+            entries: [const { None }; 16],
+            len: 0,
+        }
+    }
+}
+
+impl RecycledHashes {
+    #[inline]
+    fn attach(&mut self, table: &mut Table) {
+        if self.len != 0
+            && table.hash.is_none()
+            && !table.native51
+            && table.array.memory().uses_global_allocator()
+        {
+            self.len -= 1;
+            table.hash = self.entries[self.len].take();
+        }
+    }
+
+    pub(crate) fn recycle(&mut self, table: &mut Table) {
+        if self.len == self.entries.len()
+            || table.native51
+            || !table.array.memory().uses_global_allocator()
+            || !table.hash.as_ref().is_some_and(|part| {
+                part.entries.allocated_capacity() == 0
+                    && part.slots.heap_bytes() == 0
+                    && part.unpublished_rows.is_none()
+            })
+        {
+            return;
+        }
+        let mut part = table.hash.take().expect("eligible keyed allocation");
+        part.entries.clear();
+        part.slots.clear();
+        part.native_dead_keys = 0;
+        part.last_free = 0;
+        part.may_have_array_keys = false;
+        part.next_hash_hint.store(0, Ordering::Relaxed);
+        self.entries[self.len] = Some(part);
+        self.len += 1;
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.len * Unique::<HashPart, HASH_STORAGE_WORDS>::allocation_bytes(&Memory::default())
     }
 }
 
@@ -806,6 +866,24 @@ impl Table {
         Self::with_capacity_in(array, records, Memory::default())
     }
     pub fn with_capacity_in(array: usize, records: usize, memory: Memory) -> Result<Self, Error> {
+        Self::with_capacity_pool(array, records, memory, None)
+    }
+
+    pub(crate) fn with_recycled_capacity(
+        array: usize,
+        records: usize,
+        memory: Memory,
+        spare: &mut RecycledHashes,
+    ) -> Result<Self, Error> {
+        Self::with_capacity_pool(array, records, memory, Some(spare))
+    }
+
+    fn with_capacity_pool(
+        array: usize,
+        records: usize,
+        memory: Memory,
+        spare: Option<&mut RecycledHashes>,
+    ) -> Result<Self, Error> {
         let failed = Error::memory;
         let mut table = Self::new_in(memory);
         table
@@ -819,6 +897,9 @@ impl Table {
         }
         if records != 0 {
             let slots = Self::record_slots(records).ok_or_else(failed)?;
+            if let Some(spare) = spare {
+                spare.attach(&mut table);
+            }
             let part = table.ensure_hash_part()?;
             part.entries
                 .try_reserve_exact(records)
@@ -2416,6 +2497,26 @@ impl Table {
         value: Value,
         string_hash: impl FnOnce(StringId) -> u32,
     ) -> Result<(), Error> {
+        self.set_with_hash_pool(key, value, string_hash, None)
+    }
+
+    pub(crate) fn set_with_recycled_hash(
+        &mut self,
+        key: Value,
+        value: Value,
+        string_hash: impl FnOnce(StringId) -> u32,
+        spare: &mut RecycledHashes,
+    ) -> Result<(), Error> {
+        self.set_with_hash_pool(key, value, string_hash, Some(spare))
+    }
+
+    fn set_with_hash_pool(
+        &mut self,
+        key: Value,
+        value: Value,
+        string_hash: impl FnOnce(StringId) -> u32,
+        spare: Option<&mut RecycledHashes>,
+    ) -> Result<(), Error> {
         let k = Self::checked_key(key)?;
         if self.native51 {
             return self.native_set(k, value, string_hash);
@@ -2548,6 +2649,11 @@ impl Table {
         } else {
             self.hash_part().slots.len()
         };
+        if self.hash.is_none()
+            && let Some(spare) = spare
+        {
+            spare.attach(self);
+        }
         let part = self.ensure_hash_part()?;
         if live + 1 > part.entries.capacity() {
             part.grow_records(live + 1, slots)?;
@@ -2903,6 +3009,56 @@ mod allocation_tests {
     use crate::allocation_probe::probe;
     fn hash_key(n: i32) -> Value {
         Value::Number(-f64::from(n))
+    }
+
+    #[test]
+    fn recycled_inline_hashes_clear_entries_and_reuse_the_same_block() {
+        let mut spare = RecycledHashes::default();
+        let mut old = Table::with_capacity(0, INLINE_HASH_ENTRIES).unwrap();
+        let key = Value::String(StringId(1 << 32 | 17));
+        old.set(key, Value::Boolean(true)).unwrap();
+        old.set(hash_key(3), Value::Number(5.0)).unwrap();
+        old.set(hash_key(2), Value::Nil).unwrap();
+        let address = old.hash_part() as *const HashPart;
+        let bytes = old.heap_bytes();
+        spare.recycle(&mut old);
+        assert!(old.hash.is_none());
+        assert_eq!(spare.heap_bytes(), bytes);
+
+        let mut fresh = Table::new_in(Memory::default());
+        fresh
+            .set_with_recycled_hash(Value::Number(1.0), Value::Nil, |_| 0, &mut spare)
+            .unwrap();
+        assert_eq!(spare.heap_bytes(), bytes);
+        let (result, stats) = probe(1, || {
+            fresh.set_with_recycled_hash(hash_key(1), Value::Boolean(false), |_| 0, &mut spare)
+        });
+        result.unwrap();
+        assert_eq!(stats.attempts, 0);
+        assert_eq!(fresh.hash_part() as *const HashPart, address);
+        assert_eq!(spare.heap_bytes(), 0);
+        assert_eq!(fresh.get(key), Value::Nil);
+        assert_eq!(fresh.get(hash_key(3)), Value::Nil);
+        assert_eq!(
+            fresh.next(Value::Nil).unwrap(),
+            Some((hash_key(1), Value::Boolean(false)))
+        );
+        assert_eq!(fresh.next(hash_key(1)).unwrap(), None);
+
+        spare.recycle(&mut fresh);
+        let (result, stats) = probe(1, || {
+            Table::with_recycled_capacity(0, INLINE_HASH_ENTRIES, Memory::default(), &mut spare)
+        });
+        let mut fresh = result.unwrap();
+        assert_eq!(stats.attempts, 0);
+        assert_eq!(fresh.hash_part() as *const HashPart, address);
+        assert_eq!(fresh.next(Value::Nil).unwrap(), None);
+        for n in 1..=17 {
+            fresh.set(hash_key(n), Value::Number(f64::from(n))).unwrap();
+        }
+        check_hash(&fresh, 17);
+        spare.recycle(&mut fresh);
+        assert_eq!(spare.heap_bytes(), 0, "large keyed storage is not retained");
     }
 
     #[test]
@@ -3518,7 +3674,9 @@ mod allocation_tests {
         table.set(Value::Number(-17.0), Value::Nil).unwrap();
         assert!(!table.matches_integer_identity(40, -1, 80));
         assert!(table.matches_integer_identity(40, -1, 57));
-        table.set(Value::Number(17.0), Value::Boolean(false)).unwrap();
+        table
+            .set(Value::Number(17.0), Value::Boolean(false))
+            .unwrap();
         assert!(!table.matches_integer_identity(40, -1, 57));
     }
 
