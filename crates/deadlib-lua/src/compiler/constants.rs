@@ -42,6 +42,54 @@ fn bucket_index_mask(buckets: usize) -> u32 {
     }
 }
 
+trait LookupKey {
+    fn lookup_hash(&self) -> Option<usize>;
+    fn matches_constant(&self, value: &Constant, strings: &[u8]) -> bool;
+}
+impl LookupKey for Key<'_> {
+    #[inline]
+    fn lookup_hash(&self) -> Option<usize> {
+        self.hash()
+    }
+    #[inline]
+    fn matches_constant(&self, value: &Constant, strings: &[u8]) -> bool {
+        self.matches(value, strings)
+    }
+}
+impl LookupKey for f64 {
+    #[inline]
+    fn lookup_hash(&self) -> Option<usize> {
+        number_hash(*self)
+    }
+    #[inline]
+    fn matches_constant(&self, value: &Constant, _: &[u8]) -> bool {
+        matches!(value, Constant::Number(other) if *other == *self)
+    }
+}
+impl LookupKey for &[u8] {
+    #[inline]
+    fn lookup_hash(&self) -> Option<usize> {
+        Some(crate::hash::hash_bytes(self) as usize)
+    }
+    #[inline]
+    fn matches_constant(&self, value: &Constant, strings: &[u8]) -> bool {
+        value.string(strings).is_some_and(|other| other == *self)
+    }
+}
+#[inline]
+fn mix_bits(bits: u64) -> usize {
+    let hash = (bits ^ (bits >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (hash ^ (hash >> 32)) as usize
+}
+#[inline]
+fn number_hash(v: f64) -> Option<usize> {
+    if v.is_nan() {
+        return None;
+    }
+    Some(mix_bits(
+        0x165667b19e3779f9 ^ if v == 0.0 { 0 } else { v.to_bits() },
+    ))
+}
 impl<'a> Key<'a> {
     fn from_constant(value: &'a Constant, strings: &'a [u8]) -> Self {
         match value {
@@ -66,16 +114,14 @@ impl<'a> Key<'a> {
         let bits = match self {
             Self::Nil => 0x9e3779b97f4a7c15,
             Self::Boolean(v) => 0xc2b2ae3d27d4eb4f ^ u64::from(v),
-            Self::Number(v) if v.is_nan() => return None,
             // Numeric equality merges both zero signs; the stored first value
             // and the compiler's existing zero-sign selection are unchanged.
-            Self::Number(v) => 0x165667b19e3779f9 ^ if v == 0.0 { 0 } else { v.to_bits() },
+            Self::Number(v) => return number_hash(v),
             Self::String(bytes) => return Some(crate::hash::hash_bytes(bytes) as usize),
         };
         // Fold the high bits down before multiplying. Nearby integral and
         // fractional constants often share their low representation bits.
-        let hash = (bits ^ (bits >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        Some((hash ^ (hash >> 32)) as usize)
+        Some(mix_bits(bits))
     }
 }
 
@@ -183,20 +229,20 @@ impl Constants {
         Ok(())
     }
     #[inline]
-    fn lookup(&mut self, key: Key<'_>) -> Result<Entry, Error> {
+    fn lookup(&mut self, key: impl LookupKey) -> Result<Entry, Error> {
         // A zero slot reserves one encoding. Preserve the original complete
         // u32 ID range by using the linear path at its last representable ID.
         if self.values.len() < INDEX_AT || self.values.len() >= u32::MAX as usize {
             return Ok(self
                 .values
                 .iter()
-                .position(|v| key.matches(v, &self.strings))
+                .position(|v| key.matches_constant(v, &self.strings))
                 .map_or(Entry::Vacant(LINEAR, 0), |id| Entry::Present(id as u32)));
         }
         if self.slots.is_empty() {
             self.rebuild()?;
         }
-        let Some(hash) = key.hash() else {
+        let Some(hash) = key.lookup_hash() else {
             return Ok(Entry::Vacant(LINEAR, 0));
         };
         let mask = self.slots.len() - 1;
@@ -211,7 +257,7 @@ impl Constants {
             }
             if entry & tag_mask == tag {
                 let id = (entry & index_mask) - 1;
-                if key.matches(&self.values[id as usize], &self.strings) {
+                if key.matches_constant(&self.values[id as usize], &self.strings) {
                     return Ok(Entry::Present(id));
                 }
             }
@@ -237,14 +283,19 @@ impl Constants {
         if matches!(key, Key::String(_)) {
             self.enable_string_lookup();
         }
-        match self.lookup(key)? {
+        let entry = match key {
+            Key::Number(value) => self.lookup(value)?,
+            Key::String(bytes) => self.lookup(bytes)?,
+            key => self.lookup(key)?,
+        };
+        match entry {
             Entry::Present(id) => Ok(Some(id)),
             Entry::Vacant(slot, tag) => self.append(value, slot, tag),
         }
     }
     pub fn string(&mut self, bytes: &[u8]) -> Result<Option<u32>, Error> {
         self.enable_string_lookup();
-        match self.lookup(Key::String(bytes))? {
+        match self.lookup(bytes)? {
             Entry::Present(id) => Ok(Some(id)),
             Entry::Vacant(slot, tag) => self.append_string(bytes, slot, tag),
         }

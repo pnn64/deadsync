@@ -14,9 +14,10 @@ const _: () = {
     assert!((size_of::<Instruction>() + size_of::<InstructionMetadata>()) % size_of::<Word>() == 0);
 };
 
-/// The common record stores two eight-bit map IDs, a fourteen-bit source
-/// line and a flag for the usual hook at that same line. Larger IDs or
-/// lines and unequal hook lines retain every u32 bit in an overflow record.
+/// Small map pairs use twenty line bits and a same-line hook flag. An
+/// alternate layout has two eight-bit map IDs and thirteen line bits.
+/// Larger IDs or lines and unequal hook lines preserve every u32 bit
+/// in an overflow record.
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(transparent)]
 pub(crate) struct CompactMetadata(u32);
@@ -27,32 +28,30 @@ impl CompactMetadata {
     const INDEX_LIMIT: u32 = 1 << 30;
     const HOOK: u32 = 1 << 30;
     const EXT_HOOK: u32 = 1 << 29;
-    const EXT_LINE_MASK: u32 = 0x7ffff;
-    const EXT_MAP_MASK: u32 = 0x3ff;
-    const LINE_MASK: u32 = 0x3fff;
-    const MAP_MASK: u32 = 0xffff;
+    const EXT_LINE_MASK: u32 = 0x1fff;
+    const EXT_MAP_MASK: u32 = 0xffff;
+    const LINE_MASK: u32 = 0xfffff;
+    const MAP_MASK: u32 = 0x3ff;
 
     #[inline]
     fn common(line: u32, hook: u32, live: u32) -> Option<Self> {
         if hook != 0 && hook != line {
             return None;
         }
-        if line <= Self::LINE_MASK && live & 0xff00_ff00 == 0 {
+        if line <= Self::LINE_MASK && live & 0xffe0_ffe0 == 0 {
             Some(Self(
-                (line << 16)
+                (line << 10)
                     | (u32::from(hook != 0) << 30)
-                    | (live & 0xff)
-                    | ((live >> 8) & 0xff00),
-            ))
-        } else if line <= Self::EXT_LINE_MASK && live & 0xffe0_ffe0 == 0 {
-            // Wide sources often reuse a handful of register maps. Keep
-            // nineteen line bits and two five-bit map IDs directly encoded.
-            Some(Self(
-                Self::EXTENDED
-                    | (line << 10)
-                    | (u32::from(hook != 0) << 29)
                     | (live & 0x1f)
                     | ((live >> 11) & 0x3e0),
+            ))
+        } else if line <= Self::EXT_LINE_MASK && live & 0xff00_ff00 == 0 {
+            Some(Self(
+                Self::EXTENDED
+                    | (line << 16)
+                    | (u32::from(hook != 0) << 29)
+                    | (live & 0xff)
+                    | ((live >> 8) & 0xff00),
             ))
         } else {
             None
@@ -68,7 +67,7 @@ impl CompactMetadata {
     }
     #[inline(always)]
     fn ext_line(self) -> u32 {
-        (self.0 >> 10) & Self::EXT_LINE_MASK
+        (self.0 >> 16) & Self::EXT_LINE_MASK
     }
     #[inline(always)]
     fn ext_hook(self) -> u32 {
@@ -76,11 +75,11 @@ impl CompactMetadata {
     }
     #[inline(always)]
     fn ext_live(self) -> u32 {
-        (self.0 & 0x1f) | ((self.0 & 0x3e0) << 11)
+        (self.0 & 0xff) | ((self.0 & 0xff00) << 8)
     }
     #[inline(always)]
     fn common_line(self) -> u32 {
-        (self.0 >> 16) & Self::LINE_MASK
+        (self.0 >> 10) & Self::LINE_MASK
     }
     #[inline(always)]
     fn common_hook(self) -> u32 {
@@ -88,7 +87,7 @@ impl CompactMetadata {
     }
     #[inline(always)]
     fn common_live(self) -> u32 {
-        (self.0 & 0xff) | ((self.0 & 0xff00) << 8)
+        (self.0 & 0x1f) | ((self.0 & 0x3e0) << 11)
     }
     #[inline(always)]
     fn index(self) -> usize {
@@ -202,20 +201,20 @@ impl MetadataPool {
         before: u16,
         after: u16,
     ) -> Result<CompactMetadata, Error> {
-        if line <= CompactMetadata::LINE_MASK && (before | after) <= 0xff {
+        if line <= CompactMetadata::LINE_MASK && (before | after) <= 0x1f {
             Ok(CompactMetadata(
-                (line << 16)
+                (line << 10)
                     | (u32::from(hook) << 30)
                     | u32::from(before)
-                    | (u32::from(after) << 8),
+                    | (u32::from(after) << 5),
             ))
-        } else if line <= CompactMetadata::EXT_LINE_MASK && (before | after) <= 0x1f {
+        } else if line <= CompactMetadata::EXT_LINE_MASK && (before | after) <= 0xff {
             Ok(CompactMetadata(
                 CompactMetadata::EXTENDED
-                    | (line << 10)
+                    | (line << 16)
                     | (u32::from(hook) << 29)
                     | u32::from(before)
-                    | (u32::from(after) << 5),
+                    | (u32::from(after) << 8),
             ))
         } else {
             self.encode_wide(
@@ -273,7 +272,7 @@ impl MetadataPool {
             }
             if line <= CompactMetadata::LINE_MASK && old.common_hook() == 0 {
                 return Ok(CompactMetadata(
-                    (old.0 & CompactMetadata::MAP_MASK) | (line << 16),
+                    (old.0 & CompactMetadata::MAP_MASK) | (line << 10),
                 ));
             }
         }
@@ -285,7 +284,7 @@ impl MetadataPool {
                 return Ok(CompactMetadata(
                     CompactMetadata::EXTENDED
                         | (old.0 & CompactMetadata::EXT_MAP_MASK)
-                        | (line << 10),
+                        | (line << 16),
                 ));
             }
         }
@@ -317,28 +316,16 @@ impl MetadataPool {
         old: CompactMetadata,
         line: u32,
     ) -> Result<CompactMetadata, Error> {
-        if old.narrow() {
-            let maps = old.0 & CompactMetadata::MAP_MASK;
-            if line <= CompactMetadata::LINE_MASK {
-                return Ok(CompactMetadata(maps | (line << 16) | CompactMetadata::HOOK));
-            }
-            // A template copied into a later line of a large constructor
-            // can keep its small maps without decoding the full u32 pair.
-            if line <= CompactMetadata::EXT_LINE_MASK && maps & 0xe0e0 == 0 {
-                return Ok(CompactMetadata(
-                    CompactMetadata::EXTENDED
-                        | CompactMetadata::EXT_HOOK
-                        | (line << 10)
-                        | (maps & 0x1f)
-                        | ((maps >> 3) & 0x3e0),
-                ));
-            }
+        if old.narrow() && line <= CompactMetadata::LINE_MASK {
+            return Ok(CompactMetadata(
+                (old.0 & CompactMetadata::MAP_MASK) | (line << 10) | CompactMetadata::HOOK,
+            ));
         }
         if old.extended() && line <= CompactMetadata::EXT_LINE_MASK {
             return Ok(CompactMetadata(
                 CompactMetadata::EXTENDED
                     | (old.0 & CompactMetadata::EXT_MAP_MASK)
-                    | (line << 10)
+                    | (line << 16)
                     | CompactMetadata::EXT_HOOK,
             ));
         }
@@ -351,11 +338,11 @@ impl MetadataPool {
         old: CompactMetadata,
         after: u16,
     ) -> Result<CompactMetadata, Error> {
-        if old.narrow() && after <= 0xff {
-            return Ok(CompactMetadata((old.0 & !0xff00) | (u32::from(after) << 8)));
-        }
-        if old.extended() && after <= 0x1f {
+        if old.narrow() && after <= 0x1f {
             return Ok(CompactMetadata((old.0 & !0x3e0) | (u32::from(after) << 5)));
+        }
+        if old.extended() && after <= 0xff {
+            return Ok(CompactMetadata((old.0 & !0xff00) | (u32::from(after) << 8)));
         }
         self.replace_after_rare(old, after)
     }
@@ -416,9 +403,9 @@ impl<'a> MetadataView<'a> {
     pub(crate) fn invalid_live_maps(self, count: usize) -> bool {
         self.values.iter().any(|&m| {
             if m.narrow() {
-                (m.0 & 0xff) as usize >= count || ((m.0 >> 8) & 0xff) as usize >= count
-            } else if m.extended() {
                 (m.0 & 0x1f) as usize >= count || ((m.0 >> 5) & 0x1f) as usize >= count
+            } else if m.extended() {
+                (m.0 & 0xff) as usize >= count || ((m.0 >> 8) & 0xff) as usize >= count
             } else {
                 let live = self.extra[m.index()][2];
                 (live as u16 as usize) >= count || (live >> 16) as usize >= count
@@ -764,7 +751,7 @@ impl PackedCode {
                 if line <= CompactMetadata::LINE_MASK {
                     self.words[offset] = Word::new(
                         (info.0 & (CompactMetadata::MAP_MASK | CompactMetadata::HOOK))
-                            | (line << 16),
+                            | (line << 10),
                     );
                     continue;
                 }
@@ -776,7 +763,7 @@ impl PackedCode {
                         CompactMetadata::EXTENDED
                             | (info.0
                                 & (CompactMetadata::EXT_MAP_MASK | CompactMetadata::EXT_HOOK))
-                            | (line << 10),
+                            | (line << 16),
                     );
                     continue;
                 }
@@ -863,10 +850,14 @@ fn compact_metadata_preserves_full_lines_and_map_ids() {
         [42, 42],
         [42, 37],
         [0, 7],
+        [0x1fff, 0x1fff],
+        [0x2000, 0],
         [0x3fff, 0x3fff],
         [0x4000, 0],
         [0x7ffff, 0x7ffff],
         [0x80000, 0],
+        [0xfffff, 0xfffff],
+        [0x100000, 0],
         [u32::MAX, 0],
         [u32::MAX - 3, u32::MAX],
     ];
@@ -1001,7 +992,7 @@ fn compact_metadata_mutations_preserve_full_values() {
             let m = pool.replace_line(old, new_line).unwrap().at(&pool.extra);
             assert_eq!((m.line, m.hook_line, m.gc_live), (new_line, hook, live));
         }
-        for after in [0, 0xff, 0x100, u16::MAX] {
+        for after in [0, 0x1f, 0x20, 0xff, 0x100, u16::MAX] {
             let m = pool.replace_after(old, after).unwrap().at(&pool.extra);
             assert_eq!(
                 (m.line, m.hook_line, m.gc_live),
@@ -1018,11 +1009,46 @@ fn compact_metadata_mutations_preserve_full_values() {
 fn reline_template_keeps_maps_across_line_encoding_classes() {
     let mut pool = MetadataPool::default();
     for live in [0, 0x1f001f, 0x200020, 0xff00ff, u32::MAX] {
-        for old_line in [1, 0x4000, u32::MAX] {
+        for old_line in [1, 0x1fff, 0x2000, 0x4000, 0xfffff, u32::MAX] {
             let old = pool.encode(old_line, old_line, live).unwrap();
-            for line in [0, 0x3fff, 0x4000, 0x7ffff, 0x80000, u32::MAX] {
+            for line in [
+                0,
+                0x1fff,
+                0x2000,
+                0x3fff,
+                0x4000,
+                0x7ffff,
+                0x80000,
+                0xfffff,
+                0x100000,
+                u32::MAX,
+            ] {
                 let new = pool.reline_visible(old, line).unwrap().at(&pool.extra);
                 assert_eq!((new.line, new.hook_line, new.gc_live), (line, line, live));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_initial_map_layout_boundaries() {
+    let mut pool = MetadataPool::default();
+    for line in [0, 1, 0x1fff, 0x2000, 0xfffff, 0x100000, u32::MAX] {
+        for before in [0, 31, 32, 255, 256, u16::MAX] {
+            for after in [0, 31, 32, 255, 256, u16::MAX] {
+                for hook in [false, true] {
+                    let m = pool.initial(line, hook, before, after).unwrap();
+                    let live = u32::from(before) | (u32::from(after) << 16);
+                    assert_eq!(pool.live(m), live);
+                    assert_eq!(pool.line(m), line);
+                    assert_eq!(pool.hook(m), if hook { line } else { 0 });
+                    assert_eq!(m.narrow(), line <= 0xfffff && (before | after) <= 31);
+                    assert_eq!(
+                        m.extended(),
+                        !m.narrow() && line <= 0x1fff && (before | after) <= 255
+                    );
+                }
             }
         }
     }
