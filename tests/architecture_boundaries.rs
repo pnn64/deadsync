@@ -5087,6 +5087,25 @@ fn wgpu_synchronous_executor_is_dependency_free() {
 }
 
 #[test]
+fn native_xml_readers_are_owned_by_dependency_free_deadlib_serialize() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let crates = root.join("crates");
+    let codec = crates.join("deadlib-serialize");
+    let manifest = read_source(codec.join("Cargo.toml")).unwrap();
+    assert!(!manifest.contains("dependencies]"));
+    assert!(codec.join("src/xml.rs").is_file());
+    assert!(!crates.join("deadsync-import/src/xml.rs").exists());
+    let import = read_source(crates.join("deadsync-import/src/lib.rs")).unwrap();
+    assert!(import.contains("pub use deadlib_serialize::xml;"));
+    let song = crates.join("deadsync-song-lua");
+    let manifest = read_source(song.join("Cargo.toml")).unwrap();
+    let source = read_source(song.join("src/legacy_xml.rs")).unwrap();
+    assert!(!manifest.contains("quick-xml"));
+    assert!(!source.contains("quick_xml::"));
+    assert!(source.contains("use deadlib_serialize::xml::"));
+}
+
+#[test]
 fn internal_inline_collections_are_owned_by_deadlib_collection() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");

@@ -11,7 +11,7 @@ pub mod itg;
 pub mod options;
 pub mod pipeline;
 pub mod resolver;
-pub mod xml;
+pub use deadlib_serialize::xml;
 
 #[cfg(test)]
 mod pipeline_tests;

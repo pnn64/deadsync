@@ -1,29 +1,10 @@
 //! Legacy actor declarations enter the same materializer as Lua definitions.
-use quick_xml::{
-    Reader,
-    events::{BytesStart, Event},
-};
+use deadlib_serialize::xml::{AttributeNode, parse_attribute_tree};
 use std::{
     fmt::Write,
     fs,
     path::{Path, PathBuf},
 };
-
-#[derive(Default)]
-struct Node {
-    tag: String,
-    attributes: Vec<(String, String)>,
-    children: Vec<Self>,
-}
-
-impl Node {
-    fn attr(&self, key: &str) -> Option<&str> {
-        self.attributes
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value.as_str())
-    }
-}
 
 pub(super) fn is_xml(path: &Path) -> bool {
     extension_is(path, "xml")
@@ -37,63 +18,13 @@ fn extension_is(path: &Path, extension: &str) -> bool {
 
 pub(super) fn load(path: &Path) -> Result<String, String> {
     let input = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let root = read_tree(&input).map_err(|error| format!("{}: {error}", path.display()))?;
+    let root = parse_attribute_tree(&input).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut output = String::from("return ");
     actor(&mut output, &root, path)?;
     Ok(output)
 }
 
-fn read_tree(input: &str) -> Result<Node, String> {
-    let mut reader = Reader::from_str(input);
-    let mut parents = vec![Node::default()];
-    loop {
-        match reader.read_event().map_err(|error| error.to_string())? {
-            Event::Start(start) => {
-                if parents.len() > 128 {
-                    return Err("legacy actor XML exceeds 128 nested elements".into());
-                }
-                parents.push(read_element(&start)?);
-            }
-            Event::Empty(start) => parents
-                .last_mut()
-                .unwrap()
-                .children
-                .push(read_element(&start)?),
-            Event::End(_) if parents.len() > 1 => {
-                let node = parents.pop().unwrap();
-                parents.last_mut().unwrap().children.push(node);
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    let mut root = parents.pop().unwrap();
-    if !parents.is_empty() || root.children.len() != 1 {
-        return Err("legacy actor XML requires one complete root element".into());
-    }
-    Ok(root.children.pop().unwrap())
-}
-
-fn read_element(start: &BytesStart<'_>) -> Result<Node, String> {
-    let attributes = start
-        .attributes()
-        .map(|attribute| {
-            let attribute = attribute.map_err(|error| error.to_string())?;
-            let name = attribute.key.as_ref();
-            // The legacy parser preserves line breaks in command values.
-            let value =
-                quick_xml::escape::unescape(&attribute.value).map_err(|error| error.to_string())?;
-            Ok((name.to_string(), value.into_owned()))
-        })
-        .collect::<Result<_, String>>()?;
-    Ok(Node {
-        tag: start.name().as_ref().to_string(),
-        attributes,
-        children: Vec::new(),
-    })
-}
-
-fn actor(output: &mut String, node: &Node, source: &Path) -> Result<(), String> {
+fn actor(output: &mut String, node: &AttributeNode<'_>, source: &Path) -> Result<(), String> {
     let directory = source.parent().unwrap_or(Path::new("."));
     let class = node.attr("Class").or_else(|| node.attr("Type"));
     let file = class
@@ -114,7 +45,7 @@ fn actor(output: &mut String, node: &Node, source: &Path) -> Result<(), String> 
         // The pinned MakeActor returns a dummy Actor for unknown file types,
         // including the OpenITG .model references in this legacy chart.
         Some(_) => "Actor",
-        None => class.unwrap_or(&node.tag),
+        None => class.unwrap_or(node.tag),
     };
     // The baked Def constructors bind the native actor methods before the
     // background effect wrapper adopts the tree.
@@ -145,7 +76,7 @@ fn actor(output: &mut String, node: &Node, source: &Path) -> Result<(), String> 
         _ => {}
     }
     for (name, value) in &node.attributes {
-        if matches!(name.as_str(), "Class" | "Type" | "File") {
+        if matches!(*name, "Class" | "Type" | "File") {
             continue;
         }
         if name.ends_with("Command") {

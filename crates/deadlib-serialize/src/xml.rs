@@ -1,11 +1,11 @@
-//! A tiny, dependency-free XML reader scoped to the well-formed, machine-written
-//! documents `DeadSync` needs to import (`ITGmania` `Stats.xml`). It is **not** a
-//! general-purpose XML parser: it understands elements, attributes, text,
-//! self-closing tags, comments, CDATA, the `<?xml ?>` declaration, and the five
-//! predefined entities plus numeric character references. That is sufficient for
-//! `ITGmania`'s output and keeps us from pulling in a heavyweight XML dependency.
+//! XML readers for profile documents and legacy actor declarations. Each
+//! reader preserves its format's text, entity, and error-handling contract;
+//! neither resolves external entities or provides general-purpose XML validation.
 
 use std::borrow::Cow;
+
+mod actor;
+pub use actor::{AttributeNode, parse_attribute_tree};
 
 /// A parsed XML element node.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -98,17 +98,13 @@ impl<'a> Parser<'a> {
 
     #[inline]
     fn starts_with(&self, s: &str) -> bool {
-        self.input[self.i..].starts_with(s)
+        self.input.as_bytes()[self.i..].starts_with(s.as_bytes())
     }
 
+    #[inline]
     fn skip_ws(&mut self) {
-        while let Some(c) = self.peek() {
-            if c.is_ascii_whitespace() {
-                self.i += 1;
-            } else {
-                break;
-            }
-        }
+        let bytes = &self.input.as_bytes()[self.i..];
+        self.i += bytes.len() - bytes.trim_ascii_start().len();
     }
 
     /// Skips XML declaration, comments, processing instructions, DOCTYPE and
@@ -197,7 +193,17 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 None => return Err(XmlError::Unterminated("element")),
                 Some(b'<') => {
-                    if self.starts_with("<!--") {
+                    if self.starts_with("</") {
+                        self.close_element()?;
+                        node.text = match text {
+                            Cow::Borrowed(text) => trim_text_end(text).to_owned(),
+                            Cow::Owned(mut text) => {
+                                trim_string_in_place(&mut text);
+                                text
+                            }
+                        };
+                        return Ok(node);
+                    } else if self.starts_with("<!--") {
                         self.skip_until("-->", "comment")?;
                     } else if self.starts_with("<![CDATA[") {
                         self.i += "<![CDATA[".len();
@@ -208,23 +214,6 @@ impl<'a> Parser<'a> {
                         } else {
                             return Err(XmlError::Unterminated("CDATA"));
                         }
-                    } else if self.starts_with("</") {
-                        self.i += 2;
-                        self.skip_name();
-                        self.skip_ws();
-                        if self.peek() == Some(b'>') {
-                            self.i += 1;
-                        } else {
-                            return Err(XmlError::Malformed("end tag"));
-                        }
-                        node.text = match text {
-                            Cow::Borrowed(text) => text.trim_end().to_owned(),
-                            Cow::Owned(mut text) => {
-                                trim_string_in_place(&mut text);
-                                text
-                            }
-                        };
-                        return Ok(node);
                     } else {
                         let child = self.parse_element()?;
                         node.children.push(child);
@@ -237,7 +226,24 @@ impl<'a> Parser<'a> {
                         .find('<')
                         .unwrap_or(self.input.len() - start);
                     let run = &self.input[start..self.i];
-                    if run.contains('&') {
+                    let has_entities = run.contains('&');
+                    // A leaf or an indentation-only parent commonly has a
+                    // single direct text run immediately before the close. In
+                    // that case no Cow state or second content iteration is
+                    // necessary.
+                    if text.is_empty() && self.starts_with("</") {
+                        self.close_element()?;
+                        node.text = if has_entities {
+                            let mut decoded = String::with_capacity(run.len());
+                            append_decoded_entities(&mut decoded, run);
+                            trim_string_in_place(&mut decoded);
+                            decoded
+                        } else {
+                            trim_text_end(trim_text_start(run)).to_owned()
+                        };
+                        return Ok(node);
+                    }
+                    if has_entities {
                         let mut decoded = match text {
                             Cow::Borrowed(prefix) => {
                                 let mut joined = String::with_capacity(prefix.len() + run.len());
@@ -256,24 +262,31 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
+    fn close_element(&mut self) -> Result<(), XmlError> {
+        self.i += 2;
+        self.skip_name();
+        self.skip_ws();
+        if self.peek() != Some(b'>') {
+            return Err(XmlError::Malformed("end tag"));
+        }
+        self.i += 1;
+        Ok(())
+    }
+
     fn read_name(&mut self) -> String {
         let start = self.i;
-        while let Some(c) = self.peek() {
-            if c.is_ascii_whitespace() || c == b'>' || c == b'/' || c == b'=' {
-                break;
-            }
-            self.i += 1;
-        }
+        self.skip_name();
         self.input[start..self.i].to_owned()
     }
 
+    #[inline]
     fn skip_name(&mut self) {
-        while let Some(c) = self.peek() {
-            if c.is_ascii_whitespace() || c == b'>' || c == b'/' || c == b'=' {
-                break;
-            }
-            self.i += 1;
-        }
+        let bytes = &self.input.as_bytes()[self.i..];
+        self.i += bytes
+            .iter()
+            .position(|&c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/' | b'='))
+            .unwrap_or(bytes.len());
     }
 
     fn read_attr_value(&mut self) -> Result<String, XmlError> {
@@ -296,7 +309,7 @@ fn append_text<'a>(text: &mut Cow<'a, str>, run: &'a str) {
     if text.is_empty() {
         // Leading indentation cannot survive the final trim. Borrow the first
         // meaningful run; parent-only whitespace then never needs a buffer.
-        *text = Cow::Borrowed(run.trim_start());
+        *text = Cow::Borrowed(trim_text_start(run));
     } else if !run.is_empty() {
         match text {
             Cow::Borrowed(previous) => {
@@ -307,6 +320,40 @@ fn append_text<'a>(text: &mut Cow<'a, str>, run: &'a str) {
             }
             Cow::Owned(text) => text.push_str(run),
         }
+    }
+}
+
+// Most profile content consists of ASCII scores, dates and indentation. Trim
+// those without decoding a Unicode scalar per byte; fall back at the first
+// non-ASCII byte so the legacy Unicode whitespace semantics remain exact.
+#[inline]
+fn trim_text_start(mut text: &str) -> &str {
+    let n = text
+        .as_bytes()
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t'..=b'\r'))
+        .count();
+    text = &text[n..];
+    if text.as_bytes().first().is_some_and(|&b| !b.is_ascii()) {
+        text.trim_start()
+    } else {
+        text
+    }
+}
+
+#[inline]
+fn trim_text_end(mut text: &str) -> &str {
+    let n = text
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|&&b| matches!(b, b' ' | b'\t'..=b'\r'))
+        .count();
+    text = &text[..text.len() - n];
+    if text.as_bytes().last().is_some_and(|&b| !b.is_ascii()) {
+        text.trim_end()
+    } else {
+        text
     }
 }
 
@@ -322,6 +369,9 @@ fn trim_string_in_place(text: &mut String) {
 
 /// Decodes the five predefined XML entities and numeric character references.
 fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
     let mut out = String::with_capacity(s.len());
     append_decoded_entities(&mut out, s);
     out
@@ -398,6 +448,31 @@ fn decode_numeric_entity(entity: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_profile_reader_compatibility() {
+        let root = parse("<Stats flag dup='one' dup='two'><Score>\u{2003}\u{b} 42 \u{85} </Other></Stats><Ignored/>").unwrap();
+        assert_eq!(root.attr("flag"), Some(""));
+        assert_eq!(root.attr("dup"), Some("one"));
+        assert_eq!(root.attrs.len(), 3);
+        assert_eq!(root.child_text("Score"), "42");
+        for text in [
+            "",
+            "\u{b}\t \r\n",
+            " café ",
+            "\u{2003}\u{85}☕\u{3000}\u{b}",
+            "a\u{3000}b",
+        ] {
+            assert_eq!(trim_text_start(text), text.trim_start());
+            assert_eq!(trim_text_end(text), text.trim_end());
+        }
+        assert_eq!(
+            parse("<Stats value='&unrecognized; &#X41;'/>")
+                .unwrap()
+                .attr("value"),
+            Some("&unrecognized; A")
+        );
+    }
 
     #[test]
     fn parses_nested_with_attrs_and_text() {
