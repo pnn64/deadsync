@@ -1106,11 +1106,20 @@ impl<'a> Compiler<'a> {
         let function = &mut self.function;
         let code = &mut function.code;
         let estimate = usize::from(function.file_code_estimate);
-        // A closed file root can publish this allocation as its code block.
-        // Take one intermediate step before reaching twice the initial size.
-        if code.capacity() < 2 * estimate {
-            let capacity = if code.capacity() == estimate {
-                estimate + estimate / 2
+        // A medium closed file can publish this allocation as its code
+        // block. Intermediate size classes keep unused slots bounded while
+        // retaining geometric growth for code that outgrows the estimate.
+        let current = code.capacity();
+        if current < 2 * estimate {
+            let first = estimate + 3 * estimate / 8;
+            let half = estimate + estimate / 2;
+            let three_quarters = estimate + 3 * estimate / 4;
+            let capacity = if current < first {
+                first
+            } else if current < half {
+                half
+            } else if current < three_quarters {
+                three_quarters
             } else {
                 2 * estimate
             };
