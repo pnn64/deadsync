@@ -228,6 +228,192 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
         Ok(())
     }
 
+    // Ignored schema fields require a syntactically valid JSON value, but
+    // neither its representation nor its string contents are materialized.
+    // A skipped value may be nested more deeply than a decoded value.
+    #[inline]
+    pub(super) fn skip_value(&mut self) -> Result<(), Error> {
+        if let Some(frame) = self.skip_token()? {
+            self.skip_ws();
+            if self.peek() == Some(frame + 2) {
+                self.advance(1);
+            } else {
+                self.skip_container(frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn skip_token(&mut self) -> Result<Option<u8>, Error> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'n') => self.literal(b"null")?,
+            Some(b't') => self.literal(b"true")?,
+            Some(b'f') => self.literal(b"false")?,
+            Some(b'-' | b'0'..=b'9') => self.skip_number()?,
+            Some(b'"') => self.skip_string()?,
+            Some(frame @ (b'[' | b'{')) => {
+                self.advance(1);
+                return Ok(Some(frame));
+            }
+            Some(_) => return Err(self.unexpected(Kind::ExpectedValue)),
+            None => return Err(self.error(Kind::EofValue)),
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    fn skip_string(&mut self) -> Result<(), Error> {
+        self.advance(1);
+        loop {
+            let run = first_special(self.rest);
+            self.advance(run);
+            match self.peek() {
+                Some(b'"') => {
+                    self.advance(1);
+                    return Ok(());
+                }
+                Some(b'\\') => {
+                    self.advance(1);
+                    let Some(escape) = self.peek() else {
+                        return Err(self.error(Kind::EofString));
+                    };
+                    self.advance(1);
+                    match escape {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            self.hex4()?;
+                        }
+                        _ => return Err(self.error(Kind::InvalidEscape)),
+                    }
+                }
+                Some(_) => return Err(self.error(Kind::StringControl)),
+                None => return Err(self.error(Kind::EofString)),
+            }
+        }
+    }
+
+    #[inline]
+    fn skip_number(&mut self) -> Result<(), Error> {
+        let bytes = self.rest;
+        let mut i = usize::from(bytes[0] == b'-');
+        match bytes.get(i) {
+            Some(b'0') => {
+                i += 1;
+                if bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    return Err(self.error_after(Kind::InvalidNumber, i + 1));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                i += 1;
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            _ => {
+                return Err(self.error_after(Kind::InvalidNumber, i + usize::from(i < bytes.len())));
+            }
+        }
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                return Err(self.error_after(Kind::InvalidNumber, i + usize::from(i < bytes.len())));
+            }
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            i += 1;
+            if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                return Err(self.error_after(Kind::InvalidNumber, i + usize::from(i < bytes.len())));
+            }
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        self.advance(i);
+        Ok(())
+    }
+
+    // Keep the first 64 parent-container kinds in one register-sized stack.
+    // Extremely deep ignored fields spill to the heap instead of overflowing
+    // the call stack or imposing a new nesting limit on ignored values.
+    #[inline(never)]
+    fn skip_container(&mut self, mut frame: u8) -> Result<(), Error> {
+        let mut parents = 0_u64;
+        let mut depth = 0_usize;
+        let mut spill = Vec::new();
+        let mut first = true;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(close) if close == frame + 2 => {
+                    self.advance(1);
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                    depth -= 1;
+                    frame = if depth >= 64 {
+                        spill.pop().unwrap()
+                    } else if (parents >> depth) & 1 != 0 {
+                        b'{'
+                    } else {
+                        b'['
+                    };
+                    first = false;
+                    continue;
+                }
+                Some(b',') if !first => self.advance(1),
+                Some(_) if first => {}
+                Some(_) => {
+                    return Err(self.unexpected(if frame == b'{' {
+                        Kind::ExpectedObjectEnd
+                    } else {
+                        Kind::ExpectedArrayEnd
+                    }));
+                }
+                None => {
+                    return Err(self.error(if frame == b'{' {
+                        Kind::EofObject
+                    } else {
+                        Kind::EofArray
+                    }));
+                }
+            }
+            if frame == b'{' {
+                self.skip_ws();
+                match self.peek() {
+                    Some(b'"') => self.skip_string()?,
+                    Some(_) => return Err(self.unexpected(Kind::ExpectedKey)),
+                    None => return Err(self.error(Kind::EofObject)),
+                }
+                self.skip_ws();
+                match self.peek() {
+                    Some(b':') => self.advance(1),
+                    Some(_) => return Err(self.unexpected(Kind::ExpectedColon)),
+                    None => return Err(self.error(Kind::EofObject)),
+                }
+            }
+            if let Some(child) = self.skip_token()? {
+                if depth < 64 {
+                    parents = (parents & !(1_u64 << depth)) | (u64::from(frame == b'{') << depth);
+                } else {
+                    spill.push(frame);
+                }
+                depth += 1;
+                frame = child;
+                first = true;
+            } else {
+                first = false;
+            }
+        }
+    }
+
     fn array(&mut self, depth: u8) -> Result<Value, Error> {
         self.advance(1);
         self.skip_ws();

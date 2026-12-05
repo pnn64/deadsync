@@ -1,0 +1,22 @@
+{
+    "programs": [
+
+    ],
+    "stream_groups": [
+
+    ],
+    "streams": [
+        {
+            "width": 640,
+            "height": 480,
+            "color_range": "tv",
+            "color_space": "bt709",
+            "r_frame_rate": "24/1",
+            "avg_frame_rate": "14950000/622847",
+            "duration": "124.569400"
+        }
+    ],
+    "format": {
+        "duration": "124.569400"
+    }
+}

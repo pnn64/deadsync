@@ -129,8 +129,8 @@ fn typed_fixed_arrays_drop_initialized_values_on_failure() {
             DROPS.with(|count| count.set(count.get() + 1));
         }
     }
-    impl Decode for Probe {
-        fn decode<const UTF8: bool>(reader: &mut Reader<'_, UTF8>) -> DecodeResult<Self> {
+    impl<'a> Decode<'a> for Probe {
+        fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
             reader.read::<bool>()?;
             Ok(Self)
         }
@@ -167,4 +167,42 @@ fn invalid_utf8_in_escaped_string_preserves_error_precedence() {
             .to_string(),
         "invalid escape at line 1 column 4"
     );
+}
+
+#[test]
+fn typed_borrowing_and_ignored_values() {
+    #[derive(Debug, PartialEq)]
+    struct Borrowed<'a> {
+        name: &'a str,
+        value: Option<u16>,
+    }
+
+    deadlib_serialize::json_decode_struct!(impl<'a> Borrowed<'a>, "Borrowed", {
+        name: required => "name",
+        value: optional => "value",
+    });
+
+    // Unknown fields require no numeric or string representation, including
+    // ignored nested data beyond the decoded-value recursion limit.
+    let input = format!(
+        r#"{{"name":"abc","ignored":{}1e999999{}}}"#,
+        r#"[{"x":"#.repeat(170),
+        "}]".repeat(170)
+    );
+    let result: Borrowed<'_> = json::decode_str(&input).unwrap();
+    assert_eq!(
+        result,
+        Borrowed {
+            name: "abc",
+            value: None
+        }
+    );
+    assert!(
+        input
+            .as_bytes()
+            .as_ptr_range()
+            .contains(&result.name.as_ptr())
+    );
+    assert!(json::decode_str::<Borrowed>(r#"{"name":"a\u0062c"}"#).is_err());
+    assert!(json::decode_str::<Borrowed>(r#"{"name":"abc","ignored":[1,]}"#).is_err());
 }

@@ -5150,6 +5150,24 @@ fn migrated_device_configs_use_native_serialization() {
 }
 
 #[test]
+fn ffprobe_metadata_uses_native_borrowed_serialization() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let owner = root.join("crates/deadlib-video");
+    let manifest = read_source(owner.join("Cargo.toml")).unwrap();
+    assert!(manifest.contains("deadlib-serialize"));
+    assert!(!manifest.lines().any(|line| line.split_once('=').is_some_and(
+        |(key, _)| matches!(key.trim(), "serde" | "serde_json")
+    )));
+    let schema = read_source(owner.join("src/probe_json.rs")).unwrap();
+    assert!(schema.contains("Option<&'a str>"));
+    assert!(schema.contains("json_decode_struct!"));
+    let source = read_source(owner.join("src/lib.rs")).unwrap();
+    assert!(source.contains("json::decode_slice"));
+    assert!(!source.contains("serde_json::"));
+    assert!(root.join("tools/json-reference/tests/probe.rs").is_file());
+}
+
+#[test]
 fn internal_inline_collections_are_owned_by_deadlib_collection() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");

@@ -4,10 +4,12 @@ mod matroska;
 mod mp4;
 mod native;
 mod packet;
+mod probe_json;
 
 use deadlib_image::RgbaImage;
+use deadlib_serialize::json;
 use log::warn;
-use serde::Deserialize;
+use probe_json::{ProbeOutput, ProbeStream};
 use std::{
     ffi::OsString,
     io::{self, Read},
@@ -561,7 +563,11 @@ fn probe(path: &Path, looped: bool) -> Result<Info, String> {
         return Err(format!("ffprobe failed for '{}'", path.display()));
     }
 
-    let parsed: ProbeOutput = serde_json::from_slice(&output.stdout)
+    probe_metadata(&output.stdout, path, looped)
+}
+
+fn probe_metadata(bytes: &[u8], path: &Path, looped: bool) -> Result<Info, String> {
+    let parsed: ProbeOutput = json::decode_slice(bytes)
         .map_err(|e| format!("failed to parse ffprobe JSON for '{}': {e}", path.display()))?;
     let stream = parsed
         .streams
@@ -843,36 +849,6 @@ fn probe_conversion(stream: &ProbeStream, _width: u32, _height: u32) -> YuvConve
     } else {
         YuvConversion::limited(coeffs)
     }
-}
-
-#[derive(Deserialize)]
-struct ProbeOutput<'a> {
-    #[serde(borrow)]
-    streams: Vec<ProbeStream<'a>>,
-    #[serde(borrow)]
-    format: Option<ProbeFormat<'a>>,
-}
-
-#[derive(Deserialize)]
-struct ProbeStream<'a> {
-    width: Option<u32>,
-    height: Option<u32>,
-    #[serde(borrow)]
-    avg_frame_rate: Option<&'a str>,
-    #[serde(borrow)]
-    r_frame_rate: Option<&'a str>,
-    #[serde(borrow)]
-    duration: Option<&'a str>,
-    #[serde(borrow)]
-    color_space: Option<&'a str>,
-    #[serde(borrow)]
-    color_range: Option<&'a str>,
-}
-
-#[derive(Deserialize)]
-struct ProbeFormat<'a> {
-    #[serde(borrow)]
-    duration: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -1201,10 +1177,40 @@ mod tests {
             }],
             "format": { "duration": "12.6" }
         }"#;
-        let parsed: ProbeOutput<'_> = serde_json::from_slice(json).unwrap();
+        let parsed: ProbeOutput<'_> = deadlib_serialize::json::decode_slice(json).unwrap();
         let rate = parsed.streams[0].avg_frame_rate.unwrap();
 
         assert_eq!(rate, "60000/1001");
         assert!(json.as_ptr_range().contains(&rate.as_ptr()));
+    }
+
+    #[test]
+    fn probe_metadata_preserves_fallbacks_and_dimensions() {
+        let input = br#"{
+            "programs": [],
+            "streams": [{
+                "width": 641,
+                "height": 479,
+                "avg_frame_rate": "0/0",
+                "r_frame_rate": "60/1",
+                "color_space": "bt709",
+                "color_range": "pc",
+                "side_data_list": [{"ignored":true}]
+            }],
+            "format": {"duration": "12.5"}
+        }"#;
+        let info = super::probe_metadata(input, Path::new("test.mp4"), true).unwrap();
+        assert_eq!((info.width, info.height), (642, 480));
+        assert_eq!(info.fps, 60.0);
+        assert_eq!(info.duration_sec, Some(12.5));
+        assert!(info.looped);
+        assert_eq!(
+            info.conversion,
+            YuvConversion::full([1.5748, -0.187_324, -0.468_124, 1.8556])
+        );
+        assert_eq!(
+            super::probe_metadata(br#"{"streams":[]}"#, Path::new("test.mp4"), false).unwrap_err(),
+            "no video stream found in 'test.mp4'"
+        );
     }
 }
