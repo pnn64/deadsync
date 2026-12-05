@@ -156,7 +156,7 @@ impl NativeStack<'_, '_> {
                 .iter()
                 .rev()
                 .find(|f| f.is_call())
-                .map_or(base, |f| match f.function {
+                .map_or(base, |f| match f.function() {
                     FrameKind::Lua(_) => f.base,
                     FrameKind::Native(_) => f.vararg_start,
                 });
@@ -178,7 +178,7 @@ impl NativeStack<'_, '_> {
         self.call
             .vm
             .set_thread_native_bias(thread, original_bias.wrapping_add(adjustment));
-        self.call.vm.push_record(Frame {
+        self.call.vm.push_record(frame! {
             function: FrameKind::Native(CONT_NATIVE_WINDOW),
             pc: 0,
             base,

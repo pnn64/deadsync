@@ -147,11 +147,11 @@ impl Vm {
     ) -> Result<(), Error> {
         let callback = self.host_callback(id).expect("retained host hook");
         let frame = self.frames[owner];
-        let mut base = match frame.function {
+        let mut base = match frame.function() {
             FrameKind::Lua(_) => frame.base,
             FrameKind::Native(_) => frame.vararg_start,
         };
-        let mut end = match frame.function {
+        let mut end = match frame.function() {
             FrameKind::Lua(function) => {
                 let closure = &self.functions[slot_index(function.0)];
                 let proto = &self.programs[closure.program].data.prototypes[closure.prototype];
@@ -161,17 +161,17 @@ impl Vm {
             FrameKind::Native(_) => self
                 .frames
                 .get(owner + 1)
-                .filter(|f| matches!(f.function, FrameKind::Native(CONT_RETURN)))
+                .filter(|f| matches!(f.function(), FrameKind::Native(CONT_RETURN)))
                 .map_or(base + frame.argc(), |f| {
                     (f.vararg_start + f.argc()).max(base + frame.argc())
                 }),
         };
-        if matches!(frame.function, FrameKind::Lua(_)) {
+        if matches!(frame.function(), FrameKind::Lua(_)) {
             if let Some((_, top)) = self.hooks.resumed_top.filter(|&(i, _)| i == owner)
                 && !self
                     .frames
                     .get(owner + 1)
-                    .is_some_and(|f| matches!(f.function, FrameKind::Native(CONT_RETURN)))
+                    .is_some_and(|f| matches!(f.function(), FrameKind::Native(CONT_RETURN)))
             {
                 end = top;
             }
@@ -217,7 +217,7 @@ impl Vm {
             .extend_from_slice(&self.registers[base..end]);
         self.hooks.popped_start = base;
         self.hooks.host_owner = Some(owner);
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_NATIVE_HOOK),
             pc: 0,
             base,

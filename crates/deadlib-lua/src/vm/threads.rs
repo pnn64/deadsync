@@ -179,8 +179,8 @@ impl Thread {
         let [.., caller, frame] = &*self.frames else {
             return None;
         };
-        if !matches!(caller.function, FrameKind::Lua(_))
-            || !matches!(frame.function, FrameKind::Native(id) if id == builtin)
+        if !matches!(caller.function(), FrameKind::Lua(_))
+            || !matches!(frame.function(), FrameKind::Native(id) if id == builtin)
             || frame.pc != 1
             || self.active_native.is_some()
             || !self.open_upvalues.is_empty()
@@ -292,7 +292,7 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| f.is_call())
-            .map(|frame| match frame.function {
+            .map(|frame| match frame.function() {
                 FrameKind::Lua(id) => Value::Function(id),
                 FrameKind::Native(id) => Value::Native(id),
             })
@@ -624,7 +624,7 @@ impl Vm {
         let id = self.thread;
         let current_level = || {
             let host = self.frames.last().is_some_and(
-                |f| matches!(f.function, FrameKind::Native(id) if self.host_callback(id).is_some()),
+                |f| matches!(f.function(), FrameKind::Native(id) if self.host_callback(id).is_some()),
             );
             self.native_calls_for(id, self.frames.len())
                 .wrapping_sub(u16::from(host))
@@ -766,7 +766,7 @@ impl Vm {
         let caller = &mut self.threads[slot_index(parent.0)];
         let frame = caller.frames[index];
         let prefix = usize::from(
-            body == Some(CO_RESUME) || matches!(frame.function, FrameKind::Native(CO_RESUME)),
+            body == Some(CO_RESUME) || matches!(frame.function(), FrameKind::Native(CO_RESUME)),
         );
         let needed = frame.base + frame.argc() + prefix + count;
         let before = caller.registers.capacity();
@@ -795,7 +795,7 @@ impl Vm {
         let value = self.error_value(error, 1)?;
         let frame = self.frames.last().copied();
         let (base, count, raw, append) = match frame {
-            Some(frame) => match frame.function {
+            Some(frame) => match frame.function() {
                 FrameKind::Native(id) => {
                     let base = frame.vararg_start;
                     let count = if id == 1 {
@@ -833,7 +833,7 @@ impl Vm {
         }
         self.top = end;
         self.threads[slot_index(self.thread.0)].api_stack = base..end;
-        if frame.is_some_and(|frame| matches!(frame.function, FrameKind::Native(_))) {
+        if frame.is_some_and(|frame| matches!(frame.function(), FrameKind::Native(_))) {
             let frame = self.frames.last_mut().unwrap();
             frame.base = base;
             frame.stack_start = base;
@@ -859,7 +859,7 @@ impl Vm {
         while self.thread != target {
             let id = self.thread;
             let host=self.frames.last().is_some_and(|frame| {
-                frame.pc!=HOST_RESUME_RETURNED && matches!(frame.function,FrameKind::Native(id)if self.host_callback(id).is_some())
+                frame.pc!=HOST_RESUME_RETURNED && matches!(frame.function(),FrameKind::Native(id)if self.host_callback(id).is_some())
             });
             let level = self
                 .native_calls_for(id, self.frames.len())
@@ -970,7 +970,7 @@ impl Vm {
                 if pair[1].barriers <= pair[0].barriers {
                     return false;
                 }
-                let FrameKind::Lua(id) = pair[0].function else {
+                let FrameKind::Lua(id) = pair[0].function() else {
                     return false;
                 };
                 let closure = &self.functions[slot_index(id.0)];
@@ -989,29 +989,29 @@ impl Vm {
                 // attached a builtin body. Iterator boundaries are counted
                 // separately above even when they call a Lua function.
                 if self.native_bodies.is_empty()
-                    && matches!(f.function, FrameKind::Lua(_) | FrameKind::Native(CO_RESUME | CO_YIELD))
+                    && matches!(f.function(), FrameKind::Lua(_) | FrameKind::Native(CO_RESUME | CO_YIELD))
                 {
                     return false;
                 }
-                if f.pc == host::API_YIELDED && matches!(f.function, FrameKind::Native(CONT_RAW | CONT_BOOL | CONT_NOT | CONT_IGNORE)) {
+                if f.pc == host::API_YIELDED && matches!(f.function(), FrameKind::Native(CONT_RAW | CONT_BOOL | CONT_NOT | CONT_IGNORE)) {
                     return false;
                 }
                 if frames.get(index + 1).is_some_and(|next| {
-                    matches!(next.function, FrameKind::Native(CONT_RETURN))
-                        || (matches!(next.function, FrameKind::Native(CONT_HOOK | CONT_NATIVE_HOOK)) && f.pc == 0)
+                    matches!(next.function(), FrameKind::Native(CONT_RETURN))
+                        || (matches!(next.function(), FrameKind::Native(CONT_HOOK | CONT_NATIVE_HOOK)) && f.pc == 0)
                 }) { return false; }
                 // The standalone outer main is the implicit root C call,
                 // already accounted for by the depth-limit convention.
-                let host = f.pc!=HOST_RESUME_RETURNED && matches!(f.function, FrameKind::Native(id) if self.host_callback(id).is_some())
+                let host = f.pc!=HOST_RESUME_RETURNED && matches!(f.function(), FrameKind::Native(id) if self.host_callback(id).is_some())
                     && !frames[index + 1..end].iter()
                         .take_while(|next| !next.is_call())
-                        .any(|next| matches!(next.function, FrameKind::Native(CONT_GC)));
-                let hook_call = matches!(f.function, FrameKind::Native(CONT_NATIVE_HOOK))
+                        .any(|next| matches!(next.function(), FrameKind::Native(CONT_GC)));
+                let hook_call = matches!(f.function(), FrameKind::Native(CONT_NATIVE_HOOK))
                     && frames[index + 1..end].iter().take_while(|next| !next.is_call()).any(|next| {
-                        matches!(next.function, FrameKind::Native(CONT_HOST_META))
-                            || (matches!(next.function, FrameKind::Native(CONT_HOST_CALL | CONT_HOST_PCALL)) && next.wanted == FRAME_OPEN)
+                        matches!(next.function(), FrameKind::Native(CONT_HOST_META))
+                            || (matches!(next.function(), FrameKind::Native(CONT_HOST_CALL | CONT_HOST_PCALL)) && next.wanted == FRAME_OPEN)
                     });
-                let kind = self.body_code(thread, *index).map_or(f.function, FrameKind::Native);
+                let kind = self.body_code(thread, *index).map_or(f.function(), FrameKind::Native);
                 matches!(
                     kind,
                     FrameKind::Native(
@@ -1036,7 +1036,7 @@ impl Vm {
                             | CONT_HOOK
                             | CONT_STANDALONE
                     )
-                ) || (matches!(f.function, FrameKind::Native(id) if self.scheduled_native(id) == 3))
+                ) || (matches!(f.function(), FrameKind::Native(id) if self.scheduled_native(id) == 3))
                     || host || hook_call
                     || (loads::protected(kind)
                         && !matches!(kind, FrameKind::Native(CONT_HOST_LOAD))
@@ -1063,7 +1063,7 @@ impl Vm {
         };
         let host = active.and_then(|i| frames.get(i)).is_some_and(|f| {
             f.pc != HOST_RESUME_RETURNED
-                && matches!(f.function, FrameKind::Native(id) if self.host_callback(id).is_some())
+                && matches!(f.function(), FrameKind::Native(id) if self.host_callback(id).is_some())
         });
         self.native_calls_for(thread, frames.len())
             .wrapping_sub(u16::from(host))
@@ -1087,7 +1087,7 @@ impl Vm {
         if let Some(index) = frames.iter().rposition(|frame| {
             frame.pc == host::API_YIELDED
                 && matches!(
-                    frame.function,
+                    frame.function(),
                     FrameKind::Native(
                         CONT_HOST_CALL | CONT_HOST_PCALL | CONT_HOST_LOAD | CONT_NATIVE_WINDOW
                     )
@@ -1098,7 +1098,7 @@ impl Vm {
                 .filter(|frame| {
                     frame.pc == host::API_YIELDED
                         && matches!(
-                            frame.function,
+                            frame.function(),
                             FrameKind::Native(CONT_RAW | CONT_BOOL | CONT_NOT | CONT_IGNORE)
                         )
                 })

@@ -90,7 +90,7 @@ impl NativeStack<'_, '_> {
             return Ok(());
         }
         if matches!(
-            self.call.vm.frames[self.frame].function,
+            self.call.vm.frames[self.frame].function(),
             FrameKind::Native(CONT_NATIVE_WINDOW)
         ) {
             return self.concatenate_window(count);

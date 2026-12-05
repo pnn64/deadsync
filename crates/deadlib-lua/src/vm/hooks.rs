@@ -8,7 +8,7 @@ pub(in crate::vm) use returns::ReturnStack;
 
 pub(super) fn stack_top(proto: &Prototype, frame: Frame, next: Option<&Frame>) -> Option<usize> {
     let next = next?;
-    match next.function {
+    match next.function() {
         FrameKind::Native(CONT_RETURN) => Some(next.vararg_start + next.argc()),
         FrameKind::Native(CONT_HOOK) => Some(frame.base + proto.debug_registers()),
         FrameKind::Native(CONT_NATIVE_HOOK) => Some(next.vararg_start + next.argc()),
@@ -146,7 +146,10 @@ impl Vm {
     pub(super) fn trim_hooks(&mut self) {
         if self.hooks.running.is_some_and(|i| {
             !self.frames.get(usize::from(i)).is_some_and(|f| {
-                matches!(f.function, FrameKind::Native(CONT_HOOK | CONT_NATIVE_HOOK))
+                matches!(
+                    f.function(),
+                    FrameKind::Native(CONT_HOOK | CONT_NATIVE_HOOK)
+                )
             })
         }) {
             self.hooks.running = None;
@@ -307,7 +310,7 @@ impl Vm {
             event,
             line.map_or(Value::Nil, |n| Value::Number(f64::from(n))),
         ]);
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_HOOK),
             pc: 1,
             base,
@@ -335,7 +338,7 @@ impl Vm {
             return Ok(false);
         }
         let pc = self.frames[index].pc;
-        if let FrameKind::Lua(id) = self.frames[index].function {
+        if let FrameKind::Lua(id) = self.frames[index].function() {
             let c = &self.functions[slot_index(id.0)];
             let p = &self.programs[c.program].data.prototypes[c.prototype];
             self.frames[index].pc = p
@@ -369,7 +372,7 @@ impl Vm {
             return Ok(());
         }
         let frame = *self.frames.last().expect("pending tail callee");
-        let FrameKind::Lua(id) = frame.function else {
+        let FrameKind::Lua(id) = frame.function() else {
             unreachable!("Lua tail callee");
         };
         let closure = &self.functions[slot_index(id.0)];
@@ -421,7 +424,7 @@ impl Vm {
         if line == 0 || self.hooks.mask & (LINE | COUNT) == 0 {
             return Ok(false);
         }
-        let FrameKind::Lua(id) = self.frames[index].function else {
+        let FrameKind::Lua(id) = self.frames[index].function() else {
             unreachable!("Lua hook instruction");
         };
         let closure = &self.functions[slot_index(id.0)];
@@ -452,7 +455,7 @@ impl Vm {
             return Ok(false);
         }
         let base = self.registers.len();
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_TRACE),
             pc: 0,
             base,
@@ -479,12 +482,12 @@ impl Vm {
         }
         self.reserve_frames(1)?;
         self.close_upvalues(frame.base);
-        if let FrameKind::Native(id) = frame.function {
+        if let FrameKind::Native(id) = frame.function() {
             source = self.native_return_stack(id, &mut frame, source, count)?;
             *self.frames.last_mut().expect("returning native frame") = frame;
         }
         let base = self.registers.len();
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_RETURN),
             pc: 0,
             base,
@@ -517,7 +520,7 @@ impl Vm {
                     let line = if count {
                         None
                     } else {
-                        let FrameKind::Lua(id) = self.frames[owner].function else {
+                        let FrameKind::Lua(id) = self.frames[owner].function() else {
                             unreachable!();
                         };
                         let c = &self.functions[slot_index(id.0)];
@@ -570,7 +573,7 @@ impl Vm {
                     self.hook_callback(b"return", None, owner, self.frames[owner].pc)?;
                 } else if self.hooks.mask & RETURN != 0
                     && self.frames[owner].tail_calls != 0
-                    && matches!(self.frames[owner].function, FrameKind::Lua(_))
+                    && matches!(self.frames[owner].function(), FrameKind::Lua(_))
                 {
                     self.frames[owner].tail_calls -= 1;
                     self.hook_callback(b"tail return", None, owner, self.frames[owner].pc)?;

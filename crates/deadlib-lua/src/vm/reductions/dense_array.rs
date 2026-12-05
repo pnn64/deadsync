@@ -44,7 +44,7 @@ impl Vm {
             {
                 return None;
             }
-            let FrameKind::Lua(function) = self.frames.last()?.function else {
+            let FrameKind::Lua(function) = self.frames.last()?.function() else {
                 return None;
             };
             let closure = &self.functions[slot_index(function.0)];

@@ -144,7 +144,7 @@ impl Plan {
         initial: &[Value],
         constants: &[Value],
     ) -> Option<Self> {
-        let FrameKind::Lua(id) = vm.frames.last()?.function else {
+        let FrameKind::Lua(id) = vm.frames.last()?.function() else {
             return None;
         };
         let closure = &vm.functions[slot_index(id.0)];

@@ -73,7 +73,7 @@ impl Vm {
         let limit = integer(self.registers[internal + 1])?;
         let step = integer(self.registers[internal + 2])?;
         let (first, iterations) = integer_loop_bounds(previous, limit, step)?;
-        let FrameKind::Lua(function) = self.frames.last()?.function else {
+        let FrameKind::Lua(function) = self.frames.last()?.function() else {
             return None;
         };
         let closure = &self.functions[slot_index(function.0)];

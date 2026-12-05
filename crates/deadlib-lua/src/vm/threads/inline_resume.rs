@@ -372,7 +372,7 @@ impl Thread {
             || !self.loads.is_empty()
             || self.frames[..self.frames.len() - 1]
                 .iter()
-                .any(|frame| frame.barriers != 0 || !matches!(frame.function, FrameKind::Lua(_)))
+                .any(|frame| frame.barriers != 0 || !matches!(frame.function(), FrameKind::Lua(_)))
         {
             return None;
         }
@@ -406,7 +406,7 @@ impl Vm {
         if !matches!(suspended.wanted, 0 | FRAME_OPEN) {
             return None;
         }
-        let FrameKind::Lua(function) = caller.function else {
+        let FrameKind::Lua(function) = caller.function() else {
             return None;
         };
         let closure = &self.functions[slot_index(function.0)];
@@ -458,7 +458,7 @@ impl Vm {
 
     fn simple_resume_level(&self) -> u16 {
         if let [frame] = &*self.frames
-            && matches!(frame.function, FrameKind::Lua(_))
+            && matches!(frame.function(), FrameKind::Lua(_))
             && self.loads.is_empty()
         {
             let state = &self.threads[slot_index(self.thread.0)];
@@ -498,7 +498,7 @@ impl Vm {
         if !matches!(suspended.wanted, 0 | FRAME_OPEN) {
             return false;
         }
-        let FrameKind::Lua(function) = caller.function else {
+        let FrameKind::Lua(function) = caller.function() else {
             unreachable!("plain suspension has a Lua caller");
         };
         let closure = &self.functions[slot_index(function.0)];
@@ -604,7 +604,7 @@ impl Vm {
         let child_call = base + child_call;
         let native = state.frames.len() - 1;
         state.frames[native - 1].pc = (pc + 1) as u32;
-        state.frames[native] = Frame {
+        state.frames[native] = frame! {
             function: FrameKind::Native(CO_YIELD),
             pc: 1,
             base: end,

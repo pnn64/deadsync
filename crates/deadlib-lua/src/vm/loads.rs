@@ -1310,7 +1310,7 @@ impl Vm {
         let mut jobs = std::mem::take(&mut self.loads);
         jobs.retain(|j| {
             let keep = self.frames.get(j.owner).is_some_and(|frame| {
-                protected(self.body_kind(j.owner, frame.function)) && matches!(frame.pc, 1 | 3)
+                protected(self.body_kind(j.owner, frame.function())) && matches!(frame.pc, 1 | 3)
             });
             if !keep && let Some(file) = j.file {
                 self.close_file_reader(file);

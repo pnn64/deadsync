@@ -234,7 +234,7 @@ impl<'a> Body<'a> {
     }
 
     fn closed_upvalue(&self, index: usize) -> Option<Operand> {
-        let FrameKind::Lua(function) = self.vm.frames.last()?.function else {
+        let FrameKind::Lua(function) = self.vm.frames.last()?.function() else {
             return None;
         };
         let cell = self.vm.functions[slot_index(function.0)].upvalues[index];
@@ -795,7 +795,7 @@ impl Vm {
             .filter(|i| i.op == Op::Close)
             .map(|i| usize::from(i.a))
             .min();
-        let env = self.frames.last().and_then(|frame| match frame.function {
+        let env = self.frames.last().and_then(|frame| match frame.function() {
             super::FrameKind::Lua(function) => Some(self.functions[slot_index(function.0)].env),
             _ => None,
         });

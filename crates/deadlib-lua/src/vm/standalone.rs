@@ -67,7 +67,7 @@ impl Vm {
         self.registers.push(Value::LightUserdata(id));
         // The call began before initialization installed any hook. Recreating
         // its parked frame between host operations must not emit another call.
-        self.frames.push(Frame {
+        self.frames.push(frame! {
             function: FrameKind::Native(id),
             pc,
             // Saved host results precede the opaque argument while rebuilding
@@ -112,7 +112,7 @@ impl Vm {
         self.registers.push(handler);
         self.registers.push(function);
         self.registers.extend_from_slice(arguments);
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_STANDALONE),
             pc: match mode {
                 EntryMode::Message => 0,
@@ -136,10 +136,9 @@ impl Vm {
         } else {
             self.drive()
         };
-        let handled = self
-            .frames
-            .get(1)
-            .is_some_and(|f| matches!(f.function, FrameKind::Native(CONT_STANDALONE)) && f.pc == 2);
+        let handled = self.frames.get(1).is_some_and(|f| {
+            matches!(f.function(), FrameKind::Native(CONT_STANDALONE)) && f.pc == 2
+        });
         if result
             .as_ref()
             .is_err_and(|e| e.kind() == ErrorKind::Runtime)

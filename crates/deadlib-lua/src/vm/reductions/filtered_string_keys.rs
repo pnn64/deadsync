@@ -88,7 +88,7 @@ impl KeyLoop {
         {
             return None;
         }
-        let FrameKind::Lua(function) = vm.frames.last()?.function else {
+        let FrameKind::Lua(function) = vm.frames.last()?.function() else {
             return None;
         };
         let closure = &vm.functions[slot_index(function.0)];

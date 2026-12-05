@@ -66,7 +66,7 @@ impl Vm {
             status: NativeCallStatus::Ok,
             yielded: None,
         });
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(if protected {
                 CONT_HOST_PCALL
             } else {

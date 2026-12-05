@@ -215,7 +215,7 @@ impl Vm {
     #[cold]
     pub(super) fn error_register(&self, right: bool) -> Option<usize> {
         let frame = self.frames.last()?;
-        let FrameKind::Lua(id) = frame.function else {
+        let FrameKind::Lua(id) = frame.function() else {
             return None;
         };
         let closure = &self.functions[slot_index(id.0)];
@@ -252,7 +252,7 @@ impl Vm {
     ) -> Error {
         let name = register.and_then(|register| {
             let frame = self.frames.last()?;
-            let FrameKind::Lua(id) = frame.function else {
+            let FrameKind::Lua(id) = frame.function() else {
                 return None;
             };
             let closure = &self.functions[slot_index(id.0)];
@@ -309,7 +309,7 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| f.is_call())
-            .is_some_and(|f| matches!(f.function, FrameKind::Native(_)))
+            .is_some_and(|f| matches!(f.function(), FrameKind::Native(_)))
         {
             self.attach_error_value(error, 0)
         } else {

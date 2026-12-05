@@ -165,7 +165,7 @@ impl Vm {
                 let Some(debug::StackEntry::Frame(index)) = self.debug_stack(self.thread, 1) else {
                     return Err(runtime("'module' not called from a Lua function"));
                 };
-                let FrameKind::Lua(function) = self.frames[index].function else {
+                let FrameKind::Lua(function) = self.frames[index].function() else {
                     return Err(runtime("'module' not called from a Lua function"));
                 };
                 let Value::Table(module) = self.registers[scratch + 1] else {

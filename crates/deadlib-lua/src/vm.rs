@@ -10,6 +10,15 @@ use crate::{
     locale::parse_number,
     table::Table,
 };
+// Keep the full 64-bit identity, but place its discriminator in the frame's
+// existing padding rather than paying for an independently aligned enum.
+macro_rules! frame {
+    (function: $kind:expr, $($fields:tt)*) => {{
+        let (function_id, native) = $kind.parts();
+        Frame { function_id, native, $($fields)* }
+    }};
+}
+
 #[cfg(test)]
 mod binding_tests;
 mod console;
@@ -743,10 +752,20 @@ enum FrameKind {
     Lua(FunctionId),
     Native(u64),
 }
+impl FrameKind {
+    #[inline]
+    fn parts(self) -> (u64, bool) {
+        match self {
+            Self::Lua(id) => (id.0, false),
+            Self::Native(id) => (id, true),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Frame {
-    function: FrameKind,
+    function_id: u64,
+    native: bool,
     pc: u32,
     base: usize,
     stack_start: usize,
@@ -760,8 +779,22 @@ struct Frame {
     c_level_bias: u16,
 }
 impl Frame {
+    #[inline]
+    fn function(&self) -> FrameKind {
+        if self.native {
+            FrameKind::Native(self.function_id)
+        } else {
+            FrameKind::Lua(FunctionId(self.function_id))
+        }
+    }
+
+    #[inline]
+    fn set_function(&mut self, kind: FrameKind) {
+        (self.function_id, self.native) = kind.parts();
+    }
+
     fn is_call(self) -> bool {
-        !matches!(self.function, FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
+        !matches!(self.function(), FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
     }
     fn pc(self) -> usize {
         self.pc as usize
@@ -780,7 +813,7 @@ fn frame_wanted(wanted: u32) -> u16 {
     }
 }
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Frame>() == 72);
+const _: () = assert!(std::mem::size_of::<Frame>() == 64);
 
 /// A Lua state with persistent globals and reusable contiguous register storage.
 ///
@@ -1936,7 +1969,7 @@ impl Vm {
         if self
             .frames
             .last()
-            .is_some_and(|frame| matches!(frame.function, FrameKind::Native(CONT_HOST_META)))
+            .is_some_and(|frame| matches!(frame.function(), FrameKind::Native(CONT_HOST_META)))
         {
             // Native API operands remain in the visible C window. Their
             // private metamethod argument copies stop owning roots after
@@ -1962,7 +1995,7 @@ impl Vm {
             self.raw_set(t, n, Value::Number(vararg_count as f64))?;
             self.registers[base + params] = Value::Table(t);
         }
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Lua(function),
             pc: 0,
             base,
@@ -2027,7 +2060,7 @@ impl Vm {
         *self
             .frames
             .last_mut()
-            .expect("tail call has an active frame") = Frame {
+            .expect("tail call has an active frame") = frame! {
             function: FrameKind::Lua(function),
             pc: 0,
             base,
@@ -2178,7 +2211,7 @@ impl Vm {
             self.registers[params] = Value::Table(arg);
         }
         self.frames.clear();
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Lua(function),
             pc: 0,
             base: 0,
@@ -2390,7 +2423,7 @@ impl Vm {
             }
             let frame_index = self.frames.len() - 1;
             let mut frame = self.frames[frame_index];
-            let function = match frame.function {
+            let function = match frame.function() {
                 FrameKind::Native(id) => {
                     self.charge()?;
                     let id = self.body_code(self.thread, frame_index).unwrap_or(id);
