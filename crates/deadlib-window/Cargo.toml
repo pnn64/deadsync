@@ -7,14 +7,23 @@ license = "GPL-3.0"
 [dependencies]
 deadlib-platform = { path = "../deadlib-platform" }
 log = "0.4.35"
-raw-window-handle = "0.6.2"
+raw-window-handle = { version = "0.6.2", features = ["std"] }
+
+[target.'cfg(not(windows))'.dependencies]
 winit = "0.30.13"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]

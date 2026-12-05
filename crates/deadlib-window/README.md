@@ -5,9 +5,12 @@ backends: window and monitor discovery, window sizing and fullscreen state,
 event-loop dispatch, keyboard text from the window system, and native handle
 lifetimes.
 
-The private `backend/winit` adapter is transitional. Consumers use the crate's
-own event, geometry, window, monitor, and event-loop types, and renderers receive
-native handles through `raw-window-handle`. Replacing a platform backend should
+Windows uses the private `backend/win32` implementation: native HWND ownership,
+message dispatch, waitable frame timers, monitor enumeration, DPI, fullscreen
+placement, and translated keyboard text. The remaining desktop platforms use
+the transitional `backend/winit` adapter. Consumers use the crate's own event,
+geometry, window, monitor, and event-loop types, and renderers receive native
+handles through `raw-window-handle`. Replacing another platform backend should
 not require migrating those consumers again.
 
 Physical gameplay input remains in `deadlib-platform` and `deadlib-input-native`;
