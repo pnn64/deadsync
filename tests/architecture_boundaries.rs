@@ -5028,6 +5028,35 @@ fn concrete_theme_uses_the_input_key_contract_instead_of_winit() {
 }
 
 #[test]
+fn winit_is_private_to_the_window_backend() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let crates = root.join("crates");
+    let window = crates.join("deadlib-window");
+    let backend = window.join("src/backend");
+    let mut failures = Vec::new();
+    for entry in fs::read_dir(&crates).unwrap() {
+        let path = entry.unwrap().path();
+        let manifest = path.join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        if path != window && read_source(&manifest).unwrap().lines().any(|line| {
+            line.split_once('=').is_some_and(|(name, _)| name.trim() == "winit")
+        }) {
+            failures.push(rel_path(&root, &manifest));
+        }
+        for directory in ["src", "tests", "examples"] {
+            for file in rust_files(&path.join(directory)) {
+                if !file.starts_with(&backend) && read_source(&file).unwrap().contains("winit::") {
+                    failures.push(rel_path(&root, &file));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "winit escapes deadlib-window's private backend: {failures:?}");
+}
+
+#[test]
 fn lighting_consumes_prepared_inputs_without_gameplay_or_chart_catalog_dependencies() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, forbidden_crate, forbidden_import) in [

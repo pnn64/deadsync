@@ -17,7 +17,7 @@ use deadlib_render_core::{
 use deadlib_math::Mat4 as Matrix4;
 use log::{debug, error, info, warn};
 use std::{error::Error, ffi, mem, sync::Arc, time::Instant};
-use winit::{
+use deadlib_window::{
     dpi::PhysicalSize,
     raw_window_handle::{HasDisplayHandle, HasWindowHandle},
     window::Window,
@@ -5401,10 +5401,9 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan graphics device and a window system"]
     fn mapped_rings_reuse_capacity_and_preserve_frame_offsets() {
-        use winit::{event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows};
+        use deadlib_window::{event_loop::EventLoop};
 
         let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = event_loop
             .create_window(Window::default_attributes().with_visible(false))
             .unwrap();

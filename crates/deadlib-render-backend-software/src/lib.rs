@@ -11,7 +11,7 @@ use deadlib_render_core::{
 use log::info;
 use rayon::prelude::*;
 use std::{error::Error, num::NonZeroU32, sync::Arc, time::Instant};
-use winit::{dpi::PhysicalSize, window::Window};
+use deadlib_window::{dpi::PhysicalSize, window::Window};
 
 mod texture_upload;
 use texture_upload::{texture_is_opaque, update_yuv420_image, yuv420_to_rgba};
@@ -4863,13 +4863,11 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn resize_preserves_projection_and_offscreen_cameras_override_it() {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("create test event loop");
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = event_loop
             .create_window(Window::default_attributes().with_visible(false))
             .expect("create hidden test window");

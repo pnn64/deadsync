@@ -988,13 +988,13 @@ dependencies = [
  "deadlib-render",
  "deadlib-render-core",
  "deadlib-text",
+ "deadlib-window",
  "gif",
  "image",
  "log",
  "memchr",
  "rustc-hash 2.1.3",
  "serde_json",
- "winit",
 ]
 
 [[package]]
@@ -1295,14 +1295,10 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
- "objc2-core-graphics",
  "objc2-foundation 0.3.2",
- "raw-window-handle",
  "rustc-hash 2.1.3",
- "smithay-client-toolkit 0.21.1",
  "url",
  "windows-sys 0.101.0",
- "winit",
  "xcb",
 ]
 
@@ -1331,7 +1327,7 @@ dependencies = [
  "deadlib-render-backend-vulkan",
  "deadlib-render-backend-wgpu",
  "deadlib-render-core",
- "winit",
+ "deadlib-window",
 ]
 
 [[package]]
@@ -1342,13 +1338,13 @@ dependencies = [
  "deadlib-image",
  "deadlib-math",
  "deadlib-render-core",
+ "deadlib-window",
  "glow",
  "glutin",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "raw-window-handle",
- "winit",
 ]
 
 [[package]]
@@ -1361,11 +1357,11 @@ dependencies = [
  "deadlib-math",
  "deadlib-platform",
  "deadlib-render-core",
+ "deadlib-window",
  "foreign-types",
  "log",
  "metal",
  "objc",
- "winit",
 ]
 
 [[package]]
@@ -1375,10 +1371,10 @@ dependencies = [
  "deadlib-image",
  "deadlib-math",
  "deadlib-render-core",
+ "deadlib-window",
  "log",
  "rayon",
  "softbuffer",
- "winit",
 ]
 
 [[package]]
@@ -1392,8 +1388,8 @@ dependencies = [
  "deadlib-math",
  "deadlib-platform",
  "deadlib-render-core",
+ "deadlib-window",
  "log",
- "winit",
 ]
 
 [[package]]
@@ -1405,12 +1401,12 @@ dependencies = [
  "deadlib-math",
  "deadlib-platform",
  "deadlib-render-core",
+ "deadlib-window",
  "log",
  "naga",
  "pollster",
  "raw-window-handle",
  "wgpu",
- "winit",
 ]
 
 [[package]]
@@ -1466,6 +1462,24 @@ version = "0.1.0"
 [[package]]
 name = "deadlib-video-vp9"
 version = "0.1.0"
+
+[[package]]
+name = "deadlib-window"
+version = "0.1.0"
+dependencies = [
+ "deadlib-platform",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
+ "smithay-client-toolkit 0.21.1",
+ "windows-sys 0.101.0",
+ "winit",
+ "xcb",
+]
 
 [[package]]
 name = "deadsync"
@@ -1816,6 +1830,7 @@ dependencies = [
  "deadlib-render",
  "deadlib-render-core",
  "deadlib-video",
+ "deadlib-window",
  "deadsync-assets",
  "deadsync-audio-replaygain",
  "deadsync-audio-stream",
@@ -1861,7 +1876,6 @@ dependencies = [
  "tar",
  "tempfile",
  "ureq",
- "winit",
  "zip",
  "zstd",
 ]
@@ -1919,6 +1933,7 @@ dependencies = [
  "deadlib-render",
  "deadlib-render-core",
  "deadlib-text",
+ "deadlib-window",
  "deadsync-assets",
  "deadsync-chart",
  "deadsync-config",
@@ -1939,7 +1954,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
- "winit",
  "zstd",
 ]
 
@@ -1994,6 +2008,7 @@ dependencies = [
  "deadlib-present",
  "deadlib-render",
  "deadlib-render-core",
+ "deadlib-window",
  "deadsync-assets",
  "deadsync-chart",
  "deadsync-config",
@@ -2020,7 +2035,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
- "winit",
 ]
 
 [[package]]
@@ -2033,6 +2047,7 @@ dependencies = [
  "deadlib-platform",
  "deadlib-present",
  "deadlib-render",
+ "deadlib-window",
  "deadsync-assets",
  "deadsync-chart",
  "deadsync-config",
@@ -2043,7 +2058,6 @@ dependencies = [
  "deadsync-simfile",
  "deadsync-theme",
  "image",
- "winit",
 ]
 
 [[package]]

@@ -2,15 +2,13 @@
 
 use std::sync::Arc;
 
-use deadlib_platform::display::{self, FullscreenType};
+use deadlib_window::display::{self, FullscreenType};
 use deadlib_render::{render_size_for_window, request_window_size, with_requested_window_size};
 use deadlib_render_core::BackendType;
 use deadsync_config::app_config::DisplayMode;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event_loop::ActiveEventLoop;
-#[cfg(target_os = "macos")]
-use winit::platform::macos::WindowAttributesExtMacOS;
-use winit::window::{Icon, Window};
+use deadlib_window::dpi::{PhysicalPosition, PhysicalSize};
+use deadlib_window::event_loop::ActiveEventLoop;
+use deadlib_window::window::{Icon, Window};
 
 const WINDOW_ICON_PATHS: [&str; 2] = [
     "assets/graphics/icon/icon-256.png",

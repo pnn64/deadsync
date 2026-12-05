@@ -449,7 +449,7 @@ impl App {
     }
 }
 
-fn runtime_display(window: &winit::window::Window) -> Result<RuntimeDisplay, String> {
+fn runtime_display(window: &deadlib_window::window::Window) -> Result<RuntimeDisplay, String> {
     let window_size = window.inner_size();
     let monitor = window
         .current_monitor()
@@ -457,7 +457,7 @@ fn runtime_display(window: &winit::window::Window) -> Result<RuntimeDisplay, Str
     let monitor_size = monitor.size();
     let monitor_position = monitor.position();
     let refresh_millihertz = match window.fullscreen() {
-        Some(winit::window::Fullscreen::Exclusive(mode)) => mode.refresh_rate_millihertz(),
+        Some(deadlib_window::window::Fullscreen::Exclusive(mode)) => mode.refresh_rate_millihertz(),
         _ => monitor
             .refresh_rate_millihertz()
             .ok_or("performance case monitor did not report a refresh rate")?,

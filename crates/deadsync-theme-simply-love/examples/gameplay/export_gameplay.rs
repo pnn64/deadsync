@@ -213,23 +213,18 @@ fn run() -> Result<()> {
         banner_path: Some(pack_directory.join("banner.png")),
         songs: vec![song.clone()],
     }]);
-    let mut event_loop_builder = winit::event_loop::EventLoop::builder();
+    let mut event_loop_builder = deadlib_window::event_loop::EventLoop::builder();
     #[cfg(target_os = "windows")]
     {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
         event_loop_builder.with_any_thread(true);
     }
     let event_loop = event_loop_builder.build()?;
-    #[expect(
-        deprecated,
-        reason = "batch screenshots use a hidden window without an interactive loop"
-    )]
     let window = Arc::new(
         event_loop.create_window(
-            winit::window::Window::default_attributes()
+            deadlib_window::window::Window::default_attributes()
                 .with_title("Simply Love gameplay exporter")
                 .with_visible(false)
-                .with_inner_size(winit::dpi::PhysicalSize::new(640, 480)),
+                .with_inner_size(deadlib_window::dpi::PhysicalSize::new(640, 480)),
         )?,
     );
     export(&options, song, window)
@@ -238,7 +233,7 @@ fn run() -> Result<()> {
 fn export(
     options: &Options,
     song: Arc<deadsync_chart::SongData>,
-    window: Arc<winit::window::Window>,
+    window: Arc<deadlib_window::window::Window>,
 ) -> Result<()> {
     let mut backend = deadlib_render::create_backend(
         BackendType::VulkanWgpu,

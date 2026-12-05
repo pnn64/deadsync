@@ -182,9 +182,8 @@ fn manual_player_draws_keep_recorded_poses() {
 #[test]
 #[ignore = "requires a local Vulkan device and window"]
 fn manual_player_draws_keep_recorded_pixels() {
-    use winit::platform::windows::EventLoopBuilderExtWindows;
     deadlib_present::space::set_current_window_px(640, 480);
-    let event_loop = winit::event_loop::EventLoop::builder()
+    let event_loop = deadlib_window::event_loop::EventLoop::builder()
         .with_any_thread(true)
         .build()
         .unwrap();
@@ -192,9 +191,9 @@ fn manual_player_draws_keep_recorded_pixels() {
     let window = Arc::new(
         event_loop
             .create_window(
-                winit::window::Window::default_attributes()
+                deadlib_window::window::Window::default_attributes()
                     .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(640, 480)),
+                    .with_inner_size(deadlib_window::dpi::PhysicalSize::new(640, 480)),
             )
             .unwrap(),
     );
@@ -6298,7 +6297,6 @@ fn song_lua_preload_preserves_display_size_on_worker() {
 #[test]
 #[ignore = "requires a Vulkan device and a window system"]
 fn song_lua_preloaded_aft_chain_preserves_pixels() {
-    use winit::platform::windows::EventLoopBuilderExtWindows;
     let overlays = compile_display_size_fixture((1600, 900)).overlays;
     let metrics = deadlib_present::space::Metrics::centered(854.0, 480.0);
     deadlib_present::space::set_current_metrics(metrics);
@@ -6311,7 +6309,7 @@ fn song_lua_preloaded_aft_chain_preserves_pixels() {
     let mut projected = song_lua_projected_mesh_scratch_for(&overlays);
     let mut actors = Vec::new();
     let mut targets = Vec::new();
-    let event_loop = winit::event_loop::EventLoop::builder()
+    let event_loop = deadlib_window::event_loop::EventLoop::builder()
         .with_any_thread(true)
         .build()
         .unwrap();
@@ -6319,9 +6317,9 @@ fn song_lua_preloaded_aft_chain_preserves_pixels() {
     let window = Arc::new(
         event_loop
             .create_window(
-                winit::window::Window::default_attributes()
+                deadlib_window::window::Window::default_attributes()
                     .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(854, 480)),
+                    .with_inner_size(deadlib_window::dpi::PhysicalSize::new(854, 480)),
             )
             .unwrap(),
     );

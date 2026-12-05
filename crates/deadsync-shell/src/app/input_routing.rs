@@ -15,7 +15,7 @@ use deadsync_theme::app_requests::AppEffect as ThemeEffect;
 use deadsync_theme_simply_love::screens;
 use deadsync_theme::Screen as CurrentScreen;
 use std::error::Error;
-use winit::event_loop::ActiveEventLoop;
+use deadlib_window::event_loop::ActiveEventLoop;
 
 impl App {
     pub(super) fn flush_due_input_events(

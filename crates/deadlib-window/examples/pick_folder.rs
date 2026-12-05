@@ -1,9 +1,9 @@
 //! Manual native-dialog smoke test, including the macOS main event loop.
-//! Run with `cargo run -p deadlib-platform --example pick_folder`.
+//! Run with `cargo run -p deadlib-window --example pick_folder`.
 
 use deadlib_platform::folder_dialog::{DialogError, pick_folder};
 use std::path::PathBuf;
-use winit::{
+use deadlib_window::{
     application::ApplicationHandler,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
@@ -40,7 +40,7 @@ impl ApplicationHandler<Selection> for Picker {
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
 }
 
-fn main() -> Result<(), winit::error::EventLoopError> {
+fn main() -> Result<(), deadlib_window::error::EventLoopError> {
     let event_loop = EventLoop::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     event_loop.run_app(&mut Picker {

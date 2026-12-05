@@ -27,7 +27,7 @@ use deadsync_theme::select_music::DensityGraphSlot;
 use log::{debug, error, info};
 use std::error::Error;
 use std::time::Instant;
-use winit::{dpi::PhysicalSize, event_loop::ActiveEventLoop};
+use deadlib_window::{dpi::PhysicalSize, event_loop::ActiveEventLoop};
 
 fn renderer_switch_resource_reset_commands() -> Vec<Command> {
     vec![
@@ -324,7 +324,7 @@ impl App {
         // to assign focus, so use the platform fallback there; managed desktops
         // still decide whether a background launch should remain unfocused.
         let focused_now = window.has_focus()
-            || deadlib_platform::window_focus::focus_unmanaged_startup_window(&window);
+            || deadlib_window::window_focus::focus_unmanaged_startup_window(&window);
         self.apply_window_focus_change(focused_now, Instant::now(), Some(&window));
         self.request_redraw(&window, "init_graphics");
 

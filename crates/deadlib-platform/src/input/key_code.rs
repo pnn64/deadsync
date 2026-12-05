@@ -230,7 +230,6 @@ macro_rules! key_codes {
     };
 }
 
-pub(super) use key_codes;
 key_codes!(define_key_codes);
 
 // Indexed by the low byte of the native code, with a second 256-entry page

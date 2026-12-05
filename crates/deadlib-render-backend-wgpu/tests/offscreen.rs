@@ -14,10 +14,9 @@ use deadlib_render_core::{
 use deadlib_math::Mat4;
 use deadlib_image::{Rgba, RgbaImage};
 use std::sync::Arc;
-use winit::{
+use deadlib_window::{
     application::ApplicationHandler,
     event_loop::{ActiveEventLoop, EventLoop},
-    platform::windows::EventLoopBuilderExtWindows,
     window::Window,
 };
 
@@ -429,7 +428,7 @@ impl ApplicationHandler for CaptureApp {
                 .create_window(
                     Window::default_attributes()
                         .with_visible(false)
-                        .with_inner_size(winit::dpi::PhysicalSize::new(128, 128)),
+                        .with_inner_size(deadlib_window::dpi::PhysicalSize::new(128, 128)),
                 )
                 .expect("create hidden GPU test window"),
         );
@@ -530,8 +529,8 @@ impl ApplicationHandler for CaptureApp {
     fn window_event(
         &mut self,
         _: &ActiveEventLoop,
-        _: winit::window::WindowId,
-        _: winit::event::WindowEvent,
+        _: deadlib_window::window::WindowId,
+        _: deadlib_window::event::WindowEvent,
     ) {
     }
 }

@@ -6,9 +6,7 @@
 use std::time::Instant;
 
 mod key_code;
-mod winit_key_code;
 pub use key_code::KeyCode;
-pub use winit_key_code::key_code_from_winit;
 
 pub mod pad_order;
 

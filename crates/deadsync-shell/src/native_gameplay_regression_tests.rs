@@ -245,19 +245,17 @@ fn native_gameplay_composition_captures() {
         .stack_size(32 * 1024 * 1024)
         .spawn(|| {
             use deadsync_theme::ThemeResources;
-            use winit::platform::windows::EventLoopBuilderExtWindows;
             crate::tests::init_paths();
-            let events = winit::event_loop::EventLoop::builder()
+            let events = deadlib_window::event_loop::EventLoop::builder()
                 .with_any_thread(true)
                 .build()
                 .unwrap();
-            #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
             let window = Arc::new(
                 events
                     .create_window(
-                        winit::window::Window::default_attributes()
+                        deadlib_window::window::Window::default_attributes()
                             .with_visible(false)
-                            .with_inner_size(winit::dpi::PhysicalSize::new(640, 480)),
+                            .with_inner_size(deadlib_window::dpi::PhysicalSize::new(640, 480)),
                     )
                     .unwrap(),
             );

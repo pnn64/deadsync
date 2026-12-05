@@ -7,8 +7,7 @@ use deadsync_gameplay::{GameplayAudioSnapshot, GameplayStreamClockSnapshot};
 use deadsync_input::VirtualAction;
 use deadsync_theme::views::GameplayLivePresentation;
 use std::process::Command as ProcessCommand;
-use winit::platform::windows::EventLoopBuilderExtWindows;
-use winit::window::WindowId;
+use deadlib_window::window::WindowId;
 
 const TEST_NAME: &str = "app::play_route_tests::configured_themes_complete_song_route";
 const CHILD_THEME: &str = "DEADSYNC_TEST_PLAY_ROUTE_THEME";

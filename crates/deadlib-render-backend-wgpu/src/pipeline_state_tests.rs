@@ -1,7 +1,5 @@
 use super::*;
-use winit::{
-    dpi::PhysicalSize, event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
-};
+use deadlib_window::{dpi::PhysicalSize, event_loop::EventLoop};
 
 #[allow(dead_code)]
 #[path = "../../../tests/support/draw_batching.rs"]
@@ -207,7 +205,6 @@ fn pipeline_switches_preserve_camera_pixels() {
         other => panic!("unknown wgpu test API: {other:?}"),
     };
     let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
-    #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
     let window = Arc::new(
         event_loop
             .create_window(

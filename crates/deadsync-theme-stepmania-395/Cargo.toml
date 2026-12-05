@@ -23,4 +23,4 @@ deadlib-render = { path = "../deadlib-render" }
 deadsync-score = { path = "../deadsync-score" }
 deadsync-simfile = { path = "../deadsync-simfile" }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
-winit = "0.30.13"
+deadlib-window = { path = "../deadlib-window" }

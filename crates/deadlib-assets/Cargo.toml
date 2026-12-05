@@ -20,7 +20,7 @@ deadlib-render = { path = "../deadlib-render" }
 gif = "0.14.2"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 serde_json = { workspace = true }
-winit = "0.30.13"
+deadlib-window = { path = "../deadlib-window" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

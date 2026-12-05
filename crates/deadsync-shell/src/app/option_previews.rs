@@ -536,7 +536,6 @@ mod tests {
     fn loose_preview_uploads() {
         use std::fs;
         use std::time::{Duration, Instant};
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
         let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
@@ -597,13 +596,12 @@ return Def.Sprite {
         let paths = dirs.asset_paths(None);
         assert!(deadsync_assets::textures::initial_texture_jobs([], &paths, |_| false).is_empty());
         deadsync_assets::init_paths(paths).unwrap();
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .unwrap();
-        #[expect(deprecated, reason = "hidden upload fixture needs no event loop")]
         let window = event_loop
-            .create_window(winit::window::Window::default_attributes().with_visible(false))
+            .create_window(deadlib_window::window::Window::default_attributes().with_visible(false))
             .unwrap();
         let mut backend = deadlib_render::create_backend(
             deadlib_render_core::BackendType::Software,

@@ -1,11 +1,11 @@
 use deadlib_render_core::BackendType;
-use winit::{
+use deadlib_window::{
     dpi::PhysicalSize,
     window::{Window, WindowAttributes},
 };
 
 #[cfg(target_os = "macos")]
-use winit::dpi::LogicalSize;
+use deadlib_window::dpi::LogicalSize;
 
 #[cfg(target_os = "macos")]
 #[inline(always)]
