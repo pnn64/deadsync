@@ -1,4 +1,4 @@
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 
 #[must_use]

@@ -3,7 +3,7 @@ use super::{
 };
 use deadlib_platform::input::{KeyCode, PadCode, PadEvent, PadId, RawKeyboardEvent};
 use rustc_hash::FxHashMap;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::c_void;
 use std::mem::size_of;

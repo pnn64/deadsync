@@ -13,7 +13,7 @@ use crate::{
     ReceptorStepBehavior, ReceptorStepBehaviors,
 };
 use crate::{actor, compiled, itg, model, receptor};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Index;
@@ -3683,7 +3683,7 @@ mod tests {
         ReceptorPulse, ReceptorReverseBehavior, ReceptorStepBehavior, ReceptorStepBehaviors, Style,
         TweenType, actor, compiled, itg,
     };
-    use smallvec::SmallVec;
+    use deadlib_collection::SmallVec;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 

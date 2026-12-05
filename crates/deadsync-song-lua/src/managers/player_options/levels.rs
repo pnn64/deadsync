@@ -344,8 +344,8 @@ pub(super) fn advance(
         |call| {
             // Each modifier name with the string that is its key, when the
             // key is a string: the name then needs no further lookup.
-            type Name = (smallvec::SmallVec<[u8; 32]>, Option<Value>);
-            let mut keys = smallvec::SmallVec::<[Name; 16]>::new();
+            type Name = (deadlib_collection::SmallVec<[u8; 32]>, Option<Value>);
+            let mut keys = deadlib_collection::SmallVec::<[Name; 16]>::new();
             for owner in [current, target] {
                 entries(call, owner, |call, key, _| {
                     let id = call
@@ -356,7 +356,7 @@ pub(super) fn advance(
                         .ok_or_else(|| call.error(b"invalid UTF-8 string"))?;
                     std::str::from_utf8(bytes).map_err(|_| call.error(b"invalid UTF-8 string"))?;
                     let string = matches!(key, Value::String(_)).then_some(key);
-                    keys.push((smallvec::SmallVec::from_slice(bytes), string));
+                    keys.push((deadlib_collection::SmallVec::from_slice(bytes), string));
                     Ok(())
                 })?;
             }

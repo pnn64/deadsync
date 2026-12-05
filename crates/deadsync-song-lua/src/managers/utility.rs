@@ -31,7 +31,7 @@ fn enum_short(call: &mut HostCall<'_>) -> Result<(), Error> {
         .split_once('_')
         .map_or(value, |(_, short)| short)
         .as_bytes();
-    let short = smallvec::SmallVec::<[u8; 64]>::from_slice(short);
+    let short = deadlib_collection::SmallVec::<[u8; 64]>::from_slice(short);
     let short = call.try_intern(&short)?;
     call.push(short)
 }

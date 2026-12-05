@@ -25,7 +25,7 @@ use deadsync_score as score_data;
 use deadsync_simfile::event_intro::{is_itl_event_song, is_srpg_event_song};
 use deadsync_theme::FontRole;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

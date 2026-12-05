@@ -11,7 +11,7 @@
 //!
 //! Scores are an ordering within a single query, not a stable scale.
 
-use smallvec::{SmallVec, smallvec};
+use deadlib_collection::{SmallVec, smallvec};
 use std::borrow::Cow;
 use unicode_normalization::char::decompose_canonical;
 

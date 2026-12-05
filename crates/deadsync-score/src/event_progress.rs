@@ -1,5 +1,5 @@
 use crate::LeaderboardEntry;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

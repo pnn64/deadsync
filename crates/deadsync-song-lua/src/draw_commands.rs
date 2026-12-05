@@ -2,7 +2,7 @@
 use crate::song_column_output::arc_bytes;
 use crate::{SongLuaOverlayMeshVertex, SongLuaOverlayState};
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::{fmt, hash::Hash, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -179,7 +179,7 @@ impl From<Vec<DrawOp>> for DrawOps {
             });
         }
         Self {
-            batches: smallvec::smallvec![DrawBatch {
+            batches: deadlib_collection::smallvec![DrawBatch {
                 commands: commands.into(),
                 poses: poses.into()
             }],
@@ -657,7 +657,7 @@ fn convert(
                     owners: vec![owner],
                     owner_ends: vec![commands.len()],
                     ops: DrawOps {
-                        batches: smallvec::smallvec![DrawBatch {
+                        batches: deadlib_collection::smallvec![DrawBatch {
                             commands: intern_slice(&mut programs, &commands, &mut bytes)?,
                             poses: intern_slice(&mut pose_sequences, &poses, &mut bytes)?,
                         }],

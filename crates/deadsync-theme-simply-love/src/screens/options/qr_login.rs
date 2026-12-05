@@ -19,7 +19,7 @@ use crate::screens::components::shared::qr_code;
 use deadlib_present::actors::{Actor, SizeSpec};
 use deadlib_present::space::{screen_center_x, screen_center_y, screen_height, screen_width};
 use deadsync_profile as profile_data;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 
 const ALL_SIDES: [profile_data::PlayerSide; 2] =
     [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2];

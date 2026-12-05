@@ -1,6 +1,6 @@
 use deadsync_assets::progress::ApplyReplayGainEvent;
 use log::info;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

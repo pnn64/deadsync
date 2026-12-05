@@ -481,7 +481,7 @@ impl SongData {
         let Some(second) = edits.next() else {
             return vec![first];
         };
-        let mut sorted = smallvec::SmallVec::<[&ChartData; 8]>::from_slice(&[first, second]);
+        let mut sorted = deadlib_collection::SmallVec::<[&ChartData; 8]>::from_slice(&[first, second]);
         sorted.extend(edits);
         sorted.sort_by(|left, right| edit_chart_cmp(left, right));
         sorted.into_vec()
@@ -568,7 +568,7 @@ impl SongData {
         }
         // Navigation needs one chart, not a fully sorted list. Keep ordinary
         // edit sets on the stack; unusually large sets may spill to the heap.
-        let mut edits: smallvec::SmallVec<[usize; 16]> = self
+        let mut edits: deadlib_collection::SmallVec<[usize; 16]> = self
             .charts
             .iter()
             .enumerate()

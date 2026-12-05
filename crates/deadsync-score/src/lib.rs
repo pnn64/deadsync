@@ -9,7 +9,7 @@ use deadsync_rules::{judgment, timing};
 use log::{debug, warn};
 use rustc_hash::FxBuildHasher;
 use serde::Serialize;
-use smallvec::{SmallVec, smallvec};
+use deadlib_collection::{SmallVec, smallvec};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::Write as _;

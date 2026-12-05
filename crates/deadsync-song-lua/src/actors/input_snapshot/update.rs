@@ -168,7 +168,7 @@ pub(super) fn compile_source(
         .enumerate()
         .map(|(index, actor)| (actor, index))
         .collect::<FxHashMap<_, _>>();
-    let mut reserved = smallvec::SmallVec::<[TableId; 8]>::new();
+    let mut reserved = deadlib_collection::SmallVec::<[TableId; 8]>::new();
     let mut nodes = Vec::new();
     let mut jobs = Vec::new();
     let mut updates = Vec::new();

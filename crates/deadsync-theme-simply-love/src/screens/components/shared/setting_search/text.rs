@@ -55,7 +55,7 @@ impl SearchResultText {
                         .sum::<usize>();
                 // Short help needs only the final Arc allocation. Oversized
                 // localized text reserves one exact-sized scratch allocation.
-                let mut joined = smallvec::SmallVec::<[u8; 256]>::with_capacity(bytes);
+                let mut joined = deadlib_collection::SmallVec::<[u8; 256]>::with_capacity(bytes);
                 joined.extend_from_slice(first.as_bytes());
                 joined.push(b' ');
                 joined.extend_from_slice(second.as_bytes());

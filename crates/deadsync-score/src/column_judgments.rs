@@ -2,7 +2,7 @@ use deadsync_core::input::MAX_COLS;
 use deadsync_core::note::NoteType;
 use deadsync_rules::judgment::{self, JudgeGrade, Judgment, TimingWindow};
 use deadsync_rules::note::Note;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ColumnJudgments {

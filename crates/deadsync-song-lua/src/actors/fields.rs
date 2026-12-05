@@ -5,7 +5,7 @@
 //! long as the VM reports that the table's keyed entries are unchanged, so a
 //! frame in which nothing wrote to an actor does not read its table again.
 use super::*;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 
 /// One of the fields below.
 #[derive(Clone, Copy, PartialEq, Eq)]

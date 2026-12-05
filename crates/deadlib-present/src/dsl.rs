@@ -3,7 +3,7 @@ use crate::texture::TextureContext;
 use crate::{anim, font, runtime};
 use deadlib_render_core::BlendMode;
 use deadlib_math::Mat4 as Matrix4;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 
 #[doc(hidden)]
 pub type TweenSteps = SmallVec<[anim::Step; 4]>;

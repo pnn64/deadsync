@@ -103,7 +103,7 @@ impl SongRuntime {
     }
 
     fn option_operation(&mut self, name: &'static str, arguments: &[Value]) -> Result<(), Error> {
-        let mut roots = smallvec::SmallVec::<[Root; 3]>::new();
+        let mut roots = deadlib_collection::SmallVec::<[Root; 3]>::new();
         let result = (|| {
             for &value in arguments {
                 roots.push(self.vm.pin(value)?);

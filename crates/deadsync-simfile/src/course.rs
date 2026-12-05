@@ -476,7 +476,7 @@ fn fixed_course_stage(
     if song.charts.is_empty() {
         return None;
     }
-    let mut indices = smallvec::SmallVec::<[usize; 8]>::with_capacity(song.charts.len());
+    let mut indices = deadlib_collection::SmallVec::<[usize; 8]>::with_capacity(song.charts.len());
     for (index, chart) in song.charts.iter().enumerate() {
         if chart.has_note_data
             && chart.chart_type.eq_ignore_ascii_case(chart_type)

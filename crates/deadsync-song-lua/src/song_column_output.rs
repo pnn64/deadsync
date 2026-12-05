@@ -7,7 +7,7 @@ use deadsync_gameplay::{
     SongLuaSplinePointCoefficients as PointCoefficients, SongLuaSplineSolver,
 };
 use rustc_hash::FxHashMap;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::{collections::BTreeMap, hash::Hasher};
 
 const MAX_RETAINED_BYTES: usize = 128 * 1024 * 1024;
@@ -127,7 +127,7 @@ impl SplineStorage {
     }
 }
 
-fn forget<A: smallvec::Array>(pool: &mut FxHashMap<u64, SmallVec<A>>, hash: u64) {
+fn forget<A: deadlib_collection::Array>(pool: &mut FxHashMap<u64, SmallVec<A>>, hash: u64) {
     let bucket = pool.get_mut(&hash).unwrap();
     bucket.pop();
     if bucket.is_empty() {

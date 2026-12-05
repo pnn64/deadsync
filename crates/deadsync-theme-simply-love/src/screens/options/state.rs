@@ -251,7 +251,7 @@ pub struct State {
     pub(super) workshop_panel:
         Option<crate::screens::components::shared::update_overlay::PanelContent>,
     pub(super) updater_capabilities: SimplyLoveUpdaterCapabilities,
-    pub(super) pending_audio: smallvec::SmallVec<[AudioRequest; MAX_PENDING_AUDIO_REQUESTS]>,
+    pub(super) pending_audio: deadlib_collection::SmallVec<[AudioRequest; MAX_PENDING_AUDIO_REQUESTS]>,
     // Submenu state
     pub(super) sub_selected: usize,
     pub(super) sub_prev_selected: usize,
@@ -517,7 +517,7 @@ pub fn init(view: OptionsInitView) -> State {
         workshop_panel: None,
         updater_capabilities,
         updater_i18n_revision: u64::MAX,
-        pending_audio: smallvec::SmallVec::new(),
+        pending_audio: deadlib_collection::SmallVec::new(),
         view: OptionsView::Main,
         split_graphics,
         sub_selected: 0,

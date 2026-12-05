@@ -80,8 +80,8 @@ fn set_period(render: &mut SongLuaOverlayState, period: f32) {
     }
 }
 
-fn select(actor: &mut Actor, name: &str) -> smallvec::SmallVec<[Target; 8]> {
-    let mut fields = smallvec::smallvec![Target::Vibrate, Target::Rainbow, Target::EffectMode];
+fn select(actor: &mut Actor, name: &str) -> deadlib_collection::SmallVec<[Target; 8]> {
+    let mut fields = deadlib_collection::smallvec![Target::Vibrate, Target::Rainbow, Target::EffectMode];
     if name == "spin" {
         super::capture::start_spin(actor);
     }
@@ -254,7 +254,7 @@ fn music(call: &mut HostCall<'_>, clock: &Clock) -> Result<f32, Error> {
 
 pub(super) fn method(call: &mut HostCall<'_>, actor: TableId, name: &str) -> Result<(), Error> {
     let value = arg(call, 1);
-    let mut fields = smallvec::SmallVec::<[Target; 8]>::new();
+    let mut fields = deadlib_collection::SmallVec::<[Target; 8]>::new();
     match name {
         "GetSecsIntoEffect" | "GetEffectDelta" => {
             let state = {

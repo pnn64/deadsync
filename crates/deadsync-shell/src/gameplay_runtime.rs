@@ -33,7 +33,7 @@ use deadsync_song_lua::gameplay_presentation::{FramePresentationContext, SongFra
 use deadsync_song_lua::gameplay_session::SongLuaGameplayEffect;
 use deadsync_theme::{Screen, ThemeEffect};
 use deadsync_theme::views::{GameplayLivePresentation, SmxSensorPadView, SmxSensorPanelView};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::sync::Arc;
 
 const GAMEPLAY_SCOREBOX_ENTRIES: usize = 5;

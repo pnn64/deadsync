@@ -541,7 +541,7 @@ pub fn actor_pointers_touch_actor(
     // Dense mod charts can probe hundreds of actor tables at once. Keep the
     // compilation scratch inline through that range; pathological charts spill
     // once here, never on a gameplay frame.
-    let mut sorted = smallvec::SmallVec::<[usize; 512]>::from_slice(actor_ptrs);
+    let mut sorted = deadlib_collection::SmallVec::<[usize; 512]>::from_slice(actor_ptrs);
     sorted.sort_unstable();
     sorted.dedup();
     (0..len).any(|index| sorted.binary_search(&pointer_at(index)).is_ok())

@@ -348,7 +348,7 @@ fn build_body_text(
     }
     let show_ready_icons = current_screen_name.eq_ignore_ascii_case("ScreenGameplay")
         && !joined.players.iter().all(gameplay_player_ready);
-    let mut score_players: smallvec::SmallVec<[_; 8]> = joined
+    let mut score_players: deadlib_collection::SmallVec<[_; 8]> = joined
         .players
         .iter()
         .enumerate()

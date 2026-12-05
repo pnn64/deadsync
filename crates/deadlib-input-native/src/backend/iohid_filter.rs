@@ -1,4 +1,4 @@
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::time::{Duration, Instant};
 
 const GENERIC_AXIS_FIRST: u16 = 0x30;

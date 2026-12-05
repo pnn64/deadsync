@@ -42,7 +42,7 @@ pub(super) fn advanced_page(
     let capacity = ((available + ADV_BAR_GAP) / (ADV_BAR_W + ADV_BAR_GAP))
         .floor()
         .max(1.0) as usize;
-    let mut pages: SmallVec<[Groups; 1]> = smallvec::smallvec![Groups::new()];
+    let mut pages: SmallVec<[Groups; 1]> = deadlib_collection::smallvec![Groups::new()];
     let mut width = 0.0;
     let mut selected_page = 0;
     for (button_index, button) in pad.buttons.iter().enumerate() {

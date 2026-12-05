@@ -403,7 +403,7 @@ fn lua_cmd_numeral_end(source: &str, mut index: usize) -> Result<usize, String> 
 
 fn lua_cmd_group_end(source: &str, open: usize) -> Result<usize, String> {
     let bytes = source.as_bytes();
-    let mut closing = smallvec::SmallVec::<[u8; 8]>::new();
+    let mut closing = deadlib_collection::SmallVec::<[u8; 8]>::new();
     let mut index = open;
     while index < bytes.len() {
         if matches!(bytes[index], b'\'' | b'"') {

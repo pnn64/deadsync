@@ -369,7 +369,7 @@ fn ease01(x: f32, f_ease: f32) -> f32 {
 pub fn with_play_selection_view(state: &State, draw: impl FnOnce(PlaySelectionView<'_>)) {
     let mut text = state.text.borrow_mut();
     text.sync();
-    let choices: smallvec::SmallVec<[PlaySelectionChoice<'_>; 8]> = if let Some(menu) = state.flow.menu() {
+    let choices: deadlib_collection::SmallVec<[PlaySelectionChoice<'_>; 8]> = if let Some(menu) = state.flow.menu() {
         menu.choices
             .iter()
             .zip(&state.menu_labels)
