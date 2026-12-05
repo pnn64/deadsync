@@ -39,7 +39,7 @@ struct PadCodeRev {
     uuid: Option<[u8; 16]>,
 }
 
-const KEY_CODE_CAP: usize = KeyCode::F35 as usize + 1;
+const KEY_CODE_CAP: usize = KeyCode::COUNT;
 
 #[inline(always)]
 fn new_key_rev() -> Box<[Vec<VirtualAction>]> {

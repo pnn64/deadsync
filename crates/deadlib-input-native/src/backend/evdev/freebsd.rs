@@ -3,7 +3,7 @@ use super::{
     PadOrderBackend, ReceiptTime, emit_hat_axis_edges, uuid_from_bytes,
 };
 use crate::backend::poll_registration;
-use deadlib_platform::input::RawKeyboardEvent;
+use deadlib_platform::input::{KeyCode, RawKeyboardEvent};
 use log::{debug, warn};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -11,8 +11,6 @@ use std::fs;
 use std::mem::{MaybeUninit, size_of};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::platform::scancode::PhysicalKeyExtScancode;
 
 const POLLIN: i16 = 0x0001;
 const POLLERR: i16 = 0x0008;
@@ -269,14 +267,6 @@ fn configure_evdev_clock(file: &std::fs::File) {
 #[inline(always)]
 fn code_u32(type_: u16, code: u16) -> u32 {
     ((type_ as u32) << 16) | (code as u32)
-}
-
-#[inline(always)]
-fn freebsd_key_code(code: u16) -> Option<KeyCode> {
-    let PhysicalKey::Code(code) = PhysicalKey::from_scancode(u32::from(code)) else {
-        return None;
-    };
-    Some(code)
 }
 
 #[inline(always)]
@@ -920,7 +910,7 @@ fn run_inner(
                 if ev.type_ != EV_KEY {
                     continue;
                 }
-                let Some(code) = freebsd_key_code(ev.code) else {
+                let Some(code) = KeyCode::from_evdev_code(ev.code) else {
                     continue;
                 };
                 if !keyboard_capture_active() {

@@ -1,6 +1,6 @@
 use crate::TransitionState;
 use crate::input_delivery::InputDeliveryGuard;
-use deadlib_platform::input::{PadEvent, RawKeyboardEvent};
+use deadlib_platform::input::{KeyCode, PadEvent, RawKeyboardEvent};
 use deadsync_gameplay::{
     GameplayOffsetAdjustKey, GameplayRawKeyInput, GameplayRawModifierKey, RawKeyAction,
 };
@@ -10,7 +10,6 @@ use deadsync_profile::PlayerSide;
 use deadsync_theme::views::GamepadSystemView;
 use deadsync_theme::Screen as Screen;
 use std::time::Instant;
-use winit::keyboard::KeyCode;
 
 /// Events forwarded from platform input backends into the application loop.
 #[derive(Debug, Clone)]
@@ -662,8 +661,7 @@ pub const fn allowed_gameplay_raw_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deadlib_platform::input::{PadCode, PadId};
-    use winit::keyboard::KeyCode;
+    use deadlib_platform::input::{KeyCode, PadCode, PadId};
 
     #[test]
     fn gameplay_raw_key_event_ignores_repeats_and_unhandled_keys() {

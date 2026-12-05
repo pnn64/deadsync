@@ -3,7 +3,7 @@ use super::{
     BackendHost, GpSystemEvent, PadBackend, PadOrderBackend, emit_dir_edges, uuid_from_bytes,
 };
 use deadlib_platform::host_time::mach_ticks_to_nanos;
-use deadlib_platform::input::{PadCode, PadEvent, PadId, RawKeyboardEvent};
+use deadlib_platform::input::{KeyCode, PadCode, PadEvent, PadId, RawKeyboardEvent};
 use log::debug;
 use rustc_hash::FxHashMap;
 use std::collections::{HashMap, hash_map::Entry};
@@ -11,7 +11,6 @@ use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use winit::keyboard::KeyCode;
 
 type CFAllocatorRef = *const c_void;
 type CFRunLoopRef = *mut c_void;
@@ -236,7 +235,7 @@ fn debug_log_keyboard_value(
     capture_active: bool,
 ) {
     let mapped = if usage_page == 0x07 {
-        hid_key_code(usage)
+        KeyCode::from_hid_usage(usage)
     } else {
         None
     };
@@ -244,154 +243,6 @@ fn debug_log_keyboard_value(
         "macos iohid keyboard raw: dev=0x{device_key:X} page=0x{usage_page:04X} usage=0x{usage:04X} value={value} host_ns={host_nanos} capture={} mapped={mapped:?}",
         capture_active
     );
-}
-
-fn hid_key_code(usage: u16) -> Option<KeyCode> {
-    Some(match usage {
-        0x04 => KeyCode::KeyA,
-        0x05 => KeyCode::KeyB,
-        0x06 => KeyCode::KeyC,
-        0x07 => KeyCode::KeyD,
-        0x08 => KeyCode::KeyE,
-        0x09 => KeyCode::KeyF,
-        0x0A => KeyCode::KeyG,
-        0x0B => KeyCode::KeyH,
-        0x0C => KeyCode::KeyI,
-        0x0D => KeyCode::KeyJ,
-        0x0E => KeyCode::KeyK,
-        0x0F => KeyCode::KeyL,
-        0x10 => KeyCode::KeyM,
-        0x11 => KeyCode::KeyN,
-        0x12 => KeyCode::KeyO,
-        0x13 => KeyCode::KeyP,
-        0x14 => KeyCode::KeyQ,
-        0x15 => KeyCode::KeyR,
-        0x16 => KeyCode::KeyS,
-        0x17 => KeyCode::KeyT,
-        0x18 => KeyCode::KeyU,
-        0x19 => KeyCode::KeyV,
-        0x1A => KeyCode::KeyW,
-        0x1B => KeyCode::KeyX,
-        0x1C => KeyCode::KeyY,
-        0x1D => KeyCode::KeyZ,
-        0x1E => KeyCode::Digit1,
-        0x1F => KeyCode::Digit2,
-        0x20 => KeyCode::Digit3,
-        0x21 => KeyCode::Digit4,
-        0x22 => KeyCode::Digit5,
-        0x23 => KeyCode::Digit6,
-        0x24 => KeyCode::Digit7,
-        0x25 => KeyCode::Digit8,
-        0x26 => KeyCode::Digit9,
-        0x27 => KeyCode::Digit0,
-        0x28 => KeyCode::Enter,
-        0x29 => KeyCode::Escape,
-        0x2A => KeyCode::Backspace,
-        0x2B => KeyCode::Tab,
-        0x2C => KeyCode::Space,
-        0x2D => KeyCode::Minus,
-        0x2E => KeyCode::Equal,
-        0x2F => KeyCode::BracketLeft,
-        0x30 => KeyCode::BracketRight,
-        0x31 => KeyCode::Backslash,
-        0x32 => KeyCode::IntlBackslash,
-        0x33 => KeyCode::Semicolon,
-        0x34 => KeyCode::Quote,
-        0x35 => KeyCode::Backquote,
-        0x36 => KeyCode::Comma,
-        0x37 => KeyCode::Period,
-        0x38 => KeyCode::Slash,
-        0x39 => KeyCode::CapsLock,
-        0x3A => KeyCode::F1,
-        0x3B => KeyCode::F2,
-        0x3C => KeyCode::F3,
-        0x3D => KeyCode::F4,
-        0x3E => KeyCode::F5,
-        0x3F => KeyCode::F6,
-        0x40 => KeyCode::F7,
-        0x41 => KeyCode::F8,
-        0x42 => KeyCode::F9,
-        0x43 => KeyCode::F10,
-        0x44 => KeyCode::F11,
-        0x45 => KeyCode::F12,
-        0x46 => KeyCode::PrintScreen,
-        0x47 => KeyCode::ScrollLock,
-        0x48 => KeyCode::Pause,
-        0x49 => KeyCode::Insert,
-        0x4A => KeyCode::Home,
-        0x4B => KeyCode::PageUp,
-        0x4C => KeyCode::Delete,
-        0x4D => KeyCode::End,
-        0x4E => KeyCode::PageDown,
-        0x4F => KeyCode::ArrowRight,
-        0x50 => KeyCode::ArrowLeft,
-        0x51 => KeyCode::ArrowDown,
-        0x52 => KeyCode::ArrowUp,
-        0x53 => KeyCode::NumLock,
-        0x54 => KeyCode::NumpadDivide,
-        0x55 => KeyCode::NumpadMultiply,
-        0x56 => KeyCode::NumpadSubtract,
-        0x57 => KeyCode::NumpadAdd,
-        0x58 => KeyCode::NumpadEnter,
-        0x59 => KeyCode::Numpad1,
-        0x5A => KeyCode::Numpad2,
-        0x5B => KeyCode::Numpad3,
-        0x5C => KeyCode::Numpad4,
-        0x5D => KeyCode::Numpad5,
-        0x5E => KeyCode::Numpad6,
-        0x5F => KeyCode::Numpad7,
-        0x60 => KeyCode::Numpad8,
-        0x61 => KeyCode::Numpad9,
-        0x62 => KeyCode::Numpad0,
-        0x63 => KeyCode::NumpadDecimal,
-        0x64 => KeyCode::IntlBackslash,
-        0x65 => KeyCode::ContextMenu,
-        0x66 => KeyCode::Power,
-        0x67 => KeyCode::NumpadEqual,
-        0x68 => KeyCode::F13,
-        0x69 => KeyCode::F14,
-        0x6A => KeyCode::F15,
-        0x6B => KeyCode::F16,
-        0x6C => KeyCode::F17,
-        0x6D => KeyCode::F18,
-        0x6E => KeyCode::F19,
-        0x6F => KeyCode::F20,
-        0x70 => KeyCode::F21,
-        0x71 => KeyCode::F22,
-        0x72 => KeyCode::F23,
-        0x73 => KeyCode::F24,
-        0x75 => KeyCode::Help,
-        0x77 => KeyCode::Select,
-        0x79 => KeyCode::Again,
-        0x7A => KeyCode::Undo,
-        0x7B => KeyCode::Cut,
-        0x7C => KeyCode::Copy,
-        0x7D => KeyCode::Paste,
-        0x7E => KeyCode::Find,
-        0x7F => KeyCode::AudioVolumeMute,
-        0x80 => KeyCode::AudioVolumeUp,
-        0x81 => KeyCode::AudioVolumeDown,
-        0x85 => KeyCode::NumpadComma,
-        0x87 => KeyCode::IntlRo,
-        0x88 => KeyCode::KanaMode,
-        0x89 => KeyCode::IntlYen,
-        0x8A => KeyCode::Convert,
-        0x8B => KeyCode::NonConvert,
-        0x90 => KeyCode::Lang1,
-        0x91 => KeyCode::Lang2,
-        0x92 => KeyCode::Lang3,
-        0x93 => KeyCode::Lang4,
-        0x94 => KeyCode::Lang5,
-        0xE0 => KeyCode::ControlLeft,
-        0xE1 => KeyCode::ShiftLeft,
-        0xE2 => KeyCode::AltLeft,
-        0xE3 => KeyCode::SuperLeft,
-        0xE4 => KeyCode::ControlRight,
-        0xE5 => KeyCode::ShiftRight,
-        0xE6 => KeyCode::AltRight,
-        0xE7 => KeyCode::SuperRight,
-        _ => return None,
-    })
 }
 
 extern "C" fn on_match(
@@ -627,7 +478,7 @@ extern "C" fn on_input(
 
         let capture_active = keyboard_capture_active();
         let key_code = if usage_page == 0x07 && capture_active {
-            hid_key_code(usage)
+            KeyCode::from_hid_usage(usage)
         } else {
             None
         };
