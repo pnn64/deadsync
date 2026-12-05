@@ -114,6 +114,26 @@ impl<T> VecExt<T> for Vec<T> {
             return Ok(self.into_boxed_slice());
         }
         let layout = Layout::array::<T>(length).map_err(|_| Error::memory())?;
+        if !super::compilation::active() {
+            // The global allocator can shrink the existing allocation to the
+            // exact slice layout. A rejected resize leaves the Vec intact.
+            let old_layout = Layout::array::<T>(self.capacity()).map_err(|_| Error::memory())?;
+            let (old, length, capacity) = self.into_raw_parts();
+            // SAFETY: the original Vec owns the nonempty global allocation,
+            // and the new layout has the same alignment and a smaller size.
+            let resized =
+                unsafe { std::alloc::realloc(old.cast(), old_layout, layout.size()) }.cast::<T>();
+            if resized.is_null() {
+                // SAFETY: a failed realloc preserves the entire old allocation.
+                unsafe {
+                    drop(Vec::from_raw_parts(old, length, capacity));
+                }
+                return Err(Error::memory());
+            }
+            // SAFETY: the resized allocation contains every initialized T
+            // and has exactly the layout required by the new boxed slice.
+            return Ok(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(resized, length)) });
+        }
         super::compilation::charge(layout.size())?;
         // SAFETY: the nonempty non-ZST layout matches the Box's layout and alignment.
         let pointer = unsafe { alloc(layout) }.cast::<T>();
@@ -268,4 +288,38 @@ mod tests {
         assert_eq!(stats.attempts, 0);
         assert_eq!(DROPS.with(Cell::get), 6);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn exact_slice_shrink_releases_elements_once_even_when_rejected() {
+    use std::cell::Cell;
+    struct Count<'a>(&'a Cell<usize>);
+    impl Drop for Count<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    let dropped = Cell::new(0);
+    let mut values = Vec::with_capacity(16);
+    values.push(Count(&dropped));
+    values.push(Count(&dropped));
+    let (result, stats) =
+        crate::allocation_probe::probe(usize::MAX, || values.try_into_boxed_slice());
+    let values = result.unwrap();
+    assert_eq!(values.len(), 2);
+    assert_eq!(stats.attempts, 1);
+    assert_eq!(stats.allocated_bytes, 2 * size_of::<Count>());
+    assert_eq!(stats.freed_bytes, 16 * size_of::<Count>());
+    assert_eq!(dropped.get(), 0);
+    drop(values);
+    assert_eq!(dropped.get(), 2);
+
+    let mut values = Vec::with_capacity(16);
+    values.push(Count(&dropped));
+    values.push(Count(&dropped));
+    let (result, stats) = crate::allocation_probe::probe(1, || values.try_into_boxed_slice());
+    assert!(result.is_err());
+    assert_eq!(stats.rejected, 1);
+    assert_eq!(dropped.get(), 4);
 }
