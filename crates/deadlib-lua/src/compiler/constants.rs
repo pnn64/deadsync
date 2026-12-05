@@ -94,6 +94,15 @@ impl Constants {
         }
     }
 
+    pub(super) fn take_lookup_slots(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.slots)
+    }
+
+    pub(super) fn restore_lookup_slots(&mut self, mut slots: Vec<u32>) {
+        slots.clear();
+        self.slots = slots;
+    }
+
     /// Publish the exact-size pools, keeping their work buffers for reuse.
     #[cfg(test)]
     pub fn finish(&mut self) -> Result<PackedConstants, Error> {
@@ -107,11 +116,11 @@ impl Constants {
     }
 
     #[cold]
-    pub fn finish_transferring(
+    pub fn finish_transferring<const ALLOW_SPARE: bool>(
         &mut self,
         mut pool: PackedConstants,
     ) -> Result<PackedConstants, Error> {
-        if !pool.try_take_values(&mut self.values, &self.strings)? {
+        if !pool.try_take_values::<ALLOW_SPARE>(&mut self.values, &self.strings)? {
             return self.finish_reusing(pool);
         }
         self.clear();
