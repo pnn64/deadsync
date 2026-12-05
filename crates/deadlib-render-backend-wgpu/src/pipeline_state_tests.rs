@@ -170,7 +170,10 @@ fn check_buffer_uploads(state: &State) {
         );
         let mut encoder = state.device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&destination, 0, &readback, 0, 64);
-        state.queue.submit([encoder.finish()]);
+        state
+            .queue
+            .submit([encoder.finish()])
+            .expect("submit test buffer copy");
         let (tx, rx) = mpsc::channel();
         readback.map_async(wgpu::MapMode::Read, .., move |result| {
             tx.send(result).unwrap()
