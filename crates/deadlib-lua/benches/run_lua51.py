@@ -34,6 +34,9 @@ PGO_INDEPENDENT = {
     "many_statements.lua": (1, 1, None),
     "repeat_binary.lua": (1, 1, None),
     "repeat_nul.lua": (1, 1, None),
+    "coroutine_pipeline.lua": (1, 4, None),
+    "object_protocols.lua": (1, 4, None),
+    "module_pipeline.lua": (1, 4, None),
 }
 PGO_GENERAL = {
     "distinct-table-equality.lua": 3_000_000,
@@ -49,6 +52,9 @@ PGO_MARKERS = {
     PGO_DYNAMIC: "compiled 8192 independent chunks",
     "large_constructors.lua": "large independent constructors OK",
     "many_statements.lua": "OK",
+    "coroutine_pipeline.lua": "independent coroutine traversal OK",
+    "object_protocols.lua": "independent object protocols OK",
+    "module_pipeline.lua": "independent package pipeline OK",
 }
 
 

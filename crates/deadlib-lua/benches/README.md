@@ -87,9 +87,10 @@ artifacts are stored with the other ignored benchmark output.
 For a profile trained without any official-suite fixtures, use
 `--pgo-independent`. The independent corpus includes short generated chunks,
 large record and list constructors, a generated statement-heavy source file,
-large binary strings, and the repository's table, string, math and comparison
-workloads. Short-chunk and large-constructor profiles have explicit merge
-weights; all input checksums, pass counts and weights are recorded in the JSON.
+large binary strings, coroutine traversal, object protocols, module pipelines,
+and the repository's table, string, math and comparison workloads. Compiler
+and runtime profiles have explicit merge weights; all input checksums, pass
+counts and weights are recorded in the JSON.
 
 ```sh
 python crates/deadlib-lua/benches/run_lua51.py --pgo-independent --luajit-source /path/to/luajit --samples 31
