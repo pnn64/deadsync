@@ -179,7 +179,7 @@ use std::{
     not(target_os = "macos")
 ))]
 compile_error!(
-    "deadsync control input requires a raw keyboard backend; only Windows, Linux, FreeBSD, and macOS are wired for full app input"
+    "deadsync control input is only wired for Windows, Linux, FreeBSD, and macOS"
 );
 
 use deadlib_platform::input::PadEvent;
@@ -9313,30 +9313,29 @@ impl App {
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[inline(always)]
-    fn handle_unix_window_keyboard_fallback(
+    fn handle_unix_window_keyboard(
         &mut self,
         event_loop: &ActiveEventLoop,
         key_event: &winit::event::KeyEvent,
     ) {
-        use winit::event::ElementState;
-        use winit::keyboard::PhysicalKey;
-
-        if deadlib_input_native::unix_raw_keyboard_backend_active() || !self.accepts_live_input() {
+        // Linux always uses window keyboard events. FreeBSD retains its
+        // existing evdev-first fallback.
+        #[cfg(target_os = "freebsd")]
+        if deadlib_input_native::unix_raw_keyboard_backend_active() {
             return;
         }
-        let PhysicalKey::Code(code) = key_event.physical_key else {
+        if !self.accepts_live_input() {
             return;
-        };
-        self.handle_live_key_event(
-            event_loop,
-            RawKeyboardEvent {
-                code,
-                pressed: key_event.state == ElementState::Pressed,
-                repeat: key_event.repeat,
-                timestamp: Instant::now(),
-                host_nanos: host_time::now_nanos(),
-            },
-        );
+        }
+        if let Some(raw_key) = crate::input::window_keyboard_event(
+            key_event.physical_key,
+            key_event.state,
+            key_event.repeat,
+            Instant::now(),
+            host_time::now_nanos(),
+        ) {
+            self.handle_live_key_event(event_loop, raw_key);
+        }
     }
 
     /* -------------------- pad event routing -------------------- */
@@ -11307,9 +11306,17 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::KeyboardInput {
-                event: key_event, ..
+                event: key_event,
+                is_synthetic,
+                ..
             } => {
                 if !self.accepts_live_input() {
+                    return;
+                }
+                // Focus changes already clear held inputs. Do not register
+                // keys held in another window when X11 synthesizes presses
+                // on focus gain (or releases on focus loss).
+                if cfg!(target_os = "linux") && is_synthetic {
                     return;
                 }
                 if key_event.state == winit::event::ElementState::Pressed
@@ -11322,7 +11329,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.handle_key_text(event_loop, text, typed_by, key_event.repeat);
                 }
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                self.handle_unix_window_keyboard_fallback(event_loop, &key_event);
+                self.handle_unix_window_keyboard(event_loop, &key_event);
             }
             WindowEvent::RedrawRequested => {
                 let redraw_started = Instant::now();
