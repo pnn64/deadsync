@@ -552,6 +552,18 @@ impl<'a> Decode<'a> for String {
     }
 }
 
+impl<'a> Decode<'a> for std::path::PathBuf {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
+        reader.parser.skip_ws();
+        if reader.parser.peek() == Some(b'"') {
+            Ok(reader.parser.path_string()?.into())
+        } else {
+            Err(reader.invalid_type("path string"))
+        }
+    }
+}
+
 impl<'a> Decode<'a> for &'a str {
     #[inline]
     fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {

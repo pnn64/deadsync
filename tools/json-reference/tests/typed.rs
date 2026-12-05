@@ -288,3 +288,45 @@ fn typed_mixed_required_optional_default_schema() {
         same::<Mixed>(input.as_bytes());
     }
 }
+
+#[test]
+fn typed_paths_match_reference_across_stack_and_escape_boundaries() {
+    use std::path::PathBuf;
+    for text in [
+        r#""C:\\Games\\Deadsync\\file.dat""#,
+        r#""/opt/deadsync/file.dat""#,
+        r#""C:\\a\\b\n\r\t\u00e9\uD83C\uDF95\/c\"d""#,
+        r#""C:\\first\\part\q""#,
+        r#""C:\\first\\part\uextr""#,
+        "null",
+        "1",
+        "[]",
+        "{}",
+    ] {
+        for end in 0..=text.len() {
+            same::<PathBuf>(&text.as_bytes()[..end]);
+        }
+    }
+    for length in [
+        0, 1, 64, 127, 128, 240, 255, 256, 257, 512, 1020, 1023, 1024, 1025, 2048,
+    ] {
+        let path = format!("C:\\{}\\file\nname", "a".repeat(length));
+        let bytes = serde_json::to_vec(&path).unwrap();
+        same::<PathBuf>(&bytes);
+        for end in [bytes.len() / 2, bytes.len() - 1, bytes.len()] {
+            same::<PathBuf>(&bytes[..end]);
+        }
+    }
+    for input in [
+        b"\"C:\\\\a\\n\xff\"".as_slice(),
+        b"\"C:\\\\a\xff\\q\"".as_slice(),
+    ] {
+        same::<PathBuf>(input);
+    }
+    let long = format!("C:\\{}end.txt", "Long Folder\\".repeat(240));
+    let bytes = serde_json::to_vec(&long).unwrap();
+    same::<PathBuf>(&bytes);
+    for end in [1023, 1024, 1025, 2048, bytes.len() - 1] {
+        same::<PathBuf>(&bytes[..end]);
+    }
+}

@@ -12,6 +12,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test typed
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test probe
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features device-schemas --test device_schemas
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features updater-schemas --test release_cache_journal
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -40,6 +41,12 @@ its original Serde schema and compares captured probe output, every prefix and
 single-byte mutations, borrowed string addresses, mixed required/optional
 fields and skipped unknown values. It also verifies the reference's treatment
 of deeply nested ignored data and malformed ignored tokens.
+
+The optional updater suite compiles the application's actual wire schemas
+alongside the original Serde release, cache and journal definitions. It
+compares checked-in release fixtures, filtering, legacy defaults, exact
+parse diagnostics, path handling and persisted bytes. It also checks
+that unrepresentable native paths cause the same serialization error.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

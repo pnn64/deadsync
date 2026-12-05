@@ -2044,13 +2044,12 @@ dependencies = [
 name = "deadsync-updater"
 version = "0.1.0"
 dependencies = [
+ "deadlib-serialize",
  "deadsync-version",
  "flate2",
  "libc",
  "log",
  "rand 0.10.4",
- "serde",
- "serde_json",
  "sha2",
  "tar",
  "ureq",

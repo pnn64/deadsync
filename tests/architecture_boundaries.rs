@@ -5168,6 +5168,25 @@ fn ffprobe_metadata_uses_native_borrowed_serialization() {
 }
 
 #[test]
+fn updater_uses_native_release_cache_and_journal_serialization() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let owner = root.join("crates/deadsync-updater");
+    let manifest = read_source(owner.join("Cargo.toml")).unwrap();
+    assert!(manifest.contains("deadlib-serialize"));
+    assert!(!manifest.lines().any(|line| line.split_once('=').is_some_and(
+        |(key, _)| matches!(key.trim(), "serde" | "serde_json")
+    )));
+    let network = manifest.lines().find(|line| line.starts_with("ureq =")).unwrap();
+    assert!(!network.contains("\"json\""));
+    for file in rust_files(&owner.join("src")) {
+        let source = read_source(file).unwrap();
+        assert!(!source.contains("serde::") && !source.contains("serde_json::"));
+    }
+    assert!(read_source(owner.join("src/wire.rs")).unwrap().contains("json::try_to_vec_pretty"));
+    assert!(root.join("tools/json-reference/tests/release_cache_journal.rs").is_file());
+}
+
+#[test]
 fn internal_inline_collections_are_owned_by_deadlib_collection() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");

@@ -206,3 +206,37 @@ fn typed_borrowing_and_ignored_values() {
     assert!(json::decode_str::<Borrowed>(r#"{"name":"a\u0062c"}"#).is_err());
     assert!(json::decode_str::<Borrowed>(r#"{"name":"abc","ignored":[1,]}"#).is_err());
 }
+
+#[test]
+fn fallible_writer_rolls_back_failed_fields_and_containers() {
+    let pretty = json::try_to_vec_pretty(|writer| {
+        writer.try_object(|object| {
+            object.field_name(deadlib_serialize::json_field!("first"), &1);
+            let failure =
+                object.try_field_name(deadlib_serialize::json_field!("discarded"), |writer| {
+                    writer.try_array(|array| {
+                        array.element(&true);
+                        array.try_element(|writer| {
+                            writer.string("partial");
+                            Err("invalid")
+                        })
+                    })
+                });
+            assert_eq!(failure, Err("invalid"));
+            object.field_name(deadlib_serialize::json_field!("last"), &2);
+            Ok::<_, &'static str>(())
+        })
+    })
+    .unwrap();
+    assert_eq!(pretty, b"{\n  \"first\": 1,\n  \"last\": 2\n}");
+    let failed = json::try_to_vec(|writer| {
+        writer.try_array(|array| {
+            array.element(&1);
+            array.try_element(|writer| {
+                writer.string("partial");
+                Err("invalid")
+            })
+        })
+    });
+    assert_eq!(failed, Err("invalid"));
+}

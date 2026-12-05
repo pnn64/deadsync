@@ -494,6 +494,16 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
 
     #[inline]
     pub(super) fn string(&mut self) -> Result<String, Error> {
+        self.string_impl::<false>()
+    }
+
+    #[inline]
+    pub(super) fn path_string(&mut self) -> Result<String, Error> {
+        self.string_impl::<true>()
+    }
+
+    #[inline]
+    fn string_impl<const PATH: bool>(&mut self) -> Result<String, Error> {
         self.advance(1);
         let run = first_special(self.rest);
         match self.rest.get(run) {
@@ -502,9 +512,85 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
                 self.advance(run + 1);
                 Ok(text)
             }
+            Some(b'\\') if PATH && UTF8 => self.escaped_path_string(run),
             Some(b'\\') => self.escaped_string(run),
             Some(_) => Err(self.error_after(Kind::StringControl, run + 1)),
             None => Err(self.error_after(Kind::EofString, run)),
+        }
+    }
+
+    // Windows paths frequently contain a sequence of escaped backslashes.
+    // Decode the common short path into stack storage, making only the final
+    // owned-string allocation. Other escapes and longer paths hand the
+    // decoded prefix to the full string decoder without rescanning it.
+    #[inline]
+    fn escaped_path_string(&mut self, first: usize) -> Result<String, Error> {
+        const CAPACITY: usize = 1024;
+        let mut input = self.rest;
+        let mut scratch = std::mem::MaybeUninit::<[u8; CAPACITY]>::uninit();
+        let output = scratch.as_mut_ptr().cast::<u8>();
+        let mut length = 0;
+        let mut run = first;
+        let tail_run = loop {
+            if run > CAPACITY - length {
+                break run;
+            }
+            // SAFETY: first_special returned an in-bounds run, the destination
+            // has checked spare capacity, and stack scratch cannot alias input.
+            unsafe {
+                std::ptr::copy_nonoverlapping(input.as_ptr(), output.add(length), run);
+            }
+            length += run;
+            input = &input[run..];
+            match input {
+                [b'"', rest @ ..] => {
+                    self.rest = rest;
+                    // SAFETY: this fast path is selected only for validated
+                    // UTF-8 and replaces ASCII escape pairs with ASCII bytes;
+                    // exactly the prefix up to length has been initialized.
+                    let bytes = unsafe { std::slice::from_raw_parts(output, length) };
+                    return Ok(unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned());
+                }
+                [b'\\', c @ (b'\\' | b'"' | b'/'), rest @ ..] if length < CAPACITY => {
+                    // SAFETY: length is within the scratch capacity.
+                    unsafe { output.add(length).write(*c) };
+                    length += 1;
+                    input = rest;
+                    run = first_special(input);
+                }
+                _ => break 0,
+            }
+        };
+        let spare = if length > 512 { 2048 } else { 64 };
+        let mut out = Vec::with_capacity(length + tail_run + spare);
+        // SAFETY: the already-decoded prefix is initialized and valid UTF-8.
+        let bytes = unsafe { std::slice::from_raw_parts(output, length) };
+        out.extend_from_slice(bytes);
+        // Continue large paths on the heap using the same ASCII escape
+        // fast path. Only uncommon escapes require the general decoder.
+        let mut run = tail_run;
+        loop {
+            out.extend_from_slice(&input[..run]);
+            input = &input[run..];
+            match input {
+                [b'"', rest @ ..] => {
+                    self.rest = rest;
+                    // SAFETY: raw runs are UTF-8 and escaped ASCII pairs
+                    // preserve UTF-8 validity.
+                    return Ok(unsafe { String::from_utf8_unchecked(out) });
+                }
+                [b'\\', c @ (b'\\' | b'"' | b'/'), rest @ ..] => {
+                    out.push(*c);
+                    input = rest;
+                    run = first_special(input);
+                }
+                _ => {
+                    self.rest = input;
+                    // SAFETY: the bytes accumulated so far are valid UTF-8.
+                    return self
+                        .escaped_string_tail(unsafe { String::from_utf8_unchecked(out) }, 0);
+                }
+            }
         }
     }
 
@@ -543,8 +629,11 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
         if !UTF8 {
             return self.escaped_byte_string(first);
         }
-        let mut out = String::with_capacity(first + 16);
-        let mut run = first;
+        self.escaped_string_tail(String::with_capacity(first + 16), first)
+    }
+
+    #[inline]
+    fn escaped_string_tail(&mut self, mut out: String, mut run: usize) -> Result<String, Error> {
         loop {
             out.push_str(self.raw_text(run)?);
             self.advance(run);
