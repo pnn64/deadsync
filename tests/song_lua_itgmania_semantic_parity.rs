@@ -1,6 +1,9 @@
 #[path = "support/paths.rs"]
 mod paths;
 
+#[path = "support/native_json_reference.rs"]
+mod native_json_reference;
+
 use deadsync_assets::song_lua::MEDIA_PROBES;
 use deadlib_present::anim::EffectMode;
 use deadsync_assets::song_lua::{
@@ -3084,8 +3087,9 @@ fn compare_timeline(trace: &NativeTrace, compiled: &CompiledSongLua, parity: &mu
         parity.check(actual.len() == native.len(), || format!(
             "{operation} call count: native {}, DeadSync {}", native.len(), actual.len()));
         for (actual, (_, beat, second, args, _)) in actual.iter().zip(native) {
-            parity.check(actual.args == *args, || format!(
-                "{operation} arguments: native {args:?}, DeadSync {:?}", actual.args));
+            let actual_args = native_json_reference::reference_args(&actual.args);
+            parity.check(actual_args == *args, || format!(
+                "{operation} arguments: native {args:?}, DeadSync {actual_args:?}"));
             if let Some(beat) = beat {
                 parity.check((actual.beat - beat).abs() <= EPSILON, || format!("{operation} beat differs"));
             }

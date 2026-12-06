@@ -1,0 +1,103 @@
+# Native Lua compiler state-call observations
+
+The feature-enabled Lua runtime no longer depends directly on Serde JSON.
+State-call sites pass borrowed descriptors for current-step changes, screen
+requests and broadcasts. The observation gate runs before constructing the
+argument collection, copying strings or decoding a broadcast name. Native
+ordered values borrow static difficulty names, move owned broadcast text
+(including lossy UTF-8 conversion), and store single-argument calls inline.
+Two- and four-argument step calls use the existing native SmallVec's
+heap representation.
+
+The public audit records retain their operation, clock and argument order.
+Their Debug implementation preserves the historical Serde Value spelling,
+including nested values and pretty formatting, without building a second
+tree. The observation clock lookup and capture order are unchanged.
+The test-support query facade accepts and returns native values. Independent
+Serde comparisons convert only in a test-side bridge, and the packages
+using that bridge keep Serde JSON as a dev dependency with float_roundtrip
+enabled. No production dependency was added.
+
+## Performance
+
+Baseline `5e661b268ae58a6df6d3922428631e2dc1c85e80`: preceding Serde call-site
+expressions and record type, with the original sources retained. The
+candidate imports the actual native state-call module. Serde 1.0.229,
+serde_json 1.0.154 with float_roundtrip and preserve_order. Rust 1.100.0,
+Windows x86-64 MSVC, static CRT, fat LTO, Intel Xeon E5-2696 v4,
+logical CPU 8. Eight shapes: cleared and selected steps, long escaped step
+descriptions, screen names, and ordinary, Unicode, malformed UTF-8 and
+empty broadcast names. Exact compact argument JSON plus compact and pretty
+record Debug output are compared before timing.
+
+Four measured boundaries include the observation gate and argument
+preparation: active call construction/drop, inactive call, active call
+followed by Debug formatting/drop, and active call followed by JSON
+formatting/drop. The simulated active call uses a fixed clock; actual Lua
+invocation, clock reads and the unchanged record-collection push are
+outside the measurement. Nine interleaved pairs per workload, two retained
+trials. Old/old paired median variation was -5.7% to +4.8%.
+
+Second trial active-call median nanoseconds and paired median
+elapsed-time reductions for both retained trials (positive is faster):
+
+| Shape | Active previous / native (ns) | Active reduction trials 1/2 | Inactive reduction trials 1/2 | Active+Debug reduction trials 1/2 | Active+JSON reduction trials 1/2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| clear-steps | 88.17 / 94.77 | -1.0% / -3.2% | 62.9% / 65.6% | -2.4% / 1.5% | 2.1% / -3.1% |
+| select-steps | 261.55 / 219.00 | 24.9% / 15.5% | 87.4% / 86.8% | 2.6% / 4.2% | 10.8% / 12.5% |
+| long-steps | 305.44 / 245.35 | 21.4% / 12.6% | 88.2% / 88.1% | -0.2% / -2.3% | 6.8% / 7.7% |
+| screen | 145.89 / 89.21 | 40.1% / 36.8% | 76.0% / 77.9% | 5.5% / 5.7% | 26.4% / 26.9% |
+| broadcast | 164.78 / 105.19 | 35.4% / 34.5% | 79.2% / 79.4% | 6.0% / 3.8% | 23.0% / 27.7% |
+| unicode | 145.28 / 108.13 | 38.4% / 28.7% | 78.4% / 79.0% | 5.7% / 1.5% | 22.0% / 21.8% |
+| bad-utf8 | 299.82 / 204.06 | 34.3% / 31.9% | 89.5% / 89.6% | 8.7% / 5.8% | 30.7% / 27.4% |
+| empty | 94.57 / 43.46 | 55.9% / 53.8% | 64.4% / 65.3% | 5.6% / 6.0% | 35.2% / 28.9% |
+
+The initial candidate used a native Vec for all argument counts.
+The retained inline-one representation improves active single-argument
+calls substantially. Both trials improve all eight inactive workloads
+and seven active construction workloads beyond the measured control
+variation. Clear-step construction and its formatting, and long-step
+Debug formatting, are approximately at parity within control variation;
+small negative paired median results are shown rather than hidden.
+The retained implementation won 512 of 576 individual pairs.
+These are local observation costs, not whole-song compilation timings.
+
+Saved release harness, original source snapshots and samples:
+`target/json-lua-observation-ab`, including `src/old.rs`, `control.csv`,
+`candidate-1.csv`, `candidate-2.csv`, and `retained.csv`.
+
+```powershell
+cargo build --release --offline --manifest-path target/json-lua-observation-ab/Cargo.toml --target-dir target/json-lua-observation-ab/build
+& target/json-lua-observation-ab/build/release/lua-observation-ab.exe
+cargo build --release --offline --manifest-path target/json-lua-observation-ab/Cargo.toml --target-dir target/json-lua-observation-ab/build --features native
+& target/json-lua-observation-ab/build/release/lua-observation-ab.exe
+```
+
+## Validation
+
+The isolated reference suite imports the actual native observation module
+and compares against the former Serde argument expressions and derived
+record. It checks byte-exact JSON, compact and pretty Debug, clone
+formatting, selected and cleared steps, screen and broadcast names,
+128 generated byte strings, nested values and 10,000 generated
+floating-point patterns.
+
+- Three Lua observation, three Lua trace and two Lua broadcast reference tests passed.
+- Both targeted compiler fixtures for song steps and step selection passed.
+- Four targeted architecture-boundary tests passed.
+- Locked offline feature-enabled crate checking and workspace checking
+  passed. The feature-enabled direct normal dependency graph no longer
+  contains Serde JSON.
+- Seven targeted live-scene tests passed (query loading, owned game-state
+  dispatch, numeric option getters, native trace sink and source
+  broadcasts/parameters).
+- Application semantic-parity test compilation passed.
+- The complete 14-test song_observations suite passed six tests; its eight
+  failures were reproduced against the committed baseline, with identical
+  failing assertions (seven GameplayLeadInChanged message differences and
+  one missing StepsOrTrail). No snapshots were changed to hide these
+  failures. Candidate and baseline logs are retained as
+  target/json-lua-observation-ab/song_observations.log and
+  target/json-lua-observation-ab/baseline-song-observations.log.
+  Runtime dependencies retain configured optimizations; the compiler and
+  live integration test executables were built with opt-level 0.

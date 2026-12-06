@@ -167,7 +167,7 @@ fn record_call_event(event: Value) {
 }
 
 fn record_native_call_event(event: deadlib_serialize::json::OrderedValue<'static>) {
-    record_event_with(|| deadsync_song_lua::test_support::reference_json(event));
+    record_event_with(|| crate::native_json_reference::reference_json(event));
 }
 
 fn start_call_log(limit: usize) -> Result<(), String> {

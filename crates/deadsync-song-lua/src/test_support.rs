@@ -645,79 +645,20 @@ pub fn publish_live_visual_content<N, M>(
         .publish_visual_content(&mut runtime.vm, actor, kind)
 }
 
-/// Move native trace values into the independent Serde reference representation.
-/// Only the test-support facade needs this conversion; the trace sink and
-/// production logger consume native values directly.
-pub fn reference_json(value: deadlib_serialize::json::OrderedValue<'static>) -> serde_json::Value {
-    use deadlib_serialize::json::OrderedValue as Native;
-    use serde_json::Value;
-    match value {
-        Native::Null => Value::Null,
-        Native::Bool(value) => Value::Bool(value),
-        Native::Number(value) => {
-            if let Some(value) = value.as_u64() {
-                Value::from(value)
-            } else if let Some(value) = value.as_i64() {
-                Value::from(value)
-            } else {
-                Value::from(value.as_f64().expect("finite JSON number"))
-            }
-        }
-        Native::String(value) => Value::String(value.into_owned()),
-        Native::Array(values) => Value::Array(values.into_iter().map(reference_json).collect()),
-        Native::Object(fields) => Value::Object(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key.into_owned(), reference_json(value)))
-                .collect(),
-        ),
-    }
-}
-
-fn native_reference_json(value: &serde_json::Value) -> deadlib_serialize::json::OrderedValue<'static> {
-    use deadlib_serialize::json::OrderedValue as Native;
-    use serde_json::Value;
-    match value {
-        Value::Null => Native::Null,
-        Value::Bool(value) => (*value).into(),
-        Value::Number(value) => {
-            if let Some(value) = value.as_u64() {
-                value.into()
-            } else if let Some(value) = value.as_i64() {
-                value.into()
-            } else {
-                value.as_f64().expect("finite JSON number").into()
-            }
-        }
-        Value::String(value) => value.clone().into(),
-        Value::Array(values) => Native::Array(values.iter().map(native_reference_json).collect()),
-        Value::Object(fields) => Native::object(
-            fields
-                .iter()
-                .map(|(key, value)| (key.clone(), native_reference_json(value))),
-        ),
-    }
-}
-
 /// Observe the production raw query encoder, including identity and ancestry checks.
 pub fn live_query_value(
     runtime: &mut super::SongRuntime,
     value: deadlib_lua::Value,
     depth: usize,
-) -> Result<serde_json::Value, deadlib_lua::Error> {
+) -> Result<deadlib_serialize::json::OrderedValue<'static>, deadlib_lua::Error> {
     runtime
         .actors
         .fixture_query_value(&mut runtime.vm, value, depth)
-        .map(reference_json)
 }
 pub fn seed_live_query_objects(
     runtime: &mut super::SongRuntime,
-    objects: &[(deadlib_lua::Value, serde_json::Value)],
+    objects: Vec<(deadlib_lua::Value, deadlib_serialize::json::OrderedValue<'static>)>,
 ) {
-    let objects = objects
-        .iter()
-        .map(|(value, label)| (*value, native_reference_json(label)))
-        .collect();
     runtime.actors.fixture_query_objects(&mut runtime.vm, objects)
 }
 pub fn hook_live_query(

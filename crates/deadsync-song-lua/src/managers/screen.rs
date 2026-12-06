@@ -174,7 +174,7 @@ fn callback(call: &mut HostCall<'_>) -> Result<(), Error> {
             call,
             globals,
             "ScreenManager.SetNewScreen",
-            vec![serde_json::json!(name)],
+            crate::observations::StateCallArgs::Screen(name),
         )?;
     }
     let mut stack = call.native_stack()?;
