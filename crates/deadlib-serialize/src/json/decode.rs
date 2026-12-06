@@ -124,6 +124,12 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
         }
     }
 
+    /// Remaining input bytes, for bounded schema-specific capacity hints.
+    #[inline]
+    pub fn remaining_len(&self) -> usize {
+        self.parser.rest.len()
+    }
+
     #[inline]
     pub fn read<T: Decode<'a>>(&mut self) -> DecodeResult<T> {
         T::decode(self)

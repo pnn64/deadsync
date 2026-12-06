@@ -21,6 +21,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test rip_chart_authors
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test rip_lists
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test rip_share
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test local_caches
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -101,6 +102,12 @@ reader to the preceding Serde schemas. It checks exact compact bytes, era
 order, optional re-rip keys, card filtering, UTF-16 truncation, Unicode folder
 and credit limits, numeric bounds, the exact 64 KiB body boundary, and reply
 acceptance across prefixes, byte mutations, positional forms and duplicates.
+
+The local-cache suite compares the native beginner verdict and download
+unlock cache codecs with the original Serde maps. It checks exact numeric
+key spellings and nested map bytes, numeric aliases, duplicate raw keys,
+Unicode and escaped names, malformed documents and exact unlock diagnostics.
+It also exercises every four/five-digit ID and full-width random IDs.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

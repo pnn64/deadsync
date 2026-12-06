@@ -16,8 +16,9 @@
 //!   does. The answers are kept on disk with no expiry, so the thirty requests
 //!   happen once on this machine rather than once per launch.
 
-use crate::pack_page;
+use crate::cache_json;
 use crate::network;
+use crate::pack_page;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -239,24 +240,19 @@ fn read_verdicts(path: &Path) -> HashMap<u64, bool> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return HashMap::new();
     };
-    serde_json::from_str::<HashMap<String, bool>>(text.as_str())
-        .map(|raw| {
-            raw.into_iter()
-                .filter_map(|(id, verdict)| id.parse().ok().map(|id| (id, verdict)))
-                .collect()
-        })
-        .unwrap_or_default()
+    cache_json::decode_verdicts(&text)
 }
 
 fn write_verdicts(path: &Path, verdicts: &HashMap<u64, bool>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let text = serde_json::to_string(verdicts).map_err(|error| error.to_string())?;
+    let mut scratch = [0; cache_json::VERDICT_SCRATCH_BYTES];
+    let text = cache_json::encode_verdicts(verdicts, &mut scratch);
     // Written beside and renamed, so an interrupted write cannot leave a
     // half-file that reads as "no verdicts" next launch.
     let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
+    std::fs::write(&temporary, text.as_bytes()).map_err(|error| error.to_string())?;
     std::fs::rename(&temporary, path).map_err(|error| {
         let _ = std::fs::remove_file(&temporary);
         error.to_string()

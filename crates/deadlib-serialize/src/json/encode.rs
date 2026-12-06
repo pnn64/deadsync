@@ -70,6 +70,21 @@ impl<'a, const PRETTY: bool> Writer<'a, PRETTY> {
         }
     }
 
+    /// Write a map of unsigned decimal ID keys and boolean values in its
+    /// existing iteration order. Compact output batches the entries.
+    #[inline]
+    pub fn u64_bool_map<S>(&mut self, values: &HashMap<u64, bool, S>) {
+        if PRETTY {
+            self.object(|object| {
+                for (&key, value) in values {
+                    object.field_u64(key, value);
+                }
+            });
+        } else {
+            ser::compact_u64_bool_map(self.output, values);
+        }
+    }
+
     #[inline]
     pub fn object(&mut self, fields: impl FnOnce(&mut ObjectWriter<'_, 'a, PRETTY>)) {
         self.output.push('{');
@@ -227,6 +242,24 @@ impl<const PRETTY: bool> ObjectWriter<'_, '_, PRETTY> {
         if PRETTY {
             writer.output.push(' ');
         }
+        value.encode(writer);
+    }
+
+    /// Encode an unsigned integer map key as its quoted decimal spelling.
+    /// This avoids allocating or scanning a temporary string for digits.
+    #[inline]
+    pub fn field_u64<T: Encode + ?Sized>(&mut self, key: u64, value: &T) {
+        let writer = &mut self.writer;
+        if !self.first {
+            writer.output.push(',');
+        }
+        self.first = false;
+        if PRETTY {
+            ser::indent(writer.output, writer.depth);
+        }
+        writer.output.push('"');
+        writer.number(Number::from(key));
+        writer.output.push_str(if PRETTY { "\": " } else { "\":" });
         value.encode(writer);
     }
 
