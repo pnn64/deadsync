@@ -977,6 +977,20 @@ impl Table {
         }
     }
 
+    // Exactly one outgoing strong table edge and one interned string key.
+    // No weak mode, host state, hash storage or separate array can exist.
+    #[inline]
+    pub(crate) fn strong_inline_link(&self) -> Option<(StringId, TableId)> {
+        if self.metatable != 0 || self.host_state != 0 {
+            return None;
+        }
+        let entry = self.inline_record()?;
+        let Value::Table(next) = entry.value else {
+            return None;
+        };
+        Some((StringId(entry.key_bits), next))
+    }
+
     #[inline]
     fn keyed_entries(&self) -> &[Entry] {
         if let Some(part) = &self.hash {

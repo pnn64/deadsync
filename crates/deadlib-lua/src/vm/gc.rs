@@ -1633,6 +1633,19 @@ impl Vm {
                 }
             }
             if let Trace::Table(id, _) = item
+                && (direct_leaves || budget - visited >= 2)
+                && self.registers.memory().uses_global_allocator()
+                && let Some(link) = self.tables.get(id.0).and_then(Table::strong_inline_link)
+            {
+                work.pop();
+                visited += if direct_leaves {
+                    self.trace_inline_links::<true>(id, link, work, budget - visited)
+                } else {
+                    self.trace_inline_links::<false>(id, link, work, budget - visited)
+                };
+                continue;
+            }
+            if let Trace::Table(id, _) = item
                 && let Some(table) = self.tables.get(id.0)
                 && table.host_state().is_none()
                 && table.is_scalar_array_only()
@@ -1805,6 +1818,52 @@ impl Vm {
     fn trace_graph(&mut self, work: &mut Work) -> Result<(), Error> {
         self.trace_some(work, usize::MAX).map(|_| ())
     }
+    // Follow a sequence of single-edge records without publishing two work
+    // items per node. In a bounded step, marking its strong string key
+    // consumes the same work unit as a queued key; stop at the requested
+    // budget, leaving the next edge in the original popped work slot.
+    #[inline(never)]
+    fn trace_inline_links<const FULL: bool>(
+        &mut self,
+        mut id: TableId,
+        mut link: (StringId, TableId),
+        work: &mut Work,
+        budget: usize,
+    ) -> usize {
+        let mut visited = 0;
+        let charge = if FULL { 1 } else { 2 };
+        let mut marked_string = None;
+        loop {
+            self.tables.mark(id.0);
+            self.tables[slot_index(id.0)].trace = TableTrace::Idle;
+            if marked_string != Some(link.0) {
+                self.strings.bytes.mark(link.0.0);
+                marked_string = Some(link.0);
+            }
+            visited += charge;
+            id = link.1;
+            if self.tables.marked(id.0) {
+                if !FULL {
+                    if visited < budget {
+                        visited += 1;
+                    } else {
+                        work.push(Trace::Table(id, false));
+                    }
+                }
+                break;
+            }
+            if budget - visited >= charge
+                && let Some(next) = self.tables.get(id.0).and_then(Table::strong_inline_link)
+            {
+                link = next;
+            } else {
+                work.push(Trace::Table(id, false));
+                break;
+            }
+        }
+        visited
+    }
+
     fn trace_table(
         &mut self,
         id: TableId,
@@ -3761,4 +3820,39 @@ fn primitive_calls_leave_an_idle_partial_mark_in_its_current_phase() {
     vm.gc.phase = phase;
     vm.gc.threshold = threshold;
     vm.gc.pending = pending;
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_single_edge_trace_charges_each_key_and_terminates_cycles() {
+    let mut vm = Vm::new();
+    let Value::String(key) = vm.try_intern(b"test-edge").unwrap() else {
+        unreachable!()
+    };
+    let a = vm
+        .try_insert_table(Table::with_inline_record(), true)
+        .unwrap();
+    let b = vm
+        .try_insert_table(Table::with_inline_record(), true)
+        .unwrap();
+    let c = vm
+        .try_insert_table(Table::with_inline_record(), true)
+        .unwrap();
+    for (from, to) in [(a, b), (b, c), (c, a)] {
+        vm.raw_set(from, Value::String(key), Value::Table(to))
+            .unwrap();
+        assert!(vm.tables[slot_index(from.0)].strong_inline_link().is_some());
+    }
+    vm.tables.clear_marks();
+    vm.strings.bytes.clear_marks();
+    let mut work = Work::from([Trace::Table(a, false)]);
+    assert_eq!(vm.trace_some(&mut work, 4).unwrap(), 4);
+    assert!(vm.tables.marked(a.0));
+    assert!(vm.tables.marked(b.0));
+    assert!(!vm.tables.marked(c.0));
+    assert!(vm.strings.bytes.marked(key.0));
+    assert_eq!(work.len(), 1);
+    assert_eq!(vm.trace_some(&mut work, 3).unwrap(), 3);
+    assert!(vm.tables.marked(c.0));
+    assert!(work.is_empty());
 }
