@@ -4,7 +4,7 @@ use deadlib_render_core::{SamplerDesc, TextureBackend, TextureHandle};
 use deadlib_video as video;
 use deadsync_chart::{SongBackgroundChange, SongBackgroundChangeTarget, SongData};
 use deadlib_image::RgbaImage;
-use rustc_hash::FxHashSet;
+use deadlib_hash::FxHashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -297,7 +297,7 @@ pub fn gameplay_media_key_set(
 ) -> FxHashSet<String> {
     let mut keys = FxHashSet::with_capacity_and_hasher(
         gameplay_media_path_capacity(song, gameplay_background_changes),
-        rustc_hash::FxBuildHasher,
+        deadlib_hash::FxBuildHasher,
     );
     for_each_gameplay_media_path(song, gameplay_background_changes, |path| {
         let key = path.to_string_lossy();

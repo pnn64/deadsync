@@ -2,7 +2,7 @@
 use deadsync_config::ini::SimpleIni;
 use deadsync_config::ini::ini_value;
 use deadsync_config::theme::{LanguageFlag, resolve_language_locale};
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

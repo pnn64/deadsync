@@ -1,7 +1,7 @@
 use crate::parse_sprite_sheet_dims;
 use deadlib_render_core::SamplerDesc;
 use deadlib_image::RgbaImage;
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::sync::{
     Arc, LazyLock, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},

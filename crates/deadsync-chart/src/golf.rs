@@ -1,5 +1,5 @@
 //! Pack-authored golf pars, loaded by the library scan, never by a renderer.
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 

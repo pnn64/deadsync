@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-serialize = { path = "../deadlib-serialize" }
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-audio = { path = "../deadlib-audio" }
@@ -48,7 +49,6 @@ hashbrown = "0.17.1"
 log = "0.4.35"
 null-or-die = { package = "null-or-die-core", git = "https://github.com/pnn64/null-or-die", branch = "main" }
 rand = "0.10.4"
-rustc-hash = "2.1.3"
 sha2 = "0.11.1"
 deadlib-collection = { path = "../deadlib-collection" }
 ureq = { version = "3.5.2", features = ["rustls"] }

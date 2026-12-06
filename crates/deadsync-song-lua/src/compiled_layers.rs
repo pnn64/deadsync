@@ -19,7 +19,7 @@ pub(crate) fn merge_runtime_messages(
     if action_end - action_start < 32 || runtime_broadcasts.len() < 16 {
         return merge_runtime_messages_linear(messages, action_start, runtime_broadcasts);
     }
-    let mut by_name = rustc_hash::FxHashMap::<&str, Vec<&mut f32>>::default();
+    let mut by_name = deadlib_hash::FxHashMap::<&str, Vec<&mut f32>>::default();
     for event in &mut messages[action_start..action_end] {
         if !event.message.starts_with("__songlua_overlay_fn_action_") && !event.beat.is_nan() {
             by_name

@@ -146,7 +146,7 @@ pub const fn render_target_base_handle(handle: TextureHandle) -> TextureHandle {
 pub const fn render_target_uses_nearest(handle: TextureHandle) -> bool {
     is_render_target_texture(handle) && handle & RENDER_TARGET_NEAREST_BIT != 0
 }
-pub type FastU64Map<V> = HashMap<u64, V, rustc_hash::FxBuildHasher>;
+pub type FastU64Map<V> = HashMap<u64, V, deadlib_hash::FxBuildHasher>;
 pub type TMeshCacheKey = u64;
 pub const INVALID_TMESH_CACHE_KEY: TMeshCacheKey = 0;
 
@@ -177,7 +177,7 @@ impl<V> DenseSlotMap<V> {
         Self {
             slots: FastU64Map::with_capacity_and_hasher(
                 capacity,
-                rustc_hash::FxBuildHasher::default(),
+                deadlib_hash::FxBuildHasher::default(),
             ),
             values: Vec::with_capacity(capacity),
         }

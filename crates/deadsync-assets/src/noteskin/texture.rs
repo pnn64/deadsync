@@ -27,7 +27,7 @@ use deadsync_noteskin::{
 };
 use deadlib_assets::texture_source_size;
 use log::warn;
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{

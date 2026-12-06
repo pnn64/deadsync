@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use deadlib_compress::gzip;
 use deadlib_platform::ini::SimpleIni;
 use deadsync_score::ImportedHighScore;
-use rustc_hash::FxBuildHasher;
+use deadlib_hash::FxBuildHasher;
 
 use super::xml::{self, XmlNode};
 

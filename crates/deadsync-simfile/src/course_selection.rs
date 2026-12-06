@@ -9,7 +9,7 @@ use deadlib_hash::xxh64;
 use deadsync_chart::course::{CourseCyclePlan, CourseSessionPlan, CourseStagePlan};
 use deadsync_chart::{ChartData, SongData, SongPack};
 use deadsync_rules::course::CourseType;
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -720,7 +720,7 @@ fn build_song_play_counts(
 
     let mut plays_by_chart: FxHashMap<&str, u32> = FxHashMap::with_capacity_and_hasher(
         played_chart_counts.len(),
-        rustc_hash::FxBuildHasher::default(),
+        deadlib_hash::FxBuildHasher::default(),
     );
     for (chart_hash, plays) in played_chart_counts {
         plays_by_chart

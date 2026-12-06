@@ -1,6 +1,6 @@
 //! Explicit byte-keyed Boolean state without a retained Lua table.
 use super::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use deadlib_hash::{FxHashMap, FxHashSet};
 
 /// A host-owned raw table whose values remain Boolean or nil.
 ///

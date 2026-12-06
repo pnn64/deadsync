@@ -1,6 +1,6 @@
 use deadlib_render_core::{SamplerDesc, TextureHandle, Yuv420Image};
 use deadlib_image::RgbaImage;
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::{
     collections::{VecDeque, hash_map::Entry},
     sync::{Arc, mpsc::SyncSender},

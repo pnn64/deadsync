@@ -12,9 +12,9 @@ name = "frame_compare"
 required-features = ["test-util"]
 
 [dependencies]
+deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 deadlib-math = { path = "../deadlib-math" }
-rustc-hash = "2.1.3"
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

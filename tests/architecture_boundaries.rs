@@ -5318,6 +5318,30 @@ fn build_asset_copy_has_no_external_dependency() {
 }
 
 #[test]
+fn first_party_hash_tables_use_native_fx() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut manifests = vec![root.join("Cargo.toml")];
+    for entry in std::fs::read_dir(root.join("crates")).unwrap() {
+        let path = entry.unwrap().path().join("Cargo.toml");
+        if path.is_file() {
+            manifests.push(path);
+        }
+    }
+    for path in manifests {
+        let manifest = read_source(&path).unwrap();
+        assert!(!manifest.contains("rustc-hash"), "{}", path.display());
+    }
+    let manifest = read_source(root.join("crates/deadlib-hash/Cargo.toml")).unwrap();
+    assert!(!manifest.contains("dependencies]"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    for package in lock.split("[[package]]") {
+        if package.contains("name = \"deadlib-") || package.contains("name = \"deadsync") {
+            assert!(!package.contains("\"rustc-hash"), "{package}");
+        }
+    }
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [

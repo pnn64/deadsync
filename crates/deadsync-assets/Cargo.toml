@@ -5,8 +5,8 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-assets = { path = "../deadlib-assets" }
-deadlib-hash = { path = "../deadlib-hash" }
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-present = { path = "../deadlib-present" }
 deadlib-render-core = { path = "../deadlib-render-core" }
@@ -25,7 +25,6 @@ deadsync-song-lua = { path = "../deadsync-song-lua" }
 chrono = "0.4.45"
 deadlib-image = { path = "../deadlib-image" }
 log = "0.4.35"
-rustc-hash = "2.1.3"
 
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png"] }

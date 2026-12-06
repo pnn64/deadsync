@@ -9,7 +9,7 @@
 //! them) and are reported as skipped.
 
 use hashbrown::{Equivalent, HashMap};
-use rustc_hash::FxBuildHasher;
+use deadlib_hash::FxBuildHasher;
 use std::hash::{Hash, Hasher};
 
 use deadsync_chart::{SongData, SongPack};

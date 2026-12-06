@@ -6,7 +6,7 @@
 //! are removed, so a slot reuse never aliases another actor's metadata.
 
 use deadlib_lua::TableId;
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::ops::{Index, IndexMut};
 
 const VACANT: u32 = u32::MAX;

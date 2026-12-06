@@ -1,6 +1,6 @@
 //! Share immutable code without merging callback slots or mutable state.
 use super::*;
-use rustc_hash::{FxHashMap, FxHasher};
+use deadlib_hash::{FxHashMap, FxHasher};
 use std::hash::{Hash, Hasher};
 
 fn string_hash(strings: &Strings) -> u64 {

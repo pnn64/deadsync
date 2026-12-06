@@ -6,7 +6,7 @@ use deadsync_gameplay::{
     SongLuaSplineCoefficients as Coefficients, SongLuaSplineData as Spline, SongLuaSplinePages,
     SongLuaSplinePointCoefficients as PointCoefficients, SongLuaSplineSolver,
 };
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use deadlib_collection::SmallVec;
 use std::{collections::BTreeMap, hash::Hasher};
 
@@ -29,11 +29,9 @@ fn page_bits(rows: &[[f32; 4]]) -> impl Iterator<Item = u32> + '_ {
     rows.iter().flatten().map(|v| v.to_bits())
 }
 
-fn hash_bits(bits: impl Iterator<Item = u32>) -> u64 {
-    let mut hash = rustc_hash::FxHasher::default();
-    for value in bits {
-        hash.write_u32(value);
-    }
+fn hash_bits(bits: &[f32]) -> u64 {
+    let mut hash = deadlib_hash::FxHasher::default();
+    hash.write_f32_bits(bits);
     hash.finish()
 }
 
@@ -53,7 +51,7 @@ impl SplineStorage {
         let Coefficients::Dense(points) = coefficients else {
             unreachable!()
         };
-        let hash = hash_bits(coefficient_bits(points.iter().copied()));
+        let hash = hash_bits(points.as_flattened().as_flattened());
         if let Some(shared) = self.shapes.get(&hash).and_then(|bucket| {
             bucket.iter().find(|shape| {
                 matches!(shape, Coefficients::Dense(shared) if Arc::ptr_eq(shared, points))
@@ -81,7 +79,7 @@ impl SplineStorage {
                         *out = point[index];
                     }
                     let axis = &axis[..chunk.len()];
-                    let hash = hash_bits(page_bits(axis));
+                    let hash = hash_bits(axis.as_flattened());
                     let bucket = self.pages.entry(hash).or_default();
                     if let Some(shared) = bucket.iter().find(|page| {
                         page.len() == axis.len() && page_bits(page).eq(page_bits(axis))

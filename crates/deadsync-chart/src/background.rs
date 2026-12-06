@@ -4,7 +4,7 @@ use deadsync_core::timing::{ROWS_PER_BEAT, beat_to_note_row, note_row_to_beat};
 use deadsync_rules::timing::{
     TimeSignatureSegment, TimingData, TimingSegments, default_time_signature,
 };
-use rustc_hash::FxHashSet;
+use deadlib_hash::FxHashSet;
 use std::borrow::Cow;
 use std::path::PathBuf;
 

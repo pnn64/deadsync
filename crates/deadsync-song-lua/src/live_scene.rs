@@ -55,7 +55,7 @@ pub struct SongLiveScene {
     state_scratch: Arc<Mutex<[Vec<SongLuaOverlayState>; 2]>>,
     column_splines: crate::SongColumnSplineCapture,
     targets: Vec<(usize, crate::SongLuaLiveTarget)>,
-    visual_targets: rustc_hash::FxHashMap<usize, crate::SongLuaLiveTarget>,
+    visual_targets: deadlib_hash::FxHashMap<usize, crate::SongLuaLiveTarget>,
     entry_paths: Vec<PathBuf>,
     primary_index: usize,
     startup_output: SongLuaLiveOutput,

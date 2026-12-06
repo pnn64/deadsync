@@ -1,6 +1,6 @@
 use crate::{CachedScore, Grade};
 use deadsync_chart::SongData;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use deadlib_hash::{FxBuildHasher, FxHashMap};
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::vec::Drain;

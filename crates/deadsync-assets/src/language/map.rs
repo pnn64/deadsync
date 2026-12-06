@@ -1,6 +1,6 @@
 use super::LanguageMap;
 use deadsync_config::ini::{BorrowedIniSections, borrowed_ini_sections, unescape_ini_value};
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::sync::Arc;
 
 pub(super) fn parse_language_map(content: &str) -> LanguageMap {
