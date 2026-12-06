@@ -5,8 +5,8 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-compress = { path = "../deadlib-compress" }
 deadsync-version = { path = "../deadsync-version" }
-flate2 = "1.1.11"
 log = "0.4.35"
 rand = "0.10.4"
 deadlib-serialize = { path = "../deadlib-serialize" }
@@ -23,6 +23,10 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+# Match the application backend selected by its existing ZIP readers.
+flate2 = { version = "1.1.11", features = ["zlib-rs"] }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

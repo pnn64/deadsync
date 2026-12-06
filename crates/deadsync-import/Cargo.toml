@@ -13,8 +13,11 @@ deadsync-chart = { path = "../deadsync-chart" }
 deadsync-profile = { path = "../deadsync-profile" }
 deadsync-rules = { path = "../deadsync-rules" }
 deadsync-score = { path = "../deadsync-score" }
-flate2 = "1.1.11"
 hashbrown = "0.17.1"
+
+[dev-dependencies]
+# Match the application backend selected by its existing ZIP readers.
+flate2 = { version = "1.1.11", features = ["zlib-rs"] }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

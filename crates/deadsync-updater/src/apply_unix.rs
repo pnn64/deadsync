@@ -29,7 +29,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use flate2::read::GzDecoder;
+use deadlib_compress::gzip::ReplayReader;
 use tar::Archive;
 
 use super::UpdaterError;
@@ -117,12 +117,14 @@ pub fn sanitize_entry(name: &str, prefix: Option<&str>) -> Option<PathBuf> {
 /// symlinks).
 ///
 /// Two passes: the first reads the entry list to compute the common
-/// prefix, the second writes files.  We intentionally re-decode the
-/// gzip stream the second time because `tar::Archive` is single-pass.
+/// prefix, the second writes files. Retain a bounded decoded prefix and
+/// one native decoder checkpoint so that the second pass reuses those bytes
+/// without changing tar validation or staging order.
 pub fn extract_tar_gz(zip_bytes: &[u8], dest: &Path) -> Result<usize, UpdaterError> {
     fs::create_dir_all(dest).map_err(|e| super::io_err_at("create_dir_all", dest, e))?;
-    let prefix = {
-        let dec = GzDecoder::new(zip_bytes);
+    const REPLAY_BUDGET: usize = 64 * 1024 * 1024;
+    let (prefix, replay) = {
+        let dec = ReplayReader::new(zip_bytes, REPLAY_BUDGET);
         let mut archive = Archive::new(dec);
         let mut names = Vec::new();
         for entry in archive
@@ -137,10 +139,12 @@ pub fn extract_tar_gz(zip_bytes: &[u8], dest: &Path) -> Result<usize, UpdaterErr
                 names.push(s.to_string());
             }
         }
-        detect_common_prefix(names)
+        (
+            detect_common_prefix(names),
+            archive.into_inner().into_replay(),
+        )
     };
-    let dec = GzDecoder::new(zip_bytes);
-    let mut archive = Archive::new(dec);
+    let mut archive = Archive::new(replay);
     archive.set_preserve_permissions(true);
     archive.set_overwrite(true);
     let mut written = 0usize;

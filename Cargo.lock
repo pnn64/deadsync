@@ -2038,6 +2038,7 @@ dependencies = [
 name = "deadsync-updater"
 version = "0.1.0"
 dependencies = [
+ "deadlib-compress",
  "deadlib-serialize",
  "deadsync-version",
  "flate2",
