@@ -129,6 +129,29 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
         T::decode(self)
     }
 
+    /// Read an unsigned integer, specializing the common short decimal
+    /// tokens in dense numeric schemas. All other forms and diagnostics use
+    /// the ordinary typed decoder.
+    #[inline]
+    pub fn read_u32(&mut self) -> DecodeResult<u32> {
+        self.parser.skip_ws();
+        if let Some(value) = self.parser.short_unsigned() {
+            Ok(value)
+        } else {
+            u32::decode(self)
+        }
+    }
+
+    #[inline]
+    pub fn read_u64(&mut self) -> DecodeResult<u64> {
+        self.parser.skip_ws();
+        if let Some(value) = self.parser.short_unsigned() {
+            Ok(u64::from(value))
+        } else {
+            u64::decode(self)
+        }
+    }
+
     /// Speculatively decode one value, rewinding the reader's input position
     /// and container depth if its schema fails. Callers must then consume
     /// the value or return an error. External callback side effects are not

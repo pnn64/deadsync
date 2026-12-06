@@ -881,6 +881,63 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
         Ok(value)
     }
 
+    // Common compact nonnegative integers in dense typed arrays. Only
+    // complete ASCII integer tokens of at most eight digits are committed;
+    // every other spelling keeps the original number/error path.
+    #[inline]
+    pub(super) fn short_unsigned(&mut self) -> Option<u32> {
+        #[inline]
+        fn end(byte: Option<&u8>) -> bool {
+            matches!(
+                byte,
+                None | Some(b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+            )
+        }
+        let bytes = self.rest;
+        let first = *bytes.first()?;
+        if first == b'0' {
+            if end(bytes.get(1)) {
+                self.advance(1);
+                return Some(0);
+            }
+            return None;
+        }
+        if !matches!(first, b'1'..=b'9') {
+            return None;
+        }
+        if let Some(block) = bytes.first_chunk::<8>() {
+            const ZERO: u64 = 0x3030_3030_3030_3030;
+            const HIGH: u64 = 0xf0f0_f0f0_f0f0_f0f0;
+            let word = u64::from_le_bytes(*block);
+            if word & HIGH == ZERO && word.wrapping_add(0x0606_0606_0606_0606) & HIGH == ZERO {
+                if !end(bytes.get(8)) {
+                    return None;
+                }
+                let d = word - ZERO;
+                let pairs = d.wrapping_mul(10).wrapping_add(d >> 8) & 0x00ff_00ff_00ff_00ff;
+                let quads =
+                    pairs.wrapping_mul(100).wrapping_add(pairs >> 16) & 0x0000_ffff_0000_ffff;
+                let n = quads.wrapping_mul(10_000).wrapping_add(quads >> 32) as u32;
+                self.advance(8);
+                return Some(n);
+            }
+        }
+        let mut value = u32::from(first - b'0');
+        let mut i = 1;
+        while i < 8 {
+            match bytes.get(i) {
+                Some(b @ b'0'..=b'9') => value = value * 10 + u32::from(*b - b'0'),
+                byte if end(byte) => {
+                    self.advance(i);
+                    return Some(value);
+                }
+                _ => return None,
+            }
+            i += 1;
+        }
+        None
+    }
+
     #[inline]
     pub(super) fn number(&mut self) -> Result<Number, Error> {
         self.number_impl::<false>()
