@@ -2815,6 +2815,11 @@ impl Vm {
                                 let array = table_literals::allocation_hint(u32::from(i.b))?;
                                 let records = table_literals::allocation_hint(i.c)?;
                                 self.try_table_with_capacity(array, records)?
+                            } else if i.b == 0
+                                && i.c == 1
+                                && self.tables.memory().uses_global_allocator()
+                            {
+                                self.try_insert_table(Table::with_inline_record(), true)?
                             } else {
                                 self.try_new_table()?
                             };

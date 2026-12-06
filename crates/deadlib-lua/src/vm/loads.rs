@@ -8,6 +8,7 @@ mod bindings;
 pub(super) use bindings::BindingPool;
 mod constructor_templates;
 mod eof;
+mod literal_function;
 mod literal_tables;
 mod reader;
 pub(super) mod reader_intervals;
@@ -63,6 +64,7 @@ pub(super) struct Spare {
     parser: crate::parser::Spare,
     compiler: crate::compiler::Spare,
     source_templates: source_templates::Templates,
+    literal_function: literal_function::Template,
     reader_intervals: reader_intervals::Cache,
     constructors: constructor_templates::Templates,
     literal_tables: literal_tables::Templates,
@@ -173,19 +175,24 @@ impl Spare {
     fn find_text(
         &mut self,
         source: &[u8],
-        name: &[u8],
+        name: ChunkName<'_>,
         depth: usize,
         locale: u64,
         preamble: Option<&source_templates::Preamble>,
     ) -> Option<Result<Program, Error>> {
-        preamble
-            .and_then(|preamble| {
-                self.source_templates
-                    .find(source, name, depth, locale, preamble)
+        self.literal_function
+            .find(source, name, depth, locale)
+            .or_else(|| {
+                let name = name.bytes();
+                preamble
+                    .and_then(|preamble| {
+                        self.source_templates
+                            .find(source, name, depth, locale, preamble)
+                    })
+                    .map(|variant| variant.publish())
+                    .or_else(|| self.literal_tables.find(source, name, depth, locale))
+                    .or_else(|| self.constructors.find(source, name, depth, locale))
             })
-            .map(|variant| variant.publish())
-            .or_else(|| self.literal_tables.find(source, name, depth, locale))
-            .or_else(|| self.constructors.find(source, name, depth, locale))
     }
 
     fn finish_text(
@@ -204,6 +211,8 @@ impl Spare {
                 .remember(source, depth, locale, candidate, program, &ast);
         }
         if let Ok(program) = &result {
+            self.literal_function
+                .remember(source, depth, locale, program);
             self.literal_tables
                 .remember(source, depth, locale, program, &ast);
             self.constructors
@@ -366,9 +375,7 @@ impl Vm {
         let program = Workspace::new(self.registers.memory())?.run(|| {
             let spare = &mut self.compile_spare;
             let preamble = source_templates::Preamble::scan(bytes);
-            if let Some(program) =
-                spare.find_text(bytes, name.bytes(), depth, locale, preamble.as_ref())
-            {
+            if let Some(program) = spare.find_text(bytes, name, depth, locale, preamble.as_ref()) {
                 return program;
             }
             if let Some(program) = prepared? {
@@ -459,9 +466,7 @@ fn compile_named(
     }
     let parse_locale = crate::locale::revision();
     let preamble = source_templates::Preamble::scan(source);
-    if let Some(program) =
-        spare.find_text(source, name.bytes(), depth, parse_locale, preamble.as_ref())
-    {
+    if let Some(program) = spare.find_text(source, name, depth, parse_locale, preamble.as_ref()) {
         return program;
     }
     // Large sources qualify only for direct numeric table emission.
@@ -817,7 +822,7 @@ impl Loading {
             let preamble = source_templates::Preamble::scan(&self.source);
             if let Some(program) = spare.find_text(
                 &self.source,
-                &self.name,
+                ChunkName::Bytes(&self.name),
                 self.native_depth,
                 self.parse_locale,
                 preamble.as_ref(),

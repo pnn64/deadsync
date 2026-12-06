@@ -326,6 +326,10 @@ enum ArrayStorage {
         is_sequence: bool,
     },
     Scalars(ScalarArray),
+    // A fresh ordinary constructor with one record and no list fields can
+    // keep its string-keyed entry in the existing array-storage footprint.
+    // The first other live key materializes the ordinary split layout.
+    Record(Option<Entry>),
     // Only the default unbounded domain uses inline triplets. Custom and
     // bounded domains keep their allocation owner in the heap array.
     Triplet {
@@ -398,6 +402,9 @@ static ARRAY_SEQUENCE: [Value; SEQUENCE_LIMIT] = {
 
 impl std::fmt::Debug for ArrayStorage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Self::Record(entry) = self {
+            return formatter.debug_tuple("Record").field(entry).finish();
+        }
         formatter.debug_list().entries(self.iter()).finish()
     }
 }
@@ -433,7 +440,7 @@ impl ArrayStorage {
             Self::Heap { values, .. } => values.memory(),
             Self::Scalars(ScalarArray::Values(values)) => values.memory(),
             Self::Scalars(ScalarArray::Fractions(array)) => array.values.memory(),
-            Self::Triplet { .. } => &GLOBAL_ARRAY_MEMORY,
+            Self::Triplet { .. } | Self::Record(_) => &GLOBAL_ARRAY_MEMORY,
             Self::SharedScalars { memory, .. } => memory,
         }
     }
@@ -480,6 +487,7 @@ impl ArrayStorage {
         match self {
             Self::Heap { values, .. } => Some(values),
             Self::Triplet { values, .. } => Some(values),
+            Self::Record(_) => Some(&[]),
             Self::SharedScalars { values, .. } => Some(values),
             Self::Scalars(_) => None,
         }
@@ -499,6 +507,7 @@ impl ArrayStorage {
                 values
             }
             Self::Triplet { values, .. } => values,
+            Self::Record(_) => &mut [],
             _ => unreachable!("array must be made writable first"),
         }
     }
@@ -520,7 +529,7 @@ impl ArrayStorage {
             Self::Heap { values, .. } => values.capacity(),
             Self::Scalars(ScalarArray::Values(values)) => values.capacity(),
             Self::Scalars(ScalarArray::Fractions(array)) => array.values.capacity(),
-            Self::Triplet { .. } | Self::SharedScalars { .. } => 0,
+            Self::Triplet { .. } | Self::SharedScalars { .. } | Self::Record(_) => 0,
         }
     }
 
@@ -531,7 +540,7 @@ impl ArrayStorage {
             Self::Scalars(ScalarArray::Fractions(array)) => {
                 array.values.capacity() * size_of::<u16>()
             }
-            Self::Triplet { .. } | Self::SharedScalars { .. } => 0,
+            Self::Triplet { .. } | Self::SharedScalars { .. } | Self::Record(_) => 0,
         }
     }
 
@@ -545,6 +554,7 @@ impl ArrayStorage {
     #[cold]
     #[inline(never)]
     fn expand(&mut self, capacity: usize) -> Result<(), Error> {
+        debug_assert!(!matches!(self, Self::Record(_)));
         let mut copy = Buffer::new_in(self.memory().clone());
         copy.try_reserve_exact(self.len().max(capacity))?;
         match self {
@@ -926,6 +936,39 @@ impl Table {
             parser_pristine: false,
         }
     }
+    pub(crate) fn with_inline_record() -> Self {
+        Self {
+            array: ArrayStorage::Record(None),
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn inline_record(&self) -> Option<&Entry> {
+        match &self.array {
+            ArrayStorage::Record(entry) => entry.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn keyed_entries(&self) -> &[Entry] {
+        if let Some(part) = &self.hash {
+            &part.entries
+        } else if let Some(entry) = self.inline_record() {
+            std::slice::from_ref(entry)
+        } else {
+            &[]
+        }
+    }
+
+    #[inline]
+    fn inline_string(&self, key: StringId) -> Value {
+        self.inline_record()
+            .filter(|entry| entry.key_bits == key.0)
+            .map_or(Value::Nil, |entry| entry.value)
+    }
+
     #[cfg(test)]
     pub fn with_capacity(array: usize, records: usize) -> Result<Self, Error> {
         Self::with_capacity_in(array, records, Memory::default())
@@ -975,6 +1018,25 @@ impl Table {
         Ok(table)
     }
 
+    /// Build an unpublished ordinary table from distinct, non-nil string
+    /// fields. Its caller traces the completed table at arena insertion.
+    pub(crate) fn with_string_fields(
+        fields: &[(StringId, Value)],
+        memory: Memory,
+        spare: &mut RecycledHashes,
+    ) -> Result<Self, Error> {
+        let mut table = Self::with_recycled_capacity(0, fields.len(), memory, spare)?;
+        for (index, &(name, value)) in fields.iter().enumerate() {
+            debug_assert_ne!(value, Value::Nil);
+            let key = Key::String(name);
+            let hash = key.hash();
+            let (slot, existing) = table.slot_hashed(key, hash).expect("reserved hash");
+            debug_assert!(existing.is_none());
+            table.append_hash_entry(key, value, slot, (index + 1) as u32, hash);
+        }
+        Ok(table)
+    }
+
     fn record_slots(records: usize) -> Option<usize> {
         (records.checked_mul(4)? / 3 + 1)
             .max(HashSlots::INITIAL)
@@ -1003,7 +1065,10 @@ impl Table {
     }
 
     pub(crate) fn can_reserve_fresh_numeric_hash(&self) -> bool {
-        !self.native51 && self.metatable == 0 && self.hash.is_none()
+        !self.native51
+            && self.metatable == 0
+            && self.hash.is_none()
+            && !matches!(self.array, ArrayStorage::Record(_))
     }
 
     /// Reserve a fresh hash for a run of distinct keys that cannot enter the
@@ -1060,6 +1125,7 @@ impl Table {
         debug_assert!(self.metatable().is_none() && self.host_state().is_none());
         let memory = self.array.memory();
         let array = match &self.array {
+            ArrayStorage::Record(entry) => ArrayStorage::Record(*entry),
             ArrayStorage::Scalars(ScalarArray::Values(values)) => {
                 ArrayStorage::Scalars(ScalarArray::Values(copy(values, memory)?))
             }
@@ -1168,7 +1234,44 @@ impl Table {
         self.hash.as_deref_mut().expect("keyed table storage")
     }
 
+    // Do not publish the split layout until its entry and index are ready.
+    // The original entry, including a deleted key used as a next() cursor,
+    // retains its position when a second key or an array is introduced.
+    #[cold]
+    fn materialize_inline_record(&mut self) -> Result<(), Error> {
+        let ArrayStorage::Record(entry) = self.array else {
+            return Ok(());
+        };
+        debug_assert!(self.hash.is_none() && !self.native51);
+        if let Some(entry) = entry {
+            let memory = Memory::default();
+            let mut part = HashPart {
+                entries: Buffer::new_embeddable_in(memory.clone()),
+                slots: HashSlots::new_in(memory.clone()),
+                native_dead_keys: 0,
+                last_free: 0,
+                may_have_array_keys: false,
+                next_hash_hint: AtomicU64::new(1),
+                unpublished_rows: None,
+            }
+            .allocate(memory)?;
+            part.entries.try_reserve_exact(1)?;
+            part.slots.try_reserve_exact(HashSlots::INITIAL)?;
+            part.slots.resize(HashSlots::INITIAL, 0);
+            let hash = entry.hash();
+            part.slots[hash & (HashSlots::INITIAL - 1)] =
+                1 | Self::slot_tag(HashSlots::INITIAL, hash).0;
+            part.entries.push(entry);
+            self.hash = Some(part);
+        }
+        self.array = ArrayStorage::default();
+        Ok(())
+    }
+
     fn ensure_hash_part(&mut self) -> Result<&mut HashPart, Error> {
+        if matches!(self.array, ArrayStorage::Record(_)) {
+            self.materialize_inline_record()?;
+        }
         if self.hash.is_none() {
             let memory = self.array.memory().clone();
             let part = HashPart {
@@ -1199,7 +1302,7 @@ impl Table {
             observed: AtomicBool::new(false),
         };
         let memory = self.array.memory().clone();
-        let part = self.hash_part_mut();
+        let part = self.ensure_hash_part()?;
         if part.unpublished_rows.is_none() {
             part.unpublished_rows = Some(Unique::try_new_in(UnpublishedFields::default(), memory)?);
         }
@@ -1330,7 +1433,7 @@ impl Table {
 
     pub(crate) fn capture_parser_layout(&self, limit: usize) -> Option<ParserTableLayout> {
         let part = self.hash_part();
-        if part.identity_range().is_some() {
+        if part.identity_range().is_some() || matches!(self.array, ArrayStorage::Record(_)) {
             return None;
         }
         let array = self.array.as_values()?;
@@ -1360,6 +1463,7 @@ impl Table {
         layout: &ParserTableLayout,
     ) -> Result<(), Error> {
         debug_assert!(self.parser_pristine);
+        self.materialize_inline_record()?;
         if matches!(self.array, ArrayStorage::Triplet { .. }) {
             self.array.expand(layout.array.len())?;
         }
@@ -1407,8 +1511,7 @@ impl Table {
                     .flat_map(|range| range.pairs()),
             )
             .chain(
-                self.hash_part()
-                    .entries
+                self.keyed_entries()
                     .iter()
                     .filter(|e| e.value != Value::Nil)
                     .map(|e| (e.key_value(), e.value)),
@@ -1416,47 +1519,45 @@ impl Table {
     }
     pub(crate) fn small_strong_trace(&self, budget: usize) -> Option<(&[Value], &[Entry])> {
         let hash = self.hash_part();
+        let entries = self.keyed_entries();
         (self.metatable == 0
             && self.host_state == 0
             && !hash.has_native_dead_keys()
-            && self.array.len() + hash.entries.len() <= budget)
-            .then(|| (self.array.as_values().unwrap_or(&[]), &hash.entries[..]))
+            && self.array.len() + entries.len() <= budget)
+            .then(|| (self.array.as_values().unwrap_or(&[]), entries))
     }
 
     /// Return array values and hash entries at their physical offsets.
     /// Holes and tombstones still count toward the budget.
     /// The low cursor bit selects array/hash storage; the other bits are an index.
     pub fn trace_slice(&self, cursor: usize, budget: usize) -> (Option<usize>, &[Value], &[Entry]) {
+        let keyed = self.keyed_entries();
         let start = cursor >> 1;
         let (array, entries, next) = if cursor & 1 == 0 {
             let end = start.saturating_add(budget).min(self.array.len());
             let hash_end = if end == self.array.len() {
-                budget
-                    .saturating_sub(end - start)
-                    .min(self.hash_part().entries.len())
+                budget.saturating_sub(end - start).min(keyed.len())
             } else {
                 0
             };
             let next = if end < self.array.len() {
                 Some(end << 1)
             } else {
-                (hash_end < self.hash_part().entries.len()).then_some((hash_end << 1) | 1)
+                (hash_end < keyed.len()).then_some((hash_end << 1) | 1)
             };
             (
                 self.array
                     .as_values()
                     .map_or(&[][..], |array| &array[start..end]),
-                &self.hash_part().entries[..hash_end],
+                &keyed[..hash_end],
                 next,
             )
         } else {
-            let end = start
-                .saturating_add(budget)
-                .min(self.hash_part().entries.len());
+            let end = start.saturating_add(budget).min(keyed.len());
             (
                 &[][..],
-                &self.hash_part().entries[start..end],
-                (end < self.hash_part().entries.len()).then_some((end << 1) | 1),
+                &keyed[start..end],
+                (end < keyed.len()).then_some((end << 1) | 1),
             )
         };
         (next, array, entries)
@@ -1530,7 +1631,7 @@ impl Table {
         }
     }
     pub(crate) fn is_scalar_array_only(&self) -> bool {
-        self.hash_part().entries.is_empty()
+        self.keyed_entries().is_empty()
             && (matches!(self.array, ArrayStorage::SharedScalars { .. })
                 || (self.array.len() <= 4 && self.array.iter().all(array_scalar)))
     }
@@ -1853,7 +1954,7 @@ impl Table {
     #[inline]
     pub(crate) fn get_string(&self, key: StringId) -> Value {
         let Some(part) = &self.hash else {
-            return Value::Nil;
+            return self.inline_string(key);
         };
         Self::string_index(part, key)
             .map_or(Value::Nil, |index| part.read_value(&part.entries[index]))
@@ -1890,7 +1991,11 @@ impl Table {
     pub(crate) fn get_string_cached(&self, key: StringId, hint: &mut u32) -> Value {
         let part = self.hash_part();
         if part.entries.is_empty() {
-            return Value::Nil;
+            let value = self.inline_string(key);
+            if value != Value::Nil {
+                *hint = 1;
+            }
+            return value;
         }
         if let Some(entry) = part.entries.get(hint.wrapping_sub(1) as usize)
             && entry.string_key() == Some(key)
@@ -1916,7 +2021,10 @@ impl Table {
     #[inline]
     fn get_key(&self, key: Key) -> Value {
         let Some(part) = &self.hash else {
-            return Value::Nil;
+            return match key {
+                Key::String(id) => self.inline_string(id),
+                _ => Value::Nil,
+            };
         };
         if let Some(range) = part.identity_range()
             && let Some(number) = range.key(key)
@@ -2283,6 +2391,7 @@ impl Table {
     fn can_share_dense_sequence(&self) -> bool {
         self.metatable == 0
             && self.hash.is_none()
+            && !matches!(self.array, ArrayStorage::Record(_))
             && self.array.allocated_capacity() == 0
             && self.array.is_empty()
     }
@@ -2327,7 +2436,9 @@ impl Table {
         if self.metatable != 0
             || matches!(
                 self.array,
-                ArrayStorage::SharedScalars { .. } | ArrayStorage::Scalars(_)
+                ArrayStorage::SharedScalars { .. }
+                    | ArrayStorage::Scalars(_)
+                    | ArrayStorage::Record(_)
             )
             || start > self.array.len()
         {
@@ -2413,6 +2524,7 @@ impl Table {
             self.touch_array();
             return Ok(());
         }
+        self.materialize_inline_record()?;
         let old_extent = self.array.len();
         let array = self.array.heap_mut();
         array.try_reserve_exact(capacity - array.len())?;
@@ -2460,6 +2572,19 @@ impl Table {
     pub(crate) fn dense_write_growth(&self, capacity: usize) -> usize {
         capacity.saturating_sub(self.array.allocated_capacity()) * size_of::<Value>()
     }
+    #[inline]
+    fn overwrite_inline_scalar(&mut self, key: StringId, value: Value) -> bool {
+        let ArrayStorage::Record(Some(entry)) = &mut self.array else {
+            return false;
+        };
+        if entry.key_bits != key.0 || entry.value == Value::Nil {
+            return false;
+        }
+        entry.value = value;
+        self.touch_fields();
+        true
+    }
+
     /// A live string-keyed hash entry already owns its key. Replacing its
     /// scalar value cannot allocate, add a GC edge or change traversal order.
     #[inline]
@@ -2471,7 +2596,7 @@ impl Table {
             return false;
         }
         let Some(part) = self.hash.as_deref_mut() else {
-            return false;
+            return self.overwrite_inline_scalar(key, value);
         };
         let hints = part.next_hash_hint.load(Ordering::Relaxed);
         for hint in [hints as u32, (hints >> 32) as u32] {
@@ -2507,7 +2632,21 @@ impl Table {
         hints: &[u32],
     ) -> usize {
         let Some(part) = &mut self.hash else {
-            return 0;
+            let ArrayStorage::Record(Some(entry)) = &mut self.array else {
+                return 0;
+            };
+            let mut written = 0;
+            for ((&key, &number), &hint) in keys.iter().zip(numbers).zip(hints) {
+                if hint != 1 || entry.key_bits != key.0 || entry.value == Value::Nil {
+                    break;
+                }
+                entry.value = Value::Number(number);
+                written += 1;
+            }
+            if written != 0 {
+                self.advance_fields_version(written as u32);
+            }
+            return written;
         };
         let mut written = 0;
         for ((&key, &number), &hint) in keys.iter().zip(numbers).zip(hints) {
@@ -2552,6 +2691,10 @@ impl Table {
             return false;
         }
         let Some(part) = self.hash.as_deref_mut() else {
+            if self.overwrite_inline_scalar(key, value) {
+                *hint = 1;
+                return true;
+            }
             return false;
         };
         if let Some(entry) = part.entries.get_mut(hint.wrapping_sub(1) as usize)
@@ -2615,6 +2758,12 @@ impl Table {
         if self.metatable().is_some() {
             return None;
         }
+        if self.hash.is_none() {
+            return self
+                .inline_record()
+                .filter(|entry| entry.key_bits == key.0)
+                .map(|_| 1);
+        }
         let (_, Some(index)) = self.slot(Key::String(key))? else {
             return None;
         };
@@ -2633,6 +2782,26 @@ impl Table {
             Value::Nil | Value::Boolean(_) | Value::Number(_) | Value::LightUserdata(_)
         ) {
             return false;
+        }
+        if self.hash.is_none() {
+            let ArrayStorage::Record(Some(entry)) = &mut self.array else {
+                return false;
+            };
+            if entry.key_bits != key.0 {
+                return false;
+            }
+            let was_nil = entry.value == Value::Nil;
+            let now_nil = value == Value::Nil;
+            if (was_nil || now_nil) && (!can_change_liveness || (was_nil && self.metatable != 0)) {
+                return false;
+            }
+            entry.value = value;
+            if was_nil && !now_nil {
+                self.note_string_key_added();
+            }
+            self.touch_fields();
+            *hint = 1;
+            return true;
         }
         let hinted = hint.wrapping_sub(1) as usize;
         let index = if self
@@ -2720,6 +2889,30 @@ impl Table {
         spare: Option<&mut RecycledHashes>,
     ) -> Result<(), Error> {
         let k = Self::checked_key(key)?;
+        if let ArrayStorage::Record(entry) = &mut self.array {
+            if let Some(old) = entry
+                && old.key() == k
+            {
+                let added = old.value == Value::Nil && value != Value::Nil;
+                old.value = value;
+                if added {
+                    self.note_string_key_added();
+                }
+                self.touch_fields();
+                return Ok(());
+            }
+            // A missing nil key never occupied a hash position.
+            if value == Value::Nil {
+                return Ok(());
+            }
+            if entry.is_none() && matches!(k, Key::String(_)) {
+                *entry = Some(Entry::new(k, value));
+                self.note_string_key_added();
+                self.touch_fields();
+                return Ok(());
+            }
+            self.materialize_inline_record()?;
+        }
         if self.native51 {
             return self.native_set(k, value, string_hash);
         }
@@ -2959,6 +3152,9 @@ impl Table {
         true
     }
     pub fn grow_list_array(&mut self, end: usize) -> Result<(), Error> {
+        if end != 0 && matches!(self.array, ArrayStorage::Record(_)) {
+            self.materialize_inline_record()?;
+        }
         self.array.try_make_writable(end)?;
         let first = self.array.len();
         if end <= first {
@@ -3114,6 +3310,17 @@ impl Table {
             .map_err(|_| Error::new(ErrorKind::Runtime, 0, "invalid key to 'next'"))
     }
     pub(crate) fn next_entry(&self, key: Value) -> Result<Option<(Value, Value)>, InvalidNextKey> {
+        if let ArrayStorage::Record(entry) = &self.array {
+            if key == Value::Nil {
+                return Ok(entry
+                    .filter(|entry| entry.value != Value::Nil)
+                    .map(|entry| (entry.key_value(), entry.value)));
+            }
+            if entry.is_some_and(|entry| entry.key_value() == key) {
+                return Ok(None);
+            }
+            return Err(InvalidNextKey);
+        }
         let (array, hash, begin_identity) = if key == Value::Nil {
             (0, 0, true)
         } else if let Some(i) = array_index(key).filter(|&i| i < self.array.len()) {
@@ -3231,6 +3438,82 @@ mod allocation_tests {
     use crate::allocation_probe::probe;
     fn hash_key(n: i32) -> Value {
         Value::Number(-f64::from(n))
+    }
+
+    #[test]
+    fn singleton_record_preserves_lookup_trace_and_traversal_when_expanded() {
+        let first = StringId(0x100000001);
+        let second = StringId(0x100000002);
+        let key = Value::String(first);
+        let other = Value::String(second);
+        let value = Value::Table(TableId(0x100000003));
+        let mut table = Table::with_inline_record();
+        assert_eq!(table.next(Value::Nil).unwrap(), None);
+        assert!(table.next(key).is_err());
+        table.set(key, value).unwrap();
+        assert_eq!(table.heap_bytes(), 0);
+        assert_eq!(table.get(key), value);
+        assert_eq!(table.get_string(first), value);
+        let mut hint = 0;
+        assert_eq!(table.get_string_cached(first, &mut hint), value);
+        assert_eq!(hint, 1);
+        assert_eq!(table.get_string_cached(second, &mut hint), Value::Nil);
+        let mut scalar = Table::with_inline_record();
+        scalar.set(key, Value::Number(1.)).unwrap();
+        assert!(scalar.set_existing_string_scalar(first, Value::Number(2.)));
+        assert!(scalar.set_string_scalar_in_place(first, Value::Number(3.), &mut hint, false));
+        assert_eq!(scalar.get(key), Value::Number(3.));
+        assert!(!scalar.set_string_scalar_in_place(second, Value::Number(4.), &mut hint, false));
+        assert_eq!(
+            scalar.overwrite_cached_number_prefix(&[first], &[4.], &[1]),
+            1
+        );
+        assert_eq!(scalar.existing_scalar_global_slot(first), Some(1));
+        assert!(scalar.set_cached_global_scalar(first, Value::Nil, &mut hint, true));
+        assert!(!scalar.set_existing_string_scalar(first, Value::Number(5.)));
+        assert!(!scalar.set_cached_global_scalar(first, Value::Number(5.), &mut hint, false));
+        assert!(scalar.set_cached_global_scalar(first, Value::Number(5.), &mut hint, true));
+        assert_eq!(scalar.get(key), Value::Number(5.));
+        assert_eq!(scalar.fields_version(), 6);
+        assert_eq!(scalar.string_keys_added(), 2);
+        assert_eq!(scalar.heap_bytes(), 0);
+        assert_eq!(table.pairs().collect::<Vec<_>>(), vec![(key, value)]);
+        let (_, entries) = table.small_strong_trace(1).unwrap();
+        assert_eq!(entries[0].trace_key(false), key);
+        let (next, array, entries) = table.trace_slice(0, 1);
+        assert_eq!(next, None);
+        assert!(array.is_empty());
+        assert_eq!(entries[0].value, value);
+        assert_eq!(table.copy_literal().unwrap().get(key), value);
+        assert!(!table.can_reserve_fresh_numeric_hash());
+        assert!(!table.share_dense_sequence(3));
+        table.clear_weak_hash_slots(0, 1);
+        assert_eq!(table.get(key), Value::Nil);
+        assert_eq!(table.next(key).unwrap(), None);
+        table.set(other, Value::Nil).unwrap();
+        assert!(table.next(other).is_err());
+        table.set(key, value).unwrap();
+        table.set(key, Value::Nil).unwrap();
+        table.set(other, Value::Boolean(true)).unwrap();
+        assert!(table.heap_bytes() > 0);
+        assert_eq!(
+            table.next(key).unwrap(),
+            Some((other, Value::Boolean(true)))
+        );
+        table.set(key, value).unwrap();
+        table.set(Value::Number(1.), Value::Boolean(false)).unwrap();
+        assert_eq!(
+            table.next(Value::Nil).unwrap(),
+            Some((Value::Number(1.), Value::Boolean(false)))
+        );
+        assert_eq!(table.get(key), value);
+        assert_eq!(table.get(other), Value::Boolean(true));
+        let mut list = Table::with_inline_record();
+        list.set(key, value).unwrap();
+        list.grow_list_array(3).unwrap();
+        list.set_grown_list(0, Value::Boolean(true));
+        assert_eq!(list.get(key), value);
+        assert_eq!(list.get_integer(1), Value::Boolean(true));
     }
 
     #[test]

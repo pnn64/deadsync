@@ -43,6 +43,16 @@ fn main_position(key: Key, hash: u32, count: usize) -> usize {
 impl Table {
     pub(crate) fn clear_weak_hash_slots(&mut self, cursor: usize, mut mask: u64) {
         let start = if cursor & 1 == 0 { 0 } else { cursor >> 1 };
+        if let ArrayStorage::Record(entry) = &mut self.array {
+            if mask != 0 {
+                debug_assert_eq!((start, mask), (0, 1));
+                let entry = entry.as_mut().expect("inline weak entry");
+                debug_assert_ne!(entry.value, Value::Nil);
+                entry.value = Value::Nil;
+                self.touch_fields();
+            }
+            return;
+        }
         while mask != 0 {
             let index = start + mask.trailing_zeros() as usize;
             let entry = &mut self.hash_part_mut().entries[index];

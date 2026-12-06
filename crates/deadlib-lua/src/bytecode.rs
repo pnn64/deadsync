@@ -1142,14 +1142,6 @@ impl Program {
         self.data.prototypes[self.data.entry as usize].registers
     }
 
-    pub(crate) fn try_new(
-        prototypes: Vec<Prototype>,
-        entry: u32,
-        name: &[u8],
-    ) -> Result<Self, Error> {
-        Self::try_new_reusing_name(prototypes, entry, ChunkName::Bytes(name), Box::default())
-    }
-
     pub(crate) fn try_new_reusing_name(
         prototypes: Vec<Prototype>,
         entry: u32,
@@ -1234,6 +1226,20 @@ impl Program {
     pub(crate) fn with_constant_pools(
         base: &ProgramOwner,
         preserve_shared: bool,
+        replacement: impl FnMut(usize, &Prototype) -> Result<Option<Box<[Constant]>>, Error>,
+    ) -> Result<Self, Error> {
+        Self::with_named_constant_pools(
+            base,
+            preserve_shared,
+            ChunkName::Bytes(base.name()),
+            replacement,
+        )
+    }
+
+    pub(crate) fn with_named_constant_pools(
+        base: &ProgramOwner,
+        preserve_shared: bool,
+        name: ChunkName<'_>,
         mut replacement: impl FnMut(usize, &Prototype) -> Result<Option<Box<[Constant]>>, Error>,
     ) -> Result<Self, Error> {
         let mut prototypes = crate::memory::fallible::with_capacity(base.prototypes.len())?;
@@ -1282,7 +1288,7 @@ impl Program {
                 bound_constant_range: 0..0,
             });
         }
-        let program = Self::try_new(prototypes, base.entry, base.name())?;
+        let program = Self::try_new_reusing_name(prototypes, base.entry, name, Box::default())?;
         program.verify()?;
         Ok(program)
     }
