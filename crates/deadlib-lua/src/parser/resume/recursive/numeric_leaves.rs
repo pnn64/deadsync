@@ -306,7 +306,7 @@ impl Parser {
                 }
                 _ => unreachable!("verified callback body"),
             };
-            self.ast.exprs.push((expr, span));
+            self.ast.push_expr((expr, span));
         }
         let body_line = self.ast.stmts[statement].1.wrapping_add(delta);
         let statement = self.rstatement_node(Stmt::Call(remap(call)), body_line)?;

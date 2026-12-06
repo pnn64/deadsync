@@ -372,7 +372,7 @@ impl Parser {
     }
     fn rstatement_node(&mut self, stmt: Stmt, line: u32) -> Result<StmtId, Error> {
         let id = self.ast.stmts.len();
-        self.ast.stmts.try_push((stmt, line))?;
+        self.ast.try_push_stmt((stmt, line))?;
         Ok(id)
     }
 
@@ -806,7 +806,7 @@ impl Parser {
         binding: NameBinding,
     ) -> Result<ExprId, Error> {
         let id = self.ast.exprs.len();
-        self.ast.exprs.try_push((
+        self.ast.try_push_expr((
             expr,
             SourceSpan {
                 start: line,

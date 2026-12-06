@@ -617,7 +617,7 @@ impl Parser {
             }
             _ => 0,
         };
-        self.ast.exprs.try_push((
+        self.ast.try_push_expr((
             expr,
             SourceSpan {
                 start: line,
@@ -652,7 +652,7 @@ impl Parser {
     }
     fn statement(&mut self, stmt: Stmt, line: u32) -> Result<(), Error> {
         self.stmt = self.ast.stmts.len();
-        self.ast.stmts.try_push((stmt, line))?;
+        self.ast.try_push_stmt((stmt, line))?;
         Ok(())
     }
     fn resolve_name(

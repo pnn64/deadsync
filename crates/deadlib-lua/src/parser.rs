@@ -123,6 +123,25 @@ pub(crate) enum Expr {
 }
 
 impl Expr {
+    #[inline]
+    fn owns_text(&self) -> bool {
+        match self {
+            Self::String(text) | Self::Name(text) => matches!(text, Lexeme::Owned(_)),
+            Self::Nil
+            | Self::Boolean(_)
+            | Self::Number(_)
+            | Self::Unary(..)
+            | Self::Binary(..)
+            | Self::Paren(..)
+            | Self::Index(..)
+            | Self::Table(..)
+            | Self::Call(..)
+            | Self::Method(..)
+            | Self::Function { .. }
+            | Self::Vararg => false,
+        }
+    }
+
     fn binary(op: Kind, left: ExprId, right: ExprId, line: u32) -> Self {
         Self::Binary(op, left, right, line, f64::NAN)
     }
@@ -151,6 +170,27 @@ pub(crate) enum Stmt {
         body: Block,
     },
     ForIn(Span, Span, Block, [u32; 2]),
+}
+
+impl Stmt {
+    #[inline]
+    fn owns_text(&self) -> bool {
+        match self {
+            Self::LocalFunction(text, _) => matches!(text, Lexeme::Owned(_)),
+            Self::Local(..)
+            | Self::Assign(..)
+            | Self::FunctionDefinition(..)
+            | Self::Call(..)
+            | Self::Return(..)
+            | Self::Break
+            | Self::Do(..)
+            | Self::While(..)
+            | Self::Repeat(..)
+            | Self::If(..)
+            | Self::For { .. }
+            | Self::ForIn(..) => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,6 +512,9 @@ const _: () = assert!(size_of::<FunctionMetadata>() == 16);
 pub(crate) struct Ast {
     pub exprs: crate::memory::AstBuffer<(Expr, SourceSpan)>,
     pub stmts: crate::memory::AstBuffer<(Stmt, u32)>,
+    // True if an inserted node may own text. Truncation or moving text
+    // into the retained name pool can leave these conservatively set.
+    owned_text: u8,
     /// Statement and expression identifier lists.
     pub ids: crate::memory::AstBuffer<usize>,
     pub names: crate::memory::AstBuffer<Lexeme>,
@@ -490,6 +533,30 @@ pub(crate) struct Ast {
 }
 
 impl Ast {
+    #[inline]
+    fn try_push_expr(&mut self, value: (Expr, SourceSpan)) -> Result<(), Error> {
+        if value.0.owns_text() {
+            self.owned_text |= 1;
+        }
+        self.exprs.try_push(value)
+    }
+
+    #[inline]
+    fn push_expr(&mut self, value: (Expr, SourceSpan)) {
+        if value.0.owns_text() {
+            self.owned_text |= 1;
+        }
+        self.exprs.push(value);
+    }
+
+    #[inline]
+    fn try_push_stmt(&mut self, value: (Stmt, u32)) -> Result<(), Error> {
+        if value.0.owns_text() {
+            self.owned_text |= 2;
+        }
+        self.stmts.try_push(value)
+    }
+
     pub(crate) fn node_count(&self) -> usize {
         self.exprs.len() + self.stmts.len() + 2 * self.number_records.len()
     }
@@ -502,8 +569,22 @@ impl Ast {
 
     /// Recycle a root batch while keeping names used by its function's constant pool.
     fn clear_statement(&mut self) {
-        self.exprs.clear();
-        self.stmts.clear();
+        // Source spans and scalar nodes have no owned payload. A typical
+        // closed statement batch can retire its arenas without scanning
+        // every discriminant. Owned text still follows ordinary Rust drop.
+        if self.owned_text & 1 != 0 {
+            self.exprs.clear();
+        } else {
+            debug_assert!(self.exprs.iter().all(|(expr, _)| !expr.owns_text()));
+            self.exprs.forget_all();
+        }
+        if self.owned_text & 2 != 0 {
+            self.stmts.clear();
+        } else {
+            debug_assert!(self.stmts.iter().all(|(stmt, _)| !stmt.owns_text()));
+            self.stmts.forget_all();
+        }
+        self.owned_text = 0;
         self.ids.clear();
         self.fields.clear();
         self.overflow_fields.clear();
