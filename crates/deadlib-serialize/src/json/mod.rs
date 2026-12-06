@@ -20,6 +20,6 @@ pub use decode::{
 pub use encode::{ArrayWriter, Encode, FieldName, ObjectWriter, Writer};
 pub use ser::{
     append, append_string, to_string, to_string_pretty, to_vec, to_vec_pretty, to_writer,
-    to_writer_pretty, try_to_vec, try_to_vec_pretty,
+    to_writer_pretty, try_append, try_to_vec, try_to_vec_pretty,
 };
 pub use value::{Map, Number, Value};

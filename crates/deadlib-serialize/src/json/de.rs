@@ -880,10 +880,19 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
             };
             if negative { -value } else { value }
         } else {
-            // SAFETY: the number scanner consumes only ASCII number syntax.
-            let text = unsafe { std::str::from_utf8_unchecked(&bytes[..i]) };
-            text.parse::<f64>()
-                .map_err(|_| self.error_after(Kind::InvalidNumber, i))?
+            let fast = if FAST_FRACTION && !overflow && magnitude > (1_u64 << 53) {
+                reciprocal_decimal(magnitude, exponent)
+            } else {
+                None
+            };
+            if let Some(value) = fast {
+                if negative { -value } else { value }
+            } else {
+                // SAFETY: the number scanner consumes only ASCII number syntax.
+                let text = unsafe { std::str::from_utf8_unchecked(&bytes[..i]) };
+                text.parse::<f64>()
+                    .map_err(|_| self.error_after(Kind::InvalidNumber, i))?
+            }
         };
         if !value.is_finite() {
             return Err(self.error_after(Kind::NumberOutOfRange, i));
@@ -940,6 +949,49 @@ fn digits_chunked(bytes: &[u8], i: &mut usize, magnitude: &mut u64, overflow: &m
     }
     // Identical scalar overflow and delimiter handling for the remainder.
     digits(bytes, i, magnitude, overflow);
+}
+
+// Normalized 64-bit truncated reciprocals of 10^k. The corresponding
+// fixed-point scale is 2^(63 + ceil(log2(10^k))).
+const RECIPROCAL10: [(u64, i32); 20] = {
+    let mut table = [(0, 0); 20];
+    let mut denominator = 1u64;
+    let mut k = 1;
+    while k < table.len() {
+        denominator *= 10;
+        let width = (64 - denominator.leading_zeros()) as i32;
+        let scale = 63 + width;
+        table[k] = (((1u128 << scale) / denominator as u128) as u64, scale);
+        k += 1;
+    }
+    table
+};
+
+// Convert long but bounded decimals without scanning the token twice. The
+// exact scaled value lies in [product, product + magnitude). If this error
+// interval approaches a binary64 rounding midpoint, use the full parser.
+#[inline]
+fn reciprocal_decimal(magnitude: u64, exponent: i32) -> Option<f64> {
+    if !(-19..=-1).contains(&exponent) {
+        return None;
+    }
+    let (reciprocal, scale) = RECIPROCAL10[(-exponent) as usize];
+    let product = u128::from(magnitude) * u128::from(reciprocal);
+    let high = (product >> 64) as u64;
+    // Callers have more than 53 significant bits; with a normalized
+    // reciprocal the product always has at least 117 bits.
+    let shift = 64 + (64 - high.leading_zeros()) - 53;
+    let significand = (product >> shift) as u64;
+    let half = 1u128 << (shift - 1);
+    let remainder = product & ((half << 1) - 1);
+    if remainder <= half && remainder + u128::from(magnitude) >= half {
+        return None;
+    }
+    let rounded = significand + u64::from(remainder > half);
+    let exponent = shift as i32 + 52 - scale;
+    // The full significand includes its leading one; adding it to the
+    // exponent-minus-one naturally handles a rounding carry.
+    Some(f64::from_bits((((exponent + 1022) as u64) << 52) + rounded))
 }
 
 const POW10: [f64; 23] = [

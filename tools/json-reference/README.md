@@ -15,6 +15,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features device-schemas --test device_schemas
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features updater-schemas --test release_cache_journal
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features score-schemas --test score_persistence
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test shell_persistence
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -60,6 +61,11 @@ and ITL profile schemas with their original Serde definitions, including
 legacy score conversion, malformed data, actual hashbrown map semantics,
 exact f64 bits, signed zero, nonfinite/null output and dense float-array
 formatting. The reference-only hashbrown Serde feature is isolated here.
+
+The shell-persistence suite compiles the actual native sync-analysis cache and
+coin bookkeeping schemas. It compares the old compact/pretty bytes, aliases
+and defaults (including legacy plot merging), malformed inputs, non-Unicode
+native path errors, fallible buffer reuse, and exact long-decimal f64 bits.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

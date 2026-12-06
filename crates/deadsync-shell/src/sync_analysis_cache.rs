@@ -1,5 +1,5 @@
+use deadlib_serialize::json;
 use null_or_die::{BiasCfg, BiasKernel, KernelTarget};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod wire;
+pub(crate) use wire::{AnalysisOptions, CachedPlot};
+use wire::{CacheEntry, CacheFile, CachedPlotEntry, CachedResult, SourceStamp};
 
 const CACHE_VERSION: u32 = 1;
 /// Bump whenever a null-or-die update can change bias estimates without an
@@ -18,27 +22,6 @@ const MAX_CACHE_ENTRIES: usize = 100_000;
 const MAX_CACHED_PLOTS: usize = 8;
 const MAX_PLOT_BYTES: usize = 48 * 1024 * 1024;
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-struct SourceStamp {
-    path: PathBuf,
-    len: u64,
-    modified_ns: u64,
-    sha256: [u8; 32],
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub(crate) struct AnalysisOptions {
-    revision: u32,
-    fingerprint_ms: u64,
-    window_ms: u64,
-    step_ms: u64,
-    magic_offset_ms: u64,
-    kernel_target: u8,
-    kernel_type: u8,
-    full_spectrogram: bool,
-    confidence_percent: u8,
-}
 
 impl AnalysisOptions {
     pub(crate) const fn new(cfg: &BiasCfg, confidence_percent: u8) -> Self {
@@ -60,34 +43,6 @@ impl AnalysisOptions {
             confidence_percent,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-struct CachedResult {
-    bias_ms: f64,
-    confidence: f64,
-    applied: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-pub(crate) struct CachedPlot {
-    #[serde(default)]
-    pub(crate) freq_rows: usize,
-    #[serde(default)]
-    pub(crate) digest_rows: usize,
-    #[serde(default)]
-    pub(crate) cols: usize,
-    #[serde(default)]
-    pub(crate) post_rows: usize,
-    #[serde(default)]
-    pub(crate) freq_domain: Vec<f64>,
-    #[serde(default)]
-    pub(crate) beat_digest: Vec<f64>,
-    #[serde(default)]
-    pub(crate) post_kernel: Vec<f64>,
-    pub(crate) times_ms: Vec<f64>,
-    pub(crate) convolution: Vec<f64>,
-    pub(crate) edge_discard: usize,
 }
 
 impl CachedPlot {
@@ -115,42 +70,12 @@ impl CachedPlot {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-struct CachedPlotEntry {
-    simfile_path: PathBuf,
-    chart_ix: usize,
-    options: AnalysisOptions,
-    #[serde(default)]
-    last_used_ns: u64,
-    #[serde(alias = "curve")]
-    plot: CachedPlot,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct CachedAnalysis {
     pub(crate) bias_ms: f64,
     pub(crate) confidence: f64,
     pub(crate) applied: bool,
     pub(crate) plot: Option<CachedPlot>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-struct CacheEntry {
-    simfile: SourceStamp,
-    music: SourceStamp,
-    chart_ix: usize,
-    options: AnalysisOptions,
-    result: CachedResult,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct CacheFile {
-    version: u32,
-    entries: Vec<CacheEntry>,
-    #[serde(default)]
-    plots: Vec<CachedPlotEntry>,
-    #[serde(default, alias = "plot", alias = "curve", skip_serializing)]
-    legacy_plot: Option<CachedPlotEntry>,
 }
 
 #[derive(Default)]
@@ -631,7 +556,7 @@ fn load_entries(
         return None;
     }
     let bytes = fs::read(path).ok()?;
-    let mut file: CacheFile = serde_json::from_slice(&bytes).ok()?;
+    let mut file: CacheFile = json::decode_slice(&bytes).ok()?;
     if file.version != CACHE_VERSION || file.entries.len() > MAX_CACHE_ENTRIES {
         return None;
     }
@@ -657,7 +582,7 @@ fn write_cache_file(path: &Path, mut payload: CacheFile) -> Result<(), String> {
         .parent()
         .ok_or_else(|| "cache path has no parent directory".to_owned())?;
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let mut bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    let mut bytes = payload.encode_json().map_err(str::to_owned)?;
     while bytes.len() as u64 > MAX_CACHE_BYTES && !payload.plots.is_empty() {
         payload.plots.pop();
         log::warn!(
@@ -665,7 +590,7 @@ fn write_cache_file(path: &Path, mut payload: CacheFile) -> Result<(), String> {
             MAX_CACHE_BYTES / (1024 * 1024)
         );
         bytes.clear();
-        serde_json::to_writer(&mut bytes, &payload).map_err(|error| error.to_string())?;
+        payload.append_json(&mut bytes).map_err(str::to_owned)?;
     }
     if bytes.len() as u64 > MAX_CACHE_BYTES {
         return Err(format!(

@@ -333,3 +333,50 @@ fn dense_float_array_preserves_json_spelling() {
         "[0.0,-0.0,1.5,10.0,100.0,1000.5,65536.0,1000000000.0,null]"
     );
 }
+
+#[test]
+fn typed_aliases_share_one_duplicate_slot() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Aliased {
+        value: u32,
+        legacy: Option<u32>,
+    }
+    deadlib_serialize::json_decode_struct!(deny_unknown impl<'a> Aliased, "Aliased", {
+        value: required => "value" | "old_value",
+        legacy: default => "legacy" | "old" | "older",
+    });
+    assert_eq!(
+        json::decode_str::<Aliased>(r#"{"old_value":7,"older":8}"#).unwrap(),
+        Aliased {
+            value: 7,
+            legacy: Some(8)
+        }
+    );
+    assert!(json::decode_str::<Aliased>(r#"{"value":7,"old_value":8}"#).is_err());
+    assert!(json::decode_str::<Aliased>(r#"{"value":7,"older":null,"old":null}"#).is_err());
+    assert!(json::decode_str::<Aliased>(r#"{"value":7,"other":8}"#).is_err());
+    assert_eq!(
+        json::decode_str::<Aliased>("[7]").unwrap(),
+        Aliased {
+            value: 7,
+            legacy: None
+        }
+    );
+}
+
+#[test]
+fn fallible_append_preserves_reusable_output_on_error() {
+    let mut output = String::from("prefix");
+    let result = json::try_append(&mut output, |writer| {
+        writer.string("partial");
+        Err("failed")
+    });
+    assert_eq!(result, Err("failed"));
+    assert_eq!(output, "prefix");
+    json::try_append(&mut output, |writer| {
+        writer.string("success");
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    assert_eq!(output, "prefix\"success\"");
+}

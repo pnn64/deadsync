@@ -54,6 +54,20 @@ pub fn append<T: Encode + ?Sized>(out: &mut String, value: &T) {
     value.encode(&mut Writer::<false>::new(out));
 }
 
+/// Append a fallible native value to reusable output storage. Leave the
+/// original contents unchanged if conversion fails.
+pub fn try_append<E>(
+    out: &mut String,
+    encode: impl FnOnce(&mut Writer<'_, false>) -> Result<(), E>,
+) -> Result<(), E> {
+    let start = out.len();
+    let result = encode(&mut Writer::new(out));
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
+}
+
 /// Append a JSON string, including the surrounding quotes and escapes.
 #[inline]
 pub fn append_string(out: &mut String, text: &str) {

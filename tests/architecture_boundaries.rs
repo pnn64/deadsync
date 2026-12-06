@@ -5220,6 +5220,25 @@ fn local_score_persistence_uses_native_serialization() {
 }
 
 #[test]
+fn shell_local_persistence_uses_native_serialization() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let owner = root.join("crates/deadsync-shell");
+    assert!(read_source(owner.join("Cargo.toml")).unwrap().contains("deadlib-serialize"));
+    for file in [
+        "src/coin.rs",
+        "src/coin/bookkeeping.rs",
+        "src/sync_analysis_cache.rs",
+        "src/sync_analysis_cache/wire.rs",
+    ] {
+        let source = read_source(owner.join(file)).unwrap();
+        assert!(!source.contains("serde::") && !source.contains("serde_json::"));
+    }
+    let cache = read_source(owner.join("src/sync_analysis_cache.rs")).unwrap();
+    assert!(cache.contains("json::decode_slice") && cache.contains("payload.append_json"));
+    assert!(root.join("tools/json-reference/tests/shell_persistence.rs").is_file());
+}
+
+#[test]
 fn internal_inline_collections_are_owned_by_deadlib_collection() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");
