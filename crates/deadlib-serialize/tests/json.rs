@@ -439,3 +439,39 @@ fn checked_projection_validates_and_preserves_strings() {
         }
     }
 }
+
+#[test]
+fn speculative_decode_rewinds_input_and_container_depth() {
+    #[derive(Debug)]
+    struct Rows(Vec<u32>);
+    impl<'a> json::Decode<'a> for Rows {
+        fn decode<const UTF8: bool>(
+            reader: &mut json::Reader<'a, UTF8>,
+        ) -> json::DecodeResult<Self> {
+            reader.sequence("a sequence", |array| {
+                let mut result = Vec::new();
+                while let Some(row) = array.next_element_with(|reader| {
+                    if let Some(values) = reader.attempt(|reader| reader.read::<Vec<Vec<u32>>>()) {
+                        Ok(values.into_iter().flatten().collect::<Vec<_>>())
+                    } else {
+                        reader.skip()?;
+                        Ok(Vec::new())
+                    }
+                })? {
+                    result.extend(row);
+                }
+                Ok(Self(result))
+            })
+        }
+    }
+    // The failed view entered two containers before rejecting the string. If
+    // it failed to restore either cursor or depth, later values would fail.
+    let input = format!(
+        "[{},[[7,8]]]",
+        std::iter::repeat_n(r#"[[1, "bad"]]"#, 160)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert_eq!(json::decode_str::<Rows>(&input).unwrap().0, vec![7, 8]);
+    assert!(json::decode_str::<Rows>(r#"[[["bad",]]],[[1]]]"#).is_err());
+}

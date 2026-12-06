@@ -18,6 +18,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test shell_persistence
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test perf_case
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test pack_browser
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test rip_chart_authors
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -80,6 +81,12 @@ search and datatables detail readers with the preceding Serde schemas and
 Value-based extraction. It checks the captured response shapes, every prefix,
 byte mutations, duplicate data keys, type coercion, ignored value validity,
 long and escaped strings, and exact parse results and diagnostics.
+
+The Rip Packs chart/author suite compares the actual native readers with the
+preceding three-pass chart and author definitions. It checks exact diagnostics,
+captured prefixes and single-byte mutations, independent optional length/notes
+failure rules, duplicated keys, ignored values, positional schemas, generated
+measure/row shapes, Unicode trimming and case-insensitive author deduplication.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

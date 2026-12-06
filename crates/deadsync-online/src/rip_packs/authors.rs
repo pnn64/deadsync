@@ -22,10 +22,11 @@
 
 use super::lists;
 use super::{AuthorsPhase, RipAuthor};
-use serde::Deserialize;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
+
+mod wire;
+pub(super) use wire::parse;
 
 /// How old the copy on disk may get before the site is asked again. The site
 /// rebuilds the list weekly; asking daily picks a rebuild up within a day,
@@ -35,20 +36,6 @@ const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// site down, the machine offline, a file that would not read -- the player
 /// can do the same thing about it: try again later.
 const UNREACHABLE: &str = "could not reach itgcontent.net";
-
-/// `authors.json`. Only what the picker shows is read; the rest (`packs`,
-/// `score`, `last`, and the header's counts) is the site's working.
-#[derive(Deserialize)]
-struct AuthorsFile {
-    authors: Vec<Entry>,
-}
-
-#[derive(Deserialize)]
-struct Entry {
-    name: String,
-    #[serde(default)]
-    popular: u32,
-}
 
 /// Runs on the thread `runtime_ensure_authors` started, and ends by reporting
 /// through [`super::authors_publish`] with Ready or Error -- unless the build
@@ -87,30 +74,6 @@ fn outcome(
             (AuthorsPhase::Error, None, Some(UNREACHABLE.to_owned()))
         }
     }
-}
-
-/// The list as the file ranks it. Names are trimmed, and a blank one or one
-/// already listed (case aside, as a rip matches credits) is passed over. A
-/// file that names nobody is no list: [`lists`] turns it away rather than let
-/// it replace one that did.
-pub(super) fn parse(bytes: &[u8]) -> Result<Vec<RipAuthor>, String> {
-    let file: AuthorsFile = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    let mut seen = HashSet::with_capacity(file.authors.len());
-    let authors: Vec<RipAuthor> = file
-        .authors
-        .into_iter()
-        .filter_map(|entry| {
-            let name = entry.name.trim();
-            (!name.is_empty() && seen.insert(name.to_lowercase())).then(|| RipAuthor {
-                name: name.to_owned(),
-                popular: entry.popular,
-            })
-        })
-        .collect();
-    if authors.is_empty() {
-        return Err("it names nobody".to_owned());
-    }
-    Ok(authors)
 }
 
 #[cfg(test)]

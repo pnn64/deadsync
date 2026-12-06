@@ -129,6 +129,24 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
         T::decode(self)
     }
 
+    /// Speculatively decode one value, rewinding the reader's input position
+    /// and container depth if its schema fails. Callers must then consume
+    /// the value or return an error. External callback side effects are not
+    /// rolled back.
+    #[inline]
+    pub fn attempt<T>(&mut self, decode: impl FnOnce(&mut Self) -> DecodeResult<T>) -> Option<T> {
+        let rest = self.parser.rest;
+        let depth = self.depth;
+        match decode(self) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                self.parser.rest = rest;
+                self.depth = depth;
+                None
+            }
+        }
+    }
+
     /// Consume a syntactically valid value without materializing it.
     /// Ignored string contents and numbers do not need to be representable
     /// as the native string/number types.
