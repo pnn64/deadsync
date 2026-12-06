@@ -207,6 +207,12 @@ impl<T> AstBuffer<T> {
     pub(crate) fn clear(&mut self) {
         self.truncate(0);
     }
+
+    /// Retire initialized values whose owners have no resources to release.
+    /// Like forgetting a value, this may leak resources if misused.
+    pub(crate) fn forget_all(&mut self) {
+        self.len = 0;
+    }
     pub(crate) fn truncate(&mut self, len: usize) {
         if len >= self.len {
             return;
