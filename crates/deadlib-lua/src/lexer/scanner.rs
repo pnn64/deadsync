@@ -652,6 +652,115 @@ impl Scanner {
         Ok(false)
     }
 
+    /// Decode short escaped literals directly from complete input. A token
+    /// which needs diagnostics, more storage, or a compilation budget uses
+    /// the unchanged resumable decoder from the original opening quote.
+    #[inline(never)]
+    fn closed_short_quote(
+        &mut self,
+        input: &[u8],
+        start: usize,
+        prefix: usize,
+        quote: u8,
+        out: &mut Token,
+    ) -> Result<bool, Error> {
+        use crate::memory::text::Text;
+        if crate::memory::compilation::active() || self.closed.recording() {
+            return Ok(false);
+        }
+        let mut decoded = [0; Text::INLINE_CAPACITY];
+        let Some(head) = decoded.get_mut(..prefix) else {
+            return Ok(false);
+        };
+        let first = start + 1;
+        head.copy_from_slice(&input[first..first + prefix]);
+        let mut len = prefix;
+        let mut pos = first + prefix;
+        let mut line = self.line;
+        while let Some(&byte) = input.get(pos) {
+            if byte == quote {
+                let text = Lexeme::Owned(Text::new(&decoded[..len])?);
+                *out = Token {
+                    kind: Kind::String,
+                    line: self.line,
+                    end_line: line,
+                    text,
+                    ..empty(self.line)
+                };
+                self.pos = pos + 1;
+                self.line = line;
+                return Ok(true);
+            }
+            let Some(slot) = decoded.get_mut(len) else {
+                return Ok(false);
+            };
+            pos += 1;
+            if byte == b'\n' || byte == b'\r' {
+                return Ok(false);
+            }
+            let value = if byte != b'\\' {
+                byte
+            } else {
+                let Some(&escape) = input.get(pos) else {
+                    return Ok(false);
+                };
+                if matches!(escape, b'\r' | b'\n') {
+                    pos += 1;
+                    if matches!(
+                        (escape, input.get(pos)),
+                        (b'\r', Some(b'\n')) | (b'\n', Some(b'\r'))
+                    ) {
+                        pos += 1;
+                    }
+                    let Some(next) = line.checked_add(1) else {
+                        return Ok(false);
+                    };
+                    line = next;
+                    b'\n'
+                } else if escape.is_ascii_digit() {
+                    let mut value = 0u16;
+                    for _ in 0..3 {
+                        let Some(&digit) = input.get(pos) else {
+                            break;
+                        };
+                        if !digit.is_ascii_digit() {
+                            // A locale-specific non-ASCII decimal digit belongs
+                            // to the resumable diagnostic path.
+                            if digit >= 128 && crate::locale::is_digit(digit) {
+                                return Ok(false);
+                            }
+                            break;
+                        }
+                        value = value * 10 + u16::from(digit - b'0');
+                        pos += 1;
+                    }
+                    let Ok(value) = u8::try_from(value) else {
+                        return Ok(false);
+                    };
+                    value
+                } else {
+                    if escape >= 128 && crate::locale::is_digit(escape) {
+                        return Ok(false);
+                    }
+                    pos += 1;
+                    match escape {
+                        b'a' => 7,
+                        b'b' => 8,
+                        b'f' => 12,
+                        b'n' => 10,
+                        b'r' => 13,
+                        b't' => 9,
+                        b'v' => 11,
+                        c => c,
+                    }
+                }
+            };
+            *slot = value;
+            len += 1;
+        }
+        Ok(false)
+    }
+
     /// Scan one common token before the next possible reader boundary.
     /// Reader boundaries and uncommon tokens fall through to the resumable
     /// scanner. The parser that restarts on errors only needs scanner spans
@@ -750,6 +859,9 @@ impl Scanner {
                     let rest = &input[start + 1..];
                     let len = quoted_boundary(rest, c);
                     if rest.get(len) != Some(&c) {
+                        if CLOSED && !DIAGNOSTICS && rest.get(len) == Some(&b'\\') {
+                            return self.closed_short_quote(input, start, len, c, out);
+                        }
                         return Ok(false);
                     }
                     text = Lexeme::source(input, start + 1, start + 1 + len)?;
@@ -1469,7 +1581,7 @@ mod tests {
 
     #[test]
     fn unescaped_literals_borrow_source_and_escaped_literals_preserve_bytes() {
-        for (source, decoded, heap_bytes) in [
+        for (source, decoded, resumable_heap_bytes) in [
             (b"''".as_slice(), b"".as_slice(), 0),
             (b"\"abcdefg\"", b"abcdefg", 0),
             (b"'abcdefgh'", b"abcdefgh", 0),
@@ -1481,10 +1593,11 @@ mod tests {
             scanner.next_closed(source, &mut token).unwrap();
             assert_eq!(token.kind, Kind::String, "{source:?}");
             assert_eq!(token.text.bytes(source), decoded, "{source:?}");
-            assert_eq!(token.text.heap_bytes(), heap_bytes, "{source:?}");
+            assert_eq!(token.text.heap_bytes(), 0, "{source:?}");
 
             let slow = Scanner::default().slow(source, true).unwrap().unwrap();
             assert_eq!(slow.kind, token.kind, "{source:?}");
+            assert_eq!(slow.text.heap_bytes(), resumable_heap_bytes, "{source:?}");
             assert_eq!(
                 slow.text.bytes(source),
                 token.text.bytes(source),
@@ -1664,6 +1777,51 @@ fn closed_long_strings_preserve_tokens_and_borrow_unchanged_bytes() {
                 }
             }
             Err(error) => assert_eq!(result, Err(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closed_short_escape_decoder_matches_resumable_scanner() {
+    let escapes: &[&[u8]] = &[
+        b"\\a", b"\\b", b"\\f", b"\\n", b"\\r", b"\\t", b"\\v", b"\\\\", b"\\'", b"\\\"", b"\\0",
+        b"\\000", b"\\255", b"\\256", b"\\999", b"\\1234", b"\\q", b"\\\n", b"\\\r", b"\\\n\r",
+        b"\\\r\n", b"\\",
+    ];
+    for quote in [b'\'', b'"'] {
+        for head in 0..10 {
+            for tail in 0..10 {
+                for escape in escapes {
+                    let mut input = vec![quote];
+                    input.extend(std::iter::repeat_n(b'x', head));
+                    input.extend_from_slice(escape);
+                    input.extend(std::iter::repeat_n(b'y', tail));
+                    input.push(quote);
+                    let mut reference = Scanner::default();
+                    let expected = reference.next(&input, true);
+                    let mut closed = Scanner::default();
+                    let mut actual = Token::default();
+                    let result = closed.next_closed(&input, &mut actual);
+                    match expected {
+                        Ok(Some(token)) => {
+                            result.unwrap();
+                            assert_eq!(actual.kind, token.kind, "{input:?}");
+                            assert_eq!(actual.line, token.line);
+                            assert_eq!(actual.end_line, token.end_line);
+                            assert_eq!(
+                                actual.text.bytes(&input),
+                                token.text.bytes(&input),
+                                "{input:?}"
+                            );
+                            assert_eq!(closed.pos, reference.pos);
+                            assert_eq!(closed.line, reference.line);
+                        }
+                        Err(error) => assert_eq!(result, Err(error), "{input:?}"),
+                        _ => panic!("complete input yielded no token"),
+                    }
+                }
+            }
         }
     }
 }
