@@ -18,6 +18,9 @@
 
 use crate::network;
 
+mod wire;
+pub(super) use wire::{ChartFacts, parse_chart};
+
 const SONG_URL_BASE: &str = "https://stepmaniaonline.net/song/";
 const CHART_URL_BASE: &str = "https://stepmaniaonline.net/api/chart/";
 /// A song page is about thirty kilobytes of markup. A song with a dozen
@@ -194,28 +197,6 @@ fn squeeze(fragment: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// What SMO says about one chart. The site's own parse of the simfile, so
-/// for a `.sm` the author is the chart's description field, as StepMania
-/// reads it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct ChartFacts {
-    /// May be empty: plenty of charts credit nobody.
-    pub author: String,
-    pub meter: u32,
-    pub difficulty: String,
-    pub charttype: String,
-    /// The site's hash of the chart's notes, the same in every pack that
-    /// carries it.
-    pub chart_key: String,
-    /// How long the song plays, as the site measured it.
-    pub length_ms: Option<u32>,
-    /// How many measures the chart's notes run to.
-    pub measures: Option<u32>,
-    /// Written for a keyboard: hands, or jumpstream at a keyboard's pace
-    /// ([`Shape::keyboard`]). False when the notes cannot be read.
-    pub keyboard: bool,
-}
-
 pub(super) fn fetch_chart(agent: &network::HttpAgent, chart_id: u64) -> Result<ChartFacts, String> {
     let body = fetch_text(
         agent,
@@ -223,165 +204,6 @@ pub(super) fn fetch_chart(agent: &network::HttpAgent, chart_id: u64) -> Result<C
         MAX_CHART_BYTES,
     )?;
     parse_chart(&body)
-}
-
-/// The fields a rip reads. The rest -- the notes above all, `chartdata` --
-/// is skipped over unread.
-#[derive(serde::Deserialize)]
-struct ChartBody {
-    #[serde(default)]
-    author: Option<String>,
-    #[serde(default)]
-    meter: Option<serde_json::Value>,
-    #[serde(default)]
-    difficulty: Option<String>,
-    #[serde(default)]
-    charttype: Option<String>,
-    #[serde(default)]
-    chart_key: Option<String>,
-}
-
-pub(super) fn parse_chart(body: &str) -> Result<ChartFacts, String> {
-    let chart: ChartBody =
-        serde_json::from_str(body).map_err(|error| format!("chart response: {error}"))?;
-    let meter = match chart.meter {
-        Some(serde_json::Value::Number(number)) => number
-            .as_u64()
-            .and_then(|meter| u32::try_from(meter).ok())
-            .unwrap_or(0),
-        Some(serde_json::Value::String(text)) => text.trim().parse().unwrap_or(0),
-        _ => 0,
-    };
-    let (length_ms, measures) = lengths(body);
-    let keyboard = keyboard(body);
-    Ok(ChartFacts {
-        author: chart.author.unwrap_or_default().trim().to_owned(),
-        meter,
-        difficulty: chart.difficulty.unwrap_or_default(),
-        charttype: chart.charttype.unwrap_or_default(),
-        chart_key: chart.chart_key.unwrap_or_default(),
-        length_ms,
-        measures,
-        keyboard,
-    })
-}
-
-/// The song's length and the chart's, for the tempo a card colours its BPM
-/// by. Read apart from what the rip decides on: a reply that has these in
-/// some other shape loses only the colour's average, never the song.
-#[derive(serde::Deserialize)]
-struct Lengths {
-    #[serde(default)]
-    song: Option<SongLength>,
-    /// The notes, one entry a measure, each read only to be counted.
-    #[serde(default)]
-    chartdata: Option<Vec<serde::de::IgnoredAny>>,
-}
-
-#[derive(serde::Deserialize)]
-struct SongLength {
-    /// Seconds.
-    #[serde(default)]
-    length: Option<f64>,
-}
-
-fn lengths(body: &str) -> (Option<u32>, Option<u32>) {
-    let Ok(lengths) = serde_json::from_str::<Lengths>(body) else {
-        return (None, None);
-    };
-    let length_ms = lengths
-        .song
-        .and_then(|song| song.length)
-        .filter(|seconds| seconds.is_finite() && *seconds > 0.0 && *seconds < 86_400.0)
-        .map(|seconds| (seconds * 1000.0).round() as u32);
-    let measures = lengths
-        .chartdata
-        .map(|measures| u32::try_from(measures.len()).unwrap_or(u32::MAX))
-        .filter(|measures| *measures > 0);
-    (length_ms, measures)
-}
-
-/// What a chart's rows hold: how many have a note in them, how many of those
-/// are jumps (two at once) and hands (three or more), and the notes in all.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Shape {
-    rows: u32,
-    jumps: u32,
-    hands: u32,
-    notes: u32,
-}
-
-/// Hands in one row in twenty or more: of 70 pad charts from stamina, tech
-/// and tournament packs none had more than 3%, where chordjack, Etterna and
-/// osu!mania charts run 7 to 75%. Or jumps in nearly half the rows at seven
-/// notes a second or more, a keyboard jumpstream, where pad charts had at
-/// most 26%. The relay judges a chart the same way.
-const HANDS_SHARE: f64 = 0.05;
-const JUMPS_SHARE: f64 = 0.45;
-const JUMPS_NPS: f64 = 7.0;
-
-impl Shape {
-    /// A tap, a hold's head or a roll's head is a note.
-    fn of(rows: &[Vec<String>]) -> Self {
-        let mut shape = Self::default();
-        for row in rows {
-            let notes = row
-                .iter()
-                .filter(|cell| matches!(cell.as_str(), "1" | "2" | "4"))
-                .count();
-            let notes = u32::try_from(notes).unwrap_or(u32::MAX);
-            if notes == 0 {
-                continue;
-            }
-            shape.rows = shape.rows.saturating_add(1);
-            shape.notes = shape.notes.saturating_add(notes);
-            match notes {
-                2 => shape.jumps = shape.jumps.saturating_add(1),
-                3.. => shape.hands = shape.hands.saturating_add(1),
-                _ => {}
-            }
-        }
-        shape
-    }
-
-    /// Whether the chart is written for a keyboard, at `nps` notes a second
-    /// as the site averages them.
-    fn keyboard(self, nps: Option<f64>) -> bool {
-        if self.rows == 0 {
-            return false;
-        }
-        let share = |n: u32| f64::from(n) / f64::from(self.rows);
-        share(self.hands) >= HANDS_SHARE
-            || (share(self.jumps) >= JUMPS_SHARE && nps.is_some_and(|nps| nps >= JUMPS_NPS))
-    }
-}
-
-/// The notes, read apart from the rest as [`Lengths`] is: a reply that has
-/// them in some other shape costs only this check, never the song.
-#[derive(serde::Deserialize)]
-struct Notes {
-    chartdata: Vec<Measure>,
-    #[serde(default)]
-    npsavg: Option<serde_json::Value>,
-}
-
-/// A measure as the site sends it: its index, then its rows, a cell a column.
-#[derive(serde::Deserialize)]
-struct Measure(serde::de::IgnoredAny, Vec<Vec<String>>);
-
-fn keyboard(body: &str) -> bool {
-    let Ok(notes) = serde_json::from_str::<Notes>(body) else {
-        return false;
-    };
-    let mut shape = Shape::default();
-    for Measure(_, rows) in &notes.chartdata {
-        let measure = Shape::of(rows);
-        shape.rows = shape.rows.saturating_add(measure.rows);
-        shape.jumps = shape.jumps.saturating_add(measure.jumps);
-        shape.hands = shape.hands.saturating_add(measure.hands);
-        shape.notes = shape.notes.saturating_add(measure.notes);
-    }
-    shape.keyboard(notes.npsavg.as_ref().and_then(serde_json::Value::as_f64))
 }
 
 fn fetch_text(agent: &network::HttpAgent, url: String, max_bytes: usize) -> Result<String, String> {
