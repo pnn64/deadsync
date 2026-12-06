@@ -53,7 +53,7 @@ fn tail_step(
                 })
                 .then_some(step);
         }
-        if i.op == Op::Close && cx.closed {
+        if i.op == Op::Close && cx.open_upvalue_limit == 0 {
             continue;
         }
         if dst < args.len() {

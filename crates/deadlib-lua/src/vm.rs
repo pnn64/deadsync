@@ -831,6 +831,10 @@ pub struct Vm {
     allocation_debt: crate::arena::AllocationDebt,
     upvalues: Arena<Cell>,
     open_upvalues: Buffer<u32>,
+    // Upper bound on the highest open register plus one. Rotate it with
+    // the open-cell list. Closing cells on a parked, unmarked stack can
+    // leave the bound conservative until its next ordinary close.
+    open_upvalue_limit: usize,
     frames: Buffer<Frame>,
     call_slots: u16,
     strings: Strings,
@@ -975,6 +979,7 @@ impl Vm {
             allocation_debt: crate::arena::AllocationDebt::new(memory.clone())?,
             upvalues: Arena::new_in(memory.clone()),
             open_upvalues: Buffer::new_in(memory.clone()),
+            open_upvalue_limit: 0,
             frames: Buffer::new_in(memory.clone()),
             call_slots: 8,
             strings: Strings::new_in(memory.clone()),
@@ -1902,24 +1907,31 @@ impl Vm {
                 .map_err(|_| self.memory_failure())?,
         ) as u32;
         self.open_upvalues.push(id);
+        self.open_upvalue_limit = self.open_upvalue_limit.max(register + 1);
         self.gc_new_cell(id as usize);
         Ok(id)
     }
 
     fn close_upvalues(&mut self, base: usize) {
+        if base >= self.open_upvalue_limit {
+            return;
+        }
+        let mut limit = 0;
         let mut i = 0;
         while i < self.open_upvalues.len() {
             let id = self.open_upvalues[i] as usize;
-            if let Cell::Open(_, r) = self.upvalues[id]
-                && r >= base
-            {
-                self.upvalues[id] = Cell::Closed(self.registers[r]);
-                self.gc_close_cell(id, self.registers[r]);
-                self.open_upvalues.swap_remove(i);
-                continue;
+            if let Cell::Open(_, r) = self.upvalues[id] {
+                if r >= base {
+                    self.upvalues[id] = Cell::Closed(self.registers[r]);
+                    self.gc_close_cell(id, self.registers[r]);
+                    self.open_upvalues.swap_remove(i);
+                    continue;
+                }
+                limit = limit.max(r + 1);
             }
             i += 1;
         }
+        self.open_upvalue_limit = limit;
     }
 
     fn push_frame(
@@ -2543,7 +2555,7 @@ impl Vm {
                         base,
                         gc_pending: self.gc.pending,
                         can_change_field_liveness,
-                        closed: self.open_upvalues.is_empty(),
+                        open_upvalue_limit: self.open_upvalue_limit,
                         index_name: self.meta_names[Meta::Index as usize],
                         // A hook would observe the handler call a resolver skips.
                         resolvers: (self.hooks.mask == 0).then_some(simple::Resolvers {
@@ -3531,7 +3543,7 @@ impl Vm {
             base: frame.base,
             gc_pending: false,
             can_change_field_liveness,
-            closed: true,
+            open_upvalue_limit: 0,
             index_name: self.meta_names[Meta::Index as usize],
             resolvers: None,
             string_metatable: self.type_metatables[meta::STRING_METATABLE_SLOT],

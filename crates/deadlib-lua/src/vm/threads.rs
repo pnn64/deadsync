@@ -151,6 +151,7 @@ pub(super) struct Thread {
     pub(super) frames: Buffer<Frame>,
     pub(super) call_slots: u16,
     pub(super) open_upvalues: Buffer<u32>,
+    pub(super) open_upvalue_limit: usize,
     pub(super) globals: TableId,
     pub(super) top: usize,
     pub(super) active_native: Option<usize>,
@@ -246,6 +247,7 @@ impl Thread {
             frames: Buffer::new_in(memory.clone()),
             call_slots: 8,
             open_upvalues: Buffer::new_in(memory.clone()),
+            open_upvalue_limit: 0,
             globals,
             top: 0,
             active_native: None,
@@ -522,6 +524,11 @@ impl Vm {
             &mut self.open_upvalues,
             &mut outgoing.open_upvalues,
             &mut incoming.open_upvalues,
+        );
+        exchange(
+            &mut self.open_upvalue_limit,
+            &mut outgoing.open_upvalue_limit,
+            &mut incoming.open_upvalue_limit,
         );
         exchange(
             &mut self.globals,

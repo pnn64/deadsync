@@ -192,7 +192,7 @@ impl Step {
                 target: i.c as usize,
                 on: i.op == Op::JumpTrue,
             },
-            Op::Close if cx.closed => Self::Nop,
+            Op::Close if cx.open_upvalue_limit == 0 => Self::Nop,
             Op::Call if i.b == 1 && i.c <= 1 => Self::Assert {
                 slot: dst,
                 wanted: i.c as usize,

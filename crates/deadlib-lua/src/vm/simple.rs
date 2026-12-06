@@ -45,8 +45,8 @@ pub(super) struct Context<'a, Threads = &'a Arena<threads::Thread>> {
     pub gc_pending: bool,
     /// A string slot can change liveness without a write barrier.
     pub can_change_field_liveness: bool,
-    /// No upvalue is open, so closing a scope has nothing to do.
-    pub closed: bool,
+    /// A close starting at this register or above cannot close a cell.
+    pub open_upvalue_limit: usize,
     /// The interned `__index` name, for inherited field reads.
     pub index_name: StringId,
     /// Host `__index` resolvers, when no hook could observe a skipped call.
@@ -398,7 +398,7 @@ pub(super) fn step(
                 Value::Boolean(!source.is_truthy())
             };
         }
-        Op::Close if cx.closed => {}
+        Op::Close if a >= cx.open_upvalue_limit => {}
         Op::Jump => {
             if i.b == NUMERIC_WHILE && cx.ignored_numeric_while != Some(pc) {
                 return None;
