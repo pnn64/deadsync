@@ -5127,6 +5127,21 @@ fn json_codec_and_reference_tests_have_separate_dependency_graphs() {
 }
 
 #[test]
+fn lobby_inbound_uses_native_ordered_value_decoding() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let online = root.join("crates/deadsync-online");
+    let manifest = read_source(online.join("Cargo.toml")).unwrap();
+    assert!(!manifest.lines().any(|line| line.split_once('=')
+        .is_some_and(|(key, _)| key.trim() == "serde")));
+    let wire = read_source(online.join("src/lobbies/inbound_wire.rs")).unwrap();
+    assert!(wire.contains("json::decode_str(text)"));
+    assert!(wire.contains("OrderedValue"));
+    assert!(wire.contains("T::decode_value(data)"));
+    assert!(!wire.contains("serde::") && !wire.contains("serde_json::"));
+    assert!(root.join("tools/json-reference/tests/lobby_inbound.rs").is_file());
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [

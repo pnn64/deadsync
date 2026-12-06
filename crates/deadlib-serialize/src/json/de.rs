@@ -1,4 +1,7 @@
-use super::{Map, Number, Value, scan::first_special, value::Representation};
+use super::{
+    Map, Number, OrderedValue, Value, ordered::ObjectBuilder, scan::first_special,
+    value::Representation,
+};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +209,32 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
             Some(b'f') => {
                 self.literal(b"false")?;
                 Ok(Value::Bool(false))
+            }
+            Some(_) => Err(self.unexpected(Kind::ExpectedValue)),
+            None => Err(self.error(Kind::EofValue)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn ordered_value(&mut self, depth: u8) -> Result<OrderedValue<'a>, Error> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => self.borrowed_string().map(OrderedValue::String),
+            Some(b'0'..=b'9' | b'-') => self.number().map(OrderedValue::Number),
+            Some(b'{') if depth < 127 => self.ordered_object(depth + 1),
+            Some(b'[') if depth < 127 => self.ordered_array(depth + 1),
+            Some(b'{' | b'[') => Err(self.unexpected(Kind::RecursionLimit)),
+            Some(b'n') => {
+                self.literal(b"null")?;
+                Ok(OrderedValue::Null)
+            }
+            Some(b't') => {
+                self.literal(b"true")?;
+                Ok(OrderedValue::Bool(true))
+            }
+            Some(b'f') => {
+                self.literal(b"false")?;
+                Ok(OrderedValue::Bool(false))
             }
             Some(_) => Err(self.unexpected(Kind::ExpectedValue)),
             None => Err(self.error(Kind::EofValue)),
@@ -495,6 +524,87 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
                 Some(b'}') => {
                     self.advance(1);
                     return Ok(Value::Object(object));
+                }
+                Some(b',') => {
+                    self.advance(1);
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        return Err(self.unexpected(Kind::TrailingComma));
+                    }
+                    if self.rest.is_empty() {
+                        return Err(self.error(Kind::EofValue));
+                    }
+                }
+                Some(_) => return Err(self.unexpected(Kind::ExpectedObjectEnd)),
+                None => return Err(self.error(Kind::EofObject)),
+            }
+        }
+    }
+
+    // The borrowed ordered tree has different storage. Keep its container
+    // loops specialized: sharing them through a generic closure regressed
+    // the existing sorted reader's empty-object and numeric-array workloads.
+    fn ordered_array(&mut self, depth: u8) -> Result<OrderedValue<'a>, Error> {
+        self.advance(1);
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.advance(1);
+            return Ok(OrderedValue::Array(Vec::new()));
+        }
+        if self.rest.is_empty() {
+            return Err(self.error(Kind::EofArray));
+        }
+        let mut array = Vec::new();
+        loop {
+            array.push(self.ordered_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b']') => {
+                    self.advance(1);
+                    return Ok(OrderedValue::Array(array));
+                }
+                Some(b',') => {
+                    self.advance(1);
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        return Err(self.unexpected(Kind::TrailingComma));
+                    }
+                }
+                Some(_) => return Err(self.unexpected(Kind::ExpectedArrayEnd)),
+                None => return Err(self.error(Kind::EofArray)),
+            }
+        }
+    }
+
+    fn ordered_object(&mut self, depth: u8) -> Result<OrderedValue<'a>, Error> {
+        self.advance(1);
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.advance(1);
+            return Ok(OrderedValue::Object(Vec::new()));
+        }
+        if self.rest.is_empty() {
+            return Err(self.error(Kind::EofObject));
+        }
+        let mut object = ObjectBuilder::default();
+        loop {
+            if self.peek() != Some(b'"') {
+                return Err(self.unexpected(Kind::ExpectedKey));
+            }
+            let key = self.borrowed_string()?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b':') => self.advance(1),
+                Some(_) => return Err(self.unexpected(Kind::ExpectedColon)),
+                None => return Err(self.error(Kind::EofObject)),
+            }
+            let value = self.ordered_value(depth)?;
+            object.insert(key, value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b'}') => {
+                    self.advance(1);
+                    return Ok(OrderedValue::Object(object.finish()));
                 }
                 Some(b',') => {
                     self.advance(1);

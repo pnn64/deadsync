@@ -2,42 +2,43 @@
 use super::{PlayerSide, lobby_profile_name};
 use deadlib_serialize::{
     json::{self, Encode, Writer},
-    json_field,
+    json_decode_value_struct, json_field,
 };
-use serde::Deserialize;
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct LobbyJudgments {
-    #[serde(default)]
     pub fantastic_plus: u32,
-    #[serde(default)]
     pub fantastics: u32,
-    #[serde(default)]
     pub excellents: u32,
-    #[serde(default)]
     pub greats: u32,
-    #[serde(default)]
     pub decents: u32,
-    #[serde(default)]
     pub way_offs: u32,
-    #[serde(default)]
     pub misses: u32,
-    #[serde(default)]
     pub total_steps: u32,
-    #[serde(default)]
     pub mines_hit: u32,
-    #[serde(default)]
     pub total_mines: u32,
-    #[serde(default)]
     pub holds_held: u32,
-    #[serde(default)]
     pub total_holds: u32,
-    #[serde(default)]
     pub rolls_held: u32,
-    #[serde(default)]
     pub total_rolls: u32,
 }
+
+json_decode_value_struct!(impl<'a> LobbyJudgments, "LobbyJudgments", {
+    fantastic_plus: default => "fantasticPlus",
+    fantastics: default => "fantastics",
+    excellents: default => "excellents",
+    greats: default => "greats",
+    decents: default => "decents",
+    way_offs: default => "wayOffs",
+    misses: default => "misses",
+    total_steps: default => "totalSteps",
+    mines_hit: default => "minesHit",
+    total_mines: default => "totalMines",
+    holds_held: default => "holdsHeld",
+    total_holds: default => "totalHolds",
+    rolls_held: default => "rollsHeld",
+    total_rolls: default => "totalRolls",
+});
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MachinePlayerStats {

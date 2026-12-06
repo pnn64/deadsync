@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -15,6 +14,12 @@ use tungstenite::{Message, WebSocket};
 
 use deadsync_profile::PlayerSide;
 
+mod inbound_wire;
+pub use inbound_wire::{
+    InboundEnvelope, LobbyInboundEffect, LobbyInboundParseError, LobbyLeftData, LobbySearchedData,
+    LobbySongInfo, LobbyStateData, LobbyStatePlayerData, PublicLobbyData, ResponseStatusData,
+    parse_inbound_text,
+};
 mod machine_wire;
 mod outbound_wire;
 pub use machine_wire::{
@@ -159,13 +164,6 @@ pub fn normalize_lobby_password(raw: &str) -> String {
         out.push(ch.to_ascii_uppercase());
     }
     out
-}
-
-#[derive(Debug, Deserialize)]
-pub struct InboundEnvelope {
-    pub event: String,
-    #[serde(default)]
-    pub data: Value,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -337,55 +335,6 @@ fn handle_lobby_command<M: LobbyMachineWire>(
     }
 }
 
-#[derive(Debug)]
-pub enum LobbyInboundEffect {
-    Ignore,
-    LobbySearched(LobbySearchedData),
-    LobbyState(LobbyStateData),
-    LobbyLeft(LobbyLeftData),
-    ClientDisconnected,
-    ResponseStatus(ResponseStatusData),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LobbyInboundParseError {
-    pub event: Option<String>,
-    pub error: String,
-}
-
-pub fn parse_inbound_text(text: &str) -> Result<LobbyInboundEffect, LobbyInboundParseError> {
-    let envelope: InboundEnvelope =
-        serde_json::from_str(text).map_err(|error| LobbyInboundParseError {
-            event: None,
-            error: error.to_string(),
-        })?;
-
-    match envelope.event.as_str() {
-        EVENT_LOBBY_SEARCHED => parse_inbound_data(&envelope.event, envelope.data)
-            .map(LobbyInboundEffect::LobbySearched),
-        EVENT_LOBBY_STATE => {
-            parse_inbound_data(&envelope.event, envelope.data).map(LobbyInboundEffect::LobbyState)
-        }
-        EVENT_LOBBY_LEFT => {
-            parse_inbound_data(&envelope.event, envelope.data).map(LobbyInboundEffect::LobbyLeft)
-        }
-        EVENT_CLIENT_DISCONNECTED => Ok(LobbyInboundEffect::ClientDisconnected),
-        EVENT_RESPONSE_STATUS => parse_inbound_data(&envelope.event, envelope.data)
-            .map(LobbyInboundEffect::ResponseStatus),
-        _ => Ok(LobbyInboundEffect::Ignore),
-    }
-}
-
-fn parse_inbound_data<T>(event: &str, data: Value) -> Result<T, LobbyInboundParseError>
-where
-    T: for<'de> Deserialize<'de>,
-{
-    serde_json::from_value(data).map_err(|error| LobbyInboundParseError {
-        event: Some(event.to_string()),
-        error: error.to_string(),
-    })
-}
-
 #[must_use]
 pub fn lobby_profile_name(name: &str) -> String {
     let parts = lobby_profile_name_parts(name);
@@ -408,21 +357,6 @@ pub struct PublicLobby {
     pub code: String,
     pub player_count: usize,
     pub is_password_protected: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublicLobbyData {
-    pub code: String,
-    pub player_count: usize,
-    #[serde(default)]
-    pub is_password_protected: bool,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct LobbySearchedData {
-    #[serde(default)]
-    pub lobbies: Vec<PublicLobbyData>,
 }
 
 #[must_use]
@@ -475,55 +409,6 @@ pub struct LobbyPlayer {
     pub judgments: Option<LobbyJudgments>,
     pub score: Option<f32>,
     pub ex_score: Option<f32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LobbySongInfo {
-    #[serde(default)]
-    pub song_path: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub artist: Option<String>,
-    #[serde(rename = "songLength", default)]
-    pub song_length_seconds: Option<f32>,
-    #[serde(default)]
-    pub chart_hash: Option<String>,
-    #[serde(default)]
-    pub chart_type: Option<String>,
-    #[serde(default)]
-    pub chart_label: Option<String>,
-    #[serde(default)]
-    pub rate: Option<f32>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LobbyStatePlayerData {
-    pub profile_name: Option<String>,
-    pub name: Option<String>,
-    pub player_id: Option<String>,
-    pub screen_name: Option<String>,
-    #[serde(default)]
-    pub ready: bool,
-    #[serde(default)]
-    pub judgments: Option<LobbyJudgments>,
-    #[serde(default)]
-    pub score: Option<f32>,
-    #[serde(rename = "exScore", default)]
-    pub ex_score: Option<f32>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LobbyStateData {
-    #[serde(default)]
-    pub code: String,
-    #[serde(default)]
-    pub players: Vec<LobbyStatePlayerData>,
-    #[serde(default)]
-    pub song_info: Option<LobbySongInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -603,22 +488,10 @@ pub struct ResponseStatus {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct LobbyLeftData {
-    pub left: Option<bool>,
-}
-
 #[inline(always)]
 #[must_use]
 pub fn lobby_left_clears_joined(data: &LobbyLeftData) -> bool {
     data.left.unwrap_or(true)
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ResponseStatusData {
-    pub event: String,
-    pub success: bool,
-    pub message: Option<String>,
 }
 
 #[inline(always)]
@@ -2771,7 +2644,8 @@ mod tests {
             "rollsHeld": 13,
             "totalRolls": 14
         }"#;
-        let judgments: LobbyJudgments = serde_json::from_str(raw).expect("deserialize");
+        let judgments: LobbyJudgments =
+            deadlib_serialize::json::decode_str(raw).expect("deserialize");
         assert_eq!(judgments.fantastic_plus, 1);
         assert_eq!(judgments.way_offs, 6);
         assert_eq!(judgments.total_rolls, 14);
@@ -2789,7 +2663,8 @@ mod tests {
             "chartLabel": "Hard",
             "rate": 1.25
         }"#;
-        let song_info: LobbySongInfo = serde_json::from_str(raw).expect("deserialize");
+        let song_info: LobbySongInfo =
+            deadlib_serialize::json::decode_str(raw).expect("deserialize");
         assert_eq!(song_info.song_path, "Songs/Pack/Song");
         assert_eq!(song_info.song_length_seconds, Some(123.5));
         assert_eq!(song_info.chart_hash.as_deref(), Some("deadbeef"));
@@ -2818,9 +2693,10 @@ mod tests {
     #[test]
     fn inbound_envelope_defaults_missing_data_to_null() {
         let envelope: InboundEnvelope =
-            serde_json::from_str(r#"{"event":"lobbySearched"}"#).expect("deserialize");
+            deadlib_serialize::json::decode_str(r#"{"event":"lobbySearched"}"#)
+                .expect("deserialize");
         assert_eq!(envelope.event, "lobbySearched");
-        assert_eq!(envelope.data, serde_json::Value::Null);
+        assert_eq!(envelope.data, deadlib_serialize::json::OrderedValue::Null);
     }
 
     #[test]
@@ -3009,7 +2885,8 @@ mod tests {
                 }
             ]
         }"#;
-        let searched: LobbySearchedData = serde_json::from_str(raw).expect("deserialize");
+        let searched: LobbySearchedData =
+            deadlib_serialize::json::decode_str(raw).expect("deserialize");
         assert_eq!(searched.lobbies.len(), 1);
         assert_eq!(searched.lobbies[0].code, "ABCD");
         assert_eq!(searched.lobbies[0].player_count, 2);
