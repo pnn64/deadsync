@@ -199,6 +199,22 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
         self.parser.peek() == Some(b'"')
     }
 
+    /// Consume a compact empty object without constructing a map visitor.
+    /// Whitespace within the braces and every other value use the ordinary
+    /// decoder; on a miss only leading whitespace is consumed.
+    #[inline]
+    pub fn try_empty_object(&mut self) -> DecodeResult<bool> {
+        self.parser.skip_ws();
+        if !self.parser.rest.starts_with(b"{}") {
+            return Ok(false);
+        }
+        if self.depth >= 127 {
+            return Err(self.parser.unexpected(Kind::RecursionLimit).into());
+        }
+        self.parser.advance(2);
+        Ok(true)
+    }
+
     #[inline]
     pub fn is_object(&mut self) -> bool {
         self.parser.skip_ws();
@@ -973,27 +989,39 @@ macro_rules! json_decode_default {
 /// Append `with decoder_function` to a field to use a custom decoder instead
 /// of its type's `Decode` implementation; missing-field defaults still apply.
 /// Additional spellings separated by `|` are aliases of the same field.
+/// Prefix with `empty_object` to return `Self::default()` for a compact
+/// empty object when every object field is optional or defaulted. The
+/// struct's `Default` must produce the same values as its field defaults.
 #[macro_export]
 macro_rules! json_decode_struct {
     (impl<$input:lifetime> $ty:ty, $name:literal, {
         $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+ $(,)?
     }) => {
-        $crate::json_decode_struct!(@schema ignore, impl<$input> $ty, $name, {
+        $crate::json_decode_struct!(@schema ignore normal, impl<$input> $ty, $name, {
             $($field : $mode => $wire $(| $alias)* $(with $decoder)?),+
         });
     };
     (deny_unknown impl<$input:lifetime> $ty:ty, $name:literal, {
         $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+ $(,)?
     }) => {
-        $crate::json_decode_struct!(@schema reject, impl<$input> $ty, $name, {
+        $crate::json_decode_struct!(@schema reject normal, impl<$input> $ty, $name, {
             $($field : $mode => $wire $(| $alias)* $(with $decoder)?),+
         });
     };
-    (@schema $policy:ident, impl<$input:lifetime> $ty:ty, $name:literal, {
+    (empty_object impl<$input:lifetime> $ty:ty, $name:literal, {
+        $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+ $(,)?
+    }) => {
+        $($crate::json_decode_struct!(@empty_field $mode);)+
+        $crate::json_decode_struct!(@schema ignore empty, impl<$input> $ty, $name, {
+            $($field : $mode => $wire $(| $alias)* $(with $decoder)?),+
+        });
+    };
+    (@schema $policy:ident $empty:ident, impl<$input:lifetime> $ty:ty, $name:literal, {
         $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+
     }) => {
         impl<$input> $crate::json::Decode<$input> for $ty {
             fn decode<const UTF8: bool>(reader: &mut $crate::json::Reader<$input, UTF8>) -> $crate::json::DecodeResult<Self> {
+                $crate::json_decode_struct!(@empty $empty, reader);
                 if reader.is_sequence() {
                     reader.sequence(concat!("struct ", $name), |sequence| {
                         const COUNT: usize = [$($wire),+].len();
@@ -1031,6 +1059,15 @@ macro_rules! json_decode_struct {
             }
         }
     };
+    (@empty normal, $reader:ident) => {};
+    (@empty empty, $reader:ident) => {
+        if $reader.try_empty_object()? {
+            return Ok(Self::default());
+        }
+    };
+    (@empty_field optional) => {};
+    (@empty_field default) => {};
+    (@empty_field required) => { compile_error!("empty_object cannot be used with required fields"); };
     (@read_element $array:ident) => { $array.next_element() };
     (@read_element $array:ident, $decoder:path) => { $array.next_element_with(|reader| $decoder(reader)) };
     (@read_field $object:ident) => { $object.value() };

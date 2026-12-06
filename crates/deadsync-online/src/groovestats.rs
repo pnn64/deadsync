@@ -38,6 +38,12 @@ use deadsync_score::{
 use serde::ser::SerializeMap as _;
 use std::collections::BTreeMap;
 
+mod read_wire;
+pub use read_wire::{
+    LeaderboardApiEntry, LeaderboardApiPlayer, LeaderboardEventData, LeaderboardsApiResponse,
+    NewSessionResponse, NewSessionServices,
+};
+
 const GROOVESTATS_API_BASE_URL: &str = "https://api.groovestats.com";
 const GROOVESTATS_API_SERVICE_URL: &str = "https://apiservice.groovestats.com/api/";
 const BOOGIESTATS_API_BASE_URL: &str = "https://boogiestats.andr.host";
@@ -332,21 +338,6 @@ pub fn new_session_url(service: Service) -> String {
     }
 }
 
-#[derive(Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct NewSessionServices {
-    pub player_scores: bool,
-    pub player_leaderboards: bool,
-    pub score_submit: bool,
-}
-
-#[derive(Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct NewSessionResponse {
-    pub services_allowed: NewSessionServices,
-    pub services_result: String,
-}
-
 #[inline(always)]
 #[must_use]
 pub const fn services_from_new_session(data: &NewSessionResponse) -> Services {
@@ -550,61 +541,7 @@ pub fn fetch_player_leaderboards(
     if response.status().as_u16() != 200 {
         return Err(OnlineRequestError::HttpStatus(response.status().as_u16()));
     }
-    network::read_json_body(response).map_err(OnlineRequestError::from)
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct LeaderboardsApiResponse {
-    pub player1: Option<LeaderboardApiPlayer>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct LeaderboardApiPlayer {
-    #[serde(default)]
-    pub is_ranked: bool,
-    #[serde(rename = "gsLeaderboard", default)]
-    pub gs_leaderboard: Vec<LeaderboardApiEntry>,
-    #[serde(rename = "exLeaderboard", default)]
-    pub ex_leaderboard: Vec<LeaderboardApiEntry>,
-    #[serde(rename = "rpg")]
-    pub srpg: Option<LeaderboardEventData>,
-    pub itl: Option<LeaderboardEventData>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct LeaderboardEventData {
-    #[serde(default)]
-    pub name: String,
-    #[serde(rename = "rpgLeaderboard", default)]
-    pub srpg_leaderboard: Vec<LeaderboardApiEntry>,
-    #[serde(rename = "itlLeaderboard", default)]
-    pub itl_leaderboard: Vec<LeaderboardApiEntry>,
-}
-
-#[derive(Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct LeaderboardApiEntry {
-    #[serde(default)]
-    pub rank: u32,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub machine_tag: Option<String>,
-    #[serde(default)]
-    pub score: f64,
-    #[serde(default)]
-    pub date: String,
-    #[serde(default)]
-    pub is_rival: bool,
-    #[serde(default)]
-    pub is_self: bool,
-    #[serde(default)]
-    pub is_fail: bool,
-    #[serde(default)]
-    pub comments: Option<String>,
+    network::read_native_json_body(response).map_err(OnlineRequestError::from)
 }
 
 #[must_use]
@@ -4430,7 +4367,8 @@ mod tests {
             },
             "servicesResult": "OK"
         }"#;
-        let response: NewSessionResponse = serde_json::from_str(raw).expect("deserialize");
+        let response: NewSessionResponse =
+            deadlib_serialize::json::decode_str(raw).expect("deserialize");
         assert_eq!(response.services_result, "OK");
         assert!(response.services_allowed.player_scores);
         assert!(!response.services_allowed.player_leaderboards);
@@ -4644,7 +4582,8 @@ mod tests {
             }
         }"#;
 
-        let response: LeaderboardsApiResponse = serde_json::from_str(raw).expect("deserialize");
+        let response: LeaderboardsApiResponse =
+            deadlib_serialize::json::decode_str(raw).expect("deserialize");
         let player = response.player1.expect("player1");
         assert!(player.is_ranked);
         assert_eq!(player.gs_leaderboard.len(), 1);

@@ -3,8 +3,8 @@ use std::time::Duration;
 
 pub(crate) use deadlib_net::{
     AgentConfig, HttpAgent, NetworkError, error_from_ureq, get_json_with, is_timeout_message,
-    log_body_snippet, post_json_bytes_with, read_bytes_body_bounded, read_json_body,
-    read_native_json_body, read_text_body_bounded, read_text_body_or_empty,
+    log_body_snippet, post_json_bytes_with, read_bytes_body_bounded, read_native_json_body,
+    read_text_body_bounded, read_text_body_or_empty,
 };
 
 // Match Simply Love / ITGmania's GrooveStats request timeout.
