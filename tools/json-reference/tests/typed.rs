@@ -119,6 +119,24 @@ fn typed_struct_defaults_and_errors() {
 }
 
 #[test]
+fn rejected_field_positions_include_reference_object_close() {
+    for input in [
+        r#"{"value":3,"value" :4}"#,
+        r#"{"value":3,"value" 1}"#,
+        r#"{"value":3,"value"}"#,
+        "{\"value\":3,\"value\"  \r\n    }",
+        "{\"value\":3,\"value\"  \r\n    ",
+        r#"{"unknown" :4}"#,
+        r#"{"unknown" 1}"#,
+        r#"{"unknown"}"#,
+        "{\"unknown\"  \r\n    }",
+        "{\"unknown\"  \r\n    ",
+    ] {
+        same::<Example>(input.as_bytes());
+    }
+}
+
+#[test]
 fn typed_single_byte_mutations_match_reference() {
     for input in [
         r#"{"value":65535,"flags":[true,false],"items":["a\n"],"mode":{"on":null},"maybe":-3}"#,
