@@ -1,4 +1,5 @@
 use super::*;
+use crate::lexer::Lexeme;
 
 #[test]
 fn decoded_string_finds_a_parsed_string_after_switching_to_content_lookup() {

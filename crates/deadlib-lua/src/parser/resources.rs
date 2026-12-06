@@ -4,11 +4,11 @@
 //! lists. Checks run at parser continuations, before the next reader request
 //! whenever the reference would already reject the source. No code is emitted.
 use super::{
-    Ast, ConstantOperand, Expr, ExprId, ListLiteral, NativeRootEvent, RootText,
+    Ast, ConstantOperand, Expr, ExprId, ExprText, ListLiteral, NativeRootEvent, RootText,
     bindings::{Bindings, Reference},
     hash,
 };
-use crate::lexer::{Kind, Lexeme};
+use crate::lexer::{Kind, LexemeView};
 use crate::{
     Error, ErrorKind,
     memory::{
@@ -159,14 +159,14 @@ impl Key {
         };
         Ok(NativeRootEvent::Constant(constant))
     }
-    fn string(self, ast: &Ast) -> &Lexeme {
+    fn string(self, ast: &Ast) -> LexemeView<'_> {
         if self.kind() == 6 {
-            return &ast.names[self.data as usize];
+            return (&ast.names[self.data as usize]).into();
         }
         let Expr::String(bytes) = &ast.exprs[self.data as usize].0 else {
             unreachable!()
         };
-        bytes
+        bytes.view(ast)
     }
     fn scalar(kind: u8, data: u64) -> Self {
         Self::new(hash(&data.to_le_bytes()) ^ u64::from(kind), data, kind)
@@ -465,7 +465,15 @@ impl Resources {
             let Expr::String(text) = &mut ast.exprs[key.data as usize].0 else {
                 unreachable!("root literal")
             };
-            let text = std::mem::take(text);
+            let text = std::mem::replace(
+                text,
+                ExprText::Source {
+                    start: 0,
+                    end: 0,
+                    string_id: 0,
+                },
+            );
+            let text = ast.take_expr_text(text);
             let index = if retained == u32::MAX {
                 u32::try_from(ast.add_name(text)?).map_err(|_| Error::memory())?
             } else {
@@ -1297,10 +1305,10 @@ impl Resources {
     fn string_constant<const RK_ONLY: bool>(
         &mut self,
         id: ExprId,
-        text: &Lexeme,
+        text: &ExprText,
         cx: &Context<'_>,
     ) -> Check<u32> {
-        let key = Key::new(hash(text.bytes(cx.input)), id as u64, 4);
+        let key = Key::new(hash(text.view(cx.ast).bytes(cx.input)), id as u64, 4);
         let previous_count = self.function.pool.entries.len();
         let slot = self.function.pool.insert_with::<RK_ONLY>(key, cx)?;
         // An identifier or method may have interned these bytes first.
@@ -1376,7 +1384,7 @@ impl Resources {
                 Value::new(Form::Constant, k)
             }
             Expr::Vararg => Value::new(Form::Vararg, 0),
-            Expr::Function { .. } => Value::new(Form::Reloc, 0),
+            Expr::Function(..) => Value::new(Form::Reloc, 0),
             Expr::Paren(inner, ..) => {
                 let mut v = self.values[*inner];
                 self.discharge(&mut v);
@@ -1409,8 +1417,13 @@ impl Resources {
                 }
                 Value::new(Form::Temp, u32::from(t.reg))
             }
-            Expr::Call(function, args, _) | Expr::Method(function, _, args, _) => {
-                if let Some(&last) = cx.ast.ids(*args).last()
+            Expr::Call(function, ..) | Expr::Method(function, ..) => {
+                let args = match cx.ast.exprs[id].0 {
+                    Expr::Call(_, args, _) => args,
+                    Expr::Method(_, detail) => cx.ast.methods[detail].args,
+                    _ => unreachable!(),
+                };
+                if let Some(&last) = cx.ast.ids(args).last()
                     && !self.values[last].multi()
                 {
                     self.next(last, cx)?;

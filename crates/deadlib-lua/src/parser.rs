@@ -3,7 +3,7 @@ use crate::memory::text::Text;
 
 use crate::{
     Error, ErrorKind,
-    lexer::{Kind, Lexeme, Token},
+    lexer::{Kind, Lexeme, LexemeView, Token},
 };
 
 pub(crate) const MAX_SYNTAX_DEPTH: u16 = 200;
@@ -44,13 +44,10 @@ pub(crate) enum RootText {
     Owned(Text),
 }
 impl RootText {
-    fn from_lexeme(text: &Lexeme) -> Result<Self, Error> {
-        Ok(match text {
-            Lexeme::Source { start, end, .. } => Self::Source {
-                start: *start,
-                end: *end,
-            },
-            Lexeme::Owned(text) => Self::Owned(Text::new(text)?),
+    fn from_lexeme<'a>(text: impl Into<LexemeView<'a>>) -> Result<Self, Error> {
+        Ok(match text.into() {
+            LexemeView::Source { start, end, .. } => Self::Source { start, end },
+            LexemeView::Owned(text) => Self::Owned(Text::new(text)?),
         })
     }
     pub(crate) fn bytes<'a>(&'a self, input: &'a [u8]) -> &'a [u8] {
@@ -92,59 +89,60 @@ pub(crate) fn native_root_bytes(events: &Option<Vec<NativeRootEvent>>) -> usize 
     })
 }
 
+/// Ordinary expression text retains source coordinates. Decoded/synthesized
+/// spellings live in the per-batch owned text pool.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ExprText {
+    Source {
+        start: u32,
+        end: u32,
+        string_id: u32,
+    },
+    Owned(usize),
+}
+impl ExprText {
+    pub(crate) fn view(self, ast: &Ast) -> LexemeView<'_> {
+        match self {
+            Self::Source {
+                start,
+                end,
+                string_id,
+            } => LexemeView::Source {
+                start,
+                end,
+                string_id,
+            },
+            Self::Owned(index) => LexemeView::Owned(&ast.owned_expr_text[index]),
+        }
+    }
+    pub(crate) fn set_string_slot(&mut self, slot: u32) {
+        if let Self::Source { string_id, .. } = self {
+            *string_id = slot.checked_add(1).unwrap_or(0);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Expr {
     Nil,
     Boolean(bool),
     Number(f64),
-    String(Lexeme),
-    Name(Lexeme),
+    String(ExprText),
+    Name(ExprText),
     Unary(Kind, ExprId, f64),
-    /// The operator line and its pure numeric result, if one was folded.
-    Binary(Kind, ExprId, ExprId, u32, f64),
+    /// The operator line; folded numeric results are recorded in the AST only when present.
+    Binary(Kind, ExprId, ExprId, u32),
     Paren(ExprId, f64),
     Index(ExprId, ExprId),
     /// Fields in [`Ast::fields`] and the constructor's load line.
     Table(Span, u32),
     /// Arguments in [`Ast::ids`].
     Call(ExprId, Span, u32),
-    /// The method name is an index in [`Ast::names`].
-    Method(ExprId, usize, Span, u32),
-    Function {
-        /// Parameter names in [`Ast::names`].
-        params: Span,
-        vararg: bool,
-        body: Block,
-        end_line: u32,
-        /// Index in [`Ast::functions`].
-        metadata: usize,
-    },
+    /// Receiver and an index into the method details pool.
+    Method(ExprId, usize),
+    /// Index in [`Ast::functions`].
+    Function(usize),
     Vararg,
-}
-
-impl Expr {
-    #[inline]
-    fn owns_text(&self) -> bool {
-        match self {
-            Self::String(text) | Self::Name(text) => matches!(text, Lexeme::Owned(_)),
-            Self::Nil
-            | Self::Boolean(_)
-            | Self::Number(_)
-            | Self::Unary(..)
-            | Self::Binary(..)
-            | Self::Paren(..)
-            | Self::Index(..)
-            | Self::Table(..)
-            | Self::Call(..)
-            | Self::Method(..)
-            | Self::Function { .. }
-            | Self::Vararg => false,
-        }
-    }
-
-    fn binary(op: Kind, left: ExprId, right: ExprId, line: u32) -> Self {
-        Self::Binary(op, left, right, line, f64::NAN)
-    }
 }
 
 /// List-valued fields are [`Span`]s: names select [`Ast::names`], arms select
@@ -222,16 +220,25 @@ pub(crate) struct SourceSpan {
     pub end: u32,
     pub discharge: u32,
     /// Conservative scalar-tree size, 1..=32; zero excludes eager grouping.
-    pub scalar_cost: u8,
+    scalar_cost: u8,
     /// One-based index into the resolved constant operands. Zero is absent.
     pub operand: u16,
     pub binding: NameBinding,
 }
 
+impl SourceSpan {
+    const FOLDED: u8 = 128;
+
+    #[inline]
+    pub(crate) fn scalar_cost(&self) -> u8 {
+        self.scalar_cost & !Self::FOLDED
+    }
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<SourceSpan>() == 16);
-    assert!(size_of::<(Expr, SourceSpan)>() == 48);
+    assert!(size_of::<(Expr, SourceSpan)>() == 40);
     assert!(size_of::<(Stmt, u32)>() == 48);
 };
 
@@ -498,7 +505,18 @@ fn constructor_fields_keep_full_expression_indices() {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct MethodDetails {
+    pub name: usize,
+    pub args: Span,
+    pub line: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct FunctionMetadata {
+    pub params: Span,
+    pub vararg: bool,
+    pub body: Block,
+    pub end_line: u32,
     pub(crate) template_source: [u32; 2],
     /// Starting line of a reused body, or zero when parsed here.
     pub(crate) template_line: u32,
@@ -506,15 +524,15 @@ pub(crate) struct FunctionMetadata {
     pub(crate) zero_sign: Option<bool>,
 }
 
-const _: () = assert!(size_of::<FunctionMetadata>() == 16);
-
 #[derive(Debug, Default)]
 pub(crate) struct Ast {
     pub exprs: crate::memory::AstBuffer<(Expr, SourceSpan)>,
+    pub methods: crate::memory::AstBuffer<MethodDetails>,
+    owned_expr_text: crate::memory::AstBuffer<Text>,
+    folded_numbers: crate::memory::AstBuffer<(ExprId, f64)>,
     pub stmts: crate::memory::AstBuffer<(Stmt, u32)>,
-    // True if an inserted node may own text. Truncation or moving text
-    // into the retained name pool can leave these conservatively set.
-    owned_text: u8,
+    // A statement may own a local function name. Expression text is pooled.
+    owned_stmt_text: bool,
     /// Statement and expression identifier lists.
     pub ids: crate::memory::AstBuffer<usize>,
     pub names: crate::memory::AstBuffer<Lexeme>,
@@ -535,24 +553,18 @@ pub(crate) struct Ast {
 impl Ast {
     #[inline]
     fn try_push_expr(&mut self, value: (Expr, SourceSpan)) -> Result<(), Error> {
-        if value.0.owns_text() {
-            self.owned_text |= 1;
-        }
         self.exprs.try_push(value)
     }
 
     #[inline]
     fn push_expr(&mut self, value: (Expr, SourceSpan)) {
-        if value.0.owns_text() {
-            self.owned_text |= 1;
-        }
         self.exprs.push(value);
     }
 
     #[inline]
     fn try_push_stmt(&mut self, value: (Stmt, u32)) -> Result<(), Error> {
         if value.0.owns_text() {
-            self.owned_text |= 2;
+            self.owned_stmt_text = true;
         }
         self.stmts.try_push(value)
     }
@@ -569,22 +581,18 @@ impl Ast {
 
     /// Recycle a root batch while keeping names used by its function's constant pool.
     fn clear_statement(&mut self) {
-        // Source spans and scalar nodes have no owned payload. A typical
-        // closed statement batch can retire its arenas without scanning
-        // every discriminant. Owned text still follows ordinary Rust drop.
-        if self.owned_text & 1 != 0 {
-            self.exprs.clear();
-        } else {
-            debug_assert!(self.exprs.iter().all(|(expr, _)| !expr.owns_text()));
-            self.exprs.forget_all();
-        }
-        if self.owned_text & 2 != 0 {
+        // All expression payloads are scalar or indices into per-batch pools.
+        self.exprs.forget_all();
+        if self.owned_stmt_text {
             self.stmts.clear();
         } else {
             debug_assert!(self.stmts.iter().all(|(stmt, _)| !stmt.owns_text()));
             self.stmts.forget_all();
         }
-        self.owned_text = 0;
+        self.owned_stmt_text = false;
+        self.methods.clear();
+        self.owned_expr_text.clear();
+        self.folded_numbers.clear();
         self.ids.clear();
         self.fields.clear();
         self.overflow_fields.clear();
@@ -601,14 +609,96 @@ impl Ast {
     /// The numeric value of an arithmetic expression without side effects.
     #[inline]
     pub(crate) fn literal_number(&self, id: ExprId) -> Option<f64> {
-        let number = match self.exprs[id].0 {
-            Expr::Number(value)
-            | Expr::Paren(_, value)
-            | Expr::Unary(_, _, value)
-            | Expr::Binary(_, _, _, _, value) => value,
+        let (expr, span) = &self.exprs[id];
+        let number = match *expr {
+            Expr::Number(value) | Expr::Paren(_, value) | Expr::Unary(_, _, value) => value,
+            Expr::Binary(..) if span.scalar_cost & SourceSpan::FOLDED != 0 => {
+                let i = self
+                    .folded_numbers
+                    .binary_search_by_key(&id, |&(id, _)| id)
+                    .ok()?;
+                self.folded_numbers[i].1
+            }
             _ => return None,
         };
         (!number.is_nan()).then_some(number)
+    }
+
+    fn expr_text(&mut self, text: Lexeme) -> Result<ExprText, Error> {
+        match text {
+            Lexeme::Source {
+                start,
+                end,
+                string_id,
+            } => Ok(ExprText::Source {
+                start,
+                end,
+                string_id,
+            }),
+            Lexeme::Owned(text) => {
+                let index = self.owned_expr_text.len();
+                self.owned_expr_text.try_push(text)?;
+                Ok(ExprText::Owned(index))
+            }
+        }
+    }
+
+    fn take_expr_text(&mut self, text: ExprText) -> Lexeme {
+        match text {
+            ExprText::Source {
+                start,
+                end,
+                string_id,
+            } => Lexeme::Source {
+                start,
+                end,
+                string_id,
+            },
+            ExprText::Owned(index) => {
+                Lexeme::Owned(std::mem::take(&mut self.owned_expr_text[index]))
+            }
+        }
+    }
+
+    fn record_folded_number(&mut self, id: ExprId, number: f64) -> Result<(), Error> {
+        if !number.is_nan() {
+            debug_assert!(
+                self.folded_numbers
+                    .last()
+                    .is_none_or(|&(previous, _)| previous < id)
+            );
+            self.folded_numbers.try_push((id, number))?;
+            self.exprs[id].1.scalar_cost |= SourceSpan::FOLDED;
+        }
+        Ok(())
+    }
+
+    fn method(
+        &mut self,
+        receiver: ExprId,
+        name: usize,
+        args: Span,
+        line: u32,
+    ) -> Result<Expr, Error> {
+        let detail = self.methods.len();
+        self.methods.try_push(MethodDetails { name, args, line })?;
+        Ok(Expr::Method(receiver, detail))
+    }
+
+    fn function_expr(
+        &mut self,
+        params: Span,
+        vararg: bool,
+        body: Block,
+        end_line: u32,
+        metadata: usize,
+    ) -> Expr {
+        let function = &mut self.functions[metadata];
+        function.params = params;
+        function.vararg = vararg;
+        function.body = body;
+        function.end_line = end_line;
+        Expr::Function(metadata)
     }
 
     fn parenthesized(&self, inner: ExprId) -> Expr {
@@ -638,6 +728,10 @@ impl Ast {
 
         let index = self.functions.len();
         self.functions.try_push(FunctionMetadata {
+            params: Span::default(),
+            vararg: false,
+            body: Block::default(),
+            end_line: 0,
             template_source,
             template_line,
             stack,
@@ -674,7 +768,10 @@ impl Ast {
     }
     /// Pool storage, including owned names.
     pub(crate) fn list_bytes(&self) -> usize {
-        self.ids.allocated_capacity() * size_of::<usize>()
+        self.owned_expr_text.allocated_capacity() * size_of::<Text>()
+            + self.methods.allocated_capacity() * size_of::<MethodDetails>()
+            + self.folded_numbers.allocated_capacity() * size_of::<(ExprId, f64)>()
+            + self.ids.allocated_capacity() * size_of::<usize>()
             + self.names.allocated_capacity() * size_of::<Lexeme>()
             + self.names.iter().map(|n| n.heap_bytes()).sum::<usize>()
             + self.fields.capacity() * size_of::<TableField>()
@@ -682,6 +779,55 @@ impl Ast {
             + self.number_records.capacity() * size_of::<NumberRecord>()
             + self.arms.capacity() * size_of::<(ExprId, Block)>()
     }
+}
+
+#[test]
+fn compact_expression_payloads_keep_values_and_recycle_batches() {
+    let mut ast = Ast::default();
+    let a = ast
+        .expr_text(Lexeme::Owned(Text::new(b"decoded-owned-text").unwrap()))
+        .unwrap();
+    let b = ast
+        .expr_text(Lexeme::Source {
+            start: 0,
+            end: 3,
+            string_id: 4,
+        })
+        .unwrap();
+    assert_eq!(a.view(&ast).bytes(b""), b"decoded-owned-text");
+    assert_eq!(b.view(&ast).bytes(b"src"), b"src");
+    assert_eq!(b.view(&ast).string_slot(), Some(3));
+    let held = ast.take_expr_text(a);
+    let kept = ast.add_name(held).unwrap();
+    ast.try_push_expr((Expr::Number(1.0), SourceSpan::default()))
+        .unwrap();
+    for i in 1..300 {
+        ast.try_push_expr((
+            Expr::Binary(Kind::Plus, i - 1, 0, 2),
+            SourceSpan {
+                scalar_cost: 3,
+                ..SourceSpan::default()
+            },
+        ))
+        .unwrap();
+        ast.record_folded_number(i, i as f64 + 1.0).unwrap();
+        assert_eq!(ast.exprs[i].1.scalar_cost(), 3);
+        assert_eq!(ast.literal_number(i), Some(i as f64 + 1.0));
+    }
+    let m = ast.method(3, kept, Span { start: 2, len: 1 }, 9).unwrap();
+    let Expr::Method(receiver, detail) = m else {
+        panic!("method");
+    };
+    assert_eq!(receiver, 3);
+    assert_eq!(ast.methods[detail].line, 9);
+    assert_eq!(ast.methods[detail].args.range(), 2..3);
+    ast.clear_statement();
+    assert_eq!(ast.names[kept].bytes(b""), b"decoded-owned-text");
+    assert!(
+        ast.folded_numbers.is_empty() && ast.methods.is_empty() && ast.owned_expr_text.is_empty()
+    );
+    ast.push_expr((Expr::Binary(Kind::Plus, 0, 0, 1), SourceSpan::default()));
+    assert_eq!(ast.literal_number(0), None);
 }
 
 /// Move `scratch[mark..]` to the end of `pool`, returning its published span.

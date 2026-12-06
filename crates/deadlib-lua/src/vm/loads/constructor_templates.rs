@@ -24,17 +24,14 @@ struct Callback {
 
 fn method_callback(ast: &Ast, id: ExprId) -> Option<Callback> {
     let (expr, span) = &ast.exprs[id];
-    let Expr::Function {
-        params,
-        vararg: false,
-        body,
-        end_line,
-        metadata,
-    } = *expr
-    else {
+    let Expr::Function(metadata) = *expr else {
         return None;
     };
     let metadata = ast.functions[metadata];
+    if metadata.vararg {
+        return None;
+    }
+    let (params, body, end_line) = (metadata.params, metadata.body, metadata.end_line);
     let [start, end] = metadata.template_source;
     if params.len() != 1 || end_line != span.start || start == end || metadata.template_line != 0 {
         return None;
@@ -46,10 +43,10 @@ fn method_callback(ast: &Ast, id: ExprId) -> Option<Callback> {
         return None;
     };
     for _ in 0..8 {
-        let Expr::Method(receiver, _, args, _) = ast.exprs[id].0 else {
+        let Expr::Method(receiver, detail) = ast.exprs[id].0 else {
             return None;
         };
-        for &arg in ast.ids(args) {
+        for &arg in ast.ids(ast.methods[detail].args) {
             let number = match ast.exprs[arg].0 {
                 Expr::Number(number) => number,
                 Expr::Unary(Kind::Minus, id, ..) => {
@@ -119,7 +116,7 @@ fn visit_constructor(
             }
             visit_constructor(ast, arg, callbacks, depth + 1)?;
         }
-        Expr::Function { .. } => callbacks.try_push(method_callback(ast, id)?).ok()?,
+        Expr::Function(..) => callbacks.try_push(method_callback(ast, id)?).ok()?,
         Expr::Number(_) | Expr::String(_) | Expr::Nil | Expr::Boolean(_) => {}
         _ => return None,
     }
@@ -220,8 +217,8 @@ fn syntax_hint(ast: &Ast, source: &[u8], name: &[u8], depth: usize, locale: u64)
         hash_bytes(name) ^ locale ^ (depth as u64).rotate_left(17) ^ ast.exprs.len() as u64;
     for (expr, _) in &ast.exprs {
         let name = match expr {
-            Expr::Name(name) => name,
-            Expr::Method(_, name, _, _) => &ast.names[*name],
+            Expr::Name(name) => name.view(ast),
+            Expr::Method(_, detail) => (&ast.names[ast.methods[*detail].name]).into(),
             _ => continue,
         };
         hint = hint.rotate_left(5) ^ hash_bytes(name.bytes(source));

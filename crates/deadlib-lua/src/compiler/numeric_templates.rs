@@ -99,17 +99,12 @@ impl Compiler<'_> {
     fn numeric_signature(&self, id: ExprId, stack: u16) -> Option<(Key, Arguments)> {
         self.template_locale?;
         let (expr, span) = &self.ast.exprs[id];
-        let Expr::Function {
-            params,
-            vararg: false,
-            body,
-            end_line,
-            metadata,
-        } = *expr
-        else {
+        let Expr::Function(metadata) = *expr else {
             return None;
         };
-        if span.start != end_line || self.ast.functions[metadata].template_line != 0 {
+        let metadata = self.ast.functions[metadata];
+        let (params, body, end_line) = (metadata.params, metadata.body, metadata.end_line);
+        if metadata.vararg || span.start != end_line || metadata.template_line != 0 {
             return None;
         }
         let [param] = self.ast.names(params) else {
@@ -132,11 +127,12 @@ impl Compiler<'_> {
             len: 0,
         };
         for _ in 0..MAX_CALLS {
-            let Expr::Method(receiver, method, arguments, _) = &self.ast.exprs[call].0 else {
+            let Expr::Method(receiver, detail) = &self.ast.exprs[call].0 else {
                 return None;
             };
-            let arguments = self.ast.ids(*arguments);
-            key.name(self.ast.names[*method].bytes(self.source))?;
+            let method = self.ast.methods[*detail];
+            let arguments = self.ast.ids(method.args);
+            key.name(self.ast.names[method.name].bytes(self.source))?;
             key.push(&[u8::try_from(arguments.len()).ok()?])?;
             for &argument in arguments {
                 key.push(&[args.number(self.ast.literal_number(argument)?)?])?;

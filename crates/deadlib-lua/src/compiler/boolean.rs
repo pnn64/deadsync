@@ -260,7 +260,7 @@ impl Compiler<'_> {
                 match &self.ast.exprs[id].0 {
                     Expr::Nil => self.load(work, Constant::Nil)?,
                     Expr::Boolean(v) => self.load(work, Constant::Boolean(*v))?,
-                    Expr::String(v) => self.load_string(work, v)?,
+                    Expr::String(v) => self.load_string(work, v.view(self.ast))?,
                     _ => self.load(work, Constant::Number(self.ast.literal_number(id).unwrap()))?,
                 }
                 (work, false, false)

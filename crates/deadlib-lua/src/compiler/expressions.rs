@@ -56,7 +56,7 @@ impl<'a> Compiler<'a> {
             Expr::Nil => self.load(dst, Constant::Nil)?,
             Expr::Boolean(b) => self.load(dst, Constant::Boolean(*b))?,
             Expr::Number(n) => self.load(dst, Constant::Number(*n))?,
-            Expr::String(s) => self.load_string(dst, s)?,
+            Expr::String(s) => self.load_string(dst, s.view(self.ast))?,
             Expr::Name(_) => match self.resolve_name(id)? {
                 Target::Local(src) => {
                     self.emit(Op::Move, dst, u16::from(src), 0)?;
@@ -188,14 +188,14 @@ impl<'a> Compiler<'a> {
                 }))?;
             }
             Expr::Call(..) | Expr::Method(..) => self.tasks.try_push(Task::Call(id, dst, 1))?,
-            Expr::Function {
-                params,
-                vararg,
-                body,
-                end_line,
-                metadata,
-            } => {
+            Expr::Function(metadata) => {
                 let metadata = self.ast.functions[*metadata];
+                let (params, vararg, body, end_line) = (
+                    &metadata.params,
+                    &metadata.vararg,
+                    &metadata.body,
+                    &metadata.end_line,
+                );
                 let template = templates::Source::new(self.source, metadata.template_source);
                 if let Some(source) = template
                     && let Some(child) = self.reuse_template(source, *end_line)?
@@ -398,7 +398,7 @@ impl<'a> Compiler<'a> {
             && self.function.debug_named[usize::from(dst) / 64] & (1u64 << (dst % 64)) == 0
     }
     fn eager_numeric_tree(&self, id: ExprId) -> bool {
-        let cost = u16::from(self.ast.exprs[id].1.scalar_cost);
+        let cost = u16::from(self.ast.exprs[id].1.scalar_cost());
         cost != 0 && cost <= 256 - self.function.next
     }
     pub(super) fn right_register(
@@ -796,7 +796,7 @@ impl<'a> Compiler<'a> {
                             Expr::Nil => self.constant(Constant::Nil)?,
                             Expr::Boolean(b) => self.constant(Constant::Boolean(*b))?,
                             Expr::Number(n) => self.constant(Constant::Number(*n))?,
-                            Expr::String(text) => self.string_constant(text)?,
+                            Expr::String(text) => self.string_constant(text.view(self.ast))?,
                             _ => unreachable!("constant list batch"),
                         }
                     }
@@ -862,7 +862,7 @@ impl<'a> Compiler<'a> {
                 if let Some(record) = field.number_record(self.ast) {
                     name = record.name();
                     (
-                        &name,
+                        LexemeView::from(&name),
                         Constant::Number(record.number()),
                         record.line(),
                         record.line(),
@@ -889,7 +889,12 @@ impl<'a> Compiler<'a> {
                             Constant::Number(number)
                         }
                     };
-                    (text, literal, key_span.discharge, value_span.discharge)
+                    (
+                        text.view(self.ast),
+                        literal,
+                        key_span.discharge,
+                        value_span.discharge,
+                    )
                 };
 
             self.line = key_line;
@@ -1037,7 +1042,7 @@ impl<'a> Compiler<'a> {
                 let Expr::String(bytes) = &self.ast.exprs[source].0 else {
                     unreachable!("constant key literal")
                 };
-                return self.string_constant(bytes);
+                return self.string_constant(bytes.view(self.ast));
             }
             ConstantOperand::RetainedString(index) => {
                 return self.string_constant(&self.ast.names[index]);
@@ -1054,8 +1059,14 @@ impl<'a> Compiler<'a> {
         let ast = self.ast;
         match &ast.exprs[id].0 {
             Expr::Call(function, args, line) => (*function, None, ast.ids(*args), *line),
-            Expr::Method(receiver, method, args, line) => {
-                (*receiver, Some(&ast.names[*method]), ast.ids(*args), *line)
+            Expr::Method(receiver, detail) => {
+                let method = ast.methods[*detail];
+                (
+                    *receiver,
+                    Some(&ast.names[method.name]),
+                    ast.ids(method.args),
+                    method.line,
+                )
             }
             _ => unreachable!("call continuation"),
         }

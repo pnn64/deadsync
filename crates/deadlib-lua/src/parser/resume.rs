@@ -366,15 +366,15 @@ impl Parser {
             + self.ast.constant_operands.capacity() * size_of::<(ExprId, ConstantOperand)>()
     }
     pub(crate) fn heap_bytes(&self) -> usize {
-        let mut bytes = self.arena_bytes();
+        let mut bytes = self.arena_bytes()
+            + self
+                .ast
+                .owned_expr_text
+                .iter()
+                .map(Text::heap_bytes)
+                .sum::<usize>();
         bytes += self.token.as_ref().map_or(0, |t| t.text.heap_bytes())
             + self.lookahead.as_ref().map_or(0, |t| t.text.heap_bytes());
-        for (expr, _) in &self.ast.exprs {
-            bytes += match expr {
-                Expr::String(s) | Expr::Name(s) => s.heap_bytes(),
-                _ => 0,
-            };
-        }
         for (stmt, _) in &self.ast.stmts {
             bytes += match stmt {
                 Stmt::LocalFunction(n, _) => n.heap_bytes(),
@@ -596,7 +596,7 @@ impl Parser {
         let scalar_cost = match &expr {
             Expr::Number(_) | Expr::Name(_) => 1,
             Expr::Paren(inner, ..) | Expr::Unary(_, inner, ..) => {
-                let cost = self.ast.exprs[*inner].1.scalar_cost;
+                let cost = self.ast.exprs[*inner].1.scalar_cost();
                 if cost != 0 && cost < 32 { cost + 1 } else { 0 }
             }
             Expr::Binary(
@@ -606,8 +606,8 @@ impl Parser {
                 _,
                 ..,
             ) => {
-                let a = self.ast.exprs[*left].1.scalar_cost;
-                let b = self.ast.exprs[*right].1.scalar_cost;
+                let a = self.ast.exprs[*left].1.scalar_cost();
+                let b = self.ast.exprs[*right].1.scalar_cost();
                 let cost = a + b + 1;
                 if a != 0 && b != 0 && cost <= 32 {
                     cost
@@ -641,9 +641,8 @@ impl Parser {
             && let Some(number) = self.resources.numeric_result(id)
             && self.ast.literal_number(left).is_some()
             && self.ast.literal_number(right).is_some()
-            && let Expr::Binary(_, _, _, _, folded) = &mut self.ast.exprs[id].0
         {
-            *folded = number;
+            self.ast.record_folded_number(id, number)?;
         }
         if STREAMING {
             self.expr = id;
@@ -1119,7 +1118,8 @@ impl Parser {
                 }
                 Task::FunctionName(line) => {
                     let token = self.expect(Kind::Name)?;
-                    let id = self.expression(input, Expr::Name(token.text), line)?;
+                    let spelling = self.ast.expr_text(token.text)?;
+                    let id = self.expression(input, Expr::Name(spelling), line)?;
                     self.tasks.try_push(Task::FunctionTarget(line, id))?;
                     self.tasks.try_push(Task::ResolveName(id, token.symbol))?;
                 }
@@ -1569,17 +1569,10 @@ impl Parser {
                     let (sign, stack) = self.resources.leave();
                     let metadata = self.ast.add_function(stack, sign, template_source, 0)?;
                     let body = std::mem::take(&mut self.body);
-                    self.expression(
-                        input,
-                        Expr::Function {
-                            params,
-                            vararg,
-                            body,
-                            end_line,
-                            metadata,
-                        },
-                        line,
-                    )?;
+                    let expr = self
+                        .ast
+                        .function_expr(params, vararg, body, end_line, metadata);
+                    self.expression(input, expr, line)?;
                 }
                 Task::Expr(min) => {
                     self.enter()?;
@@ -1605,7 +1598,8 @@ impl Parser {
                         }
                         Kind::String => {
                             let s = self.take().text;
-                            self.expression(input, Expr::String(s), line)?;
+                            let spelling = self.ast.expr_text(s)?;
+                            self.expression(input, Expr::String(spelling), line)?;
                         }
                         Kind::Dots => {
                             if !self.vararg {
@@ -1647,14 +1641,15 @@ impl Parser {
                     self.expression(input, self.ast.unary(op, self.expr), line)?;
                 }
                 Task::Binary(min, line, left, op, op_line) => {
-                    self.expression(input, Expr::binary(op, left, self.expr, op_line), line)?;
+                    self.expression(input, Expr::Binary(op, left, self.expr, op_line), line)?;
                     self.tasks.try_push(Task::ExprLoop(min, line))?;
                 }
                 Task::Prefix => {
                     let line = self.line();
                     if self.kind() == Kind::Name {
                         let token = self.take();
-                        let id = self.expression(input, Expr::Name(token.text), line)?;
+                        let spelling = self.ast.expr_text(token.text)?;
+                        let id = self.expression(input, Expr::Name(spelling), line)?;
                         self.tasks.try_push(Task::Suffix(line, id))?;
                         self.tasks.try_push(Task::ResolveName(id, token.symbol))?;
                     } else if self.kind() == Kind::LParen {
@@ -1714,7 +1709,8 @@ impl Parser {
                 }
                 Task::FieldName(line, id, name, method) => {
                     let name = self.take_task_name(name);
-                    let key = self.expression(input, Expr::String(name), line)?;
+                    let spelling = self.ast.expr_text(name)?;
+                    let key = self.expression(input, Expr::String(spelling), line)?;
                     self.tasks.try_push(match method {
                         Some(method) => Task::FunctionFieldEnd(line, id, key, method),
                         None => Task::IndexEnd(line, id, key),
@@ -1753,8 +1749,8 @@ impl Parser {
                     let args = std::mem::take(&mut self.list);
                     let pending_name = self.take_task_name(name);
                     let name = self.ast.add_name(pending_name)?;
-                    let call =
-                        self.expression(input, Expr::Method(id, name, args, call_line), line)?;
+                    let expr = self.ast.method(id, name, args, call_line)?;
+                    let call = self.expression(input, expr, line)?;
                     self.tasks.try_push(Task::Suffix(line, call))?;
                 }
                 Task::CallEnd(line, id, call_line) => {
@@ -1778,7 +1774,8 @@ impl Parser {
                     }
                     Kind::String => {
                         let token = self.take();
-                        let id = self.expression(input, Expr::String(token.text), token.line)?;
+                        let spelling = self.ast.expr_text(token.text)?;
+                        let id = self.expression(input, Expr::String(spelling), token.line)?;
                         self.list = self.one(id)?;
                     }
                     _ => return Err(self.error("function arguments expected")),
@@ -1821,7 +1818,8 @@ impl Parser {
                             .is_some_and(|t| t.kind == Kind::Assign)
                     {
                         let token = self.take();
-                        let key = self.expression(input, Expr::String(token.text), token.line)?;
+                        let spelling = self.ast.expr_text(token.text)?;
+                        let key = self.expression(input, Expr::String(spelling), token.line)?;
                         self.tasks.try_push(Task::TableAssign(line, fields, key))?;
                     } else if self.kind() == Kind::LBracket {
                         self.take();
