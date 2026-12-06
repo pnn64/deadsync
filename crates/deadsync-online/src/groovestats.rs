@@ -1,5 +1,5 @@
 use crate::network::{self, NetworkError};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::fmt::Write as _;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -34,14 +34,21 @@ use deadsync_score::{
     leaderboard_score_10000, leaderboard_username_matches, score_import_entry_matches_profile,
     validate_score_import_credentials,
 };
-use serde::ser::SerializeMap as _;
-use std::collections::BTreeMap;
 
 mod read_wire;
+mod submit_request;
 mod submit_response;
+
 pub use read_wire::{
     LeaderboardApiEntry, LeaderboardApiPlayer, LeaderboardEventData, LeaderboardsApiResponse,
     NewSessionResponse, NewSessionServices,
+};
+use submit_request::{
+    GrooveStatsPlayerOptions, encode_player_options, submit_request_parts_from_players,
+};
+pub use submit_request::{
+    GrooveStatsJudgmentCounts, GrooveStatsRescoreCounts, GrooveStatsSubmitPlayerPayload,
+    GrooveStatsSubmitRequestParts,
 };
 pub use submit_response::{
     GrooveStatsSubmitApiAchievement, GrooveStatsSubmitApiAchievementReward, GrooveStatsSubmitApiEvent,
@@ -68,7 +75,6 @@ const GROOVESTATS_COMMENT_CAPACITY: usize = 128;
 // Covers the fixed QR fields plus ordinary service URLs and chart hashes.
 const GROOVESTATS_QR_URL_CAPACITY: usize = 192;
 // The fixed player-options schema currently serializes to fewer than 512 bytes.
-const GROOVESTATS_PLAYER_OPTIONS_CAPACITY: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Service {
@@ -956,27 +962,6 @@ pub fn fetch_validated_player_score_import_result(
         .map_err(|error| crate::boxed_request_error("API", error))
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsJudgmentCounts {
-    pub fantastic_plus: u32,
-    pub fantastic: u32,
-    pub excellent: u32,
-    pub great: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decent: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub way_off: Option<u32>,
-    pub miss: u32,
-    pub total_steps: u32,
-    pub holds_held: u32,
-    pub total_holds: u32,
-    pub mines_hit: u32,
-    pub total_mines: u32,
-    pub rolls_held: u32,
-    pub total_rolls: u32,
-}
-
 impl GrooveStatsJudgmentCounts {
     #[inline(always)]
     const fn optional_count(count: Option<u32>) -> u32 {
@@ -1032,17 +1017,6 @@ pub const fn judgment_counts_from_stats(
         rolls_held,
         total_rolls,
     }
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsRescoreCounts {
-    pub fantastic_plus: u32,
-    pub fantastic: u32,
-    pub excellent: u32,
-    pub great: u32,
-    pub decent: u32,
-    pub way_off: u32,
 }
 
 pub fn add_rescore_target(counts: &mut GrooveStatsRescoreCounts, judgment: &judgment::Judgment) {
@@ -1342,18 +1316,6 @@ where
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsSubmitPlayerPayload {
-    pub rate: u32,
-    pub score: u32,
-    pub judgment_counts: GrooveStatsJudgmentCounts,
-    pub rescore_counts: GrooveStatsRescoreCounts,
-    pub used_cmod: bool,
-    pub comment: String,
-    pub player_options: String,
 }
 
 pub struct GrooveStatsSubmitPlayerPayloadInput<'a> {
@@ -2124,74 +2086,13 @@ pub fn submit_gameplay_players(
     true
 }
 
-#[derive(Debug, Clone)]
-pub struct GrooveStatsSubmitRequestParts {
-    pub headers: Vec<(String, String)>,
-    pub query: Vec<(String, String)>,
-    /// Encoded JSON, ready to transmit without building an intermediate value tree.
-    pub body: Vec<u8>,
-}
-
 #[derive(Debug)]
 pub struct GrooveStatsSubmitRequest {
     pub players: Vec<GrooveStatsSubmitPlayerJob>,
     pub parts: GrooveStatsSubmitRequestParts,
 }
 
-struct SubmitBody<'a>(BTreeMap<u8, &'a GrooveStatsSubmitPlayerPayload>);
-
-impl Serialize for SubmitBody<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        struct PlayerKey(u8);
-        impl Serialize for PlayerKey {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_str(&format_args!("player{}", self.0))
-            }
-        }
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (&slot, payload) in &self.0 {
-            map.serialize_entry(&PlayerKey(slot), payload)?;
-        }
-        map.end()
-    }
-}
-
-fn submit_request_parts_from_players<'a>(
-    players: impl ExactSizeIterator<Item = (u8, &'a str, String, &'a GrooveStatsSubmitPlayerPayload)>,
-) -> GrooveStatsSubmitRequestParts {
-    let mut payloads = BTreeMap::new();
-    let mut headers = Vec::with_capacity(players.len());
-    let mut query = Vec::with_capacity(players.len() + 1);
-    query.push((
-        "maxLeaderboardResults".to_string(),
-        GROOVESTATS_SUBMIT_MAX_ENTRIES.to_string(),
-    ));
-    for (slot, chart_hash, api_key, payload) in players {
-        headers.push((format!("x-api-key-player-{slot}"), api_key));
-        query.push((format!("chartHashP{slot}"), chart_hash.to_string()));
-        // Match JSON object insertion: the last payload for a slot wins, while
-        // headers and query parameters keep their original order and duplicates.
-        payloads.insert(slot, payload);
-    }
-    // The fixed schema fits within 1 KiB/player, leaving space for ordinary
-    // escaping. Very large escaped strings can grow the output normally.
-    let capacity = payloads.values().fold(2usize, |size, payload| {
-        size + 1024 + payload.comment.len() + payload.player_options.len()
-    });
-    let mut body = Vec::with_capacity(capacity);
-    serde_json::to_writer(&mut body, &SubmitBody(payloads))
-        .expect("serialize GrooveStats submit body");
-    GrooveStatsSubmitRequestParts {
-        headers,
-        query,
-        body,
-    }
-}
-
 #[must_use]
-/// # Panics
-///
-/// Panics if serialization of the generated value fails.
 pub fn submit_request_parts(
     players: &[GrooveStatsSubmitPlayerRequest],
 ) -> GrooveStatsSubmitRequestParts {
@@ -3519,54 +3420,7 @@ pub const fn timing_windows_comment(setting: TimingWindowsOption) -> Option<&'st
     }
 }
 
-#[derive(Serialize)]
-struct GrooveStatsPlayerOptions {
-    #[serde(rename = "SpeedModType")]
-    speed_mod_type: u8,
-    #[serde(rename = "SpeedMod")]
-    speed_mod: f64,
-    #[serde(rename = "BackgroundFilter")]
-    background_filter: u8,
-    #[serde(rename = "HideTargets")]
-    hide_targets: bool,
-    #[serde(rename = "HideSongBG")]
-    hide_song_bg: bool,
-    #[serde(rename = "HideCombo")]
-    hide_combo: bool,
-    #[serde(rename = "HideLifebar")]
-    hide_lifebar: bool,
-    #[serde(rename = "HideScore")]
-    hide_score: bool,
-    #[serde(rename = "HideDanger")]
-    hide_danger: bool,
-    #[serde(rename = "HideComboExplosions")]
-    hide_combo_explosions: bool,
-    #[serde(rename = "ColumnFlashOnMiss")]
-    column_flash_on_miss: bool,
-    #[serde(rename = "SubtractiveScoring")]
-    subtractive_scoring: bool,
-    #[serde(rename = "Mini")]
-    mini: i32,
-    #[serde(rename = "VisualDelay")]
-    visual_delay: i32,
-    #[serde(rename = "Cover")]
-    cover: bool,
-    #[serde(rename = "NoMines")]
-    no_mines: bool,
-    #[serde(rename = "Reverse")]
-    reverse: bool,
-    #[serde(rename = "ShowFaPlusWindow")]
-    show_fa_plus_window: bool,
-    #[serde(rename = "ShowExScore")]
-    show_ex_score: bool,
-    #[serde(rename = "ShowFaPlusPane")]
-    show_fa_plus_pane: bool,
-}
-
 #[must_use]
-/// # Panics
-///
-/// Panics if serialization of the generated value fails.
 pub fn player_options_json(profile: &Profile) -> String {
     let (speed_mod_type, speed_mod) = match profile.scroll_speed {
         ScrollSpeedSetting::XMod(value) => (1, value),
@@ -3597,9 +3451,7 @@ pub fn player_options_json(profile: &Profile) -> String {
         subtractive_scoring: profile.subtractive_scoring,
         visual_delay: profile.visual_delay_ms,
     };
-    let mut json = Vec::with_capacity(GROOVESTATS_PLAYER_OPTIONS_CAPACITY);
-    serde_json::to_writer(&mut json, &options).expect("serialize GrooveStats playerOptions JSON");
-    String::from_utf8(json).expect("GrooveStats playerOptions JSON is UTF-8")
+    encode_player_options(&options)
 }
 
 #[cfg(test)]
@@ -4854,7 +4706,8 @@ mod tests {
             player_options: "{\"SpeedModType\":2,\"SpeedMod\":650}".to_string(),
         };
 
-        let value = serde_json::to_value(&payload).expect("serialize");
+        let value: serde_json::Value =
+            serde_json::from_str(&deadlib_serialize::json::to_string(&payload)).expect("serialize");
         assert_eq!(value["rate"], 150);
         assert_eq!(value["score"], 9_975);
         assert!(value.get("isFail").is_none());
@@ -4939,7 +4792,8 @@ mod tests {
             total_rolls: 8,
         };
 
-        let value = serde_json::to_value(&counts).expect("serialize");
+        let value: serde_json::Value =
+            serde_json::from_str(&deadlib_serialize::json::to_string(&counts)).expect("serialize");
         assert_eq!(value["fantasticPlus"], 8);
         assert_eq!(value["great"], 270);
         assert_eq!(value["totalSteps"], 394);

@@ -782,3 +782,61 @@ fn in_place_struct_decodes_nested_options_aliases_and_positional_defaults() {
         assert!(json::decode_str::<Parent>(input).is_err(), "{input}");
     }
 }
+
+#[test]
+fn packed_long_escape_preserves_ascii_and_utf8_at_chunk_boundaries() {
+    fn reference(text: &str) -> String {
+        use std::fmt::Write as _;
+        let mut result = String::from("\"");
+        for ch in text.chars() {
+            match ch {
+                '"' => result.push_str("\\\""),
+                '\\' => result.push_str("\\\\"),
+                '\n' => result.push_str("\\n"),
+                '\r' => result.push_str("\\r"),
+                '\t' => result.push_str("\\t"),
+                '\u{8}' => result.push_str("\\b"),
+                '\u{c}' => result.push_str("\\f"),
+                ch if ch <= '\u{1f}' => write!(&mut result, "\\u{:04x}", ch as u32).unwrap(),
+                ch => result.push(ch),
+            }
+        }
+        result.push('"');
+        result
+    }
+    let controls = (0..=31).map(|c| char::from(c as u8)).collect::<String>();
+    for n in (240..=272).chain(496..=528) {
+        for unicode in ["é", "音", "🎵"] {
+            let text = format!(
+                "\"\"\\{}{unicode}{}\\{}",
+                "a".repeat(n),
+                controls,
+                "a\"🎵".repeat(160)
+            );
+            let expected = reference(&text);
+            for prefix_len in [0, 1, 15, 16, 255] {
+                let prefix = "p".repeat(prefix_len);
+                let mut out = prefix.clone();
+                json::append_string(&mut out, &text);
+                assert_eq!(out, prefix + &expected);
+                assert_eq!(
+                    json::from_str(&out[prefix_len..]).unwrap().as_str(),
+                    Some(text.as_str())
+                );
+            }
+        }
+    }
+    for text in [
+        controls.repeat(512),
+        format!(
+            "{}{}{}",
+            controls.repeat(16),
+            "a".repeat(16384),
+            controls.repeat(16)
+        ),
+        format!("\"{}", "a".repeat(16384)),
+        format!("{}\n", "🎵".repeat(4096)),
+    ] {
+        assert_eq!(json::to_string(&text), reference(&text));
+    }
+}

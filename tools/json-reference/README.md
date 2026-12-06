@@ -28,6 +28,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_device
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_read
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_submit_response
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_submit_request
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -155,6 +156,14 @@ rounding and saturation, signed/unsigned boundaries, tier text, positional
 forms, nested defaults and duplicates, generated floats, every fixture
 prefix and byte mutations, and exact decode error categories and positions.
 It checks that the existing HTTP error and body-snippet boundary is kept.
+
+The GrooveStats submit request suite compares the actual native payload
+and player-options serializers and complete request-parts builder with the
+preceding Serde definitions. It checks exact compact/pretty bytes,
+omitted judgment counts, all option flags, generated f32/f64 values,
+nonfinite values, integer boundaries, Unicode and ASCII escapes, numeric
+slot ordering (including all 256 slot IDs), duplicate payload replacement,
+and unchanged header/query ordering and duplicates.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,
