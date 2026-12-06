@@ -390,6 +390,279 @@ mod tests {
     }
 
     #[test]
+    fn ffmpeg_style_positive_first_page_offset_keeps_pcm_and_seeks() {
+        use deadlib_audio_decode_ogg::{EOS, Page, encode_page};
+        use deadlib_audio_decode_vorbis::{SeekOptions, VorbisIndex};
+        use std::io::Cursor;
+
+        // Reproduce the framing without redistributing the original song:
+        // add its 360-frame timestamp offset to every audio page of existing
+        // assets. Leave the packet data (including EOS padding) unchanged.
+        const OFFSET: u64 = 360;
+        let sources = [
+            fixture_path()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("sounds/boom.ogg"),
+            fixture_path(),
+        ];
+        for (source, sparse) in sources.into_iter().zip([false, true]) {
+            let source = fs::read(source).unwrap();
+            let mut remaining = source.as_slice();
+            let mut clean = Vec::new();
+            let mut shifted = Vec::new();
+            let mut later_page = None;
+            let mut eos_start = 0;
+            while !remaining.is_empty() {
+                let (page, length) = Page::parse(remaining).unwrap();
+                remaining = &remaining[length..];
+                let mut header = page.header();
+                if header.sequence == 2 {
+                    assert!(page.completed_packets() > 2);
+                }
+                // Keep the large fixture just above the sparse threshold.
+                // A complete packet at this boundary needs no extra trim.
+                if sparse
+                    && clean.len() + length >= 1024 * 1024
+                    && page.completed_packets() != 0
+                    && page.lacing().last() != Some(&255)
+                    && header.granule_position != u64::MAX
+                {
+                    header.flags |= EOS;
+                }
+                clean.extend(encode_page(header, page.lacing(), page.body()).unwrap());
+                if header.sequence >= 2 && header.granule_position != u64::MAX {
+                    header.granule_position += OFFSET;
+                }
+                if header.sequence == 3 && !header.is_eos() {
+                    later_page = Some(shifted.len());
+                }
+                eos_start = shifted.len();
+                shifted.extend(encode_page(header, page.lacing(), page.body()).unwrap());
+                if header.is_eos() {
+                    break;
+                }
+            }
+            assert_eq!(shifted.len() >= 1024 * 1024, sparse);
+            assert!(VorbisIndex::read(&mut Cursor::new(&shifted), SeekOptions::default()).is_err());
+            let options = SeekOptions {
+                allow_initial_page_offset: true,
+                ..SeekOptions::default()
+            };
+            let index = VorbisIndex::read(&mut Cursor::new(&shifted), options).unwrap();
+            assert_eq!(index.streams()[0].end.emitted_start_granule, OFFSET);
+            if let Some(start) = later_page {
+                // A second marked audio page must confirm the initial
+                // offset; accepting positive origins must not mask drift.
+                let mut bad = shifted.clone();
+                let (page, length) = Page::parse(&bad[start..]).unwrap();
+                let mut header = page.header();
+                header.granule_position += 1;
+                let replacement = encode_page(header, page.lacing(), page.body()).unwrap();
+                bad[start..start + length].copy_from_slice(&replacement);
+                assert!(VorbisIndex::read(&mut Cursor::new(&bad), options).is_err());
+                assert!(
+                    VorbisIndex::probe_recovered_duration(&mut Cursor::new(&bad), options).is_err()
+                );
+            }
+
+            let id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+            let clean_file = TempFixture(std::env::temp_dir().join(format!(
+                "deadlib-vorbis-offset-clean-{}-{id}.ogg",
+                std::process::id()
+            )));
+            let shifted_file = TempFixture(std::env::temp_dir().join(format!(
+                "deadlib-vorbis-offset-shifted-{}-{id}.ogg",
+                std::process::id()
+            )));
+            fs::write(clean_file.path(), &clean).unwrap();
+            fs::write(shifted_file.path(), &shifted).unwrap();
+
+            let mut expected = open_file(clean_file.path()).unwrap();
+            let expected_pcm = read_all_samples(&mut expected.reader);
+            let mut actual = open_file(shifted_file.path()).unwrap();
+            let channels = actual.channels;
+            let frames = expected_pcm.len() as u64 / channels as u64;
+            let rate = f64::from(actual.sample_rate_hz);
+            assert_eq!(actual.frames_total_hint, Some(frames));
+            assert_eq!(actual.frames_total_hint, expected.frames_total_hint);
+            assert_eq!(
+                file_length_seconds(shifted_file.path()).unwrap(),
+                (frames as f64 / rate) as f32
+            );
+            if let Some(parallel) = actual.reader.try_load_parallel() {
+                assert_eq!(parallel.as_ref(), expected_pcm.as_slice());
+            }
+            assert_eq!(read_all_samples(&mut actual.reader), expected_pcm);
+
+            // Timed music playback and exact PCM-relative seeks must not
+            // insert the timestamp offset as silence or lose any overlap.
+            for target in [0, 1, 350, frames / 2, frames - 513, frames - 1] {
+                actual.reader.seek_frame(target).unwrap();
+                let mut packet = Vec::new();
+                let mut received = Vec::new();
+                while received.len() < 512 * channels {
+                    let Some(start) = actual
+                        .reader
+                        .read_playback_packet_into(&mut packet)
+                        .unwrap()
+                    else {
+                        break;
+                    };
+                    assert_eq!(start, target + (received.len() / channels) as u64);
+                    received.extend_from_slice(&packet);
+                }
+                received.truncate(512 * channels);
+                let begin = target as usize * channels;
+                let end = (begin + 512 * channels).min(expected_pcm.len());
+                assert_eq!(received, expected_pcm[begin..end]);
+            }
+            for target in [1.0, 360.25, frames as f64 / 2.0, frames as f64 - 512.0] {
+                let seconds = target / rate;
+                assert_eq!(
+                    snap_start_forward_to_packet(shifted_file.path(), seconds).unwrap(),
+                    previous_preview_start(shifted_file.path(), seconds, rate)
+                );
+            }
+            compare_reference_pcm(shifted_file.path(), &expected_pcm, channels, OFFSET);
+
+            // Missing EOS recovery must keep the same initial origin rather
+            // than treating it as extra decoded samples.
+            let truncated = TempFixture(std::env::temp_dir().join(format!(
+                "deadlib-vorbis-offset-truncated-{}-{id}.ogg",
+                std::process::id()
+            )));
+            fs::write(truncated.path(), &shifted[..eos_start]).unwrap();
+            let mut recovered = open_file(truncated.path()).unwrap();
+            let retained = recovered.frames_total_hint.unwrap();
+            assert!(retained < frames);
+            assert_eq!(
+                file_length_seconds(truncated.path()).unwrap(),
+                (retained as f64 / rate) as f32
+            );
+            assert_eq!(
+                read_all_samples(&mut recovered.reader),
+                expected_pcm[..retained as usize * channels]
+            );
+        }
+    }
+
+    fn compare_reference_pcm(path: &Path, pcm: &[i16], channels: usize, offset: u64) {
+        use symphonia::core::audio::{Audio, GenericAudioBufferRef};
+        use symphonia::core::codecs::audio::AudioDecoderOptions;
+
+        let mut reference = previous_demuxer(path);
+        let track = &reference.tracks()[0];
+        let mut decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(
+                track.codec_params.as_ref().unwrap().audio().unwrap(),
+                &AudioDecoderOptions::default(),
+            )
+            .unwrap();
+        let mut position = 0;
+        while let Some(packet) = reference.next_packet().unwrap() {
+            let GenericAudioBufferRef::F32(audio) = decoder.decode(&packet).unwrap() else {
+                panic!("expected float Vorbis PCM");
+            };
+            let frames = audio.frames();
+            if frames == 0 {
+                continue;
+            }
+            assert_eq!(
+                packet.pts.get() + packet.trim_start.get() as i64,
+                (offset + position as u64) as i64
+            );
+            assert_eq!(frames as u64, packet.dur.get());
+            for channel in 0..channels {
+                for (frame, &sample) in audio.plane(channel).unwrap().iter().enumerate() {
+                    let sample = (sample * 32_768.0).round_ties_even() as i16;
+                    let native = pcm[(position + frame) * channels + channel];
+                    assert!(
+                        native.abs_diff(sample) <= 1,
+                        "PCM mismatch at {position}+{frame}"
+                    );
+                }
+            }
+            position += frames;
+        }
+        assert_eq!(position * channels, pcm.len());
+    }
+
+    #[test]
+    #[ignore = "requires DEADLIB_VORBIS_OFFSET_FILE and ffmpeg on PATH"]
+    fn positive_offset_external_file_matches_reference_decoders() {
+        use deadlib_audio_decode_vorbis::{SeekOptions, VorbisIndex};
+        use std::io::BufReader;
+
+        let path = PathBuf::from(std::env::var_os("DEADLIB_VORBIS_OFFSET_FILE").unwrap());
+        let index = VorbisIndex::read(
+            &mut BufReader::new(fs::File::open(&path).unwrap()),
+            SeekOptions {
+                allow_initial_page_offset: true,
+                ..SeekOptions::default()
+            },
+        )
+        .unwrap();
+        let offset = index.streams()[0].end.emitted_start_granule;
+        assert!(offset > 0);
+        let mut opened = open_file(&path).unwrap();
+        let channels = opened.channels;
+        let rate = f64::from(opened.sample_rate_hz);
+        let parallel = opened.reader.try_load_parallel();
+        let pcm = read_all_samples(&mut opened.reader);
+        if let Some(parallel) = parallel {
+            assert_eq!(parallel.as_ref(), pcm.as_slice());
+        }
+        let frames = (pcm.len() / channels) as u64;
+        assert_eq!(opened.frames_total_hint, Some(frames));
+        assert_eq!(
+            file_length_seconds(&path).unwrap(),
+            (frames as f64 / rate) as f32
+        );
+        compare_reference_pcm(&path, &pcm, channels, offset);
+
+        let reference = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-map", "0:a:0", "-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        assert!(reference.status.success(), "{:?}", reference.stderr);
+        assert_eq!(reference.stdout.len(), pcm.len() * 2);
+        let max_difference = reference
+            .stdout
+            .chunks_exact(2)
+            .zip(&pcm)
+            .map(|(bytes, &sample)| sample.abs_diff(i16::from_le_bytes(bytes.try_into().unwrap())))
+            .max()
+            .unwrap();
+        assert!(
+            max_difference <= 1,
+            "FFmpeg PCM difference: {max_difference}"
+        );
+        for target in [1, frames / 5, frames / 2, frames - 1] {
+            opened.reader.seek_frame(target).unwrap();
+            let start = target as usize * channels;
+            let end = (start + SEEK_COMPARE_FRAMES * channels).min(pcm.len());
+            assert_eq!(
+                read_frames(&mut opened.reader, SEEK_COMPARE_FRAMES),
+                pcm[start..end]
+            );
+            let seconds = target as f64 / rate;
+            assert_eq!(
+                snap_start_forward_to_packet(&path, seconds).unwrap(),
+                previous_preview_start(&path, seconds, rate)
+            );
+        }
+        eprintln!(
+            "{}: {frames} PCM frames, offset {offset}, {rate} Hz; max FFmpeg i16 difference {max_difference}",
+            path.display()
+        );
+    }
+
+    #[test]
     #[ignore = "requires the pinned DEADLIB_LIBVORBIS_ORACLE executable"]
     fn playback_pcm16_matches_libvorbis_at_source_rate() {
         let oracle = std::env::var_os("DEADLIB_LIBVORBIS_ORACLE").expect("set oracle path");

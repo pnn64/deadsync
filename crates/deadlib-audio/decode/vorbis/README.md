@@ -92,6 +92,12 @@ using those modes and exact overlap increments, avoiding synthesis of earlier
 packets in the page interval. `SeekOptions::packet_preroll` defaults to true;
 false retains page-only landmarks to save this storage. Both return the same
 sample-accurate PCM. Vector capacity is included in `max_index_memory`.
+For compatibility with muxers that place multiple packets on a positive-offset
+first audio page, set `SeekOptions::allow_initial_page_offset`. The seekable
+scan infers the positive timestamp from that page's complete overlap count
+before emitting PCM; later granules and EOS padding remain validated. By
+default the Appendix A.2 framing requirement remains strict, as it does in the
+incremental streaming decoder.
 The index can be built
 separately and passed to `with_index`; `into_parts` preserves it for reuse with
 the exact same immutable source. Audio floor/residue errors are still detected
