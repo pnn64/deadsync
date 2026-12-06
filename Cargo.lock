@@ -1567,8 +1567,8 @@ dependencies = [
 name = "deadsync-chart"
 version = "0.1.0"
 dependencies = [
- "crc32fast",
  "deadlib-collection",
+ "deadlib-compress",
  "deadsync-core",
  "deadsync-rules",
  "memchr",

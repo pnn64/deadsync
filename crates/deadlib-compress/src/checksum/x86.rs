@@ -37,6 +37,171 @@ const fn quotient() -> i64 {
 const BARRETT_QUOTIENT: i64 = quotient();
 const REFLECTED_IEEE: i64 = (IEEE_POLYNOMIAL.reverse_bits() >> 31) as i64;
 
+// Powers for complete 16-byte blocks preceding the final eight bytes.
+const fn short_fold_keys() -> [[i64; 2]; 17] {
+    let mut keys = [[0; 2]; 17];
+    let mut n = 1;
+    while n < keys.len() {
+        let distance = n * 128;
+        keys[n] = [factor(distance + 32), factor(distance - 32)];
+        n += 1;
+    }
+    keys
+}
+
+const SHORT_FOLD_KEYS: [[i64; 2]; 17] = short_fold_keys();
+
+#[repr(C)]
+struct ShortPrefix {
+    mask: [u8; 16],
+    keys: [i64; 2],
+}
+
+const fn short_prefixes() -> [ShortPrefix; 241] {
+    let mut prefixes = [const {
+        ShortPrefix {
+            mask: [0; 16],
+            keys: [0; 2],
+        }
+    }; 241];
+    let mut n = 16;
+    while n <= 256 {
+        // Align complete blocks to the end of the input, leaving the
+        // final eight bytes as a standalone remainder.
+        let r = ((n - 9) & 15) + 1;
+        let mut i = 0;
+        while i < r {
+            prefixes[n - 16].mask[i] = 0xff;
+            i += 1;
+        }
+        let distance = (n - 8) * 8;
+        prefixes[n - 16].keys = [factor(distance + 32), factor(distance - 32)];
+        n += 1;
+    }
+    prefixes
+}
+
+const SHORT_PREFIXES: [ShortPrefix; 241] = short_prefixes();
+
+#[target_feature(enable = "pclmulqdq,sse2")]
+#[inline]
+unsafe fn hash_short_aligned<const N: usize>(bytes: &[u8]) -> u32 {
+    // SAFETY: the caller matches bytes.len() == (N + 1) * 16.
+    // The first and last eight bytes and the N intervening blocks
+    // are all disjoint, in-bounds loads.
+    unsafe {
+        let ptr = bytes.as_ptr();
+        let end = ptr.add(N * 16 + 8);
+        let first = _mm_xor_si128(_mm_loadl_epi64(ptr.cast()), _mm_cvtsi32_si128(-1));
+        const { assert!(N < 16) };
+        let mut a =
+            _mm_clmulepi64_si128::<0x00>(first, _mm_set_epi64x(0, const { factor(N * 128 + 96) }));
+        let mut b = _mm_loadl_epi64(end.cast());
+        for i in 0..N {
+            let block = _mm_loadu_si128(end.sub((i + 1) * 16).cast());
+            let key = SHORT_FOLD_KEYS[i + 1];
+            let value = step(block, _mm_setzero_si128(), _mm_set_epi64x(key[1], key[0]));
+            if i & 1 == 0 {
+                a = _mm_xor_si128(a, value);
+            } else {
+                b = _mm_xor_si128(b, value);
+            }
+        }
+        reduce_fold(_mm_xor_si128(a, b))
+    }
+}
+
+#[inline(always)]
+pub(super) fn hash(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 16 || !std::is_x86_feature_detected!("pclmulqdq") {
+        return None;
+    }
+    // SAFETY: the caller supplies at least 16 bytes; PCLMULQDQ is
+    // checked and SSE2 is baseline on x86-64. Array loads are bounded.
+    if bytes.len() <= 256 {
+        Some(unsafe { hash_short(bytes) })
+    } else {
+        Some(unsafe { fold(!0, bytes) })
+    }
+}
+
+#[target_feature(enable = "pclmulqdq,sse2")]
+unsafe fn hash_short(bytes: &[u8]) -> u32 {
+    let len = bytes.len();
+    // SAFETY: hash() restricts len to 16..=256. The first load is
+    // therefore complete, the table index is 0..=240, the final load
+    // reads the last eight bytes, and every preceding full block is
+    // within those two endpoints. No bytes outside the input are read.
+    unsafe {
+        if len <= 192 && len & 15 == 0 {
+            macro_rules! aligned {
+                ($($n:literal),*) => {
+                    match len / 16 - 1 {
+                        $($n => hash_short_aligned::<$n>(bytes),)*
+                        _ => unreachable!(),
+                    }
+                };
+            }
+            return aligned!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+        }
+        let ptr = bytes.as_ptr();
+        let end = ptr.add(len - 8);
+        let last = _mm_loadl_epi64(end.cast());
+        let prefix = SHORT_PREFIXES.get_unchecked(len - 16);
+        let initial = _mm_xor_si128(
+            _mm_and_si128(
+                _mm_loadu_si128(ptr.cast()),
+                _mm_loadu_si128(prefix.mask.as_ptr().cast()),
+            ),
+            _mm_cvtsi32_si128(-1),
+        );
+        // Each partial or full block is multiplied by the polynomial power
+        // corresponding to its byte distance from the final eight bytes.
+        // Even for prefixes shorter than four bytes the full initial
+        // state belongs in the first four lanes; CRC is linear.
+        let mut residue = step(
+            initial,
+            _mm_setzero_si128(),
+            _mm_loadu_si128(prefix.keys.as_ptr().cast()),
+        );
+        let count = (len - 9) / 16;
+        let mut p = end;
+        let keys = SHORT_FOLD_KEYS.get_unchecked(1..1 + count);
+        let mut other = last;
+        let (pairs, tail) = keys.as_chunks::<2>();
+        for pair in pairs {
+            p = p.sub(32);
+            residue = _mm_xor_si128(
+                residue,
+                step(
+                    _mm_loadu_si128(p.add(16).cast()),
+                    _mm_setzero_si128(),
+                    _mm_loadu_si128(pair[0].as_ptr().cast()),
+                ),
+            );
+            other = _mm_xor_si128(
+                other,
+                step(
+                    _mm_loadu_si128(p.cast()),
+                    _mm_setzero_si128(),
+                    _mm_loadu_si128(pair[1].as_ptr().cast()),
+                ),
+            );
+        }
+        if let Some(key) = tail.first() {
+            residue = _mm_xor_si128(
+                residue,
+                step(
+                    _mm_loadu_si128(p.sub(16).cast()),
+                    _mm_setzero_si128(),
+                    _mm_loadu_si128(key.as_ptr().cast()),
+                ),
+            );
+        }
+        reduce_fold(_mm_xor_si128(residue, other))
+    }
+}
+
 #[inline]
 pub(super) fn update(state: u32, bytes: &[u8]) -> Option<u32> {
     if bytes.len() >= 16 && std::is_x86_feature_detected!("pclmulqdq") {
@@ -92,12 +257,17 @@ fn finish_fold(residue: __m128i, tail: &[u8], k128: __m128i) -> u32 {
     // quotient floor(x^95 / G) to eliminate the high-degree terms.
     let left = _mm_clmulepi64_si128::<0x10>(residue, k128);
     let folded = _mm_xor_si128(left, _mm_srli_si128::<8>(residue));
+    super::update_tail(reduce_fold(folded), tail)
+}
+
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2")]
+fn reduce_fold(folded: __m128i) -> u32 {
     let constants = _mm_set_epi64x(REFLECTED_IEEE, BARRETT_QUOTIENT);
     let quotient = _mm_clmulepi64_si128::<0x00>(folded, constants);
     let multiple = _mm_clmulepi64_si128::<0x10>(quotient, constants);
     let remaining = _mm_xor_si128(folded, multiple);
-    let crc = _mm_cvtsi128_si32(_mm_srli_si128::<8>(remaining)) as u32;
-    super::update_tail(crc, tail)
+    _mm_cvtsi128_si32(_mm_srli_si128::<8>(remaining)) as u32
 }
 
 #[inline]

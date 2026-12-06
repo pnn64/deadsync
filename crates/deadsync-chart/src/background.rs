@@ -1,5 +1,5 @@
 use crate::song::{SongBackgroundChange, SongBackgroundChangeTarget, SongData};
-use crc32fast::hash as crc32;
+use deadlib_compress::checksum::crc32;
 use deadsync_core::timing::{ROWS_PER_BEAT, beat_to_note_row, note_row_to_beat};
 use deadsync_rules::timing::{
     TimeSignatureSegment, TimingData, TimingSegments, default_time_signature,
@@ -94,7 +94,9 @@ struct MovieCycle {
 
 impl MovieCycle {
     fn new(mut paths: Vec<PathBuf>, seed_text: &str) -> Self {
-        shuffle_paths(&mut paths, u64::from(crc32(seed_text.as_bytes())));
+        if paths.len() > 1 {
+            shuffle_paths(&mut paths, u64::from(crc32(seed_text.as_bytes())));
+        }
         paths.truncate(RANDOM_MOVIE_LIMIT);
         Self { paths, next: 0 }
     }
@@ -471,6 +473,29 @@ mod tests {
     #[test]
     fn crc32_matches_itg_hash_for_string() {
         assert_eq!(crc32(b"RandomMovies"), 0x67B4_79F8);
+    }
+
+    #[test]
+    fn movie_cycle_keeps_the_previous_crc_seed_order() {
+        let long_128 = "a".repeat(128);
+        let long_256 = "a".repeat(256);
+        for (seed, expected) in [
+            ("", [3, 7, 6, 5, 2, 9, 4, 8, 1, 0]),
+            ("RandomMovies", [3, 5, 4, 0, 1, 6, 2, 7, 8, 9]),
+            (r"C:\Games\Songs\Pack\Title", [2, 1, 6, 0, 7, 3, 8, 5, 4, 9]),
+            ("Songs/\u{65e5}\u{672c}\u{8a9e}/\u{661f}\u{306e}\u{66f2}", [2, 9, 8, 7, 4, 3, 6, 1, 0, 5]),
+            (&long_128, [3, 5, 6, 1, 0, 9, 8, 2, 4, 7]),
+            (&long_256, [5, 9, 3, 4, 8, 0, 6, 1, 2, 7]),
+        ] {
+            let paths: Vec<_> = (0..10).map(|i| path(&format!("{i}.avi"))).collect();
+            let expected: Vec<_> = expected.iter().map(|i| path(&format!("{i}.avi"))).collect();
+            let mut cycle = MovieCycle::new(paths, seed);
+            assert_eq!(cycle.paths, expected);
+            assert_eq!(cycle.next_path().as_ref(), expected.first());
+            let mut singleton = MovieCycle::new(vec![path("only.avi")], seed);
+            assert_eq!(singleton.next_path(), Some(path("only.avi")));
+            assert_eq!(singleton.next_path(), Some(path("only.avi")));
+        }
     }
 
     #[test]
