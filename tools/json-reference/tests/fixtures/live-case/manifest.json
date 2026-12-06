@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "name": "fixture-wgpu",
+  "data_dir": "C:\\Fixture\\曲-data",
+  "artifact_dir": "artifacts",
+  "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "simfile": "C:\\Fixture\\Songs\\曲\\chart.ssc",
+  "simfile_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "music_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "play_style": "dance-single",
+  "player_side": "p1",
+  "joined": [
+    true,
+    false
+  ],
+  "chart_difficulties": [
+    "Challenge",
+    "Challenge"
+  ],
+  "chart_hashes": [
+    "0123456789abcdef",
+    "fedcba9876543210"
+  ],
+  "music_rate": 1,
+  "autoplay": true,
+  "warmup_frames": 1600,
+  "measured_frames": 1200,
+  "expected_runtime": {
+    "renderer": "Vulkan (wgpu)",
+    "vsync": false,
+    "max_fps": 240,
+    "present_mode": "mailbox",
+    "display_mode": "Windowed",
+    "display_monitor": 0,
+    "display_name": "Fixture display 曲",
+    "display_width": 854,
+    "display_height": 480,
+    "display_refresh_millihertz": 240000,
+    "audio_device_index": null,
+    "audio_output_mode": "Shared",
+    "audio_sample_rate_hz": 48000,
+    "audio_backend": "wasapi-shared",
+    "audio_fallback_from_native": false
+  }
+}

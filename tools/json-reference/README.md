@@ -16,6 +16,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features updater-schemas --test release_cache_journal
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features score-schemas --test score_persistence
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test shell_persistence
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test perf_case
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -66,6 +67,12 @@ The shell-persistence suite compiles the actual native sync-analysis cache and
 coin bookkeeping schemas. It compares the old compact/pretty bytes, aliases
 and defaults (including legacy plot merging), malformed inputs, non-Unicode
 native path errors, fallible buffer reuse, and exact long-decimal f64 bits.
+
+The performance-case suite compiles the actual shell manifest, pacing report and
+artifact schemas alongside the original Serde types. It compares strict parse
+diagnostics, missing optional fields and positional forms, every prefix of a
+representative manifest, and exact compact/pretty result bytes for a sanitized
+real performance capture, including flattened phase-tail counters.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,
