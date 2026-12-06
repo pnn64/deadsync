@@ -22,6 +22,11 @@ FILES = [
     "attrib.lua", "verybig.lua",
 ]
 OVERFLOW_FIXTURE = "big.lua"
+# Pinned LuaJIT does not complete these unchanged Lua 5.1 fixtures. PUC Lua
+# is opt-in and only substitutes for these six, never for comparable tests.
+PUC_FALLBACK_FILES = frozenset({
+    "closure.lua", "vararg.lua", "strings.lua", "gc.lua", "db.lua", "errors.lua",
+})
 RETURNS = {"locals.lua": 5, "events.lua": 12, "attrib.lua": 27, "verybig.lua": 10}
 PGO_TRAINING = [name for name in FILES if name not in ("constructs.lua", "files.lua")]
 PGO_DYNAMIC = "independent_chunks.lua"
@@ -159,7 +164,46 @@ def build_luajit(source: Path, bench: Path, directory: Path, target: str | None)
                                                           "string.gfind": "string.gmatch"})
 
 
-def compare(rows: list[dict], files: list[str], samples: int, allocations: bool) -> dict:
+def build_puc_lua(source: Path, bench: Path, directory: Path, target: str | None) -> tuple[Path, dict]:
+    """Build the pinned reference from verified, privately staged sources."""
+    manifest = json.loads((bench / "puc-lua-source.json").read_text(encoding="utf-8"))
+    staged = directory / "puc-lua-source"
+    for name, expected in manifest["files"].items():
+        original = source / name
+        if not original.is_file() or sha256(original) != expected:
+            raise SystemExit(f"PUC Lua reference source checksum mismatch: {name}")
+        dest = staged / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original, dest)
+        if sha256(dest) != expected:
+            raise SystemExit(f"staged PUC Lua reference checksum mismatch: {name}")
+    arch = ["-m32"] if target == "i686-unknown-linux-gnu" else []
+    flags = " ".join(["-O3", "-Wall", "-DLUA_USE_LINUX", "-march=native", *arch])
+    build = ["make", "-C", str(staged / "src"), "-j2", "liblua.a", "CC=cc", f"CFLAGS={flags}"]
+    subprocess.run(build, check=True)
+    archive = staged / "src/liblua.a"
+    binary = directory / "official_puc_lua"
+    command = ["cc", *arch, "-std=c99", "-O2", "-Wall", "-Wextra",
+               "-DDEADLUA_PUC_REFERENCE", "-I", str(staged / "src"),
+               str(bench / "official_luajit.c"), str(archive), "-Wl,-E", "-lm", "-ldl",
+               "-o", str(binary)]
+    subprocess.run(command, check=True)
+    compiler = subprocess.run(["cc", "--version"], check=True, capture_output=True, text=True)
+    return binary, dict(source=str(source), **manifest, archive_sha256=sha256(archive),
+                        binary=str(binary), binary_sha256=sha256(binary),
+                        library_build_command=build, build_command=command,
+                        compiler=compiler.stdout.splitlines()[0], jit="not-available")
+
+
+def reference_by_fixture(files: list[str], luajit: bool, puc_lua: bool) -> dict[str, str]:
+    return {
+        name: "puc_lua" if puc_lua and name in PUC_FALLBACK_FILES else "luajit"
+        for name in files if luajit or (puc_lua and name in PUC_FALLBACK_FILES)
+    }
+
+
+def compare(rows: list[dict], files: list[str], samples: int, allocations: bool,
+            references: dict[str, str] | None = None) -> dict:
     by_run = {(row["file"], row["sample"], row["engine"]): row for row in rows}
 
     def value(row: dict, metric: str) -> int | None:
@@ -170,25 +214,27 @@ def compare(rows: list[dict], files: list[str], samples: int, allocations: bool)
 
     result = {}
     for name in files:
-        pairs = [(by_run.get((name, sample, "deadlua")), by_run.get((name, sample, "luajit")))
+        reference = "luajit" if references is None else references[name]
+        pairs = [(by_run.get((name, sample, "deadlua")), by_run.get((name, sample, reference)))
                  for sample in range(samples)]
         passed = [(rust, jit) for rust, jit in pairs if rust and jit
                   and rust["status"] == jit["status"] == "pass"]
         if len(passed) != samples:
-            result[name] = dict(status="incomplete", samples=len(passed))
+            result[name] = dict(status="incomplete", samples=len(passed), reference_engine=reference)
             continue
         metrics = {}
         for metric in ("requests", "growth_bytes") if allocations else ("cycles",):
             values = [(value(rust, metric), value(jit, metric)) for rust, jit in passed]
             if any(rust is None or jit is None or (metric == "cycles" and not min(rust, jit))
                    for rust, jit in values):
-                result[name] = dict(status="counter-unavailable", samples=len(passed))
+                result[name] = dict(status="counter-unavailable", samples=len(passed),
+                                    reference_engine=reference)
                 break
             ratios = [rust / jit if jit else (1.0 if rust == 0 else None)
                       for rust, jit in values]
             metrics[metric] = dict(
                 deadlua_median=statistics.median(rust for rust, _ in values),
-                luajit_median=statistics.median(jit for _, jit in values),
+                **{f"{reference}_median": statistics.median(jit for _, jit in values)},
                 median_ratio=None if None in ratios else statistics.median(ratios),
             )
         else:
@@ -201,8 +247,8 @@ def compare(rows: list[dict], files: list[str], samples: int, allocations: bool)
             }
             status = ("within-1-percent" if all(s == "within-1-percent"
                       for s in metric_status.values()) else "over-1-percent")
-            result[name] = dict(status=status, samples=len(passed), metrics=metrics,
-                                metric_status=metric_status)
+            result[name] = dict(status=status, samples=len(passed), reference_engine=reference,
+                                metrics=metrics, metric_status=metric_status)
     return result
 
 
@@ -400,6 +446,8 @@ def main() -> None:
                         help="Measure the explicit 32-bit Linux x86 ABI")
     parser.add_argument("--luajit-source", type=Path,
                         help="Measure against a checkout with a built src/libluajit.a (Linux x86-64)")
+    parser.add_argument("--puc-lua-source", type=Path,
+                        help="Use pinned PUC Lua 5.1.5 for the six incompatible LuaJIT fixtures")
     parser.add_argument("--require-parity", action="store_true",
                         help="Fail unless all requested files compare within 1%% in this mode")
     args = parser.parse_args()
@@ -411,8 +459,12 @@ def main() -> None:
         parser.error(f"profile file does not exist: {args.pgo_profile}")
     if args.pgo_profile_explicit_target and args.pgo_profile is None:
         parser.error("--pgo-profile-explicit-target requires --pgo-profile")
-    if args.require_parity and args.luajit_source is None:
-        parser.error("--require-parity requires --luajit-source")
+    references = reference_by_fixture(args.files, args.luajit_source is not None,
+                                      args.puc_lua_source is not None)
+    if args.puc_lua_source is not None and len(references) != len(set(args.files)):
+        parser.error("--puc-lua-source requires --luajit-source for fixtures outside the six PUC fallback files")
+    if args.require_parity and not references:
+        parser.error("--require-parity requires --luajit-source or --puc-lua-source")
     if args.target is not None and (sys.platform != "linux" or os.uname().machine != "x86_64"):
         parser.error("--target requires an x86-64 Linux host")
     if args.luajit_source is not None:
@@ -421,6 +473,13 @@ def main() -> None:
         args.luajit_source = args.luajit_source.resolve()
         if not (args.luajit_source / "src/libluajit.a").is_file():
             parser.error("--luajit-source requires a built src/libluajit.a")
+
+    if args.puc_lua_source is not None:
+        if sys.platform != "linux" or os.uname().machine != "x86_64":
+            parser.error("--puc-lua-source requires Linux x86-64")
+        args.puc_lua_source = args.puc_lua_source.resolve()
+        if not (args.puc_lua_source / "src/Makefile").is_file():
+            parser.error("--puc-lua-source requires the extracted Lua 5.1.5 release")
 
     bench = Path(__file__).resolve().parent
     root = bench.parents[2]
@@ -436,8 +495,10 @@ def main() -> None:
     paths = sorted((crate / "src").rglob("*.rs"))
     paths += [crate / "Cargo.toml", crate / "build.rs", crate / "examples/official_suite.rs",
               Path(__file__).resolve()]
-    if args.luajit_source is not None:
+    if references:
         paths.append(bench / "official_luajit.c")
+    if args.puc_lua_source is not None:
+        paths.append(bench / "puc-lua-source.json")
     if args.pgo:
         paths.append(bench / "pgo" / PGO_DYNAMIC)
     if args.pgo_independent:
@@ -482,9 +543,11 @@ def main() -> None:
     binary = directory / f"official_suite{suffix}"
     shutil.copy2(built, binary)
     engines = {"deadlua": binary}
-    lua_jit = None
-    if args.luajit_source is not None:
+    lua_jit = puc_lua = None
+    if "luajit" in references.values():
         engines["luajit"], lua_jit = build_luajit(args.luajit_source, bench, directory, args.target)
+    if "puc_lua" in references.values():
+        engines["puc_lua"], puc_lua = build_puc_lua(args.puc_lua_source, bench, directory, args.target)
     jobs = [(name, sample) for sample in range(args.samples) for name in args.files]
     order = random.Random(51051)
     order.shuffle(jobs)
@@ -509,8 +572,14 @@ def main() -> None:
         metadata["luajit"] = lua_jit
         if args.allocations:
             metadata["measurement"] += " and successful LuaJIT lua_Alloc requests during each fixture"
+    if puc_lua is not None:
+        metadata["puc_lua"] = puc_lua
+        if args.allocations:
+            metadata["measurement"] += " and successful PUC Lua lua_Alloc requests during each fixture"
+    if references:
+        metadata["reference_by_fixture"] = references
     for name, sample in jobs:
-        pair = list(engines)
+        pair = ["deadlua", references[name]] if name in references else ["deadlua"]
         order.shuffle(pair)
         for engine in pair:
             if (engine, name) in failed:
@@ -543,8 +612,8 @@ def main() -> None:
             median_cycles=statistics.median(cycles) if cycles else None,
         )
     metadata["summary"] = summary
-    if lua_jit is not None:
-        metadata["comparison"] = compare(rows, args.files, args.samples, args.allocations)
+    if references:
+        metadata["comparison"] = compare(rows, args.files, args.samples, args.allocations, references)
     output.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     print(output)
     if any(r["status"] == "fail" for r in rows):

@@ -65,6 +65,30 @@ fixture lacks comparable results, or when its median paired cycles (timing
 mode) or either request count or growth bytes (allocation mode) exceeds 101%
 of LuaJIT's. Each metric also has its own parity status in the JSON.
 
+The pinned LuaJIT does not complete six unmodified fixtures:
+`closure.lua`, `vararg.lua`, `strings.lua`, `gc.lua`, `db.lua`, and
+`errors.lua`. To compare those six against PUC Lua instead, opt in explicitly:
+
+```sh
+curl -LO https://www.lua.org/ftp/lua-5.1.5.tar.gz
+echo "2640fc56a795f29d28ef15e13c34a47e223960b0240e8cb0a82d9b0738695333  lua-5.1.5.tar.gz" | sha256sum -c -
+tar -xzf lua-5.1.5.tar.gz
+python crates/deadlib-lua/benches/run_lua51.py \
+  --luajit-source /path/to/luajit --puc-lua-source ./lua-5.1.5 --cpu 4 --samples 31
+python crates/deadlib-lua/benches/run_lua51.py \
+  --luajit-source /path/to/luajit --puc-lua-source ./lua-5.1.5 --cpu 4 --samples 3 --allocations
+```
+
+The runner validates every pinned PUC Lua source file, compiles its static
+library in a private directory with `-O3 -march=native`, and links the same
+benchmark driver without LuaJIT-specific JIT initialization. Its source
+checksums, build commands, library and executable hashes are recorded.
+The fixture-to-reference mapping is fixed: PUC Lua is used only for the six
+listed files, and all other files (including `big.lua`) still use LuaJIT.
+A failure is never silently retried on a different engine. With only those
+six files selected, `--puc-lua-source` can be used without `--luajit-source`.
+Both cycle and allocation results identify each fixture's reference engine.
+
 For a 32-bit comparison, install Rust's `i686-unknown-linux-gnu` target and
 build a separate LuaJIT checkout with `make CC="cc -m32" HOST_CC="cc -m32" BUILDMODE=static`.
 Pass `--target i686-unknown-linux-gnu` and that checkout's `--luajit-source`
