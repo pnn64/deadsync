@@ -53,8 +53,16 @@ impl<'a, const PRETTY: bool> Writer<'a, PRETTY> {
     #[inline]
     pub fn float64(&mut self, value: f64) {
         if value.is_finite() {
-            self.output
-                .push_str(float::Buffer::new().format_finite(value));
+            self.output.reserve(float::BUFFER_SIZE);
+            // SAFETY: the reservation guarantees writable storage for the
+            // formatter, which initializes only ASCII bytes. Publish the
+            // new length once formatting has completed.
+            unsafe {
+                let bytes = self.output.as_mut_vec();
+                let start = bytes.len();
+                let written = float::write_f64(value, bytes.as_mut_ptr().add(start));
+                bytes.set_len(start + written);
+            }
         } else {
             self.null();
         }
@@ -453,6 +461,16 @@ impl<T: Encode> Encode for Option<T> {
         } else {
             writer.null();
         }
+    }
+}
+
+impl<A: Encode, B: Encode> Encode for (A, B) {
+    #[inline]
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        writer.array(|array| {
+            array.element(&self.0);
+            array.element(&self.1);
+        });
     }
 }
 

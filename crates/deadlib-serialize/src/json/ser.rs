@@ -54,6 +54,11 @@ pub fn append<T: Encode + ?Sized>(out: &mut String, value: &T) {
     value.encode(&mut Writer::<false>::new(out));
 }
 
+/// Append a pretty JSON document to caller-owned output storage.
+pub fn append_pretty<T: Encode + ?Sized>(out: &mut String, value: &T) {
+    value.encode(&mut Writer::<true>::new(out));
+}
+
 /// Append a fallible native value to reusable output storage. Leave the
 /// original contents unchanged if conversion fails.
 pub fn try_append<E>(

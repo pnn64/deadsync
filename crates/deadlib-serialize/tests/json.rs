@@ -614,3 +614,17 @@ fn unsigned_bool_maps_append_compact_and_pretty() {
     );
     assert_eq!(&short, b"{}");
 }
+
+#[test]
+fn typed_pair_serializes_as_a_two_element_array() {
+    use deadlib_serialize::json;
+    let value = (24.488_208_770_752_f64, "Miss");
+    assert_eq!(json::to_string(&value), r#"[24.488208770752,"Miss"]"#);
+    assert_eq!(
+        json::to_string_pretty(&value),
+        "[\n  24.488208770752,\n  \"Miss\"\n]"
+    );
+    let mut output = "prefix:".to_owned();
+    json::append_pretty(&mut output, &value);
+    assert_eq!(output, "prefix:[\n  24.488208770752,\n  \"Miss\"\n]");
+}
