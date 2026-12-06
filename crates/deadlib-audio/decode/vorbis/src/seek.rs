@@ -39,6 +39,11 @@ pub struct SeekOptions {
     pub allow_zero_span_granules: bool,
     /// Retain completed audio packets with an unknown page granule.
     pub allow_missing_completed_granules: bool,
+    /// Accept a positive initial timestamp derived from the first marked
+    /// audio overlap page, even if the second audio packet did not flush
+    /// its page as required by Appendix A.2. Seekable readers can establish
+    /// this origin before returning PCM. Later granules must still agree.
+    pub allow_initial_page_offset: bool,
     pub eos_behavior: EosBehavior,
     pub residue2_layout: Residue2Layout,
     pub floor0_behavior: Floor0Behavior,
@@ -76,6 +81,7 @@ impl Default for SeekOptions {
             container_limits: container::Limits::default(),
             allow_zero_span_granules: false,
             allow_missing_completed_granules: false,
+            allow_initial_page_offset: false,
             eos_behavior: EosBehavior::Vorbis,
             residue2_layout: Residue2Layout::Interleaved,
             floor0_behavior: Floor0Behavior::Vorbis,
@@ -558,6 +564,32 @@ impl IndexBuilder {
                 } else {
                     (state.previous_size + block_size) / 4
                 };
+                // Some muxers (including FFmpeg's Ogg muxer) pack the second
+                // audio packet together with more packets even when the
+                // stream starts at a positive timestamp. The first marked
+                // overlap page determines the origin by its full raw span.
+                // No PCM has escaped the seekable header/mode scan, so the
+                // preceding overlaps can safely be assigned this timestamp.
+                // Do not reinterpret an EOS (which may contain padding), a
+                // later mismatch, or the explicit libvorbis reference clock.
+                if options.allow_initial_page_offset
+                    && options.eos_behavior == EosBehavior::Vorbis
+                    && !defer_clock
+                    && !header.is_eos()
+                    && packet.info.granule_position.is_some()
+                    && stream.marks.last().is_none_or(|mark| mark.raw_end == 0)
+                    && state.timing.origin.unwrap_or(0) == 0
+                {
+                    let raw_end = state
+                        .timing
+                        .raw_end
+                        .checked_add(frames as u64)
+                        .ok_or(Error::LimitExceeded("PCM frame position"))?;
+                    let end = granule(header.granule_position)?;
+                    if raw_end != 0 && end > raw_end {
+                        state.timing.origin = Some((end - raw_end) as i128);
+                    }
+                }
                 state.timing.advance(
                     state.timing.raw_end,
                     frames,

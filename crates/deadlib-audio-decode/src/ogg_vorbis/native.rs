@@ -66,6 +66,7 @@ impl Decoder {
 fn seek_options(allow_missing_completed_granules: bool) -> SeekOptions {
     SeekOptions {
         allow_missing_completed_granules,
+        allow_initial_page_offset: true,
         allow_zero_span_granules: true,
         allow_empty_codebooks: true,
         codebook_behavior: CodebookBehavior::Libvorbis,
@@ -103,7 +104,8 @@ pub(crate) fn open_file_from(path: &Path, mut file: File) -> Result<OpenFile> {
     let input = BufReader::with_capacity(64 * 1024, file);
     let decoder = crate::probe_context::with_probe_log_scope(path, || {
         // Missing timestamps can occur beyond the legacy classification probe.
-        // They do not invalidate CRC-verified packets; later known granules
+        // They do not invalidate CRC-verified packets. The first marked audio
+        // page can also establish a positive clock origin; later known granules
         // still validate the accumulated timing.
         let options = seek_options(true);
         let prefer_linear = !legacy
@@ -398,10 +400,26 @@ impl Reader {
                     out.complete()
                 })
                 .ok()?;
-            let mut decoder = OggReader::with_options(bytes, stream_options());
             let mut out = BlockOutput::new(id, &self.order, head, 0);
             let leading = (|| {
-                while !out.done() && decoder.read_next(|event| out.write(event)).ok()? {}
+                if stream.end.emitted_start_granule != 0 {
+                    // The streaming reader cannot retroactively timestamp
+                    // overlaps on a multi-packet positive-offset first page.
+                    // Use the same seekable timing policy for both halves.
+                    let mut decoder =
+                        OggSeekReader::with_options(Cursor::new(bytes), seek_options(true)).ok()?;
+                    let selected = decoder.selected();
+                    if selected.info.id != id
+                        || selected.info.identification != stream.info.identification
+                        || selected.end != stream.end
+                    {
+                        return None;
+                    }
+                    while !out.done() && decoder.read_next(|event| out.write(event)).ok()? {}
+                } else {
+                    let mut decoder = OggReader::with_options(bytes, stream_options());
+                    while !out.done() && decoder.read_next(|event| out.write(event)).ok()? {}
+                }
                 out.complete()
             })();
             let trailing = worker.join().ok()?;
