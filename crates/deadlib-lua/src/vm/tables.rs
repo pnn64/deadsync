@@ -164,8 +164,12 @@ impl Vm {
                 let mut output = self.try_take_buffer(0)?;
                 let separator = &self.strings.bytes[slot_index(separator.0)];
                 let storage = &self.tables[slot_index(table.0)];
-                if let Some(array) = storage.array_slice(first, last) {
-                    self.concat_values(&mut output, separator, first, array.iter().copied())?;
+                if let Some((id, count)) = storage.repeated_string_range(first, last) {
+                    self.fill_repeated_concat(&mut output, separator, id, count)?;
+                } else if let Some(array) = storage.array_slice(first, last) {
+                    if !self.concat_repeated_string(&mut output, separator, array)? {
+                        self.concat_values(&mut output, separator, first, array.iter().copied())?;
+                    }
                 } else {
                     let values = (first..=last).map(|index| storage.get(key(index)));
                     self.concat_values(&mut output, separator, first, values)?;
@@ -177,6 +181,69 @@ impl Vm {
         self.registers[base] = value;
         Ok(1)
     }
+    #[cold]
+    #[inline(never)]
+    fn concat_repeated_string(
+        &self,
+        output: &mut Buffer<u8>,
+        separator: &[u8],
+        values: &[Value],
+    ) -> Result<bool, Error> {
+        if values.len() < 32 || !output.memory().uses_global_allocator() {
+            return Ok(false);
+        }
+        let Value::String(id) = values[0] else {
+            return Ok(false);
+        };
+        if !values[1..].iter().all(|&value| value == Value::String(id)) {
+            return Ok(false);
+        }
+        self.fill_repeated_concat(output, separator, id, values.len())?;
+        Ok(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_repeated_concat(
+        &self,
+        output: &mut Buffer<u8>,
+        separator: &[u8],
+        id: StringId,
+        count: usize,
+    ) -> Result<(), Error> {
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = &self.strings.bytes[slot_index(id.0)];
+        if count == 1 {
+            return output.try_extend_from_slice(bytes);
+        }
+        let unit = bytes
+            .len()
+            .checked_add(separator.len())
+            .ok_or_else(Error::memory)?;
+        let length = unit
+            .checked_mul(count - 1)
+            .and_then(|prefix| prefix.checked_add(bytes.len()))
+            .ok_or_else(Error::memory)?;
+        if length == 0 {
+            return Ok(());
+        }
+        output.try_reserve_exact(length)?;
+        output.extend_from_slice(bytes);
+        output.extend_from_slice(separator);
+        output.resize(length, 0);
+        // The first complete unit is the seed. Double the initialized prefix
+        // until the final (separator-free) string is copied.
+        let mut copied = unit;
+        while copied < length {
+            let count = copied.min(length - copied);
+            output.copy_within(..count, copied);
+            copied += count;
+        }
+        Ok(())
+    }
+
     fn concat_values(
         &self,
         output: &mut Buffer<u8>,

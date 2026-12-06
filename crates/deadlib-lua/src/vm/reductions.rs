@@ -17,6 +17,7 @@ mod fresh_array;
 mod indexed_comparisons;
 mod pairs_count;
 mod periodic;
+mod repeated_strings;
 mod substring;
 pub(super) mod while_numeric;
 
@@ -701,6 +702,14 @@ impl Vm {
         let start_pc = loop_instruction.c as usize;
         let body = code.get(start_pc..loop_pc)?;
         if let Some(reduction) = self.reduce_scalar_index_writes(base, control, body, prototype) {
+            return Some(reduction);
+        }
+        if body
+            .first()
+            .is_some_and(|first| matches!(first.op, Op::SetTable | Op::Load))
+            && let Some(reduction) =
+                self.reduce_repeated_string_array(base, control, body, program, prototype_index)
+        {
             return Some(reduction);
         }
         if body.first().is_some_and(|first| first.op == Op::GetGlobal)

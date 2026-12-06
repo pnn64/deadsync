@@ -133,7 +133,9 @@ impl Parser {
         source_len: usize,
         work: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        if !(128..=512).contains(&(source_len / 32 + 8))
+        // The same bounded stack arenas cover smaller multi-statement
+        // sources without separate temporary heap allocations.
+        if !(32..=512).contains(&(source_len / 32 + 8))
             || source_len / 64 + 4 > 256
             || crate::memory::compilation::active()
             || (self.ast.exprs.capacity() != 0
