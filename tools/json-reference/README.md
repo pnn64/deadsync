@@ -17,6 +17,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features score-schemas --test score_persistence
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test shell_persistence
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test perf_case
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test pack_browser
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -73,6 +74,12 @@ artifact schemas alongside the original Serde types. It compares strict parse
 diagnostics, missing optional fields and positional forms, every prefix of a
 representative manifest, and exact compact/pretty result bytes for a sanitized
 real performance capture, including flattened phase-tail counters.
+
+The pack-browser suite compares the production popularity, normal/exact-credit
+search and datatables detail readers with the preceding Serde schemas and
+Value-based extraction. It checks the captured response shapes, every prefix,
+byte mutations, duplicate data keys, type coercion, ignored value validity,
+long and escaped strings, and exact parse results and diagnostics.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

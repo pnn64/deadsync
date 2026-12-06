@@ -380,3 +380,62 @@ fn fallible_append_preserves_reusable_output_on_error() {
     .unwrap();
     assert_eq!(output, "prefix\"success\"");
 }
+
+#[test]
+fn checked_projection_validates_and_preserves_strings() {
+    #[derive(Debug)]
+    struct Projected(Option<String>);
+    impl<'a> json::Decode<'a> for Projected {
+        fn decode<const UTF8: bool>(
+            reader: &mut json::Reader<'a, UTF8>,
+        ) -> json::DecodeResult<Self> {
+            reader.project_string(str::to_owned).map(Self)
+        }
+    }
+    #[derive(Debug)]
+    struct Skipped;
+    impl<'a> json::Decode<'a> for Skipped {
+        fn decode<const UTF8: bool>(
+            reader: &mut json::Reader<'a, UTF8>,
+        ) -> json::DecodeResult<Self> {
+            reader.skip_checked()?;
+            Ok(Self)
+        }
+    }
+    let mut samples = vec![
+        br#""plain""#.to_vec(),
+        br#""escaped \"quotes\" \\ and \/""#.to_vec(),
+        br#""\ud83d\ude42\n\t""#.to_vec(),
+        br#""\ud800""#.to_vec(),
+        b"\"raw\x01control\"".to_vec(),
+        b"\"bad\xffutf8\"".to_vec(),
+        br#"[1,2,{"x":"\u1234"}]"#.to_vec(),
+        b"1e9999".to_vec(),
+        b"{}".to_vec(),
+        b"null".to_vec(),
+        b"\"unfinished\\".to_vec(),
+    ];
+    for size in [1019, 1023, 1024, 1025, 4096] {
+        let text = format!("{}\\\"/path\t{}", "x".repeat(size), '\u{e9}');
+        samples.push(json::to_vec(&text));
+    }
+    for raw in samples {
+        let expected = json::from_slice(&raw);
+        let projected = json::decode_slice::<Projected>(&raw);
+        let skipped = json::decode_slice::<Skipped>(&raw);
+        match expected {
+            Ok(value) => {
+                assert_eq!(projected.unwrap().0.as_deref(), value.as_str());
+                assert!(skipped.is_ok());
+                if let Some(text) = value.as_str() {
+                    let path = json::decode_slice::<std::path::PathBuf>(&raw).unwrap();
+                    assert_eq!(path, std::path::PathBuf::from(text));
+                }
+            }
+            Err(error) => {
+                assert_eq!(projected.unwrap_err().to_string(), error.to_string());
+                assert_eq!(skipped.unwrap_err().to_string(), error.to_string());
+            }
+        }
+    }
+}

@@ -33,6 +33,10 @@ use crate::network;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread;
 
+mod wire;
+pub use wire::PopularPack;
+use wire::parse_response;
+
 const POPULAR_URL: &str = "https://api.arrowcloud.dance/packs";
 /// The API clamps anything larger to 100 without saying so.
 const PAGE_LIMIT: usize = 100;
@@ -40,19 +44,6 @@ const PAGE_LIMIT: usize = 100;
 /// forever. Four pages covers the catalogue today.
 const MAX_PAGES: usize = 12;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-
-/// One pack in the ranking.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PopularPack {
-    pub name: String,
-    /// arrowcloud's own score. Ordering by this rather than by arrival order
-    /// is what makes the ranking independent of how the walk went.
-    pub popularity: f64,
-    pub simfile_count: u32,
-    /// The smallest banner the service offers, which is the one worth
-    /// fetching for artwork nothing draws above 104px.
-    pub banner_url: Option<String>,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PopularPhase {
@@ -167,8 +158,7 @@ fn fetch_all() -> Result<Vec<PopularPack>, String> {
             .map_err(|error| format!("{:?}", network::error_from_ureq(error)))?;
         let body = network::read_text_body_bounded(response, MAX_BODY_BYTES)
             .map_err(|error| format!("{error:?}"))?;
-        let parsed: Response =
-            serde_json::from_str(body.as_str()).map_err(|error| format!("ranking: {error}"))?;
+        let parsed = parse_response(body.as_str())?;
 
         let count = parsed.data.len();
         for entry in parsed.data {
@@ -200,58 +190,6 @@ fn page_url(page: usize) -> String {
 
 // --- the response -------------------------------------------------------------
 
-#[derive(serde::Deserialize)]
-struct Response {
-    #[serde(default)]
-    data: Vec<Entry>,
-    #[serde(default)]
-    meta: Meta,
-}
-
-#[derive(Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Meta {
-    #[serde(default)]
-    has_next_page: bool,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Entry {
-    name: String,
-    #[serde(default)]
-    popularity: f64,
-    #[serde(default)]
-    simfile_count: u32,
-    #[serde(default)]
-    banner_url: Option<String>,
-    #[serde(default)]
-    md_banner_url: Option<String>,
-    #[serde(default)]
-    sm_banner_url: Option<String>,
-}
-
-impl Entry {
-    /// The pack and the smallest banner it actually serves.
-    ///
-    /// Only the flat fields. `bannerVariants` advertises much smaller JPEGs
-    /// but points them at an older upload folder that answers 403, so reading
-    /// it produced cards that spun forever -- see the note at the top of this
-    /// file. When the small and medium fields are null, as they are for most
-    /// entries, the full-size PNG is the one that exists.
-    fn into_pack(self) -> PopularPack {
-        PopularPack {
-            name: self.name,
-            popularity: self.popularity,
-            simfile_count: self.simfile_count,
-            banner_url: self
-                .sm_banner_url
-                .or(self.md_banner_url)
-                .or(self.banner_url),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,8 +215,8 @@ mod tests {
       "filters": {"orderBy": "popularity", "orderDirection": "desc"}
     }"#;
 
-    fn parse(body: &str) -> Response {
-        serde_json::from_str(body).expect("the ranking's own shape")
+    fn parse(body: &str) -> wire::Response {
+        parse_response(body).expect("the ranking's own shape")
     }
 
     #[test]
@@ -302,7 +240,7 @@ mod tests {
     /// twenty-four.
     #[test]
     fn the_smallest_banner_that_actually_serves_is_preferred() {
-        let packs: Vec<_> = parse(PAGE).data.into_iter().map(Entry::into_pack).collect();
+        let packs: Vec<_> = parse(PAGE).data.into_iter().map(wire::Entry::into_pack).collect();
 
         // small and medium are null, so the full-size PNG is the one that
         // exists -- NOT the small jpeg the variants advertise

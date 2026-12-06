@@ -1704,6 +1704,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "deadlib-net",
+ "deadlib-serialize",
  "deadlib-text",
  "deadsync-chart",
  "deadsync-config",

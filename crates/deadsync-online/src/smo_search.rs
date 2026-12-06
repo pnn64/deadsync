@@ -28,6 +28,10 @@ use crate::network;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread;
 
+mod wire;
+pub(crate) use wire::CreditPack;
+use wire::{SearchResult, parse_exact_credit, parse_search};
+
 const SEARCH_URL: &str = "https://stepmaniaonline.net/api/search/";
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -364,26 +368,9 @@ fn strip_index(text: &str) -> &str {
 
 // --- the endpoint -------------------------------------------------------------
 
-#[derive(Clone, Debug, serde::Deserialize)]
-struct SearchResult {
-    id: u64,
-    #[serde(default)]
-    songs_count: usize,
-    #[serde(default)]
-    matching_songs: Vec<String>,
-}
-
-#[derive(serde::Deserialize)]
-struct SearchResponse {
-    #[serde(default)]
-    results: Vec<SearchResult>,
-}
-
 fn fetch(agent: &network::HttpAgent, query: &str, kind: &str) -> Result<Vec<SearchResult>, String> {
     let body = fetch_body(agent, query, kind, false)?;
-    let parsed: SearchResponse =
-        serde_json::from_str(body.as_str()).map_err(|error| format!("search response: {error}"))?;
-    Ok(parsed.results)
+    parse_search(body.as_str())
 }
 
 fn fetch_body(
@@ -406,52 +393,6 @@ fn fetch_body(
 
 // --- whole credits, for Rip Packs ----------------------------------------------
 
-/// A pack the site credits somebody in, by their whole credit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CreditPack {
-    pub(crate) id: u64,
-    pub(crate) name: String,
-    /// The games the site says it charts for -- `dance`, `pump` -- or `None`
-    /// when it says nothing.
-    pub(crate) types: Option<Vec<String>>,
-    pub(crate) songs_count: usize,
-    /// The songs in it credited to them, by title.
-    pub(crate) matching_songs: Vec<String>,
-}
-
-impl CreditPack {
-    /// Whether it is a pack for a dance pad at all. A pack the site gives no
-    /// type is kept, as the relay kept it: absent data is not a foreign game.
-    pub(crate) fn is_dance(&self) -> bool {
-        self.types.as_ref().is_none_or(|types| {
-            types
-                .iter()
-                .any(|kind| kind.trim().eq_ignore_ascii_case("dance"))
-        })
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct ExactResult {
-    id: u64,
-    #[serde(default)]
-    name: String,
-    /// A list of game names on every response seen; read loosely all the
-    /// same, so an odd one costs the pack its type rather than the search.
-    #[serde(default, rename = "type")]
-    types: Option<serde_json::Value>,
-    #[serde(default)]
-    songs_count: usize,
-    #[serde(default)]
-    matching_songs: Vec<String>,
-}
-
-#[derive(serde::Deserialize)]
-struct ExactResponse {
-    #[serde(default)]
-    results: Vec<ExactResult>,
-}
-
 /// The packs that credit a chart to exactly `credit` -- the whole credit,
 /// case aside, which is the site's own `exact=1` -- and which songs. Rip
 /// Packs builds an author's pool from this. Blocks on the network; worker
@@ -462,32 +403,6 @@ pub(crate) fn exact_credit_packs(
 ) -> Result<Vec<CreditPack>, String> {
     let body = fetch_body(agent, credit, "credit", true)?;
     parse_exact_credit(&body)
-}
-
-fn parse_exact_credit(body: &str) -> Result<Vec<CreditPack>, String> {
-    let parsed: ExactResponse =
-        serde_json::from_str(body).map_err(|error| format!("search response: {error}"))?;
-    Ok(parsed
-        .results
-        .into_iter()
-        .map(|result| CreditPack {
-            id: result.id,
-            name: result.name,
-            types: match result.types {
-                Some(serde_json::Value::Array(kinds)) => Some(
-                    kinds
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .collect(),
-                ),
-                Some(serde_json::Value::String(kind)) => Some(vec![kind]),
-                _ => None,
-            },
-            songs_count: result.songs_count,
-            matching_songs: result.matching_songs,
-        })
-        .collect())
 }
 
 /// Percent-encode a query for a URL.
@@ -595,11 +510,11 @@ mod tests {
     fn the_response_shape_is_the_sites_own() {
         let body = r#"{"results":[{"id":8851,"name":"4 Arrows","songs_count":11,
             "type":["dance"],"matching_songs":["[11] RED Zone.","[12] Cowbell"]}]}"#;
-        let parsed: SearchResponse = serde_json::from_str(body).unwrap();
-        assert_eq!(parsed.results.len(), 1);
-        assert_eq!(parsed.results[0].id, 8851);
-        assert_eq!(parsed.results[0].songs_count, 11);
-        assert_eq!(parsed.results[0].matching_songs.len(), 2);
+        let parsed = parse_search(body).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, 8851);
+        assert_eq!(parsed[0].songs_count, 11);
+        assert_eq!(parsed[0].matching_songs.len(), 2);
     }
 
     /// `/api/search/?query=Mad%20Matt&type=credit&exact=1`, three of its 164
