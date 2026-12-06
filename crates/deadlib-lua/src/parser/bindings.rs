@@ -11,6 +11,32 @@ use crate::{
 const NONE: u32 = u32::MAX;
 const MAX_UPVALUES: u8 = 60;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BindingFault {
+    Memory,
+    UpvalueLimit(u32),
+}
+type BindingResult<T = ()> = Result<T, BindingFault>;
+impl From<Error> for BindingFault {
+    #[cold]
+    fn from(error: Error) -> Self {
+        // Binding storage can fail only on allocation. The one resource
+        // diagnostic below is represented by its line, not another Error.
+        debug_assert_eq!(error, Error::memory());
+        Self::Memory
+    }
+}
+impl BindingFault {
+    #[cold]
+    fn into_error(self) -> Error {
+        match self {
+            Self::Memory => Error::memory(),
+            Self::UpvalueLimit(line) => Error::new_static(ErrorKind::Limit, line, "upvalue limit"),
+        }
+    }
+}
+const _: () = assert!(std::mem::size_of::<BindingFault>() <= 8);
+
 pub(super) enum Reference {
     Local { register: u16, visible: u8 },
     Upvalue,
@@ -203,6 +229,15 @@ impl Bindings {
         }
     }
     pub(super) fn intern(&mut self, input: &[u8], start: usize, end: usize) -> Result<u32, Error> {
+        self.intern_compact(input, start, end)
+            .map_err(BindingFault::into_error)
+    }
+    pub(super) fn intern_compact(
+        &mut self,
+        input: &[u8],
+        start: usize,
+        end: usize,
+    ) -> BindingResult<u32> {
         let bytes = &input[start..end];
         if let Some(id) = self.last_token
             && self.bytes(input, id) == bytes
@@ -285,21 +320,29 @@ impl Bindings {
             _ => self.names[symbol as usize - 2].hash,
         }
     }
-    pub(super) fn intern_lexeme(&mut self, input: &[u8], name: &Lexeme) -> Result<u32, Error> {
+    pub(super) fn intern_lexeme_compact(
+        &mut self,
+        input: &[u8],
+        name: &Lexeme,
+    ) -> BindingResult<u32> {
         if let Lexeme::Source { start, end, .. } = *name {
-            self.intern(input, start as usize, end as usize)
+            self.intern_compact(input, start as usize, end as usize)
         } else {
             // Synthesized parameters and heap-backed names already have a symbol.
             Ok(self.name(input, name.bytes(input)))
         }
     }
     pub(super) fn declare(&mut self, input: &[u8], name: &Lexeme) -> Result<(), Error> {
-        let symbol = self.intern_lexeme(input, name)?;
+        self.declare_compact(input, name)
+            .map_err(BindingFault::into_error)
+    }
+    pub(super) fn declare_compact(&mut self, input: &[u8], name: &Lexeme) -> BindingResult<()> {
+        let symbol = self.intern_lexeme_compact(input, name)?;
         self.declare_symbol(symbol)
     }
-    fn declare_symbol(&mut self, symbol: u32) -> Result<(), Error> {
+    fn declare_symbol(&mut self, symbol: u32) -> BindingResult<()> {
         let visible = self.next_visible();
-        self.locals.try_push(Local { symbol, visible })
+        Ok(self.locals.try_push(Local { symbol, visible })?)
     }
     fn next_visible(&self) -> u8 {
         self.locals[self.scopes.last().unwrap().base..]
@@ -307,6 +350,9 @@ impl Bindings {
             .map_or(0, |local| local.visible + u8::from(local.symbol != NONE))
     }
     pub(super) fn hidden(&mut self, count: usize) -> Result<(), Error> {
+        self.hidden_compact(count).map_err(BindingFault::into_error)
+    }
+    pub(super) fn hidden_compact(&mut self, count: usize) -> BindingResult<()> {
         let visible = self.next_visible();
         self.locals.try_resize_copy(
             self.locals.len() + count,
@@ -328,6 +374,16 @@ impl Bindings {
         params: &[Lexeme],
         vararg: bool,
     ) -> Result<(), Error> {
+        self.enter_compact(input, line, params, vararg)
+            .map_err(BindingFault::into_error)
+    }
+    pub(super) fn enter_compact(
+        &mut self,
+        input: &[u8],
+        line: u32,
+        params: &[Lexeme],
+        vararg: bool,
+    ) -> BindingResult<()> {
         self.scopes.try_push(Scope {
             base: self.locals.len(),
             head: NONE,
@@ -335,7 +391,7 @@ impl Bindings {
             line,
         })?;
         for param in params {
-            self.declare(input, param)?;
+            self.declare_compact(input, param)?;
         }
         if vararg {
             self.declare_symbol(0)?;
@@ -372,6 +428,10 @@ impl Bindings {
     /// Return the first overflowing function's definition line. Captures must
     /// propagate from the owning scope outwards, as for nested closures in 5.1.
     pub(super) fn reference_symbol(&mut self, name: u32) -> Result<Reference, Error> {
+        self.reference_symbol_compact(name)
+            .map_err(BindingFault::into_error)
+    }
+    pub(super) fn reference_symbol_compact(&mut self, name: u32) -> BindingResult<Reference> {
         let mut end = self.locals.len();
         let mut owner = None;
         for index in (0..self.scopes.len()).rev() {
@@ -398,11 +458,7 @@ impl Bindings {
         }; // Global.
         for scope in owner + 1..self.scopes.len() {
             if self.scopes[scope].count == MAX_UPVALUES {
-                return Err(Error::new_static(
-                    ErrorKind::Limit,
-                    self.scopes[scope].line,
-                    "upvalue limit",
-                ));
+                return Err(BindingFault::UpvalueLimit(self.scopes[scope].line));
             }
             let capture = Capture {
                 name,
