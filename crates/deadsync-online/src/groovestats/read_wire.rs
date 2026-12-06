@@ -4,9 +4,6 @@ use deadlib_serialize::{
     json::{DecodeResult, Reader},
     json_decode_struct,
 };
-// The shared entry is still read by the preceding Serde submit response.
-// Its derive is removed when that remaining endpoint migrates.
-use serde::Deserialize;
 
 #[derive(Debug, Clone)]
 pub struct NewSessionServices {
@@ -42,26 +39,16 @@ pub struct LeaderboardEventData {
     pub itl_leaderboard: Vec<LeaderboardApiEntry>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct LeaderboardApiEntry {
-    #[serde(default)]
     pub rank: u32,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub machine_tag: Option<String>,
-    #[serde(default)]
     pub score: f64,
-    #[serde(default)]
     pub date: String,
-    #[serde(default)]
     pub is_rival: bool,
-    #[serde(default)]
     pub is_self: bool,
-    #[serde(default)]
     pub is_fail: bool,
-    #[serde(default)]
     pub comments: Option<String>,
 }
 

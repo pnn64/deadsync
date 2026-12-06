@@ -27,6 +27,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_submit
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_device
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_read
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_submit_response
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -144,8 +145,16 @@ new-session and leaderboard readers with the preceding Serde schemas. It
 checks required and defaulted fields, optional and positional forms, nested
 boards and events, duplicate keys, exact numeric boundaries and f64 bits,
 malformed prefixes and byte mutations, exact diagnostics and depth limits.
-It also checks the shared submit entry's transitional Serde compatibility
-and the native read boundary in both GrooveStats and ArrowCloud.
+It also checks the shared leaderboard entry and the native read boundary
+in both GrooveStats and ArrowCloud.
+
+The GrooveStats submit response suite compares actual native response,
+player/event, progress, quest and achievement reward schemas with the
+preceding Serde implementations. It checks string/number/null coercions,
+rounding and saturation, signed/unsigned boundaries, tier text, positional
+forms, nested defaults and duplicates, generated floats, every fixture
+prefix and byte mutations, and exact decode error categories and positions.
+It checks that the existing HTTP error and body-snippet boundary is kept.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

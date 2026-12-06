@@ -257,15 +257,12 @@ fn leaderboard_panes_events_default_and_positional_forms() {
 }
 
 #[test]
-fn shared_entry_serde_submit_compatibility_and_strict_numbers() {
+fn shared_entry_strict_numbers() {
     let compare = |bytes: &[u8]| {
         let expected = serde_json::from_slice::<old::LeaderboardApiEntry>(bytes)
             .map(|e| entry!(e))
             .map_err(|e| e.to_string());
         let native_result = json::decode_slice::<native::LeaderboardApiEntry>(bytes)
-            .map(|e| entry!(e))
-            .map_err(|e| e.to_string());
-        let legacy_submit = serde_json::from_slice::<native::LeaderboardApiEntry>(bytes)
             .map(|e| entry!(e))
             .map_err(|e| e.to_string());
         assert_eq!(
@@ -274,7 +271,6 @@ fn shared_entry_serde_submit_compatibility_and_strict_numbers() {
             "{:?}",
             String::from_utf8_lossy(bytes)
         );
-        assert_eq!(expected, legacy_submit);
     };
     for token in [
         "0",
@@ -379,7 +375,7 @@ fn read_endpoints_and_net_runtime_use_native_json() {
     assert!(!wire.contains("serde_json::"));
     assert_eq!(
         wire.matches("#[derive(Deserialize").count(),
-        1,
-        "only shared submit entry may retain a Serde derive"
+        0,
+        "all GrooveStats read schemas are native"
     );
 }

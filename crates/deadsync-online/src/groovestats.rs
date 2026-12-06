@@ -1,5 +1,4 @@
 use crate::network::{self, NetworkError};
-use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::ops::Deref;
@@ -39,9 +38,16 @@ use serde::ser::SerializeMap as _;
 use std::collections::BTreeMap;
 
 mod read_wire;
+mod submit_response;
 pub use read_wire::{
     LeaderboardApiEntry, LeaderboardApiPlayer, LeaderboardEventData, LeaderboardsApiResponse,
     NewSessionResponse, NewSessionServices,
+};
+pub use submit_response::{
+    GrooveStatsSubmitApiAchievement, GrooveStatsSubmitApiAchievementReward, GrooveStatsSubmitApiEvent,
+    GrooveStatsSubmitApiPlayer, GrooveStatsSubmitApiProgress, GrooveStatsSubmitApiQuest,
+    GrooveStatsSubmitApiQuestReward, GrooveStatsSubmitApiResponse, GrooveStatsSubmitApiStatImprovement,
+    compact_f32_text,
 };
 
 const GROOVESTATS_API_BASE_URL: &str = "https://api.groovestats.com";
@@ -2811,15 +2817,6 @@ pub fn due_auto_submit_retries() -> Vec<(String, profile_data::PlayerSide, u8)> 
         .collect()
 }
 
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsSubmitApiResponse {
-    #[serde(default)]
-    pub error: String,
-    pub player1: Option<GrooveStatsSubmitApiPlayer>,
-    pub player2: Option<GrooveStatsSubmitApiPlayer>,
-}
-
 impl GrooveStatsSubmitApiResponse {
     #[inline(always)]
     #[must_use]
@@ -3252,7 +3249,7 @@ fn submit_score_request_to_url(
     }
 
     let response: GrooveStatsSubmitApiResponse =
-        serde_json::from_str(body_text.as_str()).map_err(|error| {
+        deadlib_serialize::json::decode_str(body_text.as_str()).map_err(|error| {
             GrooveStatsSubmitRequestError::Decode {
                 message: network::log_body_snippet(error.to_string()),
             }
@@ -3399,75 +3396,6 @@ pub fn spawn_submit_request(
     });
 }
 
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsSubmitApiPlayer {
-    #[serde(default)]
-    pub chart_hash: String,
-    #[serde(default)]
-    pub result: String,
-    #[serde(rename = "gsLeaderboard", default)]
-    pub gs_leaderboard: Vec<LeaderboardApiEntry>,
-    #[serde(rename = "exLeaderboard", default)]
-    pub ex_leaderboard: Vec<LeaderboardApiEntry>,
-    #[serde(rename = "rpg")]
-    pub srpg: Option<GrooveStatsSubmitApiEvent>,
-    pub itl: Option<GrooveStatsSubmitApiEvent>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsSubmitApiEvent {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default, deserialize_with = "de_i32_from_string_or_number")]
-    pub score_delta: i32,
-    #[serde(default, deserialize_with = "de_i32_from_string_or_number")]
-    pub rate_delta: i32,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub top_score_points: u32,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub prev_top_score_points: u32,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub total_passes: u32,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub current_ranking_point_total: u32,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub previous_ranking_point_total: u32,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub current_song_point_total: u32,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub previous_song_point_total: u32,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub current_ex_point_total: u32,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub previous_ex_point_total: u32,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub current_point_total: u32,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub previous_point_total: u32,
-    #[serde(rename = "itlLeaderboard", default)]
-    pub itl_leaderboard: Vec<LeaderboardApiEntry>,
-    #[serde(rename = "rpgLeaderboard", default)]
-    pub srpg_leaderboard: Vec<LeaderboardApiEntry>,
-    #[serde(default)]
-    pub is_doubles: bool,
-    pub progress: Option<GrooveStatsSubmitApiProgress>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsSubmitApiProgress {
-    #[serde(rename = "statImprovements", default)]
-    pub stat_improvements: Vec<GrooveStatsSubmitApiStatImprovement>,
-    #[serde(rename = "skillImprovements", default)]
-    pub skill_improvements: Vec<String>,
-    #[serde(rename = "questsCompleted", default)]
-    pub quests_completed: Vec<GrooveStatsSubmitApiQuest>,
-    #[serde(rename = "achievementsCompleted", default)]
-    pub achievements_completed: Vec<GrooveStatsSubmitApiAchievement>,
-}
-
 #[must_use]
 pub fn submit_progress_from_api(progress: &GrooveStatsSubmitApiProgress) -> SubmitProgress {
     SubmitProgress {
@@ -3565,137 +3493,6 @@ fn submit_event_progress_with_leaderboard(
         leaderboard,
         progress: event.progress.as_ref().map(submit_progress_from_api),
     }
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsSubmitApiStatImprovement {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub gained: u32,
-    #[serde(default, deserialize_with = "de_i32_from_string_or_number")]
-    pub current: i32,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsSubmitApiQuest {
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub rewards: Vec<GrooveStatsSubmitApiQuestReward>,
-    #[serde(default)]
-    pub song_download_url: String,
-    #[serde(rename = "songDownloadFolders", default)]
-    pub song_download_folders: Vec<String>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsSubmitApiQuestReward {
-    #[serde(rename = "type", default)]
-    pub reward_type: String,
-    #[serde(default)]
-    pub description: String,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsSubmitApiAchievement {
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub rewards: Vec<GrooveStatsSubmitApiAchievementReward>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct GrooveStatsSubmitApiAchievementReward {
-    #[serde(default, deserialize_with = "de_string_from_string_or_number")]
-    pub tier: String,
-    #[serde(default)]
-    pub requirements: Vec<String>,
-    #[serde(rename = "titleUnlocked", default)]
-    pub title_unlocked: String,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum U32OrString {
-    U32(u32),
-    F64(f64),
-    String(String),
-}
-
-fn de_u32_from_string_or_number<'de, D>(deserializer: D) -> Result<u32, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<U32OrString>::deserialize(deserializer)? {
-        Some(U32OrString::U32(v)) => Ok(v),
-        Some(U32OrString::F64(v)) => Ok(v as u32),
-        Some(U32OrString::String(text)) => Ok(text.trim().parse::<u32>().unwrap_or(0)),
-        None => Ok(0),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum I32OrString {
-    I32(i32),
-    I64(i64),
-    F64(f64),
-    String(String),
-}
-
-fn de_i32_from_string_or_number<'de, D>(deserializer: D) -> Result<i32, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<I32OrString>::deserialize(deserializer)? {
-        Some(I32OrString::I32(v)) => Ok(v),
-        Some(I32OrString::I64(v)) => Ok(v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32),
-        Some(I32OrString::F64(v)) => {
-            Ok(v.clamp(f64::from(i32::MIN), f64::from(i32::MAX)).round() as i32)
-        }
-        Some(I32OrString::String(text)) => Ok(text.trim().parse::<i32>().unwrap_or(0)),
-        None => Ok(0),
-    }
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(untagged)]
-enum StringOrNumber {
-    String(String),
-    I64(i64),
-    U64(u64),
-    F64(f64),
-}
-
-fn de_string_from_string_or_number<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<StringOrNumber>::deserialize(deserializer)? {
-        Some(StringOrNumber::String(text)) => Ok(text),
-        Some(StringOrNumber::I64(v)) => Ok(v.to_string()),
-        Some(StringOrNumber::U64(v)) => Ok(v.to_string()),
-        Some(StringOrNumber::F64(v)) => Ok(compact_f32_text(v as f32)),
-        None => Ok(String::new()),
-    }
-}
-
-#[must_use]
-pub fn compact_f32_text(value: f32) -> String {
-    let mut text = format!("{value:.2}");
-    while text.contains('.') && text.ends_with('0') {
-        text.pop();
-    }
-    if text.ends_with('.') {
-        text.pop();
-    }
-    text
 }
 
 fn write_compact_f32(out: &mut String, value: f32) {
@@ -5239,7 +5036,7 @@ mod tests {
     }
 
     fn submit_player_with_unlocks() -> GrooveStatsSubmitApiPlayer {
-        serde_json::from_value(serde_json::json!({
+        deadlib_serialize::json::decode_str(r#"{
             "chartHash": "deadbeef",
             "result": "improved",
             "rpg": {
@@ -5271,7 +5068,7 @@ mod tests {
                     ]
                 }
             }
-        }))
+        }"#)
         .expect("submit response with unlocks")
     }
 
@@ -6145,7 +5942,7 @@ mod tests {
         }"#;
 
         let response: GrooveStatsSubmitApiResponse =
-            serde_json::from_str(raw).expect("deserialize");
+            deadlib_serialize::json::decode_str(raw).expect("deserialize");
         assert!(response.error.is_empty());
 
         let player1 = response.player_for_slot(1).expect("player1");
@@ -6229,7 +6026,7 @@ mod tests {
     #[test]
     fn submit_response_exposes_server_error_string() {
         let response: GrooveStatsSubmitApiResponse =
-            serde_json::from_str(r#"{ "error": "bad api key" }"#).expect("deserialize");
+            deadlib_serialize::json::decode_str(r#"{ "error": "bad api key" }"#).expect("deserialize");
 
         assert_eq!(response.error, "bad api key");
         assert!(response.player_for_slot(1).is_none());
