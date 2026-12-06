@@ -353,7 +353,7 @@ fn parse_song_source(
 
 /// Authored Steps retain their Song::GetAllSteps order even when their style
 /// cannot be selected for gameplay in DeadSync.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, bincode::Encode, bincode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, bincode::Encode, bincode::Decode)]
 pub struct NativeStepMetadata {
     pub chart_type: String,
     pub difficulty: String,
@@ -365,7 +365,7 @@ pub struct NativeStepMetadata {
     pub playable_index: Option<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, bincode::Encode, bincode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, bincode::Encode, bincode::Decode)]
 pub enum NativeStep {
     Playable(usize),
     Unplayed(NativeStepMetadata),

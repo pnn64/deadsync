@@ -13,7 +13,6 @@ use deadsync_rules::timing::{
     TickcountSegment, TimeSignatureSegment, TimingData, TimingSegments, WarpSegment,
     default_combos, default_tickcounts, default_time_signatures,
 };
-use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -59,7 +58,7 @@ impl fmt::Display for SongCacheWriteError {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct CachedArrowStats {
     pub total_arrows: u32,
     pub left: u32,
@@ -119,7 +118,7 @@ impl From<CachedArrowStats> for ArrowStats {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Encode, Decode)]
+#[derive(Clone, Copy, Encode, Decode)]
 pub struct CachedTechCounts {
     pub crossovers: u32,
     pub half_crossovers: u32,
@@ -167,7 +166,7 @@ impl From<CachedTechCounts> for TechCounts {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Encode, Decode, PartialEq)]
+#[derive(Clone, Copy, Encode, Decode, PartialEq)]
 pub struct CachedMatrixInput {
     pub effective_bpm: f64,
     pub measures: usize,
@@ -191,7 +190,7 @@ impl From<CachedMatrixInput> for MatrixRatingInput {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Encode, Decode)]
+#[derive(Clone, Copy, Encode, Decode)]
 pub struct CachedStaminaCounts {
     pub anchors: u32,
     pub triangles: u32,
@@ -251,7 +250,7 @@ impl From<CachedStaminaCounts> for StaminaCounts {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub enum SerializableSongBackgroundChangeTarget {
     File(String),
     Animation(String),
@@ -259,7 +258,7 @@ pub enum SerializableSongBackgroundChangeTarget {
     Random,
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct SerializableSongBackgroundChange {
     pub start_beat: f32,
     pub target: SerializableSongBackgroundChangeTarget,
@@ -271,20 +270,20 @@ pub struct SerializableSongBackgroundChange {
     pub color2: Option<[f32; 4]>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct SerializableSongForegroundLuaChange {
     pub start_beat: f32,
     pub path: String,
     pub name: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct SerializableSongForegroundChange {
     pub start_beat: f32,
     pub path: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct SerializableSongBackgroundLuaChange {
     pub start_beat: f32,
     pub path: String,
@@ -295,7 +294,7 @@ pub struct SerializableSongBackgroundLuaChange {
     pub activations: Vec<SerializableSongBackgroundLuaActivation>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct SerializableSongBackgroundLuaActivation {
     pub start_beat: f32,
     pub rate: f32,
@@ -474,7 +473,7 @@ impl From<SerializableSongBackgroundLuaChange> for SongBackgroundLuaChange {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Encode, Decode)]
+#[derive(Clone, Copy, Encode, Decode)]
 enum CachedSpeedUnit {
     Beats,
     Seconds,
@@ -498,7 +497,7 @@ impl From<CachedSpeedUnit> for SpeedUnit {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Encode, Decode)]
+#[derive(Clone, Copy, Encode, Decode)]
 struct CachedSpeedSegment {
     beat: f32,
     ratio: f32,
@@ -528,7 +527,7 @@ impl From<CachedSpeedSegment> for SpeedSegment {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Default, Encode, Decode)]
+#[derive(Clone, Default, Encode, Decode)]
 pub struct CachedTimingSegments {
     beat0_offset_adjust: f32,
     bpms: Vec<(f32, f32)>,
@@ -777,7 +776,7 @@ impl From<CachedTimingSegments> for TimingSegments {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Encode, Decode, PartialEq, Eq)]
+#[derive(Clone, Copy, Encode, Decode, PartialEq, Eq)]
 pub enum CachedNoteType {
     Tap,
     Hold,
@@ -813,7 +812,7 @@ impl From<CachedNoteType> for NoteType {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct CachedParsedNote {
     pub player: u8,
     pub row_index: u32,
@@ -846,7 +845,7 @@ impl From<CachedParsedNote> for ParsedNote {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct CachedChartPayload {
     pub offset: f32,
     pub notes: Vec<u8>,
@@ -879,19 +878,19 @@ impl<'a> From<&'a SerializableChartData> for BorrowedCachedChartPayload<'a> {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Encode, Decode)]
+#[derive(Clone, Copy, Encode, Decode)]
 pub struct CachedChartPayloadIndex {
     pub offset: u64,
     pub len: u64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub enum CachedChartDisplayBpm {
     Specified { min: f64, max: f64 },
     Random,
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct SerializableChartData {
     pub chart_type: String,
     pub difficulty: String,
@@ -929,7 +928,7 @@ pub struct SerializableChartData {
     pub max_bpm: f64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct SerializableSongData {
     pub simfile_path: String,
     pub title: String,
@@ -1041,7 +1040,7 @@ fn song_length_chart_candidate(chart: &SerializableChartData, has_non_edit: bool
     !chart.chart_type.eq_ignore_ascii_case("lights-cabinet")
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct CachedChartMeta {
     pub chart_type: String,
     pub difficulty: String,
@@ -1082,7 +1081,7 @@ pub struct CachedChartMeta {
     pub max_bpm: f64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode)]
 pub struct CachedSongMeta {
     pub simfile_path: String,
     pub title: String,
@@ -1121,7 +1120,7 @@ pub struct CachedSongMeta {
     pub charts: Vec<CachedChartMeta>,
 }
 
-#[derive(Serialize, Deserialize, Encode, Decode)]
+#[derive(Encode, Decode)]
 pub struct CachedSong {
     pub cache_version: u8,
     pub rssp_version: String,
@@ -2197,11 +2196,11 @@ pub fn load_gameplay_charts_cache_file(
     global_offset_seconds: f32,
     verify_freshness: bool,
 ) -> Option<Vec<GameplayChartData>> {
-    let (cached_song, payload_start) =
+    let (cached_song, payload_start, mut file, mut buffer) =
         load_cached_song_for_gameplay(&song.simfile_path, cache_path, verify_freshness)?;
     collect_requested_cached_charts(requested_chart_ixs, |chart_ix| {
         let entry = *cached_song.chart_payloads.get(chart_ix)?;
-        let payload = load_cached_chart_payload(cache_path, payload_start, entry)?;
+        let payload = read_cached_chart_payload(&mut file, &mut buffer, payload_start, entry)?;
         Some(build_gameplay_chart_from_payload(
             payload,
             global_offset_seconds,
@@ -2595,7 +2594,7 @@ pub fn load_song_lua_chart_data(
     if options.allow_cache_read {
         let cached = (|| {
             let cache_path = song_cache_path(options.cache_dir, &song.simfile_path).ok()?;
-            let (cached_song, payload_start) = load_cached_song_for_gameplay(
+            let (cached_song, payload_start, mut file, mut buffer) = load_cached_song_for_gameplay(
                 &song.simfile_path, &cache_path, options.verify_cache_freshness,
             )?;
             if cached_song.chart_payloads.len() != song.charts.len() {
@@ -2605,7 +2604,7 @@ pub fn load_song_lua_chart_data(
                 .chart_payloads
                 .into_iter()
                 .map(|entry| {
-                    let payload = load_cached_chart_payload(&cache_path, payload_start, entry)?;
+                    let payload = read_cached_chart_payload(&mut file, &mut buffer, payload_start, entry)?;
                     Some((
                         TimingData::from_segments(
                             -payload.offset,
@@ -2900,15 +2899,18 @@ fn cached_song_paths_exist(song: &CachedSong) -> bool {
         && cached_path_exists(data.music_path.as_deref())
 }
 
+#[cfg(test)]
 fn load_cached_song_base(cache_path: &Path) -> Option<(CachedSong, u64)> {
     let mut header = Vec::new();
     load_cached_song_base_in(cache_path, &mut header)
 }
 
 fn load_cached_song_base_in(cache_path: &Path, header: &mut Vec<u8>) -> Option<(CachedSong, u64)> {
-    let Ok(mut file) = fs::File::open(cache_path) else {
-        return None;
-    };
+    let mut file = fs::File::open(cache_path).ok()?;
+    read_cached_song_base(&mut file, header)
+}
+
+fn read_cached_song_base(file: &mut fs::File, header: &mut Vec<u8>) -> Option<(CachedSong, u64)> {
     let mut prefix = [0u8; 16];
     if file.read_exact(&mut prefix).is_err() {
         return None;
@@ -2981,26 +2983,28 @@ fn load_cached_song_for_gameplay(
     path: &Path,
     cache_path: &Path,
     verify_freshness: bool,
-) -> Option<(CachedSong, u64)> {
-    let (cached_song, payload_start) = load_cached_song_base(cache_path)?;
+) -> Option<(CachedSong, u64, fs::File, Vec<u8>)> {
+    // Keep the header's file handle and byte allocation for subsequent chart
+    // reads. The decoded header and payloads own their data independently.
+    let mut file = fs::File::open(cache_path).ok()?;
+    let mut buffer = Vec::new();
+    let (cached_song, payload_start) = read_cached_song_base(&mut file, &mut buffer)?;
     if verify_freshness {
         validate_directory_hash(path, &cached_song)?;
     }
-    Some((cached_song, payload_start))
+    Some((cached_song, payload_start, file, buffer))
 }
 
 fn validate_directory_hash(path: &Path, cached_song: &CachedSong) -> Option<()> {
     (cached_song.directory_hash == get_song_directory_hash(path).ok()?).then_some(())
 }
 
-fn load_cached_chart_payload(
-    cache_path: &Path,
+fn read_cached_chart_payload(
+    file: &mut fs::File,
+    buffer: &mut Vec<u8>,
     payload_start: u64,
     entry: CachedChartPayloadIndex,
 ) -> Option<CachedChartPayload> {
-    let Ok(mut file) = fs::File::open(cache_path) else {
-        return None;
-    };
     if file
         .seek(SeekFrom::Start(payload_start.saturating_add(entry.offset)))
         .is_err()
@@ -3008,12 +3012,12 @@ fn load_cached_chart_payload(
         return None;
     }
     let len = usize::try_from(entry.len).ok()?;
-    let mut buffer = vec![0u8; len];
-    if file.read_exact(&mut buffer).is_err() {
+    buffer.resize(len, 0);
+    if file.read_exact(buffer).is_err() {
         return None;
     }
     let Ok((payload, _)) =
-        bincode::decode_from_slice::<CachedChartPayload, _>(&buffer, bincode::config::standard())
+        bincode::decode_from_slice::<CachedChartPayload, _>(buffer, bincode::config::standard())
     else {
         return None;
     };
@@ -3484,6 +3488,42 @@ mod tests {
                 .collect::<Vec<_>>(),
             [&[2][..], &[2][..], &[1][..], &[2][..],]
         );
+    }
+
+    #[test]
+    fn gameplay_cache_reuses_read_buffer_without_mixing_payloads() {
+        let root = test_dir("gameplay-payload-reader");
+        let simfile = root.join("song.sm");
+        let cache_path = root.join("cache.bin");
+        fs::write(&simfile, b"#TITLE:Payload reader;").unwrap();
+        let mut data = cached_song(&simfile);
+        let mut short = test_serializable_chart("dance-single", "Easy", 0, None);
+        short.notes = b"1000\n".to_vec();
+        let mut long = test_serializable_chart("dance-single", "Hard", 1, None);
+        long.notes = b"0100\n".repeat(4096);
+        let mut last = test_serializable_chart("dance-single", "Challenge", 2, None);
+        last.notes = b"0010\n".repeat(7);
+        data.charts = vec![short, long, last];
+
+        write_song_cache_file(&cache_path, &data, 0.0).unwrap();
+        let song = build_song_meta(data.clone(), 0.0);
+        let requested = [1, 0, 2, 1];
+        let charts =
+            load_gameplay_charts_cache_file(&song, &cache_path, &requested, 0.0, false).unwrap();
+        for (chart, index) in charts.iter().zip(requested) {
+            assert_eq!(chart.notes, data.charts[index].notes);
+            assert_eq!(chart.row_to_beat, data.charts[index].row_to_beat);
+        }
+        assert!(load_gameplay_charts_cache_file(&song, &cache_path, &[3], 0.0, false).is_none());
+
+        // A failed final read must not decode bytes left in the scratch buffer
+        // by an earlier, larger payload.
+        let file = fs::OpenOptions::new().write(true).open(&cache_path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        drop(file);
+        assert!(load_gameplay_charts_cache_file(&song, &cache_path, &[1, 2], 0.0, false).is_none());
+        assert!(load_gameplay_charts_cache_file(&song, &cache_path, &[1, 0], 0.0, false).is_some());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

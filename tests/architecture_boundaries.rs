@@ -5211,6 +5211,25 @@ fn lua_feature_enabled_state_observations_are_native() {
 }
 
 #[test]
+fn simfile_cache_has_no_legacy_serde_dependency() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let simfile = root.join("crates/deadsync-simfile");
+    let manifest = read_source(simfile.join("Cargo.toml")).unwrap();
+    assert!(manifest.contains("deadlib-bincode"));
+    assert!(!manifest.lines().any(|line| line.split_once('=').is_some_and(
+        |(key, _)| matches!(key.trim(), "serde" | "serde_json")
+    )));
+    for path in ["src/cache.rs", "src/song.rs"] {
+        let source = read_source(simfile.join(path)).unwrap();
+        assert!(!source.contains("serde::") && !source.contains("serde_json::"), "{path}");
+        assert!(!source.contains("Serialize, Deserialize"), "{path}");
+    }
+    let cache = read_source(simfile.join("src/cache.rs")).unwrap();
+    assert!(cache.contains("bincode::decode_from_slice::<CachedSong, _>"));
+    assert!(cache.contains("bincode::decode_from_slice::<CachedChartPayload, _>"));
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [
