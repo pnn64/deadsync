@@ -24,6 +24,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test local_caches
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test srpg_shop
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_read
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_submit
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -123,6 +124,12 @@ bulk-score schemas and request writer with the preceding Serde definitions.
 It checks permissive number/string/null unions, exact f64 bits, integer
 widths and saturation, defaults, nested map duplicates, positional forms,
 malformed inputs and exact compact and pretty request bytes.
+
+The ArrowCloud submission suite compares the actual typed payload writer
+with the original Serde schema, including exact pretty HTTP bytes, compact
+JSON, dense timing tuples, Miss strings, nested modifiers, graphs, arbitrary
+f64 bits and nonfinite values. The result-image suite compares validation,
+URL trimming/limits, duplicates, positional replies and malformed suffixes.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

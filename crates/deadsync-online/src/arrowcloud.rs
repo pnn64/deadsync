@@ -42,11 +42,18 @@ use std::time::Instant;
 
 mod read_wire;
 use read_wire::encode_retrieve_request;
+mod submit_wire;
 pub use read_wire::{
     ArrowCloudLeaderboardEntry, ArrowCloudLeaderboardPane, ArrowCloudLeaderboardsApiResponse,
     ArrowCloudRetrieveScoreEntry, ArrowCloudRetrieveScoresRequest,
     ArrowCloudRetrieveScoresResponse, ArrowCloudUserApiResponse, ArrowCloudUserApiUser,
 };
+pub use submit_wire::{
+    ArrowCloudJudgmentCounts, ArrowCloudLifePoint, ArrowCloudModifiers, ArrowCloudNpsInfo,
+    ArrowCloudNpsPoint, ArrowCloudPayload, ArrowCloudRadar, ArrowCloudSpeed, ArrowCloudTimingDatum,
+    ArrowCloudTimingOffset,
+};
+use submit_wire::{encode_submit_payload, result_dialog_urls_from_body};
 
 const ARROWCLOUD_API_BASE_URL: &str = "https://api.arrowcloud.dance";
 const ARROWCLOUD_USER_URL: &str = "https://api.arrowcloud.dance/user";
@@ -254,12 +261,6 @@ pub struct ArrowCloudResultDialogRequest {
     pub chart_hash: Box<str>,
     pub token: u64,
     urls: Box<[Box<str>]>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ArrowCloudSubmitResponse {
-    #[serde(default, rename = "resultImages")]
-    result_images: Vec<String>,
 }
 
 static ARROWCLOUD_RESULT_DIALOG_REQUESTS: LazyLock<Mutex<Vec<ArrowCloudResultDialogRequest>>> =
@@ -659,26 +660,6 @@ pub fn submit_job_request(
         }
         Err(error) => Err(arrowcloud_submit_error_from_request(error)),
     }
-}
-
-fn result_dialog_urls_from_body(body: &str) -> Box<[Box<str>]> {
-    if body.trim().is_empty() {
-        return Box::default();
-    }
-    let Ok(response) = serde_json::from_str::<ArrowCloudSubmitResponse>(body) else {
-        return Box::default();
-    };
-    response
-        .result_images
-        .into_iter()
-        .filter_map(|url| {
-            let url = url.trim();
-            (url.starts_with("https://") && url.len() <= ARROWCLOUD_RESULT_DIALOG_MAX_URL_BYTES)
-                .then(|| Box::<str>::from(url))
-        })
-        .take(ARROWCLOUD_RESULT_DIALOG_MAX_IMAGES)
-        .collect::<Vec<_>>()
-        .into_boxed_slice()
 }
 
 impl ArrowCloudResultDialogRequest {
@@ -1216,7 +1197,7 @@ pub fn submit_score_request(
         .post(&url)
         .header("Content-Type", "application/json")
         .header("Authorization", &bearer)
-        .send_json(payload)
+        .send(encode_submit_payload(payload))
         .map_err(|error| {
             let message = format!("network error: {error}");
             ArrowCloudSubmitRequestError::Transport {
@@ -1791,31 +1772,6 @@ pub fn fetch_leaderboard_panes(
         .collect())
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudSpeed {
-    pub value: f64,
-    #[serde(rename = "type")]
-    pub speed_type: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudModifiers {
-    #[serde(rename = "visualDelay")]
-    pub visual_delay: i32,
-    pub acceleration: Vec<&'static str>,
-    pub appearance: Vec<&'static str>,
-    pub effect: Vec<&'static str>,
-    pub mini: i32,
-    pub turn: &'static str,
-    #[serde(rename = "disabledWindows")]
-    pub disabled_windows: &'static str,
-    pub speed: ArrowCloudSpeed,
-    pub perspective: &'static str,
-    pub noteskin: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scroll: Option<&'static str>,
-}
-
 #[inline]
 fn mask_labels(mask: u16, names: &'static [&'static str]) -> Vec<&'static str> {
     let mask = mask & ((1 << names.len()) - 1);
@@ -1922,37 +1878,6 @@ pub fn modifiers_from_profile(profile: &Profile) -> ArrowCloudModifiers {
         noteskin: profile.noteskin.as_str().to_string(),
         scroll: scroll_label(profile.scroll_option),
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudRadar {
-    #[serde(rename = "Holds")]
-    pub holds: [u32; 2],
-    #[serde(rename = "Mines")]
-    pub mines: [u32; 2],
-    #[serde(rename = "Rolls")]
-    pub rolls: [u32; 2],
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudLifePoint {
-    pub x: f64,
-    pub y: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudNpsPoint {
-    pub x: f64,
-    pub y: f64,
-    pub measure: u32,
-    pub nps: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudNpsInfo {
-    #[serde(rename = "peakNPS")]
-    pub peak_nps: f64,
-    pub points: Vec<ArrowCloudNpsPoint>,
 }
 
 fn life_lerp_at(records: &[(f32, f32)], start_life: f32, start_time: f32, sample_time: f32) -> f32 {
@@ -2074,15 +1999,6 @@ pub fn nps_info_from_measure_data(
     ArrowCloudNpsInfo { peak_nps, points }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
-pub enum ArrowCloudTimingOffset {
-    Seconds(f64),
-    Miss(&'static str),
-}
-
-pub type ArrowCloudTimingDatum = (f64, ArrowCloudTimingOffset);
-
 #[inline(always)]
 #[must_use]
 pub fn format_length(seconds: f32) -> String {
@@ -2166,25 +2082,6 @@ fn timing_datum(point: &ScatterPoint, fail_time_s: Option<f32>) -> Option<ArrowC
     Some((f64::from(point.time_sec), value))
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudJudgmentCounts {
-    pub fantastic_plus: u32,
-    pub fantastic: u32,
-    pub excellent: u32,
-    pub great: u32,
-    pub decent: u32,
-    pub way_off: u32,
-    pub miss: u32,
-    pub total_steps: u32,
-    pub holds_held: u32,
-    pub total_holds: u32,
-    pub mines_hit: u32,
-    pub total_mines: u32,
-    pub rolls_held: u32,
-    pub total_rolls: u32,
-}
-
 #[must_use]
 pub fn judgment_counts_from_stats(
     counts: judgment::JudgeCounts,
@@ -2225,41 +2122,6 @@ pub fn judgment_counts_from_stats(
         rolls_held,
         total_rolls,
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudPayload {
-    #[serde(rename = "songName")]
-    pub song_name: String,
-    pub artist: String,
-    pub pack: String,
-    pub length: String,
-    pub hash: String,
-    #[serde(rename = "timingData")]
-    pub timing_data: Vec<ArrowCloudTimingDatum>,
-    pub difficulty: u32,
-    pub stepartist: String,
-    pub radar: ArrowCloudRadar,
-    #[serde(rename = "judgmentCounts")]
-    pub judgment_counts: ArrowCloudJudgmentCounts,
-    #[serde(rename = "npsInfo")]
-    pub nps_info: ArrowCloudNpsInfo,
-    #[serde(rename = "lifebarInfo")]
-    pub lifebar_info: Vec<ArrowCloudLifePoint>,
-    pub modifiers: ArrowCloudModifiers,
-    #[serde(rename = "musicRate")]
-    pub music_rate: f64,
-    #[serde(rename = "usedAutoplay")]
-    pub used_autoplay: bool,
-    pub passed: bool,
-    #[serde(rename = "bodyVersion")]
-    pub body_version: &'static str,
-    #[serde(rename = "_arrowCloudBodyVersion")]
-    pub arrow_cloud_body_version: &'static str,
-    #[serde(rename = "_engineName")]
-    pub engine_name: &'static str,
-    #[serde(rename = "_engineVersion")]
-    pub engine_version: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -2971,7 +2833,8 @@ mod tests {
 
             let modifiers = modifiers_from_profile(&profile);
             assert_eq!(modifiers.disabled_windows, expected);
-            let json = serde_json::to_value(&modifiers).unwrap();
+            let json =
+                serde_json::from_slice::<serde_json::Value>(&json::to_vec(&modifiers)).unwrap();
             assert_eq!(json["disabledWindows"], expected);
         }
     }
@@ -3046,7 +2909,8 @@ mod tests {
         ];
 
         let timing_data = timing_data_from_scatter(&scatter, Some(2.0));
-        let value = serde_json::to_value(&timing_data).expect("serialize timing data");
+        let value = serde_json::from_slice::<serde_json::Value>(&json::to_vec(&timing_data))
+            .expect("serialize timing data");
         assert_eq!(value[0][0], 1.0);
         let first_offset = value[0][1].as_f64().expect("numeric timing offset");
         assert!((first_offset - 0.008).abs() < 1e-6);
@@ -3747,7 +3611,8 @@ mod tests {
         };
         payload.fill_metadata();
 
-        let value = serde_json::to_value(&payload).expect("serialize");
+        let value = serde_json::from_slice::<serde_json::Value>(&json::to_vec(&payload))
+            .expect("serialize");
         assert_eq!(value["timingData"][0][1], serde_json::json!("Miss"));
         assert_eq!(value["judgmentCounts"]["miss"], serde_json::json!(3));
         assert_eq!(value["judgmentCounts"]["wayOff"], serde_json::json!(60));
