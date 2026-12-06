@@ -54,6 +54,16 @@ impl From<Error> for RecursiveFault {
         }
     }
 }
+impl From<crate::parser::bindings::BindingFault> for RecursiveFault {
+    #[inline]
+    fn from(fault: crate::parser::bindings::BindingFault) -> Self {
+        use crate::parser::bindings::BindingFault;
+        match fault {
+            BindingFault::Memory => Self::Memory,
+            BindingFault::UpvalueLimit(_) => Self::Abandon,
+        }
+    }
+}
 impl RecursiveFault {
     #[cold]
     fn into_error(self) -> Error {
@@ -344,7 +354,7 @@ impl Parser {
         scanner.next_closed(input, out)?;
         if out.kind == Kind::Name && matches!(out.text, Lexeme::Owned(_)) {
             let (start, end) = scanner.name_span();
-            out.symbol = bindings.intern(input, start, end)?;
+            out.symbol = bindings.intern_compact(input, start, end)?;
         }
         Ok(())
     }
@@ -389,7 +399,7 @@ impl Parser {
     }
     fn rsymbol(&mut self, input: &[u8]) -> RecursiveResult<(Lexeme, u32)> {
         let name = self.rname(input)?;
-        let symbol = self.bindings.intern_lexeme(input, &name)?;
+        let symbol = self.bindings.intern_lexeme_compact(input, &name)?;
         Ok((name, symbol))
     }
     fn rexpect(&mut self, input: &[u8], kind: Kind) -> RecursiveResult<Taken> {
@@ -579,8 +589,8 @@ impl Parser {
         self.loops += 1;
         self.locals += 4;
         self.resources.locals(self.locals);
-        self.bindings.hidden(3)?;
-        self.bindings.declare(input, &name)?;
+        self.bindings.hidden_compact(3)?;
+        self.bindings.declare_compact(input, &name)?;
         let body = self.rblock(input)?;
         self.rexpect(input, Kind::End)?;
         self.loops -= 1;
@@ -625,7 +635,7 @@ impl Parser {
         let names = self.publish_names(mark)?;
         self.locals += names.len() as u16 + 3;
         self.resources.locals(self.locals);
-        self.bindings.hidden(3)?;
+        self.bindings.hidden_compact(3)?;
         self.declare_names(input, names)?;
         let body = self.rblock(input)?;
         self.rexpect(input, Kind::End)?;
@@ -644,7 +654,7 @@ impl Parser {
             self.raccount(input, |r, _| r.reserve(1))?;
             self.locals += 1;
             self.resources.locals(self.locals);
-            self.bindings.declare(input, &name)?;
+            self.bindings.declare_compact(input, &name)?;
             let function_line = self.current().end_line;
             let value = self.rfunction(input, function_line, false)?;
             return self.rstatement_node(Stmt::LocalFunction(name, value), line);
@@ -811,7 +821,7 @@ impl Parser {
 
     fn rresolved_name(&mut self, input: &[u8], line: u32) -> RecursiveResult<ExprId> {
         let (mut name, symbol) = self.rsymbol(input)?;
-        let reference = self.bindings.reference_symbol(symbol)?;
+        let reference = self.bindings.reference_symbol_compact(symbol)?;
         let binding = reference.binding();
         if let Some(slot) = self.raccount(input, |r, cx| r.push_reference(reference, cx))? {
             name.set_string_slot(slot);
@@ -1382,7 +1392,7 @@ impl Parser {
         self.rexpect(input, Kind::RParen)?;
         let params = self.publish_names(mark)?;
         self.bindings
-            .enter(input, line, self.ast.names(params), vararg)?;
+            .enter_compact(input, line, self.ast.names(params), vararg)?;
         let parent = (self.loops, self.vararg, self.locals, self.function_line);
         self.enter_child_function(line);
         self.loops = 0;
