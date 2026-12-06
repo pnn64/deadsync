@@ -146,6 +146,7 @@ deadsync-version = { path = "crates/deadsync-version" }
 log = "0.4.35"
 
 [dev-dependencies]
+deadlib-serialize = { path = "crates/deadlib-serialize" }
 deadlib-assets = { path = "crates/deadlib-assets" }
 deadlib-present = { path = "crates/deadlib-present", features = ["conformance"] }
 deadsync-chart = { path = "crates/deadsync-chart" }

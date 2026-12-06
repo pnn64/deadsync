@@ -5160,6 +5160,20 @@ fn lobby_ordered_hooks_have_no_production_serde_json_dependency() {
 }
 
 #[test]
+fn lua_live_broadcast_capture_uses_native_ordered_json() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lua = root.join("crates/deadsync-song-lua/src");
+    let capture = read_source(lua.join("actors/live_sources.rs")).unwrap();
+    let encoder = read_source(lua.join("actors/live_sources/json.rs")).unwrap();
+    let live = read_source(lua.join("live.rs")).unwrap();
+    assert!(capture.contains("json::encode"));
+    assert!(encoder.contains("deadlib_serialize::json::OrderedValue"));
+    assert!(!capture.contains("serde_json") && !encoder.contains("serde_json"));
+    assert!(live.contains("OrderedValue<'static>"));
+    assert!(root.join("tools/json-reference/tests/lua_broadcast.rs").is_file());
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [

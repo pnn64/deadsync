@@ -5,11 +5,22 @@ use deadsync_song_lua::{
     SongLuaActorSound, SongLuaLiveOutput, SongLuaOverlayState, SongLuaTrackedActorTarget,
 };
 
+#[path = "../../../../tests/support/song_lua_broadcast_json.rs"]
+mod broadcast_json;
+use broadcast_json::params as legacy_params;
+
 pub fn output(output: &SongLuaLiveOutput) -> impl std::fmt::Debug + '_ {
     let broadcasts = output
         .source_broadcasts
         .iter()
-        .map(|event| (event.beat, event.music_seconds, &event.name, &event.params))
+        .map(|event| {
+            (
+                event.beat,
+                event.music_seconds,
+                &event.name,
+                legacy_params(event),
+            )
+        })
         .collect::<Vec<_>>();
     (
         &output.request,
@@ -72,10 +83,7 @@ pub fn scene_output(output: &SongLuaLiveOutput) -> impl std::fmt::Debug + '_ {
         .source_broadcasts
         .iter()
         .map(|event| {
-            let params = event
-                .params
-                .as_ref()
-                .map(|value| value.as_ref().map(canonical_json));
+            let params = legacy_params(event).map(|value| value.as_ref().map(canonical_json));
             (event.beat, event.music_seconds, &event.name, params)
         })
         .collect::<Vec<_>>();

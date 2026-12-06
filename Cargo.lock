@@ -1474,6 +1474,7 @@ dependencies = [
  "deadlib-audio-decode",
  "deadlib-platform",
  "deadlib-present",
+ "deadlib-serialize",
  "deadsync-assets",
  "deadsync-audio-replaygain",
  "deadsync-audio-stream",

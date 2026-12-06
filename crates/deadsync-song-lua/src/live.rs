@@ -280,7 +280,7 @@ pub struct SongLuaLiveBroadcast {
     pub name: String,
     /// Snapshot before listeners run. Unsupported trace values remain an
     /// explicit diagnostic gap; they do not interrupt message delivery.
-    pub params: Result<Option<serde_json::Value>, String>,
+    pub params: Result<Option<deadlib_serialize::json::OrderedValue<'static>>, String>,
 }
 
 #[derive(Debug, Default)]
