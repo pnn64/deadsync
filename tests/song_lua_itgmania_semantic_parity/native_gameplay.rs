@@ -152,14 +152,22 @@ impl log::Log for CallLog {
     fn flush(&self) {}
 }
 
-fn record_call_event(event: Value) {
+fn record_event_with(event: impl FnOnce() -> Value) {
     CALL_EVENTS.with_borrow_mut(|capture| {
         if capture.events.len() >= capture.limit {
             capture.dropped += 1;
         } else {
-            capture.events.push(event);
+            capture.events.push(event());
         }
     });
+}
+
+fn record_call_event(event: Value) {
+    record_event_with(|| event);
+}
+
+fn record_native_call_event(event: deadlib_serialize::json::OrderedValue<'static>) {
+    record_event_with(|| deadsync_song_lua::test_support::reference_json(event));
 }
 
 fn start_call_log(limit: usize) -> Result<(), String> {
@@ -174,7 +182,7 @@ fn start_call_log(limit: usize) -> Result<(), String> {
         capture.limit = limit;
     });
     log::set_max_level(log::LevelFilter::Trace);
-    deadsync_song_lua::trace_capture::set_sink(Some(record_call_event));
+    deadsync_song_lua::trace_capture::set_sink(Some(record_native_call_event));
     Ok(())
 }
 

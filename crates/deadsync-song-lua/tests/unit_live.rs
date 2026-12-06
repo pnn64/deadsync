@@ -9832,6 +9832,56 @@ fn fixture_query_logging() -> FixtureQueryLogging {
 }
 
 #[test]
+fn live_native_trace_sink_observes_authored_calls_and_results() {
+    use deadlib_serialize::json::{self, OrderedValue};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<OrderedValue<'static>>> = const { RefCell::new(Vec::new()) };
+    }
+    fn sink(event: OrderedValue<'static>) {
+        EVENTS.with_borrow_mut(|events| events.push(event));
+    }
+    struct ResetSink;
+    impl Drop for ResetSink {
+        fn drop(&mut self) {
+            song::trace_capture::set_sink(None);
+        }
+    }
+
+    let _logger = fixture_query_logging();
+    EVENTS.with_borrow_mut(Vec::clear);
+    song::trace_capture::set_sink(Some(sink));
+    let _sink = ResetSink;
+    let mut compiled = compile(
+        "native-trace-json",
+        r#"
+return Def.Actor{
+    OnCommand=function(self)
+        self:x(12)
+        local beat=GAMESTATE:GetSongBeat()
+        assert(type(beat)=='number')
+    end,
+}
+"#,
+    );
+    let output = compiled.live_scene.as_mut().unwrap().take_startup_output();
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    let events = EVENTS.with_borrow_mut(std::mem::take);
+    let events: Vec<_> = events.iter().map(|event| {
+        serde_json::from_str::<serde_json::Value>(&json::to_string(event)).unwrap()
+    }).collect();
+    let setter = events.iter().find(|event| event["operation"] == "Actor.x" && event["source"].as_str().is_some_and(|source| source.ends_with("default.lua"))).expect("authored setter");
+    assert_eq!(setter["args"], serde_json::json!([12]));
+    assert!(setter.get("results").is_some());
+    assert!(setter.get("tween_time_left").is_some());
+    let query = events.iter().find(|event| event["operation"] == "GameState.GetSongBeat" && event["source"].as_str().is_some_and(|source| source.ends_with("default.lua"))).expect("authored query");
+    assert_eq!(query["args"], serde_json::json!([]));
+    assert!(query["results"][0].is_number());
+    assert!(events.iter().any(|event| event["operation"] == "command.begin" && event["command"] == "OnCommand"), "{events:?}");
+}
+
+#[test]
 fn live_game_state_class_methods_dispatch_on_owned_instance() {
     let mut compiled = compile_with_context(
         "game-state-class-extension",

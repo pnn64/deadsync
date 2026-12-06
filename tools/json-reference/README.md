@@ -34,6 +34,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_machine
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_inbound
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lua-broadcast --test lua_broadcast
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lua-trace --test lua_trace
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -211,6 +212,12 @@ the same Lua values and verifies exact bytes, array/object order, numeric
 ranges, path normalization, function metadata, string-key collision and
 unsupported-value diagnostics, depth and entry limits, and generated tables.
 The Lua VM is an optional dependency of this isolated reference workspace.
+
+The Lua trace suite compares the actual native event builders with the
+preceding ordered Serde expressions. It checks command and method bytes,
+actor/function labels, numeric and nil markers, nested argument/result
+arrays, completion/error replacement order, path updates, escaped values
+and 10,000 generated f64 patterns.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,
