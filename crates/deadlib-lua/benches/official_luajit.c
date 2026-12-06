@@ -1,4 +1,4 @@
-/* LuaJIT companion to examples/official_suite.rs. Linux x86 and x86-64. */
+/* LuaJIT and PUC Lua 5.1 companion to examples/official_suite.rs. Linux x86 and x86-64. */
 #define _GNU_SOURCE
 #include <inttypes.h>
 #include <linux/perf_event.h>
@@ -12,7 +12,14 @@
 
 #include "lauxlib.h"
 #include "lua.h"
+#ifndef DEADLUA_PUC_REFERENCE
 #include "luajit.h"
+#define REFERENCE_EXECUTABLE "official_luajit"
+#define REFERENCE_STATE "LuaJIT"
+#else
+#define REFERENCE_EXECUTABLE "official_puc_lua"
+#define REFERENCE_STATE "PUC Lua"
+#endif
 #include "lualib.h"
 
 struct allocator_counts {
@@ -75,7 +82,7 @@ static bool check(lua_State *vm, int status) {
 
 int main(int argc, char **argv) {
     if (argc != 3 || (strcmp(argv[1], "cycles") && strcmp(argv[1], "allocations"))) {
-        fprintf(stderr, "usage: official_luajit cycles|allocations file.lua\n");
+        fprintf(stderr, "usage: " REFERENCE_EXECUTABLE " cycles|allocations file.lua\n");
         return EXIT_FAILURE;
     }
     const char *file = argv[2];
@@ -87,15 +94,17 @@ int main(int argc, char **argv) {
     bool allocations = strcmp(argv[1], "allocations") == 0;
     lua_State *vm = luaL_newstate();
     if (vm == NULL) {
-        fprintf(stderr, "cannot create LuaJIT state\n");
+        fprintf(stderr, "cannot create " REFERENCE_STATE " state\n");
         return EXIT_FAILURE;
     }
     luaL_openlibs(vm);
+#ifndef DEADLUA_PUC_REFERENCE
     if (!luaJIT_setmode(vm, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_ON)) {
         fprintf(stderr, "LuaJIT was built without JIT support\n");
         lua_close(vm);
         return EXIT_FAILURE;
     }
+#endif
     /* Restore Lua 5.1 aliases used by the fixtures when LuaJIT omits them. */
     const char *bootstrap =
         "_U=true; T=nil; function Message(s) print(s) end; "
