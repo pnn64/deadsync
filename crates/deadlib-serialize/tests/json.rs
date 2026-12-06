@@ -552,3 +552,65 @@ fn short_unsigned_decoder_preserves_integer_semantics_and_errors() {
         ]
     );
 }
+
+#[test]
+fn unsigned_bool_maps_append_compact_and_pretty() {
+    use deadlib_serialize::json::{self, Encode, Writer};
+    use std::collections::HashMap;
+    struct Map<'a>(&'a HashMap<u64, bool>);
+    impl Encode for Map<'_> {
+        fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+            writer.u64_bool_map(self.0);
+        }
+    }
+
+    let values: HashMap<_, _> = [
+        0,
+        1,
+        99,
+        100,
+        999,
+        1000,
+        9999,
+        10000,
+        99999,
+        100000,
+        u64::MAX,
+    ]
+    .into_iter()
+    .map(|id| (id, id % 2 == 0))
+    .collect();
+    let expected = format!(
+        "{{{}}}",
+        values
+            .iter()
+            .map(|(id, v)| format!("\"{id}\":{v}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let mut text = "prefix:".to_owned();
+    json::append(&mut text, &Map(&values));
+    assert_eq!(text, format!("prefix:{expected}"));
+    assert_eq!(json::to_string(&Map(&values)), expected);
+    let pretty = json::to_string_pretty(&Map(&values));
+    let string_keys: HashMap<String, bool> =
+        values.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    assert_eq!(
+        json::decode_str::<HashMap<String, bool>>(&pretty).unwrap(),
+        string_keys
+    );
+    assert_eq!(json::to_string(&Map(&HashMap::new())), "{}");
+    let mut scratch = vec![0xcc; 29 * values.len() + 1];
+    assert_eq!(
+        json::encode_u64_bool_map_into(&mut scratch, &values),
+        Some(expected.as_str())
+    );
+    let mut short = [0xcc; 2];
+    assert!(json::encode_u64_bool_map_into(&mut short, &values).is_none());
+    assert_eq!(short, [0xcc; 2]);
+    assert_eq!(
+        json::encode_u64_bool_map_into(&mut short, &HashMap::<u64, bool>::new()),
+        Some("{}")
+    );
+    assert_eq!(&short, b"{}");
+}

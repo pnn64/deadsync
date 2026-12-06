@@ -1,6 +1,6 @@
+use crate::cache_json;
 use crate::groovestats::ConnectionStatus;
 use crate::network;
-use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ const WINDOWS_RESERVED_NAMES: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-pub type UnlockCache = HashMap<String, HashMap<String, bool>>;
+pub use crate::cache_json::{UnlockCache, UnlockCacheFile};
 
 #[derive(Clone, Debug)]
 pub struct DownloadSnapshot {
@@ -814,9 +814,6 @@ fn download_failure(error: DownloadZipError) -> UnlockDownloadFailure {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct UnlockCacheFile(pub UnlockCache);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DownloadZipError {
     PrepareDir(String),
@@ -1042,9 +1039,7 @@ pub fn write_pack_ini_if_needed(
 pub fn read_unlock_cache_file(path: &Path) -> Result<UnlockCache, ReadUnlockCacheError> {
     let text =
         fs::read_to_string(path).map_err(|error| ReadUnlockCacheError::Io(error.to_string()))?;
-    serde_json::from_str::<UnlockCacheFile>(&text)
-        .map(|file| file.0)
-        .map_err(|error| ReadUnlockCacheError::Decode(error.to_string()))
+    cache_json::decode_unlocks(&text).map_err(ReadUnlockCacheError::Decode)
 }
 
 pub fn write_unlock_cache_file(
@@ -1055,10 +1050,10 @@ pub fn write_unlock_cache_file(
         fs::create_dir_all(parent)
             .map_err(|error| WriteUnlockCacheError::CreateDir(error.to_string()))?;
     }
-    let text = serde_json::to_string(cache)
-        .map_err(|error| WriteUnlockCacheError::Encode(error.to_string()))?;
+    let text = cache_json::encode_unlocks(cache);
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, text).map_err(|error| WriteUnlockCacheError::WriteTemp(error.to_string()))?;
+    fs::write(&tmp, text.as_bytes())
+        .map_err(|error| WriteUnlockCacheError::WriteTemp(error.to_string()))?;
     fs::rename(&tmp, path).map_err(|error| {
         let _ = fs::remove_file(&tmp);
         WriteUnlockCacheError::Commit(error.to_string())
@@ -1201,7 +1196,7 @@ mod tests {
             write_unlock_cache_file(&path, &cache).expect("write cache");
             assert_eq!(
                 fs::read_to_string(&path).expect("read JSON"),
-                serde_json::to_string(&UnlockCacheFile(cache.clone())).expect("legacy JSON")
+                serde_json::to_string(&cache.clone()).expect("legacy JSON")
             );
             assert_eq!(read_unlock_cache_file(&path).expect("decode cache"), cache);
         }

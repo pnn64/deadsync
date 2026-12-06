@@ -294,6 +294,142 @@ fn compact_small_array<T: Copy>(
     out.push(']');
 }
 
+/// Compact unsigned-ID/boolean map, writing into a single reserved output
+/// region. Each entry is at most 29 bytes (quotes, 20 digits, colon,
+/// "false", comma), independent of key or value.
+#[inline]
+pub(super) fn compact_u64_bool_map<S>(
+    out: &mut String,
+    values: &std::collections::HashMap<u64, bool, S>,
+) {
+    if values.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    let capacity = values
+        .len()
+        .checked_mul(29)
+        .and_then(|n| n.checked_add(1))
+        .expect("JSON map length overflow");
+    out.reserve(capacity);
+    // SAFETY: the reservation covers the opening brace and the maximum
+    // spelling of every entry. All writes are ASCII, and we set the length
+    // only after every byte of the new suffix has been initialized.
+    unsafe {
+        let bytes = out.as_mut_vec();
+        let start = bytes.len();
+        let len = write_u64_bool_map(bytes.as_mut_ptr().add(start), values);
+        bytes.set_len(start + len);
+    }
+}
+
+/// Encode a compact numeric-key boolean map into caller-owned storage.
+/// Returns `None` without writing if the buffer cannot hold the worst-case
+/// spelling (2 bytes for an empty map; otherwise 1 + 29 * entry count).
+#[inline]
+pub fn encode_u64_bool_map_into<'a, S>(
+    out: &'a mut [u8],
+    values: &std::collections::HashMap<u64, bool, S>,
+) -> Option<&'a str> {
+    if values.is_empty() {
+        out.get_mut(..2)?.copy_from_slice(b"{}");
+        return Some("{}");
+    }
+    let capacity = values.len().checked_mul(29)?.checked_add(1)?;
+    if out.len() < capacity {
+        return None;
+    }
+    // SAFETY: capacity covers every possible spelling. The writer
+    // initializes exactly len ASCII bytes.
+    unsafe {
+        let len = write_u64_bool_map(out.as_mut_ptr(), values);
+        Some(std::str::from_utf8_unchecked(&out[..len]))
+    }
+}
+
+// SAFETY: the caller provides a nonempty map and writable storage for
+// 1 + 29 * values.len() bytes. All writes are ASCII.
+#[inline]
+unsafe fn write_u64_bool_map<S>(
+    base: *mut u8,
+    values: &std::collections::HashMap<u64, bool, S>,
+) -> usize {
+    unsafe {
+        let mut dest = base;
+        dest.write(b'{');
+        dest = dest.add(1);
+        let mut digits = [0; 20];
+        for (&key, &value) in values {
+            // Pack IDs are generally four or five digits. Write their quote
+            // and digit pairs together, keeping the full u64 formatter for
+            // every other key.
+            if (1_000..100_000).contains(&key) {
+                let key = key as u32;
+                let low = (key % 10_000) as usize;
+                let [a, b] = PAIRS[low / 100];
+                let [c, d] = PAIRS[low % 100];
+                if key < 10_000 {
+                    dest.cast::<[u8; 5]>().write([b'"', a, b, c, d]);
+                    dest = dest.add(5);
+                } else {
+                    dest.cast::<[u8; 6]>()
+                        .write([b'"', b'0' + (key / 10_000) as u8, a, b, c, d]);
+                    dest = dest.add(6);
+                }
+            } else if key >= 100_000_000 {
+                // Split a wide integer into eight-digit blocks, then emit
+                // the padded suffixes with 32-bit digit-pair arithmetic.
+                let high = key / 100_000_000;
+                let low = (key % 100_000_000) as u32;
+                dest.write(b'"');
+                dest = dest.add(1);
+                let prefix = if high >= 100_000_000 {
+                    high / 100_000_000
+                } else {
+                    high
+                };
+                let number = magnitude(&mut digits, prefix).as_bytes();
+                std::ptr::copy_nonoverlapping(number.as_ptr(), dest, number.len());
+                dest = dest.add(number.len());
+                if high >= 100_000_000 {
+                    dest.cast::<[u8; 8]>()
+                        .write(padded_eight((high % 100_000_000) as u32));
+                    dest = dest.add(8);
+                }
+                dest.cast::<[u8; 8]>().write(padded_eight(low));
+                dest = dest.add(8);
+            } else {
+                dest.write(b'"');
+                dest = dest.add(1);
+                let number = magnitude(&mut digits, key).as_bytes();
+                std::ptr::copy_nonoverlapping(number.as_ptr(), dest, number.len());
+                dest = dest.add(number.len());
+            }
+            if value {
+                dest.cast::<[u8; 7]>().write(*b"\":true,");
+                dest = dest.add(7);
+            } else {
+                dest.cast::<[u8; 8]>().write(*b"\":false,");
+                dest = dest.add(8);
+            }
+        }
+        dest.sub(1).write(b'}');
+        dest.offset_from(base) as usize
+    }
+}
+
+// Zero-padded decimal suffix for a value known to be below 10^8.
+#[inline]
+fn padded_eight(value: u32) -> [u8; 8] {
+    let high = (value / 10_000) as usize;
+    let low = (value % 10_000) as usize;
+    let [a, b] = PAIRS[high / 100];
+    let [c, d] = PAIRS[high % 100];
+    let [e, f] = PAIRS[low / 100];
+    let [g, h] = PAIRS[low % 100];
+    [a, b, c, d, e, f, g, h]
+}
+
 #[inline]
 fn magnitude(buffer: &mut [u8; 20], mut value: u64) -> &str {
     if value < 100 {

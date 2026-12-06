@@ -1,6 +1,7 @@
 pub mod arrowcloud;
 pub mod banners;
 pub mod beginner;
+mod cache_json;
 pub mod downloads;
 pub mod gameplay_lobby;
 pub mod groovestats;
