@@ -240,3 +240,35 @@ fn fallible_writer_rolls_back_failed_fields_and_containers() {
     });
     assert_eq!(failed, Err("invalid"));
 }
+
+#[test]
+fn strict_mixed_struct_and_owned_map_keys() {
+    use std::collections::HashMap;
+    #[derive(Debug, PartialEq, Eq)]
+    struct Required {
+        name: String,
+        labels: HashMap<String, String>,
+    }
+    deadlib_serialize::json_decode_struct!(deny_unknown impl<'a> Required, "Required", {
+        name: required => "name",
+        labels: default => "labels",
+    });
+    let value = json::decode_str::<Required>(r#"{"name":"a","labels":{"a":"one","\u0061":"two"}}"#)
+        .unwrap();
+    assert_eq!(value.labels["a"], "two");
+    assert_eq!(json::to_string(&value.labels), r#"{"a":"two"}"#);
+    assert_eq!(
+        json::decode_str::<Required>(r#"{"name":"a","unknown":null}"#)
+            .unwrap_err()
+            .to_string(),
+        "unknown field `unknown`, expected `name` or `labels` at line 1 column 21"
+    );
+    assert!(json::decode_str::<Required>("{}").is_err());
+    assert_eq!(
+        json::decode_str::<Required>(r#"["a"]"#)
+            .unwrap()
+            .labels
+            .len(),
+        0
+    );
+}

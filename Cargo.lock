@@ -1691,10 +1691,10 @@ dependencies = [
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-lua",
+ "deadlib-serialize",
  "deadlib-text",
  "image",
  "log",
- "serde",
  "serde_json",
 ]
 

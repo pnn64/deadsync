@@ -5187,6 +5187,23 @@ fn updater_uses_native_release_cache_and_journal_serialization() {
 }
 
 #[test]
+fn noteskin_runtime_uses_native_json_and_reference_only_dev_dependencies() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let owner = root.join("crates/deadsync-noteskin");
+    let manifest = read_source(owner.join("Cargo.toml")).unwrap();
+    let (runtime, dev) = manifest.split_once("[dev-dependencies]").unwrap();
+    assert!(runtime.contains("deadlib-serialize"));
+    assert!(!runtime.contains("serde =") && !runtime.contains("serde_json"));
+    assert!(dev.contains("serde_json.workspace = true"));
+    assert!(read_source(owner.join("src/pack/wire.rs")).unwrap()
+        .contains("json_decode_struct!(deny_unknown"));
+    assert!(read_source(owner.join("src/pack.rs")).unwrap().contains("json::decode_slice"));
+    assert!(read_source(owner.join("src/runtime.rs")).unwrap().contains("json::decode_str"));
+    assert!(!read_source(owner.join("src/actor.rs")).unwrap().contains("serde::"));
+    assert!(root.join("tools/json-reference/tests/noteskin_pack.rs").is_file());
+}
+
+#[test]
 fn internal_inline_collections_are_owned_by_deadlib_collection() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");

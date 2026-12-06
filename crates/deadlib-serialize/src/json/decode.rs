@@ -392,11 +392,30 @@ impl<'a, const UTF8: bool> ObjectReader<'_, 'a, UTF8> {
     /// fields report their position at the end of the actual key.
     #[inline]
     pub fn next_key(&mut self) -> DecodeResult<Option<Cow<'a, str>>> {
+        if self.next_key_start()? {
+            Ok(Some(self.reader.parser.borrowed_string()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Read an owned map key directly, without constructing a temporary Cow.
+    #[inline]
+    pub fn next_owned_key(&mut self) -> DecodeResult<Option<String>> {
+        if self.next_key_start()? {
+            Ok(Some(self.reader.parser.string()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[inline]
+    fn next_key_start(&mut self) -> DecodeResult<bool> {
         assert!(!self.pending, "previous object field was not read");
         let p = &mut self.reader.parser;
         p.skip_ws();
         match p.peek() {
-            Some(b'}') => return Ok(None),
+            Some(b'}') => return Ok(false),
             None => return Err(p.error(Kind::EofObject).into()),
             _ => {}
         }
@@ -417,7 +436,7 @@ impl<'a, const UTF8: bool> ObjectReader<'_, 'a, UTF8> {
             return Err(p.unexpected(Kind::ExpectedKey).into());
         }
         self.pending = true;
-        Ok(Some(p.borrowed_string()?))
+        Ok(true)
     }
 
     #[inline]
@@ -717,8 +736,8 @@ impl<'a, V: Decode<'a>> Decode<'a> for BTreeMap<String, V> {
     fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.object("a map", |object| {
             let mut map = BTreeMap::new();
-            while let Some(key) = object.next_key()? {
-                map.insert(key.into_owned(), object.value()?);
+            while let Some(key) = object.next_owned_key()? {
+                map.insert(key, object.value()?);
             }
             Ok(map)
         })
@@ -730,8 +749,8 @@ impl<'a, V: Decode<'a>, S: BuildHasher + Default> Decode<'a> for HashMap<String,
     fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         reader.object("a map", |object| {
             let mut map = HashMap::with_hasher(S::default());
-            while let Some(key) = object.next_key()? {
-                map.insert(key.into_owned(), object.value()?);
+            while let Some(key) = object.next_owned_key()? {
+                map.insert(key, object.value()?);
             }
             Ok(map)
         })
@@ -776,6 +795,7 @@ macro_rules! json_decode_default {
 
 /// Decode a struct with a mixed required/optional/defaulted schema. Unknown
 /// object fields are skipped and duplicate known fields remain errors.
+/// Prefix the implementation with `deny_unknown` for a strict schema.
 ///
 /// - `required`: missing object fields and positional elements are errors.
 /// - `optional`: an omitted object field uses `Default` (typically `None`),
@@ -787,6 +807,20 @@ macro_rules! json_decode_default {
 macro_rules! json_decode_struct {
     (impl<$input:lifetime> $ty:ty, $name:literal, {
         $($field:ident : $mode:ident => $wire:literal),+ $(,)?
+    }) => {
+        $crate::json_decode_struct!(@schema ignore, impl<$input> $ty, $name, {
+            $($field : $mode => $wire),+
+        });
+    };
+    (deny_unknown impl<$input:lifetime> $ty:ty, $name:literal, {
+        $($field:ident : $mode:ident => $wire:literal),+ $(,)?
+    }) => {
+        $crate::json_decode_struct!(@schema reject, impl<$input> $ty, $name, {
+            $($field : $mode => $wire),+
+        });
+    };
+    (@schema $policy:ident, impl<$input:lifetime> $ty:ty, $name:literal, {
+        $($field:ident : $mode:ident => $wire:literal),+
     }) => {
         impl<$input> $crate::json::Decode<$input> for $ty {
             fn decode<const UTF8: bool>(reader: &mut $crate::json::Reader<$input, UTF8>) -> $crate::json::DecodeResult<Self> {
@@ -816,7 +850,7 @@ macro_rules! json_decode_struct {
                                     }
                                     $field = Some(object.value()?);
                                 })+
-                                _ => object.skip_value()?,
+                                _ => $crate::json_decode_struct!(@unknown $policy, object, key, [$($wire),+]),
                             }
                         }
                         Ok(Self {
@@ -826,6 +860,12 @@ macro_rules! json_decode_struct {
                 }
             }
         }
+    };
+    (@unknown ignore, $object:ident, $key:ident, [$($wire:literal),+]) => {
+        $object.skip_value()?
+    };
+    (@unknown reject, $object:ident, $key:ident, [$($wire:literal),+]) => {
+        return Err($object.unknown_field(&$key, &[$($wire),+]))
     };
     (@field required, $value:ident, $object:ident, $wire:literal) => {
         $value.ok_or_else(|| $object.missing_field($wire))?

@@ -26,15 +26,40 @@ pub fn equal_bundles(
     assert_eq!(left.actors.files.len(), right.actors.files.len());
     for (left, right) in left.actors.files.iter().zip(&right.actors.files) {
         assert_eq!(left.key, right.key);
+        assert_eq!(left.decl.models, right.decl.models, "{} models", left.key);
+        assert_eq!(left.decl.refs, right.decl.refs, "{} refs", left.key);
         assert_eq!(
-            serde_json::to_value(&left.decl).unwrap(),
-            serde_json::to_value(&right.decl).unwrap(),
-            "{}",
+            left.decl.path_refs, right.decl.path_refs,
+            "{} path refs",
             left.key
         );
-        // JSON normalizes nonfinite numbers and compares the two zero signs
-        // equally. Preserve every f32 bit in the declaration's delay arrays.
+        assert_eq!(
+            left.decl.sprites.len(),
+            right.decl.sprites.len(),
+            "{} sprites",
+            left.key
+        );
+        // Compare the actor fields and all f32 bits directly, rather than
+        // losing nonfinite numbers and the signs of zero in a JSON tree.
         for (left_sprite, right_sprite) in left.decl.sprites.iter().zip(&right.decl.sprites) {
+            assert_eq!(
+                (
+                    &left_sprite.texture_expr,
+                    left_sprite.frame0,
+                    left_sprite.frame_count,
+                    &left_sprite.frame_indices,
+                    &left_sprite.commands
+                ),
+                (
+                    &right_sprite.texture_expr,
+                    right_sprite.frame0,
+                    right_sprite.frame_count,
+                    &right_sprite.frame_indices,
+                    &right_sprite.commands
+                ),
+                "{} sprite",
+                left.key,
+            );
             let bits = |sprite: &deadsync_noteskin::actor::ItgLuaSpriteDecl| {
                 sprite.frame_delays.as_ref().map(|delays| {
                     delays

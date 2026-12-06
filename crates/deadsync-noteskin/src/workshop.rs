@@ -88,7 +88,7 @@ pub fn compile(root: &Path, progress: impl FnMut(usize, usize) -> bool) -> Resul
     };
     fs::write(
         root.join("pack.json"),
-        serde_json::to_vec_pretty(&manifest)?,
+        deadlib_serialize::json::to_vec_pretty(&manifest),
     )?;
     InstalledPack::load(root)?;
     Ok(())

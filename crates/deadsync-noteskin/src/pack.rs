@@ -2,12 +2,15 @@
 
 use crate::itg::{IniData, NoteskinData, load_noteskin_data_cached};
 use deadlib_hash::Xxh64;
-use serde::{Deserialize, Serialize};
+use deadlib_serialize::json;
+
+mod wire;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::hash::Hasher;
 use std::path::{Component, Path, PathBuf};
+pub use wire::{Choice, FileSwap, Manifest, MetricSwap, Skin};
 
 /// Customizable visual parts, in menu order.
 pub const SLOTS: [&str; 11] = [
@@ -29,57 +32,6 @@ const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SKINS: usize = 16;
 const MAX_CHOICES: usize = 1024;
 
-/// A versioned, self-described collection of customizable noteskins.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Manifest {
-    pub schema: u32,
-    pub id: String,
-    pub version: String,
-    pub source: String,
-    pub skins: Vec<Skin>,
-}
-
-/// A base noteskin with named choices and a compact preview atlas.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Skin {
-    pub id: String,
-    pub base: String,
-    pub preview: String,
-    pub options: Vec<Choice>,
-}
-
-/// One replacement set for one visual part.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Choice {
-    pub slot: String,
-    pub id: String,
-    pub label: String,
-    pub cell: u16,
-    pub files: Vec<FileSwap>,
-    #[serde(default)]
-    pub metrics: Vec<MetricSwap>,
-}
-
-/// A base-relative filename replaced by a pack-relative source file.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileSwap {
-    pub target: String,
-    pub source: String,
-}
-
-/// A metric applied before noteskin compilation.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MetricSwap {
-    pub section: String,
-    pub key: String,
-    pub value: String,
-}
-
 /// A validated pack installed outside the eager noteskin texture scan.
 #[derive(Clone, Debug)]
 pub struct InstalledPack {
@@ -99,7 +51,7 @@ pub struct Selection {
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),
-    Json(serde_json::Error),
+    Json(json::DecodeError),
     Invalid(String),
 }
 
@@ -119,8 +71,8 @@ impl From<std::io::Error> for Error {
         Self::Io(value)
     }
 }
-impl From<serde_json::Error> for Error {
-    fn from(value: serde_json::Error) -> Self {
+impl From<json::DecodeError> for Error {
+    fn from(value: json::DecodeError) -> Self {
         Self::Json(value)
     }
 }
@@ -230,7 +182,7 @@ impl InstalledPack {
             return Err(Error::Invalid("noteskin manifest exceeds 4 MiB".into()));
         }
         let bytes = fs::read(path)?;
-        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        let manifest: Manifest = json::decode_slice(&bytes)?;
         if manifest.schema != 1
             || !valid_id(&manifest.id)
             || manifest.version.is_empty()

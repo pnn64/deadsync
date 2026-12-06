@@ -1,6 +1,6 @@
 //! Statically dispatched typed JSON writing without intermediate Value trees.
 use super::{Number, Value, float, ser};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// A type that can write its own JSON representation directly.
 ///
@@ -465,6 +465,21 @@ impl<T: Encode> Encode for Vec<T> {
 }
 
 impl<K: AsRef<str> + Ord, V: Encode> Encode for BTreeMap<K, V> {
+    #[inline]
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        if self.is_empty() {
+            writer.output.push_str("{}");
+            return;
+        }
+        writer.object(|object| {
+            for (key, value) in self {
+                object.field(key.as_ref(), value);
+            }
+        });
+    }
+}
+
+impl<K: AsRef<str>, V: Encode, S> Encode for HashMap<K, V, S> {
     #[inline]
     fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
         if self.is_empty() {

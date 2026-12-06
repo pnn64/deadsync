@@ -1,5 +1,4 @@
 use bincode::{Decode, Encode};
-use serde::{Deserialize, Serialize};
 use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -49,7 +48,7 @@ struct LocalFunction {
     body: String,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Default, Clone, Encode, Decode)]
 pub struct ItgLuaSpriteDecl {
     pub texture_expr: String,
     pub frame0: usize,
@@ -59,7 +58,7 @@ pub struct ItgLuaSpriteDecl {
     pub commands: HashMap<String, String>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ItgLuaModelDecl {
     pub meshes_expr: Option<String>,
     pub materials_expr: Option<String>,
@@ -69,7 +68,7 @@ pub struct ItgLuaModelDecl {
     pub commands: HashMap<String, String>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ItgLuaRefDecl {
     pub button_override: Option<String>,
     pub element: String,
@@ -79,7 +78,7 @@ pub struct ItgLuaRefDecl {
     pub commands: HashMap<String, String>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ItgLuaPathRefDecl {
     pub path_expr: String,
     pub arg_expr: Option<String>,
@@ -87,7 +86,7 @@ pub struct ItgLuaPathRefDecl {
     pub commands: HashMap<String, String>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Default, Clone, Encode, Decode)]
 pub struct ItgLuaActorDecl {
     pub sprites: Vec<ItgLuaSpriteDecl>,
     pub models: Vec<ItgLuaModelDecl>,

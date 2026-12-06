@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "id": "sample",
+  "version": "1",
+  "source": "fixture",
+  "skins": [
+    {
+      "id": "sample-cel",
+      "base": "base",
+      "preview": "preview.png",
+      "options": [
+        {
+          "slot": "arrows",
+          "id": "blue",
+          "label": "Blue",
+          "cell": 0,
+          "files": [
+            {
+              "target": "_Down Tap Note.png",
+              "source": "choices/blue/arrow.png"
+            }
+          ],
+          "metrics": [
+            {
+              "section": "NoteDisplay",
+              "key": "TapNoteAnimationLength",
+              "value": "4"
+            }
+          ]
+        },
+        {
+          "slot": "mines",
+          "id": "blue",
+          "label": "Blue",
+          "cell": 1,
+          "files": [
+            {
+              "target": "_mine tex.png",
+              "source": "choices/blue/_mine tex.png"
+            }
+          ]
+        },
+        {
+          "slot": "mine_size",
+          "id": "small",
+          "label": "Small",
+          "cell": 2,
+          "files": [
+            {
+              "target": "_mine model.txt",
+              "source": "choices/small/_mine model.txt"
+            },
+            {
+              "target": "_mine ani tex.ini",
+              "source": "choices/small/_mine ani tex.ini"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

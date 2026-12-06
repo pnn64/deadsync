@@ -1015,7 +1015,9 @@ pub(crate) fn parse_itg_tap_explosion_animation_commands(
     let mut animation = parse_itg_tap_explosion_actor_commands(commands, mode, command);
     if let Some(parents) = commands
         .get(crate::actor::ITG_PARENT_COMMANDS)
-        .and_then(|value| serde_json::from_str::<Vec<HashMap<String, String>>>(value).ok())
+        .and_then(|value| {
+            deadlib_serialize::json::decode_str::<Vec<HashMap<String, String>>>(value).ok()
+        })
     {
         animation.parents = parents
             .iter()
