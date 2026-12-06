@@ -127,6 +127,11 @@ impl ClosedTokens {
             + self.inactive.iter().map(History::heap_bytes).sum::<usize>()
     }
 
+    #[inline]
+    pub(super) fn idle(&self) -> bool {
+        matches!(self.mode, Mode::Idle)
+    }
+
     pub(super) fn recording(&self) -> bool {
         matches!(self.mode, Mode::Record)
     }

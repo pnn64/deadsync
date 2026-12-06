@@ -193,27 +193,24 @@ impl<'a> Compiler<'a> {
                             }
                             Target::Index(table, key) => {
                                 let saved = self.function.next;
-                                let reg = match key {
-                                    TargetKey::Register(reg) => reg,
+                                let operand = match key {
+                                    TargetKey::Register(reg) => u16::from(reg),
                                     TargetKey::Constant(constant) => {
                                         let reg = self.alloc(1)?;
-                                        self.emit(
-                                            Op::Load,
-                                            reg,
-                                            if constant <= u32::from(u16::MAX) - RK {
-                                                RK_LOAD
-                                            } else {
-                                                0
-                                            },
-                                            constant,
-                                        )?;
-                                        self.function.debug_hidden[usize::from(reg) / 64] |=
-                                            1u64 << (reg % 64);
-                                        self.debug_line(0)?;
-                                        reg
+                                        if constant <= u32::from(u16::MAX) - RK {
+                                            self.function.debug_hidden[usize::from(reg) / 64] |=
+                                                1u64 << (reg % 64);
+                                            (RK + constant) as u16
+                                        } else {
+                                            self.emit(Op::Load, reg, 0, constant)?;
+                                            self.function.debug_hidden[usize::from(reg) / 64] |=
+                                                1u64 << (reg % 64);
+                                            self.debug_line(0)?;
+                                            u16::from(reg)
+                                        }
                                     }
                                 };
-                                self.emit(Op::SetTable, table, u16::from(reg), u32::from(src))?;
+                                self.emit(Op::SetTable, table, operand, u32::from(src))?;
                                 self.reset(saved);
                             }
                         }
