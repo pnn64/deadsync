@@ -225,12 +225,61 @@ def independent_training(bench: Path, directory: Path) -> dict:
     return {**PGO_INDEPENDENT, **{name: (1, 1, result) for name, result in PGO_GENERAL.items()}}
 
 
+def project_asset_spec(bench: Path) -> tuple[Path, dict]:
+    manifest_path = bench / "pgo" / "project-assets.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    rounds, files = manifest["rounds"], manifest["files"]
+    if not isinstance(rounds, int) or rounds < 1 or not files:
+        raise SystemExit("invalid project asset training manifest")
+    for name, digest in files.items():
+        path = Path(name)
+        if (path.is_absolute() or not path.parts or path.parts[0] != "assets"
+                or ".." in path.parts or path.suffix != ".lua"
+                or not name.isascii() or any(ord(c) < 32 for c in name)
+                or len(digest) != 64):
+            raise SystemExit(f"invalid project asset training input: {name}")
+    return manifest_path, manifest
+
+
+def project_asset_training(root: Path, bench: Path, directory: Path) -> tuple[str, int, dict]:
+    """Stage the fixed, independent application corpus without executing it."""
+    manifest_path, manifest = project_asset_spec(bench)
+    directory.mkdir()
+    files = manifest["files"]
+    for name, expected in files.items():
+        data = (root / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise SystemExit(f"project asset training checksum mismatch: {name}")
+        target = directory / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    name = "project_compile_corpus.lua"
+    lines = ["local paths = {"] + [
+        "  " + json.dumps(path, ensure_ascii=True) + "," for path in files
+    ] + [
+        "}", "local n = 0", f"for round=1,{manifest['rounds']} do",
+        "  for i=1,#paths do", "    local f, err = loadfile(paths[i])",
+        '    assert(f, paths[i] .. ": " .. tostring(err))',
+        "    n = n + 1", "  end", "end", "return n",
+    ]
+    driver = directory / name
+    driver.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    expected = len(files) * manifest["rounds"]
+    return name, expected, dict(
+        manifest_sha256=sha256(manifest_path), source_commit=manifest["source_commit"],
+        source_hashes=files, driver_sha256=sha256(driver),
+        rounds=manifest["rounds"], expected_loads=expected, weight=1,
+    )
+
+
 def profiled_build(
     root: Path, source: Path, directory: Path, suffix: str, command: list[str],
     environment: dict[str, str], timeout: float, allocations: bool = False,
     profile: Path | None = None, explicit_target: bool = False, target: str | None = None,
-    independent: bool = False,
+    independent: bool = False, project_assets: bool = False,
 ) -> tuple[Path, list[str], dict]:
+    if project_assets and (not independent or profile is not None):
+        raise ValueError("project assets require an independent profile generation")
     rustc = environment.get("RUSTC", "rustc")
     version = subprocess.check_output([rustc, "-vV"], cwd=root, text=True)
     host = next(line.removeprefix("host: ") for line in version.splitlines() if line.startswith("host: "))
@@ -299,8 +348,24 @@ def profiled_build(
             if len(generated) != 1:
                 raise SystemExit(f"PGO expected one profile from {name} (sample {trial}), found {len(generated)}")
             profiles.append(f"--weighted-input={weight},{generated[0]}" if weight != 1 else str(generated[0]))
-        subprocess.run([str(profdata), "merge", "-o", str(merged), *profiles],
+        independent_profile = directory / "independent.profdata" if project_assets else merged
+        subprocess.run([str(profdata), "merge", "-o", str(independent_profile), *profiles],
                        cwd=root, check=True)
+        if project_assets:
+            project_inputs = directory / "project-training-inputs"
+            name, expected, project = project_asset_training(root, source.parent, project_inputs)
+            project_raw = directory / "project-compile.profraw"
+            project_env = dict(environment, LLVM_PROFILE_FILE=str(project_raw))
+            row = run_sample(instrumented, project_inputs, directory / "project-training",
+                             name, 0, project_env, timeout, allocations=allocations,
+                             expected_number=expected)
+            if row["status"] != "pass" or not project_raw.is_file():
+                raise SystemExit(f"project asset PGO training failed\n{row['stderr']}")
+            subprocess.run([str(profdata), "merge", "-o", str(merged),
+                            str(independent_profile), str(project_raw)], cwd=root, check=True)
+            project.update(independent_profile_sha256=sha256(independent_profile),
+                           application_profile_sha256=sha256(project_raw))
+            metadata["project_training"] = project
     else:
         shutil.copyfile(profile, merged)
         metadata = dict(input_profile=str(profile))
@@ -323,6 +388,8 @@ def main() -> None:
                              help="Train on the portable suite and short generated chunks with constructs.lua held out")
     pgo_options.add_argument("--pgo-independent", action="store_true",
                              help="Train only on independent compiler and application-style workloads")
+    parser.add_argument("--pgo-project-assets", action="store_true",
+                        help="Add the pinned, independent project Lua asset compilation corpus")
     pgo_options.add_argument("--pgo-profile", type=Path,
                              help="Build with an existing merged LLVM profile")
     parser.add_argument("--pgo-profile-explicit-target", action="store_true",
@@ -338,6 +405,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.samples < 1 or args.timeout <= 0 or (args.cpu is not None and args.cpu < 0):
         parser.error("samples and timeout must be positive; CPU must be nonnegative")
+    if args.pgo_project_assets and not args.pgo_independent:
+        parser.error("--pgo-project-assets requires --pgo-independent")
     if args.pgo_profile is not None and not args.pgo_profile.is_file():
         parser.error(f"profile file does not exist: {args.pgo_profile}")
     if args.pgo_profile_explicit_target and args.pgo_profile is None:
@@ -374,6 +443,9 @@ def main() -> None:
     if args.pgo_independent:
         paths += [bench / "pgo" / name for name in PGO_INDEPENDENT if name != "many_statements.lua"]
         paths += [bench / name for name in PGO_GENERAL]
+    if args.pgo_project_assets:
+        asset_manifest, asset_spec = project_asset_spec(bench)
+        paths += [asset_manifest, *(root / name for name in asset_spec["files"])]
     if args.allocations:
         paths.append(crate / "examples/official_suite/allocations.rs")
     elif sys.platform == "linux" and os.uname().machine == "x86_64":
@@ -400,7 +472,7 @@ def main() -> None:
                                             environment, args.timeout, args.allocations,
                                             args.pgo_profile.resolve() if args.pgo_profile is not None else None,
                                             args.pgo_profile_explicit_target, args.target,
-                                            args.pgo_independent)
+                                            args.pgo_independent, args.pgo_project_assets)
     else:
         if args.target is not None:
             command += ["--target", args.target]
