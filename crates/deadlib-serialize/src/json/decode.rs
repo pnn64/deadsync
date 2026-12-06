@@ -829,24 +829,25 @@ macro_rules! json_decode_default {
 /// The explicit lifetime allows the resulting type to borrow input strings.
 /// Append `with decoder_function` to a field to use a custom decoder instead
 /// of its type's `Decode` implementation; missing-field defaults still apply.
+/// Additional spellings separated by `|` are aliases of the same field.
 #[macro_export]
 macro_rules! json_decode_struct {
     (impl<$input:lifetime> $ty:ty, $name:literal, {
-        $($field:ident : $mode:ident => $wire:literal $(with $decoder:path)?),+ $(,)?
+        $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+ $(,)?
     }) => {
         $crate::json_decode_struct!(@schema ignore, impl<$input> $ty, $name, {
-            $($field : $mode => $wire $(with $decoder)?),+
+            $($field : $mode => $wire $(| $alias)* $(with $decoder)?),+
         });
     };
     (deny_unknown impl<$input:lifetime> $ty:ty, $name:literal, {
-        $($field:ident : $mode:ident => $wire:literal $(with $decoder:path)?),+ $(,)?
+        $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+ $(,)?
     }) => {
         $crate::json_decode_struct!(@schema reject, impl<$input> $ty, $name, {
-            $($field : $mode => $wire $(with $decoder)?),+
+            $($field : $mode => $wire $(| $alias)* $(with $decoder)?),+
         });
     };
     (@schema $policy:ident, impl<$input:lifetime> $ty:ty, $name:literal, {
-        $($field:ident : $mode:ident => $wire:literal $(with $decoder:path)?),+
+        $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+
     }) => {
         impl<$input> $crate::json::Decode<$input> for $ty {
             fn decode<const UTF8: bool>(reader: &mut $crate::json::Reader<$input, UTF8>) -> $crate::json::DecodeResult<Self> {
@@ -870,13 +871,13 @@ macro_rules! json_decode_struct {
                         $(let mut $field = None;)+
                         while let Some(key) = object.next_key()? {
                             match key.as_ref() {
-                                $($wire => {
+                                $($wire $(| $alias)* => {
                                     if $field.is_some() {
                                         return Err(object.duplicate_field($wire));
                                     }
                                     $field = Some($crate::json_decode_struct!(@read_field object $(, $decoder)?)?);
                                 })+
-                                _ => $crate::json_decode_struct!(@unknown $policy, object, key, [$($wire),+]),
+                                _ => $crate::json_decode_struct!(@unknown $policy, object, key, [$($wire $(, $alias)*),+]),
                             }
                         }
                         Ok(Self {
