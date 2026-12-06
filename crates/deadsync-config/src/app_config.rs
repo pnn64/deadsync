@@ -386,6 +386,8 @@ pub struct Config {
     pub three_key_navigation: bool,
     /// Enable direct FSR device diagnostics in Test Input for supported controllers.
     pub use_fsrs: bool,
+    /// Allow Snekboard sensor polling in Test Input when firmware supports it.
+    pub snek_sensor_debugging: bool,
     /// Native cabinet/pad light output driver.
     pub lights_driver: LightsDriverKind,
     /// `PacDrive` output pin layout. Mirrors `ITGmania`'s `PacDriveLightOrdering` preference.
@@ -610,6 +612,7 @@ impl Default for Config {
             arcade_options_navigation: runtime.arcade_options_navigation,
             three_key_navigation: runtime.three_key_navigation,
             use_fsrs: runtime.use_fsrs,
+            snek_sensor_debugging: runtime.snek_sensor_debugging,
             lights_driver: LightsDriverKind::Off,
             pac_drive_light_ordering: runtime.pac_drive_light_ordering,
             lights_gameplay_pad_lights: GameplayPadLightMode::Input,

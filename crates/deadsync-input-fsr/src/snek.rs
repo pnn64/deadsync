@@ -21,6 +21,10 @@ const ERROR: u8 = 0xff;
 const READ_TIMEOUT_MS: i32 = 100;
 const RETRY_DELAY: Duration = Duration::from_millis(750);
 
+//this represents v04 of the firmware, built on 20260302
+//all subseqent builds support debugging sensors during gameplay.
+const FIXED_OUTPUTS_BUILD_DATE: &str = "20260302";
+
 #[derive(Default)]
 pub(super) struct Monitor {
     stop: Option<Arc<AtomicBool>>,
@@ -137,6 +141,13 @@ fn poll_device(device: &HidDevice, stop: &AtomicBool, shared: &Mutex<SnekSensorS
     } else {
         log::info!("Opened Snekboard config interface, firmware version: {version}");
     }
+    if !supports_sensor_debugging(&version) {
+        warn!(
+            "Snek sensor debugging requires firmware built on or after {FIXED_OUTPUTS_BUILD_DATE}; found {version:?}. Please update the device firmware"
+        );
+        publish_connection(shared, false, false);
+        return;
+    }
     publish_connection(shared, true, false);
 
     let mut states = [0u32; 4];
@@ -185,6 +196,9 @@ fn send_disconnect() {
         return;
     };
     let mut response = [0; PACKET_SIZE];
+    if let Err(error) = exchange(&device, SET_EXTIO_SENSOR, 0, &mut response) {
+        warn!("Snek shutdown sensor reset failed: {error}");
+    }
     if let Err(error) = exchange(&device, DISCONNECT, 0, &mut response) {
         warn!("Snek shutdown disconnect failed: {error}");
     }
@@ -242,6 +256,21 @@ fn firmware_version(response: &[u8; PACKET_SIZE]) -> String {
         .position(|byte| *byte == 0)
         .unwrap_or(payload.len());
     String::from_utf8_lossy(&payload[..end]).trim().to_owned()
+}
+
+fn supports_sensor_debugging(version: &str) -> bool {
+    let bytes = version.as_bytes();
+    for (start, date) in bytes.windows(8).enumerate() {
+        if (start > 0 && bytes[start - 1].is_ascii_digit())
+            || (start + 8 < bytes.len() && bytes[start + 8].is_ascii_digit())
+        {
+            continue;
+        }
+        if date.iter().all(u8::is_ascii_digit) {
+            return date >= FIXED_OUTPUTS_BUILD_DATE.as_bytes();
+        }
+    }
+    false
 }
 
 fn publish_connection(shared: &Mutex<SnekSensorSnapshot>, connected: bool, read_error: bool) {
@@ -357,6 +386,25 @@ mod tests {
 
         response[2..].fill(b'a');
         assert_eq!(firmware_version(&response).len(), PACKET_SIZE - 2);
+    }
+
+    #[test]
+    fn sensor_debugging_requires_fixed_outputs_build() {
+        for version in ["v0.4 20260302", "snek-20260303", "20270101"] {
+            assert!(supports_sensor_debugging(version), "{version}");
+        }
+        for version in [
+            "",
+            "v0.4",
+            "20260301",
+            "120260302",
+            "202603021",
+            "bad 2026x302",
+        ] {
+            assert!(!supports_sensor_debugging(version), "{version}");
+        }
+        // Like the upstream endpoint, use the first standalone datecode.
+        assert!(!supports_sensor_debugging("20260301 20260303"));
     }
 
     #[test]
