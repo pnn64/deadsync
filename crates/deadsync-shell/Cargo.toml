@@ -49,8 +49,6 @@ log = "0.4.35"
 null-or-die = { package = "null-or-die-core", git = "https://github.com/pnn64/null-or-die", branch = "main" }
 rand = "0.10.4"
 rustc-hash = "2.1.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
 sha2 = "0.11.1"
 deadlib-collection = { path = "../deadlib-collection" }
 ureq = { version = "3.5.2", features = ["rustls"] }
@@ -58,6 +56,8 @@ deadlib-window = { path = "../deadlib-window" }
 zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 deadsync-theme-stepmania-395 = { path = "../deadsync-theme-stepmania-395" }
 deadsync-theme-openitg = { path = "../deadsync-theme-openitg" }

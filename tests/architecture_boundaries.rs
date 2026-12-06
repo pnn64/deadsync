@@ -5239,6 +5239,32 @@ fn shell_local_persistence_uses_native_serialization() {
 }
 
 #[test]
+fn shell_has_no_runtime_serde_dependency() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let owner = root.join("crates/deadsync-shell");
+    let manifest = read_source(owner.join("Cargo.toml")).unwrap();
+    let (runtime, dev) = manifest.split_once("[dev-dependencies]").unwrap();
+    assert!(runtime.contains("deadlib-serialize"));
+    assert!(!runtime.contains("serde =") && !runtime.contains("serde_json"));
+    assert!(dev.contains("serde =") && dev.contains("serde_json"));
+    for file in [
+        "src/live_case.rs",
+        "src/live_case/wire.rs",
+        "src/app/live_case.rs",
+        "src/app/live_case/wire.rs",
+        "src/frame_pacing_trace.rs",
+        "src/frame_pacing_trace/wire.rs",
+    ] {
+        let source = read_source(owner.join(file)).unwrap();
+        let runtime = source.split("#[cfg(test)]").next().unwrap();
+        assert!(!runtime.contains("serde::") && !runtime.contains("serde_json::"));
+    }
+    assert!(read_source(owner.join("src/live_case.rs")).unwrap().contains("json::decode_slice"));
+    assert!(read_source(owner.join("src/app/live_case.rs")).unwrap().contains("json::to_vec_pretty"));
+    assert!(root.join("tools/json-reference/tests/perf_case.rs").is_file());
+}
+
+#[test]
 fn internal_inline_collections_are_owned_by_deadlib_collection() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");

@@ -5,13 +5,17 @@
 //! regular renderer, audio runtime, Gameplay initialization, frame loop, and
 //! presentation path are used unchanged.
 
+use deadlib_serialize::json;
 use deadsync_config as config;
 use deadsync_profile::{PlayStyle, PlayerSide};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+mod wire;
+pub use wire::ExpectedRuntime;
+use wire::Manifest;
 
 pub const LIVE_CASE_SCHEMA: u32 = 1;
 
@@ -20,49 +24,6 @@ pub struct BuildIdentity {
     pub version: &'static str,
     pub hash: &'static str,
     pub stamp: &'static str,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExpectedRuntime {
-    pub renderer: String,
-    pub vsync: bool,
-    pub max_fps: u16,
-    pub present_mode: String,
-    pub display_mode: String,
-    pub display_monitor: usize,
-    pub display_name: String,
-    pub display_width: u32,
-    pub display_height: u32,
-    pub display_refresh_millihertz: u32,
-    pub audio_device_index: Option<u16>,
-    pub audio_output_mode: String,
-    pub audio_sample_rate_hz: Option<u32>,
-    pub audio_backend: String,
-    pub audio_fallback_from_native: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    schema: u32,
-    name: String,
-    data_dir: PathBuf,
-    artifact_dir: PathBuf,
-    config_sha256: String,
-    simfile: PathBuf,
-    simfile_sha256: String,
-    music_sha256: String,
-    play_style: String,
-    player_side: String,
-    joined: [bool; 2],
-    chart_difficulties: [String; 2],
-    chart_hashes: [String; 2],
-    music_rate: f32,
-    autoplay: bool,
-    warmup_frames: u32,
-    measured_frames: u32,
-    expected_runtime: ExpectedRuntime,
 }
 
 #[derive(Clone, Debug)]
@@ -188,7 +149,7 @@ impl LiveCase {
             .map_err(|error| format!("cannot open performance case manifest: {error}"))?;
         let bytes = std::fs::read(&path)
             .map_err(|error| format!("cannot read '{}': {error}", path.display()))?;
-        let manifest: Manifest = serde_json::from_slice(&bytes)
+        let manifest: Manifest = json::decode_slice(&bytes)
             .map_err(|error| format!("invalid performance case '{}': {error}", path.display()))?;
         validate_manifest(&manifest)?;
         let root = path

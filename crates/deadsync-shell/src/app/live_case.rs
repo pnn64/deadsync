@@ -1,7 +1,10 @@
 use super::*;
 use crate::frame_pacing_trace::{GameplayPacingReport, GameplayStorageSample};
-use crate::live_case::{ExpectedRuntime, LiveCase, sha256_file, verify_hash};
-use serde::Serialize;
+use crate::live_case::{LiveCase, sha256_file, verify_hash};
+use deadlib_serialize::json;
+
+mod wire;
+use wire::{ArtifactBuild, AudioDevice, LiveCaseArtifact, ResolvedCase, RuntimeDisplay};
 
 pub(super) struct LiveCaseRuntime {
     spec: LiveCase,
@@ -11,72 +14,6 @@ pub(super) struct LiveCaseRuntime {
     warmup_storage: GameplayStorageSample,
     resolved: Option<ResolvedCase>,
     display: Option<RuntimeDisplay>,
-}
-
-#[derive(Serialize)]
-struct ResolvedCase {
-    simfile: String,
-    simfile_sha256: String,
-    music: String,
-    music_sha256: String,
-    chart_hashes: [String; 2],
-    chart_difficulties: [String; 2],
-}
-
-#[derive(Serialize)]
-struct RuntimeDisplay {
-    name: String,
-    window_width: u32,
-    window_height: u32,
-    monitor_width: u32,
-    monitor_height: u32,
-    monitor_x: i32,
-    monitor_y: i32,
-    scale_factor: f64,
-    refresh_millihertz: u32,
-}
-
-#[derive(Serialize)]
-struct ArtifactBuild<'a> {
-    version: &'a str,
-    hash: &'a str,
-    stamp: &'a str,
-    executable: String,
-    executable_sha256: String,
-    os: &'a str,
-    arch: &'a str,
-}
-
-#[derive(Serialize)]
-struct AudioDevice {
-    index: usize,
-    name: String,
-    is_default: bool,
-    sample_rates_hz: Vec<u32>,
-}
-
-#[derive(Serialize)]
-struct LiveCaseArtifact<'a> {
-    schema: u32,
-    case_name: &'a str,
-    manifest: String,
-    manifest_sha256: &'a str,
-    data_dir: String,
-    config: String,
-    config_sha256: String,
-    expected_runtime: &'a ExpectedRuntime,
-    display: &'a RuntimeDisplay,
-    audio_devices: Vec<AudioDevice>,
-    build: ArtifactBuild<'a>,
-    play_style: String,
-    player_side: String,
-    joined: [bool; 2],
-    music_rate: f32,
-    autoplay: bool,
-    warmup_frames: u32,
-    measured_frames: u32,
-    resolved: &'a ResolvedCase,
-    pacing: GameplayPacingReport,
 }
 
 impl LiveCaseRuntime {
@@ -430,12 +367,8 @@ impl App {
             pacing: report,
         };
         let path = runtime.spec.artifact_dir.join("result.json");
-        let result = serde_json::to_vec_pretty(&artifact)
-            .map_err(|error| format!("cannot encode case artifact: {error}"))
-            .and_then(|bytes| {
-                std::fs::write(&path, bytes)
-                    .map_err(|error| format!("cannot write '{}': {error}", path.display()))
-            });
+        let result = std::fs::write(&path, json::to_vec_pretty(&artifact))
+            .map_err(|error| format!("cannot write '{}': {error}", path.display()));
         match result {
             Ok(()) => info!(
                 "Performance case '{}' complete: {} frames -> '{}'",

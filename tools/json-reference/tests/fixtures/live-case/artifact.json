@@ -1,0 +1,417 @@
+{
+  "schema": 1,
+  "case_name": "fixture-wgpu",
+  "manifest": "C:\\Fixture\\case.json",
+  "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "data_dir": "C:\\Fixture\\曲-data",
+  "config": "C:\\Fixture\\曲-data\\deadsync.ini",
+  "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "expected_runtime": {
+    "renderer": "Vulkan (wgpu)",
+    "vsync": false,
+    "max_fps": 240,
+    "present_mode": "mailbox",
+    "display_mode": "Windowed",
+    "display_monitor": 0,
+    "display_name": "Fixture display 曲",
+    "display_width": 854,
+    "display_height": 480,
+    "display_refresh_millihertz": 240000,
+    "audio_device_index": null,
+    "audio_output_mode": "Shared",
+    "audio_sample_rate_hz": 48000,
+    "audio_backend": "wasapi-shared",
+    "audio_fallback_from_native": false
+  },
+  "display": {
+    "name": "Fixture display 曲",
+    "window_width": 854,
+    "window_height": 480,
+    "monitor_width": 1920,
+    "monitor_height": 1080,
+    "monitor_x": 0,
+    "monitor_y": 0,
+    "scale_factor": 1.0,
+    "refresh_millihertz": 240000
+  },
+  "audio_devices": [
+    {
+      "index": 0,
+      "name": "Fixture audio 0",
+      "is_default": false,
+      "sample_rates_hz": [
+        48000
+      ]
+    },
+    {
+      "index": 1,
+      "name": "Fixture audio 1",
+      "is_default": false,
+      "sample_rates_hz": [
+        48000
+      ]
+    },
+    {
+      "index": 2,
+      "name": "Fixture audio 2",
+      "is_default": false,
+      "sample_rates_hz": [
+        48000
+      ]
+    },
+    {
+      "index": 3,
+      "name": "Fixture audio 3",
+      "is_default": false,
+      "sample_rates_hz": [
+        48000
+      ]
+    },
+    {
+      "index": 4,
+      "name": "Fixture audio 4",
+      "is_default": true,
+      "sample_rates_hz": [
+        48000
+      ]
+    }
+  ],
+  "build": {
+    "version": "1.2.3",
+    "hash": "abcdef1234",
+    "stamp": "20000101 @ 00:00:00",
+    "executable": "C:\\Fixture\\deadsync.exe",
+    "executable_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "os": "windows",
+    "arch": "x86_64"
+  },
+  "play_style": "Single",
+  "player_side": "P1",
+  "joined": [
+    true,
+    false
+  ],
+  "music_rate": 1.0,
+  "autoplay": true,
+  "warmup_frames": 1600,
+  "measured_frames": 1200,
+  "resolved": {
+    "simfile": "C:\\Fixture\\Songs\\曲\\chart.ssc",
+    "simfile_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "music": "C:\\Fixture\\Songs\\曲\\music.ogg",
+    "music_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "chart_hashes": [
+      "0123456789abcdef",
+      "fedcba9876543210"
+    ],
+    "chart_difficulties": [
+      "Challenge",
+      "Challenge"
+    ]
+  },
+  "pacing": {
+    "frames": 1200,
+    "chain_frames": 0,
+    "other_frames": 1200,
+    "frame_avg_us": 4166.28,
+    "frame_max_us": 6470,
+    "redraw_late_avg_us": 3084.8166666666666,
+    "redraw_late_max_us": 3810,
+    "redraw_delivery_avg_us": 131.20666666666668,
+    "redraw_delivery_max_us": 2260,
+    "redraw_delivery_over_1ms": 3,
+    "redraw_delivery_over_2ms": 1,
+    "draw_avg_us": 746.5508333333333,
+    "draw_max_us": 2584,
+    "present_avg_us": 437.6433333333333,
+    "present_max_us": 2260,
+    "present_over_1ms": 1,
+    "present_over_3ms": 0,
+    "sort_fallback_frames": 0,
+    "sprite_gather_frames": 0,
+    "sprites_gathered": 0,
+    "sprite_runs_before": 13200,
+    "sprite_runs_after": 13200,
+    "tail_capped_samples": 0,
+    "phase_tails": [
+      {
+        "phase": "frame",
+        "p50_us": 4175,
+        "p95_us": 4751,
+        "p99_us": 5055,
+        "worst_us": 6470
+      },
+      {
+        "phase": "maintenance",
+        "p50_us": 0,
+        "p95_us": 0,
+        "p99_us": 0,
+        "worst_us": 18
+      },
+      {
+        "phase": "actor_build",
+        "p50_us": 156,
+        "p95_us": 227,
+        "p99_us": 272,
+        "worst_us": 373
+      },
+      {
+        "phase": "build_screen",
+        "p50_us": 19,
+        "p95_us": 32,
+        "p99_us": 41,
+        "worst_us": 74
+      },
+      {
+        "phase": "compose",
+        "p50_us": 175,
+        "p95_us": 256,
+        "p99_us": 298,
+        "worst_us": 412
+      },
+      {
+        "phase": "sort",
+        "p50_us": 1,
+        "p95_us": 1,
+        "p99_us": 1,
+        "worst_us": 18
+      },
+      {
+        "phase": "asset_upload",
+        "p50_us": 0,
+        "p95_us": 0,
+        "p99_us": 0,
+        "worst_us": 16
+      },
+      {
+        "phase": "draw",
+        "p50_us": 729,
+        "p95_us": 910,
+        "p99_us": 1013,
+        "worst_us": 2584
+      },
+      {
+        "phase": "backend_setup",
+        "p50_us": 3,
+        "p95_us": 4,
+        "p99_us": 6,
+        "worst_us": 58
+      },
+      {
+        "phase": "backend_prepare",
+        "p50_us": 0,
+        "p95_us": 0,
+        "p99_us": 1,
+        "worst_us": 188
+      },
+      {
+        "phase": "backend_upload",
+        "p50_us": 20,
+        "p95_us": 27,
+        "p99_us": 38,
+        "worst_us": 55
+      },
+      {
+        "phase": "backend_record",
+        "p50_us": 14,
+        "p95_us": 27,
+        "p99_us": 31,
+        "worst_us": 84
+      }
+    ],
+    "total_growth_events": 0,
+    "storage": [
+      {
+        "name": "actor",
+        "high_capacity": 256,
+        "growth_events": 0
+      },
+      {
+        "name": "draw_items",
+        "high_capacity": 1664,
+        "growth_events": 0
+      },
+      {
+        "name": "mesh_payloads",
+        "high_capacity": 0,
+        "growth_events": 0
+      },
+      {
+        "name": "tmesh_payloads",
+        "high_capacity": 128,
+        "growth_events": 0
+      },
+      {
+        "name": "sprite_inst",
+        "high_capacity": 832,
+        "growth_events": 0
+      },
+      {
+        "name": "sprite_sort",
+        "high_capacity": 0,
+        "growth_events": 0
+      },
+      {
+        "name": "mesh_vertices",
+        "high_capacity": 0,
+        "growth_events": 0
+      },
+      {
+        "name": "tmesh_inst",
+        "high_capacity": 248,
+        "growth_events": 0
+      },
+      {
+        "name": "tmesh_geoms",
+        "high_capacity": 248,
+        "growth_events": 0
+      },
+      {
+        "name": "draw_ops",
+        "high_capacity": 248,
+        "growth_events": 0
+      },
+      {
+        "name": "tmesh_geom_map",
+        "high_capacity": 448,
+        "growth_events": 0
+      },
+      {
+        "name": "cameras",
+        "high_capacity": 4,
+        "growth_events": 0
+      },
+      {
+        "name": "masks",
+        "high_capacity": 8,
+        "growth_events": 0
+      },
+      {
+        "name": "z_counts",
+        "high_capacity": 248,
+        "growth_events": 0
+      },
+      {
+        "name": "z_perm",
+        "high_capacity": 248,
+        "growth_events": 0
+      },
+      {
+        "name": "sparse_z_keys",
+        "high_capacity": 64,
+        "growth_events": 0
+      },
+      {
+        "name": "sparse_z_buckets",
+        "high_capacity": 65536,
+        "growth_events": 0
+      },
+      {
+        "name": "texture_lookups",
+        "high_capacity": 112,
+        "growth_events": 0
+      },
+      {
+        "name": "text_builders",
+        "high_capacity": 4,
+        "growth_events": 0
+      },
+      {
+        "name": "text_recycle",
+        "high_capacity": 248,
+        "growth_events": 0
+      },
+      {
+        "name": "text_vertices",
+        "high_capacity": 17856,
+        "growth_events": 0
+      },
+      {
+        "name": "retained_frames",
+        "high_capacity": 7,
+        "growth_events": 0
+      },
+      {
+        "name": "text_attributes",
+        "high_capacity": 0,
+        "growth_events": 0
+      },
+      {
+        "name": "draw_frame_mesh",
+        "high_capacity": 0,
+        "growth_events": 0
+      },
+      {
+        "name": "draw_tmesh_upload",
+        "high_capacity": 1024,
+        "growth_events": 0
+      },
+      {
+        "name": "draw_frame_tmesh_inst",
+        "high_capacity": 248,
+        "growth_events": 0
+      },
+      {
+        "name": "draw_frame_ops",
+        "high_capacity": 248,
+        "growth_events": 0
+      },
+      {
+        "name": "draw_tmesh_sources",
+        "high_capacity": 248,
+        "growth_events": 0
+      },
+      {
+        "name": "draw_software_objects",
+        "high_capacity": 0,
+        "growth_events": 0
+      },
+      {
+        "name": "draw_software_mesh",
+        "high_capacity": 0,
+        "growth_events": 0
+      },
+      {
+        "name": "draw_software_tmesh",
+        "high_capacity": 0,
+        "growth_events": 0
+      }
+    ],
+    "display_error_last_us": -4,
+    "display_error_abs_avg_us": 7.64,
+    "display_error_abs_max_us": 28,
+    "display_catching_up_frames": 0,
+    "present_mode": "mailbox",
+    "present_display_clock": "unknown",
+    "present_host_clock": "qpc",
+    "present_host_mapped_frames": 1200,
+    "present_inflight_avg": 0.0,
+    "present_inflight_max": 0,
+    "present_image_wait_frames": 0,
+    "present_back_pressure_frames": 0,
+    "present_queue_idle_frames": 0,
+    "present_suboptimal_frames": 0,
+    "present_refresh_ns": 4133692,
+    "present_interval_avg_ns": 4166744.8333333335,
+    "present_interval_max_ns": 6469500,
+    "present_margin_avg_ns": 0.0,
+    "present_margin_max_ns": 0,
+    "present_calibration_error_avg_ns": 0.0,
+    "present_calibration_error_max_ns": 0,
+    "audio_backend": "wasapi-shared",
+    "audio_requested_output_mode": "Shared",
+    "audio_fallback_from_native": false,
+    "audio_clock": "device+qpc",
+    "audio_timing_quality": "trusted",
+    "audio_sample_rate_hz": 48000,
+    "audio_device_period_ns": 2666666,
+    "audio_stream_latency_ns": 0,
+    "audio_buffer_frames": 280,
+    "audio_padding_frames": 152,
+    "audio_queued_frames": 152,
+    "audio_estimated_output_delay_ns": 5833332,
+    "audio_sanity_failures": 0,
+    "audio_clock_fallbacks": 0,
+    "audio_underruns": 0
+  }
+}

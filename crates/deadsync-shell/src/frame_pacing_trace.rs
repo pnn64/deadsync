@@ -3,8 +3,11 @@ use deadlib_render_core::{
     ClockDomainTrace, DRAW_STORAGE_NAMES, DRAW_STORAGE_SLOTS, DrawStats, DrawStorageStats,
     PresentModeTrace,
 };
-use serde::Serialize;
 use std::time::{Duration, Instant};
+
+mod wire;
+pub(crate) use wire::GameplayPacingReport;
+use wire::{NamedPhaseTail, PhaseTail, StorageSlotReport};
 
 const LOG_INTERVAL: Duration = Duration::from_secs(5);
 const REDRAW_DELIVERY_SLOW_US: u32 = 1_000;
@@ -155,98 +158,6 @@ impl Phase {
     const fn index(self) -> usize {
         self as usize
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-struct PhaseTail {
-    #[serde(rename = "p50_us")]
-    p50: u32,
-    #[serde(rename = "p95_us")]
-    p95: u32,
-    #[serde(rename = "p99_us")]
-    p99: u32,
-    #[serde(rename = "worst_us")]
-    worst: u32,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct NamedPhaseTail {
-    phase: &'static str,
-    #[serde(flatten)]
-    tail: PhaseTail,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct StorageSlotReport {
-    name: String,
-    high_capacity: u32,
-    growth_events: u32,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct GameplayPacingReport {
-    pub frames: u32,
-    pub chain_frames: u32,
-    pub other_frames: u32,
-    pub frame_avg_us: f64,
-    pub frame_max_us: u32,
-    pub redraw_late_avg_us: f64,
-    pub redraw_late_max_us: u32,
-    pub redraw_delivery_avg_us: f64,
-    pub redraw_delivery_max_us: u32,
-    pub redraw_delivery_over_1ms: u32,
-    pub redraw_delivery_over_2ms: u32,
-    pub draw_avg_us: f64,
-    pub draw_max_us: u32,
-    pub present_avg_us: f64,
-    pub present_max_us: u32,
-    pub present_over_1ms: u32,
-    pub present_over_3ms: u32,
-    pub sort_fallback_frames: u32,
-    pub sprite_gather_frames: u32,
-    pub sprites_gathered: u64,
-    pub sprite_runs_before: u64,
-    pub sprite_runs_after: u64,
-    pub tail_capped_samples: u32,
-    pub phase_tails: Vec<NamedPhaseTail>,
-    pub total_growth_events: u32,
-    pub storage: Vec<StorageSlotReport>,
-    pub display_error_last_us: i32,
-    pub display_error_abs_avg_us: f64,
-    pub display_error_abs_max_us: u32,
-    pub display_catching_up_frames: u32,
-    pub present_mode: String,
-    pub present_display_clock: String,
-    pub present_host_clock: String,
-    pub present_host_mapped_frames: u32,
-    pub present_inflight_avg: f64,
-    pub present_inflight_max: u8,
-    pub present_image_wait_frames: u32,
-    pub present_back_pressure_frames: u32,
-    pub present_queue_idle_frames: u32,
-    pub present_suboptimal_frames: u32,
-    pub present_refresh_ns: u64,
-    pub present_interval_avg_ns: f64,
-    pub present_interval_max_ns: u64,
-    pub present_margin_avg_ns: f64,
-    pub present_margin_max_ns: u64,
-    pub present_calibration_error_avg_ns: f64,
-    pub present_calibration_error_max_ns: u64,
-    pub audio_backend: String,
-    pub audio_requested_output_mode: String,
-    pub audio_fallback_from_native: bool,
-    pub audio_clock: String,
-    pub audio_timing_quality: String,
-    pub audio_sample_rate_hz: u32,
-    pub audio_device_period_ns: u64,
-    pub audio_stream_latency_ns: u64,
-    pub audio_buffer_frames: u32,
-    pub audio_padding_frames: u32,
-    pub audio_queued_frames: u32,
-    pub audio_estimated_output_delay_ns: u64,
-    pub audio_sanity_failures: u64,
-    pub audio_clock_fallbacks: u64,
-    pub audio_underruns: u64,
 }
 
 impl std::fmt::Display for PhaseTail {
