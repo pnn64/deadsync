@@ -20,6 +20,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test pack_browser
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test rip_chart_authors
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test rip_lists
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test rip_share
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -94,6 +95,12 @@ and sidecar readers and writer with the preceding Serde visitors. It checks
 captured prefixes and byte mutations, row additions, duplicate semantics,
 large integer boundaries, exact diagnostics and sidecar bytes. The native
 month lookup is checked against the original civil-date arithmetic.
+
+The Rip Packs sharing suite compares the production report writer and reply
+reader to the preceding Serde schemas. It checks exact compact bytes, era
+order, optional re-rip keys, card filtering, UTF-16 truncation, Unicode folder
+and credit limits, numeric bounds, the exact 64 KiB body boundary, and reply
+acceptance across prefixes, byte mutations, positional forms and duplicates.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

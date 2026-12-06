@@ -44,11 +44,12 @@
 //!   or a re-rip stopped or reset mid-search, also spawns its request's
 //!   thread.
 
-use super::{DeclaredSync, Era, HeldSong, RipOptions, RipSong};
+#[cfg(test)]
+use super::{DeclaredSync, Era, RipOptions};
+use super::{HeldSong, RipSong};
+use crate::network;
 use crate::pack_archive::PackIndex;
 use crate::stepmaniaonline::PackInfo;
-use crate::network;
-use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -67,51 +68,16 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// The answer is an id, or nothing.
 const MAX_ANSWER_BYTES: usize = 4 * 1024;
 
-/// What the site takes, as the protocol bounds it.
-const MAX_BODY_BYTES: usize = 64 * 1024;
-const MAX_SONGS: usize = 30;
-const MAX_NAMES: usize = 20;
-/// A name's length as the site counts it: UTF-16 units.
-const MAX_NAME_UNITS: usize = 64;
-const MAX_THROWN: usize = 60;
-const MAX_SIMS: usize = 8;
-const MAX_METER: u32 = 30;
-/// A tempo as the site takes it: as high as a card's can be.
-const MAX_TEMPO: u32 = 100_000;
-const MAX_SONG_BYTES: u64 = (1 << 31) - 1;
-/// A credit's length as the site counts it: code points.
-const MAX_CREDIT_CHARS: usize = 255;
-/// A folder's or a simfile's name, counted the same way.
-const MAX_FILE_CHARS: usize = 255;
-/// The earliest year the site takes: DDR's own, which dates the oldest packs.
-/// The latest is next year, UTC, as dates are believed up to tomorrow.
-const FIRST_YEAR: u16 = 1998;
-/// A rip's id: 16 lowercase hex digits.
-const ID_LEN: usize = 16;
+mod wire;
+pub(super) use wire::{Asked, SharedSong, era_key};
+#[cfg(test)]
+use wire::{
+    FIRST_YEAR, MAX_CREDIT_CHARS, MAX_NAME_UNITS, MAX_NAMES, MAX_TEMPO, MAX_THROWN, site_year,
+    this_year,
+};
+use wire::{MAX_SIMS, report_body, rip_id, site_file_name};
 
 // ------------------------------------------------------------------ report
-
-/// What a rip asked for, held from the rip until its search answers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Asked {
-    /// As the search ran with them: the meter range in order and in bounds.
-    pub options: RipOptions,
-    /// The keys of the cards a re-rip threw back; empty for a first rip.
-    pub thrown: Vec<String>,
-}
-
-/// A card as the site hears of it.
-#[derive(Debug)]
-pub(super) struct SharedSong<'a> {
-    pub song: &'a RipSong,
-    /// Its folder as the site's relay names it ([`site_folder`]), else as
-    /// the card has it.
-    pub folder: &'a str,
-    /// What the catalogue says its pack is synced to.
-    pub sync: Option<DeclaredSync>,
-    /// The simfiles directly in its folder ([`sims_of`]).
-    pub sims: Vec<String>,
-}
 
 /// The cards, with what the report says of each beyond the card itself:
 /// their pack's declared sync from `catalogue`, and their folder and
@@ -153,26 +119,6 @@ fn site_parts(path: &str) -> Option<(&str, &str)> {
         .then_some((folder, file))
 }
 
-/// Whether the site takes this as a song folder's or a simfile's name: one
-/// name, not a path -- no `/` or `\`, not `.` or `..` -- of at most
-/// [`MAX_FILE_CHARS`] characters and no control characters. It refuses the
-/// whole report over one that is not, so such a song or simfile is left out
-/// instead.
-fn site_file_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name.chars().count() <= MAX_FILE_CHARS
-        && !name.contains(['/', '\\'])
-        && !name.chars().any(is_control)
-}
-
-/// The control characters the site refuses in any name: U+0000-U+001F and
-/// U+007F.
-fn is_control(ch: char) -> bool {
-    ch <= '\u{1f}' || ch == '\u{7f}'
-}
-
 /// A song folder's name as the relay spells it: its simfile's folder.
 fn site_folder(index: &PackIndex, folder: usize) -> Option<&str> {
     let simfile = index.folders.get(folder)?.simfile?;
@@ -198,164 +144,6 @@ pub(super) fn sims_of(index: &PackIndex, folder: usize) -> Vec<String> {
         })
         .take(MAX_SIMS)
         .collect()
-}
-
-#[derive(Serialize)]
-struct ReportBody<'a> {
-    eras: Vec<&'static str>,
-    lo: u32,
-    hi: u32,
-    full: bool,
-    authors: Vec<&'a str>,
-    avoid: Vec<&'a str>,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    x: &'a [String],
-    songs: Vec<SongBody<'a>>,
-}
-
-#[derive(Serialize)]
-struct SongBody<'a> {
-    key: &'a str,
-    pack: u64,
-    song: u64,
-    folder: &'a str,
-    credit: &'a str,
-    meter: u32,
-    year: u16,
-    /// The tempo the card is coloured by ([`super::CardBpm::tempo`]).
-    bpm: u32,
-    sync: &'static str,
-    sims: &'a [String],
-    bytes: u64,
-}
-
-pub(super) const fn era_key(era: Era) -> &'static str {
-    match era {
-        Era::Modern => "modern",
-        Era::Mid => "mid",
-        Era::Vintage => "vintage",
-    }
-}
-
-/// `name` cut to `units` UTF-16 units, at a character.
-fn clip(name: &str, units: usize) -> &str {
-    let mut used = 0;
-    for (at, ch) in name.char_indices() {
-        used += ch.len_utf16();
-        if used > units {
-            return &name[..at];
-        }
-    }
-    name
-}
-
-/// The names asked for, as the site takes them. One with a control character
-/// would have it refuse the whole report, so it is left out.
-fn names(names: &[String]) -> Vec<&str> {
-    names
-        .iter()
-        .filter(|name| !name.chars().any(is_control))
-        .take(MAX_NAMES)
-        .map(|name| clip(name, MAX_NAME_UNITS))
-        .collect()
-}
-
-/// A credit the site takes, or none: one too long would have it refuse the
-/// whole report.
-fn site_credit(credit: &str) -> &str {
-    if credit.chars().count() <= MAX_CREDIT_CHARS {
-        credit
-    } else {
-        ""
-    }
-}
-
-/// A year the site takes, or 0 for none: [`FIRST_YEAR`] to next year, when
-/// `this_year` is this year, UTC.
-fn site_year(year: Option<u16>, this_year: u16) -> u16 {
-    year.filter(|year| (FIRST_YEAR..=this_year.saturating_add(1)).contains(year))
-        .unwrap_or(0)
-}
-
-/// This year, UTC.
-fn this_year() -> u16 {
-    u16::try_from(super::dates::today() / 10_000).unwrap_or(u16::MAX)
-}
-
-/// The report's JSON. The lists are cut to what the site takes, a value it
-/// would refuse -- a meter, year or credit out of its bounds -- is sent as
-/// none, and a song whose folder it would refuse is left out, so one song
-/// cannot cost the whole report. A report left with no song and nothing
-/// thrown back is not worth sending.
-pub(super) fn report_body(asked: &Asked, songs: &[SharedSong<'_>]) -> Result<Vec<u8>, String> {
-    let options = &asked.options;
-    let this_year = this_year();
-    let songs: Vec<&SharedSong<'_>> = songs
-        .iter()
-        .filter(|shared| site_file_name(shared.folder))
-        .take(MAX_SONGS)
-        .collect();
-    if songs.is_empty() && asked.thrown.is_empty() {
-        return Err("no song the site would take".to_owned());
-    }
-    let body = ReportBody {
-        eras: Era::ALL
-            .into_iter()
-            .filter(|era| options.eras.contains(era))
-            .map(era_key)
-            .collect(),
-        lo: options.lo,
-        hi: options.hi,
-        full: options.full,
-        authors: names(&options.authors),
-        avoid: names(&options.avoid),
-        x: &asked.thrown[..asked.thrown.len().min(MAX_THROWN)],
-        songs: songs
-            .iter()
-            .map(|shared| {
-                let song = shared.song;
-                SongBody {
-                    key: &song.key,
-                    pack: song.pack_id,
-                    song: song.song_id,
-                    folder: shared.folder,
-                    credit: site_credit(&song.credit),
-                    meter: if (1..=MAX_METER).contains(&song.meter) {
-                        song.meter
-                    } else {
-                        0
-                    },
-                    year: site_year(song.year, this_year),
-                    bpm: if song.bpm.tempo <= MAX_TEMPO {
-                        song.bpm.tempo
-                    } else {
-                        0
-                    },
-                    sync: shared.sync.map_or("", DeclaredSync::label),
-                    sims: &shared.sims[..shared.sims.len().min(MAX_SIMS)],
-                    bytes: song.bytes.min(MAX_SONG_BYTES),
-                }
-            })
-            .collect(),
-    };
-    let json = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
-    if json.len() > MAX_BODY_BYTES {
-        return Err(format!("the report is {} bytes", json.len()));
-    }
-    Ok(json)
-}
-
-#[derive(Deserialize)]
-struct RipAnswer {
-    rip: String,
-}
-
-/// The id in the site's answer to a report, if it is one.
-fn rip_id(body: &[u8]) -> Option<String> {
-    let answer: RipAnswer = serde_json::from_slice(body).ok()?;
-    let id = answer.rip;
-    let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-    (id.len() == ID_LEN && id.bytes().all(hex)).then_some(id)
 }
 
 // -------------------------------------------------------------------- wire
