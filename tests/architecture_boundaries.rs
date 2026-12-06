@@ -7054,7 +7054,7 @@ fn select_music_lobby_runtime_is_shell_owned() {
     );
     let machine_state = online
         .split_once("pub fn runtime_local_lobby_machine_state_value")
-        .and_then(|(_, rest)| rest.split_once("pub fn local_lobby_machine_player"))
+        .and_then(|(_, rest)| rest.split_once("pub struct LobbyPlayer"))
         .map(|(body, _)| body)
         .expect("runtime local lobby machine-state function should be present");
     assert!(machine_state.contains("deadsync_profile::runtime_session_players_view()"));

@@ -15,11 +15,18 @@ use tungstenite::{Message, WebSocket};
 
 use deadsync_profile::PlayerSide;
 
+mod machine_wire;
 mod outbound_wire;
+pub use machine_wire::{
+    LobbyJudgments, LobbyMachinePlayer, LobbyMachineState, LobbyMachineWire, LocalLobbyPlayer,
+    MachinePlayerStats, lobby_machine_player, lobby_machine_state_value, lobby_player_id,
+    local_lobby_machine_player, local_lobby_machine_state_value,
+};
 use outbound_wire::MachineStateSignatureCache;
 pub use outbound_wire::{
-    OutboundEnvelope, create_lobby_text, join_lobby_text, leave_lobby_text, machine_state_signature,
-    outbound_event_text, search_lobby_text, select_song_text, update_machine_text,
+    OutboundEnvelope, create_lobby_text, join_lobby_text, leave_lobby_text,
+    machine_state_signature, outbound_event_text, search_lobby_text, select_song_text,
+    update_machine_text,
 };
 
 pub const LOBBY_SERVICE_URL: &str = "ws://syncservice.groovestats.com:1337";
@@ -191,7 +198,7 @@ pub enum LobbyCommandAction {
     Close,
 }
 
-pub fn lobby_command_action(
+pub fn lobby_command_action<M: LobbyMachineWire>(
     command: &LobbyCommand,
     mut local_machine_state: impl FnMut(
         &str,
@@ -199,7 +206,7 @@ pub fn lobby_command_action(
         bool,
         Option<&MachinePlayerStats>,
         Option<&MachinePlayerStats>,
-    ) -> Value,
+    ) -> M,
 ) -> LobbyCommandAction {
     match command {
         LobbyCommand::Search => LobbyCommandAction::Send(search_lobby_text()),
@@ -241,14 +248,15 @@ pub fn connection_state_from_lobby_socket_error(error: &LobbySocketError) -> Con
     }
 }
 
-pub fn run_lobby_socket_worker<M, T, C, L>(
+pub fn run_lobby_socket_worker<M, T, C, L, S>(
     rx: Receiver<LobbyCommand>,
     mut local_machine_state: M,
     mut handle_text_message: T,
     mut handle_connected: C,
     mut handle_connection_loss: L,
 ) where
-    M: FnMut(&str, bool, bool, Option<&MachinePlayerStats>, Option<&MachinePlayerStats>) -> Value,
+    M: FnMut(&str, bool, bool, Option<&MachinePlayerStats>, Option<&MachinePlayerStats>) -> S,
+    S: LobbyMachineWire,
     T: FnMut(&str) -> Result<(), String>,
     C: FnMut(),
     L: FnMut(ConnectionState),
@@ -309,7 +317,7 @@ pub fn run_lobby_socket_worker<M, T, C, L>(
     }
 }
 
-fn handle_lobby_command(
+fn handle_lobby_command<M: LobbyMachineWire>(
     socket: &mut LobbySocket,
     command: LobbyCommand,
     local_machine_state: &mut impl FnMut(
@@ -318,7 +326,7 @@ fn handle_lobby_command(
         bool,
         Option<&MachinePlayerStats>,
         Option<&MachinePlayerStats>,
-    ) -> Value,
+    ) -> M,
 ) -> Result<(), LobbySocketError> {
     match lobby_command_action(&command, local_machine_state) {
         LobbyCommandAction::Send(text) => send_lobby_text(socket, text),
@@ -429,159 +437,6 @@ pub fn public_lobbies_from_search(data: LobbySearchedData) -> Vec<PublicLobby> {
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LobbyJudgments {
-    #[serde(default)]
-    pub fantastic_plus: u32,
-    #[serde(default)]
-    pub fantastics: u32,
-    #[serde(default)]
-    pub excellents: u32,
-    #[serde(default)]
-    pub greats: u32,
-    #[serde(default)]
-    pub decents: u32,
-    #[serde(default)]
-    pub way_offs: u32,
-    #[serde(default)]
-    pub misses: u32,
-    #[serde(default)]
-    pub total_steps: u32,
-    #[serde(default)]
-    pub mines_hit: u32,
-    #[serde(default)]
-    pub total_mines: u32,
-    #[serde(default)]
-    pub holds_held: u32,
-    #[serde(default)]
-    pub total_holds: u32,
-    #[serde(default)]
-    pub rolls_held: u32,
-    #[serde(default)]
-    pub total_rolls: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct MachinePlayerStats {
-    pub judgments: Option<LobbyJudgments>,
-    pub score: Option<f32>,
-    pub ex_score: Option<f32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LobbyMachinePlayer {
-    pub player_id: String,
-    pub profile_name: String,
-    pub screen_name: String,
-    pub ready: bool,
-    pub judgments: Option<LobbyJudgments>,
-    pub score: Option<f32>,
-    #[serde(rename = "exScore")]
-    pub ex_score: Option<f32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct LobbyMachineState {
-    pub player1: Option<LobbyMachinePlayer>,
-    pub player2: Option<LobbyMachinePlayer>,
-}
-
-#[must_use]
-pub fn lobby_machine_player(
-    player_id: &str,
-    profile_name: &str,
-    screen_name: &str,
-    ready: bool,
-    stats: Option<&MachinePlayerStats>,
-) -> LobbyMachinePlayer {
-    LobbyMachinePlayer {
-        player_id: player_id.to_string(),
-        profile_name: lobby_profile_name(profile_name),
-        screen_name: screen_name.to_string(),
-        ready,
-        judgments: stats.and_then(|stats| stats.judgments.clone()),
-        score: stats.and_then(|stats| stats.score),
-        ex_score: stats.and_then(|stats| stats.ex_score),
-    }
-}
-
-#[must_use]
-/// # Panics
-///
-/// Panics if serialization of the generated value fails.
-pub fn lobby_machine_state_value(
-    player1: Option<LobbyMachinePlayer>,
-    player2: Option<LobbyMachinePlayer>,
-) -> Value {
-    // These players are owned: move their strings into the JSON object instead
-    // of serializing through borrowed strings and copying each one.
-    let mut object = serde_json::Map::with_capacity(2);
-    object.insert(
-        "player1".into(),
-        player1.map_or(Value::Null, machine_player_value),
-    );
-    object.insert(
-        "player2".into(),
-        player2.map_or(Value::Null, machine_player_value),
-    );
-    Value::Object(object)
-}
-
-fn machine_player_value(player: LobbyMachinePlayer) -> Value {
-    let mut object = serde_json::Map::with_capacity(7);
-    for (key, value) in [
-        ("playerId", Value::String(player.player_id)),
-        ("profileName", Value::String(player.profile_name)),
-        ("screenName", Value::String(player.screen_name)),
-        ("ready", Value::Bool(player.ready)),
-        (
-            "judgments",
-            serde_json::to_value(player.judgments).expect("serialize lobby judgments"),
-        ),
-        (
-            "score",
-            serde_json::to_value(player.score).expect("serialize lobby score"),
-        ),
-        (
-            "exScore",
-            serde_json::to_value(player.ex_score).expect("serialize lobby score"),
-        ),
-    ] {
-        object.insert(key.into(), value);
-    }
-    Value::Object(object)
-}
-
-pub struct LocalLobbyPlayer<'a> {
-    pub side: PlayerSide,
-    pub display_name: &'a str,
-    pub joined: bool,
-    pub screen_name: &'a str,
-    pub ready: bool,
-    pub stats: Option<&'a MachinePlayerStats>,
-}
-
-#[must_use]
-pub fn local_lobby_machine_state_value(
-    p1: LocalLobbyPlayer<'_>,
-    p2: LocalLobbyPlayer<'_>,
-    session_side: PlayerSide,
-) -> Value {
-    if !(p1.joined || p2.joined) {
-        return lobby_machine_state_value(
-            (session_side == PlayerSide::P1).then(|| local_lobby_machine_player(p1)),
-            (session_side == PlayerSide::P2).then(|| local_lobby_machine_player(p2)),
-        );
-    }
-
-    lobby_machine_state_value(
-        p1.joined.then(|| local_lobby_machine_player(p1)),
-        p2.joined.then(|| local_lobby_machine_player(p2)),
-    )
-}
-
 #[must_use]
 pub fn runtime_local_lobby_machine_state_value(
     screen_name: &str,
@@ -589,7 +444,7 @@ pub fn runtime_local_lobby_machine_state_value(
     p2_ready: bool,
     p1_stats: Option<&MachinePlayerStats>,
     p2_stats: Option<&MachinePlayerStats>,
-) -> Value {
+) -> LobbyMachineState {
     let players = deadsync_profile::runtime_session_players_view();
     local_lobby_machine_state_value(
         LocalLobbyPlayer {
@@ -610,26 +465,6 @@ pub fn runtime_local_lobby_machine_state_value(
         },
         players.active_side,
     )
-}
-
-#[must_use]
-pub fn local_lobby_machine_player(player: LocalLobbyPlayer<'_>) -> LobbyMachinePlayer {
-    lobby_machine_player(
-        lobby_player_id(player.side),
-        player.display_name,
-        player.screen_name,
-        player.ready,
-        player.stats,
-    )
-}
-
-#[inline(always)]
-#[must_use]
-pub const fn lobby_player_id(side: PlayerSide) -> &'static str {
-    match side {
-        PlayerSide::P1 => "P1",
-        PlayerSide::P2 => "P2",
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -857,7 +692,7 @@ pub struct MachineStateUpdate {
 pub fn machine_state_update_command(
     snapshot: &Snapshot,
     last_signature: Option<&str>,
-    machine_state: &Value,
+    machine_state: &impl LobbyMachineWire,
     screen_name: &str,
     p1_ready: bool,
     p2_ready: bool,
@@ -1068,7 +903,7 @@ pub type MalformedLobbyPayloadFn = fn(Option<&str>, &str, &str);
 
 #[derive(Clone, Copy)]
 pub struct LobbyRuntimeHooks {
-    local_machine_state: LocalMachineStateFn,
+    local_machine_state: Option<LocalMachineStateFn>,
     malformed_payload: MalformedLobbyPayloadFn,
 }
 
@@ -1079,16 +914,16 @@ impl LobbyRuntimeHooks {
         malformed_payload: MalformedLobbyPayloadFn,
     ) -> Self {
         Self {
-            local_machine_state,
+            local_machine_state: Some(local_machine_state),
             malformed_payload,
         }
     }
 }
 
-const DEFAULT_RUNTIME_HOOKS: LobbyRuntimeHooks = LobbyRuntimeHooks::new(
-    runtime_local_lobby_machine_state_value,
-    log_malformed_payload,
-);
+const DEFAULT_RUNTIME_HOOKS: LobbyRuntimeHooks = LobbyRuntimeHooks {
+    local_machine_state: None,
+    malformed_payload: log_malformed_payload,
+};
 
 static RUNTIME_SNAPSHOT: LazyLock<Mutex<Arc<Snapshot>>> =
     LazyLock::new(|| Mutex::new(Arc::new(Snapshot::default())));
@@ -1252,7 +1087,7 @@ impl RuntimeMachineStateInput {
         input.display_names[1].push_str(display_names[1]);
     }
 
-    fn machine_state_value(&self) -> Value {
+    fn machine_state_value(&self) -> LobbyMachineState {
         local_lobby_machine_state_value(
             LocalLobbyPlayer {
                 side: PlayerSide::P1,
@@ -1542,13 +1377,56 @@ pub fn runtime_update_machine_state_sides_with_stats(
         return;
     };
 
-    let machine_state = (hooks.local_machine_state)(
-        screen_name,
-        p1_ready,
-        p2_ready,
-        p1_stats.as_ref(),
-        p2_stats.as_ref(),
-    );
+    if let Some(provider) = hooks.local_machine_state {
+        let machine_state = provider(
+            screen_name,
+            p1_ready,
+            p2_ready,
+            p1_stats.as_ref(),
+            p2_stats.as_ref(),
+        );
+        apply_machine_state_update(
+            hooks,
+            joined_lobby,
+            &machine_state,
+            screen_name,
+            p1_ready,
+            p2_ready,
+            p1_stats,
+            p2_stats,
+        );
+    } else {
+        let machine_state = runtime_local_lobby_machine_state_value(
+            screen_name,
+            p1_ready,
+            p2_ready,
+            p1_stats.as_ref(),
+            p2_stats.as_ref(),
+        );
+        apply_machine_state_update(
+            hooks,
+            joined_lobby,
+            &machine_state,
+            screen_name,
+            p1_ready,
+            p2_ready,
+            p1_stats,
+            p2_stats,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_machine_state_update(
+    hooks: LobbyRuntimeHooks,
+    joined_lobby: &JoinedLobby,
+    machine_state: &impl LobbyMachineWire,
+    screen_name: &str,
+    p1_ready: bool,
+    p2_ready: bool,
+    p1_stats: Option<MachinePlayerStats>,
+    p2_stats: Option<MachinePlayerStats>,
+) {
     let mut cache = RUNTIME_MACHINE_STATE_CACHE.lock().unwrap();
     if !cache.signatures.has_last
         && let Some(input) = cache.default_input.as_ref()
@@ -1564,7 +1442,7 @@ pub fn runtime_update_machine_state_sides_with_stats(
     }
     if cache
         .signatures
-        .prepare(joined_lobby.code.as_str(), &machine_state)
+        .prepare(joined_lobby.code.as_str(), machine_state)
     {
         return;
     }
@@ -1774,10 +1652,29 @@ fn runtime_handle_connection_loss(connection: ConnectionState) {
 }
 
 fn runtime_worker_main(rx: Receiver<LobbyCommand>, hooks: LobbyRuntimeHooks) {
+    if let Some(provider) = hooks.local_machine_state {
+        runtime_worker_main_with(rx, provider, hooks.malformed_payload);
+    } else {
+        runtime_worker_main_with(
+            rx,
+            runtime_local_lobby_machine_state_value,
+            hooks.malformed_payload,
+        );
+    }
+}
+
+fn runtime_worker_main_with<M, S>(
+    rx: Receiver<LobbyCommand>,
+    local_machine_state: M,
+    malformed_payload: MalformedLobbyPayloadFn,
+) where
+    M: FnMut(&str, bool, bool, Option<&MachinePlayerStats>, Option<&MachinePlayerStats>) -> S,
+    S: LobbyMachineWire,
+{
     run_lobby_socket_worker(
         rx,
-        hooks.local_machine_state,
-        |text| runtime_handle_text_message(text, hooks.malformed_payload),
+        local_machine_state,
+        |text| runtime_handle_text_message(text, malformed_payload),
         || {
             let mut snapshot = runtime_lock_snapshot();
             let snapshot = Arc::make_mut(&mut *snapshot);
@@ -2695,6 +2592,34 @@ mod tests {
     }
 
     #[test]
+    fn lobby_command_action_accepts_native_machine_payloads() {
+        let command = LobbyCommand::UpdateMachine {
+            screen_name: "ScreenGameplay".into(),
+            p1_ready: true,
+            p2_ready: false,
+            p1_stats: Some(MachinePlayerStats {
+                score: Some(99.15),
+                ..MachinePlayerStats::default()
+            }),
+            p2_stats: None,
+        };
+        let action = lobby_command_action(&command, |screen, p1_ready, _, p1, _| {
+            lobby_machine_state_value(
+                Some(lobby_machine_player("P1", "Alice", screen, p1_ready, p1)),
+                None,
+            )
+        });
+        let LobbyCommandAction::Send(text) = action else {
+            panic!("expected native update")
+        };
+        assert_eq!(
+            text,
+            r#"{"event":"updateMachine","data":{"machine":{"player1":{"playerId":"P1","profileName":"[DS] Alice","screenName":"ScreenGameplay","ready":true,"judgments":null,"score":99.1500015258789,"exScore":null},"player2":null}}}"#
+        );
+        assert!(DEFAULT_RUNTIME_HOOKS.local_machine_state.is_none());
+    }
+
+    #[test]
     fn local_lobby_machine_state_uses_session_side_when_no_sides_joined() {
         let value = local_lobby_machine_state_value(
             LocalLobbyPlayer {
@@ -2718,6 +2643,9 @@ mod tests {
             },
             PlayerSide::P2,
         );
+
+        let value: Value = serde_json::from_str(&deadlib_serialize::json::to_string(&value))
+            .expect("native machine JSON");
 
         assert!(value["player1"].is_null());
         assert_eq!(value["player2"]["playerId"], "P2");
@@ -2751,6 +2679,9 @@ mod tests {
             },
             PlayerSide::P2,
         );
+
+        let value: Value = serde_json::from_str(&deadlib_serialize::json::to_string(&value))
+            .expect("native machine JSON");
 
         assert_eq!(value["player1"]["playerId"], "P1");
         assert_eq!(value["player1"]["profileName"], "[DS] Alice");
@@ -2791,6 +2722,9 @@ mod tests {
             Some(&p1_stats),
             None,
         );
+
+        let value: Value = serde_json::from_str(&deadlib_serialize::json::to_string(&value))
+            .expect("native machine JSON");
 
         assert_eq!(value["player1"]["playerId"], "P1");
         assert_eq!(value["player1"]["profileName"], "[DS] Alice");
@@ -3100,6 +3034,9 @@ mod tests {
             }),
         );
         let value = lobby_machine_state_value(Some(player), None);
+
+        let value: Value = serde_json::from_str(&deadlib_serialize::json::to_string(&value))
+            .expect("native machine JSON");
 
         assert_eq!(value["player1"]["playerId"], "P1");
         assert_eq!(value["player1"]["profileName"], "[DS] Alice");

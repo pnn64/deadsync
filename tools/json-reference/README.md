@@ -31,6 +31,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_submit_request
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features groovestats-qr --test groovestats_qr
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_outbound
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_machine
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -183,6 +184,14 @@ payloads, nested insertion order, nulls, Unicode and control escapes,
 integer and f64 bit boundaries, widened f32 song fields, all player shapes,
 and cache prepare/commit/invalidate sequences. Its separate feature matches
 the production Serde feature set without changing the default suite.
+
+The lobby machine-state suite compares the actual native typed state,
+local side selection and wire writer with the preceding ordered Value
+constructor. It checks all join/active-side/ready combinations, profile
+prefix and whitespace normalization, optional and nonfinite scores,
+exact f32-to-f64 spelling, generated judgments and f32 bits, long escapes,
+compact/pretty/envelope bytes, and signature cache interoperability with
+arbitrary legacy custom hook payloads.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

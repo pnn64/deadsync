@@ -1,6 +1,6 @@
 //! Native lobby message writers. The temporary ordered-Value adapter keeps
-//! the existing machine-state hooks intact until their payloads migrate.
-use super::LobbySongInfo;
+//! legacy/custom state hooks intact; local state is encoded directly.
+use super::{LobbyMachineWire, LobbySongInfo};
 use deadlib_serialize::{
     json::{self, Encode, Number, Writer},
     json_field,
@@ -62,9 +62,70 @@ impl Encode for OutboundEnvelope<'_> {
 // hooks with arbitrary shapes simply grow the output when needed.
 #[inline]
 fn machine_capacity(machine: &Value) -> usize {
-    128 + machine.as_object().map_or(0, |fields| {
-        fields.values().take(2).filter(|v| v.is_object()).count() * 384
-    })
+    let Some(fields) = machine.as_object() else {
+        return 128;
+    };
+    let mut values = fields.values();
+    let first = values.next().is_some_and(Value::is_object);
+    let second = values.next().is_some_and(Value::is_object);
+    128 + (usize::from(first) + usize::from(second)) * 384
+}
+
+// The legacy machine hook only needs compact JSON. Keep it on a direct
+// recursive append path without the general pretty-capable visitor state.
+fn append_compact_machine_value(out: &mut String, value: &Value) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        Value::Number(value) => {
+            if let Some(value) = value.as_u64() {
+                json::append(out, &value);
+            } else if let Some(value) = value.as_i64() {
+                json::append(out, &value);
+            } else {
+                json::append(out, &value.as_f64().expect("finite JSON number"));
+            }
+        }
+        Value::String(value) => json::append_string(out, value),
+        Value::Array(values) => {
+            out.push('[');
+            if let Some((first, rest)) = values.split_first() {
+                append_compact_machine_value(out, first);
+                for value in rest {
+                    out.push(',');
+                    append_compact_machine_value(out, value);
+                }
+            }
+            out.push(']');
+        }
+        Value::Object(values) => {
+            out.push('{');
+            let mut entries = values.iter();
+            if let Some((key, value)) = entries.next() {
+                json::append_string(out, key);
+                out.push(':');
+                append_compact_machine_value(out, value);
+                for (key, value) in entries {
+                    out.push(',');
+                    json::append_string(out, key);
+                    out.push(':');
+                    append_compact_machine_value(out, value);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+impl LobbyMachineWire for Value {
+    #[inline(always)]
+    fn append_machine_json(&self, out: &mut String) {
+        append_compact_machine_value(out, self);
+    }
+    #[inline(always)]
+    fn machine_json_capacity(&self) -> usize {
+        machine_capacity(self)
+    }
 }
 
 #[must_use]
@@ -87,10 +148,10 @@ pub fn leave_lobby_text() -> String {
 }
 
 #[must_use]
-pub fn create_lobby_text(machine: &Value, password: &str) -> String {
-    let mut out = String::with_capacity(machine_capacity(machine) + password.len());
+pub fn create_lobby_text(machine: &(impl LobbyMachineWire + ?Sized), password: &str) -> String {
+    let mut out = String::with_capacity(machine.machine_json_capacity() + password.len());
     out.push_str(r#"{"event":"createLobby","data":{"machine":"#);
-    json::append(&mut out, &OrderedValue(machine));
+    machine.append_machine_json(&mut out);
     out.push_str(r#","password":"#);
     json::append_string(&mut out, password);
     out.push_str("}}");
@@ -98,10 +159,15 @@ pub fn create_lobby_text(machine: &Value, password: &str) -> String {
 }
 
 #[must_use]
-pub fn join_lobby_text(machine: &Value, code: &str, password: &str) -> String {
-    let mut out = String::with_capacity(machine_capacity(machine) + code.len() + password.len());
+pub fn join_lobby_text(
+    machine: &(impl LobbyMachineWire + ?Sized),
+    code: &str,
+    password: &str,
+) -> String {
+    let mut out =
+        String::with_capacity(machine.machine_json_capacity() + code.len() + password.len());
     out.push_str(r#"{"event":"joinLobby","data":{"machine":"#);
-    json::append(&mut out, &OrderedValue(machine));
+    machine.append_machine_json(&mut out);
     out.push_str(r#","code":"#);
     json::append_string(&mut out, code);
     out.push_str(r#","password":"#);
@@ -111,10 +177,10 @@ pub fn join_lobby_text(machine: &Value, code: &str, password: &str) -> String {
 }
 
 #[must_use]
-pub fn update_machine_text(machine: &Value) -> String {
-    let mut out = String::with_capacity(machine_capacity(machine));
+pub fn update_machine_text(machine: &(impl LobbyMachineWire + ?Sized)) -> String {
+    let mut out = String::with_capacity(machine.machine_json_capacity());
     out.push_str(r#"{"event":"updateMachine","data":{"machine":"#);
-    json::append(&mut out, &OrderedValue(machine));
+    machine.append_machine_json(&mut out);
     out.push_str("}}");
     out
 }
@@ -163,17 +229,25 @@ pub fn select_song_text(song_info: &LobbySongInfo) -> String {
 }
 
 #[must_use]
-pub fn machine_state_signature(joined_code: &str, machine_state: &Value) -> String {
-    let mut out = String::with_capacity(joined_code.len() + 1 + machine_capacity(machine_state));
+pub fn machine_state_signature(
+    joined_code: &str,
+    machine_state: &(impl LobbyMachineWire + ?Sized),
+) -> String {
+    let mut out =
+        String::with_capacity(joined_code.len() + 1 + machine_state.machine_json_capacity());
     append_signature(&mut out, joined_code, machine_state);
     out
 }
 
 #[inline]
-fn append_signature(out: &mut String, joined_code: &str, machine_state: &Value) {
+fn append_signature(
+    out: &mut String,
+    joined_code: &str,
+    machine_state: &(impl LobbyMachineWire + ?Sized),
+) {
     out.push_str(joined_code);
     out.push('|');
-    json::append(out, &OrderedValue(machine_state));
+    machine_state.append_machine_json(out);
 }
 
 #[derive(Debug, Default)]
@@ -184,7 +258,11 @@ pub(super) struct MachineStateSignatureCache {
 }
 
 impl MachineStateSignatureCache {
-    pub(super) fn prepare(&mut self, joined_code: &str, machine_state: &Value) -> bool {
+    pub(super) fn prepare(
+        &mut self,
+        joined_code: &str,
+        machine_state: &(impl LobbyMachineWire + ?Sized),
+    ) -> bool {
         self.scratch.clear();
         append_signature(&mut self.scratch, joined_code, machine_state);
         self.has_last && self.last == self.scratch
