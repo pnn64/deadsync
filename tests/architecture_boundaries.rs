@@ -5142,6 +5142,24 @@ fn lobby_inbound_uses_native_ordered_value_decoding() {
 }
 
 #[test]
+fn lobby_ordered_hooks_have_no_production_serde_json_dependency() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let online = root.join("crates/deadsync-online");
+    let manifest = read_source(online.join("Cargo.toml")).unwrap();
+    let normal = manifest.split("[dev-dependencies]").next().unwrap();
+    assert!(!normal.lines().any(|line| line.split_once('=').is_some_and(
+        |(key, _)| matches!(key.trim(), "serde" | "serde_json")
+    )));
+    let parent = read_source(online.join("src/lobbies.rs")).unwrap();
+    let production = parent.split("#[cfg(test)]\nmod tests").next().unwrap();
+    assert!(production.contains("OrderedValue<'static>"));
+    assert!(!production.contains("serde_json"));
+    let wire = read_source(online.join("src/lobbies/outbound_wire.rs")).unwrap();
+    assert!(wire.contains("impl LobbyMachineWire for OrderedValue"));
+    assert!(!wire.contains("serde_json"));
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [

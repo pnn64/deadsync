@@ -183,7 +183,9 @@ signature cache with the preceding insertion-ordered Serde implementation.
 It checks exact compact/pretty envelope bytes, arbitrary custom machine
 payloads, nested insertion order, nulls, Unicode and control escapes,
 integer and f64 bit boundaries, widened f32 song fields, all player shapes,
-and cache prepare/commit/invalidate sequences. Its separate feature matches
+programmatically built ordered objects, duplicate replacement, detached
+borrowed trees and cache prepare/commit/invalidate sequences. Its separate
+feature matches
 the production Serde feature set without changing the default suite.
 
 The lobby machine-state suite compares the actual native typed state,

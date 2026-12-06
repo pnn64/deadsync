@@ -1,16 +1,17 @@
-//! Borrowed insertion-ordered JSON values and second-stage typed conversion.
+//! Borrowed or owned insertion-ordered JSON values and typed conversion.
 //!
 //! Use this representation when the wire contract requires materializing a
 //! value before interpreting its schema (notably last-wins duplicate fields
 //! and errors in original object order). Ordinary typed input should prefer
-//! the direct Decode reader.
+//! the direct Decode reader. Construct or own a tree when an arbitrary
+//! ordered payload must survive beyond the input document.
 use super::{Number, decode::number_description, value::Representation};
 use std::{borrow::Cow, collections::HashMap, fmt};
 
 /// Unescaped strings borrow the document; escaped strings own their decoded
 /// text. Parsed objects preserve first insertion order and replace repeated
 /// keys with their last value.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum OrderedValue<'a> {
     #[default]
     Null,
@@ -18,10 +19,113 @@ pub enum OrderedValue<'a> {
     Number(Number),
     String(Cow<'a, str>),
     Array(Vec<Self>),
+    /// Entries in first-insertion order. Use `Self::object` to construct a
+    /// tree from entries that may repeat keys; this raw variant expects
+    /// unique keys.
     Object(Vec<(Cow<'a, str>, Self)>),
 }
 
 type Entry<'a> = (Cow<'a, str>, OrderedValue<'a>);
+
+impl<'a> OrderedValue<'a> {
+    #[inline]
+    pub const fn empty_object() -> Self {
+        Self::Object(Vec::new())
+    }
+
+    /// Construct an ordered object, keeping the last value for each key.
+    #[inline]
+    pub fn object<K: Into<Cow<'a, str>>>(entries: impl IntoIterator<Item = (K, Self)>) -> Self {
+        let entries = entries.into_iter();
+        let capacity = entries.size_hint().0;
+        let mut object = ObjectBuilder {
+            entries: Vec::with_capacity(capacity),
+            index: (capacity > 16).then(|| HashMap::with_capacity(capacity)),
+        };
+        for (key, value) in entries {
+            object.insert(key.into(), value);
+        }
+        Self::Object(object.finish())
+    }
+
+    /// Detach strings and keys from a borrowed input document. Already-owned
+    /// strings are moved, and the established object order is preserved.
+    pub fn into_owned(self) -> OrderedValue<'static> {
+        match self {
+            Self::Null => OrderedValue::Null,
+            Self::Bool(value) => OrderedValue::Bool(value),
+            Self::Number(value) => OrderedValue::Number(value),
+            Self::String(value) => OrderedValue::String(Cow::Owned(value.into_owned())),
+            Self::Array(values) => {
+                OrderedValue::Array(values.into_iter().map(Self::into_owned).collect())
+            }
+            Self::Object(fields) => OrderedValue::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| (Cow::Owned(key.into_owned()), value.into_owned()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl From<bool> for OrderedValue<'_> {
+    #[inline]
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+impl From<String> for OrderedValue<'_> {
+    #[inline]
+    fn from(value: String) -> Self {
+        Self::String(Cow::Owned(value))
+    }
+}
+impl<'a> From<&'a str> for OrderedValue<'a> {
+    #[inline]
+    fn from(value: &'a str) -> Self {
+        Self::String(Cow::Borrowed(value))
+    }
+}
+impl<'a> From<Cow<'a, str>> for OrderedValue<'a> {
+    #[inline]
+    fn from(value: Cow<'a, str>) -> Self {
+        Self::String(value)
+    }
+}
+impl From<Number> for OrderedValue<'_> {
+    #[inline]
+    fn from(value: Number) -> Self {
+        Self::Number(value)
+    }
+}
+impl From<f64> for OrderedValue<'_> {
+    #[inline]
+    fn from(value: f64) -> Self {
+        Number::from_f64(value).map_or(Self::Null, Self::Number)
+    }
+}
+impl From<f32> for OrderedValue<'_> {
+    #[inline]
+    fn from(value: f32) -> Self {
+        Self::from(f64::from(value))
+    }
+}
+impl<'a> From<Vec<OrderedValue<'a>>> for OrderedValue<'a> {
+    #[inline]
+    fn from(values: Vec<OrderedValue<'a>>) -> Self {
+        Self::Array(values)
+    }
+}
+macro_rules! integer_from {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl From<$ty> for OrderedValue<'_> {
+            #[inline]
+            fn from(value: $ty) -> Self { Self::Number(Number::from(value)) }
+        }
+    )+};
+}
+integer_from!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
 // Small schema objects do not need a hash table; wider arbitrary objects
 // switch to an index to bound repeated lookup work.
@@ -284,7 +388,7 @@ mod tests {
             )
         ));
         assert!(
-            matches!(fields[1], (Cow::Borrowed("a"), OrderedValue::String(Cow::Owned(ref s))) if s == "é")
+            matches!(fields[1], (Cow::Borrowed("a"), OrderedValue::String(Cow::Owned(ref s))) if s == "\u{e9}")
         );
         assert_eq!(fields[2].0, "b");
     }
@@ -333,5 +437,57 @@ mod tests {
                 .to_string();
             assert_eq!(ordered, sorted);
         }
+    }
+
+    #[test]
+    fn constructed_objects_keep_first_position_and_encode_exact_order() {
+        use crate::json::{to_string, to_string_pretty};
+        let value = OrderedValue::object([
+            ("z", 1u32.into()),
+            ("a", "text".into()),
+            ("z", (-0.0f64).into()),
+            ("number", 99.15f32.into()),
+            ("nonfinite", f32::INFINITY.into()),
+        ]);
+        assert_eq!(
+            to_string(&value),
+            r#"{"z":-0.0,"a":"text","number":99.1500015258789,"nonfinite":null}"#
+        );
+        assert_eq!(
+            to_string_pretty(&value),
+            "{\n  \"z\": -0.0,\n  \"a\": \"text\",\n  \"number\": 99.1500015258789,\n  \"nonfinite\": null\n}"
+        );
+        let fields = (0..100).map(|i| (format!("key{i}"), i.into())).chain([
+            ("key0".into(), true.into()),
+            ("key99".into(), OrderedValue::Null),
+        ]);
+        let OrderedValue::Object(fields) = OrderedValue::object(fields) else {
+            panic!("expected object")
+        };
+        assert_eq!(fields.len(), 100);
+        assert_eq!(fields[0].0, "key0");
+        assert_eq!(fields[0].1, OrderedValue::Bool(true));
+        assert_eq!(fields[99].0, "key99");
+        assert_eq!(fields[99].1, OrderedValue::Null);
+    }
+
+    #[test]
+    fn owning_a_borrowed_tree_preserves_bytes_after_input_is_dropped() {
+        let owned = {
+            let input = String::from(r#"{"z":[1,{"a":"borrowed","b":"\u00e9"}],"y":-0.0}"#);
+            let value: OrderedValue<'_> = decode_str(&input).unwrap();
+            let expected = crate::json::to_string(&value);
+            let owned = value.into_owned();
+            assert_eq!(crate::json::to_string(&owned), expected);
+            owned
+        };
+        assert_eq!(
+            crate::json::to_string(&owned),
+            "{\"z\":[1,{\"a\":\"borrowed\",\"b\":\"\u{e9}\"}],\"y\":-0.0}"
+        );
+        assert_eq!(
+            crate::json::to_string(&owned.clone()),
+            crate::json::to_string(&owned)
+        );
     }
 }

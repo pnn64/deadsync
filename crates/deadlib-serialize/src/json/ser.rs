@@ -1,4 +1,6 @@
-use super::{Encode, Number, Value, Writer, float, scan::first_special, value::Representation};
+use super::{
+    Encode, Number, OrderedValue, Value, Writer, float, scan::first_special, value::Representation,
+};
 use std::{fmt, io};
 
 /// Serialize a value as compact JSON. Every `Value` is representable as JSON.
@@ -665,6 +667,64 @@ pub(super) fn write_value<const PRETTY: bool>(out: &mut String, value: &Value, d
                     append_string(out, key);
                     out.push_str(if PRETTY { ": " } else { ":" });
                     write_value::<PRETTY>(out, value, depth + 1);
+                }
+                if PRETTY {
+                    indent(out, depth);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+pub(super) fn write_ordered_value<const PRETTY: bool>(
+    out: &mut String,
+    value: &OrderedValue<'_>,
+    depth: usize,
+) {
+    match value {
+        OrderedValue::Null => out.push_str("null"),
+        OrderedValue::Bool(true) => out.push_str("true"),
+        OrderedValue::Bool(false) => out.push_str("false"),
+        OrderedValue::Number(n) => write_number(out, *n),
+        OrderedValue::String(text) => append_string(out, text),
+        OrderedValue::Array(values) => {
+            out.push('[');
+            if let Some((first, rest)) = values.split_first() {
+                if PRETTY {
+                    indent(out, depth + 1);
+                }
+                write_ordered_value::<PRETTY>(out, first, depth + 1);
+                for value in rest {
+                    out.push(',');
+                    if PRETTY {
+                        indent(out, depth + 1);
+                    }
+                    write_ordered_value::<PRETTY>(out, value, depth + 1);
+                }
+                if PRETTY {
+                    indent(out, depth);
+                }
+            }
+            out.push(']');
+        }
+        OrderedValue::Object(values) => {
+            out.push('{');
+            if let Some(((key, value), rest)) = values.split_first() {
+                if PRETTY {
+                    indent(out, depth + 1);
+                }
+                append_string(out, key);
+                out.push_str(if PRETTY { ": " } else { ":" });
+                write_ordered_value::<PRETTY>(out, value, depth + 1);
+                for (key, value) in rest {
+                    out.push(',');
+                    if PRETTY {
+                        indent(out, depth + 1);
+                    }
+                    append_string(out, key);
+                    out.push_str(if PRETTY { ": " } else { ":" });
+                    write_ordered_value::<PRETTY>(out, value, depth + 1);
                 }
                 if PRETTY {
                     indent(out, depth);

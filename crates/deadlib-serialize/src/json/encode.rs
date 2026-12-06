@@ -1,5 +1,5 @@
 //! Statically dispatched typed JSON writing without intermediate Value trees.
-use super::{Number, Value, float, ser};
+use super::{Number, OrderedValue, Value, float, ser};
 use std::collections::{BTreeMap, HashMap};
 
 /// A type that can write its own JSON representation directly.
@@ -384,6 +384,13 @@ impl Encode for Value {
     #[inline]
     fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
         ser::write_value::<PRETTY>(writer.output, self, writer.depth);
+    }
+}
+
+impl Encode for OrderedValue<'_> {
+    #[inline]
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        ser::write_ordered_value::<PRETTY>(writer.output, self, writer.depth);
     }
 }
 
