@@ -29,6 +29,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_read
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_submit_response
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_submit_request
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features groovestats-qr --test groovestats_qr
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -164,6 +165,15 @@ omitted judgment counts, all option flags, generated f32/f64 values,
 nonfinite values, integer boundaries, Unicode and ASCII escapes, numeric
 slot ordering (including all 256 slot IDs), duplicate payload replacement,
 and unchanged header/query ordering and duplicates.
+
+The GrooveStats QR-login suite compares exact announcement bytes and
+message classification against the previous Serde implementation, using
+synthetic data only. It checks insertion order, Unicode/escaping, missing
+and duplicate fields, nulls, positional forms, slot and numeric bounds,
+malformed prefixes and byte mutations, and randomized fields. Its isolated
+`groovestats-qr` feature enables `serde_json/preserve_order`, matching the
+application's existing transitive feature through rssp; it does not change
+the default sorted-value reference suite or the production build graph.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

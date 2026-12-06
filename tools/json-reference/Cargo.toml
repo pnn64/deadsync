@@ -10,6 +10,8 @@ publish = false
 [features]
 default = ["native"]
 native = ["dep:deadlib-serialize"]
+# The application (via rssp) enables insertion-ordered Serde Value objects.
+groovestats-qr = ["native", "serde_json/preserve_order"]
 device-schemas = ["native", "dep:deadlib-platform"]
 updater-schemas = ["native", "dep:deadsync-version"]
 score-schemas = ["native", "dep:hashbrown", "dep:log"]

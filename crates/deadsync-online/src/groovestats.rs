@@ -1,5 +1,4 @@
 use crate::network::{self, NetworkError};
-use serde::Deserialize;
 use std::fmt::Write as _;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -35,10 +34,12 @@ use deadsync_score::{
     validate_score_import_credentials,
 };
 
+mod qr_wire;
 mod read_wire;
 mod submit_request;
 mod submit_response;
 
+pub use qr_wire::{GrooveStatsQrLoginWsEffect, classify_qr_login_ws_message, qr_login_uuid_message};
 pub use read_wire::{
     LeaderboardApiEntry, LeaderboardApiPlayer, LeaderboardEventData, LeaderboardsApiResponse,
     NewSessionResponse, NewSessionServices,
@@ -298,11 +299,6 @@ pub fn generate_qr_login_uuid() -> String {
 #[must_use]
 pub fn qr_login_url(uuid: &str, side: u8) -> String {
     format!("{GROOVESTATS_QR_LOGIN_URL}?UUID={uuid}&SIDE={side}")
-}
-
-#[must_use]
-pub fn qr_login_uuid_message(uuid: &str) -> String {
-    serde_json::json!({ "event": "uuid", "data": { "uuid": uuid } }).to_string()
 }
 
 #[inline(always)]
@@ -1168,66 +1164,6 @@ pub fn manual_qr_url(
     )
     .expect("write GrooveStats QR suffix");
     Some(out)
-}
-
-/// Effect to dispatch when a raw `GrooveStats` QR-login WebSocket text
-/// frame arrives.  The caller owns transport and channel routing.
-#[derive(Debug, PartialEq, Eq)]
-pub enum GrooveStatsQrLoginWsEffect {
-    Ignore,
-    DeliverApiKey {
-        side: u8,
-        api_key: String,
-        username: String,
-    },
-}
-
-#[derive(Deserialize, Debug)]
-struct GrooveStatsWsEnvelope {
-    event: String,
-    #[serde(default)]
-    data: Option<GrooveStatsApiKeyPayload>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-struct GrooveStatsApiKeyPayload {
-    #[serde(default)]
-    uuid: Option<String>,
-    #[serde(default)]
-    api_key: Option<String>,
-    #[serde(default)]
-    username: Option<String>,
-    #[serde(default)]
-    side: Option<u8>,
-}
-
-#[must_use]
-pub fn classify_qr_login_ws_message(text: &str, expected_uuid: &str) -> GrooveStatsQrLoginWsEffect {
-    let Ok(env) = serde_json::from_str::<GrooveStatsWsEnvelope>(text) else {
-        return GrooveStatsQrLoginWsEffect::Ignore;
-    };
-    if env.event != "apiKey" {
-        return GrooveStatsQrLoginWsEffect::Ignore;
-    }
-    let Some(data) = env.data else {
-        return GrooveStatsQrLoginWsEffect::Ignore;
-    };
-    if data.uuid.as_deref() != Some(expected_uuid) {
-        return GrooveStatsQrLoginWsEffect::Ignore;
-    }
-    let api_key = data.api_key.unwrap_or_default();
-    if api_key.trim().is_empty() {
-        return GrooveStatsQrLoginWsEffect::Ignore;
-    }
-    let Some(side @ (1 | 2)) = data.side else {
-        return GrooveStatsQrLoginWsEffect::Ignore;
-    };
-    GrooveStatsQrLoginWsEffect::DeliverApiKey {
-        side,
-        api_key,
-        username: data.username.unwrap_or_default(),
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3893,9 +3829,8 @@ mod tests {
     #[test]
     fn qr_login_uuid_message_announces_uuid() {
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&qr_login_uuid_message("ABC"))
-                .expect("uuid message should be valid json"),
-            serde_json::json!({"data":{"uuid":"ABC"},"event":"uuid"})
+            qr_login_uuid_message("ABC"),
+            r#"{"event":"uuid","data":{"uuid":"ABC"}}"#
         );
     }
 

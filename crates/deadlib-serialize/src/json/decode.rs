@@ -783,6 +783,14 @@ impl<'a> Decode<'a> for std::path::PathBuf {
     }
 }
 
+// Borrow ordinary strings and own only those that require unescaping.
+impl<'a> Decode<'a> for Cow<'a, str> {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
+        reader.string()
+    }
+}
+
 impl<'a> Decode<'a> for &'a str {
     #[inline]
     fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
