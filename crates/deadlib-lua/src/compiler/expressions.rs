@@ -583,6 +583,21 @@ impl<'a> Compiler<'a> {
         };
         let table = self.result;
         let key_reg = self.right_register(key, table, work, false)?;
+        // A constant key would create a hidden Load immediately consumed by
+        // GETTABLE. Preserve its register reservation and hidden state, but
+        // emit the already discharged operand directly.
+        if let Some(operand) = self.ast.constant_operand(key)
+            && !matches!(operand, ConstantOperand::Number(_, None))
+        {
+            let constant = self.intern_operand(operand)?;
+            if constant <= u32::from(u16::MAX) - RK {
+                self.function.debug_hidden[usize::from(key_reg) / 64] |= 1u64 << (key_reg % 64);
+                self.result = key_reg;
+                self.line = self.ast.exprs[id].1.discharge;
+                self.emit(Op::GetTable, dst, u16::from(table), RK + constant)?;
+                return Ok(());
+            }
+        }
         if self.emits_immediately(key) {
             self.operand(key, key_reg)?;
             self.index_key(id, dst, table)

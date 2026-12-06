@@ -961,8 +961,8 @@ impl Parser {
             }
             let first = self.ast.exprs.len();
             let operands = self.resources.saved_operands();
-            let direct_key = if WIDE && self.kind() == Kind::Name && self.lookahead.is_none() {
-                self.rwide_record_name(input)?
+            let direct_key = if self.kind() == Kind::Name && self.lookahead.is_none() {
+                self.rrecord_name::<WIDE>(input)?
             } else {
                 None
             };
@@ -1196,8 +1196,8 @@ impl Parser {
     }
 
     #[inline]
-    fn rwide_record_name(&mut self, input: &[u8]) -> Result<Option<ExprId>, Error> {
-        if input.len() <= u16::MAX as usize {
+    fn rrecord_name<const WIDE: bool>(&mut self, input: &[u8]) -> Result<Option<ExprId>, Error> {
+        if !WIDE && !self.scanner.closed_history_idle() {
             return Ok(None);
         }
         let mut position = self.scanner.position();
@@ -1207,14 +1207,14 @@ impl Parser {
         if input.get(position) != Some(&b'=') || input.get(position + 1) == Some(&b'=') {
             return Ok(None);
         }
-        // This source exceeds the closed-token replay limit. An assignment
-        // with only horizontal padding has the same line as the name.
+        // An assignment with only horizontal padding has the same line as
+        // the name. The lexer has no active replay/recording for this source.
         let current = self.token.as_mut().expect("current name");
         let line = current.line;
         let end_line = current.end_line;
         let text = std::mem::take(&mut current.text);
         self.previous_line = end_line;
-        let key = self.rstring_with::<true>(input, text, line)?;
+        let key = self.rstring_with::<WIDE>(input, text, line)?;
         self.scanner.skip_closed_bytes(position + 1, end_line);
         let current = self.token.as_mut().expect("current name");
         Self::rscan(&mut self.scanner, &mut self.bindings, input, current)?;

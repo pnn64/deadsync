@@ -335,6 +335,11 @@ impl Scanner {
         self.closed.begin(input);
     }
 
+    #[inline]
+    pub(crate) fn closed_history_idle(&self) -> bool {
+        self.closed.idle()
+    }
+
     pub(crate) fn position(&self) -> usize {
         self.pos
     }
