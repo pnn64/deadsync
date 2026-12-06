@@ -2113,12 +2113,25 @@ impl Vm {
         }
         self.finish_frame(frame, source, count)
     }
+    #[inline]
     fn finish_frame(
         &mut self,
         frame: Frame,
         source: usize,
         count: usize,
     ) -> Result<Option<usize>, Error> {
+        self.finish_frame_storage(frame, source, count)
+            .map_err(|()| self.memory_failure())
+    }
+    // Frame completion cannot call out and has only the fixed memory error.
+    // Keep other reservation callers unchanged; only this hot return path
+    // carries the compact failure across its function boundary.
+    fn finish_frame_storage(
+        &mut self,
+        frame: Frame,
+        source: usize,
+        count: usize,
+    ) -> Result<Option<usize>, ()> {
         let wanted = if frame.wanted == FRAME_OPEN {
             count
         } else {
@@ -2126,8 +2139,11 @@ impl Vm {
         };
         let top = frame.result + wanted;
         let end = frame.stack_start.max(top);
-        if self.frames.len() > 1 {
-            self.reserve_registers(end)?;
+        if self.frames.len() > 1
+            && end > self.registers.capacity()
+            && self.grow_registers(end).is_err()
+        {
+            return Err(());
         }
         if frame.is_call() {
             self.relocate_native_error_functions(
