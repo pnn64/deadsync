@@ -1,7 +1,7 @@
 //! Typed reading directly from the JSON input, without a temporary value tree.
 
 use super::{
-    Error, Number, Value,
+    Error, Number, OrderedValue, Value,
     de::{Kind, Parser},
     value::Representation,
 };
@@ -516,7 +516,7 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
 }
 
 #[cold]
-fn number_description(number: Number) -> String {
+pub(super) fn number_description(number: Number) -> String {
     if number.is_f64() {
         format!("floating point `{number}`")
     } else {
@@ -719,6 +719,13 @@ impl<'a> Decode<'a> for Value {
     #[inline]
     fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
         Ok(reader.parser.value(reader.depth)?)
+    }
+}
+
+impl<'a> Decode<'a> for OrderedValue<'a> {
+    #[inline]
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
+        Ok(reader.parser.ordered_value(reader.depth)?)
     }
 }
 

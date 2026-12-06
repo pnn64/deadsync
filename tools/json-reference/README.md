@@ -32,6 +32,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features groovestats-qr --test groovestats_qr
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_outbound
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_machine
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_inbound
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -192,6 +193,14 @@ prefix and whitespace normalization, optional and nonfinite scores,
 exact f32-to-f64 spelling, generated judgments and f32 bits, long escapes,
 compact/pretty/envelope bytes, and signature cache interoperability with
 arbitrary legacy custom hook payloads.
+
+The lobby inbound suite compares the actual native envelope and ordered
+value-to-schema conversion with the preceding two-stage Serde parser. It
+checks the complete routed effect or error, strict data versus ignored
+envelope fields, key order and last-wins duplicates, shape/default/positional
+semantics, numeric conversion through the original stored number, generated
+float bits, malformed prefixes, byte mutations, and nesting limits. It
+shares the opt-in ordered reference feature with the outbound suite.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,
