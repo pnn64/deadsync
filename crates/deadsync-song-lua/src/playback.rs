@@ -779,7 +779,7 @@ impl SongLuaModelGeometry {
 }
 
 fn song_lua_model_geometry_key(vertices: &[TexturedMeshVertex]) -> TMeshCacheKey {
-    let mut hasher = rustc_hash::FxHasher::default();
+    let mut hasher = deadlib_hash::FxHasher::default();
     hasher.write(b"deadsync-song-lua-model-v2");
     hasher.write_usize(vertices.len());
     for vertex in vertices {
@@ -806,7 +806,7 @@ fn song_lua_glow_geometry_key(base: TMeshCacheKey) -> TMeshCacheKey {
     if base == INVALID_TMESH_CACHE_KEY {
         return INVALID_TMESH_CACHE_KEY;
     }
-    let mut hasher = rustc_hash::FxHasher::default();
+    let mut hasher = deadlib_hash::FxHasher::default();
     hasher.write(b"deadsync-song-lua-glow-v1");
     hasher.write_u64(base);
     hasher.finish().max(1)
@@ -3403,7 +3403,7 @@ struct SongLuaManualScratch {
     immediate_frames: Box<[usize]>,
     immediate_cursor: usize,
     immediate_second: f32,
-    meshes: rustc_hash::FxHashMap<(usize, usize), Arc<[TexturedMeshVertex]>>,
+    meshes: deadlib_hash::FxHashMap<(usize, usize), Arc<[TexturedMeshVertex]>>,
     owners: Box<[Option<usize>]>,
     banks: [Vec<SongLuaManualSlot>; SONG_LUA_AFT_FRAME_BANKS],
     bank: usize,
@@ -3502,7 +3502,7 @@ impl SongLuaManualScratch {
                 }
             }
         }
-        let mut meshes = rustc_hash::FxHashMap::default();
+        let mut meshes = deadlib_hash::FxHashMap::default();
         for frame in frames.iter() {
             for op in frame.ops.iter() {
                 match op {

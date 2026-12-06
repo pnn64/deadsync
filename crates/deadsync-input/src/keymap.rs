@@ -11,7 +11,7 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use deadlib_platform::input::KeyCode;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use deadlib_hash::{FxBuildHasher, FxHashMap};
 
 use crate::debounce::{
     DebounceEdges, DebounceStore, DebounceWindows, DebouncedEdge, debounce_input_edge_in_store_mut,

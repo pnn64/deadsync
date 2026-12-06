@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 // This is authored file state, not a gameplay cache. No live frame does I/O.
 pub(crate) enum FileWrites {
     Small(Vec<(PathBuf, Vec<u8>)>),
-    Large(rustc_hash::FxHashMap<PathBuf, Vec<u8>>),
+    Large(deadlib_hash::FxHashMap<PathBuf, Vec<u8>>),
 }
 
 impl Default for FileWrites {
@@ -36,7 +36,7 @@ impl FileWrites {
                 } else {
                     // Move existing paths and buffers without copying them.
                     // Tiny stores retain the original allocation/lookup path.
-                    let mut indexed = rustc_hash::FxHashMap::with_capacity_and_hasher(
+                    let mut indexed = deadlib_hash::FxHashMap::with_capacity_and_hasher(
                         files.len() + 1,
                         Default::default(),
                     );

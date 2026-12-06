@@ -12,7 +12,7 @@ use deadlib_render_core::{
     FastU64Map, INVALID_TEXTURE_HANDLE, SamplerDesc, TextureHandle, TextureHandleMap, Yuv420Image,
 };
 use deadlib_image::RgbaImage;
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::cell::Cell;
 use std::sync::{Arc, mpsc::SyncSender};
 

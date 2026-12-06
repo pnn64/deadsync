@@ -8,7 +8,7 @@ use crate::{
     SongLuaTrackedActorTarget,
 };
 use deadlib_lua::NativeStack;
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 mod tables;
 pub(super) mod update;
 pub use update::CompiledActorInteractions;

@@ -1,7 +1,7 @@
 use deadlib_hash::Xxh64;
 use deadlib_image::RgbaImage;
 use log::{debug, warn};
-use rustc_hash::FxHashSet;
+use deadlib_hash::FxHashSet;
 use std::{
     collections::HashSet,
     fs,
@@ -675,7 +675,7 @@ pub fn prewarm_dynamic_image_jobs_with_progress<F>(
 pub fn dedupe_dynamic_keys(keys: Vec<String>) -> Vec<String> {
     let mut keys = keys;
     let mut seen =
-        FxHashSet::<&str>::with_capacity_and_hasher(keys.len(), rustc_hash::FxBuildHasher);
+        FxHashSet::<&str>::with_capacity_and_hasher(keys.len(), deadlib_hash::FxBuildHasher);
     let mut keep = Vec::with_capacity(keys.len());
     keep.extend(keys.iter().map(|key| seen.insert(key.as_str())));
     drop(seen);

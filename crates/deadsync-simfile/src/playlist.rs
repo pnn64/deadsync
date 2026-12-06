@@ -1,5 +1,5 @@
 use deadsync_chart::SongData;
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]

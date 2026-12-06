@@ -1,4 +1,4 @@
-use rustc_hash::FxBuildHasher;
+use deadlib_hash::FxBuildHasher;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash};

@@ -1494,7 +1494,7 @@ pub struct ComposeScratch {
     ops: Vec<renderer::DrawOp>,
     render_target_frames: Vec<renderer::RenderTargetFrame>,
     render_target_scratches: Vec<Self>,
-    tmesh_geom_map: HashMap<TMeshGeomKey, u32, rustc_hash::FxBuildHasher>,
+    tmesh_geom_map: HashMap<TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>,
     cameras: Vec<Matrix4>,
     masks: Vec<WorldRect>,
     draw_layer_order: DrawLayerOrder,
@@ -1776,7 +1776,7 @@ struct CachedRetainedFrame {
 /// bounded by the immutable child count supplied by the screen.
 #[derive(Default)]
 struct RetainedFrameCache {
-    entries: HashMap<RetainedFrameKey, CachedRetainedFrame, rustc_hash::FxBuildHasher>,
+    entries: HashMap<RetainedFrameKey, CachedRetainedFrame, deadlib_hash::FxBuildHasher>,
     stats: RetainedFrameCacheStats,
 }
 
@@ -1861,7 +1861,7 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
     tmesh_instances: &mut Vec<renderer::TexturedMeshInstanceRaw>,
     tmesh_geometries: &mut Vec<renderer::TexturedMeshGeometry>,
     ops: &mut Vec<renderer::DrawOp>,
-    geom_map: &mut HashMap<TMeshGeomKey, u32, rustc_hash::FxBuildHasher>,
+    geom_map: &mut HashMap<TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>,
 ) -> SpriteGatherStats {
     if ops.capacity() < builder.items.len() {
         ops.reserve(builder.items.len());
@@ -2078,7 +2078,7 @@ fn push_tmesh_geometry(
     cache_key: renderer::TMeshCacheKey,
     identity: Option<TMeshGeomKey>,
     geometries: &mut Vec<renderer::TexturedMeshGeometry>,
-    geom_map: &mut HashMap<TMeshGeomKey, u32, rustc_hash::FxBuildHasher>,
+    geom_map: &mut HashMap<TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>,
 ) -> u32 {
     if let Some(identity) = identity {
         let admit = geom_map.len() < FRAME_TMESH_GEOMS_MAX;
@@ -2929,7 +2929,7 @@ struct SharedLayoutEntry {
     layout_index: usize,
 }
 
-type TextLayoutHasher = rustc_hash::FxBuildHasher;
+type TextLayoutHasher = deadlib_hash::FxBuildHasher;
 type OwnedLayoutMap = HashMap<Box<str>, OwnedLayoutEntry, TextLayoutHasher>;
 type SharedAliasEntries = SmallVec<[SharedLayoutEntry; 1]>;
 type SharedAliasMap = HashMap<usize, SharedAliasEntries, TextLayoutHasher>;
@@ -3001,7 +3001,7 @@ impl TextureLookupCache {
 
     #[inline(always)]
     fn key_fingerprint(key: &str) -> u64 {
-        let mut hasher = rustc_hash::FxHasher::default();
+        let mut hasher = deadlib_hash::FxHasher::default();
         key.hash(&mut hasher);
         hasher.finish()
     }
@@ -4312,7 +4312,7 @@ fn font_chain_key(font: &font::Font, fonts: &font::FontMap) -> u64 {
 
 #[inline(always)]
 fn text_layout_mesh_seed(key: TextLayoutKey, text: &str) -> u64 {
-    let mut hasher = rustc_hash::FxHasher::default();
+    let mut hasher = deadlib_hash::FxHasher::default();
     key.hash(&mut hasher);
     text.hash(&mut hasher);
     let seed = hasher.finish();
@@ -4330,7 +4330,7 @@ fn text_batch_cache_key(
     stroke: bool,
     align: actors::TextAlign,
 ) -> u64 {
-    let mut hasher = rustc_hash::FxHasher::default();
+    let mut hasher = deadlib_hash::FxHasher::default();
     layout_seed.hash(&mut hasher);
     texture_page.hash(&mut hasher);
     stroke.hash(&mut hasher);
@@ -11278,7 +11278,7 @@ mod tests {
         let mut geometries = Vec::new();
         let mut ops = Vec::new();
         let mut geometry_map =
-            HashMap::<super::TMeshGeomKey, u32, rustc_hash::FxBuildHasher>::default();
+            HashMap::<super::TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>::default();
 
         super::finish_frame::<false>(
             &mut builder,
@@ -11304,7 +11304,7 @@ mod tests {
             ]))
         };
         let mut geometries = Vec::new();
-        let mut map = HashMap::<super::TMeshGeomKey, u32, rustc_hash::FxBuildHasher>::default();
+        let mut map = HashMap::<super::TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>::default();
 
         for key in 1..=super::FRAME_TMESH_GEOMS_MAX as u64 {
             let identity = super::TMeshGeomKey::Cached(key);

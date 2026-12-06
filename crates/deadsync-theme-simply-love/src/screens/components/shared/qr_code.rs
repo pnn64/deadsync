@@ -2,7 +2,7 @@ use crate::act;
 use deadlib_present::actors::{Actor, SizeSpec};
 use deadlib_render_core::{BlendMode, MeshVertex};
 use qrcodegen::{QrCode, QrCodeEcc};
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use deadlib_collection::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -57,7 +57,7 @@ impl QrMeshCache {
         Self {
             entries: FxHashMap::with_capacity_and_hasher(
                 capacity,
-                rustc_hash::FxBuildHasher::default(),
+                deadlib_hash::FxBuildHasher::default(),
             ),
             len: 0,
         }

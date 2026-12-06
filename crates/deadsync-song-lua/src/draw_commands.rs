@@ -1,7 +1,7 @@
 //! Immutable custom draw payloads and source resolution, independent of Lua.
 use crate::song_column_output::arc_bytes;
 use crate::{SongLuaOverlayMeshVertex, SongLuaOverlayState};
-use rustc_hash::{FxHashMap, FxHashSet};
+use deadlib_hash::{FxHashMap, FxHashSet};
 use deadlib_collection::SmallVec;
 use std::{fmt, hash::Hash, sync::Arc};
 

@@ -734,7 +734,7 @@ fn list_bgchange_song_movies(song_dir: &Path) -> Vec<PathBuf> {
 
 fn upsert_background_change(
     out: &mut Vec<SongBackgroundChange>,
-    indices: &mut Option<rustc_hash::FxHashMap<u32, usize>>,
+    indices: &mut Option<deadlib_hash::FxHashMap<u32, usize>>,
     change: SongBackgroundChange,
 ) {
     // NaNs never replace an existing beat, including another NaN.
@@ -759,7 +759,7 @@ fn upsert_background_change(
     let key = |beat: f32| if beat == 0.0 { 0 } else { beat.to_bits() };
     let indices = indices.get_or_insert_with(|| {
         let mut indices =
-            rustc_hash::FxHashMap::with_capacity_and_hasher(INDEX_THRESHOLD, Default::default());
+            deadlib_hash::FxHashMap::with_capacity_and_hasher(INDEX_THRESHOLD, Default::default());
         for (index, existing) in out.iter().enumerate() {
             if !existing.start_beat.is_nan() {
                 indices.insert(key(existing.start_beat), index);

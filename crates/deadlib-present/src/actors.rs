@@ -3,7 +3,7 @@ use deadlib_render_core::{
     BlendMode, CullMode, MeshVertex, TMeshCacheKey, TextureHandle, TexturedMeshVertex,
 };
 use deadlib_math::Mat4 as Matrix4;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use deadlib_hash::{FxBuildHasher, FxHashMap};
 use std::cell::{Cell, Ref, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};

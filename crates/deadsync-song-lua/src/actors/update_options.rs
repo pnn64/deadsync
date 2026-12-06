@@ -1,7 +1,7 @@
 //! Rooted PlayerOptions observations for static and chronological compilation.
 use super::*;
 use crate::perframe::ModState;
-use rustc_hash::FxHashSet;
+use deadlib_hash::FxHashSet;
 
 pub(crate) const IMMEDIATE_OPTIONS_KEY: &str = "__songlua_options_written_immediately";
 

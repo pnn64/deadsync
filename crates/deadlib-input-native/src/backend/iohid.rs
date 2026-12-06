@@ -5,7 +5,7 @@ use super::{
 use deadlib_platform::host_time::mach_ticks_to_nanos;
 use deadlib_platform::input::{KeyCode, PadCode, PadEvent, PadId, RawKeyboardEvent};
 use log::debug;
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::{c_char, c_void};
 use std::ptr;

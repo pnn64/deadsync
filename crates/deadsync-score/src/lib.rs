@@ -7,7 +7,7 @@ use deadsync_rules::note::{HoldResult, MineResult, Note};
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::{judgment, timing};
 use log::{debug, warn};
-use rustc_hash::FxBuildHasher;
+use deadlib_hash::FxBuildHasher;
 use deadlib_collection::{SmallVec, smallvec};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;

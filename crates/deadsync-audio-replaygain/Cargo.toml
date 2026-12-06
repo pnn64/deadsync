@@ -5,12 +5,11 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 bincode = { package = "deadlib-bincode", version = "=2.0.1", path = "../deadlib-bincode" }
 deadlib-audio-analysis = { path = "../deadlib-audio-analysis" }
 deadlib-audio-decode = { path = "../deadlib-audio-decode" }
-deadlib-hash = { path = "../deadlib-hash" }
 log = "0.4.35"
-rustc-hash = "2.1.3"
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

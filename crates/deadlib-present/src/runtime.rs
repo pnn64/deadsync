@@ -5,7 +5,7 @@ use crate::anim::{Step, TweenSeq, TweenState};
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
-type TweenIndex = HashMap<u64, usize, rustc_hash::FxBuildHasher>;
+type TweenIndex = HashMap<u64, usize, deadlib_hash::FxBuildHasher>;
 
 struct Entry {
     id: u64,

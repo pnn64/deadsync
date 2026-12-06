@@ -1,7 +1,7 @@
 use bincode::{Decode, Encode};
 use deadlib_audio_analysis::ReplayGainInfo;
 use deadlib_hash::{Xxh64, xxh64};
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use std::fs;
 use std::hash::Hasher;
 use std::io::{Read, Write};

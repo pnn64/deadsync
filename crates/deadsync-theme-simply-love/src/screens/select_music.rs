@@ -87,7 +87,7 @@ use deadsync_simfile::sync_offset::SongOffsetSyncChange;
 use deadsync_theme::views::{AudioPlaybackView, SmxAssignmentPadView, SmxAssignmentView};
 use deadsync_theme::{AudioCut, AudioRequest};
 use log::{debug, warn};
-use rustc_hash::{FxHashMap, FxHashSet};
+use deadlib_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -3924,7 +3924,7 @@ pub fn init(init_view: SelectMusicInitView) -> State {
     let mut pack_total_seconds_by_index = vec![0.0_f64; total_packs];
     let pack_color_indices = song_group_color_indices(song_cache);
     let mut wheel_song_meta =
-        FxHashMap::with_capacity_and_hasher(total_songs, rustc_hash::FxBuildHasher::default());
+        FxHashMap::with_capacity_and_hasher(total_songs, deadlib_hash::FxBuildHasher::default());
     let mut scored_pack_names = FxHashSet::default();
 
     let last_played = init_view.last_played.clone();
@@ -15160,7 +15160,7 @@ mod tests {
     use deadsync_online::lobbies as lobby_data;
     use deadsync_profile as profile_data;
     use null_or_die::GraphOrientation;
-    use rustc_hash::FxHashSet;
+    use deadlib_hash::FxHashSet;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};

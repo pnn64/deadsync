@@ -340,7 +340,7 @@ pub fn revision() -> u64 {
 mod tests {
     use super::*;
     use deadsync_assets::language::LanguageMap;
-    use rustc_hash::FxHashMap;
+    use deadlib_hash::FxHashMap;
 
     fn refresh_if_stale(
         snapshot: &mut LanguageSnapshot,

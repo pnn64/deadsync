@@ -2,7 +2,7 @@ use super::{
     BackendHost, GpSystemEvent, PadBackend, PadOrderBackend, emit_dir_edges, uuid_from_bytes,
 };
 use deadlib_platform::input::{KeyCode, PadCode, PadEvent, PadId, RawKeyboardEvent};
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 use deadlib_collection::SmallVec;
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::c_void;

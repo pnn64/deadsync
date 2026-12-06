@@ -20,7 +20,7 @@ use deadsync_profile::compat as profile;
 use deadsync_theme::main_menu::MenuBackgroundMovie;
 use deadsync_theme::select_music::{WHEEL_OUTGOING_BANNERS, WheelBannerFade};
 use log::{debug, warn};
-use rustc_hash::{FxHashMap, FxHashSet};
+use deadlib_hash::{FxHashMap, FxHashSet};
 use deadlib_collection::SmallVec;
 use std::{
     borrow::Cow,

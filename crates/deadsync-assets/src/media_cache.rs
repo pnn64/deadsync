@@ -4,7 +4,7 @@ use deadlib_render_core::TextureBackend;
 use deadlib_video as video;
 use deadlib_image::RgbaImage;
 use log::warn;
-use rustc_hash::FxHashSet;
+use deadlib_hash::FxHashSet;
 use std::path::{Path, PathBuf};
 
 fn decode_artwork_source(path: &Path) -> deadlib_image_io::ImageResult<RgbaImage> {
@@ -105,7 +105,7 @@ fn build_artwork_cache_plan(
 ) -> ArtworkCachePlan {
     let total_paths = banner_paths.len().saturating_add(cdtitle_paths.len());
     let mut unique =
-        FxHashSet::<String>::with_capacity_and_hasher(total_paths, rustc_hash::FxBuildHasher);
+        FxHashSet::<String>::with_capacity_and_hasher(total_paths, deadlib_hash::FxBuildHasher);
     let mut jobs = Vec::<dynamic::DynamicImagePrewarmJob>::with_capacity(total_paths);
     let mut duplicate = dynamic::push_dynamic_image_prewarm_jobs(
         &mut jobs,

@@ -2,7 +2,7 @@ use crate::CachedItlScore;
 use bincode::{Decode, Encode};
 use deadlib_serialize::json;
 use log::warn;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use deadlib_hash::{FxBuildHasher, FxHashMap};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;

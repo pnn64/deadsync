@@ -100,7 +100,7 @@ pub(crate) mod chronological;
 mod wrappers;
 use deadlib_lua::{Error, ErrorKind, HostCall, Root, TableId, Value, Vm, compile_named};
 use lifecycle::{Lifecycle, TweenStep};
-use rustc_hash::{FxHashMap, FxHashSet};
+use deadlib_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -343,8 +343,8 @@ struct Store {
     song_broadcasts: Option<song_capture::Broadcasts>,
     live_sources: Option<Vec<crate::SongLuaLiveBroadcast>>,
     trace: live_trace::State,
-    theme_callbacks: rustc_hash::FxHashMap<CallbackId, bool>,
-    present_paths: rustc_hash::FxHashMap<std::path::PathBuf, std::path::PathBuf>,
+    theme_callbacks: deadlib_hash::FxHashMap<CallbackId, bool>,
+    present_paths: deadlib_hash::FxHashMap<std::path::PathBuf, std::path::PathBuf>,
     entry_actors: Option<live_layers::EntryActors>,
     song_callback_depth: usize,
     trace_dynamic_commands: bool,
@@ -1091,8 +1091,8 @@ impl Actors {
         &self,
         vm: &mut Vm,
         sources: &[(Value, crate::SongLuaDrawSource)],
-    ) -> Result<rustc_hash::FxHashMap<usize, crate::SongLuaDrawSource>, String> {
-        let mut bindings = rustc_hash::FxHashMap::default();
+    ) -> Result<deadlib_hash::FxHashMap<usize, crate::SongLuaDrawSource>, String> {
+        let mut bindings = deadlib_hash::FxHashMap::default();
         for &(value, source) in sources {
             let Value::Table(actor) = value else {
                 return Err("draw source must be an owned actor".into());

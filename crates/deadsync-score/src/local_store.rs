@@ -1,4 +1,4 @@
-use rustc_hash::FxBuildHasher;
+use deadlib_hash::FxBuildHasher;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;

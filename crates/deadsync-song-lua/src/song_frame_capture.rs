@@ -11,7 +11,7 @@ use crate::{
         self, CaptureSource, CaptureVisitor, OverlaySampleScratch, SongLuaScheduledOverlaySample,
     },
 };
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 
 /// The caller keeps prior, message-replayed and updated poses distinct.
 pub struct SongFrameCaptureStates<'a> {
