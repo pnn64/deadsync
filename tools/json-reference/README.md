@@ -30,6 +30,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_submit_response
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_submit_request
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features groovestats-qr --test groovestats_qr
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_outbound
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -174,6 +175,14 @@ malformed prefixes and byte mutations, and randomized fields. Its isolated
 `groovestats-qr` feature enables `serde_json/preserve_order`, matching the
 application's existing transitive feature through rssp; it does not change
 the default sorted-value reference suite or the production build graph.
+
+The lobby outbound suite compares the production native writers and
+signature cache with the preceding insertion-ordered Serde implementation.
+It checks exact compact/pretty envelope bytes, arbitrary custom machine
+payloads, nested insertion order, nulls, Unicode and control escapes,
+integer and f64 bit boundaries, widened f32 song fields, all player shapes,
+and cache prepare/commit/invalidate sequences. Its separate feature matches
+the production Serde feature set without changing the default suite.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,
