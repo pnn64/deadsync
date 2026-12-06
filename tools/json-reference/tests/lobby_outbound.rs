@@ -1,7 +1,30 @@
 //! Actual ordered lobby outbound wire and signature bytes versus preceding Serde.
 #![cfg(feature = "lobby-outbound")]
+#[path = "../../../crates/deadsync-online/src/lobbies/machine_wire.rs"]
+#[allow(dead_code)]
+mod machine;
 #[path = "../../../crates/deadsync-online/src/lobbies/outbound_wire.rs"]
 mod native;
+use machine::LobbyMachineWire;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlayerSide {
+    P1,
+    P2,
+}
+fn lobby_profile_name(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        "[DS] Player".to_owned()
+    } else if name
+        .get(..4)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("[DS]"))
+    {
+        name.to_owned()
+    } else {
+        format!("[DS] {name}")
+    }
+}
 #[allow(dead_code)]
 mod old {
     use serde::{Deserialize, Serialize};
