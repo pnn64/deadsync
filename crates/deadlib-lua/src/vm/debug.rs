@@ -226,6 +226,47 @@ impl Vm {
         let value = self.intern(bytes);
         self.debug_field(table, name, value)
     }
+    // Source-only queries have five known distinct fields. Populate the
+    // result before publishing it, so the collector can trace one new
+    // object instead of processing a barrier for each field assignment.
+    fn debug_source_table(
+        &mut self,
+        source: &[u8],
+        what: &[u8],
+        defined: [i64; 2],
+    ) -> Result<TableId, Error> {
+        let mut short_source = [0; 60];
+        let length = crate::bytecode::chunk_id_into(source, &mut short_source);
+        let values = [
+            self.try_intern(source)?,
+            self.try_intern(&short_source[..length])?,
+            self.try_intern(what)?,
+            Value::Number(defined[0] as f64),
+            Value::Number(defined[1] as f64),
+        ];
+        let names: [&'static [u8]; 5] = [
+            b"source",
+            b"short_src",
+            b"what",
+            b"linedefined",
+            b"lastlinedefined",
+        ];
+        let mut fields = [(StringId(0), Value::Nil); 5];
+        for (index, name) in names.into_iter().enumerate() {
+            let Value::String(key) = self.intern_static(name)? else {
+                unreachable!()
+            };
+            fields[index] = (key, values[index]);
+        }
+        let table = Table::with_string_fields(
+            &fields,
+            self.tables.memory().clone(),
+            &mut self.recycled_hashes,
+        )
+        .map_err(|_| self.memory_failure())?;
+        self.try_insert_table(table, true)
+    }
+
     pub(super) fn debug_native(
         &mut self,
         id: u64,
@@ -285,6 +326,33 @@ impl Vm {
         } else {
             None
         };
+        let source_info = || {
+            if let Some((data, p)) = &code {
+                let proto = &data.prototypes[*p];
+                (
+                    c_bytes(data.source(proto)),
+                    if proto.defined[0] == 0 {
+                        b"main".as_slice()
+                    } else {
+                        b"Lua".as_slice()
+                    },
+                    proto.defined.map(i64::from),
+                )
+            } else if tail {
+                (b"=(tail call)".as_slice(), b"tail".as_slice(), [-1, -1])
+            } else {
+                (b"=[C]".as_slice(), b"C".as_slice(), [-1, -1])
+            }
+        };
+        if options == INFO_SOURCE
+            && !self.lua51_table_order
+            && self.tables.memory().uses_global_allocator()
+        {
+            let (source, what, defined) = source_info();
+            let table = self.debug_source_table(source, what, defined)?;
+            self.registers[base] = Value::Table(table);
+            return Ok(1);
+        }
         // Single-option queries fit inline unless they request source fields.
         let table = if self.lua51_table_order
             || (options & INFO_SOURCE == 0 && options.count_ones() <= 1)
@@ -299,24 +367,11 @@ impl Vm {
             self.new_record_table(records)?
         };
         if options & INFO_SOURCE != 0 {
-            let (source, what, defined) = if let Some((data, p)) = &code {
-                let proto = &data.prototypes[*p];
-                (
-                    c_bytes(data.source(proto)),
-                    if proto.defined[0] == 0 {
-                        b"main".as_slice()
-                    } else {
-                        b"Lua"
-                    },
-                    proto.defined.map(i64::from),
-                )
-            } else if tail {
-                (b"=(tail call)".as_slice(), b"tail".as_slice(), [-1, -1])
-            } else {
-                (b"=[C]".as_slice(), b"C".as_slice(), [-1, -1])
-            };
+            let (source, what, defined) = source_info();
             self.debug_string(table, b"source", source)?;
-            self.debug_string(table, b"short_src", &crate::bytecode::chunk_id(source))?;
+            let mut short_source = [0; 60];
+            let length = crate::bytecode::chunk_id_into(source, &mut short_source);
+            self.debug_string(table, b"short_src", &short_source[..length])?;
             self.debug_string(table, b"what", what)?;
             self.debug_field(table, b"linedefined", Value::Number(defined[0] as f64))?;
             self.debug_field(table, b"lastlinedefined", Value::Number(defined[1] as f64))?;
@@ -611,7 +666,9 @@ impl Vm {
                         LocalSlot::Register(frame.base + usize::from(register)),
                     ));
                 }
-                let live = proto.gc_maps.mask(proto.instructions.live_at(pc) as u16 as usize);
+                let live = proto
+                    .gc_maps
+                    .mask(proto.instructions.live_at(pc) as u16 as usize);
                 let mut wanted = n.checked_sub(named)?;
                 for r in 0..limit {
                     if live[r / 64] & !active[r / 64] & (1u64 << (r % 64)) != 0 {
