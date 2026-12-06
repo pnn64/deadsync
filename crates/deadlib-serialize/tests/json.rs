@@ -840,3 +840,38 @@ fn packed_long_escape_preserves_ascii_and_utf8_at_chunk_boundaries() {
         assert_eq!(json::to_string(&text), reference(&text));
     }
 }
+
+#[test]
+fn cow_strings_borrow_plain_utf8_and_own_escaped_values() {
+    use std::borrow::Cow;
+    let input = "\"hello \u{00e9} \u{1f3b5}\"";
+    let plain = json::decode_str::<Cow<'_, str>>(input).unwrap();
+    assert!(matches!(plain, Cow::Borrowed(_)));
+    assert_eq!(plain.as_ptr(), input.as_bytes()[1..].as_ptr());
+    let escaped = json::decode_str::<Cow<'_, str>>(r#""hello \u00e9 \uD83C\uDFB5""#).unwrap();
+    assert!(matches!(escaped, Cow::Owned(_)));
+    assert_eq!(plain, escaped);
+    assert_eq!(
+        json::decode_str::<Option<Cow<'_, str>>>("null").unwrap(),
+        None
+    );
+    for input in [
+        "",
+        "null",
+        "123",
+        "true",
+        "{}",
+        "[]",
+        "\"",
+        r#""\uD800""#,
+        r#""\q""#,
+        r#""foo" trailing"#,
+    ] {
+        assert_eq!(
+            json::decode_str::<Cow<'_, str>>(input)
+                .map(Cow::into_owned)
+                .map_err(|e| e.to_string()),
+            json::decode_str::<String>(input).map_err(|e| e.to_string())
+        );
+    }
+}
