@@ -35,6 +35,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_inbound
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lua-broadcast --test lua_broadcast
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lua-trace --test lua_trace
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lua-observation --test lua_observation
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -218,6 +219,12 @@ preceding ordered Serde expressions. It checks command and method bytes,
 actor/function labels, numeric and nil markers, nested argument/result
 arrays, completion/error replacement order, path updates, escaped values
 and 10,000 generated f64 patterns.
+
+The Lua observation suite compares the native state-call argument
+descriptors with the preceding Serde constructors, including exact compact
+JSON, compact/pretty audit Debug snapshots, generated UTF-8 lossiness,
+integer/float boundaries, nested values and cloning. Only the reference
+test graph depends on Serde.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

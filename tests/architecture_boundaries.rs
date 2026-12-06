@@ -5186,9 +5186,28 @@ fn lua_live_trace_uses_native_events_and_test_only_serde() {
         assert!(!source.contains("serde_json"));
     }
     let manifest = read_source(lua.join("Cargo.toml")).unwrap();
-    assert!(manifest.contains(r#"test-support = ["dep:serde_json"]"#));
-    assert!(manifest.lines().any(|line| line.starts_with("serde_json =") && line.contains("optional = true")));
+    let normal = manifest.split("[dev-dependencies]").next().unwrap();
+    assert!(!normal.contains("serde_json"));
     assert!(root.join("tools/json-reference/tests/lua_trace.rs").is_file());
+}
+
+#[test]
+fn lua_feature_enabled_state_observations_are_native() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lua = root.join("crates/deadsync-song-lua");
+    let manifest = read_source(lua.join("Cargo.toml")).unwrap();
+    let normal = manifest.split("[dev-dependencies]").next().unwrap();
+    assert!(!normal.contains("serde_json"));
+    let observations = read_source(lua.join("src/observations.rs")).unwrap();
+    let state_call = observations.split("fn state_call(").nth(1).unwrap();
+    assert!(state_call.find("if !self.enabled()").unwrap() < state_call.find("args.into_values()").unwrap());
+    let record = read_source(lua.join("src/observations/state_call.rs")).unwrap();
+    assert!(record.contains("OrderedValue") && record.contains("SmallVec"));
+    assert!(!record.contains("serde_json") && !observations.contains("serde_json"));
+    let support = read_source(lua.join("src/test_support.rs")).unwrap();
+    assert!(!support.contains("serde_json"));
+    assert!(root.join("tests/support/native_json_reference.rs").is_file());
+    assert!(root.join("tools/json-reference/tests/lua_observation.rs").is_file());
 }
 
 #[test]

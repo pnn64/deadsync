@@ -198,7 +198,7 @@ fn binding(call: &mut HostCall<'_>) -> Result<(), Error> {
             call,
             call.captures()[1],
             "GameState.SetCurrentSteps",
-            vec![serde_json::json!(player), serde_json::Value::Null],
+            crate::observations::StateCallArgs::CurrentSteps { player, step: None },
         )?;
         effect(call)?;
         return call.push(call.captures()[OWNER]);
@@ -254,12 +254,10 @@ fn binding(call: &mut HostCall<'_>) -> Result<(), Error> {
         call,
         call.captures()[1],
         "GameState.SetCurrentSteps",
-        vec![
-            serde_json::json!(player),
-            serde_json::json!(step.steps_type),
-            serde_json::json!(step.difficulty.sm_name()),
-            serde_json::json!(step.description),
-        ],
+        crate::observations::StateCallArgs::CurrentSteps {
+            player,
+            step: Some((&step.steps_type, step.difficulty.sm_name(), &step.description)),
+        },
     )?;
     effect(call)?;
     call.push(call.captures()[OWNER])

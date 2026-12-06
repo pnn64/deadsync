@@ -163,7 +163,7 @@ deadsync-theme-simply-love = { path = "crates/deadsync-theme-simply-love", featu
 image = "0.25.10"
 memmap2 = "0.9.12"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 sha2 = "0.11.1"
 tar = "0.4.46"
 tempfile = "3.27.0"

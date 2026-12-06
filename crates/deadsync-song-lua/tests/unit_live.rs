@@ -5,6 +5,9 @@ use std::{fs, path::Path, sync::Arc};
 mod broadcast_json;
 use broadcast_json::params as legacy_params;
 
+#[path = "../../../tests/support/native_json_reference.rs"]
+mod native_json_reference;
+
 type Compiled = CompiledSongLua<
     SongLuaOverlayActor<SongLuaOverlayKind<(), (), deadlib_present::actors::TextAttribute>>,
 >;
@@ -9658,15 +9661,15 @@ fn scene_query_value(
 ) -> Result<serde_json::Value, Error> {
     let mut runtime = scene.runtime();
     let value = runtime.vm_mut().rooted(root)?;
-    song::test_support::live_query_value(&mut runtime, value, depth)
+    song::test_support::live_query_value(&mut runtime, value, depth).map(native_json_reference::reference_json)
 }
 fn scene_seed_queries(scene: &SongLuaLiveScene, objects: &[(Root, serde_json::Value)]) {
     let mut runtime = scene.runtime();
     let values = objects
         .iter()
-        .map(|(root, label)| (runtime.vm_mut().rooted(*root).unwrap(), label.clone()))
+        .map(|(root, label)| (runtime.vm_mut().rooted(*root).unwrap(), native_json_reference::native_reference_json(label)))
         .collect::<Vec<_>>();
-    song::test_support::seed_live_query_objects(&mut runtime, &values)
+    song::test_support::seed_live_query_objects(&mut runtime, values)
 }
 fn scene_hook_query(
     scene: &SongLuaLiveScene,

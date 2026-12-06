@@ -123,7 +123,7 @@ pub(super) fn callback(call: &mut HostCall<'_>, op: MessageOp) -> Result<(), Err
                     call,
                     globals,
                     "MessageManager.Broadcast",
-                    vec![serde_json::json!(String::from_utf8_lossy(&name))],
+                    crate::observations::StateCallArgs::Broadcast(&name),
                 )?;
             }
         }

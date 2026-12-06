@@ -57,7 +57,7 @@ zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2
 
 [dev-dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 deadsync-theme-stepmania-395 = { path = "../deadsync-theme-stepmania-395" }
 deadsync-theme-openitg = { path = "../deadsync-theme-openitg" }

@@ -1,6 +1,10 @@
 #[path = "../support/native_actor_inventory.rs"]
 mod native_actor_inventory;
 // Original compiler unit fixtures, using the public Rust compiler entry point.
+#[cfg(feature = "test-support")]
+#[path = "../../../../tests/support/native_json_reference.rs"]
+mod native_json_reference;
+
 use super::*;
 use chrono::{Datelike, Local};
 use deadlib_present::actors::{TextAlign, TextAttribute};
@@ -19267,7 +19271,7 @@ fn step_selection_matches_native() {
             .state_calls
             .iter()
             .filter(|call| call.operation == "MessageManager.Broadcast")
-            .filter_map(|call| call.args.first().and_then(serde_json::Value::as_str))
+            .filter_map(|call| call.args.first().and_then(native_json_reference::as_str))
             .filter(|message| message.contains(':'))
             .collect();
         let native_snapshots: Vec<_> = native["snapshots"]
@@ -19287,13 +19291,13 @@ fn step_selection_matches_native() {
                 .state_calls
                 .iter()
                 .filter(|call| call.operation == "GameState.SetCurrentSteps")
-                .map(|call| &call.args)
+                .map(|call| native_json_reference::reference_args(&call.args))
                 .collect::<Vec<_>>(),
             native["calls"]
                 .as_array()
                 .expect("native calls")
                 .iter()
-                .map(|call| call.as_array().expect("native arguments"))
+                .map(|call| call.as_array().expect("native arguments").clone())
                 .collect::<Vec<_>>(),
             "{kind} native call order"
         );
@@ -19371,13 +19375,13 @@ fn song_steps_match_native() {
             .state_calls
             .iter()
             .filter(|call| call.operation != "MessageManager.Broadcast")
-            .map(|call| &call.args)
+            .map(|call| native_json_reference::reference_args(&call.args))
             .collect::<Vec<_>>(),
         expected["seeded_calls"]
             .as_array()
             .expect("native state calls")
             .iter()
-            .map(|call| call.as_array().expect("native call arguments"))
+            .map(|call| call.as_array().expect("native call arguments").clone())
             .collect::<Vec<_>>()
     );
 }

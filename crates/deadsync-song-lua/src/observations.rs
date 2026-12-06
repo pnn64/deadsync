@@ -1,6 +1,9 @@
 //! Existing compiler audit records. This entire module is test-support only.
 use super::*;
-use crate::{SongLuaBoolWrite, SongLuaSkinWrite, SongLuaSpeedWrite, SongLuaStateCall};
+use crate::{SongLuaBoolWrite, SongLuaSkinWrite, SongLuaSpeedWrite};
+mod state_call;
+pub use state_call::SongLuaStateCall;
+pub(super) use state_call::StateCallArgs;
 
 #[derive(Clone, Default)]
 pub(super) struct Observations(Arc<Mutex<State>>);
@@ -191,11 +194,12 @@ impl Observations {
         call: &mut HostCall<'_>,
         globals: Value,
         operation: &'static str,
-        args: Vec<serde_json::Value>,
+        args: StateCallArgs<'_>,
     ) -> Result<(), Error> {
         if !self.enabled() {
             return Ok(());
         }
+        let args = args.into_values();
         let [beat, second] = clock(call, globals)?;
         let write = SongLuaStateCall {
             operation,

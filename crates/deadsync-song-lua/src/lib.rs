@@ -3058,13 +3058,7 @@ pub struct SongLuaSkinWrite {
 }
 
 #[cfg(feature = "test-support")]
-#[derive(Debug, Clone)]
-pub struct SongLuaStateCall {
-    pub operation: &'static str,
-    pub beat: f32,
-    pub second: f32,
-    pub args: Vec<serde_json::Value>,
-}
+pub use observations::SongLuaStateCall;
 
 /// Compiled song output and its optional retained live scene.
 pub struct CompiledSongLua<OverlayActor> {
