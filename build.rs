@@ -1,4 +1,6 @@
-use fs_extra::dir::{CopyOptions, copy};
+#[path = "build_support/copy_assets.rs"]
+mod asset_copy;
+
 use std::{
     error::Error,
     fs,
@@ -15,7 +17,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     embed_windows_icon()?;
 
     let target_dir = compute_target_dir()?;
-    copy_assets(&target_dir)?;
+    asset_copy::copy_assets(Path::new("assets"), &target_dir)?;
 
     Ok(())
 }
@@ -87,15 +89,6 @@ fn compute_target_dir() -> Result<PathBuf, Box<dyn Error>> {
     let base = std::env::var("CARGO_TARGET_DIR")
         .map_or_else(|_| manifest_dir.join("target"), PathBuf::from);
     Ok(base.join(profile))
-}
-
-fn copy_assets(target_dir: &Path) -> Result<(), Box<dyn Error>> {
-    if fs::metadata("assets").is_ok() {
-        let mut options = CopyOptions::new();
-        options.overwrite = true;
-        copy("assets", target_dir, &options)?;
-    }
-    Ok(())
 }
 
 fn emit_build_info() {
