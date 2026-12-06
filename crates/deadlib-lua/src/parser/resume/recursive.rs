@@ -137,6 +137,9 @@ impl Parser {
             || source_len / 64 + 4 > 256
             || crate::memory::compilation::active()
             || (self.ast.exprs.capacity() != 0
+                && self.ast.owned_expr_text.capacity() != 0
+                && self.ast.methods.capacity() != 0
+                && self.ast.folded_numbers.capacity() != 0
                 && self.ast.stmts.capacity() != 0
                 && self.ast.ids.capacity() != 0
                 && self.ast.names.capacity() != 0
@@ -155,6 +158,9 @@ impl Parser {
     unsafe fn with_stack_syntax<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
         use std::{mem::MaybeUninit, ptr::NonNull};
         let mut expressions = [const { MaybeUninit::<(Expr, SourceSpan)>::uninit() }; 512];
+        let mut owned = [const { MaybeUninit::<Text>::uninit() }; 48];
+        let mut methods = [const { MaybeUninit::<MethodDetails>::uninit() }; 96];
+        let mut folded = [const { MaybeUninit::<(ExprId, f64)>::uninit() }; 64];
         let mut statements = [const { MaybeUninit::<(Stmt, u32)>::uninit() }; 256];
         let mut ids = [const { MaybeUninit::<usize>::uninit() }; 1024];
         let mut names = [const { MaybeUninit::<Lexeme>::uninit() }; 256];
@@ -166,7 +172,23 @@ impl Parser {
         struct Detach<'a>(&'a mut Parser);
         impl Drop for Detach<'_> {
             fn drop(&mut self) {
+                // A failed compilation can leave heap-owned expression nodes
+                // referring to scoped details. Retire those nodes before
+                // releasing the referenced workspace. The fallback restarts.
+                let ast = &mut self.0.ast;
+                if !ast.exprs.is_empty()
+                    && ((!ast.methods.is_empty() && ast.methods.allocated_capacity() == 0)
+                        || (!ast.folded_numbers.is_empty()
+                            && ast.folded_numbers.allocated_capacity() == 0)
+                        || (!ast.owned_expr_text.is_empty()
+                            && ast.owned_expr_text.allocated_capacity() == 0))
+                {
+                    ast.clear_statement();
+                }
                 self.0.ast.exprs.detach();
+                self.0.ast.methods.detach();
+                self.0.ast.owned_expr_text.detach();
+                self.0.ast.folded_numbers.detach();
                 self.0.ast.stmts.detach();
                 self.0.ast.ids.detach();
                 self.0.ast.names.detach();
@@ -185,6 +207,24 @@ impl Parser {
                 attached.0.ast.exprs.attach(
                     NonNull::new(expressions.as_mut_ptr().cast()).unwrap(),
                     expressions.len(),
+                );
+            }
+            if attached.0.ast.owned_expr_text.capacity() == 0 {
+                attached.0.ast.owned_expr_text.attach(
+                    NonNull::new(owned.as_mut_ptr().cast()).unwrap(),
+                    owned.len(),
+                );
+            }
+            if attached.0.ast.methods.capacity() == 0 {
+                attached.0.ast.methods.attach(
+                    NonNull::new(methods.as_mut_ptr().cast()).unwrap(),
+                    methods.len(),
+                );
+            }
+            if attached.0.ast.folded_numbers.capacity() == 0 {
+                attached.0.ast.folded_numbers.attach(
+                    NonNull::new(folded.as_mut_ptr().cast()).unwrap(),
+                    folded.len(),
                 );
             }
             if attached.0.ast.stmts.capacity() == 0 {
@@ -811,7 +851,7 @@ impl Parser {
             let right = self.rexpr(input, right_power)?;
             left = self.expression_with::<false>(
                 input,
-                Expr::binary(token.kind, left, right, token.end_line),
+                Expr::Binary(token.kind, left, right, token.end_line),
                 line,
             )?;
         }
@@ -826,6 +866,7 @@ impl Parser {
         if let Some(slot) = self.raccount(input, |r, cx| r.push_reference(reference, cx))? {
             name.set_string_slot(slot);
         }
+        let name = self.ast.expr_text(name)?;
         self.rpush_expr(Expr::Name(name), line, 1, binding)
     }
 
@@ -844,6 +885,7 @@ impl Parser {
         text: Lexeme,
         line: u32,
     ) -> RecursiveResult<ExprId> {
+        let text = self.ast.expr_text(text)?;
         let id = self.rpush_expr(Expr::String(text), line, 0, NameBinding::default())?;
         let slot = self.raccount(input, |r, cx| r.push_string::<RK_ONLY>(id, cx))?;
         let Expr::String(text) = &mut self.ast.exprs[id].0 else {
@@ -912,11 +954,8 @@ impl Parser {
                     let call_line = self.current().end_line;
                     let args = self.rargs(input)?;
                     let name = self.ast.add_name(name)?;
-                    id = self.expression_with::<false>(
-                        input,
-                        Expr::Method(id, name, args, call_line),
-                        line,
-                    )?;
+                    let expr = self.ast.method(id, name, args, call_line)?;
+                    id = self.expression_with::<false>(input, expr, line)?;
                 }
                 Kind::LParen | Kind::LBrace | Kind::String => {
                     self.raccount(input, |r, cx| r.next(id, cx))?;
@@ -1186,7 +1225,7 @@ impl Parser {
         }
         let [
             (
-                Expr::String(Lexeme::Source {
+                Expr::String(ExprText::Source {
                     start,
                     end,
                     string_id: 0,
@@ -1217,7 +1256,7 @@ impl Parser {
     fn compact_number_record(&mut self, first: ExprId) -> RecursiveResult<Option<TableField>> {
         let [
             (
-                Expr::String(Lexeme::Source {
+                Expr::String(ExprText::Source {
                     start,
                     end,
                     string_id: 0,
@@ -1297,16 +1336,16 @@ impl Parser {
         {
             return Ok(None);
         }
-        let Expr::Function {
+        let Expr::Function(metadata) = self.ast.exprs[old.id].0 else {
+            unreachable!("parsed leaf function");
+        };
+        let FunctionMetadata {
             params,
             vararg,
             body,
             end_line,
             ..
-        } = self.ast.exprs[old.id].0
-        else {
-            unreachable!("parsed leaf function");
-        };
+        } = self.ast.functions[metadata];
         let Some(new_end) = line.checked_add(end_line - old_line) else {
             return Ok(None);
         };
@@ -1318,19 +1357,12 @@ impl Parser {
         let metadata = self
             .ast
             .add_function(old.stack, old.zero_sign, old.offsets, old_line)?;
-        self.expression_with::<false>(
-            input,
-            Expr::Function {
-                params,
-                vararg,
-                body,
-                end_line: new_end,
-                metadata,
-            },
-            line,
-        )
-        .map(Some)
-        .map_err(Into::into)
+        let expr = self
+            .ast
+            .function_expr(params, vararg, body, new_end, metadata);
+        self.expression_with::<false>(input, expr, line)
+            .map(Some)
+            .map_err(Into::into)
     }
 
     /// Parse a parameter list and body after `function`.
@@ -1438,17 +1470,10 @@ impl Parser {
             self.parsed_leaves[slot] = Some(parsed);
         }
         let metadata = self.ast.add_function(stack, sign, template_source, 0)?;
-        let id = self.expression_with::<false>(
-            input,
-            Expr::Function {
-                params,
-                vararg,
-                body,
-                end_line,
-                metadata,
-            },
-            line,
-        )?;
+        let expr = self
+            .ast
+            .function_expr(params, vararg, body, end_line, metadata);
+        let id = self.expression_with::<false>(input, expr, line)?;
         // A cloned body does not populate the parser's deferred operand map.
         if self.keep
             && template_source[0] != template_source[1]

@@ -11,7 +11,7 @@ use crate::{
         DebugName, DebugNames, Instruction, InstructionMetadata, NUMERIC_WHILE, NameKind, OPEN,
         OPEN_ARGS, Op, Program, Prototype, PrototypeBody, RK, RegisterMaps, Upvalue,
     },
-    lexer::{Kind, Lexeme},
+    lexer::{Kind, Lexeme, LexemeView},
     parser::{
         Ast, Expr, ExprId, NameBinding, SOURCE_REUSE_LIMIT, StatementBatch, Stmt, StmtId,
         WIDE_CONSTRUCTOR_FIELDS,
@@ -1383,13 +1383,17 @@ impl<'a> Compiler<'a> {
             .intern(k)?
             .ok_or_else(|| self.error(ErrorKind::Limit, "too many constants"))
     }
-    fn string_constant(&mut self, spelling: &Lexeme) -> Result<u32, Error> {
+    fn string_constant<'b>(&mut self, spelling: impl Into<LexemeView<'b>>) -> Result<u32, Error> {
         self.function
             .constants
-            .source_string(spelling, self.source)?
+            .source_string(spelling.into(), self.source)?
             .ok_or_else(|| self.error(ErrorKind::Limit, "too many constants"))
     }
-    fn load_string(&mut self, dst: u8, spelling: &Lexeme) -> Result<(), Error> {
+    fn load_string<'b>(
+        &mut self,
+        dst: u8,
+        spelling: impl Into<LexemeView<'b>>,
+    ) -> Result<(), Error> {
         let id = self.string_constant(spelling)?;
         self.emit(Op::Load, dst, 0, id)?;
         Ok(())
@@ -1411,7 +1415,7 @@ impl<'a> Compiler<'a> {
         let slot = span.binding.local_index()?;
         let local = &self.function.locals[slot];
         debug_assert!(matches!(expr, Expr::Name(name) if {
-            let name = name.bytes(self.source);
+            let name = name.view(self.ast).bytes(self.source);
             local.name.equals(&self.names, name, name_head(name))
         }));
         Some(local.reg)
@@ -1425,11 +1429,12 @@ impl<'a> Compiler<'a> {
         };
         if span.binding == NameBinding::UPVALUE {
             let up = self
-                .upvalue(name.bytes(self.source))?
+                .upvalue(name.view(self.ast).bytes(self.source))?
                 .expect("parsed upvalue has a binding");
             return Ok(Target::Upvalue(up));
         }
-        self.string_constant(name).map(Target::Global)
+        self.string_constant(name.view(self.ast))
+            .map(Target::Global)
     }
     fn bind(&mut self, name: &[u8], reg: u8) -> Result<(), Error> {
         if self.function.locals.len() >= 200 {
@@ -1512,6 +1517,7 @@ impl<'a> Compiler<'a> {
                             base,
                         );
                     }
+                    let spelling = spelling.view(self.ast);
                     let name = spelling.bytes(self.source);
                     let kind = if self
                         .function
@@ -1528,6 +1534,7 @@ impl<'a> Compiler<'a> {
                 }
                 Expr::Index(_, key) => {
                     let name = if let Expr::String(name) = &self.ast.exprs[*key].0 {
+                        let name = name.view(self.ast);
                         constant = self.function.constants.emitted_string(name);
                         name.bytes(self.source)
                     } else {

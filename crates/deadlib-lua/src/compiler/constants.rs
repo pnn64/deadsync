@@ -2,7 +2,7 @@
 use crate::{
     Error,
     bytecode::{ChunkName, Constant, SharedChunkName},
-    lexer::Lexeme,
+    lexer::LexemeView,
     memory::{AstBuffer, PackedConstants, fallible::VecExt},
 };
 
@@ -404,7 +404,7 @@ impl Constants {
         self.source_ids.get(slot).and_then(|id| id.checked_sub(1))
     }
 
-    pub(super) fn emitted_string(&self, spelling: &Lexeme) -> Option<u32> {
+    pub(super) fn emitted_string(&self, spelling: LexemeView<'_>) -> Option<u32> {
         self.source_id(spelling.string_slot()?)
     }
 
@@ -430,11 +430,12 @@ impl Constants {
         Ok(id)
     }
 
-    pub fn source_string(
+    pub fn source_string<'a>(
         &mut self,
-        spelling: &Lexeme,
+        spelling: impl Into<LexemeView<'a>>,
         source: &[u8],
     ) -> Result<Option<u32>, Error> {
+        let spelling = spelling.into();
         let Some(slot) = spelling.string_slot() else {
             return self.string(spelling.bytes(source));
         };

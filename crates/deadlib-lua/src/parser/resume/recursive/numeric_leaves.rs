@@ -34,9 +34,10 @@ fn call_body(ast: &Ast, body: Span) -> Option<(StmtId, ExprId)> {
 
 fn local_method_call(ast: &Ast, mut call: ExprId) -> bool {
     for _ in 0..4 {
-        let Expr::Method(receiver, name, args, _) = ast.exprs[call].0 else {
+        let Expr::Method(receiver, detail) = ast.exprs[call].0 else {
             return false;
         };
+        let MethodDetails { name, args, .. } = ast.methods[detail];
         if !matches!(ast.names[name], Lexeme::Source { .. }) {
             return false;
         }
@@ -56,7 +57,7 @@ fn local_method_call(ast: &Ast, mut call: ExprId) -> bool {
             }
         }
         let (receiver_expr, span) = &ast.exprs[receiver];
-        if matches!(receiver_expr, Expr::Name(Lexeme::Source { .. })) {
+        if matches!(receiver_expr, Expr::Name(ExprText::Source { .. })) {
             return span.binding.local_index() == Some(0);
         }
         call = receiver;
@@ -66,12 +67,15 @@ fn local_method_call(ast: &Ast, mut call: ExprId) -> bool {
 
 impl NumericLeaf {
     fn new(ast: &Ast, input: &[u8], first_expr: ExprId, parsed: ParsedLeaf) -> Option<Self> {
-        let Expr::Function {
+        let Expr::Function(metadata) = ast.exprs[parsed.id].0 else {
+            return None;
+        };
+        let FunctionMetadata {
             params,
             vararg: false,
             body,
             ..
-        } = ast.exprs[parsed.id].0
+        } = ast.functions[metadata]
         else {
             return None;
         };
@@ -82,7 +86,7 @@ impl NumericLeaf {
         if !ast.exprs[first_expr..parsed.id].iter().all(|(expr, _)| {
             matches!(
                 expr,
-                Expr::Name(Lexeme::Source { .. })
+                Expr::Name(ExprText::Source { .. })
                     | Expr::Method(..)
                     | Expr::Number(_)
                     | Expr::Unary(Kind::Minus, _, ..)
@@ -195,8 +199,8 @@ impl NumericLeaf {
     }
 }
 
-fn same_name(text: &Lexeme) -> Lexeme {
-    let Lexeme::Source {
+fn same_name(text: &ExprText) -> ExprText {
+    let ExprText::Source {
         start,
         end,
         string_id,
@@ -204,7 +208,7 @@ fn same_name(text: &Lexeme) -> Lexeme {
     else {
         unreachable!("verified callback names borrow source bytes");
     };
-    Lexeme::Source {
+    ExprText::Source {
         start,
         end,
         string_id,
@@ -243,15 +247,15 @@ impl Parser {
             return Ok(None);
         };
         let (expr, old_span) = &self.ast.exprs[leaf.parsed.id];
-        let Expr::Function {
+        let Expr::Function(metadata) = *expr else {
+            unreachable!("verified callback expression");
+        };
+        let FunctionMetadata {
             params,
             body,
             end_line,
             ..
-        } = *expr
-        else {
-            unreachable!("verified callback expression");
-        };
+        } = self.ast.functions[metadata];
         let old_line = old_span.start;
         let Some(new_end) = line.checked_add(end_line - old_line) else {
             return Ok(None);
@@ -287,22 +291,23 @@ impl Parser {
                 Expr::Name(name) => Expr::Name(same_name(name)),
                 Expr::Number(_) => Expr::Number(numbers.next().expect("verified numeric argument")),
                 Expr::Unary(Kind::Minus, inner, ..) => self.ast.unary(Kind::Minus, remap(*inner)),
-                Expr::Method(receiver, name, args, line) => {
-                    let args = *args;
+                Expr::Method(receiver, detail) => {
+                    let receiver = *receiver;
+                    let MethodDetails { name, args, line } = self.ast.methods[*detail];
                     let start = u32::try_from(self.ast.ids.len()).map_err(|_| Error::memory())?;
                     self.ast.ids.try_reserve(args.len())?;
                     for index in args.range() {
                         self.ast.ids.push(remap(self.ast.ids[index]));
                     }
-                    Expr::Method(
-                        remap(*receiver),
-                        *name,
+                    self.ast.method(
+                        remap(receiver),
+                        name,
                         Span {
                             start,
                             len: args.len,
                         },
                         line.wrapping_add(delta),
-                    )
+                    )?
                 }
                 _ => unreachable!("verified callback body"),
             };
@@ -319,18 +324,10 @@ impl Parser {
         let metadata =
             self.ast
                 .add_function(leaf.parsed.stack, None, [start_offset, end_offset], 0)?;
-        self.expression_with::<false>(
-            input,
-            Expr::Function {
-                params,
-                vararg: false,
-                body,
-                end_line: new_end,
-                metadata,
-            },
-            line,
-        )
-        .map(Some)
+        let expr = self
+            .ast
+            .function_expr(params, false, body, new_end, metadata);
+        self.expression_with::<false>(input, expr, line).map(Some)
     }
 }
 

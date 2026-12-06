@@ -143,6 +143,46 @@ pub(crate) enum Lexeme {
     Owned(Text),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LexemeView<'a> {
+    Source {
+        start: u32,
+        end: u32,
+        string_id: u32,
+    },
+    Owned(&'a Text),
+}
+impl<'a> LexemeView<'a> {
+    pub(crate) fn bytes(self, input: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Source { start, end, .. } => &input[start as usize..end as usize],
+            Self::Owned(text) => text,
+        }
+    }
+    pub(crate) fn string_slot(self) -> Option<usize> {
+        match self {
+            Self::Source { string_id, .. } => string_id.checked_sub(1).map(|id| id as usize),
+            Self::Owned(_) => None,
+        }
+    }
+}
+impl<'a> From<&'a Lexeme> for LexemeView<'a> {
+    fn from(text: &'a Lexeme) -> Self {
+        match text {
+            Lexeme::Source {
+                start,
+                end,
+                string_id,
+            } => Self::Source {
+                start: *start,
+                end: *end,
+                string_id: *string_id,
+            },
+            Lexeme::Owned(text) => Self::Owned(text),
+        }
+    }
+}
+
 impl Default for Lexeme {
     fn default() -> Self {
         Self::Source {
@@ -176,13 +216,6 @@ impl Lexeme {
     pub(crate) fn set_string_slot(&mut self, slot: u32) {
         if let Self::Source { string_id, .. } = self {
             *string_id = slot.checked_add(1).unwrap_or(0);
-        }
-    }
-
-    pub(crate) fn string_slot(&self) -> Option<usize> {
-        match *self {
-            Self::Source { string_id, .. } => string_id.checked_sub(1).map(|id| id as usize),
-            Self::Owned(_) => None,
         }
     }
 
