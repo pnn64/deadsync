@@ -716,3 +716,69 @@ fn compact_empty_struct_shortcut_matches_full_visitor() {
         assert_eq!(fast, ordinary);
     }
 }
+
+#[test]
+fn in_place_struct_decodes_nested_options_aliases_and_positional_defaults() {
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Item {
+        name: String,
+        values: Vec<u32>,
+    }
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Parent {
+        item: Option<Item>,
+        sequence: Vec<Item>,
+        count: u32,
+    }
+    use deadlib_serialize::json::{DecodeResult, Reader};
+    fn read_count<const UTF8: bool>(r: &mut Reader<'_, UTF8>) -> DecodeResult<u32> {
+        r.read_u32()
+    }
+    deadlib_serialize::json_decode_struct!(in_place impl<'a> Item, "Item", {
+        name: default => "name" | "alias",
+        values: default => "values",
+    });
+    deadlib_serialize::json_decode_struct!(in_place impl<'a> Parent, "Parent", {
+        item: optional => "item",
+        sequence: default => "sequence",
+        count: default => "count" with read_count,
+    });
+    assert_eq!(json::decode_str::<Parent>("{}").unwrap(), Parent::default());
+    assert_eq!(
+        json::decode_str::<Parent>(r#"{"item":null,"unknown":{},"count":0}"#).unwrap(),
+        Parent::default()
+    );
+    assert_eq!(
+        json::decode_str::<Parent>(r#"{"item":{}}"#).unwrap().item,
+        Some(Item::default())
+    );
+    let expected = Parent {
+        item: Some(Item {
+            name: "X".into(),
+            values: vec![1, 2],
+        }),
+        sequence: vec![Item::default()],
+        count: 42,
+    };
+    assert_eq!(
+        json::decode_str::<Parent>(
+            r#"{"item":{"alias":"X","values":[1,2]},"sequence":[{}],"count":42}"#
+        )
+        .unwrap(),
+        expected
+    );
+    assert_eq!(
+        json::decode_str::<Parent>(r#"[["X",[1,2]],[{}],42]"#).unwrap(),
+        expected
+    );
+    for input in [
+        r#"{"item":{"name":"x","alias":"y"}}"#,
+        r#"{"item":null,"item":{}}"#,
+        r#"{"count":1,"count":2}"#,
+        r#"{"item":{"values":[1,false]}}"#,
+        "[]",
+        "{} trailing",
+    ] {
+        assert!(json::decode_str::<Parent>(input).is_err(), "{input}");
+    }
+}

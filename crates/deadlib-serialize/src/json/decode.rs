@@ -83,6 +83,28 @@ impl std::error::Error for DecodeError {}
 /// input. It is chosen by the top-level reader, not by the `Decode` implementor.
 pub trait Decode<'a>: Sized {
     fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self>;
+
+    /// Decode into an existing field, replacing its value on success.
+    /// On error the enclosing document is discarded.
+    #[inline]
+    fn decode_into<const UTF8: bool>(
+        reader: &mut Reader<'a, UTF8>,
+        slot: &mut Self,
+    ) -> DecodeResult<()> {
+        *slot = Self::decode(reader)?;
+        Ok(())
+    }
+
+    /// Decode a known present value directly into an optional field.
+    #[doc(hidden)]
+    #[inline]
+    fn decode_some_into<const UTF8: bool>(
+        reader: &mut Reader<'a, UTF8>,
+        slot: &mut Option<Self>,
+    ) -> DecodeResult<()> {
+        *slot = Some(Self::decode(reader)?);
+        Ok(())
+    }
 }
 
 #[inline]
@@ -843,6 +865,20 @@ impl<'a, T: Decode<'a>> Decode<'a> for Option<T> {
             reader.read().map(Some)
         }
     }
+    #[inline]
+    fn decode_into<const UTF8: bool>(
+        reader: &mut Reader<'a, UTF8>,
+        slot: &mut Self,
+    ) -> DecodeResult<()> {
+        reader.parser.skip_ws();
+        if reader.parser.peek() == Some(b'n') {
+            reader.parser.literal(b"null")?;
+            *slot = None;
+            Ok(())
+        } else {
+            T::decode_some_into(reader, slot)
+        }
+    }
 }
 
 impl<'a, T: Decode<'a>> Decode<'a> for Vec<T> {
@@ -992,6 +1028,9 @@ macro_rules! json_decode_default {
 /// Prefix with `empty_object` to return `Self::default()` for a compact
 /// empty object when every object field is optional or defaulted. The
 /// struct's `Default` must produce the same values as its field defaults.
+/// `in_place` has the same empty-object shortcut and uses one initialized
+/// result and a bitset (up to 64 fields) rather than staging each object
+/// field in an additional `Option`. Useful for large, defaultable structs.
 #[macro_export]
 macro_rules! json_decode_struct {
     (impl<$input:lifetime> $ty:ty, $name:literal, {
@@ -1013,6 +1052,14 @@ macro_rules! json_decode_struct {
     }) => {
         $($crate::json_decode_struct!(@empty_field $mode);)+
         $crate::json_decode_struct!(@schema ignore empty, impl<$input> $ty, $name, {
+            $($field : $mode => $wire $(| $alias)* $(with $decoder)?),+
+        });
+    };
+    (in_place impl<$input:lifetime> $ty:ty, $name:literal, {
+        $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+ $(,)?
+    }) => {
+        $($crate::json_decode_struct!(@empty_field $mode);)+
+        $crate::json_decode_struct!(@schema ignore inplace, impl<$input> $ty, $name, {
             $($field : $mode => $wire $(| $alias)* $(with $decoder)?),+
         });
     };
@@ -1038,27 +1085,96 @@ macro_rules! json_decode_struct {
                         Ok(result)
                     })
                 } else {
-                    reader.object(concat!("struct ", $name), |object| {
-                        $(let mut $field = None;)+
-                        while let Some(key) = object.next_key()? {
-                            match key.as_ref() {
-                                $($wire $(| $alias)* => {
-                                    if $field.is_some() {
-                                        return Err(object.duplicate_field($wire));
-                                    }
-                                    $field = Some($crate::json_decode_struct!(@read_field object $(, $decoder)?)?);
-                                })+
-                                _ => $crate::json_decode_struct!(@unknown $policy, object, key, [$($wire $(, $alias)*),+]),
-                            }
-                        }
-                        Ok(Self {
-                            $($field: $crate::json_decode_struct!(@field $mode, $field, object, $wire)),+
-                        })
+                    $crate::json_decode_struct!(@object $empty, $policy, reader, $name, {
+                        $($field : $mode => $wire $(| $alias)* $(with $decoder)?),+
                     })
                 }
             }
+            $crate::json_decode_struct!(@extra $empty, $policy, $input, $name, {
+                $($field : $mode => $wire $(| $alias)* $(with $decoder)?),+
+            });
         }
     };
+    (@extra inplace, $policy:ident, $input:lifetime, $name:literal, {
+        $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+
+    }) => {
+        #[inline]
+        fn decode_some_into<const UTF8: bool>(reader: &mut $crate::json::Reader<$input, UTF8>, slot: &mut Option<Self>) -> $crate::json::DecodeResult<()> {
+            if reader.is_sequence() {
+                *slot = Some(Self::decode(reader)?);
+                return Ok(());
+            }
+            let result = slot.insert(Self::default());
+            if reader.try_empty_object()? {
+                return Ok(());
+            }
+            $crate::json_decode_struct!(@fields_into $policy, reader, result, $name, {
+                $($field : $mode => $wire $(| $alias)* $(with $decoder)?),+
+            })
+        }
+    };
+    (@extra $empty:ident, $policy:ident, $input:lifetime, $name:literal, {$($fields:tt)*}) => {};
+    (@object inplace, $policy:ident, $reader:ident, $name:literal, {
+        $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+
+    }) => {{
+        let mut result = Self::default();
+        $crate::json_decode_struct!(@fields_into $policy, $reader, result, $name, {
+            $($field : $mode => $wire $(| $alias)* $(with $decoder)?),+
+        })?;
+        Ok(result)
+    }};
+    (@fields_into $policy:ident, $reader:ident, $result:ident, $name:literal, {
+        $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+
+    }) => {
+        $reader.object(concat!("struct ", $name), |object| {
+            #[allow(non_camel_case_types)]
+            enum Field { $($field),+ }
+            const _: () = assert!([$($wire),+].len() <= 64);
+            let mut seen = 0u64;
+            while let Some(key) = object.next_key()? {
+                match key.as_ref() {
+                    $($wire $(| $alias)* => {
+                        let bit = 1u64 << (Field::$field as u32);
+                        if seen & bit != 0 {
+                            return Err(object.duplicate_field($wire));
+                        }
+                        seen |= bit;
+                        $crate::json_decode_struct!(@read_into object, $result, $field $(, $decoder)?);
+                    })+
+                    _ => $crate::json_decode_struct!(@unknown $policy, object, key, [$($wire $(, $alias)*),+]),
+                }
+            }
+            Ok(())
+        })
+    };
+    (@read_into $object:ident, $result:ident, $field:ident) => {
+        $object.value_with(|reader| $crate::json::Decode::decode_into(reader, &mut $result.$field))?
+    };
+    (@read_into $object:ident, $result:ident, $field:ident, $decoder:path) => {
+        $result.$field = $object.value_with(|reader| $decoder(reader))?
+    };
+    (@object $empty:ident, $policy:ident, $reader:ident, $name:literal, {
+        $($field:ident : $mode:ident => $wire:literal $(| $alias:literal)* $(with $decoder:path)?),+
+    }) => {
+        $reader.object(concat!("struct ", $name), |object| {
+            $(let mut $field = None;)+
+            while let Some(key) = object.next_key()? {
+                match key.as_ref() {
+                    $($wire $(| $alias)* => {
+                        if $field.is_some() {
+                            return Err(object.duplicate_field($wire));
+                        }
+                        $field = Some($crate::json_decode_struct!(@read_field object $(, $decoder)?)?);
+                    })+
+                    _ => $crate::json_decode_struct!(@unknown $policy, object, key, [$($wire $(, $alias)*),+]),
+                }
+            }
+            Ok(Self {
+                $($field: $crate::json_decode_struct!(@field $mode, $field, object, $wire)),+
+            })
+        })
+    };
+    (@empty inplace, $reader:ident) => { $crate::json_decode_struct!(@empty empty, $reader); };
     (@empty normal, $reader:ident) => {};
     (@empty empty, $reader:ident) => {
         if $reader.try_empty_object()? {
