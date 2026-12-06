@@ -1,4 +1,3 @@
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -336,16 +335,30 @@ where
 
 pub fn post_json_with<B, T>(agent: &ureq::Agent, url: &str, body: &B) -> Result<T, NetworkError>
 where
-    B: Serialize,
-    T: DeserializeOwned,
+    B: deadlib_serialize::json::Encode + ?Sized,
+    T: for<'de> deadlib_serialize::json::Decode<'de>,
+{
+    // ureq's preceding send_json emits pretty JSON.
+    let bytes = deadlib_serialize::json::to_vec_pretty(body);
+    post_json_bytes_with(agent, url, &bytes)
+}
+
+/// Post already-encoded native JSON without another allocation or copy.
+pub fn post_json_bytes_with<T>(
+    agent: &ureq::Agent,
+    url: &str,
+    body: &[u8],
+) -> Result<T, NetworkError>
+where
+    T: for<'de> deadlib_serialize::json::Decode<'de>,
 {
     let response = agent
         .post(url)
         .header("Content-Type", "application/json")
-        .send_json(body)
+        .send(body)
         .map_err(error_from_ureq)?;
     ensure_success(response.status().as_u16())?;
-    read_json_body(response)
+    read_native_json_body(response)
 }
 
 #[cfg(test)]
