@@ -15,6 +15,10 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+#[path = "../support/song_lua_broadcast_json.rs"]
+mod broadcast_json;
+use broadcast_json::params as legacy_params;
+
 #[path = "interactive.rs"]
 mod interactive;
 
@@ -579,7 +583,7 @@ fn load_gameplay_charts(
 #[cfg(test)]
 mod tests {
     use deadsync_assets::song_lua::MEDIA_PROBES;
-    use super::load_gameplay_charts;
+    use super::{legacy_params, load_gameplay_charts};
     #[test]
     fn external_clock_input_bridge_keeps_call_sites_and_legacy_capture_support() {
         use serde_json::json;
@@ -2724,7 +2728,7 @@ return Def.Actor {
         let output = update_judgment_control(&mut state, 0, 1_000_000_000);
         let event = output.source_broadcasts.iter().find(|event| event.name == "NumberRanges")
             .expect("authored number broadcast");
-        let params = event.params.as_ref().unwrap().as_ref().unwrap();
+        let params = legacy_params(event).unwrap().unwrap();
         assert_eq!(params["uint_max"].as_u64(), Some(u32::MAX as u64));
         assert_eq!(params["int_min"].as_i64(), Some(i32::MIN as i64));
         for key in ["beyond_uint", "below_int", "power", "fractional"] {
@@ -3198,10 +3202,10 @@ return Def.ActorFrame {
             "native UpdateJudgedRows precedes the avoidance marking pass");
         let output = update_judgment_control(&mut state, avoided + 2_000_000, 2_002_000_000);
         let columns: Vec<_> = output.source_broadcasts.iter().filter(|event| event.name == "AvoidMineJudgment")
-            .map(|event| event.params.as_ref().unwrap().as_ref().unwrap()["column"].as_u64().unwrap()).collect();
+            .map(|event| legacy_params(event).unwrap().unwrap()["column"].as_u64().unwrap()).collect();
         assert_eq!(columns, [0, 2, 3], "avoided mine Judgment dispatches every owned mine on the next update");
-        assert_eq!(output.source_broadcasts.iter().find(|event| event.name == "MineObserver").unwrap()
-            .params.as_ref().unwrap().as_ref().unwrap()["count"], json!(3), "mine messages precede foreground update");
+        assert_eq!(legacy_params(output.source_broadcasts.iter().find(|event| event.name == "MineObserver").unwrap())
+            .unwrap().unwrap()["count"], json!(3), "mine messages precede foreground update");
         assert_eq!(state.gameplay.players()[0].life, 0.125, "synchronous Lua player writes reach gameplay");
         let later = update_judgment_control(&mut state, avoided + 4_000_000, 2_004_000_000);
         assert!(!later.source_broadcasts.iter().any(|event| event.name == "AvoidMineJudgment"), "each mine dispatches once");
@@ -3359,7 +3363,7 @@ return Def.ActorFrame {
             assert!(output.errors.is_empty(), "{:?}", output.errors);
             for event in &output.source_broadcasts {
                 if event.name == "OwnedEnd" {
-                    let params = event.params.as_ref().unwrap().as_ref().unwrap();
+                    let params = legacy_params(event).unwrap().unwrap();
                     lifecycle.push(format!("End{}", params["count"]));
                     ends.push(params.clone());
                 }
@@ -3505,7 +3509,7 @@ return Def.ActorFrame {
         let initial = first.source_broadcasts.iter().find(|event| event.name == "EngineStartup")
             .expect("zero-delta input activates the foreground");
         assert_eq!(initial.music_seconds, -0.25);
-        assert_eq!(initial.params.as_ref().unwrap().as_ref().unwrap()["music"].as_f64(), Some(-0.25));
+        assert_eq!(legacy_params(initial).unwrap().unwrap()["music"].as_f64(), Some(-0.25));
         // Foreground uses the music-position delta. Keep successive clock
         // inputs 100ms apart, as well as their wall-frame delta.
         gameplay::update(&mut state, 0.1, GameplayAudioSnapshot {
@@ -3539,8 +3543,8 @@ return Def.ActorFrame {
             state.song_lua.is_some(), state.gameplay.note_field_tap_callback.is_some());
         // Player.cpp updates its own actor children before judging. Custom
         // explosions in SongForeground update after that Player callback.
-        let observation = output.source_broadcasts.iter().find(|event| event.name == "EngineObserve")
-            .expect("foreground observer").params.as_ref().unwrap().as_ref().unwrap();
+        let observation = legacy_params(output.source_broadcasts.iter().find(|event| event.name == "EngineObserve")
+            .expect("foreground observer")).unwrap().unwrap();
         assert_eq!(observation["taps"], serde_json::json!(1), "callback precedes the foreground update");
         assert!((observation["left"].as_f64().unwrap() - 0.15).abs() < 1e-6,
             "new foreground tween consumes this frame's delta: observation={observation}, music_ns={}, tap={:?}",
@@ -4735,8 +4739,7 @@ fn broadcast_event(event: &deadsync_song_lua::SongLuaLiveBroadcast, simfile: &Pa
         }
     }
     let mut args = vec![json!(event.name)];
-    if let Ok(Some(params)) = &event.params {
-        let mut params = params.clone();
+    if let Ok(Some(mut params)) = legacy_params(event) {
         let song_dir = format!(
             "{}/",
             simfile

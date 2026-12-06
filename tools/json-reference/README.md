@@ -33,6 +33,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_outbound
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_machine
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lobby-outbound --test lobby_inbound
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features lua-broadcast --test lua_broadcast
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -203,6 +204,13 @@ envelope fields, key order and last-wins duplicates, shape/default/positional
 semantics, numeric conversion through the original stored number, generated
 float bits, malformed prefixes, byte mutations, and nesting limits. It
 shares the opt-in ordered reference feature with the outbound suite.
+
+The Lua broadcast suite compares the actual Lua native-stack JSON snapshot
+encoder with the preceding Serde tree conversion. It runs both encoders on
+the same Lua values and verifies exact bytes, array/object order, numeric
+ranges, path normalization, function metadata, string-key collision and
+unsupported-value diagnostics, depth and entry limits, and generated tables.
+The Lua VM is an optional dependency of this isolated reference workspace.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

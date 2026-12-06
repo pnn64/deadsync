@@ -160,6 +160,10 @@ name = "deadlib-collection"
 version = "0.1.0"
 
 [[package]]
+name = "deadlib-lua"
+version = "0.1.0"
+
+[[package]]
 name = "deadlib-os"
 version = "0.1.0"
 
@@ -536,6 +540,7 @@ dependencies = [
 name = "json-reference"
 version = "0.0.0"
 dependencies = [
+ "deadlib-lua",
  "deadlib-platform",
  "deadlib-serialize",
  "deadsync-version",

@@ -1,6 +1,10 @@
 //! Existing live microfixtures exercising the public Rust host facade.
 use deadsync_song_lua::{self as song, *};
 use std::{fs, path::Path, sync::Arc};
+#[path = "../../../tests/support/song_lua_broadcast_json.rs"]
+mod broadcast_json;
+use broadcast_json::params as legacy_params;
+
 type Compiled = CompiledSongLua<
     SongLuaOverlayActor<SongLuaOverlayKind<(), (), deadlib_present::actors::TextAttribute>>,
 >;
@@ -731,8 +735,7 @@ fn live_queued_broadcast_origin() {
         ["NestedSource"]
     );
     assert_eq!(
-        output.source_broadcasts[0]
-            .params
+        legacy_params(&output.source_broadcasts[0])
             .as_ref()
             .expect("empty listener table"),
         &Some(serde_json::json!([]))
@@ -792,7 +795,7 @@ return Def.ActorFrame {
     for (event, kind) in output.source_broadcasts.iter().zip(["wide", "tall"]) {
         assert_eq!(event.name, "CropAliasVerified");
         assert_eq!(
-            event.params.as_ref().unwrap(),
+            legacy_params(event).as_ref().unwrap(),
             &Some(serde_json::json!({"kind":kind,"width":100,"height":100}))
         );
     }
@@ -854,13 +857,13 @@ end }
             .collect::<Vec<_>>(),
         ["NoArgument", "ExplicitNil", "TableArgument"]
     );
-    assert_eq!(events[0].params.as_ref().unwrap(), &None);
+    assert_eq!(legacy_params(&events[0]).as_ref().unwrap(), &None);
     assert_eq!(
-        events[1].params.as_ref().unwrap(),
+        legacy_params(&events[1]).as_ref().unwrap(),
         &Some(serde_json::json!({"type":"nil"}))
     );
     assert_eq!(
-        events[2].params.as_ref().unwrap(),
+        legacy_params(&events[2]).as_ref().unwrap(),
         &Some(serde_json::json!({"value":7}))
     );
 }
@@ -1973,8 +1976,7 @@ fn live_end_output() {
     assert_eq!(output.source_broadcasts[1].music_seconds, 2.0);
     assert_eq!(output.source_broadcasts[2].music_seconds, 0.0);
     assert_eq!(
-        output.source_broadcasts[0]
-            .params
+        legacy_params(&output.source_broadcasts[0])
             .as_ref()
             .expect("plain end params"),
         &Some(serde_json::json!({"count":1,"top":false}))
@@ -3066,11 +3068,8 @@ return Def.ActorFrame {
             .expect("listener result"),
         18
     );
-    let params = output.source_broadcasts[0]
-        .params
-        .as_ref()
+    let params = legacy_params(&output.source_broadcasts[0])
         .expect("function metadata must preserve callable broadcast parameters")
-        .as_ref()
         .expect("params");
     let function = &params["1"];
     assert_eq!(function["type"], "function");
@@ -3128,30 +3127,26 @@ fn live_source_params() {
         0
     );
     assert_eq!(
-        output.source_broadcasts[0]
-            .params
+        legacy_params(&output.source_broadcasts[0])
             .as_ref()
             .expect("plain values"),
         &Some(serde_json::json!({"count":2,"nested":[true,"original"],"3":"mixed"}))
     );
     assert!(
-        output.source_broadcasts[1]
-            .params
+        legacy_params(&output.source_broadcasts[1])
             .as_ref()
             .expect_err("cycle stays pending")
             .contains("cycle")
     );
     assert!(scene_global_bool(&scene, "DELIVERED").expect("listener ran"));
     assert_eq!(
-        output.source_broadcasts[2]
-            .params
+        legacy_params(&output.source_broadcasts[2])
             .as_ref()
             .expect("empty table"),
         &Some(serde_json::json!([]))
     );
     assert_eq!(
-        output.source_broadcasts[3]
-            .params
+        legacy_params(&output.source_broadcasts[3])
             .as_ref()
             .expect("no params"),
         &None
@@ -5216,7 +5211,7 @@ return Def.Actor {
     for (index, (event, expected)) in output.source_broadcasts.iter().zip(expected).enumerate() {
         assert_eq!(event.name, "SystemMessage");
         assert_eq!(
-            event.params.as_ref().expect("trace params"),
+            legacy_params(event).as_ref().expect("trace params"),
             &Some(expected.clone())
         );
         assert_eq!(
