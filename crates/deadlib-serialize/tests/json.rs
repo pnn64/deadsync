@@ -272,3 +272,64 @@ fn strict_mixed_struct_and_owned_map_keys() {
         0
     );
 }
+
+#[test]
+fn custom_field_decoder_applies_only_to_present_values() {
+    use json::{DecodeResult, Reader};
+    #[derive(Debug, PartialEq, Eq)]
+    struct Custom {
+        value: u32,
+    }
+    fn scale<'a, const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<u32> {
+        Ok(reader
+            .read::<Option<u16>>()?
+            .map_or(1, |n| u32::from(n) * 2))
+    }
+    deadlib_serialize::json_decode_struct!(impl<'a> Custom, "Custom", {
+        value: default => "value" with scale,
+    });
+    assert_eq!(json::decode_str::<Custom>("{}").unwrap().value, 0);
+    assert_eq!(json::decode_str::<Custom>("[]").unwrap().value, 0);
+    assert_eq!(json::decode_str::<Custom>("[21]").unwrap().value, 42);
+    assert_eq!(
+        json::decode_str::<Custom>(r#"{"value":null}"#)
+            .unwrap()
+            .value,
+        1
+    );
+    assert!(json::decode_str::<Custom>(r#"{"value":"21"}"#).is_err());
+}
+
+#[test]
+fn dense_float_array_preserves_json_spelling() {
+    let values = [
+        0.0,
+        -0.0,
+        0.5,
+        -0.5,
+        42.0,
+        123456.5,
+        f64::NAN,
+        1.25,
+        f64::INFINITY,
+    ];
+    assert_eq!(
+        json::to_string(&values),
+        "[0.0,-0.0,0.5,-0.5,42.0,123456.5,null,1.25,null]"
+    );
+    let half = [
+        0.0,
+        -0.0,
+        1.5,
+        10.0,
+        100.0,
+        1000.5,
+        65_536.0,
+        1_000_000_000.0,
+        f64::NAN,
+    ];
+    assert_eq!(
+        json::to_string(&half),
+        "[0.0,-0.0,1.5,10.0,100.0,1000.5,65536.0,1000000000.0,null]"
+    );
+}

@@ -1416,9 +1416,17 @@ pub fn fetch_user(api_key: &str) -> Result<Option<ArrowCloudUserApiResponse>, On
 #[serde(rename_all = "camelCase")]
 pub struct ArrowCloudRetrieveScoresRequest<'a> {
     pub chart_hashes: &'a [String],
+    #[serde(serialize_with = "serialize_leaderboard_ids")]
     pub leaderboard_ids: &'a [ArrowCloudLeaderboard],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<&'a str>,
+}
+
+fn serialize_leaderboard_ids<S: serde::Serializer>(
+    ids: &&[ArrowCloudLeaderboard],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(ids.iter().map(|id| id.id()))
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -3297,9 +3305,18 @@ mod tests {
             user_id: Some("user-1"),
         };
         let raw = serde_json::to_string(&body).expect("serialize");
-        assert!(raw.contains("\"chartHashes\":[\"006fb5c4890e98a2\"]"));
-        assert!(raw.contains("\"leaderboardIds\":[4,2,3]"));
-        assert!(raw.contains("\"userId\":\"user-1\""));
+        assert_eq!(
+            raw,
+            r#"{"chartHashes":["006fb5c4890e98a2"],"leaderboardIds":[4,2,3],"userId":"user-1"}"#
+        );
+        let body = ArrowCloudRetrieveScoresRequest {
+            user_id: None,
+            ..body
+        };
+        assert_eq!(
+            serde_json::to_string(&body).unwrap(),
+            r#"{"chartHashes":["006fb5c4890e98a2"],"leaderboardIds":[4,2,3]}"#
+        );
     }
 
     #[test]

@@ -441,10 +441,20 @@ impl<'a, const UTF8: bool> ObjectReader<'_, 'a, UTF8> {
 
     #[inline]
     pub fn value<T: Decode<'a>>(&mut self) -> DecodeResult<T> {
+        self.value_with(T::decode::<UTF8>)
+    }
+
+    /// Read a field using a schema-specific decoder, including types
+    /// owned by a library that cannot implement the native Decode trait.
+    #[inline]
+    pub fn value_with<T>(
+        &mut self,
+        read: impl FnOnce(&mut Reader<'a, UTF8>) -> DecodeResult<T>,
+    ) -> DecodeResult<T> {
         assert!(self.pending, "read a field key before its value");
         self.pending = false;
         self.reader.colon()?;
-        self.reader.read()
+        read(self.reader)
     }
 
     /// Consume an unknown field and its colon without allocating a value tree.
@@ -483,6 +493,15 @@ pub struct ArrayReader<'r, 'a, const UTF8: bool> {
 impl<'a, const UTF8: bool> ArrayReader<'_, 'a, UTF8> {
     #[inline]
     pub fn next_element<T: Decode<'a>>(&mut self) -> DecodeResult<Option<T>> {
+        self.next_element_with(T::decode::<UTF8>)
+    }
+
+    /// Read an element using a schema-specific decoder.
+    #[inline]
+    pub fn next_element_with<T>(
+        &mut self,
+        read: impl FnOnce(&mut Reader<'a, UTF8>) -> DecodeResult<T>,
+    ) -> DecodeResult<Option<T>> {
         let p = &mut self.reader.parser;
         p.skip_ws();
         match p.peek() {
@@ -503,7 +522,7 @@ impl<'a, const UTF8: bool> ArrayReader<'_, 'a, UTF8> {
             }
         }
         self.first = false;
-        self.reader.read::<T>().map(Some)
+        read(self.reader).map(Some)
     }
 
     #[cold]
@@ -617,7 +636,12 @@ integer_decode!(as_i64; i8,i16,i32,i64,isize);
 impl<'a> Decode<'a> for f64 {
     #[inline]
     fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
-        Ok(reader.number("f64")?.as_f64().unwrap())
+        reader.parser.skip_ws();
+        if matches!(reader.parser.peek(), Some(b'0'..=b'9' | b'-')) {
+            Ok(reader.parser.float_number()?.as_f64().unwrap())
+        } else {
+            Err(reader.invalid_type("f64"))
+        }
     }
 }
 
@@ -803,24 +827,26 @@ macro_rules! json_decode_default {
 /// - `default`: omitted object fields and positional elements use `Default`.
 ///
 /// The explicit lifetime allows the resulting type to borrow input strings.
+/// Append `with decoder_function` to a field to use a custom decoder instead
+/// of its type's `Decode` implementation; missing-field defaults still apply.
 #[macro_export]
 macro_rules! json_decode_struct {
     (impl<$input:lifetime> $ty:ty, $name:literal, {
-        $($field:ident : $mode:ident => $wire:literal),+ $(,)?
+        $($field:ident : $mode:ident => $wire:literal $(with $decoder:path)?),+ $(,)?
     }) => {
         $crate::json_decode_struct!(@schema ignore, impl<$input> $ty, $name, {
-            $($field : $mode => $wire),+
+            $($field : $mode => $wire $(with $decoder)?),+
         });
     };
     (deny_unknown impl<$input:lifetime> $ty:ty, $name:literal, {
-        $($field:ident : $mode:ident => $wire:literal),+ $(,)?
+        $($field:ident : $mode:ident => $wire:literal $(with $decoder:path)?),+ $(,)?
     }) => {
         $crate::json_decode_struct!(@schema reject, impl<$input> $ty, $name, {
-            $($field : $mode => $wire),+
+            $($field : $mode => $wire $(with $decoder)?),+
         });
     };
     (@schema $policy:ident, impl<$input:lifetime> $ty:ty, $name:literal, {
-        $($field:ident : $mode:ident => $wire:literal),+
+        $($field:ident : $mode:ident => $wire:literal $(with $decoder:path)?),+
     }) => {
         impl<$input> $crate::json::Decode<$input> for $ty {
             fn decode<const UTF8: bool>(reader: &mut $crate::json::Reader<$input, UTF8>) -> $crate::json::DecodeResult<Self> {
@@ -830,7 +856,7 @@ macro_rules! json_decode_struct {
                         let mut index = 0;
                         let result = Self {
                             $($field: {
-                                let value = sequence.next_element()?;
+                                let value = $crate::json_decode_struct!(@read_element sequence $(, $decoder)?)?;
                                 let field = $crate::json_decode_struct!(@element $mode, value, sequence, index, $name, COUNT);
                                 index += 1;
                                 field
@@ -848,7 +874,7 @@ macro_rules! json_decode_struct {
                                     if $field.is_some() {
                                         return Err(object.duplicate_field($wire));
                                     }
-                                    $field = Some(object.value()?);
+                                    $field = Some($crate::json_decode_struct!(@read_field object $(, $decoder)?)?);
                                 })+
                                 _ => $crate::json_decode_struct!(@unknown $policy, object, key, [$($wire),+]),
                             }
@@ -861,6 +887,10 @@ macro_rules! json_decode_struct {
             }
         }
     };
+    (@read_element $array:ident) => { $array.next_element() };
+    (@read_element $array:ident, $decoder:path) => { $array.next_element_with(|reader| $decoder(reader)) };
+    (@read_field $object:ident) => { $object.value() };
+    (@read_field $object:ident, $decoder:path) => { $object.value_with(|reader| $decoder(reader)) };
     (@unknown ignore, $object:ident, $key:ident, [$($wire:literal),+]) => {
         $object.skip_value()?
     };

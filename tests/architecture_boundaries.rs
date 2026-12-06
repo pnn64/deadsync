@@ -5204,6 +5204,22 @@ fn noteskin_runtime_uses_native_json_and_reference_only_dev_dependencies() {
 }
 
 #[test]
+fn local_score_persistence_uses_native_serialization() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let owner = root.join("crates/deadsync-score");
+    let manifest = read_source(owner.join("Cargo.toml")).unwrap();
+    assert!(manifest.contains("deadlib-serialize"));
+    assert!(!manifest.contains("serde"));
+    for file in rust_files(&owner.join("src")) {
+        let source = read_source(file).unwrap();
+        assert!(!source.contains("serde::") && !source.contains("serde_json::"));
+    }
+    assert!(read_source(owner.join("src/itl/wire.rs")).unwrap().contains("with decode_itl_ex"));
+    assert!(read_source(owner.join("src/ghost.rs")).unwrap().contains("json::decode_slice"));
+    assert!(root.join("tools/json-reference/tests/score_persistence.rs").is_file());
+}
+
+#[test]
 fn internal_inline_collections_are_owned_by_deadlib_collection() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");

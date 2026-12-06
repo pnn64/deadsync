@@ -1,19 +1,37 @@
 //! Arrow Cloud compatible, per-chart score histories stored with a local profile.
-use serde::{Deserialize, Serialize};
+use deadlib_serialize::{
+    json::{self, Encode, Writer},
+    json_decode_struct, json_field,
+};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GhostData {
-    #[serde(default)]
     pub itg: Vec<f64>,
-    #[serde(default)]
     pub ex: Vec<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hard_ex: Vec<f64>,
+}
+
+json_decode_struct!(impl<'a> GhostData, "GhostData", {
+    itg: default => "itg",
+    ex: default => "ex",
+    hard_ex: default => "hard_ex",
+});
+
+impl Encode for GhostData {
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        writer.object(|object| {
+            object.field_name(json_field!("itg"), &self.itg);
+            object.field_name(json_field!("ex"), &self.ex);
+            if !self.hard_ex.is_empty() {
+                object.field_name(json_field!("hard_ex"), &self.hard_ex);
+            }
+        });
+    }
 }
 
 impl GhostData {
@@ -87,7 +105,7 @@ fn load_file(file: fs::File) -> io::Result<GhostData> {
             "ghost file too large",
         ));
     }
-    let data: GhostData = serde_json::from_slice(&bytes)
+    let data: GhostData = json::decode_slice(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if [&data.itg, &data.ex, &data.hard_ex]
         .into_iter()
@@ -125,7 +143,7 @@ pub fn save_best(
     }
     fs::create_dir_all(path.parent().unwrap())?;
     let temp = path.with_extension("json.tmp");
-    fs::write(&temp, serde_json::to_vec(&data)?)?;
+    fs::write(&temp, json::to_vec(&data))?;
     if let Err(error) = fs::rename(&temp, &path) {
         let _ = fs::remove_file(&temp);
         return Err(error);

@@ -8,7 +8,6 @@ use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::{judgment, timing};
 use log::{debug, warn};
 use rustc_hash::FxBuildHasher;
-use serde::Serialize;
 use deadlib_collection::{SmallVec, smallvec};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -3326,9 +3325,9 @@ impl ArrowCloudLeaderboard {
     }
 }
 
-impl Serialize for ArrowCloudLeaderboard {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u32(self.id())
+impl deadlib_serialize::json::Encode for ArrowCloudLeaderboard {
+    fn encode<const PRETTY: bool>(&self, writer: &mut deadlib_serialize::json::Writer<'_, PRETTY>) {
+        deadlib_serialize::json::Encode::encode(&self.id(), writer);
     }
 }
 
@@ -10037,9 +10036,9 @@ mod tests {
 
     #[test]
     fn arrowcloud_leaderboard_serializes_as_integer() {
-        let json = serde_json::to_string(&ArrowCloudLeaderboard::Itg).unwrap();
+        let json = deadlib_serialize::json::to_string(&ArrowCloudLeaderboard::Itg);
         assert_eq!(json, "3");
-        let json = serde_json::to_string(&ArrowCloudLeaderboard::ALL_GLOBAL).unwrap();
+        let json = deadlib_serialize::json::to_string(&ArrowCloudLeaderboard::ALL_GLOBAL);
         assert_eq!(json, "[4,2,3]");
     }
 

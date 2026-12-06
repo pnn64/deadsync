@@ -156,6 +156,101 @@ pub(super) fn compact_bool_array(out: &mut String, values: &[bool]) {
     });
 }
 
+// Score histories contain dense integer/half-point f64 values. The bounded
+// fast path is exactly the reference's fixed-point spelling, including
+// negative zero and the required decimal suffix. Other finite values use
+// the general shortest-roundtrip formatter.
+#[inline]
+fn half_point(value: f64) -> Option<u32> {
+    let scaled = value.abs() * 2.0;
+    if scaled <= 2_000_000_000.0 {
+        let n = scaled as u32;
+        if f64::from(n) == scaled {
+            return Some(n);
+        }
+    }
+    None
+}
+
+pub(super) fn compact_f64_array(out: &mut String, values: &[f64]) {
+    if values
+        .iter()
+        .take(8)
+        .all(|&value| half_point(value).is_some())
+    {
+        compact_f64_array_impl::<true>(out, values);
+    } else {
+        compact_f64_array_impl::<false>(out, values);
+    }
+}
+
+#[inline]
+fn compact_f64_array_impl<const HALF: bool>(out: &mut String, values: &[f64]) {
+    if values.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push('[');
+    let mut first = true;
+    for chunk in values.chunks(32) {
+        // Reserve one batch at the formatter's maximum token length. Write
+        // directly into the spare capacity instead of copying every formatted
+        // value through another temporary buffer.
+        // SAFETY: all tokens are ASCII and the length is extended only after
+        // the entire initialized batch has been written.
+        let bytes = unsafe { out.as_mut_vec() };
+        bytes.reserve(chunk.len() * (float::BUFFER_SIZE + 1));
+        let start = bytes.len();
+        // SAFETY: reserve guarantees enough space for all tokens and commas.
+        // The pointer remains valid because no operation below reallocates.
+        let output = unsafe { bytes.as_mut_ptr().add(start) };
+        let mut offset = 0;
+        for &value in chunk {
+            if !first {
+                // SAFETY: offset is within the reserved batch.
+                unsafe { output.add(offset).write(b',') };
+                offset += 1;
+            }
+            first = false;
+            if HALF && let Some(n) = half_point(value) {
+                if value.is_sign_negative() {
+                    // SAFETY: a half-point token fits in BUFFER_SIZE.
+                    unsafe { output.add(offset).write(b'-') };
+                    offset += 1;
+                }
+                let mut digits = [0; 20];
+                let text = magnitude(&mut digits, u64::from(n >> 1)).as_bytes();
+                // SAFETY: the digit source is separate storage and the
+                // bounded half-point spelling fits in the token capacity.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(text.as_ptr(), output.add(offset), text.len());
+                }
+                offset += text.len();
+                // SAFETY: two suffix bytes are included in the token bound.
+                unsafe {
+                    output.add(offset).write(b'.');
+                    output.add(offset + 1).write(b'0' + ((n & 1) as u8) * 5);
+                }
+                offset += 2;
+                continue;
+            }
+            if value.is_finite() {
+                // SAFETY: finite value and at least BUFFER_SIZE spare bytes
+                // remain for this token, even on the last batch element.
+                offset += unsafe { float::write_f64(value, output.add(offset)) };
+            } else {
+                // SAFETY: the four-byte null token fits in the reservation.
+                unsafe { std::ptr::copy_nonoverlapping(b"null".as_ptr(), output.add(offset), 4) };
+                offset += 4;
+            }
+        }
+        // SAFETY: exactly offset bytes of valid ASCII JSON were initialized.
+        // Extending the String with them preserves its UTF-8 invariant.
+        unsafe { bytes.set_len(start + offset) };
+    }
+    out.push(']');
+}
+
 #[inline]
 fn compact_small_array<T: Copy>(
     out: &mut String,
