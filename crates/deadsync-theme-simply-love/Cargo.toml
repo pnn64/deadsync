@@ -50,6 +50,7 @@ deadlib-collection = { path = "../deadlib-collection" }
 
 [dev-dependencies]
 deadlib-image-io = { path = "../deadlib-image-io" }
+deadlib-serialize = { path = "../deadlib-serialize" }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 askama = "0.16.1"
 deadlib-render-core = { path = "../deadlib-render-core", features = ["test-util"] }

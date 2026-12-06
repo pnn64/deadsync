@@ -16539,11 +16539,11 @@ mod tests {
             (99.99, [0, 1, 0, 0, 0], [1, 2, 3, 4].as_slice()),
             (100.0, [1, 0, 0, 0, 0], [0, 1, 2, 3, 4].as_slice()),
         ] {
-            let imported = serde_json::from_value(serde_json::json!({
+            let wire = serde_json::json!({
                 "3": {"score": "100.00", "grade": "Quad"},
                 "2": {"score": ex_percent}
-            }))
-            .unwrap();
+            }).to_string();
+            let imported = deadlib_serialize::json::decode_str(&wire).unwrap();
             let score = scores_from_retrieve_entry_map(&imported)
                 .to_cached_itg_score()
                 .unwrap();

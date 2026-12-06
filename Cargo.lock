@@ -1880,7 +1880,6 @@ dependencies = [
  "memchr",
  "rssp",
  "rustc-hash 2.1.3",
- "serde",
  "strsim",
  "unicode-normalization",
 ]
@@ -1991,6 +1990,7 @@ dependencies = [
  "deadlib-present",
  "deadlib-render",
  "deadlib-render-core",
+ "deadlib-serialize",
  "deadlib-window",
  "deadsync-assets",
  "deadsync-chart",

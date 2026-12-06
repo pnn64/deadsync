@@ -19,6 +19,9 @@ use std::{
 mod broadcast_json;
 use broadcast_json::params as legacy_params;
 
+#[path = "../support/native_json_reference.rs"]
+mod native_json_reference;
+
 #[path = "interactive.rs"]
 mod interactive;
 
@@ -167,7 +170,7 @@ fn record_call_event(event: Value) {
 }
 
 fn record_native_call_event(event: deadlib_serialize::json::OrderedValue<'static>) {
-    record_event_with(|| crate::native_json_reference::reference_json(event));
+    record_event_with(|| native_json_reference::reference_json(event));
 }
 
 fn start_call_log(limit: usize) -> Result<(), String> {
