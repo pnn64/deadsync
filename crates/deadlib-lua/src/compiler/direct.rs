@@ -2,8 +2,10 @@
 use super::*;
 use crate::lexer::{DirectScanner, DirectToken};
 
+mod effects;
 mod scalar;
 mod tables;
+pub(crate) use effects::ScalarEnvironment;
 
 const MAX_DEPTH: u8 = 48;
 const MAX_LOCAL_NAMES: usize = 8;
@@ -57,7 +59,7 @@ pub(crate) fn compile_direct(
     name: ChunkName<'_>,
     spare: &mut Spare,
 ) -> Result<Option<Program>, Error> {
-    match compile_direct_mode::<false>(source, name, spare, false, 0)? {
+    match compile_direct_mode::<false, false>(source, name, spare, false, 0, None)? {
         Some(DirectOutput::Program(program)) => Ok(Some(program)),
         None => Ok(None),
         Some(DirectOutput::Scalar(_)) => unreachable!("published direct chunk"),
@@ -73,12 +75,29 @@ pub(crate) fn evaluate_direct_scalar(
     builtin_assert: bool,
     register_room: usize,
 ) -> Result<Option<DirectOutput>, Error> {
-    compile_direct_mode::<true>(
+    compile_direct_mode::<true, false>(
         source,
         ChunkName::Bytes(source),
         spare,
         builtin_assert,
         register_room,
+        None,
+    )
+}
+
+pub(crate) fn evaluate_direct_effects(
+    source: &[u8],
+    spare: &mut Spare,
+    env: &mut dyn ScalarEnvironment,
+    room: usize,
+) -> Result<Option<DirectOutput>, Error> {
+    compile_direct_mode::<true, true>(
+        source,
+        ChunkName::Bytes(source),
+        spare,
+        false,
+        room,
+        Some(env),
     )
 }
 
@@ -87,13 +106,19 @@ pub(crate) enum DirectOutput {
     Scalar(Option<crate::Value>),
 }
 
-fn compile_direct_mode<const EVALUATE: bool>(
+fn compile_direct_mode<const EVALUATE: bool, const EFFECTS: bool>(
     source: &[u8],
     name: ChunkName<'_>,
     spare: &mut Spare,
     builtin_assert: bool,
     register_room: usize,
+    effects: Option<&mut dyn ScalarEnvironment>,
 ) -> Result<Option<DirectOutput>, Error> {
+    let effect_locale = if EFFECTS {
+        Some(crate::locale::revision())
+    } else {
+        None
+    };
     if source.len() > u32::MAX as usize {
         return Ok(None);
     }
@@ -194,22 +219,41 @@ fn compile_direct_mode<const EVALUATE: bool>(
         needs_table: small_table,
         global_names: [ShortGlobal::default(); 8],
     };
-    let emitted = match parser.emit_root(large_numeric_table) {
+    let mut emitted = match parser.emit_root(large_numeric_table) {
         Ok(()) => true,
         Err(DirectError::Memory) => return Err(Error::memory()),
         Err(DirectError::Fallback) => false,
     };
-    if EVALUATE
-        && emitted
-        && short_arithmetic
-        && let Some(value) =
+    let executed = if EVALUATE && emitted {
+        if EFFECTS {
+            let value = effects::evaluate(
+                &parser.compiler.function,
+                effects.expect("transaction environment"),
+                register_room,
+            );
+            if effect_locale == Some(crate::locale::revision()) {
+                value
+            } else {
+                emitted = false;
+                None
+            }
+        } else if short_arithmetic {
             scalar::evaluate(&parser.compiler.function, builtin_assert, register_room)
-    {
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(value) = executed {
         let mut compiler = parser.compiler;
         compiler.function.reset();
         spare.functions.try_push(compiler.function)?;
         spare.names = compiler.names;
         return Ok(Some(DirectOutput::Scalar(value)));
+    }
+    if EFFECTS && effect_locale != Some(crate::locale::revision()) {
+        emitted = false;
     }
     let entry = if emitted {
         match parser.publish(&mut spare.code, large_numeric_table) {

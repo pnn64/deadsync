@@ -11,6 +11,132 @@ pub(super) enum SourceLoad {
     Collect,
 }
 
+#[derive(Clone, Copy)]
+struct EffectEntry {
+    index: u32,
+    key: Option<StringId>,
+    initial: Value,
+    hint: Option<u32>,
+}
+#[derive(Clone, Copy)]
+struct EffectWrite {
+    key: StringId,
+    hint: u32,
+    value: Value,
+}
+struct EffectGlobals<'a> {
+    table: &'a Table,
+    strings: &'a Strings,
+    functions: &'a Arena<Closure>,
+    programs: &'a Arena<LoadedProgram>,
+    entries: [Option<EffectEntry>; 16],
+    writes: [Option<EffectWrite>; 32],
+    count: usize,
+}
+impl EffectGlobals<'_> {
+    fn resolve(&mut self, index: u32, name: &[u8]) -> EffectEntry {
+        let at = index as usize % self.entries.len();
+        if let Some(entry) = self.entries[at]
+            && entry.index == index
+        {
+            return entry;
+        }
+        let key = self.strings.find(name);
+        let initial = if let Some(key) = key {
+            self.writes[..self.count]
+                .iter()
+                .rev()
+                .flatten()
+                .find(|w| w.key == key)
+                .map_or_else(|| self.table.get_string(key), |w| w.value)
+        } else {
+            Value::Nil
+        };
+        let hint = key.and_then(|key| self.table.existing_scalar_global_slot(key));
+        let entry = EffectEntry {
+            index,
+            key,
+            initial,
+            hint,
+        };
+        self.entries[at] = Some(entry);
+        entry
+    }
+}
+impl crate::compiler::ScalarEnvironment for EffectGlobals<'_> {
+    fn read(&mut self, index: u32, name: &[u8]) -> Option<Value> {
+        let entry = self.resolve(index, name);
+        let value = entry.initial;
+        matches!(
+            value,
+            Value::Nil
+                | Value::Boolean(_)
+                | Value::Number(_)
+                | Value::Function(_)
+                | Value::Native(0)
+        )
+        .then_some(value)
+    }
+    fn stage(&mut self, index: u32, name: &[u8], value: Value) -> Option<()> {
+        if !matches!(value, Value::Nil | Value::Boolean(_) | Value::Number(_)) {
+            return None;
+        }
+        let entry = self.resolve(index, name);
+        let key = entry.key?;
+        let hint = entry.hint?;
+        *self.writes.get_mut(self.count)? = Some(EffectWrite { key, hint, value });
+        self.count += 1;
+        // A string may have multiple constant indices; update every cached
+        // occurrence by exact generation-checked key identity.
+        for cached in self.entries.iter_mut().flatten() {
+            if cached.key == Some(key) {
+                cached.initial = value;
+            }
+        }
+        Some(())
+    }
+    fn call(&mut self, function: Value, args: &[Value], room: usize) -> Option<Value> {
+        if function == Value::Native(0) {
+            let [value] = args else {
+                return None;
+            };
+            return value.is_truthy().then_some(*value);
+        }
+        let Value::Function(id) = function else {
+            return None;
+        };
+        let closure = self.functions.get(id.0)?;
+        let proto = &self.programs[closure.program].data.prototypes[closure.prototype];
+        if proto.vararg
+            || proto.compat_arg
+            || !proto.upvalues.is_empty()
+            || usize::from(proto.registers) > room
+        {
+            return None;
+        }
+        let first = proto.code().first()?;
+        let argument = match first.op {
+            Op::Return if first.c == 1 => first.a,
+            Op::Move if first.c == 0 => {
+                let result = proto.code().get(1)?;
+                if result.op != Op::Return || result.c != 1 || result.a != first.a {
+                    return None;
+                }
+                u8::try_from(first.b).ok()?
+            }
+            _ => return None,
+        };
+        if u16::from(argument) >= proto.params {
+            return None;
+        }
+        Some(
+            args.get(usize::from(argument))
+                .copied()
+                .unwrap_or(Value::Nil),
+        )
+    }
+}
+
 enum ScalarSource {
     Executed,
     Untried,
@@ -157,8 +283,22 @@ impl Vm {
         depth: usize,
     ) -> ScalarSource {
         let bytes = &self.strings.bytes[slot_index(source.0)];
-        if bytes.len() >= 256
-            || !bytes.trim_ascii_start().starts_with(b"local")
+        if bytes.len() >= 256 {
+            return if bytes.len() <= 2048 && bytes.trim_ascii_start().starts_with(b"local") {
+                self.try_inline_effect_source(
+                    call,
+                    instruction,
+                    prototype,
+                    pc,
+                    error_line,
+                    source,
+                    depth,
+                )
+            } else {
+                ScalarSource::Untried
+            };
+        }
+        if !bytes.trim_ascii_start().starts_with(b"local")
             || depth > 96
             || prototype.debug.native.is_some()
             || self.frames.capacity() - self.frames.len() < 2
@@ -238,6 +378,138 @@ impl Vm {
         self.frames.last_mut().expect("Lua caller").pc = *pc as u32;
         self.gc.pending = false;
         ScalarSource::Executed
+    }
+
+    #[inline(never)]
+    fn try_inline_effect_source(
+        &mut self,
+        call: usize,
+        instruction: Instruction,
+        prototype: &Prototype,
+        pc: &mut usize,
+        error_line: &mut u32,
+        source: StringId,
+        depth: usize,
+    ) -> ScalarSource {
+        // The caller established the complete source bound and prefix.
+        if depth > 96
+            || prototype.debug.native.is_some()
+            || self.frames.capacity() - self.frames.len() < 3
+            || self.frames.len() + 3 >= usize::from(self.call_slots)
+            || self.open_upvalue_limit > call.saturating_sub(1)
+            || !self.can_skip_gc_checkpoint()
+            || self.tables[slot_index(self.globals.0)]
+                .metatable()
+                .is_some()
+        {
+            return ScalarSource::Untried;
+        }
+        let Some(next) = prototype.code().get(*pc) else {
+            return ScalarSource::Untried;
+        };
+        let (target, final_pc, result) =
+            if next.op == Op::Call && next.a == instruction.a && next.b == 0 {
+                (call, *pc, next.c)
+            } else if instruction.c == OPEN
+                && instruction.a != 0
+                && next.op == Op::Call
+                && next.a == instruction.a - 1
+                && next.b == OPEN_ARGS
+                && next.c == 1
+                && self.registers[call - 1] == Value::Native(0)
+                && let Some(last) = prototype.code().get(*pc + 1)
+                && last.op == Op::Call
+                && last.a == next.a
+                && last.b == 0
+            {
+                (call - 1, *pc + 1, last.c)
+            } else {
+                return ScalarSource::Untried;
+            };
+        if !matches!(result, 0 | 1 | OPEN) {
+            return ScalarSource::Untried;
+        }
+        // The generated closure cannot escape through a live caller slot.
+        let register = usize::from(instruction.a);
+        let live = prototype
+            .gc_maps
+            .mask((prototype.instructions.live_at(final_pc) >> 16) as usize);
+        let is_live = |reg: usize| live[reg / 64] & (1u64 << (reg % 64)) != 0;
+        if (target != call && is_live(register))
+            || (result == 0 && is_live(register - usize::from(target != call)))
+            || self.gc_may_call_out()
+            || self
+                .compile_spare
+                .has_recent_source(source, depth, &self.programs)
+        {
+            return ScalarSource::Untried;
+        }
+        let room = self.registers.capacity() - self.registers.len();
+        let compiled = self.evaluate_effect_source(source, room);
+        let value = match compiled {
+            Ok(Some(DirectOutput::Scalar(value))) => value,
+            Ok(Some(DirectOutput::Program(program))) => {
+                return ScalarSource::Prepared(Ok(Some(program)));
+            }
+            Ok(None) => return ScalarSource::Prepared(Ok(None)),
+            Err(error) => return ScalarSource::Prepared(Err(error)),
+        };
+        if target != call {
+            self.registers[call] = Value::Nil;
+        }
+        self.registers[target] = value.unwrap_or(Value::Nil);
+        self.top = target
+            + match result {
+                OPEN => usize::from(value.is_some()),
+                1 => 1,
+                _ => 0,
+            };
+        *error_line = prototype.instruction_line(final_pc);
+        *pc = final_pc + 1;
+        self.frames.last_mut().expect("Lua caller").pc = *pc as u32;
+        self.gc.pending = false;
+        ScalarSource::Executed
+    }
+
+    /// The unpublished chunk can stage writes but must not expose any
+    /// mutation unless its entire execution succeeds. Keep the transaction
+    /// storage off the original short scalar path's stack.
+    #[inline(never)]
+    fn evaluate_effect_source(
+        &mut self,
+        source: StringId,
+        room: usize,
+    ) -> Result<Option<DirectOutput>, Error> {
+        let bytes = &self.strings.bytes[slot_index(source.0)];
+        let mut environment = EffectGlobals {
+            table: &self.tables[slot_index(self.globals.0)],
+            strings: &self.strings,
+            functions: &self.functions,
+            programs: &self.programs,
+            entries: [None; 16],
+            writes: [None; 32],
+            count: 0,
+        };
+        let compiled = self
+            .compile_spare
+            .evaluate_direct_effects(bytes, &mut environment, room);
+        if matches!(&compiled, Ok(Some(DirectOutput::Scalar(_)))) {
+            // Every slot and value was checked while staging; nothing can
+            // change the table or collector between staging and commit.
+            let count = environment.count;
+            let writes = environment.writes;
+            let table = &mut self.tables[slot_index(self.globals.0)];
+            for &write in &writes[..count] {
+                let mut write = write.expect("staged global write");
+                assert!(table.set_cached_global_scalar(
+                    write.key,
+                    write.value,
+                    &mut write.hint,
+                    true
+                ));
+            }
+        }
+        compiled
     }
 
     /// Fuse an allocation-free literal load when the source is a short string

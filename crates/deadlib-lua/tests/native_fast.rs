@@ -498,3 +498,99 @@ return 42
 "#,
     );
 }
+
+#[test]
+fn immediate_medium_scalar_source_transactions_preserve_globals_and_observers() {
+    check_both(br#"
+collectgarbage('collect')
+collectgarbage('stop')
+local function pad(text) return 'local x=1; '..string.rep(' ',300)..text end
+EFFECT_X, EFFECT_Y, EFFECT_Z = 4, true, 1
+EFFECT_Z = nil
+function EFFECT_ID(a,b) return b end
+local local_capture=19
+local function read_capture() return local_capture end
+-- Direct grammar supports comparisons, branches, fixed globals and calls.
+-- This path has no table, arithmetic expression or explicit return.
+local s=pad('EFFECT_X=41; EFFECT_X=EFFECT_ID(99,42); EFFECT_Y=false; EFFECT_Z=nil; EFFECT_Z=not EFFECT_Y; assert(EFFECT_X==42)')
+assert(loadstring(s))()
+assert(EFFECT_X==42 and EFFECT_Y==false and EFFECT_Z==true and read_capture()==19)
+-- More constant indices than the bounded direct-mapped environment cache:
+-- a staged write must still be read after its entry is evicted.
+local cache_body={'EFFECT_X=41'}
+for i=1,20 do
+  local name='EFFECT_CACHE_'..i
+  _G[name]=i
+  cache_body[#cache_body+1]='x='..name
+end
+cache_body[#cache_body+1]='assert(EFFECT_X==41); EFFECT_X=42'
+s=pad(table.concat(cache_body,'; '))
+assert(loadstring(s))()
+assert(EFFECT_X==42)
+-- Overflow the ordered write log. The prepared ordinary program must run
+-- from its first instruction with the externally visible state untouched.
+local write_body={}
+for i=1,36 do write_body[i]='EFFECT_X='..i end
+s=pad(table.concat(write_body,'; ')..'; EFFECT_X=42')
+assert(loadstring(s))()
+assert(EFFECT_X==42)
+s=pad('EFFECT_X=43; EFFECT_Y=false; assert(EFFECT_Y); EFFECT_X=1')
+local ok,err=pcall(function() assert(loadstring(s))() end)
+assert(not ok and string.find(err,'assertion failed',1,true) and EFFECT_X==43)
+EFFECT_X,EFFECT_Y,EFFECT_Z=4,true,nil
+s = pad('EFFECT_X=EFFECT_X+2; EFFECT_Y=false; EFFECT_X=EFFECT_X*7; EFFECT_Z=EFFECT_ID(99,EFFECT_X); return EFFECT_Z')
+assert(assert(loadstring(s))()==42 and EFFECT_X==42 and EFFECT_Y==false and EFFECT_Z==42)
+assert(read_capture()==19)
+s=pad('if EFFECT_Y then EFFECT_X=0 else EFFECT_X=EFFECT_X+1 end; EFFECT_X=nil; EFFECT_X=41; EFFECT_Z=not EFFECT_Y; return EFFECT_X+1')
+assert(assert(loadstring(s))()==42 and EFFECT_X==41 and EFFECT_Z==true)
+s=pad('while x<7 do x=x+1 end; EFFECT_X=x*6; return EFFECT_X')
+assert(assert(loadstring(s))()==42 and EFFECT_X==42)
+-- Unknown/mutating Lua calls must get ordinary execution, and staged
+-- writes must not be replayed before the real chunk runs.
+local observed=0
+function EFFECT_F(v)
+  observed=observed+1
+  assert(EFFECT_X==43)
+  return v
+end
+s=pad('EFFECT_X=43; EFFECT_Y=EFFECT_F(42); EFFECT_X=44')
+assert(loadstring(s))()
+assert(EFFECT_Y==42 and EFFECT_X==44 and observed==1)
+s=pad('EFFECT_X=45; EFFECT_Y={}')
+assert(loadstring(s))()
+assert(type(EFFECT_Y)=='table' and EFFECT_X==45)
+-- A missing slot cannot be inserted by a transaction.
+s=pad('EFFECT_X=46; EFFECT_NEW_KEY=42')
+assert(loadstring(s))()
+assert(EFFECT_NEW_KEY==42 and EFFECT_X==46)
+-- Failure preserves ordinary partial effects and the actual error.
+s=pad('EFFECT_X=47; assert(false); EFFECT_X=1')
+local ok,err=pcall(function() assert(loadstring(s))() end)
+assert(not ok and string.find(err,'assertion failed',1,true) and EFFECT_X==47)
+local original_assert=assert
+assert=function(v) observed=observed+1; return v end
+s=pad('EFFECT_X=48; assert(true)')
+loadstring(s)()
+assert=original_assert
+assert(observed==2 and EFFECT_X==48)
+-- Hooks must still observe the exact chunk, not the speculative evaluator.
+local calls,returns=0,0
+s=pad('EFFECT_X=49')
+debug.sethook(function(kind)
+  if debug.getinfo(2,'S').source==s then
+    if kind=='call' then calls=calls+1 elseif kind=='return' then returns=returns+1 end
+  end
+end,'cr')
+assert(loadstring(s))()
+debug.sethook()
+assert(calls==1 and returns==1 and EFFECT_X==49)
+-- Global metatable dispatch cannot be bypassed.
+local writes=0
+setmetatable(_G,{__newindex=function(t,k,v) writes=writes+1; rawset(t,k,v) end})
+s=pad('EFFECT_X=50; EFFECT_META_KEY=42')
+assert(loadstring(s))()
+assert(EFFECT_META_KEY==42 and writes==1 and EFFECT_X==50)
+setmetatable(_G,nil)
+return 42
+"#);
+}
