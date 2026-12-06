@@ -107,7 +107,11 @@ fn worker_main(stop: &AtomicBool, shared: &Mutex<SnekSensorSnapshot>) {
                 })?;
             info.open_device(&api)
         }) {
-            Ok(device) => poll_device(&device, stop, shared),
+            Ok(device) => {
+                if poll_device(&device, stop, shared) == PollOutcome::UnsupportedFirmware {
+                    break;
+                }
+            }
             Err(error) => {
                 debug!("Snek sensor diagnostics unavailable: {error}");
                 // Keep a prior read error visible while reconnecting. On the
@@ -129,11 +133,21 @@ fn wait_for_retry(stop: &AtomicBool) {
     }
 }
 
-fn poll_device(device: &HidDevice, stop: &AtomicBool, shared: &Mutex<SnekSensorSnapshot>) {
+#[derive(PartialEq, Eq)]
+enum PollOutcome {
+    Retry,
+    UnsupportedFirmware,
+}
+
+fn poll_device(
+    device: &HidDevice,
+    stop: &AtomicBool,
+    shared: &Mutex<SnekSensorSnapshot>,
+) -> PollOutcome {
     let mut response = [0; PACKET_SIZE];
     if exchange(device, GET_INFO, 0, &mut response).is_err() {
         publish_connection(shared, false, true);
-        return;
+        return PollOutcome::Retry;
     }
     let version = firmware_version(&response);
     if version.is_empty() {
@@ -146,7 +160,7 @@ fn poll_device(device: &HidDevice, stop: &AtomicBool, shared: &Mutex<SnekSensorS
             "Snek sensor debugging requires firmware built on or after {FIXED_OUTPUTS_BUILD_DATE}; found {version:?}. Please update the device firmware"
         );
         publish_connection(shared, false, false);
-        return;
+        return PollOutcome::UnsupportedFirmware;
     }
     publish_connection(shared, true, false);
 
@@ -175,6 +189,7 @@ fn poll_device(device: &HidDevice, stop: &AtomicBool, shared: &Mutex<SnekSensorS
     // DISCONNECT is deliberately reserved for application shutdown: leaving
     // Test Input merely stops diagnostic polling.
     let _ = exchange(device, SET_EXTIO_SENSOR, 0, &mut response);
+    PollOutcome::Retry
 }
 
 fn send_disconnect() {
