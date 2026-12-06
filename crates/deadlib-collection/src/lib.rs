@@ -1,4 +1,4 @@
-//! Inline and fixed-capacity vectors without third-party runtime dependencies.
+//! Inline and fixed-capacity collections without third-party runtime dependencies.
 //!
 //! The compact storage and capacity contracts follow SmallVec and ArrayVec.
 //! See LICENSE-smallvec-MIT and LICENSE-arrayvec-MIT for their licensing.
@@ -8,6 +8,8 @@
 pub extern crate alloc;
 
 mod array_vec;
+#[doc(hidden)]
+pub mod bit_mask;
 mod raw;
 mod small_vec;
 

@@ -1144,6 +1144,7 @@ name = "deadlib-collection"
 version = "0.1.0"
 dependencies = [
  "arrayvec",
+ "bitflags 2.13.2",
  "smallvec",
 ]
 
@@ -1730,9 +1731,9 @@ dependencies = [
 name = "deadsync-profile"
 version = "0.1.0"
 dependencies = [
- "bitflags 2.13.2",
  "chrono",
  "deadlib-bincode",
+ "deadlib-collection",
  "deadlib-platform",
  "deadsync-chart",
  "deadsync-core",
@@ -1976,7 +1977,6 @@ name = "deadsync-theme-simply-love"
 version = "0.6.177"
 dependencies = [
  "askama",
- "bitflags 2.13.2",
  "chrono",
  "deadlib-assets",
  "deadlib-collection",

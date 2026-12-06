@@ -1,5 +1,5 @@
 use bincode::{Decode, Encode};
-use bitflags::bitflags;
+use deadlib_collection::bit_mask;
 use chrono::{Datelike, Local};
 use deadlib_platform::atomic_write::{AtomicFile, write_atomic};
 use deadsync_core::session_flow::{GameFlag, MachinePreferredPlayMode, MachinePreferredPlayStyle};
@@ -5309,9 +5309,9 @@ impl core::fmt::Display for ErrorBarStyle {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of live timing statistics shown during gameplay.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct LiveTimingStatsMask: u8 {
         const MEAN     = 1 << 0;
         const MEAN_ABS = 1 << 1;
@@ -5319,9 +5319,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask for the Error Bar SelectMultiple row.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct ErrorBarMask: u8 {
         const COLORFUL   = 1 << 0;
         const MONOCHROME = 1 << 1;
@@ -5368,9 +5368,9 @@ pub const fn error_bar_text_from_mask(mask: ErrorBarMask) -> bool {
     mask.contains(ErrorBarMask::TEXT)
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled appearance transforms.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct AppearanceEffectsMask: u8 {
         const HIDDEN         = 1 << 0;
         const SUDDEN         = 1 << 1;
@@ -5381,9 +5381,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled acceleration transforms.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct AccelEffectsMask: u8 {
         const BOOST     = 1 << 0;
         const BRAKE     = 1 << 1;
@@ -5393,9 +5393,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled hold transforms.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct HoldsMask: u8 {
         const PLANTED        = 1 << 0;
         const FLOORED        = 1 << 1;
@@ -5405,9 +5405,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled visual transforms.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct VisualEffectsMask: u16 {
         const DRUNK     = 1 << 0;
         const DIZZY     = 1 << 1;
@@ -5422,13 +5422,13 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled chart insert transforms.
     ///
     /// Bit layout matches the runtime insert-mask constants, except bit 7
     /// (Mines) is runtime/attack-only and is deliberately not represented
     /// here.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct InsertMask: u8 {
         const WIDE   = 1 << 0;
         const BIG    = 1 << 1;
@@ -5440,9 +5440,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled chart removal transforms.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct RemoveMask: u8 {
         const LITTLE   = 1 << 0;
         const NO_MINES = 1 << 1;
@@ -5455,9 +5455,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of tap explosion windows enabled for gameplay.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct TapExplosionMask: u8 {
         const FANTASTIC = 1 << 0;
         const EXCELLENT = 1 << 1;
@@ -5470,9 +5470,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of judgments that trigger gameplay column flashes.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct ColumnFlashMask: u8 {
         const BLUE_FANTASTIC  = 1 << 0;
         const WHITE_FANTASTIC = 1 << 1;
@@ -5785,9 +5785,9 @@ impl core::fmt::Display for TimingWindowsOption {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled Step Statistics gameplay widgets.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct StepStatisticsMask: u16 {
         const DENSITY_GRAPH    = 1 << 0;
         const SONG_BANNER      = 1 << 1;
@@ -5820,6 +5820,22 @@ impl StepStatisticsMask {
     #[must_use]
     pub fn pack_info_enabled(self) -> bool {
         self.intersects(Self::PACK_BANNER | Self::SONG_INFO)
+    }
+
+    /// Seven UI/display choices share one slot for the two legacy pack-info
+    /// bits. Low widgets keep their positions; the two high widgets shift down.
+    #[inline(always)]
+    #[must_use]
+    pub const fn packed_widget_bits(self) -> u16 {
+        let bits = self.bits();
+        (bits & 0x0f) | (((bits & 0x30 != 0) as u16) << 4) | ((bits & 0xc0) >> 1)
+    }
+
+    /// Decode the seven choices, canonicalizing pack info to PACK_BANNER.
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_packed_widget_bits(bits: u32) -> Self {
+        Self::from_bits_retain(((bits & 0x1f) | ((bits & 0x60) << 1)) as u16)
     }
 }
 
@@ -5885,46 +5901,25 @@ impl FromStr for StepStatisticsMask {
 
 impl core::fmt::Display for StepStatisticsMask {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        const BEFORE_PACK: [(StepStatisticsMask, &str); 4] = [
-            (StepStatisticsMask::DENSITY_GRAPH, "Density Graph"),
-            (StepStatisticsMask::SONG_BANNER, "Song Banner"),
-            (StepStatisticsMask::JUDGMENT_COUNTER, "Judgements"),
-            (StepStatisticsMask::SONG_DURATION, "Song Duration"),
-        ];
-        const AFTER_PACK: [(StepStatisticsMask, &str); 2] = [
-            (StepStatisticsMask::STEP_COUNTS, "Step Counts"),
-            (StepStatisticsMask::PEAK_NPS, "Peak NPS"),
+        const LABELS: [&str; 7] = [
+            "Density Graph",
+            "Song Banner",
+            "Judgements",
+            "Song Duration",
+            "Pack Info",
+            "Step Counts",
+            "Peak NPS",
         ];
         if self.is_empty() {
-            return write!(f, "None");
+            return f.write_str("None");
         }
-        let mut first = true;
-        for (bit, label) in BEFORE_PACK {
-            if !self.contains(bit) {
-                continue;
+        let mut bits = self.packed_widget_bits();
+        while bits != 0 {
+            f.write_str(LABELS[bits.trailing_zeros() as usize])?;
+            bits &= bits - 1;
+            if bits != 0 {
+                f.write_str(", ")?;
             }
-            if !first {
-                write!(f, ", ")?;
-            }
-            write!(f, "{label}")?;
-            first = false;
-        }
-        if self.pack_info_enabled() {
-            if !first {
-                write!(f, ", ")?;
-            }
-            write!(f, "Pack Info")?;
-            first = false;
-        }
-        for (bit, label) in AFTER_PACK {
-            if !self.contains(bit) {
-                continue;
-            }
-            if !first {
-                write!(f, ", ")?;
-            }
-            write!(f, "{label}")?;
-            first = false;
         }
         Ok(())
     }
@@ -15620,6 +15615,44 @@ ApiKey = gs-key
             Ok(StepStatisticsMask::STEP_COUNTS)
         );
         assert!(StepStatisticsMask::from_str("lanes").is_err());
+    }
+
+    #[test]
+    fn packed_step_statistics_preserves_every_persisted_mask() {
+        const CHOICES: [(u16, &str); 7] = [
+            (1 << 0, "Density Graph"),
+            (1 << 1, "Song Banner"),
+            (1 << 2, "Judgements"),
+            (1 << 3, "Song Duration"),
+            ((1 << 4) | (1 << 5), "Pack Info"),
+            (1 << 6, "Step Counts"),
+            (1 << 7, "Peak NPS"),
+        ];
+        for raw in 0..=u16::MAX {
+            let mask = StepStatisticsMask::from_bits_retain(raw);
+            let mut expected = 0;
+            let mut labels = Vec::new();
+            for (index, (bits, label)) in CHOICES.iter().enumerate() {
+                if raw & bits != 0 {
+                    expected |= 1 << index;
+                    labels.push(*label);
+                }
+            }
+            assert_eq!(mask.packed_widget_bits(), expected);
+            let display = if raw == 0 { "None".to_owned() } else { labels.join(", ") };
+            assert_eq!(mask.to_string(), display);
+
+            let mut decoded = 0;
+            for (index, (bits, _)) in CHOICES.iter().enumerate() {
+                if expected & (1 << index) != 0 {
+                    // The first named bit in each collapsed choice is its
+                    // canonical persisted representation.
+                    decoded |= bits & bits.wrapping_neg();
+                }
+            }
+            assert_eq!(StepStatisticsMask::from_packed_widget_bits(u32::from(expected)).bits(), decoded);
+            assert_eq!(StepStatisticsMask::from_packed_widget_bits(u32::from(expected) | 0xff00_0000).bits(), decoded);
+        }
     }
 
     #[test]

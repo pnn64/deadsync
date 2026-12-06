@@ -7,6 +7,7 @@ description = "Inline and fixed-capacity collections for DeadSync"
 
 [dev-dependencies]
 arrayvec = "=0.7.9"
+bitflags = "=2.13.2"
 smallvec = { version = "=1.16.6", features = ["union", "const_generics"] }
 
 [lints.clippy]
