@@ -5272,6 +5272,20 @@ fn first_party_runtime_manifests_have_no_serde_dependencies() {
 }
 
 #[test]
+fn chart_movie_seed_uses_native_crc32() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let chart = root.join("crates/deadsync-chart");
+    let manifest = read_source(chart.join("Cargo.toml")).unwrap();
+    assert!(!manifest.contains("crc32fast"));
+    assert!(manifest.contains("deadlib-compress"));
+    let source = read_source(chart.join("src/background.rs")).unwrap();
+    assert!(source.contains("use deadlib_compress::checksum::crc32;"));
+    let checksum = read_source(root.join("crates/deadlib-compress/Cargo.toml")).unwrap();
+    let runtime = checksum.split("[dev-dependencies]").next().unwrap();
+    assert!(!runtime.contains("[dependencies]"));
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [

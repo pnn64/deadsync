@@ -3,6 +3,11 @@
 #[path = "checksum/x86.rs"]
 mod x86;
 
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[path = "checksum/aarch64.rs"]
+mod aarch64;
+
 const fn crc_table() -> [u32; 256] {
     let mut table = [0; 256];
     let mut i = 0;
@@ -37,11 +42,20 @@ const fn crc_slices() -> [[u32; 256]; 16] {
 const CRC_SLICES: [[u32; 256]; 16] = crc_slices();
 
 /// Reflected IEEE CRC-32, used by PNG, gzip, and ZIP.
-#[inline]
+#[inline(always)]
 pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut checksum = Crc32::new();
-    checksum.update(bytes);
-    checksum.finish()
+    #[cfg(target_arch = "aarch64")]
+    if let Some(state) = aarch64::hash(bytes) {
+        return !state;
+    }
+    if bytes.len() < 16 {
+        return !update_tail(!0, bytes);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(state) = x86::hash(bytes) {
+        return !state;
+    }
+    !update_scalar(!0, bytes)
 }
 
 #[inline]
@@ -250,6 +264,42 @@ mod tests {
             for split in [0, len / 2, len] {
                 assert_eq!(crc32_parts(&[&input[..split], &input[split..]]), expected);
             }
+        }
+    }
+
+    #[test]
+    fn one_shot_crc_matches_bitwise_reference_and_streaming() {
+        fn reference(input: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &byte in input {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+                }
+            }
+            !crc
+        }
+
+        let mut state = 0x6abaabf4u32;
+        let data: Vec<_> = (0..65568)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        for offset in 0..32 {
+            for len in (0..=320).chain([511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097]) {
+                let input = &data[offset..offset + len];
+                let expected = reference(input);
+                assert_eq!(crc32(input), expected, "offset={offset}, len={len}");
+                assert_eq!(crc32_parts(&[&input[..len / 2], &input[len / 2..]]), expected);
+            }
+        }
+        for &len in &[65535, 65536, 65537] {
+            let input = &data[..len];
+            assert_eq!(crc32(input), reference(input));
         }
     }
 
