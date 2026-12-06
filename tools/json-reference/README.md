@@ -22,6 +22,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test rip_lists
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test rip_share
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test local_caches
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test srpg_shop
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -108,6 +109,13 @@ unlock cache codecs with the original Serde maps. It checks exact numeric
 key spellings and nested map bytes, numeric aliases, duplicate raw keys,
 Unicode and escaped names, malformed documents and exact unlock diagnostics.
 It also exercises every four/five-digit ID and full-width random IDs.
+
+The SRPG shop suite compares the actual native catalogue, download-list
+and purchase-result readers with the preceding Serde schemas. It checks
+stable sorting and censorship, case-insensitive alias priority and duplicate
+keys, dynamic scalar coercion, HTML/text cleanup, strict and permissive
+validation boundaries, typed defaults and positional forms, malformed
+prefixes and character mutations, and exact response errors.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

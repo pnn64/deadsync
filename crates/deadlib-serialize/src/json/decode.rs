@@ -191,6 +191,13 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
         Ok(self.parser.skip_checked_value(self.depth)?)
     }
 
+    /// Whether the next value, after whitespace, starts with a JSON string.
+    #[inline]
+    pub fn is_string(&mut self) -> bool {
+        self.parser.skip_ws();
+        self.parser.peek() == Some(b'"')
+    }
+
     #[inline]
     pub fn is_object(&mut self) -> bool {
         self.parser.skip_ws();
@@ -465,7 +472,7 @@ pub struct ObjectReader<'r, 'a, const UTF8: bool> {
 impl<'a, const UTF8: bool> ObjectReader<'_, 'a, UTF8> {
     /// Borrow an unescaped key; escaped keys are decoded into owned storage.
     /// The colon is deliberately consumed by `value`, so duplicate/unknown
-    /// fields report their position at the end of the actual key.
+    /// fields report their reference position before the colon.
     #[inline]
     pub fn next_key(&mut self) -> DecodeResult<Option<Cow<'a, str>>> {
         if self.next_key_start()? {
@@ -542,14 +549,29 @@ impl<'a, const UTF8: bool> ObjectReader<'_, 'a, UTF8> {
         self.reader.skip()
     }
 
+    // A field-level schema error is raised before reading the colon. The
+    // reference typed visitor still tries to close its object before adding
+    // the error position: whitespace and an immediately following closing
+    // brace are consumed, but neither a colon nor any other token is.
+    #[cold]
+    fn field_error(&self, message: impl Into<Box<str>>) -> DecodeError {
+        let rest = self.reader.parser.rest;
+        let whitespace = rest
+            .iter()
+            .position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+            .unwrap_or(rest.len());
+        let closing = usize::from(rest.get(whitespace) == Some(&b'}'));
+        self.reader.data_after(message, whitespace + closing)
+    }
+
     #[cold]
     pub fn duplicate_field(&self, name: &str) -> DecodeError {
-        self.reader.data_error(format!("duplicate field `{name}`"))
+        self.field_error(format!("duplicate field `{name}`"))
     }
 
     #[cold]
     pub fn unknown_field(&self, name: &str, fields: &'static [&'static str]) -> DecodeError {
-        self.reader.data_error(unknown_name("field", name, fields))
+        self.field_error(unknown_name("field", name, fields))
     }
 
     #[cold]
