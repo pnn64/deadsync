@@ -97,6 +97,19 @@ counts and weights are recorded in the JSON.
 python crates/deadlib-lua/benches/run_lua51.py --pgo-independent --luajit-source /path/to/luajit --samples 31
 ```
 
+Add `--pgo-project-assets` to the independent training mode to include a fixed
+application compilation workload: 113 repository Lua asset files, compiled
+16 times each using `loadfile` without invoking their host APIs. The pinned
+manifest is `pgo/project-assets.json`. The standard-language subset was
+validated against both benchmark engines; files using StepMania-specific
+syntax are not included. The additional trace has a merge weight of one and
+all source and generated-driver checksums are recorded. No official-suite
+fixture participates in this training mode.
+
+```sh
+RUSTFLAGS="-C target-cpu=native" python crates/deadlib-lua/benches/run_lua51.py --pgo-independent --pgo-project-assets --luajit-source /path/to/luajit --samples 31
+```
+
 The ordinary release benchmark is unchanged. To evaluate a profile trained on
 other application workloads, use the merged profile and the Rust toolchain that
 generated it.
