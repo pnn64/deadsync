@@ -25,6 +25,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test srpg_shop
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_read
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_submit
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_device
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -130,6 +131,12 @@ with the original Serde schema, including exact pretty HTTP bytes, compact
 JSON, dense timing tuples, Miss strings, nested modifiers, graphs, arbitrary
 f64 bits and nonfinite values. The result-image suite compares validation,
 URL trimming/limits, duplicates, positional replies and malformed suffixes.
+
+The ArrowCloud device suite compares synthetic device-login start and poll
+schemas to Serde, including exact compact/pretty request bytes, allocation-free
+inline requests and escaped/large fallbacks, optional fields, strict numeric
+intervals, all enum states, tagged and positional forms, malformed prefixes
+and exact diagnostics. It makes no real service requests.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

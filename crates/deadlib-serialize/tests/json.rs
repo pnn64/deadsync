@@ -628,3 +628,33 @@ fn typed_pair_serializes_as_a_two_element_array() {
     json::append_pretty(&mut output, &value);
     assert_eq!(output, "prefix:[\n  24.488208770752,\n  \"Miss\"\n]");
 }
+
+#[test]
+fn pretty_string_object_into_uses_exact_capacity_and_rejects_escapes() {
+    use deadlib_serialize::{json, json_field};
+    let fields = [
+        (json_field!("machineLabel"), Some("cab \u{00e9}")),
+        (json_field!("clientVersion"), None),
+        (json_field!("themeVersion"), Some("test")),
+    ];
+    let expected = "{\n  \"machineLabel\": \"cab \u{00e9}\",\n  \"themeVersion\": \"test\"\n}";
+    let mut storage = [0; 256];
+    for n in 0..expected.len() {
+        assert!(json::encode_pretty_string_object_into(&mut storage[..n], &fields).is_none());
+    }
+    let result = json::encode_pretty_string_object_into(&mut storage[..expected.len()], &fields);
+    assert_eq!(result, Some(expected.as_bytes()));
+    assert_eq!(
+        json::encode_pretty_string_object_into(&mut storage, &[(json_field!("omitted"), None)]),
+        Some(b"{}".as_slice())
+    );
+    for text in ["\"quote", "\\backslash", "line\n", "tab\t", "\u{0}"] {
+        assert!(
+            json::encode_pretty_string_object_into(
+                &mut storage,
+                &[(json_field!("text"), Some(text))]
+            )
+            .is_none()
+        );
+    }
+}

@@ -212,6 +212,44 @@ impl FieldName {
     }
 }
 
+/// Encode a small pretty object containing only static named string fields
+/// into caller-owned storage. Omitted strings do not emit a field.
+///
+/// Returns `None` if any string requires JSON escaping or the storage is too
+/// small. On failure the caller must disregard the partially written bytes
+/// and use the general writer. The successful fast path is allocation-free.
+#[inline]
+pub fn encode_pretty_string_object_into<'a>(
+    storage: &'a mut [u8],
+    fields: &[(FieldName, Option<&str>)],
+) -> Option<&'a [u8]> {
+    #[inline]
+    fn append(storage: &mut [u8], used: &mut usize, bytes: &[u8]) -> Option<()> {
+        let end = used.checked_add(bytes.len())?;
+        storage.get_mut(*used..end)?.copy_from_slice(bytes);
+        *used = end;
+        Some(())
+    }
+
+    let mut used = 0;
+    append(storage, &mut used, b"{")?;
+    let mut first = true;
+    for &(key, value) in fields {
+        let Some(value) = value else { continue };
+        if super::scan::first_special(value.as_bytes()) != value.len() {
+            return None;
+        }
+        append(storage, &mut used, if first { b"\n  " } else { b",\n  " })?;
+        append(storage, &mut used, key.0.as_bytes())?;
+        append(storage, &mut used, b" \"")?;
+        append(storage, &mut used, value.as_bytes())?;
+        append(storage, &mut used, b"\"")?;
+        first = false;
+    }
+    append(storage, &mut used, if first { b"}" } else { b"\n}" })?;
+    Some(&storage[..used])
+}
+
 /// Precompute the unescaped JSON spelling of a static schema field at compile time.
 #[macro_export]
 macro_rules! json_field {

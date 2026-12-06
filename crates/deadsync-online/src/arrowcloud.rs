@@ -30,7 +30,6 @@ use deadsync_score::{
     gameplay_run_failed, log_arrowcloud_bulk_import_event, run_arrowcloud_bulk_import_pack_groups,
     set_arrowcloud_score_for_leaderboard, validate_score_import_credentials,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ops::Deref;
@@ -54,6 +53,12 @@ pub use submit_wire::{
     ArrowCloudTimingOffset,
 };
 use submit_wire::{encode_submit_payload, result_dialog_urls_from_body};
+mod device_wire;
+use device_wire::{DEVICE_LOGIN_SCRATCH_BYTES, encode_poll_request, encode_start_request};
+pub use device_wire::{
+    DeviceLoginPollReq, DeviceLoginPollResp, DeviceLoginStartReq, DeviceLoginStartResp,
+    DeviceLoginStatus,
+};
 
 const ARROWCLOUD_API_BASE_URL: &str = "https://api.arrowcloud.dance";
 const ARROWCLOUD_USER_URL: &str = "https://api.arrowcloud.dance/user";
@@ -2562,52 +2567,6 @@ pub(crate) fn tick_auto_submit_retries_from_app_frame(enabled: bool) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceLoginStartReq {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub machine_label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub theme_version: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceLoginStartResp {
-    pub session_id: String,
-    pub short_code: String,
-    pub poll_token: String,
-    pub poll_interval_seconds: Option<u64>,
-    pub verification_url: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceLoginPollReq {
-    pub session_id: String,
-    pub poll_token: String,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceLoginPollResp {
-    pub status: DeviceLoginStatus,
-    pub poll_interval_seconds: Option<u64>,
-    pub api_key: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DeviceLoginStatus {
-    Pending,
-    Approved,
-    Consumed,
-    Cancelled,
-    Expired,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceLoginEvent {
     Started {
@@ -2628,10 +2587,12 @@ pub enum DeviceLoginEvent {
 pub fn device_login_start(
     body: &DeviceLoginStartReq,
 ) -> Result<DeviceLoginStartResp, NetworkError> {
-    network::post_json_with(
+    let mut scratch = [0; DEVICE_LOGIN_SCRATCH_BYTES];
+    let bytes = encode_start_request(body, &mut scratch);
+    network::post_json_bytes_with(
         &network::get_agent(),
         &format!("{DEVICE_LOGIN_BASE}/start"),
-        body,
+        bytes.as_ref(),
     )
 }
 
@@ -2639,10 +2600,12 @@ pub fn device_login_start(
 /// a device-login session. When `status == "consumed"`, the response
 /// carries the new API key.
 pub fn device_login_poll(body: &DeviceLoginPollReq) -> Result<DeviceLoginPollResp, NetworkError> {
-    network::post_json_with(
+    let mut scratch = [0; DEVICE_LOGIN_SCRATCH_BYTES];
+    let bytes = encode_poll_request(body, &mut scratch);
+    network::post_json_bytes_with(
         &network::get_agent(),
         &format!("{DEVICE_LOGIN_BASE}/poll"),
-        body,
+        bytes.as_ref(),
     )
 }
 
@@ -4507,7 +4470,7 @@ mod tests {
             "verificationUrl": "https://arrowcloud.dance/device-login/11111111-2222-3333-4444-555555555555",
             "expiresAt": "2030-01-01T00:00:00.000Z"
         }"#;
-        let resp: DeviceLoginStartResp = serde_json::from_str(json).expect("deserialize");
+        let resp: DeviceLoginStartResp = json::decode_str(json).expect("deserialize");
         assert_eq!(resp.short_code, "ABCD2345");
         assert_eq!(resp.poll_token, "tok-xyz");
         assert_eq!(resp.poll_interval_seconds, Some(3));
@@ -4520,7 +4483,7 @@ mod tests {
     #[test]
     fn poll_resp_pending_omits_api_key() {
         let json = r#"{"status":"pending","pollIntervalSeconds":3}"#;
-        let resp: DeviceLoginPollResp = serde_json::from_str(json).expect("deserialize");
+        let resp: DeviceLoginPollResp = json::decode_str(json).expect("deserialize");
         assert_eq!(resp.status, DeviceLoginStatus::Pending);
         assert_eq!(resp.poll_interval_seconds, Some(3));
         assert!(resp.api_key.is_none());
@@ -4529,7 +4492,7 @@ mod tests {
     #[test]
     fn poll_resp_consumed_carries_api_key() {
         let json = r#"{"status":"consumed","apiKey":"AC-KEY-123"}"#;
-        let resp: DeviceLoginPollResp = serde_json::from_str(json).expect("deserialize");
+        let resp: DeviceLoginPollResp = json::decode_str(json).expect("deserialize");
         assert_eq!(resp.status, DeviceLoginStatus::Consumed);
         assert_eq!(resp.api_key.as_deref(), Some("AC-KEY-123"));
     }
@@ -4541,7 +4504,7 @@ mod tests {
             (r#"{"status":"cancelled"}"#, DeviceLoginStatus::Cancelled),
             (r#"{"status":"expired"}"#, DeviceLoginStatus::Expired),
         ] {
-            let resp: DeviceLoginPollResp = serde_json::from_str(raw).expect("deserialize");
+            let resp: DeviceLoginPollResp = json::decode_str(raw).expect("deserialize");
             assert_eq!(resp.status, expected);
         }
     }
@@ -4549,7 +4512,7 @@ mod tests {
     #[test]
     fn start_req_skips_none_optional_fields() {
         let body = DeviceLoginStartReq::default();
-        let s = serde_json::to_string(&body).unwrap();
+        let s = json::to_string(&body);
         assert_eq!(s, "{}");
     }
 
@@ -4560,7 +4523,7 @@ mod tests {
             client_version: Some("deadsync 0.1".into()),
             theme_version: None,
         };
-        let s = serde_json::to_string(&body).unwrap();
+        let s = json::to_string(&body);
         assert!(s.contains("\"machineLabel\":\"cab-1\""));
         assert!(s.contains("\"clientVersion\":\"deadsync 0.1\""));
         assert!(!s.contains("themeVersion"));
