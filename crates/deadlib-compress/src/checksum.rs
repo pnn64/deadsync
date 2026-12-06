@@ -88,6 +88,7 @@ fn crc32_parts(parts: &[&[u8]]) -> u32 {
     checksum.finish()
 }
 
+#[derive(Clone, Copy)]
 pub struct Crc32 {
     state: u32,
 }
@@ -162,6 +163,7 @@ pub fn adler32(input: &[u8]) -> u32 {
     checksum.finish()
 }
 
+#[derive(Clone, Copy)]
 pub struct Adler32 {
     a: u32,
     b: u32,

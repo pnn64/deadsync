@@ -5342,6 +5342,28 @@ fn first_party_hash_tables_use_native_fx() {
 }
 
 #[test]
+fn gzip_runtime_uses_native_compression() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for (owner, source) in [
+        ("deadsync-import", "src/itg.rs"),
+        ("deadsync-updater", "src/apply_unix.rs"),
+    ] {
+        let dir = root.join("crates").join(owner);
+        let manifest = read_source(dir.join("Cargo.toml")).unwrap();
+        let runtime = manifest.split("[dev-dependencies]").next().unwrap();
+        assert!(!runtime.lines().any(|line| line.trim_start().starts_with("flate2 =")));
+        assert!(runtime.contains("deadlib-compress"));
+        let source = read_source(dir.join(source)).unwrap();
+        let runtime = source.split("mod tests {").next().unwrap();
+        assert!(!runtime.contains("flate2::"));
+    }
+    let manifest = read_source(root.join("crates/deadlib-compress/Cargo.toml")).unwrap();
+    let runtime = manifest.split("[dev-dependencies]").next().unwrap();
+    assert!(!runtime.contains("[dependencies]"));
+    assert!(!runtime.contains("[build-dependencies]"));
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [

@@ -18,6 +18,7 @@ mod x86;
 pub use deflate::{DeflateProgress, Deflater};
 #[doc(hidden)]
 pub use inflate::InflateWindow;
+pub(crate) use inflate::RawInflater;
 pub use inflate::{InflateProgress, Inflater, StreamStatus};
 
 const LENGTH_BASE: [usize; 29] = [
@@ -161,6 +162,7 @@ impl<'a> Bits<'a> {
 
 // A small primary table handles common codes. Canonical arrays handle longer
 // codes without a 128 KiB lookup allocation per dynamic block.
+#[derive(Clone)]
 struct Huffman<const SYMBOLS: usize = 288> {
     fast: [u16; 512],
     counts: [u16; 16],

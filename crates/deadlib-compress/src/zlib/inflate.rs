@@ -126,7 +126,7 @@ impl InflateWindow {
             inflater.history_pos = self.pos;
         }
         let start = self.pos;
-        let progress = inflater.process_output::<true>(
+        let progress = inflater.process_output::<true, false>(
             input,
             &mut self.bytes[..start + len],
             start,
@@ -190,7 +190,7 @@ impl InflateWindow {
             inflater.total_in = total_in;
             inflater.state = State::Codes;
             if ended {
-                inflater.end_block();
+                inflater.end_block::<false>();
             }
             self.pos = written;
             return Ok(Some((bits.pos, filtered)));
@@ -269,6 +269,7 @@ enum State {
 /// never replays previously consumed input. Output is provisional until `Done`.
 /// Pass only unconsumed input on the next call, with fresh output space. An
 /// error is terminal and is returned again by subsequent calls.
+#[derive(Clone)]
 pub struct Inflater {
     state: State,
     word: u64,
@@ -310,8 +311,12 @@ impl Inflater {
         }
         // Every match is bounded by this stream's produced bytes, so reused
         // history entries cannot be read before they are overwritten.
-        Ok(Self {
-            state: State::HeaderCmf,
+        Ok(Self::from_history(output_limit, history, State::HeaderCmf))
+    }
+
+    fn from_history(output_limit: usize, history: Vec<u8>, state: State) -> Self {
+        Self {
+            state,
             word: 0,
             bit_count: 0,
             final_block: false,
@@ -331,7 +336,7 @@ impl Inflater {
             total_out: 0,
             limit: output_limit,
             failure: None,
-        })
+        }
     }
     #[doc(hidden)]
     pub fn into_history(self) -> Vec<u8> {
@@ -387,9 +392,9 @@ impl Inflater {
     }
     #[inline]
     pub fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<InflateProgress, Error> {
-        self.process_output::<false>(input, output, 0, &mut Vec::new())
+        self.process_output::<false, false>(input, output, 0, &mut Vec::new())
     }
-    fn process_output<const CONTIGUOUS: bool>(
+    fn process_output<const CONTIGUOUS: bool, const RAW: bool>(
         &mut self,
         input: &[u8],
         output: &mut [u8],
@@ -411,7 +416,7 @@ impl Inflater {
         // Bound output once so each literal needs only a slot check.
         let available = (output.len() - start).min(self.limit - self.total_out);
         let result =
-            self.run::<CONTIGUOUS>(&mut bits, &mut output[..start + available], start, tables);
+            self.run::<CONTIGUOUS, RAW>(&mut bits, &mut output[..start + available], start, tables);
         self.word = bits.word;
         self.bit_count = bits.count;
         self.total_in = match self.total_in.checked_add(bits.pos) {
@@ -621,14 +626,14 @@ impl Inflater {
         bits.word &= (1u64 << bits.count) - 1;
         Ok(ended)
     }
-    fn end_block(&mut self) {
+    fn end_block<const RAW: bool>(&mut self) {
         self.state = if self.final_block {
-            State::Adler
+            if RAW { State::Done } else { State::Adler }
         } else {
             State::BlockFinal
         };
     }
-    fn run<const CONTIGUOUS: bool>(
+    fn run<const CONTIGUOUS: bool, const RAW: bool>(
         &mut self,
         bits: &mut Bits<'_>,
         output: &mut [u8],
@@ -642,7 +647,7 @@ impl Inflater {
         };
         macro_rules! stop {
             ($status:expr) => {{
-                if !CONTIGUOUS {
+                if !RAW && !CONTIGUOUS {
                     self.checksum.update(&output[checksummed..written]);
                 }
                 return Ok((written, $status));
@@ -709,7 +714,7 @@ impl Inflater {
                         return Err(Error::LimitExceeded);
                     }
                     if length == 0 {
-                        self.end_block();
+                        self.end_block::<RAW>();
                     } else {
                         self.state = State::Stored(length);
                     }
@@ -734,7 +739,7 @@ impl Inflater {
                         written += n;
                     }
                     if n == left {
-                        self.end_block();
+                        self.end_block::<RAW>();
                     } else {
                         self.state = State::Stored(left - n);
                         stop!(if n == available {
@@ -751,6 +756,9 @@ impl Inflater {
                     self.nc = (fields >> 10) as usize + 4;
                     if self.nl > 286 {
                         return Err(Error::Invalid("too many literal codes"));
+                    }
+                    if RAW && self.nd > 30 {
+                        return Err(Error::Invalid("too many distance codes"));
                     }
                     self.code_lengths.fill(0);
                     // DynamicLengths overwrites the prefix before either tree reads it.
@@ -806,12 +814,15 @@ impl Inflater {
                     self.state = State::DynamicLengths;
                 }
                 State::Codes => loop {
+                    if RAW && written == output.len() {
+                        stop!(StreamStatus::NeedOutput);
+                    }
                     if CONTIGUOUS
-                        && output.len() - written >= 16
+                        && output.len() - written >= if RAW { 256 } else { 16 }
                         && bits.input.len() - bits.pos >= 8
                         && self.wide_codes(bits, output, &mut written, tables)?
                     {
-                        self.end_block();
+                        self.end_block::<RAW>();
                         break;
                     }
                     match symbol!(self.literals.as_ref().unwrap_or(&FIXED.0)) {
@@ -835,7 +846,7 @@ impl Inflater {
                             written += 1;
                         }
                         256 => {
-                            self.end_block();
+                            self.end_block::<RAW>();
                             break;
                         }
                         value @ 257..=285 => {
@@ -924,9 +935,59 @@ impl Inflater {
                     }
                     self.state = State::Done;
                 }
-                State::Done => stop!(StreamStatus::Done),
+                State::Done => {
+                    if RAW {
+                        bits.align();
+                    }
+                    stop!(StreamStatus::Done);
+                }
             }
         }
+    }
+}
+
+/// Internal raw DEFLATE decoder for contiguous gzip input. The caller owns
+/// the output and at least the preceding 32 KiB of history when resuming.
+pub(crate) struct RawInflater {
+    inflater: Inflater,
+    tables: Vec<WideTables>,
+}
+
+impl RawInflater {
+    pub(crate) fn new() -> Self {
+        Self {
+            inflater: Inflater::from_history(usize::MAX, Vec::new(), State::BlockFinal),
+            tables: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn process(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        start: usize,
+    ) -> Result<InflateProgress, Error> {
+        self.inflater
+            .process_output::<true, true>(input, output, start, &mut self.tables)
+    }
+
+    // The wide lookup tables are derived from the current Huffman trees;
+    // rebuild them lazily rather than copying the 18 KiB table allocation.
+    pub(crate) fn checkpoint(&self) -> Self {
+        Self {
+            inflater: self.inflater.clone(),
+            tables: Vec::new(),
+        }
+    }
+
+    /// The exact end of the DEFLATE payload, excluding speculative trailer bytes.
+    pub(crate) fn consumed(&self) -> usize {
+        self.inflater.total_in - usize::from(self.inflater.bit_count / 8)
+    }
+
+    pub(crate) fn total_out(&self) -> usize {
+        self.inflater.total_out
     }
 }
 

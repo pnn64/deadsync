@@ -232,12 +232,10 @@ fn decode_gzip_head(bytes: &[u8], cap: u64) -> Option<String> {
     {
         return Some(lossy_string(out));
     }
-    // A partial read can succeed before a damaged trailer is reached.
-    read_limited_to_string(
-        flate2::read::GzDecoder::new(bytes),
-        cap,
-        gzip_output_capacity(bytes).min(cap_as_usize(cap)),
-    )
+    // A capped prefix does not require the gzip trailer to be intact.
+    gzip::read_prefix(bytes, cap_as_usize(cap))
+        .ok()
+        .map(lossy_string)
 }
 
 /// Reads an entire `ITGmania` local profile directory into an [`ItgSource`].
@@ -506,24 +504,12 @@ fn decode_gz_to_string(bytes: &[u8]) -> Result<String, std::io::Error> {
     if let Ok((out, _)) = gzip::decompress_prefix(bytes, usize::MAX) {
         return Ok(lossy_string(out));
     }
-    // Preserve the importer diagnostics for damaged or unsupported streams.
-    let mut decoder = flate2::read::GzDecoder::new(bytes);
-    let mut out = Vec::with_capacity(gzip_output_capacity(bytes));
-    decoder.read_to_end(&mut out)?;
-    Ok(lossy_string(out))
+    // The native streaming-compatible path retains legacy I/O diagnostics.
+    gzip::read_prefix(bytes, usize::MAX).map(lossy_string)
 }
 
 fn gzip_reported_size(bytes: &[u8]) -> Option<usize> {
     Some(u32::from_le_bytes(*bytes.last_chunk::<4>()?) as usize)
-}
-
-fn gzip_output_capacity(bytes: &[u8]) -> usize {
-    const MAX_PREALLOC_BYTES: usize = 512 * 1024 * 1024;
-    const MAX_COMPRESSION_RATIO: usize = 128;
-
-    gzip_reported_size(bytes).unwrap_or(0)
-        .min(bytes.len().saturating_mul(MAX_COMPRESSION_RATIO))
-        .min(MAX_PREALLOC_BYTES)
 }
 
 /// Extracts `<SongScores>` from a parsed `Stats.xml` root (`<Stats>`).
@@ -1071,9 +1057,7 @@ mod tests {
                 decode_gz_to_string(&compressed).expect("decode"),
                 String::from_utf8_lossy(bytes)
             );
-            assert_eq!(gzip_output_capacity(&compressed), bytes.len());
         }
-        assert_eq!(gzip_output_capacity(&[1, 2, 3]), 0);
     }
 
     #[test]
