@@ -136,6 +136,57 @@ fn rejected_field_positions_include_reference_object_close() {
     }
 }
 
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+enum NumberOrText {
+    Number(u64),
+    Text(String),
+}
+
+impl<'de> Decode<'de> for NumberOrText {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'de, UTF8>) -> DecodeResult<Self> {
+        match reader.read::<json::Value>()? {
+            json::Value::Number(number) if number.as_u64().is_some() => {
+                Ok(Self::Number(number.as_u64().unwrap()))
+            }
+            json::Value::String(text) => Ok(Self::Text(text)),
+            _ => Err(reader.unpositioned_data_error(
+                "data did not match any variant of untagged enum NumberOrText",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct UnionFixture {
+    value: NumberOrText,
+}
+
+deadlib_serialize::json_decode_struct!(impl<'de> UnionFixture, "UnionFixture", {
+    value: required => "value",
+});
+
+#[test]
+fn union_errors_take_the_reference_visitor_position() {
+    for input in ["true", "null", "{}", "[]", "1.0", "123", r#""text""#] {
+        same::<NumberOrText>(input.as_bytes());
+    }
+    for input in [
+        r#"{"value":true}"#,
+        r#"{"value":true   }"#,
+        r#"{"value":true  ,"unknown":1}"#,
+        r#"{"value":true  ]"#,
+        r#"{"value":[]}"#,
+        r#"[true]"#,
+        r#"[true  ]"#,
+        r#"[true  , ]"#,
+        r#"[true  , false]"#,
+        r#"[true  }"#,
+    ] {
+        same::<UnionFixture>(input.as_bytes());
+    }
+}
+
 #[test]
 fn typed_single_byte_mutations_match_reference() {
     for input in [

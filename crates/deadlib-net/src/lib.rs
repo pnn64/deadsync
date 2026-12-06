@@ -108,6 +108,60 @@ where
         .map_err(|error| NetworkError::Decode(error.to_string()))
 }
 
+/// Read a typed native JSON response with the same 10 MiB body limit as
+/// ureq's JSON reader. Buffering allows the native slice decoder to avoid
+/// per-byte stream reads, including for chunked responses.
+pub fn read_native_json_body<T>(
+    response: ureq::http::Response<ureq::Body>,
+) -> Result<T, NetworkError>
+where
+    T: for<'de> deadlib_serialize::json::Decode<'de>,
+{
+    const JSON_BODY_LIMIT: u64 = 10 * 1024 * 1024;
+    let mut body = response.into_body();
+    // ureq's previous read_json buffered known bodies no larger than a
+    // third of the limit, and wrapped stream read errors as JSON errors.
+    let was_buffered = body
+        .content_length()
+        .is_some_and(|len| len <= JSON_BODY_LIMIT / 3);
+    let mut bytes = Vec::new();
+    let mut reader = body.with_config().limit(JSON_BODY_LIMIT).reader();
+    if let Err(error) = reader.read_to_end(&mut bytes) {
+        if was_buffered {
+            return Err(NetworkError::Decode(ureq::Error::from(error).to_string()));
+        }
+        return Err(streamed_json_read_error::<T>(&bytes, error));
+    }
+    deadlib_serialize::json::decode_slice(&bytes)
+        .map_err(|error| NetworkError::Decode(format!("json: {error}")))
+}
+
+// A streamed reference decoder could fail before the body read finished.
+// Retain its schema/syntax failure when the buffered prefix already has one,
+// or locate a read error inside an incomplete document. A read error while
+// waiting for the end of an otherwise complete body has no JSON position.
+#[cold]
+fn streamed_json_read_error<T>(bytes: &[u8], error: std::io::Error) -> NetworkError
+where
+    T: for<'de> deadlib_serialize::json::Decode<'de>,
+{
+    match deadlib_serialize::json::decode_slice::<T>(bytes) {
+        Err(parse) if !parse.is_eof() => NetworkError::Decode(format!("json: {parse}")),
+        Err(parse)
+            if bytes
+                .iter()
+                .any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n')) =>
+        {
+            NetworkError::Decode(format!(
+                "json: {error} at line {} column {}",
+                parse.line(),
+                parse.column()
+            ))
+        }
+        _ => NetworkError::Decode(format!("json: {error}")),
+    }
+}
+
 #[must_use]
 pub fn read_text_body_or_empty(response: ureq::http::Response<ureq::Body>) -> String {
     response.into_body().read_to_string().unwrap_or_default()
@@ -312,11 +366,8 @@ mod tests {
     #[test]
     fn agents_use_the_supplied_user_agent_and_settings() {
         assert_user_agent(&build_agent(AgentConfig::default(), USER_AGENT));
-        let stream = build_streaming_agent(
-            Duration::from_secs(12),
-            Duration::from_secs(8),
-            USER_AGENT,
-        );
+        let stream =
+            build_streaming_agent(Duration::from_secs(12), Duration::from_secs(8), USER_AGENT);
         assert_user_agent(&stream);
         let timeouts = stream.config().timeouts();
         assert_eq!(timeouts.global, None);
@@ -403,6 +454,124 @@ mod tests {
 
         let payload: Payload = read_json_body(response).expect("decode json");
         assert_eq!(payload.message, "ok");
+    }
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct NativeJsonFixture {
+        message: String,
+        #[serde(default)]
+        count: Option<u64>,
+    }
+
+    deadlib_serialize::json_decode_struct!(impl<'de> NativeJsonFixture, "NativeJsonFixture", {
+        message: required => "message",
+        count: default => "count",
+    });
+
+    fn fixture_response(bytes: Vec<u8>, streamed: bool) -> ureq::http::Response<ureq::Body> {
+        let body = if streamed {
+            ureq::Body::builder().reader(std::io::Cursor::new(bytes))
+        } else {
+            ureq::Body::builder().data(bytes)
+        };
+        ureq::http::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap()
+    }
+
+    #[test]
+    fn native_json_body_matches_buffered_and_streamed_reference() {
+        let mut cases: Vec<Vec<u8>> = [
+            br#"{"message":"ok"}"#.as_slice(),
+            br#"{"message":"caf\u00e9","count":18446744073709551615}"#,
+            br#"{"message":"ok","ignored":1e9999,"other":"\ud800"}"#,
+            br#"{"message":false}"#,
+            br#"{"message":"ok","message" }"#,
+            br#"{"message":"ok"} trailing"#,
+            b"{}",
+            b"{",
+            b"",
+        ]
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
+        let mut invalid_utf8 = br#"{"message":"x"}"#.to_vec();
+        let at = invalid_utf8.iter().position(|&b| b == b'x').unwrap();
+        invalid_utf8[at] = 0xff;
+        cases.push(invalid_utf8);
+        for bytes in cases {
+            for streamed in [false, true] {
+                let old =
+                    read_json_body::<NativeJsonFixture>(fixture_response(bytes.clone(), streamed));
+                let new = read_native_json_body::<NativeJsonFixture>(fixture_response(
+                    bytes.clone(),
+                    streamed,
+                ));
+                assert_eq!(
+                    old,
+                    new,
+                    "streamed={streamed}: {:?}",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_json_body_retains_response_limit_and_read_errors() {
+        const LIMIT: usize = 10 * 1024 * 1024;
+        for size in [LIMIT, LIMIT + 1] {
+            let mut bytes = br#"{"message":"ok"}"#.to_vec();
+            bytes.resize(size, b' ');
+            for streamed in [false, true] {
+                assert_eq!(
+                    read_json_body::<NativeJsonFixture>(fixture_response(bytes.clone(), streamed)),
+                    read_native_json_body::<NativeJsonFixture>(fixture_response(
+                        bytes.clone(),
+                        streamed
+                    )),
+                    "size={size}, streamed={streamed}",
+                );
+            }
+        }
+
+        struct Broken(std::io::Cursor<Vec<u8>>);
+        impl Read for Broken {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buffer)?;
+                if n == 0 {
+                    Err(std::io::Error::other("fixture body read failed"))
+                } else {
+                    Ok(n)
+                }
+            }
+        }
+        for text in [
+            "  {\n  \"message\":\"partial\"\n}  ",
+            r#"{"message":"caf\u00e9"}"#,
+            r#"{"message":"ok","other":[1,2,3]}"#,
+            r#"{"message":"ok","count":18446744073709551615}"#,
+            r#"{"message":false,"other":1}"#,
+        ] {
+            for end in 0..=text.len() {
+                let response = || {
+                    ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().reader(Broken(std::io::Cursor::new(
+                            text.as_bytes()[..end].to_vec(),
+                        ))))
+                        .unwrap()
+                };
+                assert_eq!(
+                    read_json_body::<NativeJsonFixture>(response()),
+                    read_native_json_body::<NativeJsonFixture>(response()),
+                    "broken after {:?}",
+                    &text[..end],
+                );
+            }
+        }
     }
 
     #[test]

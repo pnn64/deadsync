@@ -23,6 +23,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test rip_share
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test local_caches
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test srpg_shop
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_read
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -116,6 +117,12 @@ stable sorting and censorship, case-insensitive alias priority and duplicate
 keys, dynamic scalar coercion, HTML/text cleanup, strict and permissive
 validation boundaries, typed defaults and positional forms, malformed
 prefixes and character mutations, and exact response errors.
+
+The ArrowCloud read-side suite compares the public leaderboard, account and
+bulk-score schemas and request writer with the preceding Serde definitions.
+It checks permissive number/string/null unions, exact f64 bits, integer
+widths and saturation, defaults, nested map duplicates, positional forms,
+malformed inputs and exact compact and pretty request bytes.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

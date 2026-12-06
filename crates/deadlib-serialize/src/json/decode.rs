@@ -69,6 +69,7 @@ impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0.as_ref() {
             DecodeErrorInner::Syntax(e) => e.fmt(f),
+            DecodeErrorInner::Data(e) if e.line == 0 => f.write_str(&e.message),
             DecodeErrorInner::Data(e) => {
                 write!(f, "{} at line {} column {}", e.message, e.line, e.column)
             }
@@ -241,6 +242,44 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
         })))
     }
 
+    /// A custom union error has no position until the enclosing visitor
+    /// finishes. Match the reference's object/sequence-close error position.
+    #[cold]
+    pub fn unpositioned_data_error(&self, message: impl Into<Box<str>>) -> DecodeError {
+        DecodeError(Box::new(DecodeErrorInner::Data(DataError {
+            message: message.into(),
+            line: 0,
+            column: 0,
+        })))
+    }
+
+    #[cold]
+    fn finish_pending_error(&self, mut error: DecodeError, closing: u8) -> DecodeError {
+        let DecodeErrorInner::Data(data) = error.0.as_mut() else {
+            return error;
+        };
+        if data.line != 0 {
+            return error;
+        }
+        let rest = self.parser.rest;
+        let whitespace = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+                .unwrap_or(bytes.len())
+        };
+        let leading = whitespace(rest);
+        let advance = match rest.get(leading) {
+            Some(&byte) if byte == closing => leading + 1,
+            Some(b',') if closing == b']' => leading + 1 + whitespace(&rest[leading + 1..]),
+            _ => leading,
+        };
+        let position = self.parser.error_after(Kind::ExpectedValue, advance);
+        data.line = position.line();
+        data.column = position.column();
+        error
+    }
+
     #[cold]
     fn invalid_type(&mut self, expected: impl fmt::Display) -> DecodeError {
         let result: Result<String, Error> = match self.parser.peek() {
@@ -324,7 +363,10 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
             first: true,
             pending: false,
         };
-        let value = read(&mut object)?;
+        let value = match read(&mut object) {
+            Ok(value) => value,
+            Err(error) => return Err(object.reader.finish_pending_error(error, b'}')),
+        };
         assert!(!object.pending, "object field value was not read");
         self.depth -= 1;
         self.parser.skip_ws();
@@ -350,7 +392,10 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
             reader: self,
             first: true,
         };
-        let value = read(&mut array)?;
+        let value = match read(&mut array) {
+            Ok(value) => value,
+            Err(error) => return Err(array.reader.finish_pending_error(error, b']')),
+        };
         self.depth -= 1;
         self.parser.skip_ws();
         match self.parser.peek() {
