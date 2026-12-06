@@ -594,7 +594,7 @@ pub(crate) use index_binding;
 
 /// Build a `BitmaskBinding::Generic` for the common case of a mask row that:
 ///
-/// - Reads/writes a single `bitflags!` mask field on `PlayerOptionsData` (`profile_field`).
+/// - Reads/writes a single named bitmask field on `PlayerOptionsData` (`profile_field`).
 /// - Reads/writes the matching field on `PlayerOptionMasks` (`state_field`).
 /// - Exposes choices `0..width` mapped 1:1 to bits `0..width`
 ///   (`BitMapping::Sequential { width }`).
@@ -660,7 +660,7 @@ pub(crate) use simple_bitmask_binding;
 /// Build a `BitmaskBinding::Generic` for a row that fans a single mask
 /// out to `N` boolean profile fields (one boolean per bit).
 ///
-/// Each entry in `fields = [...]` pairs a `bitflags!` constant on the
+/// Each entry in `fields = [...]` pairs a named mask constant on the
 /// mask type with the boolean profile field that mirrors it. The macro
 /// generates:
 ///

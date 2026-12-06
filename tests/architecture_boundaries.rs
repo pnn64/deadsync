@@ -5286,6 +5286,25 @@ fn chart_movie_seed_uses_native_crc32() {
 }
 
 #[test]
+fn profile_and_player_option_masks_use_native_bit_masks() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for (owner, source) in [
+        ("deadsync-profile", "src/lib.rs"),
+        ("deadsync-theme-simply-love", "src/screens/player_options/state.rs"),
+    ] {
+        let crate_dir = root.join("crates").join(owner);
+        let manifest = read_source(crate_dir.join("Cargo.toml")).unwrap();
+        assert!(!manifest.contains("bitflags"));
+        assert!(manifest.contains("deadlib-collection"));
+        let source = read_source(crate_dir.join(source)).unwrap();
+        assert!(!source.contains("use bitflags::") && !source.contains("bitflags!"));
+        assert!(source.contains("bit_mask!"));
+    }
+    let collection = read_source(root.join("crates/deadlib-collection/Cargo.toml")).unwrap();
+    assert!(!collection.split("[dev-dependencies]").next().unwrap().contains("[dependencies]"));
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [

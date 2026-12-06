@@ -1,5 +1,5 @@
 use super::*;
-use bitflags::bitflags;
+use deadlib_collection::bit_mask;
 pub use deadsync_profile::{
     AccelEffectsMask, AppearanceEffectsMask, ColumnFlashMask, ErrorBarMask, HoldsMask, InsertMask,
     LiveTimingStatsMask, RemoveMask, StepStatisticsMask, TapExplosionMask, VisualEffectsMask,
@@ -9,61 +9,17 @@ pub const STEP_STATISTICS_ROW_WIDTH: u8 = 7;
 
 #[inline(always)]
 pub fn step_statistics_choice_bits(mask: StepStatisticsMask) -> u16 {
-    let mut bits = 0u16;
-    if mask.contains(StepStatisticsMask::DENSITY_GRAPH) {
-        bits |= 1 << 0;
-    }
-    if mask.contains(StepStatisticsMask::SONG_BANNER) {
-        bits |= 1 << 1;
-    }
-    if mask.contains(StepStatisticsMask::JUDGMENT_COUNTER) {
-        bits |= 1 << 2;
-    }
-    if mask.contains(StepStatisticsMask::SONG_DURATION) {
-        bits |= 1 << 3;
-    }
-    if mask.pack_info_enabled() {
-        bits |= 1 << 4;
-    }
-    if mask.contains(StepStatisticsMask::STEP_COUNTS) {
-        bits |= 1 << 5;
-    }
-    if mask.contains(StepStatisticsMask::PEAK_NPS) {
-        bits |= 1 << 6;
-    }
-    bits
+    mask.packed_widget_bits()
 }
 
 #[inline(always)]
 pub fn step_statistics_mask_from_choice_bits(bits: u32) -> StepStatisticsMask {
-    let mut mask = StepStatisticsMask::empty();
-    if bits & (1 << 0) != 0 {
-        mask.insert(StepStatisticsMask::DENSITY_GRAPH);
-    }
-    if bits & (1 << 1) != 0 {
-        mask.insert(StepStatisticsMask::SONG_BANNER);
-    }
-    if bits & (1 << 2) != 0 {
-        mask.insert(StepStatisticsMask::JUDGMENT_COUNTER);
-    }
-    if bits & (1 << 3) != 0 {
-        mask.insert(StepStatisticsMask::SONG_DURATION);
-    }
-    if bits & (1 << 4) != 0 {
-        mask.insert(StepStatisticsMask::PACK_BANNER);
-    }
-    if bits & (1 << 5) != 0 {
-        mask.insert(StepStatisticsMask::STEP_COUNTS);
-    }
-    if bits & (1 << 6) != 0 {
-        mask.insert(StepStatisticsMask::PEAK_NPS);
-    }
-    mask
+    StepStatisticsMask::from_packed_widget_bits(bits)
 }
 
-bitflags! {
+bit_mask! {
     /// Active modifiers for the Scroll row.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub struct ScrollMask: u8 {
         const REVERSE   = 1 << 0;
         const SPLIT     = 1 << 1;
@@ -73,9 +29,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Active toggles for the Hide row.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub struct HideMask: u8 {
         const TARGETS          = 1 << 0;
         const BACKGROUND       = 1 << 1;
@@ -88,9 +44,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Active toggles for the FA+ Options rows.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub struct FaPlusMask: u8 {
         const WINDOW           = 1 << 0;
         const EX_SCORE         = 1 << 1;
@@ -101,9 +57,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Active toggles for the Early Decent / Way Off Options row.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub struct EarlyDwMask: u8 {
         const HIDE_JUDGMENTS    = 1 << 0;
         const HIDE_FLASH        = 1 << 1;
@@ -111,9 +67,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Active toggles for the Gameplay Extras row.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub struct GameplayExtrasMask: u16 {
         const FLASH_COLUMN_FOR_MISS = 1 << 0;
         const DENSITY_GRAPH_AT_TOP  = 1 << 1;
@@ -126,18 +82,18 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Active toggles for the Gameplay Extras (More) row.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub struct GameplayExtrasMoreMask: u8 {
         const COLUMN_CUES      = 1 << 0;
         const DISPLAY_SCOREBOX = 1 << 1;
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Active toggles for the Results Extras row.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub struct ResultsExtrasMask: u8 {
         const TRACK_EARLY_JUDGMENTS = 1 << 0;
         const SCALE_SCATTERPLOT     = 1 << 1;
@@ -146,9 +102,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Active toggles for the Life Bar Options row.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub struct LifeBarOptionsMask: u8 {
         const RAINBOW_MAX       = 1 << 0;
         const RESPONSIVE_COLORS = 1 << 1;
@@ -156,18 +112,18 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Active toggles for the Error Bar Options row.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub struct ErrorBarOptionsMask: u8 {
         const MOVE_UP    = 1 << 0;
         const MULTI_TICK = 1 << 1;
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Active toggles for the Measure Counter Options row.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub struct MeasureCounterOptionsMask: u8 {
         const MOVE_LEFT          = 1 << 0;
         const MOVE_UP            = 1 << 1;
