@@ -5230,6 +5230,48 @@ fn simfile_cache_has_no_legacy_serde_dependency() {
 }
 
 #[test]
+fn first_party_runtime_manifests_have_no_serde_dependencies() {
+    fn check_manifest(path: &Path) {
+        let manifest = read_source(path).unwrap();
+        let mut runtime = false;
+        for line in manifest.lines().map(str::trim) {
+            if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                runtime = matches!(section, "dependencies" | "build-dependencies")
+                    || (section.starts_with("target.")
+                        && (section.ends_with(".dependencies")
+                            || section.ends_with(".build-dependencies")));
+            } else if runtime && let Some((key, value)) = line.split_once('=') {
+                let key = key.trim();
+                let forbidden = ["serde", "serde_json", "serde_core", "serde_derive"];
+                assert!(
+                    !forbidden.contains(&key)
+                        && !forbidden.iter().any(|name| value.contains(&format!("package = \"{name}\""))),
+                    "{} has a runtime Serde dependency: {line}",
+                    path.display(),
+                );
+            }
+        }
+    }
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    check_manifest(&root.join("Cargo.toml"));
+    let mut directories = vec![root.join("crates")];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if entry.file_type().unwrap().is_dir() && name != "target" && name != ".git" {
+                directories.push(entry.path());
+            } else if name == "Cargo.toml" {
+                check_manifest(&entry.path());
+            }
+        }
+    }
+    let source = read_source(root.join("crates/deadlib-render-core/src/lib.rs")).unwrap();
+    assert!(!source.contains("serde::") && !source.contains("#[serde("));
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [

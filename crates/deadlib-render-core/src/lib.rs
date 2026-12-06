@@ -321,8 +321,6 @@ impl<V> TextureHandleMap<V> {
     Debug,
     Default,
     PartialEq,
-    serde::Serialize,
-    serde::Deserialize,
     bytemuck::Pod,
     bytemuck::Zeroable,
 )]
@@ -337,15 +335,12 @@ pub struct MeshVertex {
     Copy,
     Debug,
     PartialEq,
-    serde::Serialize,
-    serde::Deserialize,
     bytemuck::Pod,
     bytemuck::Zeroable,
 )]
 pub struct TexturedMeshVertex {
     /// Object-space normal; w selects texgen (bit 0 primary, bit 1 additive).
     /// Bit 2 enables the secondary additive texture stage.
-    #[serde(default)]
     pub normal: [f32; 4],
     pub pos: [f32; 3],
     pub uv: [f32; 2],
@@ -490,8 +485,6 @@ impl Deref for TexturedMeshVertices {
     Copy,
     Debug,
     PartialEq,
-    serde::Serialize,
-    serde::Deserialize,
     bytemuck::Pod,
     bytemuck::Zeroable,
 )]
@@ -509,7 +502,7 @@ pub struct SpriteInstanceRaw {
 }
 
 /// Which winding to discard. Encoded identically in every mesh shader.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CullMode {
     #[default]
@@ -524,8 +517,6 @@ pub enum CullMode {
     Copy,
     Debug,
     PartialEq,
-    serde::Serialize,
-    serde::Deserialize,
     bytemuck::Pod,
     bytemuck::Zeroable,
 )]
@@ -540,15 +531,11 @@ pub struct TexturedMeshInstanceRaw {
     pub uv_tex_shift: [f32; 2],
     pub texture_mask: f32,
     /// CullMode encoded as a float: none=0, back=1, front=2.
-    #[serde(default)]
     pub cull_mode: f32,
     /// Affine object-to-eye transform, stored as rows for vertex attributes.
-    #[serde(default)]
     pub sphere_rows: [[f32; 4]; 3],
     /// Secondary texture scale.xy / offset.zw (shares the primary translation).
-    #[serde(default)]
     pub additive_uv: [f32; 4],
-    #[serde(default)]
     pub additive_texture: TextureHandle,
 }
 
