@@ -5305,6 +5305,19 @@ fn profile_and_player_option_masks_use_native_bit_masks() {
 }
 
 #[test]
+fn build_asset_copy_has_no_external_dependency() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest = read_source(root.join("Cargo.toml")).unwrap();
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let build = read_source(root.join("build.rs")).unwrap();
+    assert!(!manifest.contains("fs_extra"));
+    assert!(!lock.contains("name = \"fs_extra\""));
+    assert!(!build.contains("fs_extra"));
+    assert!(build.contains("asset_copy::copy_assets"));
+    assert!(root.join("build_support/copy_assets.rs").is_file());
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [
