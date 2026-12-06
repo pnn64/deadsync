@@ -542,6 +542,7 @@ const fn runtime_options(cfg: &Config) -> RuntimeOptions {
         delayed_back: cfg.delayed_back,
         three_key_navigation: cfg.three_key_navigation,
         use_fsrs: cfg.use_fsrs,
+        snek_sensor_debugging: cfg.snek_sensor_debugging,
         pac_drive_light_ordering: cfg.pac_drive_light_ordering,
         lights_simplify_bass: cfg.lights_simplify_bass,
         only_dedicated_menu_buttons: cfg.only_dedicated_menu_buttons,
@@ -694,6 +695,34 @@ mod tests {
     use super::*;
     use crate::ini::SimpleIni;
     use deadlib_render_core::BackendType;
+
+    #[test]
+    fn snek_sensor_debugging_preference_defaults_on_and_round_trips() {
+        let mut ini = SimpleIni::new();
+        ini.load_str(&build_default_app_config_file());
+        assert_eq!(ini.get("Options", "SnekSensorDebugging"), Some("1"));
+
+        let mut ini = SimpleIni::new();
+        ini.load_str("[Options]\nSnekSensorDebugging=0\n");
+        let cfg = crate::load::load_app_config(&ini, Config::default());
+        assert!(!cfg.snek_sensor_debugging);
+
+        let saved = build_saved_app_config_file(
+            &cfg,
+            &Keymap::default(),
+            "",
+            &[],
+            &[],
+            "",
+            "",
+            "",
+            "",
+        );
+        let mut reloaded = SimpleIni::new();
+        reloaded.load_str(&saved);
+        assert_eq!(reloaded.get("Options", "SnekSensorDebugging"), Some("0"));
+        assert!(!crate::load::load_app_config(&reloaded, Config::default()).snek_sensor_debugging);
+    }
 
     #[test]
     fn pad_stick_defaults_zero_and_preserves_float_seconds_on_round_trip() {

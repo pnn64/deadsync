@@ -4921,7 +4921,8 @@ impl App {
             );
         let snek_test_active =
             (standalone_snek_test || select_music_snek_test || evaluation_snek_test)
-            && frame_policy.game_flag == config::theme::GameFlag::Dance;
+            && frame_policy.game_flag == config::theme::GameFlag::Dance
+            && self.frame_config.snek_sensor_debugging;
         self.fsr_monitor.set_snek_test_active(snek_test_active);
         if snek_test_active {
             let snapshot = self.fsr_monitor.snek_sensor_snapshot();
