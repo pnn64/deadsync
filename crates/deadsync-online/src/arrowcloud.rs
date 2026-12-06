@@ -1,5 +1,8 @@
-use crate::network::{self, NetworkError};
 use crate::OnlineRequestError;
+use crate::network::{self, NetworkError};
+#[cfg(test)]
+use deadlib_serialize::json;
+use deadlib_serialize::json::Decode;
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_core::song_time::song_time_ns_to_seconds;
 use deadsync_gameplay::GameplayProfileData;
@@ -20,16 +23,13 @@ use deadsync_score::{
     LeaderboardPane, RejectReason, SUBMIT_RETRY_MAX_ATTEMPTS, ScoreBulkImportSummary,
     ScoreImportEndpoint, ScoreImportProgress, SubmitRetryState,
     arrowcloud_autosubmit_after_payload_decision, arrowcloud_autosubmit_player_decision,
-    arrowcloud_autosubmit_session_decision, arrowcloud_entry_flags, arrowcloud_leaderboard_entry,
-    arrowcloud_golf_leaderboard_entry, arrowcloud_leaderboard_pane, arrowcloud_pane_kind_from_type,
-    arrowcloud_score_from_retrieve_fields,
-    arrowcloud_submit_stats_from_live_or_results, arrowcloud_submit_ui_status,
-    arrowcloud_user_id, gameplay_run_failed,
-    log_arrowcloud_bulk_import_event, run_arrowcloud_bulk_import_pack_groups,
+    arrowcloud_autosubmit_session_decision, arrowcloud_entry_flags,
+    arrowcloud_golf_leaderboard_entry, arrowcloud_leaderboard_entry, arrowcloud_leaderboard_pane,
+    arrowcloud_pane_kind_from_type, arrowcloud_score_from_retrieve_fields,
+    arrowcloud_submit_stats_from_live_or_results, arrowcloud_submit_ui_status, arrowcloud_user_id,
+    gameplay_run_failed, log_arrowcloud_bulk_import_event, run_arrowcloud_bulk_import_pack_groups,
     set_arrowcloud_score_for_leaderboard, validate_score_import_credentials,
 };
-use serde::Deserializer;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -39,6 +39,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::Instant;
+
+mod read_wire;
+use read_wire::encode_retrieve_request;
+pub use read_wire::{
+    ArrowCloudLeaderboardEntry, ArrowCloudLeaderboardPane, ArrowCloudLeaderboardsApiResponse,
+    ArrowCloudRetrieveScoreEntry, ArrowCloudRetrieveScoresRequest,
+    ArrowCloudRetrieveScoresResponse, ArrowCloudUserApiResponse, ArrowCloudUserApiUser,
+};
 
 const ARROWCLOUD_API_BASE_URL: &str = "https://api.arrowcloud.dance";
 const ARROWCLOUD_USER_URL: &str = "https://api.arrowcloud.dance/user";
@@ -1360,7 +1368,7 @@ impl From<NetworkError> for ConnectionProbeError {
     }
 }
 
-fn get_arrowcloud_json<T: DeserializeOwned>(
+fn get_arrowcloud_json<T: for<'de> Decode<'de>>(
     api_url: &str,
     api_key: Option<&str>,
     query: Option<(&str, &str)>,
@@ -1381,7 +1389,7 @@ fn get_arrowcloud_json<T: DeserializeOwned>(
         .map_err(network::error_from_ureq)
         .map_err(OnlineRequestError::from)?;
     match response.status().as_u16() {
-        200 => network::read_json_body(response)
+        200 => network::read_native_json_body(response)
             .map(Some)
             .map_err(OnlineRequestError::from),
         404 => Ok(None),
@@ -1405,53 +1413,15 @@ pub fn fetch_leaderboards(
         return Ok(None);
     };
     let limit = limit.max(1).to_string();
-    get_arrowcloud_json(api_url.as_str(), Some(api_key), Some(("limit", limit.as_str())))
+    get_arrowcloud_json(
+        api_url.as_str(),
+        Some(api_key),
+        Some(("limit", limit.as_str())),
+    )
 }
 
 pub fn fetch_user(api_key: &str) -> Result<Option<ArrowCloudUserApiResponse>, OnlineRequestError> {
     get_arrowcloud_json(user_url(), Some(api_key), None)
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudRetrieveScoresRequest<'a> {
-    pub chart_hashes: &'a [String],
-    #[serde(serialize_with = "serialize_leaderboard_ids")]
-    pub leaderboard_ids: &'a [ArrowCloudLeaderboard],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<&'a str>,
-}
-
-fn serialize_leaderboard_ids<S: serde::Serializer>(
-    ids: &&[ArrowCloudLeaderboard],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(ids.iter().map(|id| id.id()))
-}
-
-#[derive(Deserialize, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudRetrieveScoresResponse {
-    #[serde(default)]
-    pub scores: HashMap<String, HashMap<String, ArrowCloudRetrieveScoreEntry>>,
-}
-
-#[derive(Deserialize, Debug, Default, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudRetrieveScoreEntry {
-    /// Score percent on a 0..100 scale (string in JSON, e.g. `"99.12"`).
-    /// `None` means the server returned an entry without a score field.
-    #[serde(default, deserialize_with = "de_optional_f64_from_string_or_number")]
-    pub score: Option<f64>,
-    #[serde(default)]
-    pub grade: Option<String>,
-    /// ISO-8601 / RFC-3339 timestamp string, e.g. `"2026-05-03T19:10:17.504Z"`.
-    #[serde(default)]
-    pub date: Option<String>,
-    #[serde(default, deserialize_with = "de_optional_i64_from_string_or_number")]
-    pub play_id: Option<i64>,
-    #[serde(default)]
-    pub is_fail: bool,
 }
 
 pub fn retrieve_scores(
@@ -1470,13 +1440,13 @@ pub fn retrieve_scores(
         .post(&retrieve_scores_url())
         .header("Content-Type", "application/json")
         .header("Authorization", &bearer)
-        .send_json(&body)
+        .send(encode_retrieve_request(&body))
         .map_err(network::error_from_ureq)
         .map_err(OnlineRequestError::from)?;
     if response.status().as_u16() != 200 {
         return Err(OnlineRequestError::HttpStatus(response.status().as_u16()));
     }
-    network::read_json_body(response).map_err(OnlineRequestError::from)
+    network::read_native_json_body(response).map_err(OnlineRequestError::from)
 }
 
 /// Convert one bulk-score entry into the shared `ArrowCloud` score cache type.
@@ -1635,62 +1605,6 @@ where
         should_cancel,
         log_arrowcloud_bulk_import_event,
     ))
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudLeaderboardsApiResponse {
-    #[serde(default)]
-    pub leaderboards: Vec<ArrowCloudLeaderboardPane>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudLeaderboardPane {
-    #[serde(default)]
-    pub r#type: String,
-    #[serde(default)]
-    pub scores: Vec<ArrowCloudLeaderboardEntry>,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub page: u32,
-    #[serde(default)]
-    pub has_next: bool,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub total_pages: u32,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudLeaderboardEntry {
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub rank: u32,
-    #[serde(default, deserialize_with = "de_f64_from_string_or_number")]
-    pub score: f64, // 0..100
-    #[serde(default)]
-    pub alias: String,
-    #[serde(default)]
-    pub date: String,
-    #[serde(default)]
-    pub user_id: String,
-    #[serde(default)]
-    pub is_rival: bool,
-    #[serde(default)]
-    pub is_self: bool,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudUserApiResponse {
-    pub user: ArrowCloudUserApiUser,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudUserApiUser {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub rival_user_ids: Vec<String>,
 }
 
 pub fn user_context_from_api(mut user: ArrowCloudUserApiUser) -> ArrowCloudUserContext {
@@ -2786,83 +2700,6 @@ pub(crate) fn tick_auto_submit_retries_from_app_frame(enabled: bool) -> bool {
     )
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum U32OrString {
-    U32(u32),
-    F64(f64),
-    String(String),
-}
-
-fn de_u32_from_string_or_number<'de, D>(deserializer: D) -> Result<u32, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<U32OrString>::deserialize(deserializer)? {
-        Some(U32OrString::U32(v)) => Ok(v),
-        Some(U32OrString::F64(v)) => Ok(v as u32),
-        Some(U32OrString::String(text)) => Ok(text.trim().parse::<u32>().unwrap_or(0)),
-        None => Ok(0),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum F64OrString {
-    F64(f64),
-    String(String),
-}
-
-fn de_f64_from_string_or_number<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<F64OrString>::deserialize(deserializer)? {
-        Some(F64OrString::F64(v)) => Ok(v),
-        Some(F64OrString::String(text)) => Ok(text.trim().parse::<f64>().unwrap_or(0.0)),
-        None => Ok(0.0),
-    }
-}
-
-fn de_optional_f64_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<F64OrString>::deserialize(deserializer)? {
-        Some(F64OrString::F64(v)) => Ok(Some(v)),
-        Some(F64OrString::String(text)) => Ok(text.trim().parse::<f64>().ok()),
-        None => Ok(None),
-    }
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(untagged)]
-enum StringOrNumber {
-    String(String),
-    I64(i64),
-    U64(u64),
-    F64(f64),
-}
-
-fn de_optional_i64_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<StringOrNumber>::deserialize(deserializer)? {
-        Some(StringOrNumber::I64(v)) => Ok(Some(v)),
-        Some(StringOrNumber::U64(v)) => Ok(i64::try_from(v).ok()),
-        Some(StringOrNumber::F64(v)) => {
-            if v.is_finite() && v >= i64::MIN as f64 && v <= i64::MAX as f64 {
-                Ok(Some(v as i64))
-            } else {
-                Ok(None)
-            }
-        }
-        Some(StringOrNumber::String(text)) => Ok(text.trim().parse::<i64>().ok()),
-        None => Ok(None),
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceLoginStartReq {
@@ -3304,7 +3141,7 @@ mod tests {
             leaderboard_ids: &ArrowCloudLeaderboard::ALL_GLOBAL,
             user_id: Some("user-1"),
         };
-        let raw = serde_json::to_string(&body).expect("serialize");
+        let raw = json::to_string(&body);
         assert_eq!(
             raw,
             r#"{"chartHashes":["006fb5c4890e98a2"],"leaderboardIds":[4,2,3],"userId":"user-1"}"#
@@ -3314,7 +3151,7 @@ mod tests {
             ..body
         };
         assert_eq!(
-            serde_json::to_string(&body).unwrap(),
+            json::to_string(&body),
             r#"{"chartHashes":["006fb5c4890e98a2"],"leaderboardIds":[4,2,3]}"#
         );
     }
@@ -3392,7 +3229,7 @@ mod tests {
             }]
         }"#;
         let decoded: ArrowCloudLeaderboardsApiResponse =
-            serde_json::from_str(raw).expect("deserialize");
+            json::decode_str(raw).expect("deserialize");
         let pane = &decoded.leaderboards[0];
         assert_eq!(pane.r#type, "HardEX");
         assert_eq!(pane.page, 2);
@@ -3405,7 +3242,7 @@ mod tests {
     #[test]
     fn user_response_deserializes_rival_ids() {
         let raw = r#"{"user":{"id":"self","rivalUserIds":["rival"]}}"#;
-        let decoded: ArrowCloudUserApiResponse = serde_json::from_str(raw).expect("deserialize");
+        let decoded: ArrowCloudUserApiResponse = json::decode_str(raw).expect("deserialize");
         assert_eq!(decoded.user.id, "self");
         assert_eq!(decoded.user.rival_user_ids, vec!["rival"]);
     }
@@ -3513,15 +3350,21 @@ mod tests {
             {"rank":"2","score":"4.10","alias":"RIVAL","userId":"rival","date":"2026-10-26T00:00:00.000Z","isSelf":false,"isRival":true}
         ],"page":1,"perPage":7,"hasNext":false,"total":2,"totalPages":1}]}"#;
         let decoded: ArrowCloudLeaderboardsApiResponse =
-            serde_json::from_str(raw).expect("deserialize");
+            json::decode_str(raw).expect("deserialize");
         let mut panes = panes_from_response(decoded);
         assert_eq!(panes.len(), 1);
         let (kind, page) = panes.remove(0);
         assert_eq!(kind, ArrowCloudPaneKind::Golf);
         let pane = pane_from_pages(kind, page, Vec::new(), None);
         assert_eq!(pane.name, "Golf (ArrowCloud)");
-        assert!(pane.personalized, "the server already flagged the player's own row");
-        assert_eq!(pane.entries[0].score, 3820.0, "strokes stay strokes, never a clamped percent");
+        assert!(
+            pane.personalized,
+            "the server already flagged the player's own row"
+        );
+        assert_eq!(
+            pane.entries[0].score, 3820.0,
+            "strokes stay strokes, never a clamped percent"
+        );
         assert!(pane.entries[0].is_self);
         assert_eq!(pane.entries[1].score, 4100.0);
         assert!(pane.entries[1].is_rival);
@@ -3652,8 +3495,7 @@ mod tests {
                 }
             }
         }"#;
-        let decoded: ArrowCloudRetrieveScoresResponse =
-            serde_json::from_str(raw).expect("deserialize");
+        let decoded: ArrowCloudRetrieveScoresResponse = json::decode_str(raw).expect("deserialize");
         assert_eq!(decoded.scores.len(), 2);
         assert!(decoded.scores["006fb5c4890e98a2"].contains_key("2"));
         assert!(decoded.scores["006fb5c4890e98a2"].contains_key("3"));
@@ -3663,8 +3505,7 @@ mod tests {
     #[test]
     fn retrieve_response_ignores_unknown_top_level_fields() {
         let raw = r#"{ "scores": {}, "extra": 42, "meta": { "x": 1 } }"#;
-        let decoded: ArrowCloudRetrieveScoresResponse =
-            serde_json::from_str(raw).expect("deserialize");
+        let decoded: ArrowCloudRetrieveScoresResponse = json::decode_str(raw).expect("deserialize");
         assert!(decoded.scores.is_empty());
     }
 
@@ -3675,8 +3516,7 @@ mod tests {
                 "abc": { "3": { "grade": "n/a" } }
             }
         }"#;
-        let decoded: ArrowCloudRetrieveScoresResponse =
-            serde_json::from_str(raw).expect("deserialize");
+        let decoded: ArrowCloudRetrieveScoresResponse = json::decode_str(raw).expect("deserialize");
         assert_eq!(decoded.scores["abc"]["3"].score, None);
     }
 
@@ -3820,7 +3660,7 @@ mod tests {
 
     #[test]
     fn retrieved_perfect_ex_score_displays_as_a_quint() {
-        let response: ArrowCloudRetrieveScoresResponse = serde_json::from_str(
+        let response: ArrowCloudRetrieveScoresResponse = json::decode_str(
             r#"{
                 "scores": {
                     "quint": {
@@ -4494,7 +4334,10 @@ mod tests {
         assert_eq!(requests[0].side, side);
         assert_eq!(requests[0].chart_hash.as_ref(), hash);
         assert_eq!(requests[0].token, 51);
-        assert_eq!(requests[0].urls[0].as_ref(), "https://cdn.example/result.png");
+        assert_eq!(
+            requests[0].urls[0].as_ref(),
+            "https://cdn.example/result.png"
+        );
 
         reset_submit_ui_status(side, hash);
         reset_submit_ui_status(stale_side, hash);

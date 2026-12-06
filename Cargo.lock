@@ -1238,6 +1238,7 @@ version = "0.1.0"
 name = "deadlib-net"
 version = "0.1.0"
 dependencies = [
+ "deadlib-serialize",
  "memchr",
  "serde",
  "ureq",
