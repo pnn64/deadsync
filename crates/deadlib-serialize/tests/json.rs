@@ -475,3 +475,80 @@ fn speculative_decode_rewinds_input_and_container_depth() {
     assert_eq!(json::decode_str::<Rows>(&input).unwrap().0, vec![7, 8]);
     assert!(json::decode_str::<Rows>(r#"[[["bad",]]],[[1]]]"#).is_err());
 }
+
+#[test]
+fn short_unsigned_decoder_preserves_integer_semantics_and_errors() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Fast32(u32);
+    impl<'a> json::Decode<'a> for Fast32 {
+        fn decode<const UTF8: bool>(
+            reader: &mut json::Reader<'a, UTF8>,
+        ) -> json::DecodeResult<Self> {
+            reader.read_u32().map(Self)
+        }
+    }
+    #[derive(Debug, PartialEq, Eq)]
+    struct Fast64(u64);
+    impl<'a> json::Decode<'a> for Fast64 {
+        fn decode<const UTF8: bool>(
+            reader: &mut json::Reader<'a, UTF8>,
+        ) -> json::DecodeResult<Self> {
+            reader.read_u64().map(Self)
+        }
+    }
+    let compare = |raw: &str| {
+        let a = json::decode_str::<u32>(raw).map_err(|e| e.to_string());
+        let b = json::decode_str::<Fast32>(raw)
+            .map(|v| v.0)
+            .map_err(|e| e.to_string());
+        assert_eq!(a, b, "{raw:?}");
+        let a = json::decode_str::<u64>(raw).map_err(|e| e.to_string());
+        let b = json::decode_str::<Fast64>(raw)
+            .map(|v| v.0)
+            .map_err(|e| e.to_string());
+        assert_eq!(a, b, "{raw:?}");
+    };
+    for raw in [
+        "",
+        "0",
+        "00",
+        "01",
+        "-0",
+        "-1",
+        "1.0",
+        "1e0",
+        "12345678e1",
+        "12345678.0",
+        "123456789",
+        "4294967295",
+        "4294967296",
+        "18446744073709551615",
+        "18446744073709551616",
+        "99999999",
+        " 12345678 ",
+        "12345678x",
+        "null",
+        "true",
+        "\"1\"",
+        "[]",
+        "{}",
+        "12345678,1",
+    ] {
+        compare(raw);
+    }
+    let mut n = 0x37fa_8173_u32;
+    for _ in 0..50_000 {
+        n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        compare(&(n % 100_000_000).to_string());
+    }
+    assert_eq!(
+        json::decode_str::<Vec<Fast32>>("[0,9,20261017,12345678,4294967295]").unwrap(),
+        vec![
+            Fast32(0),
+            Fast32(9),
+            Fast32(20261017),
+            Fast32(12345678),
+            Fast32(u32::MAX)
+        ]
+    );
+}

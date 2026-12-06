@@ -38,17 +38,17 @@
 //! - Worst frame cost: [`warm`] is a lock and a time check, and when a warm
 //!   is due a thread spawn. [`current`] is a lock and two `Arc` clones.
 
-use super::dates::{YEAR_DAYS, day_number};
 use crate::network;
-use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::fmt;
+use deadlib_serialize::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod wire;
+pub(super) use wire::{ChartFirsts, PackDates};
+use wire::{Meta, parse_chart_firsts, parse_pack_dates, validate_ignored};
 
 /// Where the site publishes them.
 pub(super) const LISTS_BASE: &str = "https://itgcontent.net/booster/";
@@ -72,31 +72,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 static AGENT: LazyLock<network::HttpAgent> =
     LazyLock::new(|| network::build_agent(network::AgentConfig { timeout: TIMEOUT }));
-
-/// `pack-dates.json`, as a rip reads it: each pack's upload and release
-/// (`YYYYMMDD`, or for a release known only to the year `YYYY`; 0 for none),
-/// and SMO's bulk days -- upload days on which at least two of the packs taken
-/// in were ones itgdb dates, and half or more of those were over a year old by
-/// then (relay `lib/packdates.ts` `weekly()`).
-#[derive(Debug, Default)]
-pub(super) struct PackDates {
-    pub packs: HashMap<u64, (u32, u32)>,
-    pub bulk: HashSet<u32>,
-}
-
-/// `chart-firsts.json`: the packs each song-by-a-charter is in, keyed as
-/// relay `chartKey` folds them (see `dates::chart_key`).
-#[derive(Debug, Default)]
-pub(super) struct ChartFirsts {
-    pub charts: HashMap<String, Vec<u64>>,
-}
-
-impl ChartFirsts {
-    /// The packs this key is in; empty when it is in one or none.
-    pub(super) fn packs(&self, key: &str) -> &[u64] {
-        self.charts.get(key).map_or(&[], Vec::as_slice)
-    }
-}
 
 /// What is loaded now. Either may be missing.
 #[derive(Clone, Debug, Default)]
@@ -346,31 +321,7 @@ fn check(name: &str, bytes: &[u8]) -> Result<(), String> {
         AUTHORS_FILE => super::authors::parse(bytes).map(|_| ()),
         PACK_DATES_FILE => parse_pack_dates(bytes).map(|_| ()),
         CHART_FIRSTS_FILE => parse_chart_firsts(bytes).map(|_| ()),
-        _ => serde_json::from_slice::<IgnoredAny>(bytes)
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
-    }
-}
-
-/// The sidecar beside each copy.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Meta {
-    /// The validators the site sent with the copy, sent back to ask whether
-    /// it changed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    etag: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_modified: Option<String>,
-    /// When the site last gave or confirmed the copy, Unix seconds.
-    #[serde(default)]
-    fetched_at: u64,
-}
-
-impl Meta {
-    /// A stamp from the future means the clock moved back, and is not
-    /// trusted.
-    fn is_fresh(&self, now: u64, max_age: Duration) -> bool {
-        self.fetched_at <= now && now - self.fetched_at < max_age.as_secs()
+        _ => validate_ignored(bytes),
     }
 }
 
@@ -558,7 +509,7 @@ fn read_copy<T>(
     };
     let meta = std::fs::read(meta_path(dir, name))
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| json::decode_slice(&bytes).ok())
         .unwrap_or_default();
     Some(OnDisk { value, meta })
 }
@@ -572,7 +523,7 @@ fn save(dir: &Path, name: &str, bytes: &[u8], meta: &Meta) -> std::io::Result<()
 }
 
 fn write_meta(dir: &Path, name: &str, meta: &Meta) -> std::io::Result<()> {
-    let text = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    let text = json::to_vec(meta);
     write_atomic(&meta_path(dir, name), &text)
 }
 
@@ -629,121 +580,11 @@ fn unix_now() -> u64 {
 
 // ------------------------------------------------------------- the parsing
 
-#[derive(Deserialize)]
-struct PackDatesFile {
-    packs: Vec<PackRow>,
-}
-
-/// `[id, uploaded, released]`; anything after is a later addition, passed
-/// over.
-struct PackRow(u64, u32, u32);
-
-impl<'de> Deserialize<'de> for PackRow {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Row;
-        impl<'de> Visitor<'de> for Row {
-            type Value = PackRow;
-            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-                out.write_str("[pack id, uploaded, released]")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<PackRow, A::Error> {
-                let id = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                let uploaded = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-                let released = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(PackRow(id, uploaded, released))
-            }
-        }
-        deserializer.deserialize_seq(Row)
-    }
-}
-
-/// `pack-dates.json`: `{"packs": [[id, uploaded, released], ...]}`, and the
-/// bulk days counted from it as relay `weekly()` counts them -- every row,
-/// its dates as written.
-fn parse_pack_dates(bytes: &[u8]) -> Result<PackDates, String> {
-    let file: PackDatesFile = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    if file.packs.is_empty() {
-        return Err("it lists no packs".to_owned());
-    }
-    let mut packs = HashMap::with_capacity(file.packs.len());
-    // Upload day -> (packs itgdb dates, of them over a year old by then).
-    let mut tally: HashMap<u32, (u32, u32)> = HashMap::new();
-    for PackRow(id, uploaded, released) in file.packs {
-        packs.insert(id, (uploaded, released));
-        if uploaded == 0 || released == 0 {
-            continue;
-        }
-        let day = tally.entry(uploaded).or_default();
-        day.0 += 1;
-        if day_number(uploaded) - day_number(released) > YEAR_DAYS {
-            day.1 += 1;
-        }
-    }
-    let bulk = tally
-        .into_iter()
-        .filter(|&(_, (dated, old))| dated >= 2 && old * 2 >= dated)
-        .map(|(day, _)| day)
-        .collect();
-    Ok(PackDates { packs, bulk })
-}
-
-#[derive(Deserialize)]
-struct ChartFirstsFile {
-    charts: Vec<ChartRow>,
-}
-
-/// `["key", pack id, pack id, ...]`.
-struct ChartRow(String, Vec<u64>);
-
-impl<'de> Deserialize<'de> for ChartRow {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Row;
-        impl<'de> Visitor<'de> for Row {
-            type Value = ChartRow;
-            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-                out.write_str("[key, pack id, ...]")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ChartRow, A::Error> {
-                let key = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                let mut packs = Vec::new();
-                while let Some(id) = seq.next_element()? {
-                    packs.push(id);
-                }
-                Ok(ChartRow(key, packs))
-            }
-        }
-        deserializer.deserialize_seq(Row)
-    }
-}
-
-/// `chart-firsts.json`: `{"charts": [["key", id, ...], ...]}`. A key listed
-/// twice keeps its last row, as the relay's map does.
-fn parse_chart_firsts(bytes: &[u8]) -> Result<ChartFirsts, String> {
-    let file: ChartFirstsFile = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    if file.charts.is_empty() {
-        return Err("it lists no charts".to_owned());
-    }
-    let charts = file
-        .charts
-        .into_iter()
-        .map(|ChartRow(key, packs)| (key, packs))
-        .collect();
-    Ok(ChartFirsts { charts })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
 
     /// Rows of the live `pack-dates.json`, and one made up (pack 40) so that
     /// 2016-09-13 took in three packs itgdb dates, two of them years old: a
@@ -806,7 +647,7 @@ mod tests {
 
         fn meta(&self, name: &str) -> Option<Meta> {
             let bytes = std::fs::read(meta_path(&self.0, name)).ok()?;
-            serde_json::from_slice(&bytes).ok()
+            json::decode_slice(&bytes).ok()
         }
     }
 

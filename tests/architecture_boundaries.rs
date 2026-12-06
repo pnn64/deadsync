@@ -5295,6 +5295,19 @@ fn rip_chart_and_author_readers_use_native_json() {
 }
 
 #[test]
+fn rip_list_and_cache_readers_use_native_json() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let owner = root.join("crates/deadsync-online/src/rip_packs");
+    for file in ["lists.rs", "lists/wire.rs"] {
+        let source = read_source(owner.join(file)).unwrap();
+        assert!(!source.contains("serde::") && !source.contains("serde_json::"));
+    }
+    let wire = read_source(owner.join("lists/wire.rs")).unwrap();
+    assert!(wire.contains("read_u32") && wire.contains("read_u64"));
+    assert!(root.join("tools/json-reference/tests/rip_lists.rs").is_file());
+}
+
+#[test]
 fn internal_inline_collections_are_owned_by_deadlib_collection() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");
