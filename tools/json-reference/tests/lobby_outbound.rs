@@ -304,33 +304,40 @@ mod old {
     }
 }
 
+#[path = "lobby_support/ordered.rs"]
+mod ordered_reference;
 use old::LobbySongInfo;
+use ordered_reference::native_value;
 use serde_json::{Value, json};
 
 fn compare_value(value: &Value, event: &str, code: &str, password: &str) {
+    let native = native_value(value);
     assert_eq!(
         old::outbound_event_text(event, value),
-        native::outbound_event_text(event, value)
+        native::outbound_event_text(event, &native)
     );
     assert_eq!(
         serde_json::to_string_pretty(&old::OutboundEnvelope { event, data: value }).unwrap(),
-        deadlib_serialize::json::to_string_pretty(&native::OutboundEnvelope { event, data: value })
+        deadlib_serialize::json::to_string_pretty(&native::OutboundEnvelope {
+            event,
+            data: &native
+        })
     );
     assert_eq!(
         old::create_lobby_text(value, password),
-        native::create_lobby_text(value, password)
+        native::create_lobby_text(&native, password)
     );
     assert_eq!(
         old::join_lobby_text(value, code, password),
-        native::join_lobby_text(value, code, password)
+        native::join_lobby_text(&native, code, password)
     );
     assert_eq!(
         old::update_machine_text(value),
-        native::update_machine_text(value)
+        native::update_machine_text(&native)
     );
     assert_eq!(
         old::machine_state_signature(code, value),
-        native::machine_state_signature(code, value)
+        native::machine_state_signature(code, &native)
     );
 }
 
@@ -348,7 +355,7 @@ fn arbitrary_ordered_payloads_and_escapes_match_exact_wire_and_signature() {
     );
     let data = json!({"z":1,"a":2,"nested":{"z":3,"b":4,"a":5}});
     assert_eq!(
-        native::outbound_event_text("custom", &data),
+        native::outbound_event_text("custom", &native_value(&data)),
         r#"{"event":"custom","data":{"z":1,"a":2,"nested":{"z":3,"b":4,"a":5}}}"#
     );
     let controls = (0..32).map(|n| char::from(n as u8)).collect::<String>();
@@ -449,7 +456,7 @@ fn real_machine_payload_shapes_preserve_nulls_order_and_float_widening() {
         }
     }
     let machine = old::lobby_machine_state_value(Some(player(1, Some(99.15), None, false)), None);
-    let text = native::update_machine_text(&machine);
+    let text = native::update_machine_text(&native_value(&machine));
     assert!(text.contains(r#""score":99.1500015258789"#));
     assert!(text.contains(r#""player2":null"#));
 }
@@ -525,7 +532,7 @@ fn signature_cache_retains_prepared_commit_and_invalidation_behavior() {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
         let v = &states[(state >> 32) as usize % states.len()];
         let code = if state & 1 == 0 { "ROOM" } else { "OTHER" };
-        assert_eq!(a.prepare(code, v), b.prepare(code, v));
+        assert_eq!(a.prepare(code, v), b.prepare(code, &native_value(v)));
         if state & 2 != 0 {
             a.commit_prepared();
             b.commit_prepared();
@@ -538,9 +545,71 @@ fn signature_cache_retains_prepared_commit_and_invalidation_behavior() {
 }
 
 #[test]
+fn programmatic_ordered_payloads_keep_duplicate_positions_and_widen_f32() {
+    use deadlib_serialize::json::{self, OrderedValue};
+    let mut expected = serde_json::Map::new();
+    let mut fields = Vec::new();
+    for i in 0..128 {
+        let key = format!("key{i}");
+        expected.insert(key.clone(), json!(i));
+        fields.push((key, OrderedValue::from(i)));
+    }
+    for (key, value) in [("key0", 42), ("key99", 99), ("key127", -1)] {
+        expected.insert(key.to_owned(), json!(value));
+        fields.push((key.to_owned(), value.into()));
+    }
+    let expected = Value::Object(expected);
+    let actual = OrderedValue::object(fields);
+    assert_eq!(
+        serde_json::to_string(&expected).unwrap(),
+        json::to_string(&actual)
+    );
+    assert_eq!(
+        serde_json::to_string_pretty(&expected).unwrap(),
+        json::to_string_pretty(&actual)
+    );
+    assert_eq!(
+        old::update_machine_text(&expected),
+        native::update_machine_text(&actual)
+    );
+    assert_eq!(
+        old::machine_state_signature("ROOM", &expected),
+        native::machine_state_signature("ROOM", &actual)
+    );
+
+    let mut bits = 0x9242_624du32;
+    for _ in 0..10000 {
+        bits ^= bits << 13;
+        bits ^= bits >> 17;
+        bits ^= bits << 5;
+        let value = f32::from_bits(bits);
+        let expected = json!({"score":value, "exScore":-value});
+        let actual = OrderedValue::object([("score", value.into()), ("exScore", (-value).into())]);
+        assert_eq!(
+            old::update_machine_text(&expected),
+            native::update_machine_text(&actual)
+        );
+    }
+
+    let owned = {
+        let input = String::from(r#"{"z":"borrowed","a":[-0.0,"\u00e9"],"z":"last"}"#);
+        json::decode_str::<OrderedValue<'_>>(&input)
+            .unwrap()
+            .into_owned()
+    };
+    let expected: Value =
+        serde_json::from_str(r#"{"z":"borrowed","a":[-0.0,"\u00e9"],"z":"last"}"#).unwrap();
+    assert_eq!(
+        old::update_machine_text(&expected),
+        native::update_machine_text(&owned)
+    );
+}
+
+#[test]
 fn outbound_runtime_writes_native_without_converting_ordered_payloads() {
     let source = include_str!("../../../crates/deadsync-online/src/lobbies/outbound_wire.rs");
-    assert!(source.contains("impl Encode for OrderedValue"));
+    assert!(source.contains("impl LobbyMachineWire for OrderedValue"));
+    assert!(!source.contains("serde_json"));
     assert!(!source.contains("serde_json::to_string"));
     assert!(!source.contains("serde_json::to_value"));
     assert!(!source.contains("serde::Serialize"));

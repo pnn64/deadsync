@@ -1,4 +1,4 @@
-//! Typed local lobby state, independent of the transitional dynamic hook.
+//! Typed local lobby state, independent of the dynamic hook.
 use super::{PlayerSide, lobby_profile_name};
 use deadlib_serialize::{
     json::{self, Encode, Writer},
@@ -185,8 +185,8 @@ impl Encode for LobbyMachineState {
 }
 
 /// A machine payload that can append one complete compact JSON value.
-/// The normal provider uses the typed state; legacy/custom providers can
-/// retain their existing insertion-ordered arbitrary Value payloads.
+/// The normal provider uses the typed state; custom providers can return
+/// native insertion-ordered arbitrary JSON payloads.
 pub trait LobbyMachineWire {
     #[doc(hidden)]
     fn append_machine_json(&self, out: &mut String);

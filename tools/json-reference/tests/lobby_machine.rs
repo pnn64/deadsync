@@ -249,8 +249,11 @@ mod old {
     }
 }
 
+#[path = "lobby_support/ordered.rs"]
+mod ordered_reference;
 use native::LobbyMachineWire;
 use old::{LobbySongInfo, lobby_profile_name};
+use ordered_reference::native_value;
 use serde_json::{Value, json};
 
 macro_rules! stats {
@@ -302,6 +305,7 @@ macro_rules! local {
     }};
 }
 fn compare(expected: &Value, actual: &native::LobbyMachineState) {
+    let expected_native = native_value(expected);
     assert_eq!(
         serde_json::to_string(expected).unwrap(),
         deadlib_serialize::json::to_string(actual)
@@ -311,23 +315,23 @@ fn compare(expected: &Value, actual: &native::LobbyMachineState) {
         deadlib_serialize::json::to_string_pretty(actual)
     );
     assert_eq!(
-        wire::update_machine_text(expected),
+        wire::update_machine_text(&expected_native),
         wire::update_machine_text(actual)
     );
     assert_eq!(
-        wire::create_lobby_text(expected, "P\"\\\u{0}\u{e9}"),
+        wire::create_lobby_text(&expected_native, "P\"\\\u{0}\u{e9}"),
         wire::create_lobby_text(actual, "P\"\\\u{0}\u{e9}")
     );
     assert_eq!(
-        wire::join_lobby_text(expected, "R\u{1f3b5}", "PASS"),
+        wire::join_lobby_text(&expected_native, "R\u{1f3b5}", "PASS"),
         wire::join_lobby_text(actual, "R\u{1f3b5}", "PASS")
     );
     assert_eq!(
-        wire::machine_state_signature("ROOM", expected),
+        wire::machine_state_signature("ROOM", &expected_native),
         wire::machine_state_signature("ROOM", actual)
     );
     assert_eq!(
-        wire::machine_state_signature("R|\u{1f3b5}", expected),
+        wire::machine_state_signature("R|\u{1f3b5}", &expected_native),
         wire::machine_state_signature("R|\u{1f3b5}", actual)
     );
 }
@@ -469,26 +473,26 @@ fn typed_and_legacy_custom_signatures_interoperate_without_order_loss() {
     let mut cache = wire::MachineStateSignatureCache::default();
     assert!(!cache.prepare("ROOM", &typed));
     cache.commit_prepared();
-    assert!(cache.prepare("ROOM", &legacy));
+    assert!(cache.prepare("ROOM", &native_value(&legacy)));
     let mut reordered = serde_json::Map::new();
     reordered.insert("player2".into(), Value::Null);
     reordered.insert("player1".into(), legacy["player1"].clone());
     let reordered = Value::Object(reordered);
-    assert!(!cache.prepare("ROOM", &reordered));
+    assert!(!cache.prepare("ROOM", &native_value(&reordered)));
     cache.commit_prepared();
     assert!(!cache.prepare("ROOM", &typed));
     cache.commit_prepared();
-    assert!(cache.prepare("ROOM", &legacy));
+    assert!(cache.prepare("ROOM", &native_value(&legacy)));
     cache.invalidate();
     assert!(!cache.prepare("ROOM", &typed));
     let arbitrary = json!({"z":["\u{e9}",1,true,null],"a":{"second":2,"first":1}});
     assert_eq!(
-        wire::update_machine_text(&arbitrary),
+        wire::update_machine_text(&native_value(&arbitrary)),
         serde_json::to_string(&json!({"event":"updateMachine","data":{"machine":arbitrary}}))
             .unwrap()
     );
     assert_eq!(
-        wire::machine_state_signature("ROOM", &arbitrary),
+        wire::machine_state_signature("ROOM", &native_value(&arbitrary)),
         format!("ROOM|{arbitrary}")
     );
 }

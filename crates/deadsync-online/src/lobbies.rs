@@ -1,4 +1,4 @@
-use serde_json::Value;
+use deadlib_serialize::json::OrderedValue;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::io::ErrorKind;
@@ -770,8 +770,13 @@ pub const fn reconnect_delay(attempt: u32) -> Duration {
     })
 }
 
-pub type LocalMachineStateFn =
-    fn(&str, bool, bool, Option<&MachinePlayerStats>, Option<&MachinePlayerStats>) -> Value;
+pub type LocalMachineStateFn = fn(
+    &str,
+    bool,
+    bool,
+    Option<&MachinePlayerStats>,
+    Option<&MachinePlayerStats>,
+) -> OrderedValue<'static>;
 pub type MalformedLobbyPayloadFn = fn(Option<&str>, &str, &str);
 
 #[derive(Clone, Copy)]
@@ -1584,6 +1589,15 @@ fn runtime_handle_text_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+
+    fn native_value(value: &Value) -> OrderedValue<'static> {
+        deadlib_serialize::json::decode_str::<OrderedValue<'_>>(
+            &serde_json::to_string(value).unwrap(),
+        )
+        .unwrap()
+        .into_owned()
+    }
 
     static TEST_MACHINE_STATE_CALLS: AtomicU64 = AtomicU64::new(0);
 
@@ -1593,8 +1607,8 @@ mod tests {
         _p2_ready: bool,
         _p1_stats: Option<&MachinePlayerStats>,
         _p2_stats: Option<&MachinePlayerStats>,
-    ) -> Value {
-        serde_json::json!({})
+    ) -> OrderedValue<'static> {
+        OrderedValue::empty_object()
     }
 
     fn counting_machine_state(
@@ -1603,7 +1617,7 @@ mod tests {
         p2_ready: bool,
         p1_stats: Option<&MachinePlayerStats>,
         p2_stats: Option<&MachinePlayerStats>,
-    ) -> Value {
+    ) -> OrderedValue<'static> {
         TEST_MACHINE_STATE_CALLS.fetch_add(1, Ordering::Relaxed);
         test_machine_state(screen_name, p1_ready, p2_ready, p1_stats, p2_stats)
     }
@@ -2278,7 +2292,7 @@ mod tests {
         *RUNTIME_COMMAND_TX.lock().unwrap() = Some(tx);
         {
             let mut cache = RUNTIME_MACHINE_STATE_CACHE.lock().unwrap();
-            let machine = serde_json::json!({});
+            let machine = OrderedValue::empty_object();
             assert!(!cache.signatures.prepare("ABCD", &machine));
             cache.signatures.commit_prepared();
         }
@@ -2357,10 +2371,13 @@ mod tests {
 
     #[test]
     fn machine_state_update_command_skips_unjoined_and_duplicates() {
-        let machine = serde_json::json!({
-            "player1": {"profileName": "[DS] Alice"},
-            "player2": null
-        });
+        let machine = OrderedValue::object([
+            (
+                "player1",
+                OrderedValue::object([("profileName", "[DS] Alice".into())]),
+            ),
+            ("player2", OrderedValue::Null),
+        ]);
         let snapshot = Snapshot {
             connection: ConnectionState::Connected,
             joined_lobby: Some(JoinedLobby {
@@ -2437,13 +2454,17 @@ mod tests {
         };
 
         let action = lobby_command_action(&command, |screen, p1_ready, p2_ready, p1, p2| {
-            serde_json::json!({
-                "screen": screen,
-                "p1Ready": p1_ready,
-                "p2Ready": p2_ready,
-                "p1Score": p1.and_then(|stats| stats.score),
-                "p2Present": p2.is_some(),
-            })
+            OrderedValue::object([
+                ("screen", screen.to_owned().into()),
+                ("p1Ready", p1_ready.into()),
+                ("p2Ready", p2_ready.into()),
+                (
+                    "p1Score",
+                    p1.and_then(|stats| stats.score)
+                        .map_or(OrderedValue::Null, OrderedValue::from),
+                ),
+                ("p2Present", p2.is_some().into()),
+            ])
         });
 
         let LobbyCommandAction::Send(text) = action else {
@@ -2458,7 +2479,7 @@ mod tests {
         assert_eq!(payload["data"]["machine"]["p2Present"], false);
         assert_eq!(
             lobby_command_action(&LobbyCommand::Disconnect, |_, _, _, _, _| {
-                serde_json::json!({})
+                OrderedValue::empty_object()
             }),
             LobbyCommandAction::Close
         );
@@ -2701,10 +2722,7 @@ mod tests {
 
     #[test]
     fn outbound_envelope_serializes_event_and_data() {
-        let data = serde_json::json!({
-            "code": "ABCD",
-            "password": "1234",
-        });
+        let data = OrderedValue::object([("code", "ABCD".into()), ("password", "1234".into())]);
 
         let text = outbound_event_text(EVENT_JOIN_LOBBY, &data);
         let value: serde_json::Value = serde_json::from_str(text.as_str()).expect("json");
@@ -2725,20 +2743,21 @@ mod tests {
             "player2": null
         });
 
+        let native_machine = native_value(&machine);
         let search: serde_json::Value =
             serde_json::from_str(search_lobby_text().as_str()).expect("search json");
         assert_eq!(search["event"], EVENT_SEARCH_LOBBY);
         assert_eq!(search["data"], serde_json::json!({}));
 
         let create: serde_json::Value =
-            serde_json::from_str(create_lobby_text(&machine, "ABCD").as_str())
+            serde_json::from_str(create_lobby_text(&native_machine, "ABCD").as_str())
                 .expect("create json");
         assert_eq!(create["event"], EVENT_CREATE_LOBBY);
         assert_eq!(create["data"]["machine"], machine);
         assert_eq!(create["data"]["password"], "ABCD");
 
         let join: serde_json::Value =
-            serde_json::from_str(join_lobby_text(&machine, "ROOM", "WXYZ").as_str())
+            serde_json::from_str(join_lobby_text(&native_machine, "ROOM", "WXYZ").as_str())
                 .expect("join json");
         assert_eq!(join["event"], EVENT_JOIN_LOBBY);
         assert_eq!(join["data"]["machine"], machine);
@@ -2751,7 +2770,8 @@ mod tests {
         assert_eq!(leave["data"], serde_json::json!({}));
 
         let update: serde_json::Value =
-            serde_json::from_str(update_machine_text(&machine).as_str()).expect("update json");
+            serde_json::from_str(update_machine_text(&native_machine).as_str())
+                .expect("update json");
         assert_eq!(update["event"], EVENT_UPDATE_MACHINE);
         assert_eq!(update["data"]["machine"], machine);
     }

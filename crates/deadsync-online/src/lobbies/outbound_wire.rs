@@ -1,126 +1,55 @@
-//! Native lobby message writers. The temporary ordered-Value adapter keeps
-//! legacy/custom state hooks intact; local state is encoded directly.
+//! Native lobby message writers. Typed and arbitrary ordered payloads
+//! share the same compact and pretty-capable codec.
 use super::{LobbyMachineWire, LobbySongInfo};
 use deadlib_serialize::{
-    json::{self, Encode, Number, Writer},
+    json::{self, Encode, OrderedValue, Writer},
     json_field,
 };
-use serde_json::Value;
-
-/// The existing app's Serde Value objects use insertion order. Borrow the
-/// tree and emit it directly in that order, without copying or sorting keys.
-struct OrderedValue<'a>(&'a Value);
-
-impl Encode for OrderedValue<'_> {
-    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
-        match self.0 {
-            Value::Null => writer.null(),
-            Value::Bool(value) => writer.boolean(*value),
-            Value::Number(value) => {
-                if let Some(value) = value.as_u64() {
-                    writer.number(Number::from(value));
-                } else if let Some(value) = value.as_i64() {
-                    writer.number(Number::from(value));
-                } else {
-                    // Without arbitrary_precision, every remaining Number
-                    // is a finite f64. Preserve the full float spelling.
-                    writer.float64(value.as_f64().expect("finite JSON number"));
-                }
-            }
-            Value::String(value) => writer.string(value),
-            Value::Array(values) => writer.array(|array| {
-                for value in values {
-                    array.element(&OrderedValue(value));
-                }
-            }),
-            Value::Object(values) => writer.object(|object| {
-                for (key, value) in values {
-                    object.field(key, &OrderedValue(value));
-                }
-            }),
-        }
-    }
-}
 
 #[derive(Debug)]
 pub struct OutboundEnvelope<'a> {
     pub event: &'a str,
-    pub data: &'a Value,
+    pub data: &'a OrderedValue<'a>,
 }
 
 impl Encode for OutboundEnvelope<'_> {
     fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
         writer.object(|object| {
             object.field_name(json_field!("event"), self.event);
-            object.field_name(json_field!("data"), &OrderedValue(self.data));
+            object.field_name(json_field!("data"), self.data);
         });
     }
 }
 
-// Two local players with score/judgment fields can exceed 700 bytes.
-// Estimate a bounded capacity from the first two object fields; custom
-// hooks with arbitrary shapes simply grow the output when needed.
+// Keep the original capacity for scalar/array payloads. For objects,
+// account for the first two player fields, long strings in those slots,
+// and a bounded estimate for additional fields.
 #[inline]
-fn machine_capacity(machine: &Value) -> usize {
-    let Some(fields) = machine.as_object() else {
+fn machine_capacity(machine: &OrderedValue<'_>) -> usize {
+    let OrderedValue::Object(fields) = machine else {
         return 128;
     };
-    let mut values = fields.values();
-    let first = values.next().is_some_and(Value::is_object);
-    let second = values.next().is_some_and(Value::is_object);
-    128 + (usize::from(first) + usize::from(second)) * 384
+    let Some((_, first)) = fields.first() else {
+        return 128;
+    };
+    let first = field_capacity(first);
+    let second = fields.get(1).map_or(0, |(_, value)| field_capacity(value));
+    128 + first + second + fields.len().saturating_sub(2).min(2730) * 24
 }
 
-// The legacy machine hook only needs compact JSON. Keep it on a direct
-// recursive append path without the general pretty-capable visitor state.
-fn append_compact_machine_value(out: &mut String, value: &Value) {
+#[inline]
+fn field_capacity(value: &OrderedValue<'_>) -> usize {
     match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-        Value::Number(value) => {
-            if let Some(value) = value.as_u64() {
-                json::append(out, &value);
-            } else if let Some(value) = value.as_i64() {
-                json::append(out, &value);
-            } else {
-                json::append(out, &value.as_f64().expect("finite JSON number"));
-            }
-        }
-        Value::String(value) => json::append_string(out, value),
-        Value::Array(values) => {
-            out.push('[');
-            if let Some((first, rest)) = values.split_first() {
-                append_compact_machine_value(out, first);
-                for value in rest {
-                    out.push(',');
-                    append_compact_machine_value(out, value);
-                }
-            }
-            out.push(']');
-        }
-        Value::Object(values) => {
-            out.push('{');
-            let mut entries = values.iter();
-            if let Some((key, value)) = entries.next() {
-                json::append_string(out, key);
-                out.push(':');
-                append_compact_machine_value(out, value);
-                for (key, value) in entries {
-                    out.push(',');
-                    json::append_string(out, key);
-                    out.push(':');
-                    append_compact_machine_value(out, value);
-                }
-            }
-            out.push('}');
-        }
+        OrderedValue::Object(_) => 384,
+        OrderedValue::String(text) if text.len() > 128 => text.len().min(32768) * 2,
+        _ => 0,
     }
 }
 
-impl LobbyMachineWire for Value {
+impl LobbyMachineWire for OrderedValue<'_> {
     #[inline(always)]
     fn append_machine_json(&self, out: &mut String) {
-        append_compact_machine_value(out, self);
+        json::append(out, self);
     }
     #[inline(always)]
     fn machine_json_capacity(&self) -> usize {
@@ -129,7 +58,7 @@ impl LobbyMachineWire for Value {
 }
 
 #[must_use]
-pub fn outbound_event_text(event: &str, data: &Value) -> String {
+pub fn outbound_event_text(event: &str, data: &OrderedValue<'_>) -> String {
     let mut out = String::with_capacity(machine_capacity(data) + event.len());
     json::append(&mut out, &OutboundEnvelope { event, data });
     out
