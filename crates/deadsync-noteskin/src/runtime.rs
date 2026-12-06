@@ -1335,7 +1335,7 @@ pub fn itg_apply_child_actor_commands<T>(
             let mut parents: Vec<HashMap<String, String>> = sprite
                 .commands
                 .get(actor::ITG_PARENT_COMMANDS)
-                .and_then(|value| serde_json::from_str(value).ok())
+                .and_then(|value| deadlib_serialize::json::decode_str(value).ok())
                 .unwrap_or_default();
             let mut parent = HashMap::new();
             for commands in command_sets {
@@ -1349,7 +1349,7 @@ pub fn itg_apply_child_actor_commands<T>(
                 parents.push(parent);
                 sprite.commands.insert(
                     actor::ITG_PARENT_COMMANDS.into(),
-                    serde_json::to_string(&parents).expect("actor commands serialize"),
+                    deadlib_serialize::json::to_string(&parents),
                 );
             }
         } else {

@@ -11,6 +11,7 @@ Run from the repository root:
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test parity -- --test-threads=1 --nocapture
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test typed
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test probe
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test noteskin_pack
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features device-schemas --test device_schemas
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features updater-schemas --test release_cache_journal
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
@@ -47,6 +48,11 @@ alongside the original Serde release, cache and journal definitions. It
 compares checked-in release fixtures, filtering, legacy defaults, exact
 parse diagnostics, path handling and persisted bytes. It also checks
 that unrepresentable native paths cause the same serialization error.
+
+The noteskin suite compiles the native strict pack schema alongside the
+original Serde schema. It compares manifest bytes, required/defaulted
+fields, unknown and repeated fields, malformed input, and native hash-map
+command JSON (including iteration order, escaped keys and duplicate keys).
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

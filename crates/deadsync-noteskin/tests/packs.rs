@@ -166,7 +166,8 @@ fn cache_identity_is_canonical_and_changes_with_selection_or_pack_revision() {
         pack.runtime_key(&a),
         pack.runtime_key(&Selection::parse("sample-cel").unwrap())
     );
-    let mut manifest = serde_json::to_value(&pack.manifest).unwrap();
+    let mut manifest =
+        serde_json::from_slice::<Value>(&deadlib_serialize::json::to_vec(&pack.manifest)).unwrap();
     manifest["version"] = "2".into();
     fixture.write(&manifest);
     let updated = InstalledPack::load(&fixture.0).unwrap();
@@ -223,7 +224,8 @@ fn invalid_manifests_and_escaping_paths_are_rejected() {
     ] {
         assert!(Selection::parse(raw).is_err(), "{raw}");
     }
-    let mut manifest = serde_json::to_value(&pack.manifest).unwrap();
+    let mut manifest =
+        serde_json::from_slice::<Value>(&deadlib_serialize::json::to_vec(&pack.manifest)).unwrap();
     manifest["skins"][0]["options"][0]["files"][0]["source"] = "../outside.png".into();
     fixture.write(&manifest);
     assert!(InstalledPack::load(&fixture.0).is_err());

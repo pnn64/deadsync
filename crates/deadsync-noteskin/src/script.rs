@@ -1512,7 +1512,7 @@ pub fn itg_active_parent_model_programs(
 ) -> Option<Arc<[ModelDrawProgram]>> {
     let parents: Vec<HashMap<String, String>> = commands
         .get(crate::actor::ITG_PARENT_COMMANDS)
-        .and_then(|value| serde_json::from_str(value).ok())?;
+        .and_then(|value| deadlib_serialize::json::decode_str(value).ok())?;
     (!parents.is_empty()).then(|| {
         parents
             .iter()
