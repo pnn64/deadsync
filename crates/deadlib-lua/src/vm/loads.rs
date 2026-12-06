@@ -82,6 +82,15 @@ impl Spare {
         crate::compiler::evaluate_direct_scalar(bytes, &mut self.compiler, builtin_assert, room)
     }
 
+    pub(super) fn evaluate_direct_effects(
+        &mut self,
+        bytes: &[u8],
+        env: &mut dyn crate::compiler::ScalarEnvironment,
+        room: usize,
+    ) -> Result<Option<crate::compiler::DirectOutput>, Error> {
+        crate::compiler::evaluate_direct_effects(bytes, &mut self.compiler, env, room)
+    }
+
     pub(super) fn has_recent_source(
         &self,
         source: StringId,

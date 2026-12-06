@@ -2608,6 +2608,19 @@ impl Table {
     /// Update a validated string slot without growing the hash part.
     /// The caller must handle the key write barrier during propagation.
     #[inline]
+    /// A scalar overwrite of this already allocated key requires neither
+    /// insertion nor a metamethod. The caller keeps the table unchanged
+    /// between validation and the transaction's commit.
+    pub(crate) fn existing_scalar_global_slot(&self, key: StringId) -> Option<u32> {
+        if self.metatable().is_some() {
+            return None;
+        }
+        let (_, Some(index)) = self.slot(Key::String(key))? else {
+            return None;
+        };
+        u32::try_from(index).ok()?.checked_add(1)
+    }
+
     pub(crate) fn set_cached_global_scalar(
         &mut self,
         key: StringId,
