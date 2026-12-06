@@ -330,6 +330,12 @@ enum ArrayStorage {
     // keep its string-keyed entry in the existing array-storage footprint.
     // The first other live key materializes the ordinary split layout.
     Record(Option<Entry>),
+    // An ordinary fresh dense fill of one interned string owns one strong
+    // reference regardless of its length. Numeric mutation materializes it.
+    RepeatedString {
+        value: Value,
+        len: usize,
+    },
     // Only the default unbounded domain uses inline triplets. Custom and
     // bounded domains keep their allocation owner in the heap array.
     Triplet {
@@ -440,7 +446,9 @@ impl ArrayStorage {
             Self::Heap { values, .. } => values.memory(),
             Self::Scalars(ScalarArray::Values(values)) => values.memory(),
             Self::Scalars(ScalarArray::Fractions(array)) => array.values.memory(),
-            Self::Triplet { .. } | Self::Record(_) => &GLOBAL_ARRAY_MEMORY,
+            Self::Triplet { .. } | Self::Record(_) | Self::RepeatedString { .. } => {
+                &GLOBAL_ARRAY_MEMORY
+            }
             Self::SharedScalars { memory, .. } => memory,
         }
     }
@@ -449,6 +457,7 @@ impl ArrayStorage {
         match self {
             Self::Scalars(ScalarArray::Values(values)) => values.len(),
             Self::Scalars(ScalarArray::Fractions(array)) => array.values.len(),
+            Self::RepeatedString { len, .. } => *len,
             _ => self.wide().len(),
         }
     }
@@ -460,6 +469,7 @@ impl ArrayStorage {
     fn get(&self, index: usize) -> Option<Value> {
         match self {
             Self::Scalars(array) => array.get(index),
+            Self::RepeatedString { value, len } => (index < *len).then_some(*value),
             _ => self.wide().get(index).copied(),
         }
     }
@@ -470,7 +480,12 @@ impl ArrayStorage {
             Self::Scalars(ScalarArray::Fractions(array)) => {
                 (&[][..], &[][..], &array.values[..], array.divisor)
             }
+            Self::RepeatedString { .. } => (&[][..], &[][..], &[][..], 1),
             _ => (self.wide(), &[][..], &[][..], 1),
+        };
+        let repeated = match self {
+            Self::RepeatedString { value, len } => std::iter::repeat_n(*value, *len),
+            _ => std::iter::repeat_n(Value::Nil, 0),
         };
         values
             .iter()
@@ -481,6 +496,7 @@ impl ArrayStorage {
                     .iter()
                     .map(move |&code| Fractions::value(code, divisor)),
             )
+            .chain(repeated)
     }
 
     fn as_values(&self) -> Option<&[Value]> {
@@ -489,7 +505,7 @@ impl ArrayStorage {
             Self::Triplet { values, .. } => Some(values),
             Self::Record(_) => Some(&[]),
             Self::SharedScalars { values, .. } => Some(values),
-            Self::Scalars(_) => None,
+            Self::Scalars(_) | Self::RepeatedString { .. } => None,
         }
     }
 
@@ -529,7 +545,10 @@ impl ArrayStorage {
             Self::Heap { values, .. } => values.capacity(),
             Self::Scalars(ScalarArray::Values(values)) => values.capacity(),
             Self::Scalars(ScalarArray::Fractions(array)) => array.values.capacity(),
-            Self::Triplet { .. } | Self::SharedScalars { .. } | Self::Record(_) => 0,
+            Self::Triplet { .. }
+            | Self::SharedScalars { .. }
+            | Self::Record(_)
+            | Self::RepeatedString { .. } => 0,
         }
     }
 
@@ -540,12 +559,18 @@ impl ArrayStorage {
             Self::Scalars(ScalarArray::Fractions(array)) => {
                 array.values.capacity() * size_of::<u16>()
             }
-            Self::Triplet { .. } | Self::SharedScalars { .. } | Self::Record(_) => 0,
+            Self::Triplet { .. }
+            | Self::SharedScalars { .. }
+            | Self::Record(_)
+            | Self::RepeatedString { .. } => 0,
         }
     }
 
     fn try_make_writable(&mut self, capacity: usize) -> Result<(), Error> {
-        if matches!(self, Self::SharedScalars { .. } | Self::Scalars(_)) {
+        if matches!(
+            self,
+            Self::SharedScalars { .. } | Self::Scalars(_) | Self::RepeatedString { .. }
+        ) {
             return self.expand(capacity);
         }
         Ok(())
@@ -565,6 +590,7 @@ impl ArrayStorage {
                 .extend_with(array.values.len(), |index| {
                     Fractions::value(array.values[index], array.divisor)
                 }),
+            Self::RepeatedString { value, len } => copy.extend_with(*len, |_| *value),
             _ => copy.extend_from_slice(self.wide()),
         }
         *self = Self::heap(copy);
@@ -1126,6 +1152,10 @@ impl Table {
         let memory = self.array.memory();
         let array = match &self.array {
             ArrayStorage::Record(entry) => ArrayStorage::Record(*entry),
+            ArrayStorage::RepeatedString { value, len } => ArrayStorage::RepeatedString {
+                value: *value,
+                len: *len,
+            },
             ArrayStorage::Scalars(ScalarArray::Values(values)) => {
                 ArrayStorage::Scalars(ScalarArray::Values(copy(values, memory)?))
             }
@@ -1464,7 +1494,10 @@ impl Table {
     ) -> Result<(), Error> {
         debug_assert!(self.parser_pristine);
         self.materialize_inline_record()?;
-        if matches!(self.array, ArrayStorage::Triplet { .. }) {
+        if matches!(
+            self.array,
+            ArrayStorage::Triplet { .. } | ArrayStorage::RepeatedString { .. }
+        ) {
             self.array.expand(layout.array.len())?;
         }
         // If a reservation fails, the original contents remain available
@@ -1520,11 +1553,15 @@ impl Table {
     pub(crate) fn small_strong_trace(&self, budget: usize) -> Option<(&[Value], &[Entry])> {
         let hash = self.hash_part();
         let entries = self.keyed_entries();
+        let (array, trace_len) = match &self.array {
+            ArrayStorage::RepeatedString { value, .. } => (std::slice::from_ref(value), 1),
+            _ => (self.array.as_values().unwrap_or(&[]), self.array.len()),
+        };
         (self.metatable == 0
             && self.host_state == 0
             && !hash.has_native_dead_keys()
-            && self.array.len() + entries.len() <= budget)
-            .then(|| (self.array.as_values().unwrap_or(&[]), entries))
+            && trace_len + entries.len() <= budget)
+            .then_some((array, entries))
     }
 
     /// Return array values and hash entries at their physical offsets.
@@ -1546,9 +1583,15 @@ impl Table {
                 (hash_end < keyed.len()).then_some((hash_end << 1) | 1)
             };
             (
-                self.array
-                    .as_values()
-                    .map_or(&[][..], |array| &array[start..end]),
+                match &self.array {
+                    ArrayStorage::RepeatedString { value, .. } if start < end => {
+                        std::slice::from_ref(value)
+                    }
+                    _ => self
+                        .array
+                        .as_values()
+                        .map_or(&[][..], |array| &array[start..end]),
+                },
                 &keyed[..hash_end],
                 next,
             )
@@ -1680,7 +1723,12 @@ impl Table {
     // Equal finite numbers have identical bits after excluding negative zero,
     // so an unstable numeric sort cannot expose a changed tie permutation.
     pub(crate) fn can_sort_scalars(&self, len: usize, numbers: bool) -> bool {
-        if self.metatable().is_some() || matches!(self.array, ArrayStorage::SharedScalars { .. }) {
+        if self.metatable().is_some()
+            || matches!(
+                self.array,
+                ArrayStorage::SharedScalars { .. } | ArrayStorage::RepeatedString { .. }
+            )
+        {
             return false;
         }
         if let ArrayStorage::Scalars(ScalarArray::Values(values)) = &self.array {
@@ -1755,6 +1803,9 @@ impl Table {
         sort::scalar(values, after, before, less)
     }
     pub(crate) fn sort_finite_numbers(&mut self, len: usize) -> bool {
+        if matches!(self.array, ArrayStorage::RepeatedString { .. }) {
+            return false;
+        }
         if let ArrayStorage::SharedScalars { values, sorted, .. } = &self.array {
             return *sorted && len <= values.len();
         }
@@ -1927,7 +1978,9 @@ impl Table {
     ) -> Option<Value> {
         if matches!(
             self.array,
-            ArrayStorage::SharedScalars { .. } | ArrayStorage::Scalars(_)
+            ArrayStorage::SharedScalars { .. }
+                | ArrayStorage::Scalars(_)
+                | ArrayStorage::RepeatedString { .. }
         ) {
             return None;
         }
@@ -2341,12 +2394,17 @@ impl Table {
     pub(crate) fn can_replace_array_value(&self, index: usize) -> bool {
         !matches!(
             self.array,
-            ArrayStorage::SharedScalars { .. } | ArrayStorage::Scalars(_)
+            ArrayStorage::SharedScalars { .. }
+                | ArrayStorage::Scalars(_)
+                | ArrayStorage::RepeatedString { .. }
         ) && index < self.array.len()
     }
 
     #[inline]
     pub(crate) fn replace_array_value(&mut self, index: usize, value: Value) -> bool {
+        if let ArrayStorage::RepeatedString { value: old, len } = self.array {
+            return index < len && value == old;
+        }
         if matches!(self.array, ArrayStorage::SharedScalars { .. }) {
             return matches!(
                 (self.array.get(index), value),
@@ -2386,6 +2444,52 @@ impl Table {
         }
         self.store_dense_sequence(values);
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn share_repeated_string_array(&mut self, len: usize, value: Value) -> bool {
+        self.share_repeated_string_prefix(0, len, value)
+    }
+
+    // A checkpoint at loop entry can defer the bulk fill until a few ordinary
+    // stores have executed. The identical short dense prefix remains safe to
+    // compress: there are no holes, external aliases to storage or hash keys.
+    pub(crate) fn share_repeated_string_prefix(
+        &mut self,
+        start: usize,
+        len: usize,
+        value: Value,
+    ) -> bool {
+        if self.native51
+            || !(32..=LUA51_MAX_ARRAY).contains(&len)
+            || !matches!(value, Value::String(_))
+            || !self.array.memory().uses_global_allocator()
+            || self.metatable != 0
+            || self.hash.is_some()
+            || start != self.array.len()
+            || start > 16
+            || start >= len
+            || matches!(self.array, ArrayStorage::Record(_))
+            || !self.array.iter().all(|entry| entry == value)
+        {
+            return false;
+        }
+        self.array = ArrayStorage::RepeatedString { value, len };
+        self.invalidate_trace();
+        self.touch_array();
+        true
+    }
+
+    pub(crate) fn repeated_string_range(&self, first: i64, last: i64) -> Option<(StringId, usize)> {
+        let ArrayStorage::RepeatedString {
+            value: Value::String(id),
+            len,
+        } = self.array
+        else {
+            return None;
+        };
+        let range = array_range(first, last)?;
+        (range.start <= range.end && range.end <= len).then_some((id, range.len()))
     }
 
     fn can_share_dense_sequence(&self) -> bool {
@@ -2439,6 +2543,7 @@ impl Table {
                 ArrayStorage::SharedScalars { .. }
                     | ArrayStorage::Scalars(_)
                     | ArrayStorage::Record(_)
+                    | ArrayStorage::RepeatedString { .. }
             )
             || start > self.array.len()
         {
@@ -2517,6 +2622,9 @@ impl Table {
         capacity: usize,
         value_at: impl Fn(usize) -> Value,
     ) -> Result<(), Error> {
+        if matches!(self.array, ArrayStorage::RepeatedString { .. }) {
+            self.array.expand(capacity)?;
+        }
         if let Some(slots) = self.array.wide_mut().get_mut(start..end) {
             for (offset, slot) in slots.iter_mut().enumerate() {
                 *slot = value_at(start + offset);
@@ -3135,7 +3243,9 @@ impl Table {
     pub(crate) fn set_scalar_list_in_place(&mut self, start: usize, values: &[Value]) -> bool {
         if matches!(
             self.array,
-            ArrayStorage::SharedScalars { .. } | ArrayStorage::Scalars(_)
+            ArrayStorage::SharedScalars { .. }
+                | ArrayStorage::Scalars(_)
+                | ArrayStorage::RepeatedString { .. }
         ) {
             return false;
         }
@@ -3248,6 +3358,8 @@ impl Table {
                 .iter()
                 .rposition(|&code| code != Fractions::NIL)
                 .map_or(0.0, |index| (index + 1) as f64)
+        } else if let ArrayStorage::RepeatedString { len, .. } = self.array {
+            len as f64
         } else if let Some((Value::Nil, rest)) = self.array.wide().split_last() {
             let live = |value: &Value| !matches!(value, Value::Nil);
             if rest.len() >= 63 && !rest[rest.len() - 7..].iter().any(live) {
@@ -3395,6 +3507,10 @@ impl Table {
                     Fractions::value(fractions.values[index], fractions.divisor),
                 )));
             }
+        } else if let ArrayStorage::RepeatedString { value, len } = self.array {
+            if array < len {
+                return Ok(Some((Value::Number((array + 1) as f64), value)));
+            }
         } else if let Some((&value, rest)) = self.array.wide()[array..].split_first() {
             if !matches!(value, Value::Nil) {
                 return Ok(Some((Value::Number((array + 1) as f64), value)));
@@ -3438,6 +3554,36 @@ mod allocation_tests {
     use crate::allocation_probe::probe;
     fn hash_key(n: i32) -> Value {
         Value::Number(-f64::from(n))
+    }
+
+    #[test]
+    fn repeated_string_storage_preserves_reads_trace_and_materializes_mutation() {
+        let id = StringId(0x100000001);
+        let value = Value::String(id);
+        let mut table = Table::default();
+        assert!(table.share_repeated_string_array(1024, value));
+        assert_eq!(table.heap_bytes(), 0);
+        assert_eq!(table.len(), 1024);
+        assert_eq!(table.max_numeric_key(), 1024.);
+        assert_eq!(table.get_integer(1), value);
+        assert_eq!(table.get_integer(1024), value);
+        assert_eq!(table.get_integer(1025), Value::Nil);
+        assert_eq!(table.repeated_string_range(2, 100), Some((id, 99)));
+        assert_eq!(table.pairs().count(), 1024);
+        assert_eq!(
+            table.next(Value::Number(1023.)).unwrap(),
+            Some((Value::Number(1024.), value))
+        );
+        assert_eq!(table.next(Value::Number(1024.)).unwrap(), None);
+        assert_eq!(table.small_strong_trace(1).unwrap().0, &[value]);
+        assert_eq!(table.trace_slice(0, 64).1, &[value]);
+        assert_eq!(table.copy_literal().unwrap().get_integer(512), value);
+        table
+            .set(Value::Number(512.), Value::Boolean(true))
+            .unwrap();
+        assert_eq!(table.get_integer(512), Value::Boolean(true));
+        assert_eq!(table.get_integer(513), value);
+        assert!(table.heap_bytes() > 0);
     }
 
     #[test]

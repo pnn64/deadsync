@@ -371,8 +371,9 @@ fn compile_closed_statements_inner(
     // attachment before this uninitialized workspace goes out of scope.
     let mut task_workspace = [const { std::mem::MaybeUninit::<Task<'static>>::uninit() }; 64];
     let mut constant_workspace = constants::Workspace::default();
-    let mut register_map_workspace = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; 64];
-    let mut register_index_workspace = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];
+    let mut register_map_workspace = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; 128];
+    let mut register_index_workspace = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
+    let map_slots = if source.len() < 4096 { 128 } else { 64 };
     let mut name_workspace = [const { std::mem::MaybeUninit::<u8>::uninit() }; 1024];
     let mut local_workspace = [const { std::mem::MaybeUninit::<Local>::uninit() }; 48];
     let mut loop_workspace =
@@ -431,13 +432,13 @@ fn compile_closed_statements_inner(
                             compiler.function.gc_maps.attach(
                                 std::ptr::NonNull::new(register_map_workspace.as_mut_ptr().cast())
                                     .unwrap(),
-                                register_map_workspace.len(),
+                                map_slots,
                             );
                         }
                         compiler
                             .function
                             .gc_index
-                            .attach_empty(&mut register_index_workspace);
+                            .attach_empty(&mut register_index_workspace[..map_slots * 2]);
                     }
                 }
                 if !crate::memory::compilation::active() {
@@ -543,7 +544,7 @@ fn compile_closed_statements_inner(
     // Publish roots with children from their emission block when the
     // allocation is close to the size of the finished code.
     if !recycle_root
-        && count >= 1024
+        && count >= if source.len() < 4096 { 384 } else { 1024 }
         && c.function.code.capacity() - count <= count * 2 / 3
         && let Some(scratch) = parser.closed_code_workspace(count)
         && let Some(child) = c.spare.iter_mut().max_by_key(|child| child.code.capacity())

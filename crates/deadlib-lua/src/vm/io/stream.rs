@@ -464,23 +464,23 @@ impl Stream {
         };
         let mut block = [0; BUFFER];
         let mut filled = file.read(&mut block).map_err(errno)?;
-        // The ordinary buffer is useful for small sources. Only switch
-        // after observing a full block and a regular file large enough
-        // to benefit from reading directly into its final storage. A
-        // scoped destination already has storage: use it when at least
-        // half the next block is expected, but keep short tails streaming.
+        // A regular file that fits in one read can use existing scoped
+        // parser storage directly. Larger files retain the original
+        // full-block threshold, including their short streaming tails.
         const MAX_DIRECT: usize = 64 * 1024;
-        let minimum = if out.capacity() >= BUFFER && out.allocated_capacity() == 0 {
+        let scoped = out.capacity() >= BUFFER && out.allocated_capacity() == 0;
+        let short = scoped && filled < BUFFER;
+        let minimum = if scoped {
             BUFFER + BUFFER / 2
         } else {
             2 * BUFFER
         };
-        let size = if filled == BUFFER && !matches!(block[0], b'#' | 27) {
+        let size = if filled != 0 && (filled == BUFFER || short) && !matches!(block[0], b'#' | 27) {
             file.metadata()
                 .ok()
                 .filter(|meta| meta.is_file())
                 .and_then(|meta| usize::try_from(meta.len()).ok())
-                .filter(|size| (minimum..=MAX_DIRECT).contains(size))
+                .filter(|size| (minimum..=MAX_DIRECT).contains(size) || short && *size < BUFFER)
         } else {
             None
         };
@@ -884,14 +884,23 @@ mod tests {
             let mut output = Buffer::<u8, true>::from_owned_bytes(Buffer::default());
             // SAFETY: output is dropped before its exclusive stack storage.
             unsafe {
-                output.attach(std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(), storage.len());
+                output.attach(
+                    std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                    storage.len(),
+                );
             }
             assert_eq!(stream.read_closed_text(&mut output), Ok(false));
             assert!(output.is_empty());
             stream.read_chars(&mut output, bytes.len()).unwrap();
             assert_eq!(&*output, bytes.as_slice());
         }
-        for length in [BUFFER + BUFFER / 2 + 7, 2 * BUFFER + 7, 32 * 1024 + 7] {
+        for length in [
+            1,
+            BUFFER - 1,
+            BUFFER + BUFFER / 2 + 7,
+            2 * BUFFER + 7,
+            32 * 1024 + 7,
+        ] {
             let bytes = vec![b'a'; length];
             let mut stream = source(&bytes);
             let mut storage = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 1024];
