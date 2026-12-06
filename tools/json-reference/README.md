@@ -14,6 +14,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test noteskin_pack
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features device-schemas --test device_schemas
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features updater-schemas --test release_cache_journal
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --features score-schemas --test score_persistence
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -53,6 +54,12 @@ The noteskin suite compiles the native strict pack schema alongside the
 original Serde schema. It compares manifest bytes, required/defaulted
 fields, unknown and repeated fields, malformed input, and native hash-map
 command JSON (including iteration order, escaped keys and duplicate keys).
+
+The optional score-persistence suite compares the native ghost-history
+and ITL profile schemas with their original Serde definitions, including
+legacy score conversion, malformed data, actual hashbrown map semantics,
+exact f64 bits, signed zero, nonfinite/null output and dense float-array
+formatting. The reference-only hashbrown Serde feature is isolated here.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

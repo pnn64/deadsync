@@ -1785,14 +1785,13 @@ dependencies = [
  "chrono",
  "deadlib-bincode",
  "deadlib-collection",
+ "deadlib-serialize",
  "deadsync-chart",
  "deadsync-core",
  "deadsync-rules",
  "hashbrown 0.17.2",
  "log",
  "rustc-hash 2.1.3",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -2630,8 +2629,6 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash",
- "serde",
- "serde_core",
 ]
 
 [[package]]

@@ -80,7 +80,7 @@ use core::ptr;
 use core::slice;
 use core::str;
 
-const BUFFER_SIZE: usize = 24;
+pub(super) const BUFFER_SIZE: usize = 24;
 
 // Declares struct members that must live in memory on ARM64 but are encoded as
 // immediates in the x64 assembly.
@@ -1643,6 +1643,16 @@ where
 /// Safe API for formatting floating point numbers to text.
 pub struct Buffer {
     bytes: [MaybeUninit<u8>; BUFFER_SIZE],
+}
+
+/// Format directly into caller-provided numeric output storage.
+///
+/// # Safety
+/// `buffer` must be valid for at least `BUFFER_SIZE` writable bytes, and
+/// `value` must be finite. The returned length describes initialized ASCII.
+#[inline]
+pub(super) unsafe fn write_f64(value: f64, buffer: *mut u8) -> usize {
+    unsafe { write(value, buffer).offset_from(buffer) as usize }
 }
 
 impl Buffer {

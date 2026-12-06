@@ -1,10 +1,8 @@
 use crate::CachedItlScore;
 use bincode::{Decode, Encode};
-use hashbrown::HashMap as FastHashMap;
+use deadlib_serialize::json;
 use log::warn;
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use serde::de::Deserializer;
-use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
@@ -12,21 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct ItlFileData {
-    #[serde(rename = "pathMap", default)]
-    pub path_map: FastHashMap<String, String>,
-    #[serde(rename = "hashMap", default)]
-    pub hash_map: FastHashMap<String, ItlHashEntry>,
-    #[serde(default)]
-    pub points: Vec<u32>,
-    #[serde(rename = "pointsSingle", default)]
-    pub points_single: Vec<u32>,
-    #[serde(rename = "pointsDouble", default)]
-    pub points_double: Vec<u32>,
-    #[serde(rename = "unlockFolders", default)]
-    pub unlock_folders: FastHashMap<String, bool>,
-}
+mod wire;
+pub use wire::{ItlFileData, ItlHashEntry, ItlJudgments};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Encode, Decode)]
 pub struct OnlineItlSelfScoreKey {
@@ -1441,7 +1426,7 @@ pub enum ItlFileReadError {
     },
     Parse {
         path: PathBuf,
-        error: serde_json::Error,
+        error: json::DecodeError,
     },
 }
 
@@ -1467,7 +1452,7 @@ pub fn read_itl_file_from_path(path: &Path) -> Result<ItlFileData, ItlFileReadEr
         path: path.to_path_buf(),
         error,
     })?;
-    serde_json::from_str(text.as_str()).map_err(|error| ItlFileReadError::Parse {
+    json::decode_str(text.as_str()).map_err(|error| ItlFileReadError::Parse {
         path: path.to_path_buf(),
         error,
     })
@@ -1555,7 +1540,7 @@ pub fn write_itl_file_to_path(path: &Path, data: &ItlFileData) -> Result<(), Itl
         dir: parent.to_path_buf(),
         error,
     })?;
-    let text = serde_json::to_string(data).map_err(|_| ItlFileWriteError::Encode)?;
+    let text = json::to_string(data);
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, text).map_err(|error| ItlFileWriteError::WriteTemp {
         path: tmp.clone(),
@@ -1577,68 +1562,6 @@ impl ItlFileData {
     pub fn is_empty(&self) -> bool {
         self.path_map.is_empty() && self.hash_map.is_empty() && self.unlock_folders.is_empty()
     }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ItlHashEntry {
-    #[serde(default)]
-    pub judgments: ItlJudgments,
-    #[serde(default, deserialize_with = "deserialize_itl_ex")]
-    pub ex: u32,
-    #[serde(rename = "clearType", default)]
-    pub clear_type: u8,
-    #[serde(default)]
-    pub points: u32,
-    #[serde(rename = "usedCmod", default)]
-    pub used_cmod: bool,
-    #[serde(default)]
-    pub date: String,
-    #[serde(rename = "noCmod", default)]
-    pub no_cmod: bool,
-    #[serde(rename = "passingPoints", default)]
-    pub passing_points: u32,
-    #[serde(rename = "maxScoringPoints", default)]
-    pub max_scoring_points: u32,
-    #[serde(rename = "maxPoints", default)]
-    pub max_points: u32,
-    #[serde(default)]
-    pub rank: Option<u32>,
-    #[serde(rename = "stepsType", default)]
-    pub steps_type: String,
-    #[serde(default)]
-    pub passes: u32,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ItlJudgments {
-    #[serde(rename = "W0", default)]
-    pub w0: u32,
-    #[serde(rename = "W1", default)]
-    pub w1: u32,
-    #[serde(rename = "W2", default)]
-    pub w2: u32,
-    #[serde(rename = "W3", default)]
-    pub w3: u32,
-    #[serde(rename = "W4", default)]
-    pub w4: u32,
-    #[serde(rename = "W5", default)]
-    pub w5: u32,
-    #[serde(rename = "Miss", default)]
-    pub miss: u32,
-    #[serde(rename = "totalSteps", default)]
-    pub total_steps: u32,
-    #[serde(rename = "Holds", default)]
-    pub holds: u32,
-    #[serde(rename = "totalHolds", default)]
-    pub total_holds: u32,
-    #[serde(rename = "Mines", default)]
-    pub mines: u32,
-    #[serde(rename = "totalMines", default)]
-    pub total_mines: u32,
-    #[serde(rename = "Rolls", default)]
-    pub rolls: u32,
-    #[serde(rename = "totalRolls", default)]
-    pub total_rolls: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1759,23 +1682,11 @@ pub struct ItlPointTotals {
     pub total_points: u32,
 }
 
-fn deserialize_itl_ex<'de, D>(deserializer: D) -> Result<u32, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = Option::<f64>::deserialize(deserializer)?.unwrap_or(0.0);
-    if !raw.is_finite() || raw <= 0.0 {
-        return Ok(0);
-    }
-    let scaled = if raw <= 100.0001 { raw * 100.0 } else { raw };
-    Ok(scaled.round().clamp(0.0, 10_000.0) as u32)
-}
-
 /// Parses external Simply Love/ITGmania ITL JSON text into `DeadSync`'s ITL
 /// cache schema. Empty files and malformed text return `None`.
 #[must_use]
 pub fn itl_data_from_json(json_text: &str) -> Option<ItlFileData> {
-    let data: ItlFileData = serde_json::from_str(json_text).ok()?;
+    let data: ItlFileData = json::decode_str(json_text).ok()?;
     if data.is_empty() {
         return None;
     }
@@ -2207,7 +2118,6 @@ pub fn itl_point_totals(data: &ItlFileData) -> ItlPointTotals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2497,13 +2407,13 @@ mod tests {
     #[test]
     fn runtime_import_itl_json_writes_valid_payload() {
         let profile_id = "runtime-import-itl-profile";
-        let json_text = serde_json::to_string(&json!({
+        let json_text = r#"{
             "pathMap": { "/Songs/ITL Online 2026/Example": "runtime-import-itl-chart" },
             "hashMap": {
                 "runtime-import-itl-chart": { "ex": 98.76, "points": 4321 }
             }
-        }))
-        .unwrap();
+        }"#
+        .to_owned();
         let mut saved_profile = String::new();
         let mut saved_hashes = 0usize;
 
@@ -2691,17 +2601,17 @@ mod tests {
 
     #[test]
     fn itl_file_reads_simply_love_and_legacy_ex_values() {
-        let sl: ItlFileData = serde_json::from_value(json!({
+        let sl: ItlFileData = json::decode_str(r#"{
             "hashMap": {
                 "sl": { "ex": 9437 }
             }
-        }))
+        }"#)
         .unwrap();
-        let legacy: ItlFileData = serde_json::from_value(json!({
+        let legacy: ItlFileData = json::decode_str(r#"{
             "hashMap": {
                 "legacy": { "ex": 94.37 }
             }
-        }))
+        }"#)
         .unwrap();
 
         assert_eq!(sl.hash_map["sl"].ex, 9437);
@@ -2710,14 +2620,14 @@ mod tests {
 
     #[test]
     fn itl_data_from_json_parses_and_guards() {
-        let text = serde_json::to_string(&json!({
+        let text = r#"{
             "pathMap": { "/Songs/ITL Online 2026/Example": "deadbeefcafebabe" },
             "hashMap": {
                 "deadbeefcafebabe": { "ex": 94.37, "points": 4200, "clearType": 5 }
             },
             "unlockFolders": { "/Songs/ITL Online 2026/Example": true }
-        }))
-        .unwrap();
+        }"#
+        .to_owned();
         let data = itl_data_from_json(&text).expect("parses");
         assert_eq!(data.hash_map.len(), 1);
         assert_eq!(data.hash_map["deadbeefcafebabe"].ex, 9437);

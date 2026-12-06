@@ -395,6 +395,15 @@ impl Encode for f64 {
     fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
         writer.float64(*self);
     }
+
+    #[inline]
+    fn encode_slice<const PRETTY: bool>(values: &[Self], writer: &mut Writer<'_, PRETTY>) {
+        if PRETTY {
+            encode_slice_default(values, writer);
+        } else {
+            ser::compact_f64_array(writer.output, values);
+        }
+    }
 }
 impl Encode for f32 {
     #[inline]

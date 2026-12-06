@@ -763,6 +763,18 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
 
     #[inline]
     pub(super) fn number(&mut self) -> Result<Number, Error> {
+        self.number_impl::<false>()
+    }
+
+    /// Dense typed floating-point inputs benefit from collecting long
+    /// fractional digit runs eight bytes at a time.
+    #[inline]
+    pub(super) fn float_number(&mut self) -> Result<Number, Error> {
+        self.number_impl::<true>()
+    }
+
+    #[inline]
+    fn number_impl<const FAST_FRACTION: bool>(&mut self) -> Result<Number, Error> {
         let bytes = self.rest;
         let negative = bytes[0] == b'-';
         let mut i = usize::from(negative);
@@ -797,7 +809,11 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
                 ));
             }
             let before = i;
-            digits(bytes, &mut i, &mut magnitude, &mut overflow);
+            if FAST_FRACTION {
+                digits_chunked(bytes, &mut i, &mut magnitude, &mut overflow);
+            } else {
+                digits(bytes, &mut i, &mut magnitude, &mut overflow);
+            }
             exponent = -((i - before).min(i32::MAX as usize) as i32);
         }
         if matches!(bytes.get(i), Some(b'e' | b'E')) {
@@ -892,6 +908,38 @@ fn digits(bytes: &[u8], i: &mut usize, magnitude: &mut u64, overflow: &mut bool)
         }
         *i += 1;
     }
+}
+
+#[inline]
+fn digits_chunked(bytes: &[u8], i: &mut usize, magnitude: &mut u64, overflow: &mut bool) {
+    const ZERO: u64 = 0x3030_3030_3030_3030;
+    const HIGH: u64 = 0xf0f0_f0f0_f0f0_f0f0;
+    if !*overflow {
+        while let Some(block) = bytes.get(*i..*i + 8) {
+            let word = u64::from_le_bytes(block.try_into().unwrap());
+            // Every lane must have high nibble 3 and low nibble <= 9.
+            // The second addition cannot carry between lanes after that check.
+            if word & HIGH != ZERO || word.wrapping_add(0x0606_0606_0606_0606) & HIGH != ZERO {
+                break;
+            }
+            let d = word - ZERO;
+            // Pack eight decimal digits into two-digit, four-digit and
+            // eight-digit groups. Only the selected low lanes are retained.
+            let pairs = d.wrapping_mul(10).wrapping_add(d >> 8) & 0x00ff_00ff_00ff_00ff;
+            let quads = pairs.wrapping_mul(100).wrapping_add(pairs >> 16) & 0x0000_ffff_0000_ffff;
+            let chunk = quads.wrapping_mul(10_000).wrapping_add(quads >> 32) & 0xffff_ffff;
+            let Some(n) = magnitude
+                .checked_mul(100_000_000)
+                .and_then(|n| n.checked_add(chunk))
+            else {
+                break;
+            };
+            *magnitude = n;
+            *i += 8;
+        }
+    }
+    // Identical scalar overflow and delimiter handling for the remainder.
+    digits(bytes, i, magnitude, overflow);
 }
 
 const POW10: [f64; 23] = [
