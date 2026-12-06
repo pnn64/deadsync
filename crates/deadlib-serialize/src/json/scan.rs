@@ -5,6 +5,37 @@ pub(super) fn special(byte: u8) -> bool {
     byte < 0x20 || matches!(byte, b'"' | b'\\')
 }
 
+/// Exact delimiter mask for a complete block, used by the escaped writer
+/// to consume every match without rescanning the remaining string.
+#[inline]
+pub(super) fn special_mask16(block: &[u8; 16]) -> u16 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline x86-64 and this is a full 16-byte block.
+        unsafe {
+            let b = _mm_loadu_si128(block.as_ptr().cast());
+            let control = _mm_cmpeq_epi8(_mm_min_epu8(b, _mm_set1_epi8(31)), b);
+            let matched = _mm_or_si128(
+                control,
+                _mm_or_si128(
+                    _mm_cmpeq_epi8(b, _mm_set1_epi8(b'"' as i8)),
+                    _mm_cmpeq_epi8(b, _mm_set1_epi8(b'\\' as i8)),
+                ),
+            );
+            _mm_movemask_epi8(matched) as u16
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut mask = 0u16;
+        for (i, &byte) in block.iter().enumerate() {
+            mask |= u16::from(special(byte)) << i;
+        }
+        mask
+    }
+}
+
 /// Every returned delimiter is ASCII, so both adjacent runs of validated
 /// UTF-8 can be copied without splitting a Unicode scalar.
 #[inline]
@@ -72,6 +103,28 @@ fn portable(bytes: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_masks_are_exact_for_every_byte_and_lane() {
+        for byte in 0..=u8::MAX {
+            for lane in 0..16 {
+                let mut block = [b'x'; 16];
+                block[lane] = byte;
+                assert_eq!(
+                    special_mask16(&block),
+                    if special(byte) { 1 << lane } else { 0 }
+                );
+            }
+        }
+        let block = [
+            0, b'"', 0xff, b'\\', 31, 32, 127, 128, 0, b'x', b'"', 0x1f, b' ', b'\\', 0x80, 0,
+        ];
+        let expected = block
+            .iter()
+            .enumerate()
+            .fold(0u16, |mask, (i, &b)| mask | (u16::from(special(b)) << i));
+        assert_eq!(special_mask16(&block), expected);
+    }
 
     #[test]
     fn scans_all_byte_values_lengths_and_alignments() {

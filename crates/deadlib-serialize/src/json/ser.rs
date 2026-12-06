@@ -116,8 +116,131 @@ fn escaped(out: &mut String, mut text: &str, mut run: usize) {
             }
         }
         text = &text[run + 1..];
+        if text.is_empty() {
+            return;
+        }
         run = first_special(text.as_bytes());
+        if run == text.len() {
+            out.push_str(text);
+            return;
+        }
+        // Only batch long runs after observing clustered escapes. A sparse
+        // long string retains the original wide scan, without a second pass.
+        if run <= 32 && text.len() >= run + 256 {
+            out.push_str(&text[..run]);
+            text = escaped_long(out, &text[run..]);
+            if text.is_empty() {
+                return;
+            }
+            run = first_special(text.as_bytes());
+            if run == text.len() {
+                out.push_str(text);
+                return;
+            }
+        }
     }
+}
+
+// Packed escape bytes in little-endian order; the final byte records the
+// visible length. The table is indexed only by ASCII escape delimiters.
+const ESCAPES: [u64; 128] = {
+    let mut table = [0; 128];
+    let hex = *b"0123456789abcdef";
+    let mut i = 0usize;
+    while i < 32 {
+        table[i] = u64::from_le_bytes([b'\\', b'u', b'0', b'0', hex[i >> 4], hex[i & 15], 0, 6]);
+        i += 1;
+    }
+    let short = [
+        (b'"', b'"'),
+        (b'\\', b'\\'),
+        (b'\n', b'n'),
+        (b'\r', b'r'),
+        (b'\t', b't'),
+        (8, b'b'),
+        (12, b'f'),
+    ];
+    let mut i = 0;
+    while i < short.len() {
+        let (byte, suffix) = short[i];
+        table[byte as usize] = u64::from_le_bytes([b'\\', suffix, 0, 0, 0, 0, 0, 2]);
+        i += 1;
+    }
+    table
+};
+
+// Long escaped runs otherwise repeat a capacity check and a string append
+// for every escape. Reserve bounded chunks and commit a single valid UTF-8
+// segment at a time. The extra two bytes permit an eight-byte packed store
+// even for the final six-byte escape.
+#[cold]
+fn escaped_long<'a>(out: &mut String, mut text: &'a str) -> &'a str {
+    while !text.is_empty() {
+        let len = text.floor_char_boundary(text.len().min(512));
+        let (chunk, rest) = text.split_at(len);
+        let input = chunk.as_bytes();
+        let (blocks, tail) = input.as_chunks::<16>();
+        let mut masks = [0u16; 32];
+        let mut matches = 0usize;
+        for (slot, block) in masks.iter_mut().zip(blocks) {
+            *slot = super::scan::special_mask16(block);
+            matches += slot.count_ones() as usize;
+        }
+        let tail_mask = tail.iter().enumerate().fold(0u16, |mask, (i, &b)| {
+            mask | (u16::from(super::scan::special(b)) << i)
+        });
+        matches += tail_mask.count_ones() as usize;
+        if matches <= 1 {
+            // Density has fallen. Return the unconsumed suffix to the
+            // ordinary scanner so sparse tails are not scanned per chunk.
+            return text;
+        }
+        // An escaped byte adds at most five bytes to the original length.
+        out.reserve(len + matches * 5 + 2);
+        // SAFETY: the reservation covers the maximum expansion of every
+        // input byte plus the packed store's two-byte padding. Copies read
+        // only the current chunk and target disjoint output storage. Every
+        // delimiter is ASCII, and replacing it with ASCII preserves UTF-8;
+        // chunk ends are code-point boundaries. Only initialized bytes up
+        // to the actual output length are published.
+        unsafe {
+            let output = out.as_mut_vec();
+            let base = output.as_mut_ptr().add(output.len());
+            let mut dst = base;
+            let mut consumed = 0;
+            for (block, mut mask) in masks[..blocks.len()]
+                .iter()
+                .copied()
+                .chain(std::iter::once(tail_mask))
+                .enumerate()
+            {
+                while mask != 0 {
+                    let i = block * 16 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let run = i - consumed;
+                    std::ptr::copy_nonoverlapping(input.as_ptr().add(consumed), dst, run);
+                    dst = dst.add(run);
+                    let word = *ESCAPES.get_unchecked(*input.as_ptr().add(i) as usize);
+                    dst.cast::<u64>().write_unaligned(word.to_le());
+                    dst = dst.add((word >> 56) as usize);
+                    consumed = i + 1;
+                }
+            }
+            let tail = len - consumed;
+            std::ptr::copy_nonoverlapping(input.as_ptr().add(consumed), dst, tail);
+            dst = dst.add(tail);
+            output.set_len(output.len() + dst.offset_from(base) as usize);
+        }
+        text = rest;
+        // If a dense section is followed by a long plain run, scan and
+        // finish that run once rather than preparing another dense chunk.
+        let run = first_special(text.as_bytes());
+        if run > 32 || run == text.len() {
+            out.push_str(&text[..run]);
+            return &text[run..];
+        }
+    }
+    text
 }
 
 // The integer fast path avoids fmt dispatch and writes small numbers without
