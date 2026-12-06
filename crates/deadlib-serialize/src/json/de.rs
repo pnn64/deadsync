@@ -228,6 +228,16 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
         Ok(())
     }
 
+    #[inline]
+    pub(super) fn skip_checked_value(&mut self, depth: u8) -> Result<(), Error> {
+        self.skip_ws();
+        if UTF8 && self.peek() == Some(b'"') {
+            self.skip_string::<true>()
+        } else {
+            self.value(depth).map(drop)
+        }
+    }
+
     // Ignored schema fields require a syntactically valid JSON value, but
     // neither its representation nor its string contents are materialized.
     // A skipped value may be nested more deeply than a decoded value.
@@ -252,7 +262,7 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
             Some(b't') => self.literal(b"true")?,
             Some(b'f') => self.literal(b"false")?,
             Some(b'-' | b'0'..=b'9') => self.skip_number()?,
-            Some(b'"') => self.skip_string()?,
+            Some(b'"') => self.skip_string::<false>()?,
             Some(frame @ (b'[' | b'{')) => {
                 self.advance(1);
                 return Ok(Some(frame));
@@ -264,7 +274,7 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
     }
 
     #[inline]
-    fn skip_string(&mut self) -> Result<(), Error> {
+    fn skip_string<const CHECKED: bool>(&mut self) -> Result<(), Error> {
         self.advance(1);
         loop {
             let run = first_special(self.rest);
@@ -283,12 +293,22 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
                     match escape {
                         b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
                         b'u' => {
-                            self.hex4()?;
+                            if CHECKED {
+                                self.unicode_escape()?;
+                            } else {
+                                self.hex4()?;
+                            }
                         }
                         _ => return Err(self.error(Kind::InvalidEscape)),
                     }
                 }
-                Some(_) => return Err(self.error(Kind::StringControl)),
+                Some(_) => {
+                    return Err(if CHECKED {
+                        self.unexpected(Kind::StringControl)
+                    } else {
+                        self.error(Kind::StringControl)
+                    });
+                }
                 None => return Err(self.error(Kind::EofString)),
             }
         }
@@ -388,7 +408,7 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
             if frame == b'{' {
                 self.skip_ws();
                 match self.peek() {
-                    Some(b'"') => self.skip_string()?,
+                    Some(b'"') => self.skip_string::<false>()?,
                     Some(_) => return Err(self.unexpected(Kind::ExpectedKey)),
                     None => return Err(self.error(Kind::EofObject)),
                 }
@@ -591,6 +611,106 @@ impl<'a, const UTF8: bool> Parser<'a, UTF8> {
                         .escaped_string_tail(unsafe { String::from_utf8_unchecked(out) }, 0);
                 }
             }
+        }
+    }
+
+    // Keep projection separate from the existing owned-path kernel: routing
+    // the latter through the projection adapter regressed long escaped paths.
+    #[inline]
+    fn project_escaped_string<T>(
+        &mut self,
+        first: usize,
+        project: impl FnOnce(&str) -> T,
+    ) -> Result<T, Error> {
+        const CAPACITY: usize = 1024;
+        let mut input = self.rest;
+        let mut scratch = std::mem::MaybeUninit::<[u8; CAPACITY]>::uninit();
+        let output = scratch.as_mut_ptr().cast::<u8>();
+        let mut length = 0;
+        let mut run = first;
+        let tail_run = loop {
+            if run > CAPACITY - length {
+                break run;
+            }
+            // SAFETY: first_special returned an in-bounds run, the destination
+            // has checked spare capacity, and stack scratch cannot alias input.
+            unsafe {
+                std::ptr::copy_nonoverlapping(input.as_ptr(), output.add(length), run);
+            }
+            length += run;
+            input = &input[run..];
+            match input {
+                [b'"', rest @ ..] => {
+                    self.rest = rest;
+                    // SAFETY: this fast path is selected only for validated
+                    // UTF-8 and replaces ASCII escape pairs with ASCII bytes;
+                    // exactly the prefix up to length has been initialized.
+                    let bytes = unsafe { std::slice::from_raw_parts(output, length) };
+                    return Ok(project(unsafe { std::str::from_utf8_unchecked(bytes) }));
+                }
+                [b'\\', c @ (b'\\' | b'"' | b'/'), rest @ ..] if length < CAPACITY => {
+                    // SAFETY: length is within the scratch capacity.
+                    unsafe { output.add(length).write(*c) };
+                    length += 1;
+                    input = rest;
+                    run = first_special(input);
+                }
+                _ => break 0,
+            }
+        };
+        let spare = if length > 512 { 2048 } else { 64 };
+        let mut out = Vec::with_capacity(length + tail_run + spare);
+        // SAFETY: the already-decoded prefix is initialized and valid UTF-8.
+        let bytes = unsafe { std::slice::from_raw_parts(output, length) };
+        out.extend_from_slice(bytes);
+        // Continue large paths on the heap using the same ASCII escape
+        // fast path. Only uncommon escapes require the general decoder.
+        let mut run = tail_run;
+        loop {
+            out.extend_from_slice(&input[..run]);
+            input = &input[run..];
+            match input {
+                [b'"', rest @ ..] => {
+                    self.rest = rest;
+                    // SAFETY: raw runs are UTF-8 and escaped ASCII pairs
+                    // preserve UTF-8 validity.
+                    return Ok(project(unsafe { std::str::from_utf8_unchecked(&out) }));
+                }
+                [b'\\', c @ (b'\\' | b'"' | b'/'), rest @ ..] => {
+                    out.push(*c);
+                    input = rest;
+                    run = first_special(input);
+                }
+                _ => {
+                    self.rest = input;
+                    // SAFETY: the bytes accumulated so far are valid UTF-8.
+                    return self
+                        .escaped_string_tail(unsafe { String::from_utf8_unchecked(out) }, 0)
+                        .map(|text| project(&text));
+                }
+            }
+        }
+    }
+
+    // Project a string while the source or decoded stack scratch is alive.
+    // Materialize only the uncommon long/complex escapes.
+    #[inline]
+    pub(super) fn project_string<T>(
+        &mut self,
+        project: impl FnOnce(&str) -> T,
+    ) -> Result<T, Error> {
+        self.advance(1);
+        let run = first_special(self.rest);
+        match self.rest.get(run) {
+            Some(b'"') => {
+                let text = self.raw_text(run)?;
+                self.advance(run + 1);
+                Ok(project(text))
+            }
+            Some(b'\\') if UTF8 => self.project_escaped_string(run, project),
+            Some(b'\\') => self.escaped_string(run).map(|text| project(&text)),
+            Some(_) => Err(self.error_after(Kind::StringControl, run + 1)),
+            None => Err(self.error_after(Kind::EofString, run)),
         }
     }
 

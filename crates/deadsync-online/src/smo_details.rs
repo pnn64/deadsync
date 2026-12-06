@@ -21,8 +21,12 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod wire;
+pub use wire::PackDetails;
+pub(crate) use wire::parse_page;
+use wire::column;
+
 pub(crate) const DETAILS_URL: &str = "https://stepmaniaonline.net/api/packs/datatables";
-const MEDIA_BASE: &str = "https://stepmaniaonline.net";
 
 /// One page of the table, and what the browser holds until somebody asks for
 /// more.
@@ -37,50 +41,6 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// table and comes to a couple of hundred rows, so this is a bound rather than
 /// a plan.
 const MAX_PAGES: usize = 24;
-
-/// The columns of the rendered table, in the order the endpoint emits them.
-/// Named rather than numbered at the use site, because a silent column shift is
-/// the most likely way this breaks.
-mod column {
-    pub const BANNER: usize = 0;
-    pub const NAME: usize = 1;
-    pub const DATE: usize = 5;
-    pub const TYPES: usize = 4;
-    pub const COUNT: usize = 7;
-}
-
-/// What the detail endpoint knows that the CSV does not.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PackDetails {
-    /// Absolute URL of the pack banner, when it has one.
-    pub banner_url: Option<String>,
-    /// Date the pack was added to the site, `YYYY-MM-DD`. Kept as text because
-    /// it is only ever compared and displayed, never arithmetic.
-    pub date_added: Option<String>,
-    /// Game types the pack charts for: `dance`, `pump`, `smx` and friends.
-    pub chart_types: Vec<String>,
-}
-
-impl PackDetails {
-    /// Whether this pack is *only* dance charts.
-    ///
-    /// Every reported game type has to be dance, not merely one of them: a pack
-    /// carrying both dance and pump is a multi-game pack, and putting it in the
-    /// pad view means most of what a player downloads is unplayable on a dance
-    /// pad. This is the rule the ITGmania browser uses.
-    ///
-    /// A pack the site reported nothing for is kept. Absent data is not
-    /// evidence of a foreign game, and hiding a playable pack is the worse
-    /// mistake.
-    pub fn is_dance_only(&self) -> bool {
-        self.chart_types.is_empty() || self.chart_types.iter().all(|kind| kind == "dance")
-    }
-
-    /// The year portion of `date_added`, for the year view.
-    pub fn year(&self) -> Option<u16> {
-        self.date_added.as_deref()?.get(..4)?.parse().ok()
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DetailsPhase {
@@ -447,60 +407,6 @@ fn fetch_doubles(agent: &network::HttpAgent) -> Result<DoublesPass, String> {
     Ok((ids, described))
 }
 
-/// Pull the rows out of one datatables response.
-///
-/// Deliberately hand-written rather than a JSON derive: `data` is an array of
-/// arrays of HTML strings, and every field wanted from it is an attribute or a
-/// text node inside that HTML.
-pub(crate) fn parse_page(body: &str) -> Result<Vec<(u64, PackDetails)>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(body).map_err(|error| format!("details response: {error}"))?;
-    let rows = value
-        .get("data")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "details response has no data array".to_owned())?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let Some(cells) = row.as_array() else {
-            continue;
-        };
-        if cells.len() < column::COUNT {
-            continue;
-        }
-        let cell = |index: usize| cells.get(index).and_then(serde_json::Value::as_str);
-        let Some(name_cell) = cell(column::NAME) else {
-            continue;
-        };
-        let Some(id) = pack_id(name_cell) else {
-            continue;
-        };
-        out.push((
-            id,
-            PackDetails {
-                banner_url: cell(column::BANNER).and_then(banner_url),
-                date_added: cell(column::DATE)
-                    .and_then(inner_text)
-                    .filter(|value| is_iso_date(value))
-                    .map(str::to_owned),
-                chart_types: cell(column::TYPES).map(chart_types).unwrap_or_default(),
-            },
-        ));
-    }
-    Ok(out)
-}
-
-/// `<a ... href="/pack/5262">Name</a>` -> 5262
-fn pack_id(cell: &str) -> Option<u64> {
-    let start = cell.find("/pack/")? + "/pack/".len();
-    let rest = &cell[start..];
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok()
-}
-
-/// `<img ... data-src="/media/images/packs/<hash>.jpg">` -> absolute URL
 /// Fold one fetched page into the walk.
 ///
 /// Appended, not replaced: this is one page of a walk the reader is
@@ -530,74 +436,6 @@ fn merge_page(
     for (id, details) in doubles_rows {
         by_id.entry(id).or_insert(details);
     }
-}
-
-fn banner_url(cell: &str) -> Option<String> {
-    let path = attribute(cell, "data-src=\"")?;
-    // The site's stand-in for a pack with no banner is an image that says
-    // "NO BANNER". It is not the pack's art, so it is no art -- as the
-    // original reads it.
-    if path.is_empty() || path.contains("nobanner") {
-        return None;
-    }
-    if path.starts_with("http://") || path.starts_with("https://") {
-        return Some(path.to_owned());
-    }
-    Some(format!("{MEDIA_BASE}{path}"))
-}
-
-/// `data-sort="[&#x27;dance&#x27;, &#x27;pump&#x27;]"` -> ["dance", "pump"]
-///
-/// The attribute is a Python list literal that has been HTML-escaped, so the
-/// quotes arrive as entities. Reading the `alt` attributes of the type icons
-/// instead would be prettier and is not reliable: a pack with many types only
-/// renders the first few.
-fn chart_types(cell: &str) -> Vec<String> {
-    let Some(raw) = attribute(cell, "data-sort=\"") else {
-        return Vec::new();
-    };
-    let decoded = decode_entities(raw);
-    decoded
-        .trim_matches(|c| c == '[' || c == ']')
-        .split(',')
-        .map(|part| part.trim().trim_matches('\'').trim_matches('"').to_owned())
-        .filter(|part| !part.is_empty())
-        .collect()
-}
-
-/// The value of one attribute, without pulling in an HTML parser for what is
-/// always a single well-formed tag written by the same template.
-fn attribute<'a>(cell: &'a str, prefix: &str) -> Option<&'a str> {
-    let start = cell.find(prefix)? + prefix.len();
-    let rest = &cell[start..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
-}
-
-/// The text between the first `>` and the following `<`.
-fn inner_text(cell: &str) -> Option<&str> {
-    let start = cell.find('>')? + 1;
-    let rest = &cell[start..];
-    let end = rest.find('<')?;
-    let text = rest[..end].trim();
-    (!text.is_empty()).then_some(text)
-}
-
-fn is_iso_date(value: &str) -> bool {
-    value.len() == 10
-        && value.as_bytes()[4] == b'-'
-        && value.as_bytes()[7] == b'-'
-        && value
-            .bytes()
-            .enumerate()
-            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
-}
-
-/// Just enough entity decoding for the attributes this endpoint emits.
-fn decode_entities(raw: &str) -> String {
-    raw.replace("&#x27;", "'")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
 }
 
 #[cfg(test)]

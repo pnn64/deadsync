@@ -5265,6 +5265,21 @@ fn shell_has_no_runtime_serde_dependency() {
 }
 
 #[test]
+fn pack_browser_responses_use_native_json() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let owner = root.join("crates/deadsync-online");
+    assert!(read_source(owner.join("Cargo.toml")).unwrap().contains("deadlib-serialize"));
+    for module in ["popular_packs", "smo_search", "smo_details"] {
+        for file in [format!("src/{module}.rs"), format!("src/{module}/wire.rs")] {
+            let source = read_source(owner.join(file)).unwrap();
+            assert!(!source.contains("serde::") && !source.contains("serde_json::"));
+        }
+    }
+    assert!(read_source(owner.join("src/smo_details/wire.rs")).unwrap().contains("project_string"));
+    assert!(root.join("tools/json-reference/tests/pack_browser.rs").is_file());
+}
+
+#[test]
 fn internal_inline_collections_are_owned_by_deadlib_collection() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");

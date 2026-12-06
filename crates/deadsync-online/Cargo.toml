@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-serialize = { path = "../deadlib-serialize" }
 deadlib-net = { path = "../deadlib-net" }
 deadlib-text = { path = "../deadlib-text" }
 deadsync-config = { path = "../deadsync-config" }

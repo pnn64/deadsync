@@ -137,6 +137,35 @@ impl<'a, const UTF8: bool> Reader<'a, UTF8> {
         Ok(self.parser.skip_value()?)
     }
 
+    /// Discard a value with the same string, number and nesting validation
+    /// as a materialized dynamic `Value`, rather than the looser schema skip.
+    #[inline]
+    pub fn skip_checked(&mut self) -> DecodeResult<()> {
+        Ok(self.parser.skip_checked_value(self.depth)?)
+    }
+
+    #[inline]
+    pub fn is_object(&mut self) -> bool {
+        self.parser.skip_ws();
+        self.parser.peek() == Some(b'{')
+    }
+
+    /// Project a dynamic string value without keeping an owned copy. Other
+    /// JSON value types are fully validated and discarded, returning `None`.
+    #[inline]
+    pub fn project_string<T>(
+        &mut self,
+        project: impl FnOnce(&str) -> T,
+    ) -> DecodeResult<Option<T>> {
+        self.parser.skip_ws();
+        if self.parser.peek() == Some(b'"') {
+            Ok(Some(self.parser.project_string(project)?))
+        } else {
+            self.skip_checked()?;
+            Ok(None)
+        }
+    }
+
     #[inline]
     pub fn is_sequence(&mut self) -> bool {
         self.parser.skip_ws();
