@@ -1,7 +1,8 @@
 //! Existing selected live observations over the shared Rust host API.
 use super::*;
 use deadlib_lua::{NativeDebugFrame, NativeStack};
-use serde_json::{Value as Json, json};
+mod json;
+use json::{Json, number};
 
 const ROOTS: &[u8] = b"live_trace_roots";
 
@@ -28,9 +29,10 @@ fn enabled(store: &mut Store) -> bool {
 }
 fn emit(event: Json) {
     #[cfg(feature = "test-support")]
-    crate::trace_capture::emit(event);
-    #[cfg(not(feature = "test-support"))]
-    log::trace!(target: "deadsync_song_lua::trace", "{event}");
+    let Some(event) = crate::trace_capture::emit(event) else {
+        return;
+    };
+    log::trace!(target: "deadsync_song_lua::trace", "{}", json::text(&event));
 }
 
 fn observing(store: &Store) -> bool {
@@ -64,8 +66,8 @@ fn reserve(trace: &mut State, event: Json) -> usize {
 }
 
 fn complete(trace: &mut State, index: usize, details: Option<Json>) {
-    if let Some(Json::Object(details)) = details {
-        trace.pending_events[index].as_object_mut().unwrap().extend(details);
+    if let Some(details @ Json::Object(_)) = details {
+        json::merge(&mut trace.pending_events[index], details);
     }
     trace.pending_calls -= 1;
     if trace.pending_calls == 0 {
@@ -142,16 +144,32 @@ fn remember(call: &mut HostCall<'_>) -> Result<(), Error> {
     retain(call, owner)?;
     let kind = text(call, arg(call, 1))?;
     let label = match kind.as_str() {
-        "Song" => json!({"type":kind,"song_dir":text(call,arg(call,2))?}),
-        "Style" => json!({"type":kind,"name":crate::song_lua_style_info(&text(call,arg(call,2))?).name}),
+        "Song" => json::fixed([
+            ("type", kind.into()),
+            ("song_dir", text(call, arg(call, 2))?.into()),
+        ]),
+        "Style" => json::fixed([
+            ("type", kind.into()),
+            (
+                "name",
+                crate::song_lua_style_info(&text(call, arg(call, 2))?)
+                    .name
+                    .into(),
+            ),
+        ]),
         "StageStats" | "PlayerStageStats" | "PlayerState" | "PlayerOptions" => {
-            json!({"type":kind,"path":text(call,arg(call,2))?})
+            json::label(kind, text(call, arg(call, 2))?)
         }
-        "Steps" => json!({"type":kind,"song_dir":text(call,arg(call,2))?,
-            "index":call.number(3)? as usize,"steps_type":text(call,arg(call,4))?,
-            "difficulty":text(call,arg(call,5))?,"description":text(call,arg(call,6))?,
-            "meter":call.number(7)? as i64}),
-        _ => json!({"type":kind}),
+        "Steps" => json::fixed([
+            ("type", kind.into()),
+            ("song_dir", text(call, arg(call, 2))?.into()),
+            ("index", (call.number(3)? as usize).into()),
+            ("steps_type", text(call, arg(call, 4))?.into()),
+            ("difficulty", text(call, arg(call, 5))?.into()),
+            ("description", text(call, arg(call, 6))?.into()),
+            ("meter", (call.number(7)? as i64).into()),
+        ]),
+        _ => json::fixed([("type", kind.into())]),
     };
     call.store().trace.objects.insert(owner, label);
     Ok(())
@@ -279,8 +297,7 @@ fn command_event(call: &mut HostCall<'_>) -> Result<(), Error> {
     };
     record(
         &mut s.store().trace,
-        json!({"scene":scene,"kind":"command","operation":if data.entering{"command.begin"}else{"command.end"},
-        "command":data.name,"source":source,"line":line,"beat":beat,"seconds":seconds}),
+        json::command(scene, data.entering, data.name, source, line, beat, seconds),
     );
     Ok(())
 }
@@ -303,8 +320,11 @@ fn query(call: &mut HostCall<'_>) -> Result<(), Error> {
     let special = data.class == "Actor" && matches!(data.name.as_str(), "sleep" | "queuecommand");
     let observed = observing(s.store_ref());
     let modifier = matches!(data.class.as_str(), "PlayerOptions" | "SongOptions");
-    let kind = if ["Get", "get", "Is", "is", "Has", "has", "Can", "can", "Supports", "supports"]
-        .iter().any(|prefix| data.name.starts_with(prefix))
+    let kind = if [
+        "Get", "get", "Is", "is", "Has", "has", "Can", "can", "Supports", "supports",
+    ]
+    .iter()
+    .any(|prefix| data.name.starts_with(prefix))
         || modifier && count == 1
     {
         "query"
@@ -313,20 +333,25 @@ fn query(call: &mut HostCall<'_>) -> Result<(), Error> {
     } else {
         "call"
     };
-    let operation = format!("{}.{}", data.class, data.name);
     // SongLuaTrace.lua records the attempted operation and its original args
     // before invoking the native binding. A caught lifetime/argument error is
     // still that call, not a failure of the observer. Results and tween details
     // exist only after a successful binding invocation.
     let attempted = if observed && !special {
-        let event = method_event(&mut s, globals, kind, &operation, |s| {
-            let mut args = Vec::new();
-            for index in 2..=count {
-                let value = s.value(index as isize).unwrap();
-                args.push(encode(s, value, 0)?);
-            }
-            Ok(json!({"args":args}))
-        });
+        let event = method_event(
+            &mut s,
+            globals,
+            kind,
+            format!("{}.{}", data.class, data.name),
+            |s| {
+                let mut args = Vec::new();
+                for index in 2..=count {
+                    let value = s.value(index as isize).unwrap();
+                    args.push(encode(s, value, 0)?);
+                }
+                Ok(json::args(args))
+            },
+        );
         // Argument encoding can use temporary stack slots even when it fails.
         // Restore the original arguments before executing the authored call.
         s.set_top(count)?;
@@ -352,38 +377,47 @@ fn query(call: &mut HostCall<'_>) -> Result<(), Error> {
     }
     if let Some(index) = attempted {
         let details = if let Ok(results) = &result {
-            Some((|| -> Result<Json, Error> {
-                let mut values = Vec::new();
-                for index in count + 1..=count + results {
-                    let value = s.value(index as isize).unwrap();
-                    values.push(encode(&mut s, value, 0)?);
-                }
-                let mut detail = json!({"results":values});
-                if kind == "call"
-                    && matches!(
-                        data.class.as_str(),
-                        "Actor" | "ActorFrame" | "Sprite" | "ActorProxy" | "ActorFrameTexture"
-                    )
-                {
-                    let actor = s.value(1);
-                    detail["tween_time_left"] = tween_left(&mut s, left, actor)?;
-                }
-                Ok(detail)
-            })().unwrap_or_else(|error| json!({"kind":"trace-error","error":error.to_string()})))
+            Some(
+                (|| -> Result<Json, Error> {
+                    let mut values = Vec::new();
+                    for index in count + 1..=count + results {
+                        let value = s.value(index as isize).unwrap();
+                        values.push(encode(&mut s, value, 0)?);
+                    }
+                    let tween = if kind == "call"
+                        && matches!(
+                            data.class.as_str(),
+                            "Actor" | "ActorFrame" | "Sprite" | "ActorProxy" | "ActorFrameTexture"
+                        ) {
+                        let actor = s.value(1);
+                        Some(tween_left(&mut s, left, actor)?)
+                    } else {
+                        None
+                    };
+                    Ok(json::results(values, tween))
+                })()
+                .unwrap_or_else(|error| json::trace_error(error.to_string())),
+            )
         } else {
             None
         };
         complete(&mut s.store().trace, index, details);
     } else if observed && special && result.is_ok() {
-        let event = method_event(&mut s, globals, kind, &operation, |s| {
-            let argument = s.value(2).unwrap_or(Value::Nil);
-            let argument = match argument {
-                Value::String(_) | Value::Number(_) => encode(s, argument, 0)?,
-                _ => Json::Null,
-            };
-            let actor = s.value(1);
-            Ok(json!({"args":[argument],"tween_time_left":tween_left(s,left,actor)?}))
-        });
+        let event = method_event(
+            &mut s,
+            globals,
+            kind,
+            format!("{}.{}", data.class, data.name),
+            |s| {
+                let argument = s.value(2).unwrap_or(Value::Nil);
+                let argument = match argument {
+                    Value::String(_) | Value::Number(_) => encode(s, argument, 0)?,
+                    _ => Json::Null,
+                };
+                let actor = s.value(1);
+                Ok(json::special(argument, tween_left(s, left, actor)?))
+            },
+        );
         if let Ok(Some(event)) = event {
             record(&mut s.store().trace, event);
         }
@@ -423,11 +457,11 @@ fn option_path(
         .trace
         .objects
         .get(&state)
-        .and_then(|v| v["path"].as_str())
+        .and_then(|v| json::get_string(v, "path"))
         .unwrap_or("player-state")
         .to_owned();
     if let Some(label) = store.trace.objects.get_mut(&options) {
-        label["path"] = json!(format!("{path}/options:{level}"));
+        json::set_field(label, "path", format!("{path}/options:{level}").into());
     }
     Ok(())
 }
@@ -452,8 +486,8 @@ fn tween_left(
 fn method_event(
     s: &mut NativeStack<'_, '_>,
     globals: Value,
-    kind: &str,
-    operation: &str,
+    kind: &'static str,
+    operation: String,
     details: impl FnOnce(&mut NativeStack<'_, '_>) -> Result<Json, Error>,
 ) -> Result<Option<Json>, Error> {
     let (scene, observed, callback) = {
@@ -495,14 +529,10 @@ fn method_event(
     }
     // Match the native observer: ineligible callers never evaluate details,
     // and diagnostic failures cannot replace the authored return values.
-    let details =
-        details(s).unwrap_or_else(|error| json!({"kind":"trace-error","error":error.to_string()}));
-    let mut event = json!({"scene":scene,"kind":kind,"operation":operation,"source":source,
-        "line":line,"phase":if callback{"callback"}else{"construction"},"beat":beat,"seconds":seconds});
-    if let Json::Object(details) = details {
-        event.as_object_mut().unwrap().extend(details);
-    }
-    Ok(Some(event))
+    let details = details(s).unwrap_or_else(|error| json::trace_error(error.to_string()));
+    Ok(Some(json::method(
+        scene, kind, operation, source, line, callback, beat, seconds, details,
+    )))
 }
 
 fn field(s: &mut NativeStack<'_, '_>, owner: isize, key: &[u8]) -> Result<Value, Error> {
@@ -534,17 +564,6 @@ fn clock(s: &mut NativeStack<'_, '_>, globals: Value) -> Result<[f64; 2], Error>
     }
     s.set_top(before)?;
     Ok(output)
-}
-fn number(value: f64) -> Json {
-    if value == (value as u32) as f64 {
-        json!(value as u32)
-    } else if value == (value as i32) as f64 {
-        json!(value as i32)
-    } else if value.is_finite() {
-        json!(value)
-    } else {
-        json!({"type":"number","value":if value.is_nan(){"nan"}else if value.is_sign_negative(){"-infinity"}else{"infinity"}})
-    }
 }
 fn string(s: &mut NativeStack<'_, '_>, value: Value) -> Result<String, Error> {
     s.push(value)?;
@@ -581,10 +600,10 @@ fn actor_name(s: &mut NativeStack<'_, '_>, index: isize) -> Result<String, Error
 }
 fn encode(s: &mut NativeStack<'_, '_>, value: Value, depth: usize) -> Result<Json, Error> {
     Ok(match value {
-        Value::Nil => json!({"type":"nil"}),
-        Value::Boolean(value) => json!(value),
+        Value::Nil => json::nil(),
+        Value::Boolean(value) => json::boolean(value),
         Value::Number(value) => number(value),
-        Value::String(_) => json!(string(s, value)?),
+        Value::String(_) => json::string(string(s, value)?),
         Value::Function(_) | Value::Native(_) => {
             s.push(value)?;
             let info = s.get_info(NativeDebugFrame::from_index(s.thread_id(), 0), b">S")?;
@@ -594,7 +613,7 @@ fn encode(s: &mut NativeStack<'_, '_>, value: Value, depth: usize) -> Result<Jso
                 .unwrap_or_default();
             let source = source.strip_suffix(&[0]).unwrap_or(source);
             let [line, last] = info.defined.unwrap_or([-1, -1]);
-            json!({"type":"function","source":String::from_utf8_lossy(source),"line":line,"last_line":last})
+            json::function_value(String::from_utf8_lossy(source).into_owned(), line, last)
         }
         Value::Table(id) => {
             let before = s.top();
@@ -642,15 +661,15 @@ fn encode(s: &mut NativeStack<'_, '_>, value: Value, depth: usize) -> Result<Jso
                     return Err(s.error(b"actor query ancestry exceeds capture depth"));
                 }
                 path.reverse();
-                json!({"actor":format!("0x{identity:x}"),"name":name,"path":path.join("/")})
+                json::actor_value(identity, name, path.join("/"))
             } else {
                 let kind = field(s, index, b"__songlua_native_type")?;
                 if kind != Value::Nil {
-                    json!({"type":string(s,kind)?})
+                    json::fixed([("type", string(s, kind)?.into())])
                 } else if let Some(label) = label {
                     label
                 } else if depth >= 5 {
-                    json!({"type":"table","truncated":"depth"})
+                    json::fixed([("type", "table".into()), ("truncated", "depth".into())])
                 } else {
                     let mut values = Vec::new();
                     for i in 1..=s.object_len(index)? {
@@ -659,13 +678,13 @@ fn encode(s: &mut NativeStack<'_, '_>, value: Value, depth: usize) -> Result<Jso
                         values.push(encode(s, value, depth + 1)?);
                         s.set_top(s.top() - 1)?;
                     }
-                    Json::Array(values)
+                    json::array(values)
                 }
             };
             s.set_top(before)?;
             result
         }
-        value => json!({"type":value.type_name()}),
+        value => json::fixed([("type", value.type_name().into())]),
     })
 }
 
@@ -679,7 +698,7 @@ impl Actors {
     ) -> Result<Json, Error> {
         vm.with_native_stack(|stack| encode(stack, value, depth))
     }
-    pub(crate) fn fixture_query_objects(&self, vm: &mut Vm, objects: &[(Value, Json)]) {
+    pub(crate) fn fixture_query_objects(&self, vm: &mut Vm, objects: Vec<(Value, Json)>) {
         let store = vm.store();
         store.trace.objects.clear();
         store.trace.hooks.clear();
@@ -688,10 +707,10 @@ impl Actors {
         store.trace.pending_calls = 0;
         store.trace.pending_events.clear();
         for (value, label) in objects {
-            let Value::Table(id) = *value else {
+            let Value::Table(id) = value else {
                 panic!("query fixture table")
             };
-            store.trace.objects.insert(id, label.clone());
+            store.trace.objects.insert(id, label);
         }
     }
     pub(crate) fn fixture_query_hook(
@@ -727,5 +746,85 @@ impl Actors {
             .iter()
             .map(|(owner, name)| (Value::Table(*owner), name.clone()))
             .collect()
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<Json>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn sink(event: Json) {
+        EVENTS.with_borrow_mut(|events| events.push(event));
+    }
+
+    #[test]
+    fn native_trace_flushes_nested_attempts_in_entry_order() {
+        crate::trace_capture::set_sink(Some(sink));
+        EVENTS.with_borrow_mut(Vec::clear);
+        let mut state = State::default();
+        let outer = reserve(
+            &mut state,
+            json::method(
+                1,
+                "call",
+                "Actor.xy".into(),
+                "song.lua".into(),
+                Some(1),
+                true,
+                0.0,
+                0.0,
+                json::args(vec![json::number(12.0)]),
+            ),
+        );
+        record(
+            &mut state,
+            json::command(1, true, "On".into(), "song.lua".into(), Some(2), 0.0, 0.0),
+        );
+        let inner = reserve(
+            &mut state,
+            json::method(
+                1,
+                "query",
+                "GameState.GetSongBeat".into(),
+                "song.lua".into(),
+                Some(3),
+                true,
+                0.0,
+                0.0,
+                json::args(Vec::new()),
+            ),
+        );
+        complete(
+            &mut state,
+            inner,
+            Some(json::results(vec![json::number(0.0)], None)),
+        );
+        assert!(EVENTS.with_borrow(Vec::is_empty));
+        complete(&mut state, outer, Some(json::trace_error("caught".into())));
+        let events = EVENTS.with_borrow_mut(std::mem::take);
+        crate::trace_capture::set_sink(None);
+        assert_eq!(events.len(), 3);
+        assert_eq!(json::get_string(&events[0], "operation"), Some("Actor.xy"));
+        assert_eq!(json::get_string(&events[0], "kind"), Some("trace-error"));
+        assert_eq!(
+            json::get_string(&events[1], "operation"),
+            Some("command.begin")
+        );
+        assert_eq!(
+            json::get_string(&events[2], "operation"),
+            Some("GameState.GetSongBeat")
+        );
+        assert_eq!(
+            json::text(&events[0]),
+            r#"{"scene":1,"kind":"trace-error","operation":"Actor.xy","source":"song.lua","line":1,"phase":"callback","beat":0.0,"seconds":0.0,"args":[12],"error":"caught"}"#
+        );
+        assert!(json::text(&events[2]).ends_with(r#""args":[],"results":[0]}"#));
+        assert!(state.pending_events.is_empty());
+        assert_eq!(state.pending_calls, 0);
     }
 }

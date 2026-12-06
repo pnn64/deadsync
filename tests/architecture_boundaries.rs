@@ -5174,6 +5174,24 @@ fn lua_live_broadcast_capture_uses_native_ordered_json() {
 }
 
 #[test]
+fn lua_live_trace_uses_native_events_and_test_only_serde() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lua = root.join("crates/deadsync-song-lua");
+    let trace = read_source(lua.join("src/actors/live_trace.rs")).unwrap();
+    let encoder = read_source(lua.join("src/actors/live_trace/json.rs")).unwrap();
+    let sink = read_source(lua.join("src/trace_capture.rs")).unwrap();
+    assert!(trace.contains("json::method") && trace.contains("json::merge"));
+    assert!(encoder.contains("deadlib_serialize::json") && sink.contains("OrderedValue"));
+    for source in [&trace, &encoder, &sink] {
+        assert!(!source.contains("serde_json"));
+    }
+    let manifest = read_source(lua.join("Cargo.toml")).unwrap();
+    assert!(manifest.contains(r#"test-support = ["dep:serde_json"]"#));
+    assert!(manifest.lines().any(|line| line.starts_with("serde_json =") && line.contains("optional = true")));
+    assert!(root.join("tools/json-reference/tests/lua_trace.rs").is_file());
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [
