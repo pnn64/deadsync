@@ -34,8 +34,40 @@ fn leaf_slot(input: &[u8], start: usize) -> Option<usize> {
     Some(crate::hash::hash_bytes(input.get(start..start + 24)?) as usize % LEAF_SLOTS)
 }
 
-fn abandon() -> Error {
-    Error::new_static(ErrorKind::Syntax, 0, "recursive parse abandoned")
+// Both closed-parser entry points restart the ordinary parser on every
+// non-memory failure. A full diagnostic is only needed at that boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecursiveFault {
+    Abandon,
+    Memory,
+}
+type RecursiveResult<T = ()> = Result<T, RecursiveFault>;
+
+impl From<Error> for RecursiveFault {
+    #[cold]
+    fn from(error: Error) -> Self {
+        if error.kind() == ErrorKind::Memory {
+            debug_assert_eq!(error, Error::memory());
+            Self::Memory
+        } else {
+            Self::Abandon
+        }
+    }
+}
+impl RecursiveFault {
+    #[cold]
+    fn into_error(self) -> Error {
+        match self {
+            RecursiveFault::Memory => Error::memory(),
+            RecursiveFault::Abandon => {
+                Error::new_static(ErrorKind::Syntax, 0, "recursive parse abandoned")
+            }
+        }
+    }
+}
+#[inline]
+fn abandon() -> RecursiveFault {
+    RecursiveFault::Abandon
 }
 
 impl Parser {
@@ -45,12 +77,17 @@ impl Parser {
         &mut self,
         input: &[u8],
         action: impl FnOnce(&mut Resources, &Context<'_>) -> Result<T, Error>,
-    ) -> Result<T, Error> {
+    ) -> RecursiveResult<T> {
         self.account_with::<false, T>(input, action)
+            .map_err(Into::into)
     }
 
     /// Parse complete `input` from the parser's initial state.
     pub(super) fn recursive(&mut self, input: &[u8], presize: bool) -> Result<Ast, Error> {
+        self.recursive_inner(input, presize)
+            .map_err(RecursiveFault::into_error)
+    }
+    fn recursive_inner(&mut self, input: &[u8], presize: bool) -> RecursiveResult<Ast> {
         if self.keep && !crate::memory::compilation::active() {
             self.scanner.begin_closed(input);
         }
@@ -174,8 +211,16 @@ impl Parser {
     pub(crate) fn visit_statement_batches(
         &mut self,
         input: &[u8],
-        mut visit: impl FnMut(StatementBatch<'_>) -> Result<(), Error>,
+        visit: impl FnMut(StatementBatch<'_>) -> Result<(), Error>,
     ) -> Result<(u32, u16), Error> {
+        self.visit_statement_batches_inner(input, visit)
+            .map_err(RecursiveFault::into_error)
+    }
+    fn visit_statement_batches_inner(
+        &mut self,
+        input: &[u8],
+        mut visit: impl FnMut(StatementBatch<'_>) -> Result<(), Error>,
+    ) -> RecursiveResult<(u32, u16)> {
         debug_assert!(self.can_visit_statements());
         self.started = true;
         self.scanner.begin_closed(input);
@@ -209,7 +254,7 @@ impl Parser {
         batch_nodes: usize,
         stack: &mut u16,
         visit: &mut impl FnMut(StatementBatch<'_>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    ) -> RecursiveResult<()> {
         self.renter()?;
         let locals = self.locals;
         while !self.end_block() {
@@ -248,7 +293,7 @@ impl Parser {
         &mut self,
         stack: &mut u16,
         visit: &mut impl FnMut(StatementBatch<'_>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    ) -> RecursiveResult<()> {
         if !self.scratch.ids.is_empty() {
             self.ast.body = self.publish_ids(0)?;
             self.resources.finish(&mut self.ast);
@@ -295,7 +340,7 @@ impl Parser {
         bindings: &mut Bindings,
         input: &[u8],
         out: &mut Token,
-    ) -> Result<(), Error> {
+    ) -> RecursiveResult<()> {
         scanner.next_closed(input, out)?;
         if out.kind == Kind::Name && matches!(out.text, Lexeme::Owned(_)) {
             let (start, end) = scanner.name_span();
@@ -304,7 +349,7 @@ impl Parser {
         Ok(())
     }
 
-    fn rtoken(&mut self, input: &[u8]) -> Result<Token, Error> {
+    fn rtoken(&mut self, input: &[u8]) -> RecursiveResult<Token> {
         let mut token = Token::default();
         Self::rscan(&mut self.scanner, &mut self.bindings, input, &mut token)?;
         Ok(token)
@@ -312,7 +357,7 @@ impl Parser {
 
     /// Consume the current token and fetch its successor.
     #[inline]
-    fn bump(&mut self, input: &[u8]) -> Result<Taken, Error> {
+    fn bump(&mut self, input: &[u8]) -> RecursiveResult<Taken> {
         let current = self.token.as_mut().expect("current token");
         if current.kind == Kind::Eof {
             return Err(abandon());
@@ -330,30 +375,30 @@ impl Parser {
         Ok(taken)
     }
     /// Consume the current token and return its text.
-    fn bump_text(&mut self, input: &[u8]) -> Result<Lexeme, Error> {
+    fn bump_text(&mut self, input: &[u8]) -> RecursiveResult<Lexeme> {
         let text = std::mem::take(&mut self.token.as_mut().expect("current token").text);
         self.bump(input)?;
         Ok(text)
     }
     /// Consume a name token and return its text.
-    fn rname(&mut self, input: &[u8]) -> Result<Lexeme, Error> {
+    fn rname(&mut self, input: &[u8]) -> RecursiveResult<Lexeme> {
         if self.kind() != Kind::Name {
             return Err(abandon());
         }
         self.bump_text(input)
     }
-    fn rsymbol(&mut self, input: &[u8]) -> Result<(Lexeme, u32), Error> {
+    fn rsymbol(&mut self, input: &[u8]) -> RecursiveResult<(Lexeme, u32)> {
         let name = self.rname(input)?;
         let symbol = self.bindings.intern_lexeme(input, &name)?;
         Ok((name, symbol))
     }
-    fn rexpect(&mut self, input: &[u8], kind: Kind) -> Result<Taken, Error> {
+    fn rexpect(&mut self, input: &[u8], kind: Kind) -> RecursiveResult<Taken> {
         if self.kind() != kind {
             return Err(abandon());
         }
         self.bump(input)
     }
-    fn renter(&mut self) -> Result<(), Error> {
+    fn renter(&mut self) -> RecursiveResult<()> {
         if self.depth >= MAX_RECURSIVE_DEPTH
             || self.base_depth.wrapping_add(self.depth).wrapping_add(1) > MAX_SYNTAX_DEPTH
         {
@@ -362,7 +407,7 @@ impl Parser {
         self.depth += 1;
         Ok(())
     }
-    fn rlocals(total: usize) -> Result<(), Error> {
+    fn rlocals(total: usize) -> RecursiveResult<()> {
         if total > 200 { Err(abandon()) } else { Ok(()) }
     }
     fn restore_locals(&mut self, count: u16) {
@@ -370,13 +415,13 @@ impl Parser {
         self.resources.locals(count);
         self.bindings.truncate(count);
     }
-    fn rstatement_node(&mut self, stmt: Stmt, line: u32) -> Result<StmtId, Error> {
+    fn rstatement_node(&mut self, stmt: Stmt, line: u32) -> RecursiveResult<StmtId> {
         let id = self.ast.stmts.len();
         self.ast.try_push_stmt((stmt, line))?;
         Ok(id)
     }
 
-    fn rblock(&mut self, input: &[u8]) -> Result<Block, Error> {
+    fn rblock(&mut self, input: &[u8]) -> RecursiveResult<Block> {
         self.renter()?;
         let locals = self.locals;
         let body = self.rstatements(input)?;
@@ -384,7 +429,7 @@ impl Parser {
         Ok(body)
     }
     /// Statements up to a block terminator; the caller has entered a level.
-    fn rstatements(&mut self, input: &[u8]) -> Result<Block, Error> {
+    fn rstatements(&mut self, input: &[u8]) -> RecursiveResult<Block> {
         let root = self.depth == 1;
         let mark = self.scratch.ids.len();
         while !self.end_block() {
@@ -403,10 +448,10 @@ impl Parser {
             }
         }
         self.depth -= 1;
-        self.publish_ids(mark)
+        self.publish_ids(mark).map_err(Into::into)
     }
 
-    fn rstatement(&mut self, input: &[u8]) -> Result<StmtId, Error> {
+    fn rstatement(&mut self, input: &[u8]) -> RecursiveResult<StmtId> {
         let line = self.line();
         match self.kind() {
             Kind::Local => {
@@ -478,7 +523,7 @@ impl Parser {
         }
     }
 
-    fn rif(&mut self, input: &[u8], line: u32) -> Result<StmtId, Error> {
+    fn rif(&mut self, input: &[u8], line: u32) -> RecursiveResult<StmtId> {
         let mark = self.scratch.arms.len();
         loop {
             let cond = self.rexpr(input, 0)?;
@@ -506,7 +551,7 @@ impl Parser {
         }
     }
 
-    fn rfor(&mut self, input: &[u8], line: u32) -> Result<StmtId, Error> {
+    fn rfor(&mut self, input: &[u8], line: u32) -> RecursiveResult<StmtId> {
         let name = self.rname(input)?;
         if matches!(self.kind(), Kind::Comma | Kind::In) {
             return self.rfor_in(input, line, name);
@@ -555,7 +600,7 @@ impl Parser {
         )
     }
 
-    fn rfor_in(&mut self, input: &[u8], line: u32, first: Lexeme) -> Result<StmtId, Error> {
+    fn rfor_in(&mut self, input: &[u8], line: u32, first: Lexeme) -> RecursiveResult<StmtId> {
         let mark = self.scratch.names.len();
         self.scratch.names.try_push(first)?;
         loop {
@@ -591,7 +636,7 @@ impl Parser {
         self.rstatement_node(Stmt::ForIn(names, values, body, [do_line, iter_line]), line)
     }
 
-    fn rlocal(&mut self, input: &[u8], line: u32) -> Result<StmtId, Error> {
+    fn rlocal(&mut self, input: &[u8], line: u32) -> RecursiveResult<StmtId> {
         if self.kind() == Kind::Function {
             self.bump(input)?;
             let name = self.rname(input)?;
@@ -634,7 +679,7 @@ impl Parser {
         self.rstatement_node(Stmt::Local(names, values), line)
     }
 
-    fn rfunction_statement(&mut self, input: &[u8], line: u32) -> Result<StmtId, Error> {
+    fn rfunction_statement(&mut self, input: &[u8], line: u32) -> RecursiveResult<StmtId> {
         let mut target = self.rresolved_name(input, line)?;
         let mut method = false;
         while matches!(self.kind(), Kind::Dot | Kind::Colon) {
@@ -654,7 +699,7 @@ impl Parser {
         self.rstatement_node(Stmt::FunctionDefinition(targets, values), line)
     }
 
-    fn rexpression_statement(&mut self, input: &[u8], line: u32) -> Result<StmtId, Error> {
+    fn rexpression_statement(&mut self, input: &[u8], line: u32) -> RecursiveResult<StmtId> {
         let first = self.rprefix(input)?;
         if matches!(self.ast.exprs[first].0, Expr::Call(..) | Expr::Method(..)) {
             return self.rstatement_node(Stmt::Call(first), line);
@@ -693,7 +738,7 @@ impl Parser {
         self.rstatement_node(Stmt::Assign(targets, values), line)
     }
 
-    fn rlist(&mut self, input: &[u8]) -> Result<Span, Error> {
+    fn rlist(&mut self, input: &[u8]) -> RecursiveResult<Span> {
         let mark = self.scratch.ids.len();
         loop {
             let value = self.rexpr(input, 0)?;
@@ -705,10 +750,10 @@ impl Parser {
             self.ast.exprs[value].1.discharge = separator.end_line;
             self.raccount(input, |r, cx| r.next(value, cx))?;
         }
-        self.publish_ids(mark)
+        self.publish_ids(mark).map_err(Into::into)
     }
 
-    fn rexpr(&mut self, input: &[u8], min: u8) -> Result<ExprId, Error> {
+    fn rexpr(&mut self, input: &[u8], min: u8) -> RecursiveResult<ExprId> {
         self.renter()?;
         let line = self.line();
         let mut left = match self.kind() {
@@ -764,7 +809,7 @@ impl Parser {
         Ok(left)
     }
 
-    fn rresolved_name(&mut self, input: &[u8], line: u32) -> Result<ExprId, Error> {
+    fn rresolved_name(&mut self, input: &[u8], line: u32) -> RecursiveResult<ExprId> {
         let (mut name, symbol) = self.rsymbol(input)?;
         let reference = self.bindings.reference_symbol(symbol)?;
         let binding = reference.binding();
@@ -774,12 +819,12 @@ impl Parser {
         self.rpush_expr(Expr::Name(name), line, 1, binding)
     }
 
-    fn rnumber(&mut self, input: &[u8], number: f64, line: u32) -> Result<ExprId, Error> {
+    fn rnumber(&mut self, input: &[u8], number: f64, line: u32) -> RecursiveResult<ExprId> {
         self.raccount(input, |r, _| r.push_number(number))?;
         self.rpush_expr(Expr::Number(number), line, 1, NameBinding::default())
     }
 
-    fn rstring(&mut self, input: &[u8], text: Lexeme, line: u32) -> Result<ExprId, Error> {
+    fn rstring(&mut self, input: &[u8], text: Lexeme, line: u32) -> RecursiveResult<ExprId> {
         self.rstring_with::<false>(input, text, line)
     }
 
@@ -788,7 +833,7 @@ impl Parser {
         input: &[u8],
         text: Lexeme,
         line: u32,
-    ) -> Result<ExprId, Error> {
+    ) -> RecursiveResult<ExprId> {
         let id = self.rpush_expr(Expr::String(text), line, 0, NameBinding::default())?;
         let slot = self.raccount(input, |r, cx| r.push_string::<RK_ONLY>(id, cx))?;
         let Expr::String(text) = &mut self.ast.exprs[id].0 else {
@@ -804,7 +849,7 @@ impl Parser {
         line: u32,
         scalar_cost: u8,
         binding: NameBinding,
-    ) -> Result<ExprId, Error> {
+    ) -> RecursiveResult<ExprId> {
         let id = self.ast.exprs.len();
         self.ast.try_push_expr((
             expr,
@@ -820,7 +865,7 @@ impl Parser {
         Ok(id)
     }
 
-    fn rprefix(&mut self, input: &[u8]) -> Result<ExprId, Error> {
+    fn rprefix(&mut self, input: &[u8]) -> RecursiveResult<ExprId> {
         let line = self.line();
         let mut id = match self.kind() {
             Kind::Name => self.rresolved_name(input, line)?,
@@ -878,7 +923,7 @@ impl Parser {
         }
     }
 
-    fn rargs(&mut self, input: &[u8]) -> Result<Span, Error> {
+    fn rargs(&mut self, input: &[u8]) -> RecursiveResult<Span> {
         match self.kind() {
             Kind::LParen => {
                 if self.line() != self.previous_line {
@@ -898,13 +943,13 @@ impl Parser {
             }
             Kind::LBrace => {
                 let table = self.rtable(input)?;
-                self.one(table)
+                self.one(table).map_err(Into::into)
             }
             Kind::String => {
                 let line = self.line();
                 let text = self.bump_text(input)?;
                 let id = self.rstring(input, text, line)?;
-                self.one(id)
+                self.one(id).map_err(Into::into)
             }
             _ => Err(abandon()),
         }
@@ -922,7 +967,7 @@ impl Parser {
         }
     }
 
-    fn rtable(&mut self, input: &[u8]) -> Result<ExprId, Error> {
+    fn rtable(&mut self, input: &[u8]) -> RecursiveResult<ExprId> {
         if input.len() > crate::parser::SOURCE_REUSE_LIMIT
             && self.native_events.is_none()
             && !crate::memory::compilation::active()
@@ -934,12 +979,12 @@ impl Parser {
 
     #[cold]
     #[inline(never)]
-    fn rwide_table(&mut self, input: &[u8]) -> Result<ExprId, Error> {
+    fn rwide_table(&mut self, input: &[u8]) -> RecursiveResult<ExprId> {
         self.rtable_impl::<true>(input)
     }
 
     #[inline(always)]
-    fn rtable_impl<const WIDE: bool>(&mut self, input: &[u8]) -> Result<ExprId, Error> {
+    fn rtable_impl<const WIDE: bool>(&mut self, input: &[u8]) -> RecursiveResult<ExprId> {
         self.raccount(input, |r, _| r.begin_table())?;
         let previous = self.previous_line;
         let line = self.rexpect(input, Kind::LBrace)?.line;
@@ -1066,7 +1111,7 @@ impl Parser {
     }
 
     #[inline]
-    fn discharge_packed_field(&mut self, input: &[u8], last: bool) -> Result<(), Error> {
+    fn discharge_packed_field(&mut self, input: &[u8], last: bool) -> RecursiveResult<()> {
         if let Some((_, literal)) = self
             .scratch
             .fields
@@ -1081,7 +1126,7 @@ impl Parser {
     }
 
     #[inline]
-    fn direct_list_literal(&mut self, input: &[u8]) -> Result<Option<TableField>, Error> {
+    fn direct_list_literal(&mut self, input: &[u8]) -> RecursiveResult<Option<TableField>> {
         // A trailing separator can move the discharge line to the closing brace.
         if input.len() >= (TableField::LIST_LINE - 4) as usize {
             return Ok(None);
@@ -1124,7 +1169,7 @@ impl Parser {
         &mut self,
         input: &[u8],
         first: ExprId,
-    ) -> Result<Option<TableField>, Error> {
+    ) -> RecursiveResult<Option<TableField>> {
         let current = self.current();
         if current.kind != Kind::Number || self.lookahead.is_some() {
             return Ok(None);
@@ -1153,13 +1198,13 @@ impl Parser {
         self.bump(input)?;
         self.depth -= 1;
         if let Err(error) = self.resources.finish_wide_number_record(number) {
-            return Err(error.at_line(self.scanner.line()));
+            return Err(error.into());
         }
         self.publish_number_record(first, 1, record).map(Some)
     }
 
     #[inline]
-    fn compact_number_record(&mut self, first: ExprId) -> Result<Option<TableField>, Error> {
+    fn compact_number_record(&mut self, first: ExprId) -> RecursiveResult<Option<TableField>> {
         let [
             (
                 Expr::String(Lexeme::Source {
@@ -1188,7 +1233,7 @@ impl Parser {
         first: ExprId,
         count: usize,
         record: NumberRecord,
-    ) -> Result<TableField, Error> {
+    ) -> RecursiveResult<TableField> {
         self.resources.discard_record_values(first, count);
         let field = TableField::try_number(record, &mut self.ast)?;
         self.ast.exprs.truncate(first);
@@ -1196,7 +1241,7 @@ impl Parser {
     }
 
     #[inline]
-    fn rrecord_name<const WIDE: bool>(&mut self, input: &[u8]) -> Result<Option<ExprId>, Error> {
+    fn rrecord_name<const WIDE: bool>(&mut self, input: &[u8]) -> RecursiveResult<Option<ExprId>> {
         if !WIDE && !self.scanner.closed_history_idle() {
             return Ok(None);
         }
@@ -1228,7 +1273,7 @@ impl Parser {
         line: u32,
         start: usize,
         old: ParsedLeaf,
-    ) -> Result<Option<ExprId>, Error> {
+    ) -> RecursiveResult<Option<ExprId>> {
         if self.depth > old.depth {
             return Ok(None);
         }
@@ -1275,10 +1320,11 @@ impl Parser {
             line,
         )
         .map(Some)
+        .map_err(Into::into)
     }
 
     /// Parse a parameter list and body after `function`.
-    fn rfunction(&mut self, input: &[u8], line: u32, method: bool) -> Result<ExprId, Error> {
+    fn rfunction(&mut self, input: &[u8], line: u32, method: bool) -> RecursiveResult<ExprId> {
         let source_start = self.scanner.position();
         let source_candidate = input.len() >= MIN_TEMPLATE_SOURCE
             && !method

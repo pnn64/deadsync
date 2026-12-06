@@ -309,10 +309,12 @@ impl Parser {
             self.ast.push_expr((expr, span));
         }
         let body_line = self.ast.stmts[statement].1.wrapping_add(delta);
-        let statement = self.rstatement_node(Stmt::Call(remap(call)), body_line)?;
+        let statement = self
+            .rstatement_node(Stmt::Call(remap(call)), body_line)
+            .map_err(RecursiveFault::into_error)?;
         let body = self.one(statement)?;
         self.scanner.skip_closed_bytes(end, new_end);
-        self.bump(input)?;
+        self.bump(input).map_err(RecursiveFault::into_error)?;
         self.previous_line = new_end;
         let metadata =
             self.ast
