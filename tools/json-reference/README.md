@@ -26,6 +26,7 @@ cargo test --release --locked --offline --manifest-path tools/json-reference/Car
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_read
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_submit
 cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test arrowcloud_device
+cargo test --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference --test groovestats_read
 cargo run --release --locked --offline --manifest-path tools/json-reference/Cargo.toml --target-dir target/json-reference -- 9
 ```
 
@@ -137,6 +138,14 @@ schemas to Serde, including exact compact/pretty request bytes, allocation-free
 inline requests and escaped/large fallbacks, optional fields, strict numeric
 intervals, all enum states, tagged and positional forms, malformed prefixes
 and exact diagnostics. It makes no real service requests.
+
+The GrooveStats read suite compares the shared GrooveStats/BoogieStats
+new-session and leaderboard readers with the preceding Serde schemas. It
+checks required and defaulted fields, optional and positional forms, nested
+boards and events, duplicate keys, exact numeric boundaries and f64 bits,
+malformed prefixes and byte mutations, exact diagnostics and depth limits.
+It also checks the shared submit entry's transitional Serde compatibility
+and the native read boundary in both GrooveStats and ArrowCloud.
 
 The executable selects a deterministic sample of the retained JSON fixtures
 across four size distributions. It times owned parsing, compact writing,

@@ -250,7 +250,7 @@ pub fn fetch_player_leaderboards(
     if response.status().as_u16() != 200 {
         return Err(OnlineRequestError::HttpStatus(response.status().as_u16()));
     }
-    network::read_json_body(response).map_err(OnlineRequestError::from)
+    network::read_native_json_body(response).map_err(OnlineRequestError::from)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

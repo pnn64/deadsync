@@ -658,3 +658,61 @@ fn pretty_string_object_into_uses_exact_capacity_and_rejects_escapes() {
         );
     }
 }
+
+#[test]
+fn compact_empty_struct_shortcut_matches_full_visitor() {
+    #[derive(Debug, Default)]
+    struct Fast {
+        children: Vec<Fast>,
+        name: Option<String>,
+    }
+    struct Ordinary {
+        children: Vec<Ordinary>,
+        name: Option<String>,
+    }
+    deadlib_serialize::json_decode_struct!(empty_object impl<'a> Fast, "Node", {
+        children: default => "children",
+        name: optional => "name",
+    });
+    deadlib_serialize::json_decode_struct!(impl<'a> Ordinary, "Node", {
+        children: default => "children",
+        name: optional => "name",
+    });
+    let compare = |input: &str| {
+        let fast = json::decode_str::<Fast>(input)
+            .map(|node| (node.children.len(), node.name))
+            .map_err(|e| (e.to_string(), e.line(), e.column()));
+        let ordinary = json::decode_str::<Ordinary>(input)
+            .map(|node| (node.children.len(), node.name))
+            .map_err(|e| (e.to_string(), e.line(), e.column()));
+        assert_eq!(fast, ordinary, "{input}");
+    };
+    for input in [
+        "{}",
+        "  {} \n",
+        "{ }",
+        "{\r\n}",
+        "{}{}",
+        "{} trailing",
+        "{",
+        "[]",
+        "[[],null]",
+        r#"{"name":null,"name":"duplicate"}"#,
+        r#"{"children":[{}, { }]}"#,
+    ] {
+        compare(input);
+    }
+    for n in [62, 63, 64, 65] {
+        let nested = format!("{}{{}}{}", r#"{"children":["#.repeat(n), "]}".repeat(n));
+        compare(&nested);
+        // An outer list makes the compact object sit at the exact depth limit.
+        let nested = format!("[{nested}]");
+        let fast = json::decode_str::<Vec<Fast>>(&nested)
+            .map(|nodes| nodes.len())
+            .map_err(|e| e.to_string());
+        let ordinary = json::decode_str::<Vec<Ordinary>>(&nested)
+            .map(|nodes| nodes.len())
+            .map_err(|e| e.to_string());
+        assert_eq!(fast, ordinary);
+    }
+}

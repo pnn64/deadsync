@@ -1,3 +1,4 @@
+#[cfg(test)]
 use serde::de::DeserializeOwned;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -97,7 +98,8 @@ fn ensure_success(status: u16) -> Result<(), NetworkError> {
     }
 }
 
-pub fn read_json_body<T>(response: ureq::http::Response<ureq::Body>) -> Result<T, NetworkError>
+#[cfg(test)]
+fn read_json_body<T>(response: ureq::http::Response<ureq::Body>) -> Result<T, NetworkError>
 where
     T: DeserializeOwned,
 {
@@ -326,11 +328,11 @@ pub fn build_streaming_agent(
 
 pub fn get_json_with<T>(agent: &ureq::Agent, url: &str) -> Result<T, NetworkError>
 where
-    T: DeserializeOwned,
+    T: for<'de> deadlib_serialize::json::Decode<'de>,
 {
     let response = agent.get(url).call().map_err(error_from_ureq)?;
     ensure_success(response.status().as_u16())?;
-    read_json_body(response)
+    read_native_json_body(response)
 }
 
 pub fn post_json_with<B, T>(agent: &ureq::Agent, url: &str, body: &B) -> Result<T, NetworkError>
