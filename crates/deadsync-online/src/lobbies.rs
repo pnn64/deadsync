@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
-use std::fmt::{self, Display, Formatter, Write as _};
+use std::fmt::{self, Display, Formatter};
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::ops::{Deref, DerefMut};
@@ -14,6 +14,13 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 use deadsync_profile::PlayerSide;
+
+mod outbound_wire;
+use outbound_wire::MachineStateSignatureCache;
+pub use outbound_wire::{
+    OutboundEnvelope, create_lobby_text, join_lobby_text, leave_lobby_text, machine_state_signature,
+    outbound_event_text, search_lobby_text, select_song_text, update_machine_text,
+};
 
 pub const LOBBY_SERVICE_URL: &str = "ws://syncservice.groovestats.com:1337";
 pub const LOBBY_PASSWORD_MAX_LEN: usize = 4;
@@ -152,117 +159,6 @@ pub struct InboundEnvelope {
     pub event: String,
     #[serde(default)]
     pub data: Value,
-}
-
-#[derive(Debug, Serialize)]
-pub struct OutboundEnvelope<'a> {
-    pub event: &'a str,
-    pub data: &'a Value,
-}
-
-#[must_use]
-/// # Panics
-///
-/// Panics if serialization of the generated value fails.
-pub fn outbound_event_text(event: &str, data: &Value) -> String {
-    serde_json::to_string(&OutboundEnvelope { event, data })
-        .expect("serialize lobby outbound envelope")
-}
-
-#[inline]
-#[must_use]
-pub fn search_lobby_text() -> String {
-    outbound_event_text(EVENT_SEARCH_LOBBY, &serde_json::json!({}))
-}
-
-#[must_use]
-pub fn create_lobby_text(machine: &Value, password: &str) -> String {
-    #[derive(Serialize)]
-    struct Data<'a> {
-        machine: &'a Value,
-        password: &'a str,
-    }
-    serialize_outbound_data(EVENT_CREATE_LOBBY, &Data { machine, password })
-}
-
-#[must_use]
-pub fn join_lobby_text(machine: &Value, code: &str, password: &str) -> String {
-    #[derive(Serialize)]
-    struct Data<'a> {
-        machine: &'a Value,
-        code: &'a str,
-        password: &'a str,
-    }
-    serialize_outbound_data(
-        EVENT_JOIN_LOBBY,
-        &Data {
-            machine,
-            code,
-            password,
-        },
-    )
-}
-
-#[inline]
-#[must_use]
-pub fn leave_lobby_text() -> String {
-    outbound_event_text(EVENT_LEAVE_LOBBY, &serde_json::json!({}))
-}
-
-#[must_use]
-pub fn update_machine_text(machine: &Value) -> String {
-    #[derive(Serialize)]
-    struct Data<'a> {
-        machine: &'a Value,
-    }
-    serialize_outbound_data(EVENT_UPDATE_MACHINE, &Data { machine })
-}
-
-#[must_use]
-pub fn select_song_text(song_info: &LobbySongInfo) -> String {
-    // Keep the old Value object's field order and f32-to-f64 conversion,
-    // so direct serialization produces the same bytes on the wire.
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Song<'a> {
-        song_path: &'a str,
-        title: &'a Option<String>,
-        artist: &'a Option<String>,
-        song_length: Option<f64>,
-        chart_hash: &'a Option<String>,
-        chart_type: &'a Option<String>,
-        chart_label: &'a Option<String>,
-        rate: Option<f64>,
-    }
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Data<'a> {
-        song_info: Song<'a>,
-    }
-    serialize_outbound_data(
-        EVENT_SELECT_SONG,
-        &Data {
-            song_info: Song {
-                song_path: &song_info.song_path,
-                title: &song_info.title,
-                artist: &song_info.artist,
-                song_length: song_info.song_length_seconds.map(f64::from),
-                chart_hash: &song_info.chart_hash,
-                chart_type: &song_info.chart_type,
-                chart_label: &song_info.chart_label,
-                rate: song_info.rate.map(f64::from),
-            },
-        },
-    )
-}
-
-fn serialize_outbound_data(event: &str, data: &impl Serialize) -> String {
-    #[derive(Serialize)]
-    struct Envelope<'a, T> {
-        event: &'a str,
-        data: &'a T,
-    }
-    serde_json::to_string(&Envelope { event, data }).expect("serialize lobby outbound envelope")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -954,40 +850,6 @@ pub fn select_song_command(snapshot: &Snapshot, song_info: LobbySongInfo) -> Opt
 pub struct MachineStateUpdate {
     pub signature: String,
     pub command: LobbyCommand,
-}
-
-#[must_use]
-pub fn machine_state_signature(joined_code: &str, machine_state: &Value) -> String {
-    format!("{joined_code}|{machine_state}")
-}
-
-#[derive(Debug, Default)]
-struct MachineStateSignatureCache {
-    last: String,
-    scratch: String,
-    has_last: bool,
-}
-
-impl MachineStateSignatureCache {
-    fn prepare(&mut self, joined_code: &str, machine_state: &Value) -> bool {
-        self.scratch.clear();
-        self.scratch.push_str(joined_code);
-        self.scratch.push('|');
-        write!(&mut self.scratch, "{machine_state}").expect("writing JSON to a String cannot fail");
-        self.has_last && self.last == self.scratch
-    }
-
-    fn commit_prepared(&mut self) {
-        std::mem::swap(&mut self.last, &mut self.scratch);
-        self.scratch.clear();
-        self.has_last = true;
-    }
-
-    fn invalidate(&mut self) {
-        self.has_last = false;
-        self.last.clear();
-        self.scratch.clear();
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
