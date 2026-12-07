@@ -1151,6 +1151,7 @@ version = "0.1.0"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
+ "hashbrown 0.17.2",
  "smallvec",
 ]
 
@@ -1627,6 +1628,7 @@ dependencies = [
 name = "deadsync-import"
 version = "0.1.0"
 dependencies = [
+ "deadlib-collection",
  "deadlib-compress",
  "deadlib-hash",
  "deadlib-platform",
@@ -1636,7 +1638,6 @@ dependencies = [
  "deadsync-rules",
  "deadsync-score",
  "flate2",
- "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -1802,7 +1803,6 @@ dependencies = [
  "deadsync-chart",
  "deadsync-core",
  "deadsync-rules",
- "hashbrown 0.17.2",
  "log",
 ]
 
@@ -1856,7 +1856,6 @@ dependencies = [
  "deadsync-theme-stepmania-395",
  "deadsync-updater",
  "deadsync-version",
- "hashbrown 0.17.2",
  "image",
  "log",
  "null-or-die-core",
@@ -1898,10 +1897,11 @@ dependencies = [
 name = "deadsync-smx"
 version = "0.1.0"
 dependencies = [
+ "deadlib-collection",
+ "deadlib-hash",
  "deadlib-image-io",
  "deadlib-platform",
  "deadsync-core",
- "hashbrown 0.17.2",
  "hidapi 2.6.7",
  "image",
  "log",

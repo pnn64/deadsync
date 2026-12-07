@@ -15683,3 +15683,39 @@ fn unicode_normalization_is_owned_by_dependency_free_text() {
         assert!(!source.contains("unicode_normalization"));
     }
 }
+
+#[test]
+fn first_party_hashbrown_consumers_use_native_collections() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for (owner, sources) in [
+        ("deadsync-import", &["src/resolver.rs"][..]),
+        (
+            "deadsync-score",
+            &["src/lib.rs", "src/itl.rs", "src/itl/wire.rs", "src/leaderboard.rs"][..],
+        ),
+        ("deadsync-smx", &["src/gifs.rs"][..]),
+        ("deadsync-shell", &["src/gameplay_prewarm.rs"][..]),
+    ] {
+        let dir = root.join("crates").join(owner);
+        let manifest = read_source(dir.join("Cargo.toml")).expect("consumer manifest");
+        assert!(!manifest.contains("hashbrown"), "{owner}");
+        assert!(manifest.contains("deadlib-collection"), "{owner}");
+        for relative in sources {
+            let source = production_source(&dir.join(relative));
+            assert!(!source.contains("hashbrown::"), "{owner}/{relative}");
+            assert!(source.contains("deadlib_collection::"), "{owner}/{relative}");
+        }
+    }
+    let manifest = read_source(root.join("crates/deadlib-collection/Cargo.toml")).unwrap();
+    let runtime = manifest.split("[dev-dependencies]").next().unwrap();
+    assert!(!runtime.contains("dependencies]"));
+    assert!(manifest.contains("hashbrown = \"=0.17.2\""));
+    let hash = read_source(root.join("crates/deadlib-hash/Cargo.toml")).unwrap();
+    assert!(!hash.contains("dependencies]"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    for package in lock.split("[[package]]") {
+        if package.contains("name = \"deadsync") {
+            assert!(!package.contains("\"hashbrown"), "{package}");
+        }
+    }
+}

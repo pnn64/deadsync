@@ -157,9 +157,12 @@ fn multiply_mix(x: u64, y: u64) -> u64 {
 
 #[inline]
 fn hash_bytes(bytes: &[u8]) -> u64 {
+    hash_bytes_seeded(bytes, SEED1, SEED2)
+}
+
+#[inline]
+fn hash_bytes_seeded(bytes: &[u8], mut s0: u64, mut s1: u64) -> u64 {
     let len = bytes.len();
-    let mut s0 = SEED1;
-    let mut s1 = SEED2;
 
     if len <= 16 {
         if len >= 8 {
@@ -204,5 +207,86 @@ impl BuildHasher for FxBuildHasher {
     type Hasher = FxHasher;
     fn build_hasher(&self) -> FxHasher {
         FxHasher::default()
+    }
+}
+
+/// Per-table randomized seeds for fast in-process hash tables. This is a
+/// non-cryptographic hash, like the previous default table hasher. Do not use
+/// it when a cryptographic or adversarially secure hash is required.
+#[cfg(feature = "std")]
+#[derive(Clone)]
+pub struct RandomFxBuildHasher {
+    seeds: [u64; 2],
+}
+
+#[cfg(feature = "std")]
+impl Default for RandomFxBuildHasher {
+    fn default() -> Self {
+        // Rust's standard random state obtains process/thread-local entropy.
+        // This cost is paid once per table, not once per key.
+        let source = std::hash::RandomState::new();
+        let seed = source.hash_one(0x9e3779b97f4a7c15u64);
+        Self {
+            seeds: [
+                seed ^ SEED1,
+                multiply_mix(seed ^ SEED2, PREVENT_TRIVIAL_ZERO_COLLAPSE),
+            ],
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl BuildHasher for RandomFxBuildHasher {
+    type Hasher = RandomFxHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        RandomFxHasher {
+            inner: FxHasher::with_seed(self.seeds[0] as usize),
+            seeds: self.seeds,
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+pub struct RandomFxHasher {
+    inner: FxHasher,
+    seeds: [u64; 2],
+}
+
+#[cfg(feature = "std")]
+impl Hasher for RandomFxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.inner
+            .write_u64(hash_bytes_seeded(bytes, self.seeds[0], self.seeds[1]));
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.inner.write_u8(i);
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.inner.write_u16(i);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.inner.write_u32(i);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.inner.write_u64(i);
+    }
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.inner.write_u128(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.inner.write_usize(i);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.inner.finish()
     }
 }

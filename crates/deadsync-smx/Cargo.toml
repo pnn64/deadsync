@@ -5,10 +5,11 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
+deadlib-collection = { path = "../deadlib-collection" }
 deadsync-core = { path = "../deadsync-core" }
 deadlib-platform = { path = "../deadlib-platform" }
 deadlib-image-io = { path = "../deadlib-image-io" }
-hashbrown = "0.17.1"
 # Keep Cargo updates on the workspace's HID adapter for the SDK.
 hidapi = { version = "=2.6.7", default-features = false }
 log = "0.4.35"

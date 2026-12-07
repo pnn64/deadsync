@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-collection = { path = "../deadlib-collection" }
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-compress = { path = "../deadlib-compress" }
 deadlib-platform = { path = "../deadlib-platform" }
@@ -13,7 +14,6 @@ deadsync-chart = { path = "../deadsync-chart" }
 deadsync-profile = { path = "../deadsync-profile" }
 deadsync-rules = { path = "../deadsync-rules" }
 deadsync-score = { path = "../deadsync-score" }
-hashbrown = "0.17.1"
 
 [dev-dependencies]
 # Match the application backend selected by its existing ZIP readers.

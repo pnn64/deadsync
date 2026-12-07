@@ -57,10 +57,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hashbrown::{Equivalent, HashMap as RegistryMap};
+use deadlib_collection::Equivalent;
 use deadlib_image_io::GifFrames;
 
 use crate::panels::{LEDS_PER_PANEL, PANELS};
+
+type RegistryMap<K, V> = deadlib_collection::HashMap<K, V, deadlib_hash::RandomFxBuildHasher>;
 
 /// Maps a chart's file difficulty to its tag in a results GIF filename.
 /// Unknown difficulties use the `medium` tag.
@@ -678,6 +680,12 @@ impl GifRegistry {
                 reg.load_judgement(pack, path);
             });
         }
+        // The registries are immutable after load. More probe headroom
+        // speeds lookup without allocating more animation records.
+        reg.backgrounds
+            .reserve_index(reg.backgrounds.len().saturating_mul(2));
+        reg.judgements
+            .reserve_index(reg.judgements.len().saturating_mul(2));
         log::info!(
             "SMX gifs: loaded {} backgrounds, {} judgements from {}",
             reg.backgrounds.len(),

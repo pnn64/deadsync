@@ -2213,7 +2213,7 @@ fn merged_profile_scores_from_sources<'a>(
 
     let capacity =
         local.map_or(0, HashMap::len) + gs.map_or(0, HashMap::len) + ac.map_or(0, HashMap::len);
-    let mut merged = hashbrown::HashMap::with_capacity_and_hasher(capacity, FxBuildHasher);
+    let mut merged = deadlib_collection::HashMap::with_capacity_and_hasher(capacity, FxBuildHasher);
     let mut insert = |chart_hash: &'a str, score: CachedScore| {
         merged
             .entry(chart_hash)
@@ -2240,11 +2240,18 @@ fn merged_profile_scores_from_sources<'a>(
             }
         }
     }
-    collect_sorted_profile_scores(
-        merged
-            .into_iter()
-            .map(|(hash, score)| (hash.to_owned(), score)),
-    )
+    // Sort dense borrowed records before cloning chart hashes into the
+    // output. The map's probe index can be dropped without another rehash.
+    let sorted = if merged.keys().all(|hash| hash.len() == 16) {
+        merged.into_sorted_by_key(|hash, _| {
+            u128::from_be_bytes(hash.as_bytes().try_into().expect("16-byte chart hash"))
+        })
+    } else {
+        merged.into_sorted_by_key(|hash, _| *hash)
+    };
+    sorted
+        .map(|(hash, score)| (hash.to_owned(), score))
+        .collect()
 }
 
 impl HeldScoreCaches {

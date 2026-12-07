@@ -1,4 +1,4 @@
-//! Inline and fixed-capacity collections without third-party runtime dependencies.
+//! Inline, fixed-capacity and dense hash collections without runtime dependencies.
 //!
 //! The compact storage and capacity contracts follow SmallVec and ArrayVec.
 //! See LICENSE-smallvec-MIT and LICENSE-arrayvec-MIT for their licensing.
@@ -10,10 +10,14 @@ pub extern crate alloc;
 mod array_vec;
 #[doc(hidden)]
 pub mod bit_mask;
+pub mod hash_map;
+mod hash_set;
 mod raw;
 mod small_vec;
 
 pub use array_vec::{ArrayVec, CapacityError};
+pub use hash_map::{Equivalent, HashMap};
+pub use hash_set::HashSet;
 pub use small_vec::{Array, SmallVec};
 
 /// Construct an inline vector with the same capacity and repetition semantics

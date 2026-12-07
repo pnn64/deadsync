@@ -45,7 +45,6 @@ deadsync-theme-simply-love = { path = "../deadsync-theme-simply-love" }
 deadsync-updater = { path = "../deadsync-updater" }
 deadsync-version = { path = "../deadsync-version" }
 deadlib-image = { path = "../deadlib-image" }
-hashbrown = "0.17.1"
 log = "0.4.35"
 null-or-die = { package = "null-or-die-core", git = "https://github.com/pnn64/null-or-die", branch = "main" }
 rand = "0.10.4"

@@ -8,17 +8,16 @@ use deadsync_assets::song_lua::{SongLuaOverlayActor, SongLuaOverlayKind};
 use deadsync_chart::{SongBackgroundChange, SongData};
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_gameplay::SongLuaRuntimeVisuals;
-use hashbrown::HashSet as FastHashSet;
 use log::warn;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+type FastHashSet<K> = deadlib_collection::HashSet<K, deadlib_hash::RandomFxBuildHasher>;
+
 #[inline]
 pub(super) fn insert_texture_key(seen: &mut FastHashSet<String>, key: &str) -> bool {
-    let previous_len = seen.len();
-    seen.get_or_insert_with(key, str::to_owned);
-    seen.len() != previous_len
+    seen.insert_ref(key, str::to_owned)
 }
 
 fn prewarm_model_texture_key(

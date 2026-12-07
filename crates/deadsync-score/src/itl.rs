@@ -21,20 +21,21 @@ pub struct OnlineItlSelfScoreKey {
 
 /// Borrowed view of [`OnlineItlSelfScoreKey`] for allocation-free cache probes.
 /// Hashes identically to the owned key, so it can look up entries in the
-/// hashbrown caches without building an owned key.
+/// native caches without building an owned key.
 #[derive(Hash)]
 pub struct OnlineItlSelfScoreKeyRef<'a> {
     pub chart_hash: &'a str,
     pub api_key: &'a str,
 }
 
-impl hashbrown::Equivalent<OnlineItlSelfScoreKey> for OnlineItlSelfScoreKeyRef<'_> {
+impl deadlib_collection::Equivalent<OnlineItlSelfScoreKey> for OnlineItlSelfScoreKeyRef<'_> {
     fn equivalent(&self, key: &OnlineItlSelfScoreKey) -> bool {
         self.chart_hash == key.chart_hash && self.api_key == key.api_key
     }
 }
 
-pub type OnlineItlSelfCacheMap = hashbrown::HashMap<OnlineItlSelfScoreKey, u32>;
+pub type OnlineItlSelfCacheMap =
+    deadlib_collection::HashMap<OnlineItlSelfScoreKey, u32, deadlib_hash::RandomFxBuildHasher>;
 pub type OnlineItlSelfIndexMap = HashMap<OnlineItlSelfScoreKey, u32>;
 
 static ONLINE_ITL_SELF_SCORE_CACHE: LazyLock<Mutex<OnlineItlSelfCacheState>> =
@@ -74,17 +75,19 @@ fn set_online_itl_value(
     let Some(value) = value else {
         return values.remove(key).is_some();
     };
-    if let Some(previous) = values.get_mut(key) {
-        return std::mem::replace(previous, value) != value;
+    match values.entry_ref(key) {
+        deadlib_collection::hash_map::EntryRef::Occupied(mut entry) => entry.insert(value) != value,
+        deadlib_collection::hash_map::EntryRef::Vacant(entry) => {
+            entry.insert_with_key(
+                OnlineItlSelfScoreKey {
+                    chart_hash: key.chart_hash.to_owned(),
+                    api_key: key.api_key.to_owned(),
+                },
+                value,
+            );
+            true
+        }
     }
-    values.insert(
-        OnlineItlSelfScoreKey {
-            chart_hash: key.chart_hash.to_owned(),
-            api_key: key.api_key.to_owned(),
-        },
-        value,
-    );
-    true
 }
 
 impl OnlineItlSelfCacheState {
@@ -177,7 +180,7 @@ impl OnlineItlSelfCacheState {
         }
         let loaded = profile_id.and_then(|profile_id| self.loaded_profiles.get(profile_id));
         let mut by_chart = HashMap::with_capacity(
-            loaded.map_or(0, hashbrown::HashMap::len) + self.session_by_key.len(),
+            loaded.map_or(0, OnlineItlSelfCacheMap::len) + self.session_by_key.len(),
         );
         if let Some(values) = loaded {
             for (key, value) in values {
@@ -1810,8 +1813,8 @@ where
         let folder = folder.trim();
         if !folder.is_empty() {
             changed |= match data.unlock_folders.entry_ref(folder) {
-                hashbrown::hash_map::EntryRef::Occupied(mut entry) => !entry.insert(true),
-                hashbrown::hash_map::EntryRef::Vacant(entry) => {
+                deadlib_collection::hash_map::EntryRef::Occupied(mut entry) => !entry.insert(true),
+                deadlib_collection::hash_map::EntryRef::Vacant(entry) => {
                     entry.insert(true);
                     true
                 }

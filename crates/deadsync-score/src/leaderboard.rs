@@ -1090,9 +1090,15 @@ pub struct PlayerLeaderboardCacheEntry {
     pub retry_after: Option<Instant>,
 }
 
+pub type PlayerLeaderboardCacheMap = deadlib_collection::HashMap<
+    PlayerLeaderboardCacheKey,
+    PlayerLeaderboardCacheEntry,
+    deadlib_hash::RandomFxBuildHasher,
+>;
+
 #[derive(Default)]
 pub struct PlayerLeaderboardCacheState {
-    pub by_key: hashbrown::HashMap<PlayerLeaderboardCacheKey, PlayerLeaderboardCacheEntry>,
+    pub by_key: PlayerLeaderboardCacheMap,
     pub in_flight: HashMap<PlayerLeaderboardCacheKey, usize>,
     pub pending_refresh: HashMap<PlayerLeaderboardCacheKey, usize>,
     pub invalidated_after: HashMap<PlayerLeaderboardCacheKey, Instant>,
@@ -1172,7 +1178,7 @@ impl PlayerLeaderboardCacheState {
         now: Instant,
     ) -> PlayerLeaderboardRequestDecision
     where
-        Q: std::hash::Hash + hashbrown::Equivalent<PlayerLeaderboardCacheKey> + ?Sized,
+        Q: std::hash::Hash + deadlib_collection::Equivalent<PlayerLeaderboardCacheKey> + ?Sized,
     {
         let entry = self.by_key.get(key_ref);
         let requested_max_entries =
@@ -1829,7 +1835,9 @@ pub fn player_leaderboard_cache_key_ref<'a>(
     })
 }
 
-impl hashbrown::Equivalent<PlayerLeaderboardCacheKey> for PlayerLeaderboardCacheKeyRef<'_> {
+impl deadlib_collection::Equivalent<PlayerLeaderboardCacheKey>
+    for PlayerLeaderboardCacheKeyRef<'_>
+{
     fn equivalent(&self, key: &PlayerLeaderboardCacheKey) -> bool {
         self.chart_hash == key.chart_hash
             && self.api_key == key.api_key
@@ -1841,7 +1849,7 @@ impl hashbrown::Equivalent<PlayerLeaderboardCacheKey> for PlayerLeaderboardCache
 
 #[must_use]
 pub fn cached_player_leaderboard_itl_self_rank(
-    by_key: &hashbrown::HashMap<PlayerLeaderboardCacheKey, PlayerLeaderboardCacheEntry>,
+    by_key: &PlayerLeaderboardCacheMap,
     chart_hash: &str,
     profile_snapshot: &GameplayScoreboxProfileSnapshot,
 ) -> Option<u32> {
@@ -1855,7 +1863,7 @@ pub fn cached_player_leaderboard_itl_self_rank(
 
 #[must_use]
 pub fn cached_player_leaderboard_srpg_self_score(
-    by_key: &hashbrown::HashMap<PlayerLeaderboardCacheKey, PlayerLeaderboardCacheEntry>,
+    by_key: &PlayerLeaderboardCacheMap,
     chart_hash: &str,
     profile_snapshot: &GameplayScoreboxProfileSnapshot,
 ) -> Option<u32> {

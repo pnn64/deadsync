@@ -3,7 +3,7 @@ use deadlib_serialize::{
     json::{Decode, DecodeResult, Encode, Reader, Writer},
     json_decode_struct, json_field,
 };
-use hashbrown::HashMap as FastHashMap;
+type FastHashMap<K, V> = deadlib_collection::HashMap<K, V, deadlib_hash::RandomFxBuildHasher>;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ItlFileData {
@@ -51,7 +51,7 @@ pub struct ItlJudgments {
 }
 
 // The native codec is dependency-free. Keep the application's chosen
-// hashbrown tables at the schema boundary instead of converting through
+// native tables at the schema boundary instead of converting through
 // an intermediate standard map.
 fn decode_map<'a, V: Decode<'a>, const UTF8: bool>(
     reader: &mut Reader<'a, UTF8>,

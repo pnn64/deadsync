@@ -172,3 +172,27 @@ fn standard_map_and_set_support_borrowed_keys_and_reuse() {
     }
     assert!(map.is_empty() && set.is_empty());
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn randomized_builder_respects_borrowed_keys_and_clone() {
+    use deadlib_hash::RandomFxBuildHasher;
+    use std::hash::BuildHasher;
+
+    let a = RandomFxBuildHasher::default();
+    let copy = a.clone();
+    let b = RandomFxBuildHasher::default();
+    let mut different = false;
+    for n in 0..4096 {
+        let owned = format!("Some/Pack/File-{n:04x}.png");
+        let view = owned.as_str();
+        assert_eq!(a.hash_one(&owned), a.hash_one(view));
+        assert_eq!(a.hash_one((&owned, n)), a.hash_one((view, n)));
+        assert_eq!(a.hash_one(view), copy.hash_one(view));
+        different |= a.hash_one(view) != b.hash_one(view);
+    }
+    assert!(
+        different,
+        "distinct table seeds should not repeat the same hashes"
+    );
+}
