@@ -117,7 +117,7 @@ impl std::ops::DerefMut for Emission {
 }
 #[derive(Default)]
 struct Function {
-    code: Vec<Emission>,
+    code: crate::memory::AstBuffer<Emission>,
     line_pairs: MetadataPool,
     file_code_estimate: u16,
     /// The direct parser can redirect these exits through a source jump.
@@ -213,7 +213,7 @@ struct Compiler<'a> {
     spare: Vec<Box<Function>>,
     /// Local and upvalue names of every function in this compilation.
     names: crate::memory::AstBuffer<u8>,
-    prototypes: Vec<Prototype>,
+    prototypes: crate::memory::AstBuffer<Prototype>,
     templates: templates::Templates,
     numeric_templates: numeric_templates::NumericTemplates,
     template_locale: Option<u64>,
@@ -236,6 +236,9 @@ pub(crate) struct Spare {
     templates: templates::Templates,
     numeric_templates: numeric_templates::NumericTemplates,
     code: buffers::Pool,
+    // A cold owner can compile a handful of small chunks without reserving
+    // permanent scratch. Repeated compilations amortize retained storage.
+    short_workspace_attempts: u8,
 }
 
 impl Spare {
@@ -305,18 +308,91 @@ fn compile_with_templates(
     spare: &mut Spare,
     template_locale: Option<u64>,
 ) -> Result<Program, Error> {
+    if source.len() < 4096
+        && !crate::memory::compilation::active()
+        && spare.short_workspace_attempts < 4
+    {
+        spare.short_workspace_attempts += 1;
+        compile_with_template_storage::<true>(ast, source, name, spare, template_locale)
+    } else {
+        compile_with_template_storage::<false>(ast, source, name, spare, template_locale)
+    }
+}
+
+#[allow(unsafe_code)]
+#[inline(never)]
+fn compile_with_template_storage<const SCOPED: bool>(
+    ast: &mut Ast,
+    source: &[u8],
+    name: ChunkName<'_>,
+    spare: &mut Spare,
+    template_locale: Option<u64>,
+) -> Result<Program, Error> {
+    // Like closed-file emission, a short already-parsed chunk can keep its
+    // temporary continuation stack and root indexes in synchronous storage.
+    // The published bytecode and constants never borrow this workspace.
+    let mut task_workspace = [const { std::mem::MaybeUninit::<Task<'static>>::uninit() }; 64];
+    let mut constants_workspace = constants::Workspace::default();
+    let mut map_workspace = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; 128];
+    let mut index_workspace = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
+    let mut call_workspace = [const { std::mem::MaybeUninit::<DebugCall>::uninit() }; 64];
+    let mut debug_workspace = [const { std::mem::MaybeUninit::<DebugLocal>::uninit() }; 32];
+    let mut names_workspace = [const { std::mem::MaybeUninit::<u8>::uninit() }; 256];
+    let mut locals_workspace = [const { std::mem::MaybeUninit::<Local>::uninit() }; 32];
+    let mut targets_workspace = [const { std::mem::MaybeUninit::<Target>::uninit() }; 16];
+    let mut loops_workspace =
+        [const { std::mem::MaybeUninit::<(u16, boolean::List)>::uninit() }; 8];
     let mut c = Compiler::begin(ast, source, spare, template_locale)?;
+    if SCOPED {
+        // SAFETY: these buffers live until the compiler is dropped. The
+        // root may be parked behind nested functions, but finish_root
+        // detaches every attachment before transferring storage to Spare.
+        unsafe {
+            fn attach<T>(
+                buffer: &mut crate::memory::AstBuffer<T>,
+                storage: &mut [std::mem::MaybeUninit<T>],
+            ) {
+                if buffer.capacity() == 0 {
+                    // SAFETY: only the enclosing synchronous compiler has
+                    // access until its explicit detach or destruction.
+                    unsafe {
+                        buffer.attach(
+                            std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                            storage.len(),
+                        );
+                    }
+                }
+            }
+            if c.tasks.capacity() == 0 {
+                c.tasks.attach(
+                    std::ptr::NonNull::new(task_workspace.as_mut_ptr().cast()).unwrap(),
+                    task_workspace.len(),
+                );
+            }
+            c.function
+                .constants
+                .attach_workspace(&mut constants_workspace);
+            attach(&mut c.function.gc_maps, &mut map_workspace);
+            c.function.gc_index.attach_empty(&mut index_workspace);
+            attach(&mut c.function.debug_calls, &mut call_workspace);
+            attach(&mut c.function.debug_locals, &mut debug_workspace);
+            attach(&mut c.names, &mut names_workspace);
+            attach(&mut c.function.locals, &mut locals_workspace);
+            attach(&mut c.assignment_targets, &mut targets_workspace);
+            attach(&mut c.function.loops, &mut loops_workspace);
+        }
+    }
     let recycle_root = template_locale.is_some() && ast.functions.is_empty();
     if !crate::memory::compilation::active() {
         let estimate = ast
             .node_count()
             .saturating_add_signed(ast.entry_code_adjustment)
             + 8;
-        fallible::reserve(&mut c.function.code, estimate)?;
+        c.function.code.try_reserve(estimate)?;
         c.tasks.try_reserve(64)?;
         // The parser records one stack size for each nested function.
         if !recycle_root {
-            c.prototypes = fallible::with_capacity(ast.functions.len() + 1)?;
+            c.prototypes.try_reserve_exact(ast.functions.len() + 1)?;
         }
     }
     c.tasks.try_push(Task::Block(ast.ids(ast.body)))?;
@@ -382,6 +458,8 @@ fn compile_closed_statements_inner(
     let mut scope_workspace = [const { std::mem::MaybeUninit::<(usize, u16)>::uninit() }; 16];
     let mut call_workspace = [const { std::mem::MaybeUninit::<DebugCall>::uninit() }; 256];
     let mut debug_local_workspace = [const { std::mem::MaybeUninit::<DebugLocal>::uninit() }; 64];
+    let mut emission_workspace = [const { std::mem::MaybeUninit::<Emission>::uninit() }; 768];
+    let mut prototype_workspace = [const { std::mem::MaybeUninit::<Prototype>::uninit() }; 16];
     let mut pending: Option<Compiler<'_>> = None;
     let mut scopes = crate::memory::AstBuffer::default();
     if !crate::memory::compilation::active() {
@@ -495,8 +573,27 @@ fn compile_closed_statements_inner(
                         }
                     }
                 }
-                fallible::reserve(&mut compiler.function.code, source.len() / 8 + 8)?;
-                let capacity = compiler.function.code.capacity();
+                if source.len() < 4096 && !crate::memory::compilation::active() {
+                    // SAFETY: both arrays outlive the compiler, including a
+                    // root parked behind nested functions. Root completion
+                    // detaches code and publishes prototypes into owned storage.
+                    unsafe {
+                        if compiler.function.code.capacity() == 0 {
+                            compiler.function.code.attach(
+                                std::ptr::NonNull::new(emission_workspace.as_mut_ptr().cast())
+                                    .unwrap(),
+                                emission_workspace.len(),
+                            );
+                        }
+                        compiler.prototypes.attach(
+                            std::ptr::NonNull::new(prototype_workspace.as_mut_ptr().cast())
+                                .unwrap(),
+                            prototype_workspace.len(),
+                        );
+                    }
+                }
+                compiler.function.code.try_reserve(source.len() / 8 + 8)?;
+                let capacity = compiler.function.code.allocated_capacity();
                 if (512..4096).contains(&capacity) {
                     compiler.function.file_code_estimate = capacity as u16;
                 }
@@ -544,6 +641,7 @@ fn compile_closed_statements_inner(
     // Publish roots with children from their emission block when the
     // allocation is close to the size of the finished code.
     if !recycle_root
+        && c.function.code.allocated_capacity() != 0
         && count >= if source.len() < 4096 { 384 } else { 1024 }
         && c.function.code.capacity() - count <= count * 2 / 3
         && let Some(scratch) = parser.closed_code_workspace(count)
@@ -602,7 +700,7 @@ impl<'a> Compiler<'a> {
             parents: std::mem::take(&mut spare.parents),
             spare: functions,
             names,
-            prototypes: Vec::new(),
+            prototypes: crate::memory::AstBuffer::default(),
             templates,
             numeric_templates,
             template_locale,
@@ -632,6 +730,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<Program, Error> {
         let pool = recycle_root.then_some(&mut spare.code);
         let (entry, name_storage) = self.finish_with_storage::<REUSE, false>(pool, scratch)?;
+        self.function.code.detach();
         self.function.constants.detach_workspace();
         self.function.locals.detach();
         self.function.loops.detach();
@@ -650,7 +749,12 @@ impl<'a> Compiler<'a> {
         spare.tasks = recycle(self.tasks);
         debug_assert!(self.assignment_targets.is_empty());
         spare.assignment_targets = self.assignment_targets;
-        let p = Program::try_new_reusing_name(self.prototypes, entry, name, name_storage)?;
+        let p = Program::try_new_reusing_name(
+            self.prototypes.try_into_owned()?,
+            entry,
+            name,
+            name_storage,
+        )?;
         p.verify()?;
         spare.templates = self.templates;
         spare.numeric_templates = self.numeric_templates;
@@ -713,11 +817,12 @@ impl<'a> Compiler<'a> {
         let mut old_body = if let Some(pool) = pool {
             if let Some(saved) = pool.take(f.code.len()) {
                 let (slot, body, name) = saved.into_parts();
-                self.prototypes = slot;
+                self.prototypes = crate::memory::AstBuffer::from_vec(slot);
                 name_storage = name;
                 Some(body)
             } else {
-                self.prototypes = fallible::with_capacity(1)?;
+                self.prototypes.clear();
+                self.prototypes.try_reserve_exact(1)?;
                 None
             }
         } else {
@@ -809,14 +914,17 @@ impl<'a> Compiler<'a> {
                 Ok((instruction, encoded))
             };
         if REUSE {
+            // REUSE is restricted to large owned emission blocks.
+            let mut records = std::mem::take(&mut f.code).into_vec();
             instructions.try_write_reusing(
-                &mut f.code,
+                &mut records,
                 scratch,
                 &mut f.line_pairs,
                 lower,
                 |emitted, metadata| emitted.metadata = metadata,
                 |emitted| emitted.metadata,
             )?;
+            f.code = crate::memory::AstBuffer::from_vec(records);
         } else {
             instructions.try_write_compact(instruction_count, &mut f.line_pairs, |pc, lines| {
                 lower(&f.code, pc, lines)
@@ -926,7 +1034,10 @@ impl<'a> Compiler<'a> {
         Ok((id, name_storage))
     }
     #[inline]
-    fn push_prototype(prototypes: &mut Vec<Prototype>, prototype: Prototype) -> Result<(), Error> {
+    fn push_prototype(
+        prototypes: &mut crate::memory::AstBuffer<Prototype>,
+        prototype: Prototype,
+    ) -> Result<(), Error> {
         if prototypes.len() == prototypes.capacity() {
             Self::reserve_prototype(prototypes)?;
         }
@@ -936,7 +1047,9 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
-    fn reserve_prototype(prototypes: &mut Vec<Prototype>) -> Result<(), Error> {
+    fn reserve_prototype(
+        prototypes: &mut crate::memory::AstBuffer<Prototype>,
+    ) -> Result<(), Error> {
         let capacity = prototypes.capacity();
         // Prototype records are relatively large. Use intermediate size
         // classes for medium collections without inspecting source text.
@@ -955,9 +1068,9 @@ impl<'a> Compiler<'a> {
             } else {
                 capacity.next_power_of_two()
             };
-            fallible::reserve_exact(prototypes, next)
+            prototypes.try_reserve_exact(next)
         } else {
-            fallible::reserve(prototypes, 1)
+            prototypes.try_reserve(1)
         }
     }
 
@@ -1350,9 +1463,9 @@ impl<'a> Compiler<'a> {
             } else {
                 2 * estimate
             };
-            fallible::reserve_exact(code, capacity)
+            code.try_reserve_exact(capacity)
         } else {
-            fallible::reserve(code, 1)
+            code.try_reserve(1)
         }
     }
     fn patch(&mut self, pc: usize) {

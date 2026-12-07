@@ -74,6 +74,40 @@ impl<T> AstBuffer<T> {
         // SAFETY: owned storage originated from Vec with these exact parts.
         unsafe { Vec::from_raw_parts(this.pointer.as_ptr(), this.len, this.capacity) }
     }
+    /// Publish the initialized values, allocating only their exact size
+    /// when the temporary storage belongs to the caller.
+    pub(crate) fn try_into_owned(self) -> Result<Vec<T>, Error> {
+        if !self.borrowed() {
+            return Ok(self.into_vec());
+        }
+        let mut this = self;
+        let mut values = Vec::new();
+        fallible::reserve_exact(&mut values, this.len)?;
+        // SAFETY: the allocation is disjoint and covers all initialized
+        // elements. Move their ownership before returning the owned vector.
+        unsafe {
+            ptr::copy_nonoverlapping(this.pointer.as_ptr(), values.as_mut_ptr(), this.len);
+            values.set_len(this.len);
+        }
+        this.len = 0;
+        Ok(values)
+    }
+
+    /// Reserve an exact capacity, preserving the original allocation policy
+    /// of ordinary vectors and the lifetime of borrowed workspace values.
+    pub(crate) fn try_reserve_exact(&mut self, capacity: usize) -> Result<(), Error> {
+        if capacity <= self.capacity() {
+            return Ok(());
+        }
+        if self.borrowed() {
+            return self.grow(capacity - self.len);
+        }
+        let mut values = std::mem::take(self).into_vec();
+        let result = fallible::reserve_exact(&mut values, capacity);
+        *self = Self::from_vec(values);
+        result
+    }
+
     /// Transfer owned storage after reserving a complete logical capacity.
     /// A scoped allocation is never eligible for publication.
     pub(crate) fn try_take_owned_reserving(&mut self, capacity: usize) -> Result<Vec<T>, Error> {

@@ -126,6 +126,7 @@ impl Spare {
     /// Keep a finished syntax tree's storage for the next parse.
     pub(crate) fn keep_ast(&mut self, mut ast: Ast) {
         ast.clear();
+        ast.detach_scoped_syntax();
         self.ast = ast;
     }
 }
