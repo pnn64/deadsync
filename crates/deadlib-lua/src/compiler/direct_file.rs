@@ -48,37 +48,6 @@ impl From<Error> for DirectError {
     }
 }
 
-// A multi-field assignment needs the general compiler's target-lifetime
-// model. Recognize the common ASCII spelling before speculative emission
-// so an unsupported target does not discard a partially emitted file.
-// Matching the spelling in a comment/string is an allowed conservative
-// rejection; this predicate never selects a different semantic path.
-fn unsupported_chained_field_write(mut input: &[u8]) -> bool {
-    // A write necessarily follows two field separators, whereas the file
-    // may contain hundreds of unrelated comparison/assignment operators.
-    fn field_tail(bytes: &[u8]) -> Option<&[u8]> {
-        let rest = bytes.trim_ascii_start();
-        let len = rest
-            .iter()
-            .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
-            .count();
-        (len != 0).then(|| rest[len..].trim_ascii_start())
-    }
-    while let Some(dot) = crate::pattern::find_byte(input, b'.') {
-        input = &input[dot + 1..];
-        let Some(second) = field_tail(input).and_then(|tail| tail.strip_prefix(b".")) else {
-            continue;
-        };
-        let Some(after) = field_tail(second).and_then(|tail| tail.strip_prefix(b"=")) else {
-            continue;
-        };
-        if after.first() != Some(&b'=') {
-            return true;
-        }
-    }
-    false
-}
-
 // Direct condition emission deliberately does not fold constant predicates:
 // the complete resource model owns those branch/debug decisions. Avoid a
 // partial emission on an obvious unsupported loop spelling. The general
@@ -139,10 +108,7 @@ pub(crate) fn compile_direct_file(
     if crate::memory::compilation::active() {
         return Ok(None);
     }
-    if source.len() > 16 * 1024
-        || unsupported_chained_field_write(source)
-        || unsupported_constant_while(source)
-    {
+    if source.len() > 16 * 1024 || unsupported_constant_while(source) {
         return Ok(None);
     }
     let mut scanner = DirectScanner::default();
@@ -242,6 +208,7 @@ fn emit_admitted_file(
         scanner,
         token,
         condition_mode: false,
+        negating_logical: false,
         debug_stack: 0,
         debug_extra: 0,
         previous_line: 1,
@@ -416,6 +383,7 @@ struct Frontend<'a> {
     scanner: DirectScanner,
     token: DirectToken,
     condition_mode: bool,
+    negating_logical: bool,
     debug_stack: u16,
     debug_extra: u16,
     previous_line: u32,
@@ -631,7 +599,12 @@ impl Frontend<'_> {
                     c.emit_direct(op, dst, left, u32::from(right))?;
                 }
             }
-            Value::Constant(index, _) => {
+            Value::Constant(index, truth) => {
+                let index = if index == u32::MAX {
+                    c.constant(Constant::Boolean(truth))?
+                } else {
+                    index
+                };
                 c.emit_direct(Op::Load, dst, 0, index)?;
             }
             Value::Global(index) => {
@@ -703,6 +676,10 @@ impl Frontend<'_> {
             return Ok(u16::from(dst));
         }
         Ok(match expression.value {
+            Value::Nil(u32::MAX) => (RK + self.compiler.constant(Constant::Nil)?) as u16,
+            Value::Constant(u32::MAX, truth) => {
+                (RK + self.compiler.constant(Constant::Boolean(truth))?) as u16
+            }
             Value::Nil(index) | Value::Constant(index, _) => (RK + index) as u16,
             Value::Number(number) => (RK + self.number_constant(number)?) as u16,
             Value::Binary(..) => {
@@ -729,6 +706,7 @@ impl Frontend<'_> {
         line: u32,
     ) -> ParseResult<boolean::List> {
         if self.condition_mode
+            && !self.negating_logical
             && matches!(
                 expression.value,
                 Value::Nil(_) | Value::Constant(..) | Value::Number(_)
@@ -750,7 +728,7 @@ impl Frontend<'_> {
                 self.patch_edges(fallthrough, self.compiler.function.code.len());
                 return Ok(taken);
             }
-            Value::Constant(_, true) if !taken_when => {
+            Value::Constant(_, true) | Value::Number(_) if !taken_when => {
                 let (taken, fallthrough) = edges(expression, taken_when);
                 self.patch_edges(fallthrough, self.compiler.function.code.len());
                 return Ok(taken);
@@ -1144,6 +1122,111 @@ impl Frontend<'_> {
         Ok(value)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn parenthesized_fallthrough_literal(&self) -> ParseResult<bool> {
+        let source = &self.compiler.source[self.scanner.position()..];
+        let mut scanner = DirectScanner::default();
+        let mut token = DirectToken::default();
+        scanner.next_file(source, &mut token)?;
+        let truth = match token.kind {
+            Kind::Number | Kind::True => true,
+            Kind::Nil | Kind::False => false,
+            _ => return Ok(false),
+        };
+        scanner.next_file(source, &mut token)?;
+        if !matches!((truth, token.kind), (true, Kind::And) | (false, Kind::Or)) {
+            return Ok(false);
+        }
+        scanner.next_file(source, &mut token)?;
+        if !matches!(
+            token.kind,
+            Kind::Number | Kind::Nil | Kind::True | Kind::False | Kind::String
+        ) {
+            return Ok(false);
+        }
+        scanner.next_file(source, &mut token)?;
+        if token.kind != Kind::RParen {
+            return Ok(false);
+        }
+        scanner.next_file(source, &mut token)?;
+        Ok(matches!(
+            token.kind,
+            Kind::Eq | Kind::Ne | Kind::Lt | Kind::Le | Kind::Gt | Kind::Ge
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn negated_logical_root(&self) -> ParseResult<bool> {
+        let source = &self.compiler.source[self.scanner.position()..];
+        let mut scanner = DirectScanner::default();
+        let mut token = DirectToken::default();
+        scanner.next_file(source, &mut token)?;
+        while token.kind == Kind::Not {
+            scanner.next_file(source, &mut token)?;
+        }
+        if token.kind != Kind::LParen {
+            return Ok(false);
+        }
+        let mut tokens = [Kind::Eof; 256];
+        let mut n = 0;
+        let mut nesting = 0usize;
+        loop {
+            if n == tokens.len() {
+                return Err(DirectError::Fallback);
+            }
+            tokens[n] = token.kind;
+            n += 1;
+            match token.kind {
+                Kind::LParen | Kind::LBracket | Kind::LBrace => nesting += 1,
+                Kind::RParen | Kind::RBracket | Kind::RBrace => {
+                    nesting = nesting.checked_sub(1).ok_or(DirectError::Fallback)?;
+                    if nesting == 0 {
+                        break;
+                    }
+                }
+                Kind::Function | Kind::Eof => return Err(DirectError::Fallback),
+                _ => {}
+            }
+            scanner.next_file(source, &mut token)?;
+        }
+        let mut expr = &tokens[..n];
+        loop {
+            while expr.first() == Some(&Kind::Not) {
+                expr = &expr[1..];
+            }
+            if expr.first() != Some(&Kind::LParen) {
+                break;
+            }
+            let mut nesting = 0usize;
+            let end = expr.iter().position(|kind| {
+                match kind {
+                    Kind::LParen | Kind::LBracket | Kind::LBrace => nesting += 1,
+                    Kind::RParen | Kind::RBracket | Kind::RBrace => nesting -= 1,
+                    _ => {}
+                }
+                nesting == 0
+            });
+            if end != Some(expr.len() - 1) {
+                break;
+            }
+            expr = &expr[1..expr.len() - 1];
+        }
+        let mut nesting = 0usize;
+        for kind in expr {
+            match kind {
+                Kind::LParen | Kind::LBracket | Kind::LBrace => nesting += 1,
+                Kind::RParen | Kind::RBracket | Kind::RBrace => {
+                    nesting = nesting.checked_sub(1).ok_or(DirectError::Fallback)?
+                }
+                Kind::And | Kind::Or if nesting == 0 => return Ok(true),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
     fn primary_into(&mut self, dst: u8, depth: u8, result: &mut Expression) -> ParseResult<()> {
         let line = self.token.line;
         let value = match self.token.kind {
@@ -1188,6 +1271,23 @@ impl Frontend<'_> {
                 return Ok(());
             }
             Kind::LParen => {
+                let rest = self.compiler.source[self.scanner.position()..].trim_ascii_start();
+                if !self.condition_mode
+                    && (rest.first().is_some_and(u8::is_ascii_digit)
+                        || rest.starts_with(b"nil")
+                        || rest.starts_with(b"false")
+                        || rest.starts_with(b"true"))
+                    && self.parenthesized_fallthrough_literal()?
+                {
+                    // The normal resource frontend exposes the right literal
+                    // as an RK operand when the constant left falls through.
+                    self.advance()?;
+                    self.advance()?;
+                    self.advance()?;
+                    self.primary_into(dst, depth + 1, result)?;
+                    self.expect(Kind::RParen)?;
+                    return Ok(());
+                }
                 self.advance()?;
                 self.expression_into(dst, 0, depth + 1, result)?;
                 let expression = &mut *result;
@@ -1212,18 +1312,40 @@ impl Frontend<'_> {
                 return Ok(());
             }
             Kind::Not => {
+                let rest = self.compiler.source[self.scanner.position()..].trim_ascii_start();
+                let logical = self.condition_mode && self.negating_logical
+                    || (!self.condition_mode
+                        && (rest.starts_with(b"(") || rest.starts_with(b"not"))
+                        && self.negated_logical_root()?);
                 self.advance()?;
-                self.expression_into(dst, 7, depth + 1, result)?;
+                let old_condition = self.condition_mode;
+                let old_negating = self.negating_logical;
+                if logical {
+                    self.condition_mode = true;
+                    self.negating_logical = true;
+                }
+                let parsed = self.expression_into(dst, 7, depth + 1, result);
+                self.condition_mode = old_condition;
+                self.negating_logical = old_negating;
+                parsed?;
                 let expression = &mut *result;
                 expression.value = match expression.value {
                     Value::Comparison(reg, negate) => Value::Comparison(reg, !negate),
                     Value::Binary(..) => return Err(DirectError::Fallback),
                     Value::Nil(_) | Value::Constant(_, false) => {
-                        let id = self.compiler.constant(Constant::Boolean(true))?;
+                        let id = if logical {
+                            u32::MAX
+                        } else {
+                            self.compiler.constant(Constant::Boolean(true))?
+                        };
                         Value::Constant(id, true)
                     }
                     Value::Constant(_, true) | Value::Number(_) => {
-                        let id = self.compiler.constant(Constant::Boolean(false))?;
+                        let id = if logical {
+                            u32::MAX
+                        } else {
+                            self.compiler.constant(Constant::Boolean(false))?
+                        };
                         Value::Constant(id, false)
                     }
                     Value::Local(reg)
@@ -1297,10 +1419,31 @@ impl Frontend<'_> {
                 *result = Value::Number(number).into();
                 return Ok(());
             }
-            Kind::Nil => self.compiler.constant(Constant::Nil)?,
-            Kind::True => self.compiler.constant(Constant::Boolean(true))?,
-            Kind::False => self.compiler.constant(Constant::Boolean(false))?,
+            Kind::Nil => {
+                if self.condition_mode && self.negating_logical {
+                    u32::MAX
+                } else {
+                    self.compiler.constant(Constant::Nil)?
+                }
+            }
+            Kind::True => {
+                if self.condition_mode && self.negating_logical {
+                    u32::MAX
+                } else {
+                    self.compiler.constant(Constant::Boolean(true))?
+                }
+            }
+            Kind::False => {
+                if self.condition_mode && self.negating_logical {
+                    u32::MAX
+                } else {
+                    self.compiler.constant(Constant::Boolean(false))?
+                }
+            }
             Kind::String => {
+                if self.condition_mode && self.negating_logical {
+                    return Err(DirectError::Fallback);
+                }
                 let text = self.scanner.take_text(self.token);
                 self.compiler.string_constant(&text)?
             }
@@ -1731,6 +1874,10 @@ impl Frontend<'_> {
         if self.take(Kind::Assign)? {
             let value = self.expression(dst, 0, depth)?;
             self.write(value, dst)?;
+            if self.take(Kind::Comma)? {
+                self.result_list(0, depth)?;
+                self.compiler.reset(u16::from(dst) + 1);
+            }
         } else {
             self.load_nil(dst)?;
         }
@@ -1813,6 +1960,7 @@ impl Frontend<'_> {
         let stack = std::mem::take(&mut self.debug_stack);
         let extra = std::mem::take(&mut self.debug_extra);
         let condition = std::mem::take(&mut self.condition_mode);
+        let negating = std::mem::take(&mut self.negating_logical);
         let last_label = self.last_label.take();
         let nil_run = self.nil_run.take();
         let has_table = std::mem::take(&mut self.has_table);
@@ -1867,6 +2015,7 @@ impl Frontend<'_> {
         self.debug_stack = stack;
         self.debug_extra = extra;
         self.condition_mode = condition;
+        self.negating_logical = negating;
         self.last_label = last_label;
         self.nil_run = nil_run;
         self.has_table = has_table;
@@ -1894,6 +2043,7 @@ impl Frontend<'_> {
                 self.load_nil(target)?;
             }
         }
+        self.compiler.reset(base + count as u16);
         for (index, name) in names[..count].iter().enumerate() {
             let name = name.as_ref().expect("all local names were read");
             self.compiler
@@ -1902,9 +2052,9 @@ impl Frontend<'_> {
         Ok(())
     }
 
-    fn indexed_assignment(&mut self, target: Value, depth: u8) -> ParseResult<()> {
+    fn index_target(&mut self, target: Value, depth: u8) -> ParseResult<(u8, u16, Option<Lexeme>)> {
         let saved = self.compiler.function.next;
-        let table = match target {
+        let mut table = match target {
             Value::Local(reg) => reg,
             Value::Register(reg) | Value::Call(reg, _) => reg,
             _ => {
@@ -1913,6 +2063,28 @@ impl Frontend<'_> {
                 reg
             }
         };
+        loop {
+            let (key, field) = self.index_key(depth)?;
+            if !matches!(self.token.kind, Kind::Dot | Kind::LBracket) {
+                return Ok((table, key, field));
+            }
+            let dst = if u16::from(table) == saved {
+                table
+            } else if key == saved && self.compiler.function.next == saved + 1 {
+                // The key temporary can become the result of the lookup.
+                key as u8
+            } else {
+                self.alloc()?
+            };
+            self.compiler.line = self.previous_line;
+            self.compiler
+                .emit_direct(Op::GetTable, dst, u16::from(table), u32::from(key))?;
+            self.compiler.reset(u16::from(dst) + 1);
+            table = dst;
+        }
+    }
+
+    fn index_key(&mut self, depth: u8) -> ParseResult<(u16, Option<Lexeme>)> {
         let mut field = None;
         let key = if self.take(Kind::Dot)? {
             let name = self.name()?;
@@ -1931,16 +2103,39 @@ impl Frontend<'_> {
             }
             key
         };
+        Ok((key, field))
+    }
+
+    fn indexed_assignment(&mut self, target: Value, depth: u8) -> ParseResult<()> {
+        let saved = self.compiler.function.next;
+        let (table, key, field) = self.index_target(target, depth)?;
+        if self.token.kind == Kind::Comma {
+            return self.assign_targets(Self::indexed_target(table, key)?, saved, depth);
+        }
         if matches!(self.token.kind, Kind::LParen | Kind::LBrace | Kind::String) {
-            let field = field.as_ref().ok_or(DirectError::Fallback)?;
-            let dst = if u16::from(table) == saved && self.compiler.function.next == saved + 1 {
+            // A computed key has Lua's ordinary unknown field name. A
+            // literal bracket string still needs its precise debug spelling
+            // and remains on the general path.
+            let unknown;
+            let field = if let Some(field) = field.as_ref() {
+                field
+            } else if u32::from(key) < RK {
+                unknown = Lexeme::Owned(crate::memory::text::Text::new(b"?")?);
+                &unknown
+            } else {
+                return Err(DirectError::Fallback);
+            };
+            let dst = if u16::from(table) == saved {
                 table
+            } else if key == saved && self.compiler.function.next == saved + 1 {
+                key as u8
             } else {
                 self.alloc()?
             };
             self.compiler.line = self.previous_line;
             self.compiler
                 .emit_direct(Op::GetTable, dst, u16::from(table), u32::from(key))?;
+            self.compiler.reset(u16::from(dst) + 1);
             self.call(field, Value::Register(dst), dst, 0, depth, false)?;
             self.compiler.reset(saved);
             return Ok(());
@@ -1974,11 +2169,6 @@ impl Frontend<'_> {
     fn result_list(&mut self, wanted: usize, depth: u8) -> ParseResult<()> {
         let mut seen = 0;
         loop {
-            if seen == wanted {
-                // Excess expressions can still execute for their effects.
-                // Let the complete frontend model these until supported.
-                return Err(DirectError::Fallback);
-            }
             let dst = self.alloc()?;
             let value = self.expression(dst, 0, depth)?;
             seen += 1;
@@ -1987,7 +2177,23 @@ impl Frontend<'_> {
                 self.write(value, dst)?;
                 continue;
             }
-            let remaining = wanted - seen;
+            let remaining = wanted.saturating_sub(seen);
+            if seen > wanted {
+                // Additional expressions are evaluated in source order. A
+                // final excess call has no results, while other expressions
+                // are still materialized as in the complete compiler.
+                if matches!(value.value, Value::Call(..))
+                    && value.yes.is_empty()
+                    && value.no.is_empty()
+                {
+                    self.discard_call_result(value.value, self.compiler.function.next)?;
+                } else if matches!(value.value, Value::Vararg(..)) {
+                    return Err(DirectError::Fallback);
+                } else {
+                    self.write(value, dst)?;
+                }
+                return Ok(());
+            }
             if remaining != 0
                 && value.yes.is_empty()
                 && value.no.is_empty()
@@ -2033,33 +2239,105 @@ impl Frontend<'_> {
         }
     }
 
+    fn indexed_target(table: u8, key: u16) -> ParseResult<Target> {
+        let key = if u32::from(key) >= RK {
+            TargetKey::Constant(u32::from(key) - RK)
+        } else {
+            TargetKey::Register(u8::try_from(key).map_err(|_| DirectError::Fallback)?)
+        };
+        Ok(Target::Index(table, key))
+    }
+
+    fn name_target(value: Value) -> ParseResult<Target> {
+        Ok(match value {
+            Value::Local(reg) => Target::Local(reg),
+            Value::Global(k) => Target::Global(k),
+            Value::Upvalue(k) => Target::Upvalue(k),
+            _ => return Err(DirectError::Fallback),
+        })
+    }
+
     fn assign_names(&mut self, first: Value, depth: u8) -> ParseResult<()> {
-        let mut targets = [Value::Local(0); MAX_LOCAL_NAMES];
+        self.assign_targets(
+            Self::name_target(first)?,
+            self.compiler.function.next,
+            depth,
+        )
+    }
+
+    fn assign_targets(&mut self, first: Target, saved: u16, depth: u8) -> ParseResult<()> {
+        let mut targets = [Target::Local(0); MAX_LOCAL_NAMES];
         targets[0] = first;
         let mut count = 1;
         while self.take(Kind::Comma)? {
-            let slot = targets.get_mut(count).ok_or(DirectError::Fallback)?;
+            if count == targets.len() {
+                return Err(DirectError::Fallback);
+            }
             let name = self.name()?;
-            *slot = self.lookup(&name)?;
+            let mut value = self.lookup(&name)?;
+            if matches!(self.token.kind, Kind::LParen | Kind::LBrace | Kind::String) {
+                let dst = self.alloc()?;
+                value = self.call(&name, value, dst, 1, depth, false)?;
+                if !matches!(self.token.kind, Kind::Dot | Kind::LBracket) {
+                    return Err(DirectError::Fallback);
+                }
+            }
+            let target = if matches!(self.token.kind, Kind::Dot | Kind::LBracket) {
+                let (table, key, _) = self.index_target(value, depth)?;
+                Self::indexed_target(table, key)?
+            } else {
+                Self::name_target(value)?
+            };
+            // Assignments run right to left. If a later local target is also
+            // a prior indexed target's owner/key, save its original value now.
+            if let Target::Local(reg) = target
+                && targets[..count].iter().any(|t| matches!(t,Target::Index(table,key) if *table==reg || matches!(key,TargetKey::Register(k) if *k==reg)))
+            {
+                let copy = self.alloc()?;
+                self.compiler.emit_direct(Op::Move, copy, u16::from(reg),0)?;
+                for t in &mut targets[..count] {
+                    if let Target::Index(table,key) = t {
+                        if *table==reg { *table=copy; }
+                        if matches!(key,TargetKey::Register(k) if *k==reg) { *key=TargetKey::Register(copy); }
+                    }
+                }
+            }
+            targets[count] = target;
             count += 1;
         }
         self.expect(Kind::Assign)?;
-        let saved = self.compiler.function.next;
+        let values = self.compiler.function.next;
         self.result_list(count, depth)?;
         self.compiler.line = self.previous_line;
         for index in (0..count).rev() {
-            let source = saved as u8 + index as u8;
+            let source = values as u8 + index as u8;
             match targets[index] {
-                Value::Local(dst) => {
+                Target::Local(dst) => {
                     self.compiler
                         .emit_direct(Op::Move, dst, u16::from(source), 0)?
                 }
-                Value::Global(key) => self.compiler.emit_direct(Op::SetGlobal, source, 0, key)?,
-                Value::Upvalue(key) => {
+                Target::Global(key) => self.compiler.emit_direct(Op::SetGlobal, source, 0, key)?,
+                Target::Upvalue(key) => {
                     self.compiler
                         .emit_direct(Op::SetUpvalue, source, 0, u32::from(key))?
                 }
-                _ => return Err(DirectError::Fallback),
+                Target::Index(table, key) => {
+                    let before = self.compiler.function.next;
+                    let key = match key {
+                        TargetKey::Register(reg) => u16::from(reg),
+                        TargetKey::Constant(k) => {
+                            let hidden = self.compiler.alloc(1)?;
+                            self.compiler.function.debug_hidden[usize::from(hidden) / 64] |=
+                                1u64 << (hidden % 64);
+                            (RK + k) as u16
+                        }
+                    };
+                    let pc =
+                        self.compiler
+                            .emit_direct(Op::SetTable, table, key, u32::from(source))?;
+                    self.compiler.reset(before);
+                    pc
+                }
             };
         }
         self.compiler.reset(saved);
@@ -2937,30 +3215,66 @@ fn direct_file_frontend_probe_recycles_function_pool() {
 
 #[cfg(test)]
 #[test]
-fn direct_file_frontend_probe_admission() {
+fn direct_file_frontend_probe_indexed_writes_and_logical_operands() {
+    let name = b"=file";
+    let mut spare = Spare::default();
     for input in [
         b"a.b.c=1".as_slice(),
         b"local x=1; a . b . c = x",
         b"a.b.c.d=1",
+        b"local a={}; a.b.c=g()",
+        b"function f(a) a.b.c.d=1 end",
+        b"a.b.c = function(...) return ... end",
+        b"a.b\n.c=1",
+        b"a.b.c()",
+        b"a.x,b,a[1]=1,2,f()",
+        b"a[f()],b,a[f()+3]=f(),a,'x'",
+        b"local a,b,c={}; a.x,b,a[1]=1,2,f()",
+        b"local a,b,c={}; b,a.x,c=1,2,3",
+        b"local a={}; local k=2; a[k],k,a.x=1,3,4",
+        b"local a={}; a.x,a={1},{}",
+        b"local a={}; a.b.c,a={1},{}",
+        b"a,b=f(),1,2,3,f()",
+        b"a,b=f(),1,2,3,g",
+        b"a,b=f(),1,2,3,(f())",
+        b"local a,b=f(),1,2,3,f()",
+        b"a[1].alo(a[2])",
+        b"local a={}; a[1].alo(a[2])",
+        b"a[print](1)",
+        b"local a={}; a[print](1)",
+        b"a[1], f(a)[2], b, c = {},10,a[1],a[f],6,10,23,f(a),2",
+        b"local a={}; a[f()].x=1",
+        b"a[f()][g()]=1",
+        b"local a={}; a[f()][g()]=1",
+        b"local a,i,j,b; i,a[i],a,j,a[j],a[i+j]=j,i,i,b,j,i",
+        b"assert((10 and 2)==2)",
+        b"assert((nil or 'x')=='x')",
+        b"assert((false or 10)==10)",
+        b"assert(not (nil and f(nil)))",
+        b"assert(not not (6 or nil))",
+        b"assert(not not (nil and 56)==false)",
+        b"assert(not not (nil and true)==false)",
+        b"assert(not ((a and b)))",
+        b"local a,b=f(),1,2,3,f(); local c=4; return a,b,c",
+        b"local a=1,2,3; local b=4; return a,b",
+        b"assert((true and false)==false)",
+        b"assert((false or nil)==nil)",
+        b"assert(not (a and b or c))",
+        b"assert(not (1 and 2))",
+        b"assert(not ((nil or 3) and a))",
+        b"assert(not (f(a and b)))",
     ] {
-        assert!(unsupported_chained_field_write(input));
-        assert!(crate::compile_named(input, b"=file").is_ok());
-        assert!(
-            compile_direct_file(input, ChunkName::Bytes(b"=file"), &mut Spare::default())
-                .unwrap()
-                .is_none()
+        let ordinary = crate::compile_named(input, name).unwrap();
+        let direct = compile_direct_file(input, ChunkName::Bytes(name), &mut spare)
+            .unwrap()
+            .expect("named chain supported");
+        let dump = |p: &Program| crate::chunk51::dump(&p.data, p.data.entry as usize).unwrap();
+        assert_eq!(
+            dump(&ordinary),
+            dump(&direct),
+            "{}",
+            String::from_utf8_lossy(input)
         );
-    }
-    for input in [
-        b"a.b=1".as_slice(),
-        b"a.b.c==1",
-        b"a.b.c ~= 1",
-        b"a.b.c >= 1",
-        b"a.b.c <= 1",
-        b"b = a.b.c",
-        b"local x = {a = 1}",
-    ] {
-        assert!(!unsupported_chained_field_write(input));
     }
 }
 
