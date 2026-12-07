@@ -446,6 +446,75 @@ pub(crate) fn find_byte(bytes: &[u8], byte: u8) -> Option<usize> {
         .map(|index| words.len() * 8 + index)
 }
 
+// Return the first matching lane from the same vector comparison that
+// detected the byte. Do not rescan a matching 32-byte block or expand its
+// lane mask into a scalar decision tree.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "avx2"
+))]
+#[allow(unsafe_code)]
+#[inline(never)]
+pub(crate) fn find_byte_in_blocks(bytes: &[u8], byte: u8) -> Option<usize> {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86 as arch;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64 as arch;
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    // SAFETY: AVX2 is enabled for this compilation target. Each load reads
+    // exactly one complete 32-byte block using an unaligned load.
+    unsafe {
+        let needle = arch::_mm256_set1_epi8(byte as i8);
+        for (index, block) in blocks.iter().enumerate() {
+            let lanes = arch::_mm256_loadu_si256(block.as_ptr().cast());
+            let hits = arch::_mm256_movemask_epi8(arch::_mm256_cmpeq_epi8(lanes, needle)) as u32;
+            if hits != 0 {
+                return Some(index * 32 + hits.trailing_zeros() as usize);
+            }
+        }
+    }
+    tail.iter()
+        .position(|&candidate| candidate == byte)
+        .map(|offset| bytes.len() - tail.len() + offset)
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2",
+    not(target_feature = "avx2")
+))]
+#[allow(unsafe_code)]
+#[inline(never)]
+pub(crate) fn find_byte_in_blocks(bytes: &[u8], byte: u8) -> Option<usize> {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86 as arch;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64 as arch;
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    // SAFETY: SSE2 is enabled for this target; both unaligned loads stay
+    // within the one complete block, including its last byte.
+    unsafe {
+        let needle = arch::_mm_set1_epi8(byte as i8);
+        for (index, block) in blocks.iter().enumerate() {
+            let low = arch::_mm_loadu_si128(block.as_ptr().cast());
+            let high = arch::_mm_loadu_si128(block.as_ptr().add(16).cast());
+            let low = arch::_mm_movemask_epi8(arch::_mm_cmpeq_epi8(low, needle)) as u32;
+            let high = arch::_mm_movemask_epi8(arch::_mm_cmpeq_epi8(high, needle)) as u32;
+            let hits = low | (high << 16);
+            if hits != 0 {
+                return Some(index * 32 + hits.trailing_zeros() as usize);
+            }
+        }
+    }
+    tail.iter()
+        .position(|&candidate| candidate == byte)
+        .map(|offset| bytes.len() - tail.len() + offset)
+}
+
+#[cfg(not(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(target_feature = "avx2", target_feature = "sse2")
+)))]
 #[inline(never)]
 pub(crate) fn find_byte_in_blocks(bytes: &[u8], byte: u8) -> Option<usize> {
     let (blocks, tail) = bytes.as_chunks::<32>();
@@ -1598,6 +1667,31 @@ mod byte_search_tests {
                         bytes[start + index] = fill;
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn byte_block_masks_select_the_first_matching_lane() {
+    // Cover empty/partial blocks, both sides of every vector boundary,
+    // all possible needle values and arbitrary unaligned starting slices.
+    for byte in 0u8..=255 {
+        let mut data = [byte.wrapping_add(1); 100];
+        for len in 0..=96 {
+            let start = len % 4;
+            assert_eq!(find_byte_in_blocks(&data[start..start + len], byte), None);
+            if len != 0 {
+                let first = (usize::from(byte) * 17 + len * 3) % len;
+                data[start + first] = byte;
+                data[start + len - 1] = byte;
+                assert_eq!(
+                    find_byte_in_blocks(&data[start..start + len], byte),
+                    Some(first)
+                );
+                data[start + first] = byte.wrapping_add(1);
+                data[start + len - 1] = byte.wrapping_add(1);
             }
         }
     }
