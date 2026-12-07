@@ -231,7 +231,8 @@ impl Spec {
         } else if value.is_infinite() {
             Text::copy("inf")
         } else if self.conversion == b'f' {
-            let mut text = Text::format(format_args!("{value:.precision$}"));
+            let mut text = Text::fixed_integer(value, precision)
+                .unwrap_or_else(|| Text::format(format_args!("{value:.precision$}")));
             if precision == 0 && self.alternate {
                 text.push(b'.');
             }
@@ -559,6 +560,69 @@ impl Text {
         value.write_fmt(args).expect("bounded numeric format");
         value
     }
+    // Fixed formatting of an already integral finite double does not
+    // require decimal rounding. Convert the binary significand into base
+    // 10^9 limbs; the requested fractional digits are all zero. The largest
+    // f64 integer has 309 decimal digits, hence at most 35 limbs.
+    fn fixed_integer(value: f64, precision: usize) -> Option<Self> {
+        const DECIMAL: u64 = 1_000_000_000;
+        const LOWER: &[u8; 16] = b"0123456789abcdef";
+        debug_assert!(value.is_finite() && value >= 0.0);
+        let mut text = Self::copy("");
+        let mut digits = [0; 22];
+        if value < 18_446_744_073_709_551_616.0 {
+            let integer = value as u64;
+            if integer as f64 != value {
+                return None;
+            }
+            let digits = integer_digits::<10>(integer, LOWER, &mut digits);
+            text.bytes[..digits.len()].copy_from_slice(digits);
+            text.len = digits.len();
+        } else {
+            let bits = value.to_bits();
+            let mantissa = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+            let mut shift = ((bits >> 52) as u32) - 1023 - 52;
+            let mut limbs = [0u32; 35];
+            limbs[0] = (mantissa % DECIMAL) as u32;
+            limbs[1] = (mantissa / DECIMAL) as u32;
+            let mut count = 2;
+            while shift != 0 {
+                // A 29-bit shift keeps the carry below one decimal limb,
+                // and every intermediate product fits in u64.
+                let step = shift.min(29);
+                let mut carry = 0;
+                for limb in &mut limbs[..count] {
+                    let product = (u64::from(*limb) << step) + carry;
+                    *limb = (product % DECIMAL) as u32;
+                    carry = product / DECIMAL;
+                }
+                if carry != 0 {
+                    limbs[count] = carry as u32;
+                    count += 1;
+                }
+                shift -= step;
+            }
+            let head = integer_digits::<10>(u64::from(limbs[count - 1]), LOWER, &mut digits);
+            text.bytes[..head.len()].copy_from_slice(head);
+            text.len = head.len();
+            for &limb in limbs[..count - 1].iter().rev() {
+                let end = text.len + 9;
+                let mut value = limb;
+                for byte in text.bytes[text.len..end].iter_mut().rev() {
+                    *byte = b'0' + (value % 10) as u8;
+                    value /= 10;
+                }
+                text.len = end;
+            }
+        }
+        if precision != 0 {
+            text.push(b'.');
+            let end = text.len + precision;
+            text.bytes[text.len..end].fill(b'0');
+            text.len = end;
+        }
+        Some(text)
+    }
     fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
@@ -615,5 +679,39 @@ impl Scratch {
         let result = bytes.try_reserve(additional);
         self.allocated = self.allocated.saturating_add(bytes.capacity() - capacity);
         result
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_integral_doubles_match_exact_decimal_rounding() {
+    assert!(Text::fixed_integer(10.3, 6).is_none());
+    assert!(Text::fixed_integer(0.5, 0).is_none());
+    for value in [
+        0.0,
+        1.0,
+        9.0,
+        10.0,
+        12345.0,
+        (1u64 << 52) as f64,
+        u64::MAX as f64,
+        f64::MAX,
+    ] {
+        for precision in [0, 1, 6, 99] {
+            assert_eq!(
+                Text::fixed_integer(value, precision).unwrap().as_bytes(),
+                format!("{value:.precision$}").as_bytes()
+            );
+        }
+    }
+    let mut state = 0x29b4_bbe1_ae55_6103u64;
+    for exponent in 52..=1023 {
+        state = state.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+        let value = f64::from_bits(((1023 + exponent) as u64) << 52 | (state & ((1u64 << 52) - 1)));
+        let precision = exponent % 100;
+        assert_eq!(
+            Text::fixed_integer(value, precision).unwrap().as_bytes(),
+            format!("{value:.precision$}").as_bytes()
+        );
     }
 }
