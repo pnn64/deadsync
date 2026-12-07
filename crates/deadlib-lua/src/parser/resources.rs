@@ -5,6 +5,7 @@
 //! whenever the reference would already reject the source. No code is emitted.
 use super::{
     Ast, ConstantOperand, Expr, ExprId, ExprText, ListLiteral, NativeRootEvent, RootText,
+    SHORT_TEXT_HASH,
     bindings::{Bindings, Reference},
     hash,
 };
@@ -187,11 +188,12 @@ impl Key {
         }
         let kind = self.kind();
         let other_kind = other.kind();
-        self.hash() == other.hash()
+        let hash = self.hash();
+        hash == other.hash()
             && kind >= 4
             && other_kind >= 4
-            && (kind != 5 || other_kind != 5)
-            && self.bytes(cx) == other.bytes(cx)
+            && (hash & SHORT_TEXT_HASH != 0
+                || ((kind != 5 || other_kind != 5) && self.bytes(cx) == other.bytes(cx)))
     }
 }
 impl Pool {
