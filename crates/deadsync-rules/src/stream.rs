@@ -724,15 +724,15 @@ fn for_each_measure_density<const LANES: usize, const SKIP_CAPPED_ROWS: bool>(
 }
 
 fn next_measure_delimiter(mut data: &[u8]) -> &[u8] {
-    while let Some(delimiter) = memchr::memchr2(b',', b';', data) {
+    while let Some(delimiter) = deadlib_text::bytes::find2(b',', b';', data) {
         let prefix = &data[..delimiter];
-        let line_start = memchr::memrchr(b'\n', prefix).map_or(0, |newline| newline + 1);
+        let line_start = deadlib_text::bytes::rfind(b'\n', prefix).map_or(0, |newline| newline + 1);
         if prefix[line_start..].trim_ascii_start().is_empty() {
             return &data[delimiter..];
         }
         // A marker inside a comment or row cannot end the measure.
         let rest = &data[delimiter + 1..];
-        let Some(newline) = memchr::memchr(b'\n', rest) else {
+        let Some(newline) = deadlib_text::bytes::find(b'\n', rest) else {
             break;
         };
         data = &rest[newline + 1..];

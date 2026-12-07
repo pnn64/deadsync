@@ -5,9 +5,9 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-text = { path = "../deadlib-text" }
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-compress = { path = "../deadlib-compress" }
-memchr = "2.8.3"
 deadsync-core = { path = "../deadsync-core" }
 deadsync-rules = { path = "../deadsync-rules" }
 deadlib-collection = { path = "../deadlib-collection" }

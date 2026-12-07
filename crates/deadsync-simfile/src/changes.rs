@@ -25,7 +25,7 @@ fn strip_msd_comments(data: &[u8]) -> Cow<'_, [u8]> {
     let mut clean: Option<Vec<u8>> = None;
     let mut start = 0;
     let mut index = 0;
-    while let Some(offset) = memchr::memchr2(b'/', b'\\', &data[index..]) {
+    while let Some(offset) = deadlib_text::bytes::find2(b'/', b'\\', &data[index..]) {
         index += offset;
         if data[index] == b'\\' {
             index = (index + 2).min(data.len());
@@ -34,7 +34,7 @@ fn strip_msd_comments(data: &[u8]) -> Cow<'_, [u8]> {
                 .get_or_insert_with(|| Vec::with_capacity(data.len()))
                 .extend_from_slice(&data[start..index]);
             index =
-                memchr::memchr(b'\n', &data[index..]).map_or(data.len(), |offset| index + offset);
+                deadlib_text::bytes::find(b'\n', &data[index..]).map_or(data.len(), |offset| index + offset);
             start = index;
         } else {
             index += 1;

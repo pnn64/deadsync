@@ -243,7 +243,7 @@ pub fn parse_texture_resolution_hint(raw: &str) -> Option<(u32, u32)> {
     while let Some(offset) = if bytes.len() - i < 16 {
         bytes[i..].iter().position(|&b| b == b'(')
     } else {
-        memchr::memchr(b'(', &bytes[i..])
+        deadlib_text::bytes::find(b'(', &bytes[i..])
     } {
         i += offset;
         let end = skip_parenthetical(bytes, i);
@@ -281,7 +281,7 @@ pub fn parse_sprite_sheet_dims(filename: &str) -> (u32, u32) {
                     .iter()
                     .position(|b| matches!(b, b'(' | b'x' | b'X'))
             } else {
-                memchr::memchr3(b'(', b'x', b'X', &bytes[i..])
+                deadlib_text::bytes::find3(b'(', b'x', b'X', &bytes[i..])
             }) else {
                 break;
             };
@@ -366,7 +366,7 @@ pub fn texture_filename_has_multiframe_hint(filename: &str) -> bool {
                 let Some(offset) = (if bytes.len() - i < 16 {
                     bytes[i..].iter().position(|&byte| byte == b' ')
                 } else {
-                    memchr::memchr(b' ', &bytes[i..])
+                    deadlib_text::bytes::find(b' ', &bytes[i..])
                 }) else {
                     break;
                 };
@@ -410,7 +410,7 @@ pub fn strip_sprite_hints(name: &str) -> String {
     let mut copy_from = 0usize;
     let mut out: Option<String> = None;
 
-    while let Some(offset) = memchr::memchr(b' ', &bytes[scan_from..]) {
+    while let Some(offset) = deadlib_text::bytes::find(b' ', &bytes[scan_from..]) {
         let start = scan_from + offset;
         let Some(end) = sprite_hint_end(bytes, start) else {
             scan_from = start + 1;

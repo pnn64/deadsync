@@ -97,7 +97,9 @@ impl<'data> NamedTagValues<'data, '_> {
                 self.remaining = &self.remaining[1..];
                 continue;
             };
-            if let Some((value, advance)) = parse_tag_val(self.remaining, self.tags[index].len(), true) {
+            if let Some((value, advance)) =
+                parse_tag_val(self.remaining, self.tags[index].len(), true)
+            {
                 self.remaining = &self.remaining[advance..];
                 return Some((index, value));
             }
@@ -109,19 +111,30 @@ impl<'data> NamedTagValues<'data, '_> {
 
 #[inline(always)]
 fn starts_with_ci(slice: &[u8], tag: &[u8]) -> bool {
-    slice
-        .get(..tag.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(tag))
+    let Some(head) = slice.get(..tag.len()) else {
+        return false;
+    };
+    if tag.len() < 4 {
+        return head.eq_ignore_ascii_case(tag);
+    }
+    // Most candidate tags differ in the first word. Reject every unequal
+    // byte except a possible ASCII case bit before examining the suffix.
+    let diff = u32::from_le_bytes(head[..4].try_into().unwrap())
+        ^ u32::from_le_bytes(tag[..4].try_into().unwrap());
+    if diff & !0x2020_2020 != 0 || (diff != 0 && !head[..4].eq_ignore_ascii_case(&tag[..4])) {
+        return false;
+    }
+    head[4..].eq_ignore_ascii_case(&tag[4..])
 }
 
 #[inline(always)]
 fn find_byte(slice: &[u8], needle: u8) -> Option<usize> {
-    memchr::memchr(needle, slice)
+    deadlib_text::bytes::find(needle, slice)
 }
 
 #[inline(always)]
 fn find_either_byte(slice: &[u8], a: u8, b: u8) -> Option<usize> {
-    memchr::memchr2(a, b, slice)
+    deadlib_text::bytes::find2(a, b, slice)
 }
 
 #[inline(always)]
@@ -211,6 +224,28 @@ fn parse_tag_val(data: &[u8], tag_len: usize, allow_nl: bool) -> Option<(&[u8], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_tag_prefix_keeps_exact_ascii_and_non_ascii_semantics() {
+        let mut data = *b"#TiTlE:more data";
+        let mut tag = *b"#TITLE:";
+        for at in 0..4 {
+            for byte in 0..=255u8 {
+                data[at] = byte;
+                for wanted in [byte, byte ^ 0x20, b'#', b'T', 0xff] {
+                    tag[at] = wanted;
+                    for len in 0..=tag.len() {
+                        let want = data
+                            .get(..len)
+                            .is_some_and(|head| head.eq_ignore_ascii_case(&tag[..len]));
+                        assert_eq!(starts_with_ci(&data, &tag[..len]), want);
+                    }
+                }
+                data[at] = b"#TiT"[at];
+                tag[at] = b"#TIT"[at];
+            }
+        }
+    }
 
     #[test]
     fn hashes_preserve_escaped_values_and_implicit_tag_boundaries() {

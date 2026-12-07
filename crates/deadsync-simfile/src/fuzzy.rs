@@ -264,12 +264,7 @@ fn subsequence_score_ascii_tail(
             next
         } else {
             let rest = &candidate[next + 1..];
-            let offset = if rest.len() < 32 {
-                rest.iter()
-                    .position(|ch| ch.to_ascii_lowercase() == lower)?
-            } else {
-                memchr::memchr2(lower, lower.to_ascii_uppercase(), rest)?
-            };
+            let offset = deadlib_text::bytes::find2(lower, lower.to_ascii_uppercase(), rest)?;
             next + 1 + offset
         };
         if index == 0 {

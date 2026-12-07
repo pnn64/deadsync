@@ -187,7 +187,7 @@ pub fn rewrite_simfile_offset_tags(
     let mut i = 0usize;
 
     while i + TAG.len() <= len {
-        let Some(relative) = memchr::memchr(b'#', &simfile_bytes[i..]) else {
+        let Some(relative) = deadlib_text::bytes::find(b'#', &simfile_bytes[i..]) else {
             break;
         };
         i += relative;
@@ -205,7 +205,7 @@ pub fn rewrite_simfile_offset_tags(
             }
             out.extend_from_slice(&simfile_bytes[i + TAG.len()..value_start]);
 
-            let Some(relative_end) = memchr::memchr(b';', &simfile_bytes[value_start..]) else {
+            let Some(relative_end) = deadlib_text::bytes::find(b';', &simfile_bytes[value_start..]) else {
                 return Err("Malformed #OFFSET tag: missing ';' terminator".to_string());
             };
             let value_end = value_start + relative_end;

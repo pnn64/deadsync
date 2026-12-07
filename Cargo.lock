@@ -958,7 +958,6 @@ dependencies = [
  "gif",
  "image",
  "log",
- "memchr",
  "serde_json",
 ]
 
@@ -1251,7 +1250,7 @@ name = "deadlib-net"
 version = "0.1.0"
 dependencies = [
  "deadlib-serialize",
- "memchr",
+ "deadlib-text",
  "serde",
  "ureq",
 ]
@@ -1294,7 +1293,6 @@ dependencies = [
  "deadlib-render-core",
  "deadlib-text",
  "log",
- "memchr",
 ]
 
 [[package]]
@@ -1581,9 +1579,9 @@ dependencies = [
  "deadlib-collection",
  "deadlib-compress",
  "deadlib-hash",
+ "deadlib-text",
  "deadsync-core",
  "deadsync-rules",
- "memchr",
 ]
 
 [[package]]
@@ -1609,12 +1607,12 @@ name = "deadsync-gameplay"
 version = "0.1.0"
 dependencies = [
  "deadlib-hash",
+ "deadlib-text",
  "deadsync-chart",
  "deadsync-core",
  "deadsync-input",
  "deadsync-rules",
  "log",
- "memchr",
 ]
 
 [[package]]
@@ -1786,9 +1784,9 @@ dependencies = [
 name = "deadsync-rules"
 version = "0.1.0"
 dependencies = [
+ "deadlib-text",
  "deadsync-core",
  "log",
- "memchr",
 ]
 
 [[package]]
@@ -1941,7 +1939,6 @@ dependencies = [
  "deadsync-simfile",
  "image",
  "log",
- "memchr",
  "serde_json",
  "tempfile",
  "zstd",
@@ -2018,7 +2015,6 @@ dependencies = [
  "deadsync-theme",
  "image",
  "log",
- "memchr",
  "null-or-die-core",
  "qrcodegen",
  "rand 0.10.4",
