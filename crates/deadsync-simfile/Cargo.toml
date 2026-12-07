@@ -16,9 +16,9 @@ deadsync-rules = { path = "../deadsync-rules" }
 log = "0.4.35"
 memchr = "2.8.3"
 rssp = { git = "https://github.com/pnn64/rssp", branch = "main" }
-unicode-normalization = "0.1.26"
 
 [dev-dependencies]
+unicode-normalization = "=0.1.26"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 strsim = "0.11.1"
 

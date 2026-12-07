@@ -5123,7 +5123,9 @@ fn json_codec_and_reference_tests_have_separate_dependency_graphs() {
     assert!(manifest.contains("[workspace]"));
     assert!(manifest.contains("serde_json ="));
     let workspace = read_source(root.join("Cargo.toml")).unwrap();
-    assert!(workspace.contains("exclude = [\"tools/vulkan-shaders\", \"tools/json-reference\"]"));
+    let excluded = workspace.lines().find(|line| line.starts_with("exclude = ")).unwrap();
+    assert!(excluded.contains("\"tools/vulkan-shaders\""));
+    assert!(excluded.contains("\"tools/json-reference\""));
 }
 
 #[test]
@@ -15639,4 +15641,45 @@ fn mp3_timeline_policy_is_selected_by_the_game() {
     assert!(executable.contains("decode_options: deadsync_audio_stream::DECODE_OPTIONS"));
     let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs")).expect("shell startup");
     assert!(shell.contains("deadsync_audio_stream::music_length_seconds"));
+}
+
+#[test]
+fn unicode_normalization_is_owned_by_dependency_free_text() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let text = read_source(root.join("crates/deadlib-text/Cargo.toml")).expect("text manifest");
+    assert!(!text.contains("dependencies]"));
+    let workspace = read_source(root.join("Cargo.toml")).expect("workspace manifest");
+    let excluded = workspace
+        .lines()
+        .find(|line| line.starts_with("exclude = "))
+        .unwrap();
+    assert!(excluded.contains("\"tools/unicode-tablegen\""));
+    let generator = read_source(root.join("tools/unicode-tablegen/Cargo.toml"))
+        .expect("generator manifest");
+    assert!(generator.contains("[workspace]"));
+    for (owner, caller) in [
+        ("deadsync-simfile", "src/fuzzy.rs"),
+        ("deadsync-online", "src/rip_packs/dates.rs"),
+    ] {
+        let dir = root.join("crates").join(owner);
+        let manifest = read_source(dir.join("Cargo.toml")).expect("consumer manifest");
+        for (i, line) in manifest.lines().enumerate() {
+            if line.trim_start().starts_with("unicode-normalization") {
+                let section = manifest
+                    .lines()
+                    .take(i)
+                    .filter(|l| l.starts_with('['))
+                    .last();
+                assert_eq!(
+                    section,
+                    Some("[dev-dependencies]"),
+                    "{owner}: reference only"
+                );
+            }
+        }
+        assert!(manifest.contains("deadlib-text"));
+        let source = production_source(&dir.join(caller));
+        assert!(source.contains("deadlib_text::unicode"));
+        assert!(!source.contains("unicode_normalization"));
+    }
 }

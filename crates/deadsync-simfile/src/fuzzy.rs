@@ -12,8 +12,8 @@
 //! Scores are an ordering within a single query, not a stable scale.
 
 use deadlib_collection::{SmallVec, smallvec};
+use deadlib_text::unicode::canonical_ascii_base;
 use std::borrow::Cow;
-use unicode_normalization::char::decompose_canonical;
 
 const CONTIGUOUS_BONUS: i32 = 15;
 const BOUNDARY_BONUS: i32 = 10;
@@ -91,16 +91,7 @@ fn fold_diacritic(ch: char) -> Option<char> {
     if COMBINING_MARKS.contains(&ch) {
         return None;
     }
-    let mut base = None;
-    decompose_canonical(ch, |decomposed| {
-        if base.is_none() {
-            base = Some(decomposed);
-        }
-    });
-    Some(match base {
-        Some(base) if base.is_ascii() => base,
-        _ => ch,
-    })
+    Some(canonical_ascii_base(ch))
 }
 
 /// A query folded once per keystroke, with short character sequences inline.
@@ -136,16 +127,31 @@ impl Query {
     }
 }
 
+// char::is_whitespace includes ASCII vertical tab, unlike the byte
+// is_ascii_whitespace predicate. Keep the original query semantics.
+#[inline]
+fn ascii_query_chars(query: &str) -> impl Iterator<Item = char> + '_ {
+    query
+        .bytes()
+        .filter(|&b| !matches!(b, b'\t'..=b'\r' | b' '))
+        .map(|b| char::from(b.to_ascii_lowercase()))
+}
+
 /// Prepare a query once per keystroke for reuse across the whole catalog.
 #[must_use]
 pub fn prepare_query(query: &str) -> Query {
-    let chars: SmallVec<[char; QUERY_STACK_CAPACITY]> = query
-        .chars()
-        .filter_map(fold_diacritic)
-        .filter(|c| !c.is_whitespace())
-        .map(fold)
-        .collect();
-    let ascii = chars.iter().all(char::is_ascii);
+    let input_ascii = query.is_ascii();
+    let chars: SmallVec<[char; QUERY_STACK_CAPACITY]> = if input_ascii {
+        ascii_query_chars(query).collect()
+    } else {
+        query
+            .chars()
+            .filter_map(fold_diacritic)
+            .filter(|c| !c.is_whitespace())
+            .map(fold)
+            .collect()
+    };
+    let ascii = input_ascii || chars.iter().all(char::is_ascii);
     let empty = chars.is_empty();
     Query {
         chars,
@@ -159,6 +165,9 @@ pub fn prepare_query(query: &str) -> Query {
 /// Diacritics are folded here so the query meets candidates on the same footing;
 /// candidates are folded once at index build.
 pub fn query_chars(query: &str) -> Vec<char> {
+    if query.is_ascii() {
+        return ascii_query_chars(query).collect();
+    }
     query
         .chars()
         .filter_map(fold_diacritic)
@@ -611,6 +620,66 @@ fn matches_one_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_query_and_title_folds_match_previous_implementation() {
+        fn old_fold(c: char) -> Option<char> {
+            if c.is_ascii() {
+                return Some(c);
+            }
+            if ('\u{300}'..='\u{36f}').contains(&c) {
+                return None;
+            }
+            let mut base = None;
+            unicode_normalization::char::decompose_canonical(c, |ch| {
+                if base.is_none() {
+                    base = Some(ch);
+                }
+            });
+            Some(base.filter(char::is_ascii).unwrap_or(c))
+        }
+        let ascii: String = (0..=127).map(char::from).collect();
+        let fixtures = [
+            ascii.as_str(),
+            "",
+            "D\u{e9}j\u{e0} Vu",
+            "Cafe\u{301}\u{327}",
+            "\u{300}\u{301}\u{36f}",
+            "\t\r\n\x0b\x0c \u{85}\u{a0}\u{2003}",
+            "\u{30ab}\u{3099}\u{d55c}\u{ad6d}\u{c5b4}",
+            "\u{3a3}\u{130}\u{212a}\u{ff21}\u{fb03}\u{1f600}",
+        ];
+        fn check(text: &str) {
+            let expected: String = text.chars().filter_map(old_fold).collect();
+            let folded = fold_diacritics(text);
+            assert_eq!(folded, expected);
+            assert_eq!(matches!(folded, Cow::Borrowed(_)), expected == text);
+            let expected: Vec<_> = expected
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .map(fold)
+                .collect();
+            let query = prepare_query(text);
+            assert_eq!(query.chars(), expected);
+            assert_eq!(query_chars(text), expected);
+            assert_eq!(query.ascii, expected.iter().all(char::is_ascii));
+            assert_eq!(query.is_empty(), expected.is_empty());
+        }
+        for text in fixtures {
+            check(text);
+        }
+        // Include every scalar in mixed UTF-8 strings spanning inline and
+        // heap-backed query storage, not just hand-picked Latin examples.
+        let mut text = String::new();
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            text.push(c);
+            if text.len() >= 160 {
+                check(&text);
+                text.clear();
+            }
+        }
+        check(&text);
+    }
 
     const SPEED_ALIASES: &[&str] = &["speed", "cmod", "mmod", "xmod"];
     const NOTESKIN_ALIASES: &[&str] = &["arrows", "skin", "notes"];

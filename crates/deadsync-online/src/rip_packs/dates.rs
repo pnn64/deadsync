@@ -27,12 +27,12 @@
 //! Dates are `YYYYMMDD` numbers and are compared as numbers, as the relay
 //! compares them; only differences in days go through [`day_number`].
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike, Utc};
-use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::is_combining_mark;
+use deadlib_text::unicode::{is_combining_mark, nfkc};
 
 use super::lists::{ChartFirsts, PackDates};
 use crate::pack_archive::{PackIndex, ZipEntry};
@@ -213,7 +213,13 @@ fn norm(text: &str) -> String {
 
 /// Every `[tag]` in a title, each made a space: `"[2004] Pandemonium"`,
 /// `"[17] [215] Chiron"`.
-fn untagged(title: &str) -> String {
+fn untagged(title: &str) -> Cow<'_, str> {
+    let Some(open) = title.find('[') else {
+        return Cow::Borrowed(title);
+    };
+    if !title[open..].contains(']') {
+        return Cow::Borrowed(title);
+    }
     let mut out = String::with_capacity(title.len());
     let mut rest = title;
     while let Some(open) = rest.find('[') {
@@ -226,7 +232,7 @@ fn untagged(title: &str) -> String {
         rest = &rest[open + close + 1..];
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// A title without its tags, flattened (relay `bare`).
@@ -248,13 +254,32 @@ fn letter_or_number(c: char) -> bool {
 }
 
 /// Any script's letters and digits, case and width folded (relay `fold`).
-fn fold(text: &str) -> String {
-    text.nfkc()
-        .collect::<String>()
-        .to_lowercase()
-        .chars()
-        .filter(|&c| letter_or_number(c))
-        .collect()
+fn fold_into(out: &mut String, text: &str) {
+    // ASCII is already NFKC and has no contextual lowercase mappings.
+    // Fuse the lowercase/filter pass directly into the final key.
+    if text.is_ascii() {
+        out.extend(
+            text.bytes()
+                .filter(u8::is_ascii_alphanumeric)
+                .map(|b| char::from(b.to_ascii_lowercase())),
+        );
+        return;
+    }
+    let normalized = nfkc(text);
+    if normalized.is_ascii() {
+        out.extend(
+            normalized
+                .bytes()
+                .filter(u8::is_ascii_alphanumeric)
+                .map(|b| char::from(b.to_ascii_lowercase())),
+        );
+    } else {
+        // Use str::to_lowercase, not scalar-wise lowercasing: final sigma
+        // and other context-sensitive behavior must remain identical.
+        let mut lower = normalized.to_lowercase();
+        lower.retain(letter_or_number);
+        out.push_str(&lower);
+    }
 }
 
 /// The key `chart-firsts.json` files a song by a charter under (relay
@@ -263,9 +288,10 @@ fn fold(text: &str) -> String {
 /// script.
 #[must_use]
 pub(super) fn chart_key(title: &str, credit: &str) -> String {
-    let mut key = fold(&untagged(title));
+    let mut key = String::with_capacity(title.len().saturating_add(credit.len()).saturating_add(1));
+    fold_into(&mut key, &untagged(title));
     key.push('|');
-    key.push_str(&fold(credit));
+    fold_into(&mut key, credit);
     key
 }
 
@@ -1451,6 +1477,76 @@ mod tests {
         let today = today();
         assert!(today > 20260000, "{today}");
         assert_eq!(ymd(day_number(today)), today);
+    }
+
+    #[test]
+    fn chart_keys_match_previous_normalization() {
+        use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+        fn old_untagged(title: &str) -> String {
+            let mut out = String::with_capacity(title.len());
+            let mut rest = title;
+            while let Some(open) = rest.find('[') {
+                let Some(close) = rest[open..].find(']') else {
+                    break;
+                };
+                out.push_str(&rest[..open]);
+                out.push(' ');
+                rest = &rest[open + close + 1..];
+            }
+            out.push_str(rest);
+            out
+        }
+
+        fn old_fold(text: &str) -> String {
+            text.nfkc()
+                .collect::<String>()
+                .to_lowercase()
+                .chars()
+                .filter(|&c| {
+                    c.is_numeric()
+                        || (c.is_alphabetic()
+                            && !is_combining_mark(c)
+                            && !matches!(c as u32, 0x24b6..=0x24e9 | 0x1f130..=0x1f189))
+                })
+                .collect()
+        }
+        fn check(title: &str, credit: &str) {
+            let expected = format!("{}|{}", old_fold(&old_untagged(title)), old_fold(credit));
+            assert_eq!(chart_key(title, credit), expected, "{title:?} / {credit:?}");
+        }
+        let ascii: String = (0..=127).map(char::from).collect();
+        let fixtures = [
+            ascii.as_str(),
+            "",
+            "][",
+            "[",
+            "]",
+            "[[tag]Title]",
+            "[a][b] A [",
+            "[]",
+            "D\u{e9}j\u{e0} Vu [2004]",
+            "Cafe\u{301}\u{327}",
+            "\u{3a3}\u{301} \u{39f}\u{3a3} \u{3a3}\u{391}",
+            "\u{ff21}\u{ff11}\u{fb03}\u{212b}\u{216b}",
+            "\u{24b6}\u{1f130}\u{1f150}\u{1f170}\u{2460}",
+            "\u{ff76}\u{ff9e}\u{30ab}\u{3099}\u{ac00}\u{1100}\u{1161}\u{11a8}",
+            "\u{130}\u{1f600}\u{93f}\u{301}\u{315}\u{323}",
+        ];
+        for title in fixtures {
+            for credit in fixtures {
+                check(title, credit);
+            }
+        }
+        let mut text = String::new();
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            text.push(c);
+            if text.len() >= 160 {
+                check(&text, &text);
+                text.clear();
+            }
+        }
+        check(&text, &text);
     }
 
     #[test]
