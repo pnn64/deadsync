@@ -13,8 +13,9 @@ geometry, window, monitor, and event-loop types, and renderers receive native
 handles through `raw-window-handle`. Replacing another platform backend should
 not require migrating those consumers again.
 
-Physical gameplay input remains in `deadlib-platform` and `deadlib-input-native`;
-the window event loop is not the authoritative timestamped gameplay input path.
+Physical gameplay input uses `deadlib-platform` types. Linux keyboard controls
+use focused window events, while controllers and the other platforms' native
+input paths continue to use `deadlib-input-native`.
 The platform's pure display preferences remain independent of the window backend
 so non-window code does not acquire its dependencies.
 

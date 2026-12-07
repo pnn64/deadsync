@@ -277,6 +277,11 @@ You can fully customize keyboard and gamepad controls in the `[Keymaps]` section
 
 #### Keyboard
 
+On Linux, keyboard controls use focused window events (X11 or Wayland), so
+access to raw keyboard devices or membership in the `input` group is not
+required. Gamepads continue to use evdev and may need device-specific
+permissions.
+
 Use `KeyCode::<Name>` values, for example:
 
 - `KeyCode::ArrowLeft`, `KeyCode::ArrowRight`

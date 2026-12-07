@@ -29,7 +29,7 @@ pub fn run_pad_backend(
         WindowsPadBackend::Wgi => crate::backend::wgi::run(emit_pad, emit_sys, host),
     }
     #[cfg(target_os = "linux")]
-    return crate::backend::evdev::run_pad_only(emit_pad, emit_sys, host);
+    return run_linux_pad_backend(emit_pad, emit_sys, host);
     #[cfg(target_os = "freebsd")]
     {
         let mut emit_pad = emit_pad;
@@ -55,6 +55,16 @@ pub fn run_pad_backend(
             std::thread::park();
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+/// Run evdev for controllers only, leaving keyboard input to the window system.
+pub fn run_linux_pad_backend(
+    emit_pad: impl FnMut(PadEvent) + Send + 'static,
+    emit_sys: impl FnMut(GpSystemEvent) + Send + 'static,
+    host: BackendHost,
+) {
+    crate::backend::evdev::run_pad_only(emit_pad, emit_sys, host);
 }
 
 #[cfg(target_os = "linux")]
