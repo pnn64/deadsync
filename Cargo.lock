@@ -1313,7 +1313,6 @@ dependencies = [
 name = "deadlib-render-backend-gl"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "deadlib-image",
  "deadlib-math",
  "deadlib-render-core",
@@ -1330,7 +1329,6 @@ dependencies = [
 name = "deadlib-render-backend-metal"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "core-graphics-types 0.2.0",
  "deadlib-image",
  "deadlib-math",
@@ -1374,7 +1372,6 @@ name = "deadlib-render-backend-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
- "bytemuck",
  "deadlib-image",
  "deadlib-math",
  "deadlib-platform",
@@ -1390,7 +1387,6 @@ dependencies = [
 name = "deadlib-render-backend-wgpu"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "deadlib-image",
  "deadlib-math",
  "deadlib-platform",

@@ -1,3 +1,4 @@
+use deadlib_render_core::upload::{as_bytes, bytes_of};
 use ash::{
     Device, Entry, Instance,
     google::display_timing,
@@ -46,11 +47,12 @@ mod staging_tests;
 // Vulkan consumes the shared draw-prep raw layouts directly so the dynamic
 // upload path can memcpy them into the mapped ring without repacking.
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct YuvPush {
-    levels: [f32; 4],
-    coeffs: [f32; 4],
+deadlib_render_core::upload_record! {
+    #[derive(Clone, Copy)]
+    struct YuvPush {
+        levels: [f32; 4],
+        coeffs: [f32; 4],
+    }
 }
 
 fn projection_push_constant_range() -> vk::PushConstantRange {
@@ -2337,7 +2339,7 @@ fn record_render_pass(
                             },
                             vk::ShaderStageFlags::VERTEX,
                             0,
-                            bytemuck::cast_slice(projection.as_ref()),
+                            as_bytes(projection.as_ref()),
                         );
                     }
                     if descriptor.update_required(set) {
@@ -2351,7 +2353,7 @@ fn record_render_pass(
                                 yuv_pipeline_layout,
                                 vk::ShaderStageFlags::FRAGMENT,
                                 PROJECTION_PUSH_BYTES,
-                                bytemuck::bytes_of(&conversion),
+                                bytes_of(&conversion),
                             );
                         }
                         device.cmd_bind_descriptor_sets(
@@ -2405,7 +2407,7 @@ fn record_render_pass(
                             mesh_pipeline_layout,
                             vk::ShaderStageFlags::VERTEX,
                             0,
-                            bytemuck::cast_slice(projection.as_ref()),
+                            as_bytes(projection.as_ref()),
                         );
                     }
                     device.cmd_draw(cmd, run.vertex_count, 1, offsets.mesh + run.vertex_start, 0);
@@ -2473,7 +2475,7 @@ fn record_render_pass(
                             textured_mesh_pipeline_layout,
                             vk::ShaderStageFlags::VERTEX,
                             0,
-                            bytemuck::cast_slice(projection.as_ref()),
+                            as_bytes(projection.as_ref()),
                         );
                     }
                     if descriptor.update_required(set) {

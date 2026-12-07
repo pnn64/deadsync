@@ -107,6 +107,22 @@ pub struct Mat4 {
     pub w_axis: Vec4,
 }
 
+// Both the singleton and slice lane views rely on this representation.
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Vec4>() == 16);
+    assert!(offset_of!(Vec4, x) == 0);
+    assert!(offset_of!(Vec4, y) == 4);
+    assert!(offset_of!(Vec4, z) == 8);
+    assert!(offset_of!(Vec4, w) == 12);
+    assert!(size_of::<Mat4>() == 64);
+    assert!(align_of::<Mat4>() >= align_of::<f32>());
+    assert!(offset_of!(Mat4, x_axis) == 0);
+    assert!(offset_of!(Mat4, y_axis) == 16);
+    assert!(offset_of!(Mat4, z_axis) == 32);
+    assert!(offset_of!(Mat4, w_axis) == 48);
+};
+
 impl Default for Mat4 {
     fn default() -> Self {
         Self::IDENTITY
@@ -186,6 +202,14 @@ impl Mat4 {
         // SAFETY: Mat4 and Vec4 use repr(C). Every column is exactly four
         // initialized f32 lanes, with no gaps between columns.
         unsafe { &*core::ptr::from_ref(self).cast() }
+    }
+
+    /// Views consecutive column-major matrices as contiguous arrays of lanes.
+    #[inline]
+    pub fn slice_as_cols_arrays(matrices: &[Self]) -> &[[f32; 16]] {
+        // SAFETY: the layout assertions below establish that each Mat4 is
+        // exactly sixteen contiguous f32 values and has sufficient alignment.
+        unsafe { core::slice::from_raw_parts(matrices.as_ptr().cast(), matrices.len()) }
     }
 
     #[inline]
