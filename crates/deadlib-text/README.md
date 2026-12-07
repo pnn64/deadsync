@@ -4,6 +4,11 @@ Dependency-free, `no_std` text primitives (using `alloc` only where an
 owned Unicode normalization result is necessary).
 
 - ASCII comparisons and parsing, integer-to-decimal formatting.
+- `bytes`: one-, two-, three- or fixed-set byte search, reverse search,
+  retained-mask match iterators and counts, and exact short substring
+  search for needles up to 16 bytes. SSE2 / runtime-checked AVX2 on
+  x86, NEON on little-endian AArch64, and scalar/SWAR elsewhere.
+  All offsets are byte offsets; no UTF-8 or ASCII input assumption.
 - `unicode::canonical_ascii_base`: first scalar of a full canonical
   decomposition when that scalar is ASCII; otherwise the original scalar.
   This is intentionally not transliteration.
@@ -26,3 +31,6 @@ The consumers retain the reference as a dev-dependency only.
 `cargo test --locked -p deadsync-simfile --test native_unicode` checks
 the generated data and algorithm against that independent reference.
 See [the performance report](../../docs/performance/2026-12-07-native-unicode.md).
+
+The byte-search reference is a dev-dependency of deadsync-simfile only.
+See [the byte-search performance report](../../docs/performance/2026-12-07-native-byte-search.md).

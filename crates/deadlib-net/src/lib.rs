@@ -51,7 +51,7 @@ impl Error for NetworkError {}
 pub fn is_timeout_message(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut offset = 0;
-    while let Some(relative) = memchr::memchr2(b't', b'T', &bytes[offset..]) {
+    while let Some(relative) = deadlib_text::bytes::find2(b't', b'T', &bytes[offset..]) {
         let start = offset + relative;
         let candidate = &bytes[start..];
         // Both forms share this ASCII-case-folded four-byte prefix.

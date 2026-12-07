@@ -12,7 +12,6 @@ deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-text = { path = "../deadlib-text" }
 deadlib-image = { path = "../deadlib-image" }
 log = "0.4.35"
-memchr = "2.8.3"
 
 [dev-dependencies]
 deadlib-render = { path = "../deadlib-render" }

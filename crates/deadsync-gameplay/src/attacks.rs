@@ -242,7 +242,7 @@ fn find_attack_time(raw: &[u8], start: usize) -> Option<usize> {
 #[inline(never)]
 fn find_attack_time_long(raw: &[u8]) -> Option<usize> {
     let mut previous = raw[0].eq_ignore_ascii_case(&b't').then_some(0);
-    for relative in memchr::memchr2_iter(b'T', b't', &raw[1..raw.len() - 4]) {
+    for relative in deadlib_text::bytes::matches2(b'T', b't', &raw[1..raw.len() - 4]) {
         let offset = relative + 1;
         if raw[offset + 1..offset + 5].eq_ignore_ascii_case(b"IME=") {
             return Some(offset);

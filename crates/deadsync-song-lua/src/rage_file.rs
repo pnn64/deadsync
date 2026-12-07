@@ -57,7 +57,7 @@ impl FileWrites {
 }
 
 pub(crate) fn c_string(bytes: &[u8]) -> &[u8] {
-    &bytes[..memchr::memchr(0, bytes).unwrap_or(bytes.len())]
+    &bytes[..deadlib_text::bytes::find(0, bytes).unwrap_or(bytes.len())]
 }
 
 fn file_path_text(raw: &str) -> std::borrow::Cow<'_, str> {

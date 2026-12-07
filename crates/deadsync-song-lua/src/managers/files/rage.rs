@@ -83,7 +83,7 @@ impl File {
             self.eof = true;
             return Ok(&[]);
         }
-        let size = memchr::memchr(b'\n', rest);
+        let size = deadlib_text::bytes::find(b'\n', rest);
         let mut end = size.unwrap_or(rest.len());
         if size.is_some() && end > 0 && rest[end - 1] == b'\r' {
             end -= 1;

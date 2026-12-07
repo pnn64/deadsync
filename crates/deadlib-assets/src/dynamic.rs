@@ -61,7 +61,7 @@ fn banner_path_hash(path: &str) -> u64 {
     let mut hasher = Xxh64::with_seed(0);
     let bytes = path.as_bytes();
     let mut start = 0;
-    for index in memchr::memchr_iter(b'\\', bytes) {
+    for index in deadlib_text::bytes::matches(b'\\', bytes) {
         hasher.write(&bytes[start..index]);
         hasher.write(b"/");
         start = index + 1;

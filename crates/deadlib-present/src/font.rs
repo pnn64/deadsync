@@ -439,7 +439,7 @@ pub fn replace_markers(text: &str) -> Cow<'_, str> {
 
     loop {
         let search_from = marker_start + 1;
-        let Some(end) = memchr::memchr2(b'&', b';', &bytes[search_from..]) else {
+        let Some(end) = deadlib_text::bytes::find2(b'&', b';', &bytes[search_from..]) else {
             break;
         };
         let marker_end = search_from + end;
@@ -454,7 +454,7 @@ pub fn replace_markers(text: &str) -> Cow<'_, str> {
             copied_through = marker_end + 1;
         }
         let search_from = marker_end + 1;
-        let Some(next) = memchr::memchr(b'&', &bytes[search_from..]) else {
+        let Some(next) = deadlib_text::bytes::find(b'&', &bytes[search_from..]) else {
             break;
         };
         marker_start = search_from + next;

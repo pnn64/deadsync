@@ -15719,3 +15719,57 @@ fn first_party_hashbrown_consumers_use_native_collections() {
         }
     }
 }
+
+#[test]
+fn byte_search_is_owned_by_dependency_free_text() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let text = read_source(root.join("crates/deadlib-text/Cargo.toml")).unwrap();
+    assert!(!text.contains("dependencies]"));
+    for (owner, sources) in [
+        ("deadlib-assets", &["src/lib.rs", "src/dynamic.rs"][..]),
+        ("deadlib-net", &["src/lib.rs"][..]),
+        ("deadlib-present", &["src/font.rs"][..]),
+        ("deadsync-chart", &["src/notes.rs"][..]),
+        ("deadsync-gameplay", &["src/attacks.rs"][..]),
+        ("deadsync-rules", &["src/stream.rs"][..]),
+        (
+            "deadsync-simfile",
+            &[
+                "src/tags.rs",
+                "src/changes.rs",
+                "src/bgchanges.rs",
+                "src/fuzzy.rs",
+                "src/song_search.rs",
+                "src/sync_offset.rs",
+            ][..],
+        ),
+        (
+            "deadsync-song-lua",
+            &["src/cmd.rs", "src/rage_file.rs", "src/managers/files/rage.rs"][..],
+        ),
+        ("deadsync-theme-simply-love", &[][..]),
+    ] {
+        let dir = root.join("crates").join(owner);
+        let manifest = read_source(dir.join("Cargo.toml")).unwrap();
+        let mut section = "";
+        for line in manifest.lines() {
+            if line.starts_with('[') {
+                section = line;
+            }
+            if line.trim_start().starts_with("memchr =") {
+                assert_eq!(owner, "deadsync-simfile");
+                assert_eq!(section, "[dev-dependencies]");
+            }
+        }
+        if !sources.is_empty() {
+            assert!(manifest.contains("deadlib-text"), "{owner}");
+        }
+        for relative in sources {
+            // These modules may declare test modules before their production code.
+            // The independent memchr oracle is a separate integration test.
+            let source = read_source(dir.join(relative)).unwrap();
+            assert!(!source.contains("memchr::"), "{owner}/{relative}");
+            assert!(source.contains("deadlib_text::"), "{owner}/{relative}");
+        }
+    }
+}

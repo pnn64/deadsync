@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod ascii;
+pub mod bytes;
 mod decimal;
 pub mod unicode;
 

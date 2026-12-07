@@ -63,10 +63,19 @@ pub fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
     let Some(last_start) = haystack.len().checked_sub(needle.len()) else {
         return false;
     };
+    let lower = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    if rest.is_empty() {
+        return if lower == upper {
+            crate::bytes::find(lower, haystack).is_some()
+        } else {
+            crate::bytes::find2(lower, upper, haystack).is_some()
+        };
+    }
     if last_start < 7 {
-        return haystack
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle));
+        return haystack.windows(needle.len()).any(|window| {
+            ((window[0] == lower) | (window[0] == upper)) && window[1..].eq_ignore_ascii_case(rest)
+        });
     }
     let fold = if first.is_ascii_alphabetic() { 0x20 } else { 0 };
     contains_long(haystack, rest, last_start, first | fold, fold)

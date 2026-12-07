@@ -92,7 +92,7 @@ impl<'a> Iterator for BgChangeSets<'a> {
 
 #[inline]
 fn next_bgchange_delimiter(changes: &str, start: usize) -> Option<(usize, u8)> {
-    memchr::memchr2(b'=', b',', &changes.as_bytes()[start..])
+    deadlib_text::bytes::find2(b'=', b',', &changes.as_bytes()[start..])
         .map(|offset| {
             let index = start + offset;
             (index, changes.as_bytes()[index])
@@ -197,7 +197,7 @@ pub fn bgchange_field_rejects_non_media(field: &str) -> bool {
                     || window[1..].eq_ignore_ascii_case(b"xml"))
         });
     }
-    memchr::memchr_iter(b'.', bytes).any(|index| {
+    deadlib_text::bytes::matches(b'.', bytes).any(|index| {
         bytes.get(index + 1..index + 4).is_some_and(|suffix| {
             suffix.eq_ignore_ascii_case(b"ini") || suffix.eq_ignore_ascii_case(b"xml")
         })
