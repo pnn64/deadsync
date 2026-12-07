@@ -9,6 +9,6 @@ mod xxh64;
 
 pub use fx::{FxBuildHasher, FxHasher};
 #[cfg(feature = "std")]
-pub use fx::{FxHashMap, FxHashSet};
+pub use fx::{FxHashMap, FxHashSet, RandomFxBuildHasher, RandomFxHasher};
 
 pub use xxh64::{Xxh64, xxh64};
