@@ -7,11 +7,18 @@
 //! or other host callbacks. Nested activations restore the previous budget.
 use super::{Memory, Reservation, Shared};
 use crate::Error;
-use std::{cell::RefCell, sync::Mutex};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Mutex,
+};
 
 type Account = Shared<Mutex<Reservation>>;
 thread_local! {
     static ACTIVE: RefCell<Option<Account>> = const { RefCell::new(None) };
+    // Most compiled chunks have no explicit allocation budget. A TLS
+    // value without a destructor avoids borrowing the owning account (or
+    // initializing its destructor state) for that common absence check.
+    static PRESENT: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone, Debug, Default)]
@@ -30,24 +37,38 @@ impl Workspace {
     }
 
     pub(crate) fn run<T>(&self, work: impl FnOnce() -> T) -> T {
-        struct Restore(Option<Account>);
+        let previous_present = active();
+        if self.0.is_none() && !previous_present {
+            return work();
+        }
+        struct Restore {
+            account: Option<Account>,
+            present: bool,
+        }
         impl Drop for Restore {
             fn drop(&mut self) {
-                let active = ACTIVE.with(|slot| slot.replace(self.0.take()));
-                drop(active);
+                let current = ACTIVE.with(|slot| slot.replace(self.account.take()));
+                PRESENT.with(|slot| slot.set(self.present));
+                drop(current);
             }
         }
-        let _restore = Restore(ACTIVE.with(|slot| slot.replace(self.0.clone())));
+        let account = ACTIVE.with(|slot| slot.replace(self.0.clone()));
+        PRESENT.with(|slot| slot.set(self.0.is_some()));
+        let _restore = Restore {
+            account,
+            present: previous_present,
+        };
         work()
     }
 }
 
+#[inline]
 pub(crate) fn active() -> bool {
-    ACTIVE.with(|slot| slot.borrow().is_some())
+    PRESENT.with(Cell::get)
 }
 
 pub(super) fn charge(bytes: usize) -> Result<(), Error> {
-    if bytes == 0 {
+    if bytes == 0 || !active() {
         return Ok(());
     }
     ACTIVE.with(|slot| {
@@ -59,4 +80,37 @@ pub(super) fn charge(bytes: usize) -> Result<(), Error> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+#[test]
+fn nested_workspace_presence_restores_on_return_and_unwind() {
+    let first = Memory::bounded(65536).unwrap();
+    let second = Memory::bounded(65536).unwrap();
+    let outer = Workspace::new(&first).unwrap();
+    let inner = Workspace::new(&second).unwrap();
+    let before_first = first.budget_usage().unwrap().0;
+    let before_second = second.budget_usage().unwrap().0;
+    assert!(!active());
+    outer.run(|| {
+        assert!(active());
+        charge(12).unwrap();
+        Workspace::default().run(|| {
+            assert!(!active());
+            charge(345).unwrap();
+        });
+        assert!(active());
+        let result = std::panic::catch_unwind(|| {
+            inner.run(|| {
+                charge(23).unwrap();
+                panic!("restore outer account");
+            });
+        });
+        assert!(result.is_err());
+        assert!(active());
+        charge(34).unwrap();
+    });
+    assert!(!active());
+    assert_eq!(first.budget_usage().unwrap().0, before_first + 46);
+    assert_eq!(second.budget_usage().unwrap().0, before_second + 23);
 }

@@ -823,6 +823,21 @@ impl Loading {
             && self.parser.can_visit_statements()
             && source_templates::Preamble::scan(&self.source).is_none()
         {
+            // Bounded complete files can emit directly without building an AST.
+            // Unsupported grammar leaves the ordinary parser untouched.
+            if self.source.len() <= 16 * 1024
+                && self.native_depth <= 96
+                && let Some(program) = crate::compiler::compile_direct_file(
+                    &self.source,
+                    ChunkName::Bytes(&self.name),
+                    &mut spare.compiler,
+                )?
+                && self.parse_locale == crate::locale::revision()
+            {
+                // The direct emitter never starts the streaming parser.
+                // Its existing scratch is returned by Parser::recycle.
+                return Ok(Some(program));
+            }
             match crate::compiler::compile_closed_statements(
                 &mut self.parser,
                 &self.source,

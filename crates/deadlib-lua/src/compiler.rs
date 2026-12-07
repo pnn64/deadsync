@@ -22,6 +22,8 @@ mod boolean;
 mod buffers;
 mod constants;
 mod direct;
+mod direct_file;
+pub(crate) use direct_file::compile_direct_file;
 mod expressions;
 mod numeric_templates;
 mod register_map_index;
