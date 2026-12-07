@@ -5409,6 +5409,22 @@ fn qr_runtime_uses_dependency_free_native_image_encoder() {
 }
 
 #[test]
+fn logging_runtime_uses_dependency_free_native_backend() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let platform = root.join("crates/deadlib-platform");
+    let manifest = read_source(platform.join("Cargo.toml")).unwrap();
+    let runtime = manifest.split("[dev-dependencies]").next().unwrap();
+    assert!(runtime.contains("deadlib-log = { path = \"../deadlib-log\" }"));
+    assert!(!runtime.lines().any(|line| line.trim_start().starts_with("env_logger =")));
+    let source = production_source(&platform.join("src/logging.rs"));
+    assert!(source.contains("deadlib_log::"));
+    assert!(!source.contains("env_logger::"));
+    assert!(source.contains("Directive::new(\"ureq_proto::util\", LevelFilter::Off)"));
+    let native = read_source(root.join("crates/deadlib-log/Cargo.toml")).unwrap();
+    assert!(!native.contains("dependencies]"));
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [
