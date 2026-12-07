@@ -144,26 +144,47 @@ pub(crate) enum Lexeme {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum LexemeView<'a> {
-    Source {
-        start: u32,
-        end: u32,
-        string_id: u32,
-    },
-    Owned(&'a Text),
+pub(crate) struct LexemeView<'a> {
+    // An owned spelling uses the pointer niche instead of a separate
+    // discriminator. Both forms have the same direct constant-slot field.
+    owned: Option<&'a Text>,
+    start: u32,
+    end: u32,
+    string_id: u32,
 }
 impl<'a> LexemeView<'a> {
+    pub(crate) fn source(start: u32, end: u32, string_id: u32) -> Self {
+        Self {
+            owned: None,
+            start,
+            end,
+            string_id,
+        }
+    }
+    pub(crate) fn owned(text: &'a Text, string_id: u32) -> Self {
+        Self {
+            owned: Some(text),
+            start: 0,
+            end: 0,
+            string_id,
+        }
+    }
+    pub(crate) fn owned_text(self) -> Option<&'a Text> {
+        self.owned
+    }
+    pub(crate) fn source_span(self) -> (u32, u32) {
+        debug_assert!(self.owned.is_none());
+        (self.start, self.end)
+    }
     pub(crate) fn bytes(self, input: &'a [u8]) -> &'a [u8] {
-        match self {
-            Self::Source { start, end, .. } => &input[start as usize..end as usize],
-            Self::Owned(text) => text,
+        if let Some(text) = self.owned {
+            text
+        } else {
+            &input[self.start as usize..self.end as usize]
         }
     }
     pub(crate) fn string_slot(self) -> Option<usize> {
-        match self {
-            Self::Source { string_id, .. } => string_id.checked_sub(1).map(|id| id as usize),
-            Self::Owned(_) => None,
-        }
+        self.string_id.checked_sub(1).map(|id| id as usize)
     }
 }
 impl<'a> From<&'a Lexeme> for LexemeView<'a> {
@@ -173,12 +194,8 @@ impl<'a> From<&'a Lexeme> for LexemeView<'a> {
                 start,
                 end,
                 string_id,
-            } => Self::Source {
-                start: *start,
-                end: *end,
-                string_id: *string_id,
-            },
-            Lexeme::Owned(text) => Self::Owned(text),
+            } => Self::source(*start, *end, *string_id),
+            Lexeme::Owned(text) => Self::owned(text, 0),
         }
     }
 }
