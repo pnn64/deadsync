@@ -3173,14 +3173,36 @@ impl Vm {
                             pc = next;
                             continue;
                         }
-                        match self.reduce_numeric_loop(
-                            base,
-                            usize::from(i.a),
-                            c,
-                            prototype,
-                            program_index,
-                            proto_index,
-                        ) {
+                        // A short loop containing calls or indexed reads
+                        // seldom amortizes a symbolic plan and its substantial
+                        // scratch state. Ordinary dispatch retains all effects.
+                        let distance = if step > 0.0 {
+                            limit - start
+                        } else {
+                            start - limit
+                        };
+                        let short = step != 0.0 && step.is_finite() && distance < step.abs() * 15.0;
+                        let reduction = if short
+                            && code.get(pc..c).is_some_and(|body| {
+                                body.iter().any(|op| {
+                                    matches!(
+                                        op.op,
+                                        Op::Call | Op::CallIter | Op::GetTable | Op::Vararg
+                                    )
+                                })
+                            }) {
+                            None
+                        } else {
+                            self.reduce_numeric_loop(
+                                base,
+                                usize::from(i.a),
+                                c,
+                                prototype,
+                                program_index,
+                                proto_index,
+                            )
+                        };
+                        match reduction {
                             Some(reductions::Reduction::Applied(skipped))
                                 if self.budget.is_some() =>
                             {
