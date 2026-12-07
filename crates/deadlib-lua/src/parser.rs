@@ -579,6 +579,19 @@ impl Ast {
         self.names.clear();
     }
 
+    /// Release caller-owned complete-syntax buffers before retaining an
+    /// empty parse for reuse. Owned spill allocations remain reusable.
+    fn detach_scoped_syntax(&mut self) {
+        debug_assert!(self.exprs.is_empty() && self.stmts.is_empty() && self.names.is_empty());
+        self.exprs.detach();
+        self.owned_expr_text.detach();
+        self.methods.detach();
+        self.folded_numbers.detach();
+        self.stmts.detach();
+        self.ids.detach();
+        self.names.detach();
+    }
+
     /// Recycle a root batch while keeping names used by its function's constant pool.
     fn clear_statement(&mut self) {
         // All expression payloads are scalar or indices into per-batch pools.

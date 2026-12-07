@@ -72,6 +72,9 @@ pub(super) struct Spare {
     next_source: usize,
     constant_strings: [Option<(ShortConstant, StringId)>; 32],
     pub(super) bindings: BindingPool,
+    // After several small full-parser misses, retaining the parser's
+    // arenas amortizes their allocation and avoids repeated attachments.
+    short_workspace_attempts: u8,
 }
 
 impl Spare {
@@ -476,6 +479,31 @@ fn compile_named(
         return Ok(program);
     }
     let mut parser = crate::parser::Parser::try_new_in(&mut spare.parser, depth)?;
+    if source.len() <= 2048
+        && spare.short_workspace_attempts < 4
+        && !crate::memory::compilation::active()
+    {
+        spare.short_workspace_attempts += 1;
+        // SAFETY: this path compiles the completed AST synchronously, and
+        // finish_text's keep_ast clears and detaches every borrowed arena
+        // before storing the empty AST. On unwind the local AST is dropped
+        // before the parser's workspace guard and its backing arrays.
+        #[allow(unsafe_code)]
+        let result = unsafe {
+            parser.with_small_complete_scratch(|parser| {
+                let parsed = parser.resume(source, true);
+                let candidate = if parsed.is_ok() {
+                    preamble.and_then(|preamble| preamble.check_resources(parser))
+                } else {
+                    None
+                };
+                let ast = parsed?.expect("closed source");
+                spare.finish_text(ast, source, name, depth, parse_locale, candidate)
+            })
+        };
+        parser.recycle(&mut spare.parser);
+        return result;
+    }
     let parsed = parser.resume(source, true);
     let candidate = if parsed.is_ok() {
         preamble.and_then(|preamble| preamble.check_resources(&parser))
@@ -613,6 +641,12 @@ impl std::ops::Deref for LoadingName {
             Self::Heap(bytes) => bytes,
         }
     }
+}
+
+#[cfg(not(windows))]
+enum LocalFileProgress {
+    Pending(Loading, bool),
+    Complete(Option<usize>),
 }
 
 #[derive(Debug)]
@@ -1185,6 +1219,10 @@ impl Vm {
     }
     fn finish_file_load(&mut self) {
         let job = self.loads.pop().expect("completed file reader");
+        self.finish_file_job(job);
+    }
+
+    fn finish_file_job(&mut self, job: Loading) {
         job.parser.recycle(&mut self.compile_spare.parser);
         if let Some(file) = job.file {
             self.close_file_reader(file);
@@ -1263,6 +1301,65 @@ impl Vm {
         result?;
         Ok((!bytes.is_empty()).then_some(bytes))
     }
+    #[cfg(not(windows))]
+    #[cold]
+    #[inline(never)]
+    fn try_local_scoped_file(
+        &mut self,
+        id: u64,
+        frame: Frame,
+        mut job: Loading,
+    ) -> Result<LocalFileProgress, Error> {
+        let file = job.file.expect("active owned file reader");
+        let stream = &mut self.io.files[slot_index(file.key)];
+        let before = stream.heap_bytes();
+        let source_before = job.source.allocated_capacity();
+        let arena_before = job.arena_bytes();
+        let scoped = job.try_scoped_file(stream, &mut self.compile_spare, true);
+        let growth = stream.heap_bytes().saturating_sub(before);
+        self.io.files.note_alloc(growth);
+        self.gc_note_control(
+            job.source
+                .allocated_capacity()
+                .saturating_sub(source_before),
+        );
+        self.gc_note_control(job.arena_bytes().saturating_sub(arena_before));
+        let compiled = match scoped {
+            Ok(None) => return Ok(LocalFileProgress::Pending(job, false)),
+            Ok(Some(Ok(None))) => return Ok(LocalFileProgress::Pending(job, true)),
+            Ok(Some(result)) => result.map(|program| program.expect("completed source")),
+            Err((code, reopen)) => {
+                let result = (|| {
+                    let name = job.name.try_to_vec()?;
+                    self.file_load_error(&name, if reopen { b"reopen" } else { b"read" }, code)
+                })();
+                self.finish_file_job(job);
+                return self
+                    .file_load_result(id, frame, Err(result?))
+                    .map(LocalFileProgress::Complete);
+            }
+        };
+        let result = (|| -> Result<Result<FunctionId, Value>, Error> {
+            Ok(match compiled {
+                Ok(program) => self.load_fresh(&program).map_err(|error| {
+                    error
+                        .value()
+                        .expect("binding failure has fixed Lua diagnostic")
+                }),
+                Err(error) if error.kind() == ErrorKind::Memory => {
+                    Err(Value::String(self.memory_error))
+                }
+                Err(error) => {
+                    let message = message(&job.name, &error, job.binary_mode)?;
+                    Err(self.try_intern(&message)?)
+                }
+            })
+        })();
+        self.finish_file_job(job);
+        self.file_load_result(id, frame, result?)
+            .map(LocalFileProgress::Complete)
+    }
+
     pub(super) fn file_load_step(
         &mut self,
         id: u64,
@@ -1312,11 +1409,23 @@ impl Vm {
                     return self.file_load_result(id, frame, Err(value));
                 }
             };
+            // The ordinary owned-file fast path performs no Lua or host
+            // callback before the source has been compiled. A first loader
+            // can therefore keep its continuation local and publish it
+            // only when the reader actually needs another VM step.
+            let local = cfg!(not(windows))
+                && file.owned
+                && self.budget.is_none()
+                && self.loads.capacity() == 0
+                && self.registers.memory().uses_global_allocator()
+                && !crate::memory::compilation::active();
             let before = self.loads.capacity();
             let prepared = workspace.run(|| -> Result<Loading, Error> {
-                self.loads
-                    .try_reserve(1)
-                    .map_err(|_| self.memory_failure())?;
+                if !local {
+                    self.loads
+                        .try_reserve(1)
+                        .map_err(|_| self.memory_failure())?;
+                }
                 let depth = self.native_depth(owner + 1);
                 let parser = if crate::memory::compilation::active() {
                     crate::parser::Parser::with_native_depth(depth)?
@@ -1343,13 +1452,38 @@ impl Vm {
                 })
             });
             self.gc_note_control((self.loads.capacity() - before) * std::mem::size_of::<Loading>());
-            match prepared {
-                Ok(job) => self.loads.push(job),
+            let job = match prepared {
+                Ok(job) => job,
                 Err(error) => {
                     self.close_file_reader(file);
                     return Err(error);
                 }
-            }
+            };
+            #[cfg(not(windows))]
+            let job = if local {
+                match self.try_local_scoped_file(id, frame, job)? {
+                    LocalFileProgress::Complete(result) => return Ok(result),
+                    LocalFileProgress::Pending(job, advanced) => {
+                        let before = self.loads.capacity();
+                        let reserved = self.loads.try_reserve(1);
+                        self.gc_note_control(
+                            (self.loads.capacity() - before) * size_of::<Loading>(),
+                        );
+                        if reserved.is_err() {
+                            self.finish_file_job(job);
+                            return Err(self.memory_failure());
+                        }
+                        if advanced {
+                            self.loads.push(job);
+                            return Ok(None);
+                        }
+                        job
+                    }
+                }
+            } else {
+                job
+            };
+            self.loads.push(job);
         }
         let index = self.loads.len() - 1;
         debug_assert_eq!(self.loads[index].owner, owner);
@@ -1992,4 +2126,38 @@ mod tests {
         assert_ne!(rebound, other);
         assert_eq!(vm.strings.bytes[slot_index(rebound.0)].as_ref(), text);
     }
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn first_closed_file_needs_no_persistent_loading_continuation() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    struct File(std::path::PathBuf);
+    impl Drop for File {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/lua-load-fixtures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = File(dir.join(format!(
+        "closed-loader-{}-{}.lua",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
+    std::fs::write(&file.0, b"return 42").unwrap();
+    let mut vm = Vm::new();
+    let path = file.0.to_str().unwrap().as_bytes();
+    let function = vm.load_file(Some(path)).unwrap();
+    assert_eq!(vm.loads.capacity(), 0);
+    assert_eq!(
+        vm.call(Value::Function(function), &[]).unwrap(),
+        [Value::Number(42.0)]
+    );
+    std::fs::write(&file.0, b"return )").unwrap();
+    let mut vm = Vm::new();
+    assert!(vm.load_file(Some(path)).is_err());
+    assert!(vm.loads.is_empty());
 }

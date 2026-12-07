@@ -198,7 +198,7 @@ fn compile_direct_mode<const EVALUATE: bool, const EFFECTS: bool>(
             parents: Vec::new(),
             spare: Vec::new(),
             names,
-            prototypes: Vec::new(),
+            prototypes: crate::memory::AstBuffer::default(),
             templates: templates::Templates::default(),
             numeric_templates: numeric_templates::NumericTemplates::default(),
             template_locale: None,
@@ -273,7 +273,12 @@ fn compile_direct_mode<const EVALUATE: bool, const EFFECTS: bool>(
     let Some((entry, name_storage)) = entry else {
         return Ok(None);
     };
-    let program = Program::try_new_reusing_name(compiler.prototypes, entry, name, name_storage)?;
+    let program = Program::try_new_reusing_name(
+        compiler.prototypes.try_into_owned()?,
+        entry,
+        name,
+        name_storage,
+    )?;
     match program.verify() {
         Ok(()) => Ok(Some(DirectOutput::Program(program))),
         Err(error) if error.kind() != ErrorKind::Memory => Ok(None),

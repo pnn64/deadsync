@@ -138,20 +138,43 @@ impl Parser {
         if !(32..=512).contains(&(source_len / 32 + 8))
             || source_len / 64 + 4 > 256
             || crate::memory::compilation::active()
-            || (self.ast.exprs.capacity() != 0
-                && self.ast.owned_expr_text.capacity() != 0
-                && self.ast.methods.capacity() != 0
-                && self.ast.folded_numbers.capacity() != 0
-                && self.ast.stmts.capacity() != 0
-                && self.ast.ids.capacity() != 0
-                && self.ast.names.capacity() != 0
-                && self.resources.value_capacity() != 0
-                && self.resources.pool_workspace_ready()
-                && self.bindings.workspace_ready())
+            || self.syntax_workspace_ready()
         {
             return work(self);
         }
         // SAFETY: the caller accepts the same scoped-workspace contract.
+        unsafe { self.with_stack_syntax(work) }
+    }
+
+    fn syntax_workspace_ready(&self) -> bool {
+        self.ast.exprs.capacity() != 0
+            && self.ast.owned_expr_text.capacity() != 0
+            && self.ast.methods.capacity() != 0
+            && self.ast.folded_numbers.capacity() != 0
+            && self.ast.stmts.capacity() != 0
+            && self.ast.ids.capacity() != 0
+            && self.ast.names.capacity() != 0
+            && self.resources.value_capacity() != 0
+            && self.resources.pool_workspace_ready()
+            && self.bindings.workspace_ready()
+    }
+
+    /// # Safety
+    /// The caller may move the completed AST into a synchronous compiler,
+    /// but must destroy its attached arenas or clear and detach all of them
+    /// before returning, including on unwinding. No borrowed syntax may be
+    /// returned, shared with another thread or retained in Spare.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn with_small_complete_scratch<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if crate::memory::compilation::active() || self.syntax_workspace_ready() {
+            return work(self);
+        }
+        // SAFETY: the caller accepts the temporary complete-AST contract.
+        // Any returned AST has either been consumed or detached by the
+        // synchronous compiler; the parser guard detaches its own arenas.
         unsafe { self.with_stack_syntax(work) }
     }
 
@@ -291,7 +314,11 @@ impl Parser {
         self.resources.reserve_values(expressions.min(256))?;
         self.resources.begin_statements();
         let mut stack = 2;
-        let batch_nodes = (input.len() / 64).max(128);
+        let batch_nodes = if input.len() < 4096 {
+            256
+        } else {
+            (input.len() / 64).max(128)
+        };
         self.visit_closed_block(input, batch_nodes, &mut stack, &mut visit)?;
         if self.kind() != Kind::Eof {
             return Err(abandon());
@@ -1485,4 +1512,46 @@ impl Parser {
         }
         Ok(id)
     }
+}
+
+#[cfg(test)]
+#[test]
+#[allow(unsafe_code)]
+fn complete_scoped_syntax_releases_every_borrow_before_spare_reuse() {
+    let mut spare = super::Spare::default();
+    let mut parser = Parser::try_new_in(&mut spare, 0).unwrap();
+    // SAFETY: keep_ast clears and detaches borrowed arenas before the
+    // callback returns; only independent empty storage is kept.
+    unsafe {
+        parser.with_small_complete_scratch(|parser| {
+            let ast = parser
+                .resume(b"local x=...; return x", true)
+                .unwrap()
+                .unwrap();
+            assert!(ast.exprs.capacity() > 0);
+            assert_eq!(ast.exprs.allocated_capacity(), 0);
+            spare.keep_ast(ast);
+            assert_eq!(
+                spare.ast.exprs.capacity(),
+                spare.ast.exprs.allocated_capacity()
+            );
+            assert_eq!(
+                spare.ast.stmts.capacity(),
+                spare.ast.stmts.allocated_capacity()
+            );
+            assert_eq!(spare.ast.ids.capacity(), spare.ast.ids.allocated_capacity());
+            assert_eq!(
+                spare.ast.names.capacity(),
+                spare.ast.names.allocated_capacity()
+            );
+        });
+    }
+    parser.recycle(&mut spare);
+    let mut again = Parser::try_new_in(&mut spare, 0).unwrap();
+    assert!(
+        again
+            .resume(b"local y=1; return y", true)
+            .unwrap()
+            .is_some()
+    );
 }
