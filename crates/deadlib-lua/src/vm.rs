@@ -2524,6 +2524,12 @@ impl Vm {
             }
             let data = held.as_ref().expect("executing program");
             let prototype = &data.prototypes[proto_index];
+            // Resolve shared/substituted prototype storage once per activation.
+            // The retained program owns these views across all inner dispatch.
+            let body = &**prototype;
+            let instructions = &body.instructions;
+            let code = instructions.code();
+            let line_bias = prototype.adjust_line(0);
             // The range is fixed for the activation. Borrow the buffer only
             // when reading a value so disjoint VM arenas can still grow.
             let constant_range = prototype.bound_constant_range();
@@ -2536,13 +2542,13 @@ impl Vm {
             #[cfg(debug_assertions)]
             let mut expected_frame = self.frames[frame_index];
             if pc == 0
-                && matches!(prototype.code().len(), 19 | 20)
-                && prototype.params == 1
-                && !prototype.vararg
+                && matches!(code.len(), 19 | 20)
+                && body.params == 1
+                && !body.vararg
                 && let Some((return_pc, value)) = self.try_table_search(function, prototype, base)
             {
                 self.frames[frame_index].pc = (return_pc + 1) as u32;
-                *error_line = prototype.instruction_line(return_pc);
+                *error_line = instructions.line_at(return_pc).wrapping_add(line_bias);
                 self.registers[base] = value;
                 let frame = Frame {
                     pc: entry_pc,
@@ -2581,7 +2587,7 @@ impl Vm {
                         upvalues: &self.upvalues,
                         threads: &mut self.threads,
                         thread: self.thread,
-                        code: prototype.code(),
+                        code: code,
                         stop_before_for_loop: reduction_retry
                             .as_ref()
                             .filter(|retry| retry.frame == frame_index)
@@ -2687,7 +2693,7 @@ impl Vm {
                         resume_hints.clear();
                     }
                 }
-                let i = prototype.code()[pc];
+                let i = code[pc];
                 let a = base + usize::from(i.a);
                 if self.hooks.mask & (hooks::LINE | hooks::COUNT) != 0
                     && self.hook_instruction(frame_index, pc, prototype.hook_line(pc))?
@@ -2696,7 +2702,7 @@ impl Vm {
                 }
                 self.charge()?;
                 let checkpoint_ready = std::mem::take(&mut numeric_checkpoint_ready);
-                *error_line = prototype.instruction_line(pc);
+                *error_line = instructions.line_at(pc).wrapping_add(line_bias);
                 pc += 1;
                 let b = base + usize::from(i.b);
                 let c = i.c as usize;
@@ -2904,7 +2910,7 @@ impl Vm {
                         if i.b == OPEN_ARGS {
                             // The constructor consumed the open result range.
                             // Retain the frame window for its next instruction.
-                            let frame_end = base + usize::from(prototype.registers);
+                            let frame_end = base + usize::from(body.registers);
                             if self.top > frame_end {
                                 self.truncate_registers(frame_end);
                                 self.top = frame_end;
@@ -3052,7 +3058,7 @@ impl Vm {
                         }
                         if self.frames.len() == frame_index + 1
                             && self.hooks.mask & (hooks::LINE | hooks::COUNT) == 0
-                            && let Some(next) = prototype.code().get(pc)
+                            && let Some(next) = code.get(pc)
                         {
                             match next.op {
                                 Op::Bool => {
@@ -3117,7 +3123,7 @@ impl Vm {
                         if i.b == crate::bytecode::NUMERIC_WHILE
                             && ignored_numeric_while != Some(pc - 1)
                             && !self.run_numeric_while(
-                                prototype.code(),
+                                code,
                                 c,
                                 pc - 1,
                                 base,
@@ -3244,7 +3250,7 @@ impl Vm {
                             && i.b == 2
                             && i.c == 1
                             && self.registers[a] == Value::Native(debug::GET_INFO)
-                            && let Some(get) = prototype.code().get(pc)
+                            && let Some(get) = code.get(pc)
                             && get.op == Op::GetTable
                             && get.a == i.a
                             && usize::from(get.b) == usize::from(i.a)
@@ -3256,7 +3262,7 @@ impl Vm {
                                     [(get.c - crate::bytecode::RK) as usize],
                             )
                         {
-                            *error_line = prototype.instruction_line(pc);
+                            *error_line = instructions.line_at(pc).wrapping_add(line_bias);
                             pc += 1;
                             self.frames[frame_index].pc = pc as u32;
                             continue;
@@ -3309,7 +3315,7 @@ impl Vm {
                                     &mut radix_cache,
                                     callee,
                                     radix_selector::Window {
-                                        code: prototype.code(),
+                                        code: code,
                                         hints: &mut field_hints,
                                         caller: function,
                                         env,
@@ -3376,8 +3382,7 @@ impl Vm {
                                 Value::Native(threads::CO_RESUME)
                                     if i.b == 2
                                         && i.c == 2
-                                        && prototype
-                                            .code()
+                                        && code
                                             .get(pc + 3)
                                             .is_some_and(|next| next.op == Op::GetTable) =>
                                 {
@@ -3441,11 +3446,11 @@ impl Vm {
                         if i.op == Op::TailCall
                             && i.b != OPEN_ARGS
                             && self.registers[a] == Value::Function(function)
-                            && count <= usize::from(prototype.params)
-                            && !prototype.vararg
-                            && !prototype.compat_arg
+                            && count <= usize::from(body.params)
+                            && !body.vararg
+                            && !body.compat_arg
                             // The regular entry path can specialize these functions.
-                            && (prototype.params != 1 || !matches!(prototype.code().len(), 19 | 20))
+                            && (body.params != 1 || !matches!(code.len(), 19 | 20))
                         {
                             let mut frame = Frame {
                                 pc: entry_pc,
@@ -3458,7 +3463,7 @@ impl Vm {
                                 &mut frame,
                                 a + 1,
                                 count,
-                                base + usize::from(prototype.registers),
+                                base + usize::from(body.registers),
                             ) {
                                 pc = self.run_simple_tail_chain(
                                     &mut frame,
@@ -3496,7 +3501,7 @@ impl Vm {
                             && matches!(self.registers[a], Value::Native(NEXT | PAIRS_NEXT))
                         {
                             if self.registers[a + 2] == Value::Nil {
-                                let _ = self.batch_checked_pairs(prototype.code(), pc - 1, base);
+                                let _ = self.batch_checked_pairs(code, pc - 1, base);
                             }
                             if self.try_inline_next_pair(a, checkpoint_ready) {
                                 numeric_checkpoint_ready = true;
