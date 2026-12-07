@@ -56,6 +56,10 @@ pub(crate) struct Captures {
     len: u16,
     // With a page, this is the slot number. Otherwise it is the allocated length.
     storage: u16,
+    // The capture list is owned by a single closure; retain a conservative
+    // call admission in its otherwise unused 64-bit trailing padding.
+    #[cfg(target_pointer_width = "64")]
+    pub(crate) ordinary_call: bool,
 }
 
 const _: () = assert!(size_of::<Captures>() <= size_of::<Buffer<u32>>());
@@ -73,6 +77,8 @@ impl Captures {
             memory: Memory::default(),
             len: 0,
             storage: 0,
+            #[cfg(target_pointer_width = "64")]
+            ordinary_call: false,
         }
     }
 
@@ -86,6 +92,8 @@ impl Captures {
             memory: Memory::default(),
             len: 0,
             storage: slot,
+            #[cfg(target_pointer_width = "64")]
+            ordinary_call: false,
         })
     }
 
@@ -101,6 +109,8 @@ impl Captures {
             memory: memory.clone(),
             len: 0,
             storage,
+            #[cfg(target_pointer_width = "64")]
+            ordinary_call: false,
         })
     }
 
