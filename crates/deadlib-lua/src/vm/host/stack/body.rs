@@ -179,7 +179,7 @@ impl NativeStack<'_, '_> {
         let result = match result {
             Ok(result) => context.abort.take().map_or(result, Err),
             Err(payload) => {
-                context.vm.gc.closing = true;
+                context.vm.gc.begin_close();
                 std::panic::resume_unwind(payload)
             }
         };

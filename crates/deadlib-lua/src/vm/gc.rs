@@ -292,7 +292,8 @@ pub(super) struct Collector {
     sweep_arena: u8,
     // Arena slot counts are bounded by u32::MAX.
     sweep_cursor: u32,
-    stopped: bool,
+    // One hot mask replaces the separate stop, finalizer and close tests.
+    poll_flags: u8,
     pause: i32,
     stepmul: i32,
     // One past the highest slot that can retain a metatable.
@@ -313,7 +314,6 @@ pub(super) struct Collector {
     pub(super) finalizers: finalizers::Finalizers,
     pub(super) candidates: Buffer<(u64, UserdataId)>,
     pub(super) running: usize,
-    pub(super) closing: bool,
 }
 impl Default for Collector {
     fn default() -> Self {
@@ -321,12 +321,51 @@ impl Default for Collector {
     }
 }
 impl Collector {
+    const STOPPED: u8 = 1;
+    const RUNNING: u8 = 2;
+    const CLOSING: u8 = 4;
+    #[inline]
+    fn stopped(&self) -> bool {
+        self.poll_flags & Self::STOPPED != 0
+    }
+    fn set_stopped(&mut self, stopped: bool) {
+        self.poll_flags = (self.poll_flags & !Self::STOPPED) | u8::from(stopped) * Self::STOPPED;
+    }
+    #[inline]
+    pub(super) fn closing(&self) -> bool {
+        self.poll_flags & Self::CLOSING != 0
+    }
+    pub(super) fn begin_close(&mut self) {
+        self.poll_flags |= Self::CLOSING;
+    }
+    pub(super) fn add_running(&mut self, count: usize) {
+        self.running += count;
+        if self.running != 0 {
+            self.poll_flags |= Self::RUNNING;
+        }
+    }
+    pub(super) fn remove_running(&mut self, count: usize) {
+        self.running -= count;
+        if self.running == 0 {
+            self.poll_flags &= !Self::RUNNING;
+        }
+    }
+    #[inline]
+    fn polls_enabled(&self) -> bool {
+        debug_assert_eq!(self.poll_flags & Self::RUNNING != 0, self.running != 0);
+        self.poll_flags == 0
+    }
+    #[inline]
+    fn no_active_finalizer(&self) -> bool {
+        debug_assert_eq!(self.poll_flags & Self::RUNNING != 0, self.running != 0);
+        self.poll_flags & (Self::RUNNING | Self::CLOSING) == 0
+    }
     pub(super) fn new_in(memory: Memory) -> Self {
         Self {
             phase: Phase::Pause,
             sweep_arena: 0,
             sweep_cursor: 0,
-            stopped: false,
+            poll_flags: 0,
             pause: 200,
             stepmul: 200,
             metatable_table_end: 0,
@@ -346,7 +385,6 @@ impl Collector {
             finalizers: finalizers::Finalizers::new_in(memory.clone()),
             candidates: Buffer::new_in(memory),
             running: 0,
-            closing: false,
         }
     }
 }
@@ -915,10 +953,21 @@ impl Vm {
         self.set_gc_threshold();
     }
     fn set_gc_threshold(&mut self) {
-        self.gc.threshold = pause_threshold(self.gc.last_live, self.gc.pause);
+        self.set_absolute_gc_threshold(pause_threshold(self.gc.last_live, self.gc.pause));
+    }
+    fn set_absolute_gc_threshold(&mut self, threshold: usize) {
+        self.gc.threshold = threshold;
+        self.allocation_debt
+            .set_limit(threshold.saturating_sub(self.gc.last_live));
+    }
+    #[inline]
+    fn gc_debt_limit(&self) -> usize {
+        let limit = self.allocation_debt.limit();
+        debug_assert_eq!(limit, self.gc.threshold.saturating_sub(self.gc.last_live));
+        limit
     }
     pub(super) fn finish_gc_cycle(&mut self) {
-        self.gc.stopped = false;
+        self.gc.set_stopped(false);
         self.set_gc_threshold();
         if self.gc.finalizers.is_empty() {
             self.gc.phase = Phase::Pause;
@@ -930,17 +979,18 @@ impl Vm {
         // threshold; pc records the callback phase and previous stop state.
         debug_assert_eq!(self.frames[owner].argc(), 0);
         self.frames[owner].vararg_start = self.gc.threshold;
-        self.frames[owner].pc = 1 | (u32::from(self.gc.stopped) << 1);
-        self.gc.threshold = self
-            .gc
-            .last_live
-            .saturating_add(self.gc_debt())
-            .saturating_mul(2);
-        self.gc.stopped = false;
+        self.frames[owner].pc = 1 | (u32::from(self.gc.stopped()) << 1);
+        self.set_absolute_gc_threshold(
+            self.gc
+                .last_live
+                .saturating_add(self.gc_debt())
+                .saturating_mul(2),
+        );
+        self.gc.set_stopped(false);
     }
     pub(super) fn leave_gc_finalizer(&mut self, owner: usize, frame: Frame) {
-        self.gc.threshold = frame.vararg_start;
-        self.gc.stopped = frame.pc & 2 != 0;
+        self.set_absolute_gc_threshold(frame.vararg_start);
+        self.gc.set_stopped(frame.pc & 2 != 0);
         self.frames[owner].pc = 0;
         self.frames[owner].vararg_start = 0;
     }
@@ -982,10 +1032,10 @@ impl Vm {
     /// Exclusive limit for string-store debt while other arenas are unchanged.
     /// Recompute after a collector step, which can change every arena's debt.
     pub(in crate::vm) fn string_store_limit(&self) -> usize {
-        if self.gc.running != 0 || self.gc.closing {
+        if !self.gc.no_active_finalizer() {
             return 0;
         }
-        if self.gc.stopped {
+        if self.gc.stopped() {
             return usize::MAX;
         }
         let total = self.gc.last_live.saturating_add(self.gc_debt());
@@ -1197,22 +1247,19 @@ impl Vm {
     // Mutations that add no collector edges can skip this checkpoint in any
     // phase when the next poll would have no work to perform.
     pub(super) fn gc_checkpoint_idle(&self) -> bool {
-        self.gc.running == 0
-            && !self.gc.closing
-            && (self.gc.stopped
-                || self.gc.last_live.saturating_add(self.gc_debt()) < self.gc.threshold)
+        self.gc.no_active_finalizer()
+            && (self.gc.stopped() || self.gc_debt() < self.gc_debt_limit())
     }
     // Leave the store at the next GC threshold to ordinary dispatch.
     pub(super) fn dense_array_gc_growth(&self) -> Option<usize> {
-        if self.gc.running != 0 || self.gc.closing {
+        if !self.gc.no_active_finalizer() {
             return None;
         }
-        if self.gc.stopped {
+        if self.gc.stopped() {
             return Some(usize::MAX);
         }
-        self.gc
-            .threshold
-            .checked_sub(self.gc.last_live.saturating_add(self.gc_debt()))?
+        self.gc_debt_limit()
+            .checked_sub(self.gc_debt())?
             .checked_sub(1)
     }
     // Scalar callbacks and batched continuations can skip only a checkpoint
@@ -1243,7 +1290,7 @@ impl Vm {
     /// During propagation, the first store may need one normal barrier for
     /// the old head; subsequent heads are already marked on insertion.
     pub(super) fn can_batch_strong_record_chain(&self, key: StringId, value: Value) -> bool {
-        if self.gc.running != 0 || self.gc.closing {
+        if !self.gc.no_active_finalizer() {
             return false;
         }
         match self.gc.phase {
@@ -1278,11 +1325,11 @@ impl Vm {
     }
 
     pub(super) fn can_reuse_loaded_program(&self) -> bool {
-        self.gc.phase == Phase::Pause && self.gc.running == 0 && !self.gc.closing
+        self.gc.phase == Phase::Pause && self.gc.no_active_finalizer()
     }
 
     pub(super) fn gc_stopped_at_pause(&self) -> bool {
-        self.gc.stopped && self.can_reuse_loaded_program()
+        self.gc.stopped() && self.can_reuse_loaded_program()
     }
 
     pub(super) fn can_skip_gc_checkpoint(&self) -> bool {
@@ -1293,15 +1340,9 @@ impl Vm {
     // In Propagate the ordinary constructor could still grow the work queue.
     pub(super) fn can_defer_inline_triplet(&self) -> bool {
         self.gc.phase != Phase::Propagate
-            && (self.gc.stopped
-                || self.gc.running != 0
-                || self.gc.closing
-                || self
-                    .gc
-                    .last_live
-                    .saturating_add(self.gc_debt())
-                    .saturating_add(size_of::<Table>())
-                    < self.gc.threshold)
+            && (self.gc.stopped()
+                || !self.gc.no_active_finalizer()
+                || self.gc_debt().saturating_add(size_of::<Table>()) < self.gc_debt_limit())
     }
 
     // Runs at every frame entry: the test stays inline and the work does not.
@@ -1315,10 +1356,7 @@ impl Vm {
     }
     #[inline]
     pub(super) fn frame_gc_due(&self) -> bool {
-        !self.gc.stopped
-            && self.gc.running == 0
-            && !self.gc.closing
-            && self.gc.last_live.saturating_add(self.gc_debt()) >= self.gc.threshold
+        self.gc.polls_enabled() && self.gc_debt() >= self.gc_debt_limit()
     }
     #[cold]
     #[inline(never)]
@@ -2517,11 +2555,12 @@ impl Vm {
         budget.clamp(1, usize::MAX as u128) as usize
     }
     pub(super) fn defer_gc_until_allocation(&mut self) {
-        self.gc.threshold = self
-            .gc
-            .last_live
-            .saturating_add(self.gc_debt())
-            .saturating_add(1);
+        self.set_absolute_gc_threshold(
+            self.gc
+                .last_live
+                .saturating_add(self.gc_debt())
+                .saturating_add(1),
+        );
     }
     pub(super) fn finish_pending_sweep(&mut self) {
         if self.gc.phase == Phase::Sweep {
@@ -2548,11 +2587,11 @@ impl Vm {
         let mut dispatch = false;
         let result = match operation {
             GcOperation::Stop => {
-                self.gc.stopped = true;
+                self.gc.set_stopped(true);
                 0
             }
             GcOperation::Restart => {
-                self.gc.stopped = false;
+                self.gc.set_stopped(false);
                 self.defer_gc_until_allocation();
                 0
             }
@@ -2567,7 +2606,7 @@ impl Vm {
             GcOperation::SetPause(value) => std::mem::replace(&mut self.gc.pause, value),
             GcOperation::SetStepMultiplier(value) => std::mem::replace(&mut self.gc.stepmul, value),
             GcOperation::Step(extra) => {
-                self.gc.stopped = false;
+                self.gc.set_stopped(false);
                 let complete = self.advance_gc_some(self.gc_step_budget(extra))?;
                 if complete {
                     self.finish_gc_cycle();
@@ -3831,7 +3870,7 @@ fn primitive_calls_leave_an_idle_partial_mark_in_its_current_phase() {
     let threshold = vm.gc.threshold;
     let phase = vm.gc.phase;
     let pending = vm.gc.pending;
-    vm.gc.threshold = usize::MAX;
+    vm.set_absolute_gc_threshold(usize::MAX);
     vm.gc.phase = Phase::Propagate;
     vm.gc.pending = true;
     vm.registers[0] = Value::Native(0);
@@ -3857,7 +3896,7 @@ fn primitive_calls_leave_an_idle_partial_mark_in_its_current_phase() {
     vm.gc.phase = Phase::Finalize;
     assert!(vm.scalar_call_checkpoint().is_none());
     vm.gc.phase = phase;
-    vm.gc.threshold = threshold;
+    vm.set_absolute_gc_threshold(threshold);
     vm.gc.pending = pending;
 }
 
@@ -3923,6 +3962,6 @@ fn record_chain_admission_marks_first_edges_and_checks_sweep_protection() {
     assert!(vm.can_batch_strong_record_chain(key, value));
     vm.gc.phase = Phase::Finalize;
     assert!(vm.can_batch_strong_record_chain(key, value));
-    vm.gc.running = 1;
+    vm.gc.add_running(1);
     assert!(!vm.can_batch_strong_record_chain(key, value));
 }
