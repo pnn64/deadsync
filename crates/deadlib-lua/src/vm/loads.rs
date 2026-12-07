@@ -478,6 +478,18 @@ fn compile_named(
     {
         return Ok(program);
     }
+    // A complete in-memory source, like an owned closed file, has no
+    // reader callback that can observe incremental parser state. Keep the
+    // short dynamic emitter and existing reusable source templates first.
+    if (512..=16 * 1024).contains(&source.len())
+        && depth <= 96
+        && preamble.is_none()
+        && let Some(program) =
+            crate::compiler::compile_direct_file(source, name, &mut spare.compiler)?
+        && parse_locale == crate::locale::revision()
+    {
+        return Ok(program);
+    }
     let mut parser = crate::parser::Parser::try_new_in(&mut spare.parser, depth)?;
     if source.len() <= 2048
         && spare.short_workspace_attempts < 4
@@ -649,11 +661,86 @@ enum LocalFileProgress {
     Complete(Option<usize>),
 }
 
+/// Owned scoped files may emit directly before creating any syntax arena.
+/// Native/reader jobs always have a ready parser; a deferred file has no
+/// published parser state or native roots and reports nesting zero.
+#[derive(Debug)]
+pub(super) enum ParserSlot {
+    Ready(crate::parser::Parser),
+    Deferred,
+}
+impl std::ops::Deref for ParserSlot {
+    type Target = crate::parser::Parser;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Ready(parser) => parser,
+            Self::Deferred => unreachable!("deferred file parser"),
+        }
+    }
+}
+impl std::ops::DerefMut for ParserSlot {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Ready(parser) => parser,
+            Self::Deferred => unreachable!("deferred file parser"),
+        }
+    }
+}
+impl ParserSlot {
+    #[inline]
+    fn ensure_ready(
+        &mut self,
+        spare: &mut crate::parser::Spare,
+        depth: usize,
+    ) -> Result<(), Error> {
+        if matches!(self, Self::Deferred) {
+            *self = Self::Ready(crate::parser::Parser::try_new_in(spare, depth)?);
+        }
+        Ok(())
+    }
+    fn recycle(self, spare: &mut crate::parser::Spare) {
+        if let Self::Ready(parser) = self {
+            parser.recycle(spare);
+        }
+    }
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Ready(p) => p.heap_bytes(),
+            Self::Deferred => 0,
+        }
+    }
+    fn arena_bytes(&self) -> usize {
+        match self {
+            Self::Ready(p) => p.arena_bytes(),
+            Self::Deferred => 0,
+        }
+    }
+    fn nesting(&self) -> usize {
+        match self {
+            Self::Ready(p) => p.nesting(),
+            Self::Deferred => 0,
+        }
+    }
+    fn shift_native_depth(&mut self, change: u16) {
+        if let Self::Ready(p) = self {
+            p.shift_native_depth(change);
+        }
+    }
+    fn can_visit_statements(&self) -> bool {
+        match self {
+            Self::Ready(p) => p.can_visit_statements(),
+            Self::Deferred => true,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Loading {
     pub owner: usize,
     workspace: Workspace,
-    pub(super) parser: crate::parser::Parser,
+    pub(super) parser: ParserSlot,
     pub(super) decoder: Option<Box<crate::chunk51::Decoder>>,
     native_depth: usize,
     parse_locale: u64,
@@ -838,6 +925,8 @@ impl Loading {
                 // Its existing scratch is returned by Parser::recycle.
                 return Ok(Some(program));
             }
+            self.parser
+                .ensure_ready(&mut spare.parser, self.native_depth)?;
             match crate::compiler::compile_closed_statements(
                 &mut self.parser,
                 &self.source,
@@ -853,6 +942,8 @@ impl Loading {
                 Err(_) => self.parser.discard_reader_input()?,
             }
         }
+        self.parser
+            .ensure_ready(&mut spare.parser, self.native_depth)?;
         let Some(mut ast) = self.parser.resume(&self.source, self.closed)? else {
             return Ok(None);
         };
@@ -1059,7 +1150,7 @@ impl Vm {
                 Ok(Loading {
                     owner,
                     workspace: workspace.clone(),
-                    parser,
+                    parser: ParserSlot::Ready(parser),
                     decoder: None,
                     native_depth: depth,
                     parse_locale: crate::locale::revision(),
@@ -1442,10 +1533,15 @@ impl Vm {
                         .map_err(|_| self.memory_failure())?;
                 }
                 let depth = self.native_depth(owner + 1);
-                let parser = if crate::memory::compilation::active() {
-                    crate::parser::Parser::with_native_depth(depth)?
+                let parser = if local {
+                    ParserSlot::Deferred
+                } else if crate::memory::compilation::active() {
+                    ParserSlot::Ready(crate::parser::Parser::with_native_depth(depth)?)
                 } else {
-                    crate::parser::Parser::try_new_in(&mut self.compile_spare.parser, depth)?
+                    ParserSlot::Ready(crate::parser::Parser::try_new_in(
+                        &mut self.compile_spare.parser,
+                        depth,
+                    )?)
                 };
                 Ok(Loading {
                     owner,

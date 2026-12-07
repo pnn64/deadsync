@@ -220,6 +220,7 @@ fn emit_admitted_file(
     let mut emission_workspace = [const { std::mem::MaybeUninit::<Emission>::uninit() }; 1536];
     let emission_slots = if source.len() <= 4096 { 768 } else { 1536 };
     let mut prototype_workspace = [const { std::mem::MaybeUninit::<Prototype>::uninit() }; 16];
+    let mut child_workspace = ChildWorkspace::default();
     let mut parser = Frontend {
         compiler: Compiler {
             ast: &ast,
@@ -247,7 +248,8 @@ fn emit_admitted_file(
         last_label: None,
         nil_run: None,
         has_table: false,
-        global_names: [ShortGlobal::default(); 8],
+        global_names: [ShortGlobal::default(); 16],
+        child_workspace: Some(&mut child_workspace),
     };
     // SAFETY: the synchronous function keeps these arrays alive even
     // if the parser falls back in a nested function. Only the root is
@@ -420,7 +422,78 @@ struct Frontend<'a> {
     last_label: Option<usize>,
     nil_run: Option<(usize, u8, u8)>,
     has_table: bool,
-    global_names: [ShortGlobal; 8],
+    global_names: [ShortGlobal; 16],
+    child_workspace: Option<&'a mut ChildWorkspace>,
+}
+
+// The complete-file caller lends this workspace to one active child, then
+// detaches it after publication. Nested functions use their ordinary owned
+// buffers. The caller's arrays outlive every parked compiler function.
+struct ChildWorkspace {
+    constants: constants::Workspace,
+    maps: [std::mem::MaybeUninit<[u64; 4]>; 32],
+    index: [std::mem::MaybeUninit<u32>; 64],
+    locals: [std::mem::MaybeUninit<Local>; 24],
+    loops: [std::mem::MaybeUninit<(u16, boolean::List)>; 8],
+    calls: [std::mem::MaybeUninit<DebugCall>; 48],
+    debug_locals: [std::mem::MaybeUninit<DebugLocal>; 32],
+    code: [std::mem::MaybeUninit<Emission>; 192],
+}
+impl Default for ChildWorkspace {
+    fn default() -> Self {
+        Self {
+            constants: constants::Workspace::default(),
+            maps: [const { std::mem::MaybeUninit::uninit() }; 32],
+            index: [const { std::mem::MaybeUninit::uninit() }; 64],
+            locals: [const { std::mem::MaybeUninit::uninit() }; 24],
+            loops: [const { std::mem::MaybeUninit::uninit() }; 8],
+            calls: [const { std::mem::MaybeUninit::uninit() }; 48],
+            debug_locals: [const { std::mem::MaybeUninit::uninit() }; 32],
+            code: [const { std::mem::MaybeUninit::uninit() }; 192],
+        }
+    }
+}
+impl ChildWorkspace {
+    /// The caller must keep this workspace live and unreleased until the
+    /// function is reset/detached or dropped, including fallback/unwinding.
+    #[allow(unsafe_code)]
+    unsafe fn attach(&mut self, f: &mut Function) {
+        unsafe fn attach<T>(
+            buffer: &mut crate::memory::AstBuffer<T>,
+            storage: &mut [std::mem::MaybeUninit<T>],
+        ) {
+            if buffer.capacity() == 0 {
+                // SAFETY: the synchronous caller owns the workspace.
+                unsafe {
+                    buffer.attach(
+                        std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                        storage.len(),
+                    );
+                }
+            }
+        }
+        // SAFETY: all buffers use disjoint arrays held by the caller.
+        unsafe {
+            f.constants.attach_workspace(&mut self.constants);
+            attach(&mut f.gc_maps, &mut self.maps);
+            f.gc_index.attach_empty(&mut self.index);
+            attach(&mut f.locals, &mut self.locals);
+            attach(&mut f.loops, &mut self.loops);
+            attach(&mut f.debug_calls, &mut self.calls);
+            attach(&mut f.debug_locals, &mut self.debug_locals);
+            attach(&mut f.code, &mut self.code);
+        }
+    }
+    fn detach(f: &mut Function) {
+        f.code.detach();
+        f.constants.detach_workspace();
+        f.locals.detach();
+        f.loops.detach();
+        f.gc_maps.detach();
+        f.gc_index.detach();
+        f.debug_calls.detach();
+        f.debug_locals.detach();
+    }
 }
 
 impl Frontend<'_> {
@@ -500,31 +573,36 @@ impl Frontend<'_> {
         {
             return Ok(Value::Local(local.reg));
         }
-        // The shared compiler resolves and propagates capture identities
-        // through every lexical parent, including inherited upvalues.
-        if !c.parents.is_empty()
-            && let Some(up) = c.upvalue(name)?
-        {
-            return Ok(Value::Upvalue(up));
-        }
-        if name.len() <= 8 {
-            let slot = (head.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize;
+        // Ancestor scopes are suspended for this function's whole body.
+        // A previous exact global resolution cannot become a capture,
+        // although newly declared locals can shadow it (checked above).
+        let cache_slot =
+            (name.len() <= 8).then(|| (head.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize);
+        if let Some(slot) = cache_slot {
             let cached = self.global_names[slot];
             if cached.one_based != 0 && cached.head == head && cached.length as usize == name.len()
             {
                 return Ok(Value::Global(cached.one_based - 1));
             }
-            let index = c.string_constant(spelling)?;
-            if let Some(one_based) = index.checked_add(1) {
-                self.global_names[slot] = ShortGlobal {
-                    head,
-                    length: name.len() as u32,
-                    one_based,
-                };
-            }
-            return Ok(Value::Global(index));
         }
-        Ok(Value::Global(c.string_constant(spelling)?))
+        // On a cache miss, the shared compiler resolves and propagates
+        // capture identities through every lexical parent.
+        if !c.parents.is_empty()
+            && let Some(up) = c.upvalue(name)?
+        {
+            return Ok(Value::Upvalue(up));
+        }
+        let index = c.string_constant(spelling)?;
+        if let Some(slot) = cache_slot
+            && let Some(one_based) = index.checked_add(1)
+        {
+            self.global_names[slot] = ShortGlobal {
+                head,
+                length: name.len() as u32,
+                one_based,
+            };
+        }
+        Ok(Value::Global(index))
     }
 
     fn write_value(&mut self, value: Value, dst: u8) -> ParseResult<()> {
@@ -1711,6 +1789,7 @@ impl Frontend<'_> {
         Ok(())
     }
 
+    #[allow(unsafe_code)]
     fn function_body(
         &mut self,
         dst: u8,
@@ -1722,7 +1801,13 @@ impl Frontend<'_> {
             return Err(DirectError::Fallback);
         }
         self.expect(Kind::LParen)?;
-        let child = self.compiler.fresh_function()?;
+        let mut child = self.compiler.fresh_function()?;
+        let mut workspace = self.child_workspace.take();
+        if let Some(scratch) = workspace.as_deref_mut() {
+            // SAFETY: the caller-owned arrays are live until all compiler
+            // functions drop. Taking the reference prevents nested reuse.
+            unsafe { scratch.attach(&mut child) };
+        }
         let parent = std::mem::replace(&mut self.compiler.function, child);
         self.compiler.parents.try_push(parent)?;
         let stack = std::mem::take(&mut self.debug_stack);
@@ -1771,6 +1856,10 @@ impl Frontend<'_> {
         self.compiler.line = end;
         self.compiler.emit_direct(Op::Return, 0, 0, 0)?;
         let child = self.compiler.finish()?;
+        if workspace.is_some() {
+            ChildWorkspace::detach(&mut self.compiler.function);
+            self.child_workspace = workspace;
+        }
         let parent = self.compiler.parents.pop().expect("direct function parent");
         self.compiler
             .spare
@@ -2439,6 +2528,8 @@ fn direct_file_frontend_probe() {
         b"function f(t,k) g(t)[k]=1 end",
         b"local a={}; a=a.x; return a",
         b"function f(a,b) a=b.x; b=b[1]; return a,b end",
+        b"local x=1; function f() assert(g); do local g=2; assert(g) end; return g,x end",
+        b"function f() assert(g); local function h() return g end; local g=1; return g,h() end",
         b"local f; f=function() return 1 end; return f()",
         b"local s='x'; s=s..'y'; return s",
         b"local s='x'; for j=1,10 do s=s..'a'..j..', ' end; return s",
@@ -2815,6 +2906,22 @@ fn direct_file_frontend_probe_recycles_function_pool() {
         assert_eq!(dump(&actual), expected);
         assert_eq!(spare.functions.len(), 3);
         assert!(spare.parents.is_empty());
+        for function in &spare.functions {
+            assert!(function.constants.workspace_owned());
+            assert_eq!(function.code.capacity(), function.code.allocated_capacity());
+            assert_eq!(
+                function.gc_maps.capacity(),
+                function.gc_maps.allocated_capacity()
+            );
+            assert_eq!(
+                function.locals.capacity(),
+                function.locals.allocated_capacity()
+            );
+            assert_eq!(
+                function.debug_calls.capacity(),
+                function.debug_calls.allocated_capacity()
+            );
+        }
         assert!(
             compile_direct_file(
                 b"local function f() local function g() for i=f(1),10 do end end end",
@@ -2882,4 +2989,39 @@ fn direct_file_frontend_probe_constant_loop_admission() {
     ] {
         assert!(!unsupported_constant_while(source));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn direct_file_frontend_probe_closed_text() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/lua5.1-tests/literals.lua");
+    let bytes = std::fs::read(fixtures).unwrap();
+    let opening = b"prog = [=[";
+    let start = bytes
+        .windows(opening.len())
+        .position(|s| s == opening)
+        .unwrap()
+        + opening.len();
+    let tail = &bytes[start..];
+    let end = tail.windows(3).position(|s| s == b"]=]").unwrap();
+    let source = tail[..end].strip_prefix(b"\n").unwrap_or(&tail[..end]);
+    assert!(source.len() >= 512);
+    let name = source;
+    let expected = crate::compile_named(source, name).unwrap();
+    let direct =
+        compile_direct_file(source, ChunkName::Bytes(name), &mut Spare::default()).unwrap();
+    eprintln!(
+        "nested complete text len={} direct={}",
+        source.len(),
+        direct.is_some()
+    );
+    let direct = direct.expect("complete medium source");
+    let dump = |p: &Program| crate::chunk51::dump(&p.data, p.data.entry as usize).unwrap();
+    assert_eq!(dump(&direct), dump(&expected));
+    // Reuse the production VM's bounded complete-source path, not only the
+    // internal emitter, and ensure it publishes the same native program.
+    let mut vm = crate::Vm::new();
+    let actual = vm.compile_source(source, name).unwrap();
+    assert_eq!(dump(&actual), dump(&expected));
 }
