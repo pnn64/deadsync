@@ -94,7 +94,7 @@ fn spawn_reveal(target: &Path, _original: &Path) -> std::io::Result<()> {
     target_os = "freebsd"
 )))]
 fn spawn_reveal(_target: &Path, _original: &Path) -> std::io::Result<()> {
-    log::warn!("open_path::reveal is not implemented for this platform");
+    deadlib_log::warn!("open_path::reveal is not implemented for this platform");
     Ok(())
 }
 
@@ -116,7 +116,7 @@ fn spawn_cmd(mut cmd: std::process::Command) -> std::io::Result<()> {
     match cmd.spawn() {
         Ok(_child) => Ok(()),
         Err(e) => {
-            log::warn!("failed to spawn file-explorer command: {e}");
+            deadlib_log::warn!("failed to spawn file-explorer command: {e}");
             Err(e)
         }
     }

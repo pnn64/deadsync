@@ -686,7 +686,7 @@ impl GifRegistry {
             .reserve_index(reg.backgrounds.len().saturating_mul(2));
         reg.judgements
             .reserve_index(reg.judgements.len().saturating_mul(2));
-        log::info!(
+        deadlib_log::info!(
             "SMX gifs: loaded {} backgrounds, {} judgements from {}",
             reg.backgrounds.len(),
             reg.judgements.len(),
@@ -864,7 +864,7 @@ impl GifRegistry {
             return;
         };
         if beats.is_some() {
-            log::warn!(
+            deadlib_log::warn!(
                 "SMX gifs: {}: beat suffix is only used on backgrounds; ignored",
                 path.display()
             );
@@ -874,11 +874,11 @@ impl GifRegistry {
                 self.judgements
                     .insert(key(pack, &name, size), Arc::new(anim));
             }
-            Ok(_) => log::warn!(
+            Ok(_) => deadlib_log::warn!(
                 "SMX gifs: {} dimensions don't match its _16/_25 suffix; skipped",
                 path.display()
             ),
-            Err(e) => log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
+            Err(e) => deadlib_log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
         }
     }
 }
@@ -916,11 +916,11 @@ fn load_background_into(
                     ref_bpm: beats.and_then(|b| b.ref_bpm),
                 });
         }
-        Ok(_) => log::warn!(
+        Ok(_) => deadlib_log::warn!(
             "SMX gifs: {} dimensions don't match its _16/_25 suffix; skipped",
             path.display()
         ),
-        Err(e) => log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
+        Err(e) => deadlib_log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
     }
 }
 
@@ -1060,11 +1060,11 @@ pub fn load_scoped_background(dir: &Path, role: &str, size: PadSize) -> Vec<Back
                     ref_bpm: beats.and_then(|b| b.ref_bpm),
                 });
             }
-            Ok(_) => log::warn!(
+            Ok(_) => deadlib_log::warn!(
                 "SMX gifs: {} dimensions don't match its _16/_25 suffix; skipped",
                 path.display()
             ),
-            Err(e) => log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
+            Err(e) => deadlib_log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
         }
     }
     variants
@@ -1075,7 +1075,7 @@ pub fn load_scoped_background(dir: &Path, role: &str, size: PadSize) -> Vec<Back
 fn read_named_gif(path: &Path) -> Option<(Vec<u8>, String, PadSize, Option<BeatSpec>)> {
     let stem = path.file_stem()?.to_str()?;
     let Some((name, size, beats)) = parse_stem(stem) else {
-        log::warn!(
+        deadlib_log::warn!(
             "SMX gifs: {} doesn't match <name>_<16|25>[@<beats>b<bpm>].gif; skipped",
             path.display()
         );
@@ -1084,7 +1084,7 @@ fn read_named_gif(path: &Path) -> Option<(Vec<u8>, String, PadSize, Option<BeatS
     match fs::read(path) {
         Ok(bytes) => Some((bytes, name, size, beats)),
         Err(e) => {
-            log::warn!("SMX gifs: failed to read {}: {e}; skipped", path.display());
+            deadlib_log::warn!("SMX gifs: failed to read {}: {e}; skipped", path.display());
             None
         }
     }

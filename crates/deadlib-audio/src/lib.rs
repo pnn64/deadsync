@@ -24,19 +24,19 @@ pub fn install_log_sink() {
     });
 }
 
-const fn log_level(level: deadlib_audio_core::diag::Level) -> log::Level {
+const fn log_level(level: deadlib_audio_core::diag::Level) -> deadlib_log::Level {
     use deadlib_audio_core::diag::Level;
     match level {
-        Level::Error => log::Level::Error,
-        Level::Warn => log::Level::Warn,
-        Level::Info => log::Level::Info,
-        Level::Debug => log::Level::Debug,
-        Level::Trace => log::Level::Trace,
+        Level::Error => deadlib_log::Level::Error,
+        Level::Warn => deadlib_log::Level::Warn,
+        Level::Info => deadlib_log::Level::Info,
+        Level::Debug => deadlib_log::Level::Debug,
+        Level::Trace => deadlib_log::Level::Trace,
     }
 }
 
 fn log_sink_enabled(level: deadlib_audio_core::diag::Level, target: &str) -> bool {
-    log::log_enabled!(target: target, log_level(level))
+    deadlib_log::log_enabled!(target: target, log_level(level))
 }
 
 fn log_sink_write(
@@ -44,5 +44,5 @@ fn log_sink_write(
     target: &str,
     message: std::fmt::Arguments<'_>,
 ) {
-    log::log!(target: target, log_level(level), "{message}");
+    deadlib_log::log!(target: target, log_level(level), "{message}");
 }

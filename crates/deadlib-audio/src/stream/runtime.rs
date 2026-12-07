@@ -3,7 +3,7 @@ use super::{MusicDecodeContext, MusicStream, OutputFormat};
 use crate::OutputPlan;
 use deadlib_audio_core::{MusicBlockWriter, activate_music_track, stop_music_track};
 use deadlib_audio_core::{OutputBackendReady, PlayedMapReader, SfxSender};
-use log::{error, info};
+use deadlib_log::{error, info};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};

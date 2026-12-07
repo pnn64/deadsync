@@ -416,7 +416,7 @@ pub fn discover(roots: &[PathBuf]) -> Vec<InstalledPack> {
             }
             match InstalledPack::load(&dir) {
                 Ok(pack) if seen.len() + pack.manifest.skins.len() > MAX_SKINS => {
-                    log::warn!(
+                    deadlib_log::warn!(
                         "Skipping noteskin pack beyond the preview budget: {}",
                         dir.display()
                     );
@@ -431,11 +431,11 @@ pub fn discover(roots: &[PathBuf]) -> Vec<InstalledPack> {
                     seen.extend(pack.manifest.skins.iter().map(|skin| skin.id.clone()));
                     found.push(pack);
                 }
-                Ok(_) => log::warn!(
+                Ok(_) => deadlib_log::warn!(
                     "Skipping noteskin pack with duplicate skin IDs: {}",
                     dir.display()
                 ),
-                Err(error) => log::warn!("Cannot load noteskin pack {}: {error}", dir.display()),
+                Err(error) => deadlib_log::warn!("Cannot load noteskin pack {}: {error}", dir.display()),
             }
         }
     }

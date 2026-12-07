@@ -587,7 +587,7 @@ fn fetch_catalog() -> Result<Vec<PackInfo>, StepManiaOnlineError> {
 fn finish_catalog_request(generation: u64, result: Result<Vec<PackInfo>, StepManiaOnlineError>) {
     let mut runtime = lock_runtime();
     if runtime.generation != generation {
-        log::debug!("Discarding stale StepManiaOnline catalog generation {generation}.");
+        deadlib_log::debug!("Discarding stale StepManiaOnline catalog generation {generation}.");
         return;
     }
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -599,10 +599,10 @@ fn finish_catalog_request(generation: u64, result: Result<Vec<PackInfo>, StepMan
             snapshot.catalog = Arc::from(packs);
             snapshot.revision = snapshot.revision.wrapping_add(1);
             snapshot.message = None;
-            log::info!("Loaded {count} StepManiaOnline packs.");
+            deadlib_log::info!("Loaded {count} StepManiaOnline packs.");
         }
         Err(error) => {
-            log::warn!("StepManiaOnline catalog request failed: {error}");
+            deadlib_log::warn!("StepManiaOnline catalog request failed: {error}");
             snapshot.phase = CatalogPhase::Error;
             snapshot.message = Some(error.to_string());
         }
@@ -661,7 +661,7 @@ fn queue_install_snapshot(runtime: &mut RuntimeState, pack: &PackInfo) -> Result
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     if let Some(index) = evict {
         let evicted = snapshot.installs.remove(index);
-        log::debug!(
+        deadlib_log::debug!(
             "Evicted terminal StepManiaOnline install history for pack {}.",
             evicted.pack_id
         );
@@ -709,10 +709,10 @@ fn run_download_job(job: DownloadJob) {
                 install.downloaded_bytes = install.total_bytes.max(install.downloaded_bytes);
                 install.message = Some("Installed. Song indexing is ready.".to_string());
             });
-            log::info!("Installed StepManiaOnline pack '{}'.", job.pack.name);
+            deadlib_log::info!("Installed StepManiaOnline pack '{}'.", job.pack.name);
         }
         Err(error) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "Failed to install StepManiaOnline pack '{}': {error}",
                 job.pack.name
             );
@@ -843,12 +843,12 @@ fn install_pack(job: &DownloadJob) -> Result<PathBuf, StepManiaOnlineError> {
     })();
 
     if let Err(error) = remove_temp_path(&archive_path) {
-        log::warn!("Could not remove StepManiaOnline temporary archive: {error}");
+        deadlib_log::warn!("Could not remove StepManiaOnline temporary archive: {error}");
     }
     if result.is_err()
         && let Err(error) = remove_temp_path(&staging)
     {
-        log::warn!("Could not remove StepManiaOnline staging directory: {error}");
+        deadlib_log::warn!("Could not remove StepManiaOnline staging directory: {error}");
     }
     result
 }
@@ -962,7 +962,7 @@ impl<'a> ResumableBody<'a> {
                 ));
             };
             self.misses += 1;
-            log::warn!(
+            deadlib_log::warn!(
                 "Download from {} stopped after {} bytes ({error}); asking for the rest in {delay:?}.",
                 self.url,
                 self.read
@@ -1024,7 +1024,7 @@ impl<'a> ResumableBody<'a> {
             )));
         }
         self.length = Some(total);
-        log::info!(
+        deadlib_log::info!(
             "Download from {} picked up again at byte {}.",
             self.url,
             self.read
@@ -1140,7 +1140,7 @@ fn write_archive_download(
         },
     )?;
     if downloaded != pack.size_bytes {
-        log::warn!(
+        deadlib_log::warn!(
             "StepManiaOnline pack '{}' downloaded {downloaded} bytes, catalog listed {}; continuing with archive validation.",
             pack.name,
             pack.size_bytes

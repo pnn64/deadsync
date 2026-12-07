@@ -24,7 +24,7 @@ deadsync-rules = { path = "../deadsync-rules" }
 deadsync-song-lua = { path = "../deadsync-song-lua" }
 chrono = "0.4.45"
 deadlib-image = { path = "../deadlib-image" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png"] }

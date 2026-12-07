@@ -17,7 +17,7 @@ use deadlib_render_core::{
 use foreign_types::ForeignType;
 use deadlib_math::Mat4 as Matrix4;
 use deadlib_image::RgbaImage;
-use log::{debug, info, warn};
+use deadlib_log::{debug, info, warn};
 use metal::*;
 use objc::{
     msg_send,

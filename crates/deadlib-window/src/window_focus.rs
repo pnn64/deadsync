@@ -23,7 +23,7 @@ pub fn focus_unmanaged_startup_window(window: &Window) -> bool {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn focus_unmanaged_x11(window: &Window) -> bool {
-    use log::{debug, warn};
+    use deadlib_log::{debug, warn};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use xcb::{XidNew, x};
 

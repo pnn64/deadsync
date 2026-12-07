@@ -44,7 +44,7 @@ use cache::{
 };
 use deadlib_audio_analysis::{ReplayGainInfo, UNITY_GAIN, compute_loudness, gain_linear_from_info};
 use deadlib_audio_decode::DecodeOptions;
-use log::{debug, info, warn};
+use deadlib_log::{debug, info, warn};
 use deadlib_hash::FxHashMap;
 use std::collections::{VecDeque, hash_map::Entry};
 use std::fs;

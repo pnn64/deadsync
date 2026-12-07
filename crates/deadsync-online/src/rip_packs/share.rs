@@ -307,7 +307,7 @@ impl<W: Wire> Sharer<W> {
             Ok(body) => self.post(RIPS_URL, JSON, body, move |sharer, answer| {
                 sharer.answered(set, &answer);
             }),
-            Err(error) => log::debug!("Rip Packs: rip {set} was not reported: {error}"),
+            Err(error) => deadlib_log::debug!("Rip Packs: rip {set} was not reported: {error}"),
         }
     }
 
@@ -318,7 +318,7 @@ impl<W: Wire> Sharer<W> {
             return;
         }
         let Some(id) = rip_id(&answer.body) else {
-            log::debug!(
+            deadlib_log::debug!(
                 "Rip Packs: itgcontent.net answered rip {set}'s report without an id (status {})",
                 answer.status
             );
@@ -373,10 +373,10 @@ impl<W: Wire> Sharer<W> {
     ) {
         let job = Box::new(move || match self.wire.post(url, content_type, body) {
             Ok(answer) => then(self, answer),
-            Err(error) => log::debug!("Rip Packs: {url} failed: {error}"),
+            Err(error) => deadlib_log::debug!("Rip Packs: {url} failed: {error}"),
         });
         if let Err(error) = self.wire.spawn(job) {
-            log::debug!("Rip Packs: could not start a request to {url}: {error}");
+            deadlib_log::debug!("Rip Packs: could not start a request to {url}: {error}");
         }
     }
 }

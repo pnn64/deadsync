@@ -119,7 +119,7 @@ impl Service {
                         && let Err(error) = assets
                             .update_texture_for_key_with_sampler(backend, &key, &image, sampler)
                     {
-                        log::warn!("Chart preview: texture '{key}' did not upload: {error}");
+                        deadlib_log::warn!("Chart preview: texture '{key}' did not upload: {error}");
                     }
                     self.keys.push(key);
                 }
@@ -128,7 +128,7 @@ impl Service {
                     self.loading = None;
                 }
                 Ok(Loaded::Failed(error)) => {
-                    log::warn!(
+                    deadlib_log::warn!(
                         "Chart preview: noteskin '{}' did not load: {error}",
                         self.name.as_deref().unwrap_or_default()
                     );
@@ -187,7 +187,7 @@ fn load(name: &str, tx: &mpsc::SyncSender<Loaded>) {
                 }
             }
             Ok(None) => {}
-            Err(error) => log::warn!("Chart preview: texture '{key}' did not decode: {error}"),
+            Err(error) => deadlib_log::warn!("Chart preview: texture '{key}' did not decode: {error}"),
         }
     }
     let _ = tx.send(Loaded::Done);

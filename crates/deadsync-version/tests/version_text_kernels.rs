@@ -5,13 +5,13 @@ use std::sync::Mutex;
 
 struct Capture(Mutex<Vec<String>>);
 static CAPTURE: Capture = Capture(Mutex::new(Vec::new()));
-impl log::Log for Capture {
-    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
-        meta.level() <= log::Level::Warn
+impl deadlib_log::Log for Capture {
+    fn enabled(&self, level: deadlib_log::Level, _: &str) -> bool {
+        level <= deadlib_log::Level::Warn
     }
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            self.0.lock().unwrap().push(record.args().to_string());
+    fn log(&self, record: deadlib_log::Record<'_>) {
+        if self.enabled(record.level, record.target) {
+            self.0.lock().unwrap().push(record.args.to_string());
         }
     }
     fn flush(&self) {}
@@ -21,8 +21,8 @@ impl log::Log for Capture {
 #[test]
 #[ignore = "subprocess probe; invoked by override_cases_use_isolated_environments"]
 fn probe_version_override() {
-    log::set_logger(&CAPTURE).unwrap();
-    log::set_max_level(log::LevelFilter::Warn);
+    deadlib_log::set_logger(&CAPTURE).unwrap();
+    deadlib_log::set_max_level(deadlib_log::LevelFilter::Warn);
     let actual = (current(), user_agent(), current_tag());
     let version = std::env::var("DEADSYNC_TEST_EXPECTED_VERSION").unwrap();
     assert_eq!(actual.0.to_string(), version);

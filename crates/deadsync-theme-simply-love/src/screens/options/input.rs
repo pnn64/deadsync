@@ -2181,7 +2181,7 @@ pub(super) fn activate_current_selection(
                                     begin_score_import(state, selection);
                                 }
                             } else {
-                                log::warn!(
+                                deadlib_log::warn!(
                                     "Score import start requested, but no eligible profile is selected."
                                 );
                             }

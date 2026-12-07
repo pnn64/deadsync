@@ -208,7 +208,7 @@ fn search(job: &SearchJob) -> Result<Vec<(RipSong, HeldSong)>, String> {
                     found.extend(packs);
                 }
                 Err(error) => {
-                    log::warn!("Rip Packs: the credit search for {author:?} failed: {error}")
+                    deadlib_log::warn!("Rip Packs: the credit search for {author:?} failed: {error}")
                 }
             }
         }
@@ -481,7 +481,7 @@ fn free_ini_year(index: &PackIndex) -> Option<u32> {
     match pack_archive::read_entry(index, &[], at, MAX_INI_BYTES) {
         Ok(bytes) => dates::ini_year(&bytes),
         Err(error) => {
-            log::debug!(
+            deadlib_log::debug!(
                 "Rip Packs: pack {}'s Pack.ini did not read: {error}",
                 index.pack_id
             );
@@ -993,10 +993,10 @@ impl Shelf {
                 .open(&path)
                 .and_then(|file| file.set_modified(SystemTime::now()));
             if let Err(error) = touched {
-                log::debug!("Rip Packs: could not touch {}: {error}", path.display());
+                deadlib_log::debug!("Rip Packs: could not touch {}: {error}", path.display());
             }
         } else {
-            log::debug!("Rip Packs: the kept index of pack {pack_id} did not read back");
+            deadlib_log::debug!("Rip Packs: the kept index of pack {pack_id} did not read back");
             let _writing = lock(&self.writing);
             let _ = fs::remove_file(&path);
             lock(&self.kept).remove(&(pack_id, size));
@@ -1021,7 +1021,7 @@ impl Shelf {
             .and_then(|()| fs::write(&temp, &bytes))
             .and_then(|()| fs::rename(&temp, &path));
         if let Err(error) = written {
-            log::warn!("Rip Packs: could not keep the index of pack {pack_id}: {error}");
+            deadlib_log::warn!("Rip Packs: could not keep the index of pack {pack_id}: {error}");
             let _ = fs::remove_file(&temp);
             return;
         }
@@ -1077,7 +1077,7 @@ impl Shelf {
 
     fn remove(&self, file: &IndexFile) {
         if let Err(error) = fs::remove_file(&file.path) {
-            log::debug!(
+            deadlib_log::debug!(
                 "Rip Packs: could not remove {}: {error}",
                 file.path.display()
             );
@@ -1278,7 +1278,7 @@ impl Search<'_> {
                     .spawn_scoped(scope, work);
                 match spawned {
                     Ok(_) => started += 1,
-                    Err(error) => log::warn!("Rip Packs: could not start a search worker: {error}"),
+                    Err(error) => deadlib_log::warn!("Rip Packs: could not start a search worker: {error}"),
                 }
             }
             if started == 0 && jobs > 0 {
@@ -1354,7 +1354,7 @@ impl Search<'_> {
 
     fn finish(self, started: Instant) -> Result<Vec<(RipSong, HeldSong)>, String> {
         let found = std::mem::take(&mut lock(&self.table).found);
-        log::info!(
+        deadlib_log::info!(
             "Rip Packs: {} of {BOOSTER_SONGS} songs from {} packs in {:.1}s, {} of {} counted requests",
             found.len(),
             self.opened.load(Ordering::Relaxed).min(MAX_PACKS),
@@ -1387,7 +1387,7 @@ impl Search<'_> {
             }
             Err(error) => {
                 self.pages_failed.fetch_add(1, Ordering::Relaxed);
-                log::debug!("Rip Packs: pack {pack_id}'s page did not arrive: {error}");
+                deadlib_log::debug!("Rip Packs: pack {pack_id}'s page did not arrive: {error}");
                 PageRead::Missing
             }
         }
@@ -1475,7 +1475,7 @@ impl Search<'_> {
             let charts = match pages::fetch_song_charts(&self.agent, song_id) {
                 Ok(charts) => charts,
                 Err(error) => {
-                    log::debug!("Rip Packs: song {song_id}'s page did not arrive: {error}");
+                    deadlib_log::debug!("Rip Packs: song {song_id}'s page did not arrive: {error}");
                     continue;
                 }
             };
@@ -1503,13 +1503,13 @@ impl Search<'_> {
             let chart = match pages::fetch_chart(&self.agent, chart_id) {
                 Ok(chart) => chart,
                 Err(error) => {
-                    log::debug!("Rip Packs: chart {chart_id} did not arrive: {error}");
+                    deadlib_log::debug!("Rip Packs: chart {chart_id} did not arrive: {error}");
                     continue;
                 }
             };
             // A keyboard chart: a keyboard pack, whatever the catalogue says.
             if chart.keyboard {
-                log::debug!(
+                deadlib_log::debug!(
                     "Rip Packs: pack {} passed over: its Expert chart is a keyboard chart",
                     candidate.id
                 );
@@ -1626,7 +1626,7 @@ impl Search<'_> {
             }
             Err(Failure::Reader(why)) => {
                 lock(&held.tagged).extend(needed);
-                log::debug!("Rip Packs: pack {}: {why}", candidate.id);
+                deadlib_log::debug!("Rip Packs: pack {}: {why}", candidate.id);
                 return Paid::Reject;
             }
             Err(Failure::Archive(ArchiveError::Changed)) => {
@@ -1636,7 +1636,7 @@ impl Search<'_> {
                 return Paid::PassPack;
             }
             Err(Failure::Archive(error)) => {
-                log::debug!(
+                deadlib_log::debug!(
                     "Rip Packs: pack {}'s titles did not arrive: {error}",
                     candidate.id
                 );
@@ -1686,7 +1686,7 @@ impl Search<'_> {
         ) {
             Ok(bytes) => bytes,
             Err(error) => {
-                log::debug!("Rip Packs: pack {} song {song_id}: {error}", candidate.id);
+                deadlib_log::debug!("Rip Packs: pack {} song {song_id}: {error}", candidate.id);
                 return Paid::Reject;
             }
         };
@@ -1743,7 +1743,7 @@ impl Search<'_> {
                 Err(Paid::Stop)
             }
             Err(failure) => {
-                log::debug!(
+                deadlib_log::debug!(
                     "Rip Packs: pack {}'s index did not arrive: {}",
                     candidate.id,
                     failure.into_message()

@@ -927,7 +927,7 @@ pub fn music_time_ns_from_song_clock(
 ) -> SongTimeNs {
     if snapshot.timing_diag_enabled {
         let dt_nanos = i128::from(captured_host_nanos) - i128::from(snapshot.valid_at_host_nanos);
-        log::debug!(
+        deadlib_log::debug!(
             "AUDIO_DIAG snap_age_ms={:.3} callback_gap_ms={:.3} snapshot_song_time={:.6} slope={:.6} snapshot_host_nanos={} captured_host_nanos={}",
             dt_nanos as f64 * 1e-6,
             snapshot.timing_diag_callback_gap_ns as f64 * 1e-6,

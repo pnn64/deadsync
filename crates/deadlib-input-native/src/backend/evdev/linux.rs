@@ -5,7 +5,7 @@ use super::{
 use crate::backend::axis_fix::{AxisRange, DirectionState};
 use crate::backend::poll_registration;
 use deadlib_platform::input::{KeyCode, RawKeyboardEvent};
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::fs;
@@ -1040,7 +1040,7 @@ fn add_dev_if_new(
         return;
     }
     if host.device_claimed(spec.vendor_id, spec.product_id) {
-        log::debug!(
+        deadlib_log::debug!(
             "linux evdev: ignoring pad (vid={:04x?} pid={:04x?}); claimed by another input provider",
             spec.vendor_id,
             spec.product_id

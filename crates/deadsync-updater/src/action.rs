@@ -449,13 +449,13 @@ fn run_check_now(generation: u64) {
             if worker_should_stop(generation) {
                 return;
             }
-            log::warn!("Manual update check failed: {err}");
+            deadlib_log::warn!("Manual update check failed: {err}");
             set_phase_if_current(generation, classify_error(&err));
             return;
         }
     };
     if worker_should_stop(generation) {
-        log::info!("Manual update check cancelled by user; discarding result");
+        deadlib_log::info!("Manual update check cancelled by user; discarding result");
         return;
     }
     let info = match outcome {
@@ -559,13 +559,13 @@ fn run_rollback_check(generation: u64) {
             if worker_should_stop(generation) {
                 return;
             }
-            log::warn!("Rollback release-list fetch failed: {err}");
+            deadlib_log::warn!("Rollback release-list fetch failed: {err}");
             set_phase_if_current(generation, classify_error(&err));
             return;
         }
     };
     if worker_should_stop(generation) {
-        log::info!("Rollback check cancelled by user; discarding result");
+        deadlib_log::info!("Rollback check cancelled by user; discarding result");
         return;
     }
     set_phase_if_current(generation, classify_rollback_list(releases));
@@ -660,7 +660,7 @@ fn run_download(info: ReleaseInfo, asset: ReleaseAsset, generation: u64) {
             if worker_should_stop(generation) {
                 return;
             }
-            log::warn!(
+            deadlib_log::warn!(
                 "Failed to resolve update checksum for {}: {err}",
                 asset.name
             );
@@ -669,7 +669,7 @@ fn run_download(info: ReleaseInfo, asset: ReleaseAsset, generation: u64) {
         }
     };
     if worker_should_stop(generation) {
-        log::info!("Update download cancelled before archive fetch");
+        deadlib_log::info!("Update download cancelled before archive fetch");
         return;
     }
     let dest = downloads_dir().join(&asset.name);
@@ -731,7 +731,7 @@ fn run_download(info: ReleaseInfo, asset: ReleaseAsset, generation: u64) {
         move || worker_should_stop(generation),
     ) {
         Ok(()) => {
-            log::info!("Update {} downloaded to {}", info.tag, dest.display());
+            deadlib_log::info!("Update {} downloaded to {}", info.tag, dest.display());
             set_phase_if_current(
                 generation,
                 ActionPhase::Ready {
@@ -742,12 +742,12 @@ fn run_download(info: ReleaseInfo, asset: ReleaseAsset, generation: u64) {
             );
         }
         Err(UpdaterError::Cancelled) => {
-            log::info!("Update download cancelled by user");
+            deadlib_log::info!("Update download cancelled by user");
             // request_cancel (or a superseding op) already flipped the
             // phase; nothing to publish.
         }
         Err(err) => {
-            log::warn!("Update download failed: {err}");
+            deadlib_log::warn!("Update download failed: {err}");
             set_phase_if_current(generation, classify_error(&err));
         }
     }
@@ -795,8 +795,8 @@ fn run_apply(info: ReleaseInfo, archive_path: PathBuf, expected_sha256: [u8; 32]
         let _ = &info;
         match crate::cli::spawn_apply_helper(&archive_path, &expected_sha256) {
             Ok(()) => {
-                log::info!("Spawned self-update helper; exiting current process");
-                log::logger().flush();
+                deadlib_log::info!("Spawned self-update helper; exiting current process");
+                deadlib_log::logger().flush();
                 #[cfg(windows)]
                 std::process::exit(0);
                 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
@@ -810,7 +810,7 @@ fn run_apply(info: ReleaseInfo, archive_path: PathBuf, expected_sha256: [u8; 32]
                 }
             }
             Err(err) => {
-                log::error!("Self-update helper spawn failed: {err}");
+                deadlib_log::error!("Self-update helper spawn failed: {err}");
                 set_phase(classify_error(&err));
             }
         }
@@ -824,7 +824,7 @@ fn run_apply(info: ReleaseInfo, archive_path: PathBuf, expected_sha256: [u8; 32]
     )))]
     match crate::cli::apply_archive_and_relaunch(&archive_path, &expected_sha256) {
         Ok(crate::cli::ApplyOutcome::Relaunched) => {
-            log::info!("Self-update applied; exiting to let new process take over");
+            deadlib_log::info!("Self-update applied; exiting to let new process take over");
             std::process::exit(0);
         }
         Ok(crate::cli::ApplyOutcome::AppliedNoRelaunch { detail }) => {
@@ -839,13 +839,13 @@ fn run_apply(info: ReleaseInfo, archive_path: PathBuf, expected_sha256: [u8; 32]
             // dismissal or error transition that races with the apply
             // worker can't strand the user on the old binary without
             // a restart prompt.
-            log::warn!(
+            deadlib_log::warn!(
                 "Self-update applied but relaunch failed: {detail}; manual restart required",
             );
             set_phase(ActionPhase::AppliedRestartRequired { info, detail });
         }
         Err(err) => {
-            log::error!("Self-update apply failed: {err}");
+            deadlib_log::error!("Self-update apply failed: {err}");
             set_phase(classify_error(&err));
         }
     }

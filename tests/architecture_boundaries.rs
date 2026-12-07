@@ -15807,3 +15807,39 @@ fn render_uploads_are_native_and_bytemuck_is_test_only() {
     assert!(source.contains("offset_of!"));
     assert!(!source.contains("bytemuck"));
 }
+
+#[test]
+fn first_party_logging_uses_native_facade_except_ecosystem_bridge() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let native = read_source(root.join("crates/deadlib-log/Cargo.toml")).unwrap();
+    assert!(!native.contains("dependencies]"));
+    let root_manifest = read_source(root.join("Cargo.toml")).unwrap();
+    assert!(!root_manifest.lines().any(|line| line.trim_start().starts_with("log =")));
+    assert!(root_manifest.contains(r#"deadlib-log = { path = "crates/deadlib-log" }"#));
+    for dir in fs::read_dir(root.join("crates")).unwrap() {
+        let dir = dir.unwrap().path();
+        let manifest = dir.join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let owner = dir.file_name().unwrap().to_string_lossy();
+        let manifest = read_source(manifest).unwrap();
+        let external = manifest.lines().any(|line| line.trim_start().starts_with("log ="));
+        assert_eq!(external, owner == "deadlib-platform", "{owner}");
+        for file in production_rust_files(&dir.join("src")) {
+            if owner == "deadlib-platform" && file.ends_with("src/logging.rs") {
+                continue;
+            }
+            let source = read_source(&file).unwrap();
+            // Recognize the old standalone facade, not the native path
+            // deadlib_log:: or unrelated identifiers ending in "log".
+            for (offset, _) in source.match_indices("log::") {
+                let previous = source[..offset].chars().next_back();
+                assert!(
+                    previous.is_some_and(|ch| ch.is_alphanumeric() || ch == '_'),
+                    "external log facade in {}", file.display(),
+                );
+            }
+        }
+    }
+}

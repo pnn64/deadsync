@@ -10,7 +10,7 @@ use deadlib_render_core::{
 };
 use deadlib_math::Mat4 as Matrix4;
 use deadlib_image::RgbaImage;
-use log::{debug, info, warn};
+use deadlib_log::{debug, info, warn};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };

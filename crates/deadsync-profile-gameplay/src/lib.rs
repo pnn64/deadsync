@@ -1299,14 +1299,14 @@ where
                 gs.num_players(),
                 skip.player_idx,
             );
-            log::debug!(
+            deadlib_log::debug!(
                 "Skipping ITL save for {:?} ({}): {}",
                 side,
                 skip.chart_hash,
                 skip.reason_lines.join("; ")
             );
         },
-        || log::debug!("Skipping ITL save: autoplay or replay was used during this stage."),
+        || deadlib_log::debug!("Skipping ITL save: autoplay or replay was used during this stage."),
     )
 }
 
@@ -1503,7 +1503,7 @@ pub fn save_local_scores_from_app_runtime<RuntimeProfile, OverlayActor, Captured
         };
         let dir = deadsync_profile::app_runtime::local_profile_dir(&id);
         if let Err(error) = deadsync_score::ghost::save_best(&dir, &chart.short_hash, histories) {
-            log::warn!(
+            deadlib_log::warn!(
                 "Could not save ghost history for {}: {error}",
                 chart.short_hash
             );
@@ -1521,10 +1521,10 @@ pub fn save_local_scores_from_app_runtime<RuntimeProfile, OverlayActor, Captured
         deadsync_profile::app_runtime::append_local_score_for_id,
         |skip| match skip {
             deadsync_score::LocalScoreGameplaySaveSkip::Autoplay => {
-                log::debug!("Skipping local score save: autoplay was used during this stage.");
+                deadlib_log::debug!("Skipping local score save: autoplay was used during this stage.");
             }
             deadsync_score::LocalScoreGameplaySaveSkip::Invalid { player_idx, detail } => {
-                log::debug!(
+                deadlib_log::debug!(
                     "Skipping local score save for player {}: {}.",
                     player_idx + 1,
                     detail

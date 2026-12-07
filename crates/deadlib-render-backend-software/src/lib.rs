@@ -8,7 +8,7 @@ use deadlib_render_core::{
     is_render_target_texture, render_target_base_handle, render_target_uses_nearest,
     texture_sampler_desc,
 };
-use log::info;
+use deadlib_log::info;
 use rayon::prelude::*;
 use std::{error::Error, num::NonZeroU32, sync::Arc, time::Instant};
 use deadlib_window::{dpi::PhysicalSize, window::Window};

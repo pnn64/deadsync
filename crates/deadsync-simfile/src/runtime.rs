@@ -25,7 +25,7 @@ impl RuntimeSongConfig {
             fastload,
             cachesongs,
             global_offset_seconds,
-            capture_debug_logs: log::log_enabled!(log::Level::Debug),
+            capture_debug_logs: deadlib_log::log_enabled!(deadlib_log::Level::Debug),
         }
     }
 }

@@ -129,7 +129,7 @@ fn finish(generation: u64, result: Result<Vec<PopularPack>, String>) {
     let mut snapshot = (*runtime.snapshot).clone();
     match result {
         Ok(packs) => {
-            log::info!("Loaded {} packs from the arrowcloud ranking.", packs.len());
+            deadlib_log::info!("Loaded {} packs from the arrowcloud ranking.", packs.len());
             snapshot.phase = PopularPhase::Ready;
             snapshot.packs = Arc::from(packs);
             snapshot.message = None;
@@ -137,7 +137,7 @@ fn finish(generation: u64, result: Result<Vec<PopularPack>, String>) {
         Err(message) => {
             // The strip degrades to the newest packs rather than vanishing, so
             // this is a warning rather than a failure of the screen.
-            log::warn!("Could not load the arrowcloud ranking: {message}");
+            deadlib_log::warn!("Could not load the arrowcloud ranking: {message}");
             snapshot.phase = PopularPhase::Error;
             snapshot.message = Some(message);
         }

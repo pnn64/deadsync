@@ -18,7 +18,7 @@ use deadlib_audio_decode::resample::{
 use deadlib_audio_resample::{OUTPUT_FRAMES as OUT_FRAMES_PER_CALL, Resampler, SINC_LEN};
 #[cfg(windows)]
 use deadlib_platform::windows_rt::{ThreadRole, boost_current_thread};
-use log::{debug, error, warn};
+use deadlib_log::{debug, error, warn};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;

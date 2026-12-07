@@ -11,7 +11,7 @@ use deadlib_present::space;
 use deadsync_profile::compat as profile;
 use deadsync_theme::evaluation::ThemeEvaluation;
 use deadsync_theme::views::EvaluationView;
-use log::{info, warn};
+use deadlib_log::{info, warn};
 use std::time::Instant;
 
 pub(super) fn current_song_title(state: &AppState) -> Option<ScreenshotSongInfo> {

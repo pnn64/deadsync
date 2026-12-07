@@ -6,12 +6,12 @@ use deadlib_audio_core::{
     music_track_start_frame, seeded_music_position,
     stream_position_frames_from_window as audio_stream_position_frames_from_window,
 };
-use log::debug;
+use deadlib_log::debug;
 
 #[inline(always)]
 #[must_use]
 pub fn timing_diag_enabled() -> bool {
-    log::log_enabled!(log::Level::Debug)
+    deadlib_log::log_enabled!(deadlib_log::Level::Debug)
 }
 
 #[inline(always)]

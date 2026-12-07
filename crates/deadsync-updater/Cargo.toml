@@ -8,7 +8,7 @@ license = "GPL-3.0"
 deadlib-compress = { path = "../deadlib-compress" }
 deadlib-archive = { path = "../deadlib-archive", features = ["zip"] }
 deadsync-version = { path = "../deadsync-version" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 rand = "0.10.4"
 deadlib-serialize = { path = "../deadlib-serialize" }
 sha2 = "0.11.1"

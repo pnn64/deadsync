@@ -158,11 +158,11 @@ impl AudioControl {
         let engine = self.engine.as_ref()?;
         match SfxId::from_wav(wav, engine.output) {
             Ok(sound) => {
-                log::debug!("Prepared embedded SFX: {name}");
+                deadlib_log::debug!("Prepared embedded SFX: {name}");
                 Some(sound)
             }
             Err(error) => {
-                log::warn!("Failed to prepare embedded SFX '{name}': {error}");
+                deadlib_log::warn!("Failed to prepare embedded SFX '{name}': {error}");
                 None
             }
         }

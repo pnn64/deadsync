@@ -1309,7 +1309,7 @@ fn request_import_cancel(state: &mut State) -> ThemeEffect {
     };
     if !job.cancel_requested {
         job.cancel_requested = true;
-        log::warn!("ITGmania import cancel requested by user.");
+        deadlib_log::warn!("ITGmania import cancel requested by user.");
         return crate::effects::sfx_then(
             "assets/sounds/change.ogg",
             ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::Profile(

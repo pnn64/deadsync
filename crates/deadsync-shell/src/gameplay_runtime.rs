@@ -189,7 +189,7 @@ fn mini_indicator_view(
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
-                        log::warn!("Could not load ghost history for {chart_hash}: {error}")
+                        deadlib_log::warn!("Could not load ghost history for {chart_hash}: {error}")
                     }
                 }
             }
@@ -734,7 +734,7 @@ where
             SongLuaActorSound::Pause { owner, paused } => audio.pause_actor_sfx(owner, paused),
         }
     }
-    for error in output.errors { log::warn!("Song Lua: {error}"); }
+    for error in output.errors { deadlib_log::warn!("Song Lua: {error}"); }
     for event in output.sounds {
         if let Some(sound) = sounds.resolve_path(&event.path) {
             audio.play_sfx(sound);
@@ -751,7 +751,7 @@ where
             deadsync_song_lua::SongLuaLiveRequest::NewScreen(screen) if screen == "ScreenGameplay" => {
                 // The game session emits ReloadSongLua at the next update boundary.
             }
-            request => log::warn!("Unsupported live song Lua screen request: {request:?}"),
+            request => deadlib_log::warn!("Unsupported live song Lua screen request: {request:?}"),
         }
     }
     score_cursor.sync_if_dirty(state);

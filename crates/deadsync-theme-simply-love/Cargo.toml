@@ -39,7 +39,7 @@ deadsync-theme = { path = "../deadsync-theme" }
 chrono = "0.4.45"
 deadlib-math = { path = "../deadlib-math" }
 deadlib-image = { path = "../deadlib-image" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 deadlib-lua = { path = "../deadlib-lua", default-features = false }
 rand = "0.10.4"
 deadlib-collection = { path = "../deadlib-collection" }

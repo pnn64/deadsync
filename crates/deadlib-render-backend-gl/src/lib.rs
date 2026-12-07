@@ -17,7 +17,7 @@ use glutin::{
     surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface},
 };
 use deadlib_image::RgbaImage;
-use log::{debug, info, warn};
+use deadlib_log::{debug, info, warn};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 use std::{
     error::Error,

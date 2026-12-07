@@ -277,7 +277,7 @@ fn technique_assets() -> Option<&'static TechniqueAssets> {
         .get_or_init(|| match load_assets() {
             Ok(assets) => Some(assets),
             Err(err) => {
-                log::warn!("Failed to load technique background assets: {err}");
+                deadlib_log::warn!("Failed to load technique background assets: {err}");
                 None
             }
         })

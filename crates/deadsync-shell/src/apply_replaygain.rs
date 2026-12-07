@@ -1,5 +1,5 @@
 use deadsync_assets::progress::ApplyReplayGainEvent;
-use log::info;
+use deadlib_log::info;
 use deadlib_collection::SmallVec;
 use std::path::Path;
 use std::sync::Arc;

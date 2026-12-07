@@ -11,25 +11,34 @@ fn logging_runtime_child() {
     let root = PathBuf::from(root);
     let path = root.join("runtime.log");
     logging::init(true, path.clone());
+    assert_eq!(deadlib_log::max_level(), deadlib_log::LevelFilter::Trace);
     assert_eq!(log::max_level(), log::LevelFilter::Trace);
-    log::set_max_level(log::LevelFilter::Warn);
-    log::info!(target:"ordinary","filtered global level");
+    deadlib_log::set_max_level(deadlib_log::LevelFilter::Warn);
+    assert_eq!(log::max_level(), log::LevelFilter::Warn);
+    deadlib_log::info!(target:"ordinary","filtered global level");
+    log::info!(target:"ordinary","filtered external global level");
     log::warn!(target:"wgpu_core::device","visible GPU warning");
+    deadlib_log::warn!(target:"native","visible native warning");
     log::error!(target:"ureq_proto::util","suppressed protocol fixture");
+    deadlib_log::error!(target:"ureq_proto::util","suppressed native protocol fixture");
     logging::write_report_block(
         "startup fixture",
         &["startup info bypasses global max".to_owned()],
     );
     logging::with_file_context(std::path::Path::new("track.ogg"), || {
-        log::warn!(target:"audio","first\nsecond");
+        deadlib_log::warn!(target:"audio","first\nsecond");
+        log::warn!(target:"external_audio","third\nfourth");
     });
     let before = fs::read(&path).unwrap();
     logging::set_file_logging_enabled(false);
-    log::error!(target:"fixture","console only");
+    deadlib_log::error!(target:"fixture","console only");
     assert_eq!(fs::read(&path).unwrap(), before);
     logging::set_file_logging_enabled(true);
-    log::warn!(target:"fixture","file enabled again");
-    log::logger().flush();
+    deadlib_log::warn!(target:"fixture","file enabled again");
+    deadlib_log::set_max_level(deadlib_log::LevelFilter::Trace);
+    assert_eq!(log::max_level(), log::LevelFilter::Trace);
+    log::debug!(target:"ordinary","external level restored");
+    deadlib_log::logger().flush();
 }
 
 #[test]
@@ -59,6 +68,9 @@ fn runtime_logging_preserves_stderr_file_policy_and_startup_records() {
     let file = fs::read_to_string(&path).unwrap();
     for expected in [
         "WARN  wgpu_core::device] visible GPU warning",
+        "WARN  native] visible native warning",
+        "WARN  external_audio] third    fourth [file: track.ogg]",
+        "DEBUG ordinary] external level restored",
         "INFO  startup] startup fixture:",
         "INFO  startup] startup info bypasses global max",
         "WARN  audio] first    second [file: track.ogg]",
@@ -69,7 +81,12 @@ fn runtime_logging_preserves_stderr_file_policy_and_startup_records() {
     }
     assert!(stderr.contains("ERROR fixture] console only"));
     assert!(!file.contains("console only"));
-    for forbidden in ["filtered global level", "suppressed protocol fixture"] {
+    for forbidden in [
+        "filtered global level",
+        "filtered external global level",
+        "suppressed protocol fixture",
+        "suppressed native protocol fixture",
+    ] {
         assert!(!stderr.contains(forbidden));
         assert!(!file.contains(forbidden));
     }

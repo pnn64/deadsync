@@ -107,7 +107,7 @@ fn settings_index(config: &Config, candidate: &Candidate) -> Option<usize> {
 
 fn candidates(config: &mut Config, active: bool) -> VecDeque<Candidate> {
     let ports = serialport::available_ports().unwrap_or_else(|error| {
-        log::debug!("Teejusb FSR serial enumeration: {error}");
+        deadlib_log::debug!("Teejusb FSR serial enumeration: {error}");
         Vec::new()
     });
     let mut serial_counts = HashMap::new();
@@ -327,7 +327,7 @@ pub(super) fn run(exchange: Arc<Exchange>, path: Option<PathBuf>) {
             let mut failed = apply_edits(device, &mut config, &exchange, &pending, &mut host_dirty);
             if !failed && enabled && !stop && active {
                 if let Err(error) = device.session.poll_values() {
-                    log::debug!(
+                    deadlib_log::debug!(
                         "Teejusb FSR {} disconnected: {error}",
                         device.candidate.port
                     );
@@ -462,7 +462,7 @@ pub(super) fn run(exchange: Arc<Exchange>, path: Option<PathBuf>) {
                         if existing.is_some() {
                             exchange.diagnostic(format!("{}: {error}", candidate.port));
                         } else {
-                            log::debug!("Teejusb FSR probe {}: {error}", candidate.port);
+                            deadlib_log::debug!("Teejusb FSR probe {}: {error}", candidate.port);
                         }
                     }
                 }

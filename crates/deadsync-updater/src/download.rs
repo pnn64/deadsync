@@ -39,7 +39,7 @@ pub fn resolve_expected_digest(
         Some(raw) => match parse_api_digest(raw)? {
             Some(digest) => Some(digest),
             None => {
-                log::info!(
+                deadlib_log::info!(
                     "Skipping API digest for {}: unsupported algorithm in '{}'",
                     asset.name,
                     raw
@@ -54,7 +54,7 @@ pub fn resolve_expected_digest(
         Ok(text) => Some(text),
         Err(err) => {
             if let Some(digest) = api_digest {
-                log::warn!(
+                deadlib_log::warn!(
                     "Checksum sidecar unavailable for {}; using GitHub API digest instead: {err}",
                     asset.name
                 );
@@ -69,7 +69,7 @@ pub fn resolve_expected_digest(
             Ok(digest) => digest,
             Err(err) => {
                 if let Some(digest) = api_digest {
-                    log::warn!(
+                    deadlib_log::warn!(
                         "Checksum sidecar malformed for {}; using GitHub API digest instead: {err}",
                         asset.name
                     );

@@ -9,7 +9,7 @@ use deadsync_theme_simply_love::views::{
     SelectCourseContextView, SelectCoursePolicyView, SelectCoursePresentationInitView,
     SelectMusicInitView,
 };
-use log::warn;
+use deadlib_log::warn;
 use std::path::PathBuf;
 use std::sync::mpsc;
 

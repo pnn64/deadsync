@@ -39,7 +39,7 @@ fn with_version_override<T>(valid: impl FnOnce(&str, Parts<'_>) -> T) -> Option<
             // Valid numeric components are already in their canonical decimal form.
             Some(valid(text, parts))
         } else {
-            log::warn!("DEADSYNC_VERSION_OVERRIDE={raw:?} is not valid semver; ignoring");
+            deadlib_log::warn!("DEADSYNC_VERSION_OVERRIDE={raw:?} is not valid semver; ignoring");
             None
         }
     })

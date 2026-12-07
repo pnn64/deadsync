@@ -10,7 +10,7 @@ deadlib-platform = { path = "../deadlib-platform" }
 deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-math = { path = "../deadlib-math" }
 deadlib-image = { path = "../deadlib-image" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 deadlib-window = { path = "../deadlib-window" }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]

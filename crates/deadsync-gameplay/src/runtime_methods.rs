@@ -1820,7 +1820,7 @@ where
             return;
         }
         let music_time_sec = song_time_ns_to_seconds(music_time_ns);
-        let log_mine_avoid = log::log_enabled!(log::Level::Trace);
+        let log_mine_avoid = deadlib_log::log_enabled!(deadlib_log::Level::Trace);
         if !self.autoplay_blocks_scoring() || self.avoided_mine_judgment_callback.is_some() {
             for player in 0..self.setup.num_players.min(MAX_PLAYERS) {
                 let start = self.chart_runtime.mine_scan.next_mine_ix_cursor[player];
@@ -1848,7 +1848,7 @@ where
                 if log_mine_avoid {
                     let row_index = event.row_index;
                     let column = event.column;
-                    log::trace!(
+                    deadlib_log::trace!(
                         "MINE AVOIDED: Row {row_index}, Col {column}, Time: {music_time_sec:.2}s"
                     );
                 }
@@ -1931,7 +1931,7 @@ where
                 }
                 self.set_final_note_result(event.note_index, event.judgment);
                 let judgment_time_error_ms = event.judgment.time_error_ms;
-                if log::log_enabled!(log::Level::Debug) {
+                if deadlib_log::log_enabled!(deadlib_log::Level::Debug) {
                     let note_time = song_time_ns_to_seconds(event.note_time_ns);
                     let song_offset_s = self.clock.offsets.song_offset_seconds();
                     let global_offset_s = self.effective_player_global_offset_seconds(player);
@@ -1942,7 +1942,7 @@ where
                     let stream_delta_note_ms = (stream_pos_s - expected_stream_for_note_s) * 1000.0;
                     let stream_delta_miss_ms = (stream_pos_s - expected_stream_for_miss_s) * 1000.0;
 
-                    log::debug!(
+                    deadlib_log::debug!(
                         concat!(
                             "TIMING MISS: row={}, col={}, beat={:.3}, ",
                             "song_offset_s={:.4}, global_offset_s={:.4}, ",
@@ -1969,7 +1969,7 @@ where
                         stream_delta_miss_ms,
                     );
                 }
-                log::debug!("MISSED (time-based): Row {}", event.row_index);
+                deadlib_log::debug!("MISSED (time-based): Row {}", event.row_index);
             }
             if !update.stopped || update.event_count == 0 {
                 break;
@@ -2933,7 +2933,7 @@ where
             return true;
         }
         if input_log {
-            log::debug!(
+            deadlib_log::debug!(
                 concat!(
                     "GAMEPLAY TAP JUDGE: reason=no_candidate, player={}, lane={}, ",
                     "current_row={}, search_rows={}..{}, search_indices={}..{}, ",

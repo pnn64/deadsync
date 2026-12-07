@@ -94,7 +94,7 @@ pub(super) fn join(service: &Service) {
     if let Some(thread) = thread {
         thread.thread().unpark();
         if thread.join().is_err() {
-            log::error!("RE:Flex service panicked during shutdown");
+            deadlib_log::error!("RE:Flex service panicked during shutdown");
         }
     }
 }

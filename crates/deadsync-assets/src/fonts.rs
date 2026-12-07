@@ -4,7 +4,7 @@ use deadlib_assets::{
 };
 use deadlib_present::font::Font;
 use deadlib_render_core::TextureBackend;
-use log::debug;
+use deadlib_log::debug;
 use std::path::Path;
 
 fn upload_font_textures<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(

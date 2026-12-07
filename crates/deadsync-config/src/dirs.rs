@@ -1,6 +1,6 @@
 //! DeadSync filenames, portable layouts, and asset overlay conventions.
 
-use log::warn;
+use deadlib_log::warn;
 use std::path::{Path, PathBuf};
 
 /// Single source of truth for all resolved application directories.

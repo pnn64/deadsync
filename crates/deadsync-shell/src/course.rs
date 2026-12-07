@@ -31,7 +31,7 @@ pub fn renew_endless_cycle(course: &mut CourseRunState, chart_type: &str) -> boo
     ) {
         Ok(appended) => appended,
         Err(error) => {
-            log::warn!("Unable to append Endless course cycle: {error}");
+            deadlib_log::warn!("Unable to append Endless course cycle: {error}");
             false
         }
     }
@@ -48,7 +48,7 @@ pub fn build_course_run_from_selection(
     ) {
         Ok(course) => course,
         Err(error) => {
-            log::warn!("Unable to build course run: {error}");
+            deadlib_log::warn!("Unable to build course run: {error}");
             None
         }
     }

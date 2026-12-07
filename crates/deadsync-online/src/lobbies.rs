@@ -1463,10 +1463,10 @@ pub fn runtime_disconnect() {
 
 pub fn log_malformed_payload(event: Option<&str>, error: &str, raw_text: &str) {
     match event {
-        Some(event) => log::warn!("Ignoring malformed lobby payload for event '{event}': {error}"),
-        None => log::warn!("Ignoring malformed lobby payload: {error}"),
+        Some(event) => deadlib_log::warn!("Ignoring malformed lobby payload for event '{event}': {error}"),
+        None => deadlib_log::warn!("Ignoring malformed lobby payload: {error}"),
     }
-    log::debug!("Malformed lobby payload: {raw_text}");
+    deadlib_log::debug!("Malformed lobby payload: {raw_text}");
 }
 
 fn runtime_ensure_worker(hooks: LobbyRuntimeHooks) {

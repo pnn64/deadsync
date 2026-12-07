@@ -35,7 +35,7 @@ fn load_ini_to_map(path: &Path) -> LanguageMap {
     match std::fs::read_to_string(path) {
         Ok(content) => map::parse_language_map(&content),
         Err(e) => {
-            log::warn!("Failed to load language file {}: {e}", path.display());
+            deadlib_log::warn!("Failed to load language file {}: {e}", path.display());
             LanguageMap::default()
         }
     }
@@ -47,7 +47,7 @@ fn native_name(path: &Path, locale_code: &str) -> String {
             .unwrap_or(locale_code)
             .to_owned(),
         Err(e) => {
-            log::warn!("Failed to load language file {}: {e}", path.display());
+            deadlib_log::warn!("Failed to load language file {}: {e}", path.display());
             locale_code.to_string()
         }
     }
@@ -107,7 +107,7 @@ pub fn available_locales() -> Vec<(String, String)> {
     let entries = match std::fs::read_dir(&languages_dir) {
         Ok(entries) => entries,
         Err(e) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "Failed to read languages directory {}: {e}",
                 languages_dir.display()
             );

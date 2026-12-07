@@ -1,5 +1,5 @@
 use super::{ButtonLight, CabinetLight, Player, State};
-use log::{info, warn};
+use deadlib_log::{info, warn};
 use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};

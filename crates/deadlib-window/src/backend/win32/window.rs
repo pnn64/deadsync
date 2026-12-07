@@ -299,7 +299,7 @@ impl State {
                         )
                     };
                     if result != DISP_CHANGE_SUCCESSFUL {
-                        log::warn!("Failed to apply exclusive window mode: {result}");
+                        deadlib_log::warn!("Failed to apply exclusive window mode: {result}");
                     }
                 }
                 Some(mode.monitor.clone())

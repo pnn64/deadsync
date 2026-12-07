@@ -275,7 +275,7 @@ impl Service {
                     .map(Ready::Skin),
                     Work::Texture(key, model) => decode(&key, model),
                 };
-                log::debug!(
+                deadlib_log::debug!(
                     "Options preview {kind} prepared in {:.1}ms",
                     started.elapsed().as_secs_f64() * 1000.0
                 );
@@ -368,7 +368,7 @@ impl Service {
                 let bytes = texture_bytes(&image, sampler);
                 if !self.make_room(bytes, self.visible_textures.contains(key), assets, backend) {
                     self.deferred_textures.insert(key.clone());
-                    log::debug!("Deferring native preview '{key}': visible texture budget is full");
+                    deadlib_log::debug!("Deferring native preview '{key}': visible texture budget is full");
                     return;
                 }
                 match assets.update_texture_for_key_with_sampler(backend, key, &image, sampler) {
@@ -381,7 +381,7 @@ impl Service {
                             },
                         );
                         self.resident_bytes += bytes;
-                        log::debug!(
+                        deadlib_log::debug!(
                             "Options preview cache: {} runtimes, {} textures, {:.1} MiB budgeted",
                             self.runtimes.len(),
                             self.resident.len(),
@@ -453,7 +453,7 @@ impl Service {
                 key
             }
         };
-        log::warn!("Cannot prepare options preview '{key}': {error}");
+        deadlib_log::warn!("Cannot prepare options preview '{key}': {error}");
     }
 }
 

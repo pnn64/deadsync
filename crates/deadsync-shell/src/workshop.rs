@@ -99,7 +99,7 @@ pub fn request_install(
                 Ok(()) => Phase::Installed,
                 Err(UpdaterError::Cancelled) => Phase::Idle,
                 Err(error) => {
-                    log::warn!("Workshop install failed: {error}");
+                    deadlib_log::warn!("Workshop install failed: {error}");
                     Phase::Error {
                         detail: error.to_string(),
                     }
@@ -200,7 +200,7 @@ fn install_from(target: &Path, asset: &ReleaseAsset, expected: &[u8; 32]) -> Res
         }
         !CANCEL.load(Ordering::Acquire)
     })?;
-    log::info!(
+    deadlib_log::info!(
         "Workshop extraction completed in {:.3}s",
         prepare_started.elapsed().as_secs_f64()
     );
@@ -221,7 +221,7 @@ fn install_from(target: &Path, asset: &ReleaseAsset, expected: &[u8; 32]) -> Res
         }
         e => UpdaterError::Io(e.to_string()),
     })?;
-    log::info!(
+    deadlib_log::info!(
         "Workshop preview compilation completed in {:.3}s",
         previews_started.elapsed().as_secs_f64()
     );
@@ -258,12 +258,12 @@ pub fn migrate(target: &Path, legacy_roots: &[PathBuf]) -> Result<(), UpdaterErr
                 validate_target(&copied)?;
                 commit_pack(&copied, target)?;
                 if let Err(error) = fs::remove_dir_all(&source) {
-                    log::warn!("Workshop moved; old copy could not be removed: {error}");
+                    deadlib_log::warn!("Workshop moved; old copy could not be removed: {error}");
                 }
             }
             Err(error) => return Err(io_error(error)),
         }
-        log::info!("Moved HURG-IIDX's Workshop to {}", target.display());
+        deadlib_log::info!("Moved HURG-IIDX's Workshop to {}", target.display());
         return Ok(());
     }
     Ok(())
@@ -313,7 +313,7 @@ struct Stage(PathBuf);
 impl Drop for Stage {
     fn drop(&mut self) {
         if let Err(error) = fs::remove_dir_all(&self.0) {
-            log::warn!("Workshop staging cleanup failed: {error}");
+            deadlib_log::warn!("Workshop staging cleanup failed: {error}");
         }
     }
 }
@@ -359,7 +359,7 @@ fn commit_pack(pack: &Path, target: &Path) -> Result<(), UpdaterError> {
         return Err(io_error(error));
     }
     if replacing && let Err(error) = fs::remove_dir_all(&backup) {
-        log::warn!("Workshop backup cleanup failed: {error}");
+        deadlib_log::warn!("Workshop backup cleanup failed: {error}");
     }
     Ok(())
 }

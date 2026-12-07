@@ -2,7 +2,7 @@ use super::{
     SNEK_PANEL_DOWN, SNEK_PANEL_LEFT, SNEK_PANEL_RIGHT, SNEK_PANEL_UP, SnekSensorSnapshot,
 };
 use deadlib_hid::{HidApi, HidDevice};
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -151,9 +151,9 @@ fn poll_device(
     }
     let version = firmware_version(&response);
     if version.is_empty() {
-        log::info!("Opened Snekboard config interface (firmware version unavailable)");
+        deadlib_log::info!("Opened Snekboard config interface (firmware version unavailable)");
     } else {
-        log::info!("Opened Snekboard config interface, firmware version: {version}");
+        deadlib_log::info!("Opened Snekboard config interface, firmware version: {version}");
     }
     if !supports_sensor_debugging(&version) {
         warn!(

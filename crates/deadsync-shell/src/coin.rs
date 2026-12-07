@@ -172,7 +172,7 @@ impl State {
 
     fn save_bookkeeping(&self) {
         if let Err(error) = save_bookkeeping(&self.bookkeeping_path, self.bookkeeping) {
-            log::warn!("Failed to save coin bookkeeping: {error}");
+            deadlib_log::warn!("Failed to save coin bookkeeping: {error}");
         }
     }
 }
@@ -182,7 +182,7 @@ fn load_bookkeeping(path: &Path) -> Bookkeeping {
         return Bookkeeping::default();
     };
     json::decode_slice(&bytes).unwrap_or_else(|error| {
-        log::warn!(
+        deadlib_log::warn!(
             "Failed to load coin bookkeeping '{}': {error}",
             path.display()
         );

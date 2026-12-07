@@ -6,7 +6,7 @@ use deadsync_core::song_time::{SongTimeNs, song_time_ns_from_seconds, song_time_
 use deadsync_rules::note::{HoldResult, MineResult, Note};
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::{judgment, timing};
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use deadlib_hash::FxBuildHasher;
 use deadlib_collection::{SmallVec, smallvec};
 use std::collections::{HashMap, HashSet};

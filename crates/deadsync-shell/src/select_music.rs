@@ -8,7 +8,7 @@ use deadsync_theme_simply_love::views::{
     SelectMusicPlaylistView, SelectMusicPolicyView, SelectMusicPresentationPolicyView,
     SelectMusicProfileView, SelectMusicSessionView, SelectMusicWheelPolicyView,
 };
-use log::warn;
+use deadlib_log::warn;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

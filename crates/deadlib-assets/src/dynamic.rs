@@ -1,6 +1,6 @@
 use deadlib_hash::Xxh64;
 use deadlib_image::RgbaImage;
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use deadlib_hash::FxHashSet;
 use std::{
     collections::HashSet,

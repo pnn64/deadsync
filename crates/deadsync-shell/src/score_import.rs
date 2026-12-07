@@ -75,7 +75,7 @@ impl Service {
             } else {
                 profile.display_name.as_str()
             };
-            log::warn!(
+            deadlib_log::warn!(
                 "{} score import starting for '{}' ({} pack groups, only_missing_gs={}). {}",
                 endpoint.display_name(),
                 profile_name,

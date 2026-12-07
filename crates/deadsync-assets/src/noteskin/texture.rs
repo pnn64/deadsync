@@ -26,7 +26,7 @@ use deadsync_noteskin::{
     sprite_scrolled_uv, sprite_sheet_frame, sprite_state_properties_animation_owned,
 };
 use deadlib_assets::texture_source_size;
-use log::warn;
+use deadlib_log::warn;
 use deadlib_hash::FxHashMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1685,13 +1685,13 @@ pub(super) fn clear_source_caches() {
     let mut keys = TEXTURE_KEYS
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    log::debug!("Clearing {} noteskin texture paths", keys.len());
+    deadlib_log::debug!("Clearing {} noteskin texture paths", keys.len());
     keys.clear();
     drop(keys);
     let mut cache = MINE_SAMPLES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    log::debug!("Clearing {} noteskin mine sample regions", cache.len());
+    deadlib_log::debug!("Clearing {} noteskin mine sample regions", cache.len());
     cache.clear();
 }
 

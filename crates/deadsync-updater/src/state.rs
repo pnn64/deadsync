@@ -117,7 +117,7 @@ fn write_cache(new_cache: UpdaterCache) {
     }
     let path = crate::cache_dir().join(CACHE_FILENAME);
     if let Err(err) = save_cache_to(&path, &new_cache) {
-        log::warn!(
+        deadlib_log::warn!(
             "Failed to persist updater cache to {}: {err}",
             path.display()
         );
@@ -185,14 +185,14 @@ fn sanitize_loaded_cache(
     if !needs_strip {
         return cache;
     }
-    log::warn!(
+    deadlib_log::warn!(
         "Discarding persisted updater cache: cached release asset URL host \
          is not a canonical GitHub host (likely written while \
          {ENV_RELEASE_URL_OVERRIDE} was set)."
     );
     cache.cached_release = None;
     if let Err(err) = save_cache_to(path, &cache) {
-        log::warn!(
+        deadlib_log::warn!(
             "Failed to rewrite cleansed updater cache to {}: {err}",
             path.display(),
         );
@@ -293,33 +293,33 @@ pub fn run_check_once() {
     let outcome = match fetch_latest_release(&agent, prev_etag.as_deref()) {
         Ok(o) => o,
         Err(UpdaterError::Network(msg)) => {
-            log::info!("Update check failed (network): {msg}");
+            deadlib_log::info!("Update check failed (network): {msg}");
             return;
         }
         Err(UpdaterError::HttpStatus(code)) => {
-            log::warn!("Update check returned HTTP {code}");
+            deadlib_log::warn!("Update check returned HTTP {code}");
             return;
         }
         Err(UpdaterError::RateLimited) => {
-            log::info!("Update check skipped: GitHub rate limit reached");
+            deadlib_log::info!("Update check skipped: GitHub rate limit reached");
             return;
         }
         Err(UpdaterError::Parse(msg)) => {
-            log::warn!("Update check parse error: {msg}");
+            deadlib_log::warn!("Update check parse error: {msg}");
             return;
         }
         Err(other) => {
             // Download/checksum errors aren't producible by the JSON
             // poll path today, but a catch-all keeps the match exhaustive
             // as the error enum grows.
-            log::warn!("Update check failed: {other}");
+            deadlib_log::warn!("Update check failed: {other}");
             return;
         }
     };
 
     match outcome {
         FetchOutcome::NotModified => {
-            log::debug!("Update check: 304 Not Modified");
+            deadlib_log::debug!("Update check: 304 Not Modified");
         }
         FetchOutcome::Fresh { info, etag } => {
             let tag = info.tag.clone();
@@ -328,12 +328,12 @@ pub fn run_check_once() {
             let next = apply_fresh_to_cache(prev_cache, &state, &tag, etag);
             write_cache(next);
             match state {
-                UpdateState::UpToDate => log::info!("Update check: up to date"),
+                UpdateState::UpToDate => deadlib_log::info!("Update check: up to date"),
                 UpdateState::Available(ref info) => {
-                    log::info!("Update available: {} ({})", info.tag, info.html_url);
+                    deadlib_log::info!("Update available: {} ({})", info.tag, info.html_url);
                 }
                 UpdateState::UnknownLatest => {
-                    log::info!("Update check: latest release tag did not parse as semver");
+                    deadlib_log::info!("Update check: latest release tag did not parse as semver");
                 }
             }
         }
@@ -349,7 +349,7 @@ pub fn spawn_startup_check() {
         .spawn(run_check_once)
         .map(|_| ())
         .unwrap_or_else(|err| {
-            log::warn!("Failed to spawn updater thread: {err}");
+            deadlib_log::warn!("Failed to spawn updater thread: {err}");
         });
 }
 

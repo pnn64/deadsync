@@ -183,7 +183,7 @@ fn compile_primary_song_lua<S: Clone + std::fmt::Debug>(
             compile_ms: compile_started.elapsed().as_secs_f64() * 1000.0,
         }),
         Err(err) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "Failed to compile gameplay lua for '{}' from '{}': {}",
                 song_title,
                 path.display(),
@@ -218,7 +218,7 @@ fn compile_song_lua_layer<S: Clone + std::fmt::Debug>(
             compiled,
         }),
         Err(err) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "Failed to compile {} for '{}' from '{}': {}",
                 label,
                 song_title,
@@ -514,7 +514,7 @@ pub fn prepare_song_lua<S: Clone + std::fmt::Debug>(
     }
 
     compile_song_lua_session(song, primary_ix, context, &compile_song_lua_layers).unwrap_or_else(|err| {
-        log::warn!(
+        deadlib_log::warn!(
             "Failed to compile shared gameplay lua session for '{}': {}; retrying layers independently",
             song.title,
             err,
@@ -668,7 +668,7 @@ fn build_song_lua_compiled_visual_layer_runtime<S: Clone + std::fmt::Debug>(
         global_offset_seconds,
     );
     if !start_second.is_finite() {
-        log::warn!(
+        deadlib_log::warn!(
             "Skipping song lua visual layer for '{song_title}' at beat {start_beat:.3}: invalid start time"
         );
         return None;
@@ -816,7 +816,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
     total_column_offsets: usize,
     unsupported_targets: usize,
 ) {
-    log::debug!(
+    deadlib_log::debug!(
         "Song lua runtime detail for '{}': entry='{}' screen_space={:.1}x{:.1} hidden_players={:?} constants={} eases={} column_offsets={} overlay_eases={} overlays={} messages={} sound_assets={} unsupported_targets={} unsupported_function_eases={} unsupported_function_actions={} unsupported_perframes={} skipped_message_commands={}",
         song_title,
         compiled.entry_path.display(),
@@ -842,7 +842,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         *message_counts.entry(event.message.as_str()).or_default() += 1;
     }
     if !message_counts.is_empty() {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua message kinds for '{}': {}",
             song_title,
             message_counts
@@ -853,7 +853,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         );
     }
     if !compiled.sound_paths.is_empty() {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua sound assets for '{}': {}",
             song_title,
             compiled
@@ -865,7 +865,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         );
     }
     if !compiled.info.skipped_message_command_captures.is_empty() {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua skipped message command captures for '{}': {}",
             song_title,
             compiled.info.skipped_message_command_captures.join(" | ")
@@ -876,7 +876,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         .unsupported_function_action_captures
         .is_empty()
     {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua unsupported function action captures for '{}': {}",
             song_title,
             compiled
@@ -886,14 +886,14 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         );
     }
     if !compiled.info.unsupported_function_ease_captures.is_empty() {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua unsupported function ease captures for '{}': {}",
             song_title,
             compiled.info.unsupported_function_ease_captures.join(" | ")
         );
     }
     if !compiled.info.unsupported_perframe_captures.is_empty() {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua unsupported perframe captures for '{}': {}",
             song_title,
             compiled.info.unsupported_perframe_captures.join(" | ")
@@ -906,7 +906,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
             .iter()
             .map(|command| format!("{}({})", command.message, command.blocks.len()))
             .collect::<Vec<_>>();
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua overlay[{index}] for '{}': kind={:?} name={:?} parent={:?} visible={} xy=({:.1},{:.1}) zoom={:.3}/{:.3}/{:.3} rot=({:.1},{:.1},{:.1}) alpha={:.3} msgs=[{}]",
             song_title,
             overlay.kind,
@@ -927,7 +927,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
     }
 
     for (index, ease) in overlay_eases.iter().enumerate() {
-        log::trace!(
+        deadlib_log::trace!(
             "Song lua overlay_ease[{index}] for '{}': overlay={} start_s={:.3} end_s={:.3} sustain_end_s={:.3} cutoff_s={:?} easing={:?} from={:?} to={:?}",
             song_title,
             ease.overlay_index,
@@ -941,7 +941,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         );
     }
     for (index, event) in messages.iter().enumerate() {
-        log::trace!(
+        deadlib_log::trace!(
             "Song lua message[{index}] for '{}': beat={:.3} message='{}' persists={}",
             song_title,
             event.beat,
@@ -984,7 +984,7 @@ fn log_song_lua_runtime_summary<S: Clone + std::fmt::Debug>(
     compile_ms: f64,
     runtime_ms: f64,
 ) {
-    log::info!(
+    deadlib_log::info!(
         "Compiled gameplay lua for '{}' (constants={}, eases={}, column_offsets={}, overlay_eases={}, overlays={}, messages={}, sound_assets={}, unsupported_targets={}, function_eases={}, function_actions={}, perframes={}, skipped_message_commands={}, compile_ms={compile_ms:.3}, runtime_ms={runtime_ms:.3}).",
         song_title,
         total_constant,
@@ -1007,7 +1007,7 @@ fn log_unsupported_song_lua_ease_target(
     window: &deadsync_gameplay::SongLuaRuntimeEaseWindow,
 ) {
     if let deadsync_gameplay::SongLuaRuntimeEaseTargetOwned::Mod(target_name) = &window.target {
-        log::debug!(
+        deadlib_log::debug!(
             "Unsupported gameplay lua ease target for player {}: target='{}' start={:.3} limit={:.3} span={:?} from={:.3} to={:.3} easing={:?}",
             player + 1,
             target_name,

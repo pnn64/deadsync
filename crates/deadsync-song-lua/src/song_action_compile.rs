@@ -181,7 +181,7 @@ impl SongRuntime {
                                 beat,
                                 persists,
                             );
-                            log::debug!("Unsupported song lua function action capture: {detail}");
+                            deadlib_log::debug!("Unsupported song lua function action capture: {detail}");
                         }
                         _ => {}
                     }

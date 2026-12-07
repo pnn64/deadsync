@@ -520,7 +520,7 @@ fn log_debounce_store(
     active_len: usize,
     now: Instant,
 ) {
-    log::debug!(
+    deadlib_log::debug!(
         concat!(
             "INPUT DEBOUNCE EDGE: slot={} source={:?} action_mask={:#010x} raw_pressed={} ",
             "before_held_raw={:?} before_held_reported={:?} ",
@@ -554,7 +554,7 @@ fn log_debounce_due(
     active_len: usize,
     now: Instant,
 ) {
-    log::debug!(
+    deadlib_log::debug!(
         concat!(
             "INPUT DEBOUNCE DUE: slot={} source={:?} action_mask={:#010x} pressed={} ",
             "after_held_raw={:?} after_held_reported={:?} next_due_us={:?} active_len={}"
@@ -704,7 +704,7 @@ pub fn debounce_input_edge_in_store_mut(
     {
         return DebounceEdges::default();
     }
-    let debug_log = log::log_enabled!(log::Level::Debug);
+    let debug_log = deadlib_log::log_enabled!(deadlib_log::Level::Debug);
     if states.slots[slot].state.is_none() && !pressed && !debug_log {
         return DebounceEdges::default();
     }
@@ -872,7 +872,7 @@ fn next_due_edge_for_snapshot(
         // directly instead of removing and reinserting the same heap entry.
         states.refresh_due_slot(next_slot, Some(old_due_at), new_due_at);
         if let Some(edge) = edge
-            && log::log_enabled!(log::Level::Debug)
+            && deadlib_log::log_enabled!(deadlib_log::Level::Debug)
         {
             log_debounce_due(
                 next_slot,

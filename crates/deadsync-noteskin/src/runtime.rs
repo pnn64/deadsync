@@ -1506,7 +1506,7 @@ pub fn itg_resolve_model_decl<T>(
         Some(expr) => {
             let path = itg::resolve_texture_expr(data, expr, arg0_path);
             if path.is_none() {
-                log::warn!("noteskin model '{button} {element}' could not resolve {name}={expr}");
+                deadlib_log::warn!("noteskin model '{button} {element}' could not resolve {name}={expr}");
             }
             path
         }
@@ -1555,7 +1555,7 @@ pub fn itg_resolve_model_decl<T>(
     }
 
     if model_decl.meshes_expr.is_some() || model_decl.materials_expr.is_some() {
-        log::warn!(
+        deadlib_log::warn!(
             "noteskin model '{}' for '{button} {element}' could not load declared materials '{}'",
             model_path.display(),
             materials_path.display()
@@ -1566,7 +1566,7 @@ pub fn itg_resolve_model_decl<T>(
     // Retain the legacy Texture-only sprite declaration, without reopening a
     // failed mesh/material pair through the single-file model loader.
     let Some(model_texture) = model::itg_resolve_model_texture_path(data, &materials_path) else {
-        log::warn!(
+        deadlib_log::warn!(
             "noteskin model '{}' for '{button} {element}' did not resolve a texture fallback",
             model_path.display()
         );
@@ -1698,7 +1698,7 @@ pub fn itg_resolve_actor_file_compiled<T>(
     mut resolve_element: impl FnMut(&str, &str, &mut HashSet<String>) -> Vec<ItgResolvedSprite<T>>,
 ) -> Vec<ItgResolvedSprite<T>> {
     if depth > compiled::ACTOR_FILE_RECURSION_MAX_DEPTH {
-        log::warn!(
+        deadlib_log::warn!(
             "noteskin lua file recursion depth exceeded at '{}' for '{button} {element}'",
             path.display()
         );
@@ -1725,7 +1725,7 @@ pub fn itg_resolve_actor_file_compiled<T>(
 
     let path_key = compiled::actor_file_visit_key(path);
     if !visiting.insert(path_key.clone()) {
-        log::warn!(
+        deadlib_log::warn!(
             "noteskin lua file recursion loop detected at '{}' for '{button} {element}'",
             path.display()
         );
@@ -1735,7 +1735,7 @@ pub fn itg_resolve_actor_file_compiled<T>(
     let Some(mut decl) =
         compiled_actors.decl_for_path(&data.search_dirs, path, Some(button), color)
     else {
-        log::warn!("compiled noteskin actors are missing '{}'", path.display());
+        deadlib_log::warn!("compiled noteskin actors are missing '{}'", path.display());
         visiting.remove(&path_key);
         return Vec::new();
     };
@@ -1925,13 +1925,13 @@ pub fn itg_resolve_actor_sprites_inner_compiled<T>(
     mut apply_loader_command: impl FnMut(&mut [ItgResolvedSprite<T>], Option<&str>),
 ) -> Vec<ItgResolvedSprite<T>> {
     if depth > compiled::ACTOR_RECURSION_MAX_DEPTH {
-        log::warn!("noteskin lua actor recursion depth exceeded at '{button} {element}'");
+        deadlib_log::warn!("noteskin lua actor recursion depth exceeded at '{button} {element}'");
         return Vec::new();
     }
 
     let visit_key = compiled::actor_visit_key(button, element);
     if !visiting.insert(visit_key.clone()) {
-        log::warn!("noteskin lua actor recursion loop detected at '{button} {element}'");
+        deadlib_log::warn!("noteskin lua actor recursion loop detected at '{button} {element}'");
         return Vec::new();
     }
 

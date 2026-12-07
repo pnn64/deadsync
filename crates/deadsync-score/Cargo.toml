@@ -11,7 +11,7 @@ chrono = "0.4.45"
 deadsync-chart = { path = "../deadsync-chart" }
 deadsync-core = { path = "../deadsync-core" }
 deadsync-rules = { path = "../deadsync-rules" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 deadlib-serialize = { path = "../deadlib-serialize" }
 deadlib-collection = { path = "../deadlib-collection" }
 

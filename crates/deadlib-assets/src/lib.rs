@@ -493,7 +493,7 @@ pub fn direct_texture_key_path(raw: &str, key: &str) -> Option<PathBuf> {
 
 pub fn open_image_fallback(path: &Path) -> deadlib_image_io::ImageResult<RgbaImage> {
     deadlib_image_io::open_reporting_format(path, |_, format| {
-        log::warn!("Graphic file '{}' is really {:?}", path.display(), format);
+        deadlib_log::warn!("Graphic file '{}' is really {:?}", path.display(), format);
     })
 }
 

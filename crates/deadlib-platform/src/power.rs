@@ -63,7 +63,7 @@ fn spawn_shutdown() -> io::Result<()> {
     target_os = "freebsd"
 )))]
 fn spawn_shutdown() -> io::Result<()> {
-    log::warn!("power::shutdown_host is not implemented for this platform");
+    deadlib_log::warn!("power::shutdown_host is not implemented for this platform");
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "shutdown not implemented for this platform",
@@ -84,7 +84,7 @@ fn spawn_cmd(mut cmd: std::process::Command) -> io::Result<()> {
     match cmd.spawn() {
         Ok(_child) => Ok(()),
         Err(e) => {
-            log::warn!("failed to spawn shutdown command: {e}");
+            deadlib_log::warn!("failed to spawn shutdown command: {e}");
             Err(e)
         }
     }

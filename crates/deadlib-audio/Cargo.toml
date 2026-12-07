@@ -9,7 +9,7 @@ deadlib-audio-decode = { path = "../deadlib-audio-decode" }
 deadlib-audio-resample = { path = "../deadlib-audio-resample" }
 deadlib-platform = { path = "../deadlib-platform" }
 deadlib-audio-core = { path = "../deadlib-audio-core" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 
 [target.'cfg(windows)'.dependencies]
 deadlib-audio-backend-wasapi = { path = "../deadlib-audio-backend-wasapi" }

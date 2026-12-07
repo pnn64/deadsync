@@ -9,7 +9,7 @@ deadlib-audio-decode = { path = "../deadlib-audio-decode" }
 deadlib-audio-core = { path = "../deadlib-audio-core" }
 deadlib-audio = { path = "../deadlib-audio" }
 deadsync-core = { path = "../deadsync-core" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

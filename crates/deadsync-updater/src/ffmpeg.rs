@@ -448,7 +448,7 @@ fn run_install(source: &'static FfmpegSource, generation: u64) {
             }
         };
         if worker_should_stop(generation) {
-            log::info!("ffmpeg install cancelled before archive fetch");
+            deadlib_log::info!("ffmpeg install cancelled before archive fetch");
             return;
         }
         let file_name = archive_file_name(archive.url);
@@ -506,11 +506,11 @@ fn run_install(source: &'static FfmpegSource, generation: u64) {
                 downloaded.push(dest);
             }
             Err(UpdaterError::Cancelled) => {
-                log::info!("ffmpeg download cancelled by user");
+                deadlib_log::info!("ffmpeg download cancelled by user");
                 return;
             }
             Err(err) => {
-                log::warn!("ffmpeg download failed: {err}");
+                deadlib_log::warn!("ffmpeg download failed: {err}");
                 set_phase_if_current(generation, error_phase(&err));
                 return;
             }
@@ -533,7 +533,7 @@ fn run_install(source: &'static FfmpegSource, generation: u64) {
             for archive in &downloaded {
                 let _ = fs::remove_file(archive);
             }
-            log::info!(
+            deadlib_log::info!(
                 "ffmpeg {} installed into {}",
                 source.version,
                 install_dir.display()
@@ -546,7 +546,7 @@ fn run_install(source: &'static FfmpegSource, generation: u64) {
             );
         }
         Err(err) => {
-            log::warn!("ffmpeg install failed: {err}");
+            deadlib_log::warn!("ffmpeg install failed: {err}");
             set_phase_if_current(generation, error_phase(&err));
         }
     }

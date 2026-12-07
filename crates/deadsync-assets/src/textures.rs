@@ -5,7 +5,7 @@ use deadlib_assets::{
 };
 use deadlib_render_core::{SamplerDesc, SamplerWrap, TextureBackend};
 use deadsync_config::dirs::AssetPaths;
-use log::warn;
+use deadlib_log::warn;
 use std::{
     collections::HashSet,
     fs,

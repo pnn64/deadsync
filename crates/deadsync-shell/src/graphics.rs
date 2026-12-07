@@ -336,7 +336,7 @@ pub fn begin_renderer_switch(
 ) {
     let window_state = prepare_renderer_switch_window(window, config);
     if let Err(error) = shell.fullscreen_state.restore() {
-        log::warn!("Failed to restore desktop before renderer switch: {error}");
+        deadlib_log::warn!("Failed to restore desktop before renderer switch: {error}");
     }
     dispose_renderer(backend, assets, dynamic_media);
     apply_renderer_switch_window_state(shell, window_state);

@@ -273,7 +273,7 @@ pub(super) fn movie_size(
             Ok(Some(size))
         }
         Err(error) => {
-            log::warn!("Song Lua movie metadata: {error}");
+            deadlib_log::warn!("Song Lua movie metadata: {error}");
             Ok(None)
         }
     }

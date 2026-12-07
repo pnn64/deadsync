@@ -7,7 +7,7 @@ use deadsync_config as config;
 use deadsync_profile::compat as profile;
 use deadsync_theme::Screen as Screen;
 use deadsync_theme_simply_love::screens::select_music;
-use log::warn;
+use deadlib_log::warn;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;

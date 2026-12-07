@@ -431,13 +431,13 @@ pub const fn early_rescore_hit_decision(
 #[inline(always)]
 #[must_use]
 pub fn timing_hit_log_enabled() -> bool {
-    log::log_enabled!(log::Level::Debug)
+    deadlib_log::log_enabled!(deadlib_log::Level::Debug)
 }
 
 #[inline(always)]
 #[must_use]
 pub fn gameplay_input_log_enabled() -> bool {
-    log::log_enabled!(log::Level::Debug)
+    deadlib_log::log_enabled!(deadlib_log::Level::Debug)
 }
 
 pub fn process_input_edges<Profile, OverlayActor, CapturedActor, StateDelta>(
@@ -460,7 +460,7 @@ pub fn process_input_edges<Profile, OverlayActor, CapturedActor, StateDelta>(
         let lane_idx = edge.lane.index();
         if lane_idx >= state.setup.num_cols {
             if input_log {
-                log::debug!(
+                deadlib_log::debug!(
                     "GAMEPLAY INPUT EDGE DROP: reason=lane_out_of_range lane={} num_cols={} source={:?} slot={} pressed={}",
                     lane_idx,
                     state.setup.num_cols,
@@ -481,7 +481,7 @@ pub fn process_input_edges<Profile, OverlayActor, CapturedActor, StateDelta>(
         }
         if song_time_ns_invalid(edge.event_music_time_ns) {
             if input_log {
-                log::debug!(
+                deadlib_log::debug!(
                     "GAMEPLAY INPUT EDGE DROP: reason=invalid_song_time lane={} source={:?} slot={} pressed={} captured_host_nanos={} pending={}",
                     lane_idx,
                     edge.source,
@@ -514,7 +514,7 @@ pub fn process_input_edges<Profile, OverlayActor, CapturedActor, StateDelta>(
             && !song_clock.mapped_audio
             && record_unmapped_input_clock_warning(edge.event_music_time_ns)
         {
-            log::warn!(
+            deadlib_log::warn!(
                 "GAMEPLAY INPUT CLOCK WARNING: reason=audio_map_unavailable lane={} source={:?} slot={} pressed={} edge_time_s={:.6} song_clock_time_s={:.6} captured_host_nanos={} current_time_s={:.6}",
                 lane_idx,
                 edge.source,
@@ -529,7 +529,7 @@ pub fn process_input_edges<Profile, OverlayActor, CapturedActor, StateDelta>(
         if input_log {
             let event_music_time = song_time_ns_to_seconds(edge.event_music_time_ns);
             if resolved_from_song_clock && !song_clock.mapped_audio {
-                log::debug!(
+                deadlib_log::debug!(
                     "GAMEPLAY INPUT CLOCK FALLBACK: reason=audio_map_unavailable lane={} source={:?} slot={} pressed={} edge_time_s={:.6} song_clock_time_s={:.6} captured_host_nanos={}",
                     lane_idx,
                     edge.source,
@@ -548,7 +548,7 @@ pub fn process_input_edges<Profile, OverlayActor, CapturedActor, StateDelta>(
                 edge.queued_at,
                 processed_at,
             );
-            log::debug!(
+            deadlib_log::debug!(
                 concat!(
                     "GAMEPLAY INPUT EDGE: lane={} source={:?} slot={} pressed={} ",
                     "lane_was_down={} slot_was_down={} judges_tap={} judges_lift={} ",
@@ -601,7 +601,7 @@ pub fn process_input_edges<Profile, OverlayActor, CapturedActor, StateDelta>(
                 .summary
                 .record_input_latency(latency);
             if latency.capture_to_process_us >= GAMEPLAY_INPUT_LATENCY_WARN_US {
-                log::debug!(
+                deadlib_log::debug!(
                     "Gameplay input latency spike: lane={} pressed={} source={:?} capture_store_us={} store_emit_us={} emit_queue_us={} queue_process_us={} capture_queue_us={} capture_process_us={} pending={} now_t={:.3} edge_t={:.3}",
                     lane_idx,
                     edge.pressed,
@@ -824,7 +824,7 @@ pub fn log_tap_judge_candidate(
         return;
     }
     let offset_music_ns = current_time_ns.saturating_sub(note_time_ns);
-    log::debug!(
+    deadlib_log::debug!(
         concat!(
             "GAMEPLAY TAP JUDGE: reason={}, player={}, lane={}, note_index={}, ",
             "note_col={}, note_type={:?}, note_row={}, current_row={}, beat={:.3}, ",
@@ -877,7 +877,7 @@ pub fn log_timing_hit_detail(
     let expected_stream_for_hit_s = event_time_s / rate + lead_in_s;
     let stream_delta_note_ms = (stream_pos_s - expected_stream_for_note_s) * 1000.0;
     let stream_delta_hit_ms = (stream_pos_s - expected_stream_for_hit_s) * 1000.0;
-    log::debug!(
+    deadlib_log::debug!(
         concat!(
             "TIMING HIT: grade={:?}, row={}, col={}, beat={:.3}, ",
             "song_offset_s={:.4}, global_offset_s={:.4}, ",

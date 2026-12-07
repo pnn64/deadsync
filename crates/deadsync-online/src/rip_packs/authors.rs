@@ -70,7 +70,7 @@ fn outcome(
     match fetched.and_then(|bytes| parse(&bytes)) {
         Ok(authors) => (AuthorsPhase::Ready, Some(authors), None),
         Err(error) => {
-            log::warn!("Rip Packs authors: no author list: {error}");
+            deadlib_log::warn!("Rip Packs authors: no author list: {error}");
             (AuthorsPhase::Error, None, Some(UNREACHABLE.to_owned()))
         }
     }

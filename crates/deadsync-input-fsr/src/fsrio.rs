@@ -74,7 +74,7 @@ mod imp {
     impl Transport for HidDevice {
         fn get_feature(&self, bytes: &mut [u8]) -> Result<usize, ()> {
             self.get_feature_report(bytes).map_err(|error| {
-                log::debug!("FSRio: get feature 0x{:02X}: {error}", bytes[0]);
+                deadlib_log::debug!("FSRio: get feature 0x{:02X}: {error}", bytes[0]);
             })
         }
 
@@ -82,13 +82,13 @@ mod imp {
             // Match ADP Tool's delay before configuration/property writes.
             std::thread::sleep(Duration::from_millis(2));
             self.send_feature_report(bytes).map_err(|error| {
-                log::warn!("FSRio: send feature 0x{:02X}: {error}", bytes[0]);
+                deadlib_log::warn!("FSRio: send feature 0x{:02X}: {error}", bytes[0]);
             })
         }
 
         fn write_output(&self, bytes: &[u8]) -> Result<usize, ()> {
             self.write(bytes).map_err(|error| {
-                log::warn!("FSRio: save configuration: {error}");
+                deadlib_log::warn!("FSRio: save configuration: {error}");
             })
         }
     }
@@ -96,7 +96,7 @@ mod imp {
     impl Drop for Device {
         fn drop(&mut self) {
             if self.config.flush(&self.handle, Instant::now()).is_err() {
-                log::warn!(
+                deadlib_log::warn!(
                     "FSRio: could not save pending configuration for {} before closing",
                     self.name
                 );
@@ -137,7 +137,7 @@ mod imp {
             let now = Instant::now();
             for device in &mut self.devices {
                 if device.config.save_if_due(&device.handle, now).is_err() {
-                    log::warn!(
+                    deadlib_log::warn!(
                         "FSRio: configuration save failed for {}; changes remain pending",
                         device.name
                     );
@@ -149,7 +149,7 @@ mod imp {
             let now = Instant::now();
             for device in &mut self.devices {
                 if device.config.flush(&device.handle, now).is_err() {
-                    log::warn!(
+                    deadlib_log::warn!(
                         "FSRio: configuration save failed for {}; changes remain pending",
                         device.name
                     );
@@ -272,7 +272,7 @@ mod imp {
                 };
                 let name = read_name_from_device(&handle).unwrap_or_else(|()| "FSR Pad".to_owned());
                 let Ok(config) = Configuration::read(&handle) else {
-                    log::warn!("FSRio: could not read configuration for {name}");
+                    deadlib_log::warn!("FSRio: could not read configuration for {name}");
                     continue;
                 };
                 let id = self.next_device_id;

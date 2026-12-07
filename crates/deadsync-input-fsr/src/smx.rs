@@ -174,22 +174,22 @@ impl Monitor {
         let pad = device.index;
         let info = smx::get_info(pad);
         if !info.connected {
-            log::trace!("SMX: set_threshold pad {pad} rejected (not connected)");
+            deadlib_log::trace!("SMX: set_threshold pad {pad} rejected (not connected)");
             return false;
         }
         let Some(mut config) = smx::get_config(pad) else {
-            log::trace!("SMX: set_threshold pad {pad} rejected (config unavailable)");
+            deadlib_log::trace!("SMX: set_threshold pad {pad} rejected (config unavailable)");
             return false;
         };
         let (panel, _) = VIEW_PANELS[button];
         if !is_fsr(&config) {
-            log::trace!("SMX: set_threshold pad {pad} rejected (load-cell pad uses pair edits)");
+            deadlib_log::trace!("SMX: set_threshold pad {pad} rejected (load-cell pad uses pair edits)");
             return false;
         }
         let settings = &mut config.panel_settings[panel];
 
         if info.firmware_version < 5 || !(MIN_FSR_THRESHOLD..=MAX_FSR_THRESHOLD).contains(&value) {
-            log::trace!(
+            deadlib_log::trace!(
                 "SMX: set_threshold pad {pad} panel {panel} rejected (fsr, fw {}, value {value} not in {MIN_FSR_THRESHOLD}..={MAX_FSR_THRESHOLD})",
                 info.firmware_version
             );
@@ -203,7 +203,7 @@ impl Monitor {
                 settings.fsr_low_threshold[s] = low;
             }
             Some(s) => {
-                log::trace!("SMX: set_threshold pad {pad} rejected (sensor {s} out of range)");
+                deadlib_log::trace!("SMX: set_threshold pad {pad} rejected (sensor {s} out of range)");
                 return false;
             }
             None => {
@@ -214,7 +214,7 @@ impl Monitor {
             }
         }
         smx::set_config(pad, config);
-        log::trace!("SMX: set_threshold pad {pad} panel {panel} sensor {sensor:?} -> {value}");
+        deadlib_log::trace!("SMX: set_threshold pad {pad} panel {panel} sensor {sensor:?} -> {value}");
         true
     }
 
@@ -233,21 +233,21 @@ impl Monitor {
         }
         let pad = device.index;
         if !smx::get_info(pad).connected {
-            log::trace!("SMX: set_threshold_pair pad {pad} rejected (not connected)");
+            deadlib_log::trace!("SMX: set_threshold_pair pad {pad} rejected (not connected)");
             return false;
         }
         let Some(mut config) = smx::get_config(pad) else {
-            log::trace!("SMX: set_threshold_pair pad {pad} rejected (config unavailable)");
+            deadlib_log::trace!("SMX: set_threshold_pair pad {pad} rejected (config unavailable)");
             return false;
         };
         let (panel, _) = VIEW_PANELS[button];
         if is_fsr(&config) {
-            log::trace!("SMX: set_threshold_pair pad {pad} rejected (fsr pad)");
+            deadlib_log::trace!("SMX: set_threshold_pair pad {pad} rejected (fsr pad)");
             return false;
         }
         let range = MIN_LOADCELL_THRESHOLD..=MAX_LOADCELL_THRESHOLD;
         if !range.contains(&press) || !range.contains(&release) || release >= press {
-            log::trace!(
+            deadlib_log::trace!(
                 "SMX: set_threshold_pair pad {pad} panel {panel} rejected (press {press} / release {release} invalid)"
             );
             return false;
@@ -256,7 +256,7 @@ impl Monitor {
         settings.load_cell_high_threshold = press as u8;
         settings.load_cell_low_threshold = release as u8;
         smx::set_config(pad, config);
-        log::trace!(
+        deadlib_log::trace!(
             "SMX: set_threshold_pair pad {pad} panel {panel} -> press {press} release {release}"
         );
         true
@@ -288,7 +288,7 @@ impl Monitor {
             config.enabled_sensors[byte] &= !mask;
         }
         smx::set_config(pad, config);
-        log::trace!("SMX: set_sensor_enabled pad {pad} panel {panel} sensor {sensor} -> {enabled}");
+        deadlib_log::trace!("SMX: set_sensor_enabled pad {pad} panel {panel} sensor {sensor} -> {enabled}");
         true
     }
 
@@ -304,7 +304,7 @@ impl Monitor {
         };
         config.auto_calibration_max_tare = if enabled { 0xFFFF } else { 0 };
         smx::set_config(pad, config);
-        log::trace!("SMX: set_auto_recalibration pad {pad} -> {enabled}");
+        deadlib_log::trace!("SMX: set_auto_recalibration pad {pad} -> {enabled}");
         true
     }
 
@@ -321,7 +321,7 @@ impl Monitor {
         };
         config.panel_debounce_us = micros;
         smx::set_config(pad, config);
-        log::trace!("SMX: set_debounce_micros pad {pad} -> {micros}us");
+        deadlib_log::trace!("SMX: set_debounce_micros pad {pad} -> {micros}us");
         true
     }
 
@@ -548,7 +548,7 @@ const fn sensor_enabled(config: &SmxConfig, panel: usize, sensor: usize) -> bool
 fn fsr_config_for_edit(pad: usize, op: &str) -> Option<SmxConfig> {
     let info = smx::get_info(pad);
     if !info.connected || info.firmware_version < 5 {
-        log::trace!(
+        deadlib_log::trace!(
             "SMX: {op} pad {pad} rejected (connected={}, fw {})",
             info.connected,
             info.firmware_version
@@ -556,11 +556,11 @@ fn fsr_config_for_edit(pad: usize, op: &str) -> Option<SmxConfig> {
         return None;
     }
     let Some(config) = smx::get_config(pad) else {
-        log::trace!("SMX: {op} pad {pad} rejected (config unavailable)");
+        deadlib_log::trace!("SMX: {op} pad {pad} rejected (config unavailable)");
         return None;
     };
     if !is_fsr(&config) {
-        log::trace!("SMX: {op} pad {pad} rejected (load-cell pad)");
+        deadlib_log::trace!("SMX: {op} pad {pad} rejected (load-cell pad)");
         return None;
     }
     Some(config)

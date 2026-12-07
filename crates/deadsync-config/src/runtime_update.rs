@@ -27,7 +27,7 @@ use deadsync_core::audio::AudioMixLevels;
 use deadsync_core::color::DifficultyColorScheme;
 use deadsync_core::lights::{DriverKind as LightsDriverKind, GameplayPadLightMode};
 use deadsync_input::devices::SmxPadPreset;
-use log::warn;
+use deadlib_log::warn;
 use null_or_die::{BiasKernel, GraphOrientation, KernelTarget};
 
 macro_rules! update_config_fn {
@@ -368,7 +368,7 @@ pub fn update_theme_color(index: i32) -> bool {
 }
 
 pub fn update_log_level(level: crate::theme::LogLevel) {
-    log::set_max_level(level.as_level_filter());
+    deadlib_log::set_max_level(level.as_level_filter());
     if RUNTIME_CONFIG.update_log_level(level) {
         save_without_keymaps();
     }

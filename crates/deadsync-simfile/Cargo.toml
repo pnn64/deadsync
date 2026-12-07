@@ -13,7 +13,7 @@ bincode = { package = "deadlib-bincode", version = "=2.0.1", path = "../deadlib-
 deadsync-chart = { path = "../deadsync-chart" }
 deadsync-core = { path = "../deadsync-core" }
 deadsync-rules = { path = "../deadsync-rules" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 rssp = { git = "https://github.com/pnn64/rssp", branch = "main" }
 
 [dev-dependencies]

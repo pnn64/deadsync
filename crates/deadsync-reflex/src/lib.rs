@@ -87,7 +87,7 @@ pub fn start(
                 "RE:Flex settings {}: {e}; service disabled, file preserved",
                 path.display()
             );
-            log::error!("{error}");
+            deadlib_log::error!("{error}");
             (
                 Config {
                     enabled: false,
@@ -142,7 +142,7 @@ impl Service {
         if r.diagnostics.last() == Some(&message) {
             return;
         }
-        log::warn!("{message}");
+        deadlib_log::warn!("{message}");
         if r.diagnostics.len() == 16 {
             r.diagnostics.remove(0);
         }
@@ -255,7 +255,7 @@ pub fn host_action(id: PadDeviceId, action: HostPadAction) -> bool {
         }
         drop(r);
         refresh();
-        log::info!(
+        deadlib_log::info!(
             "RE:Flex {} reassigned from P{} to P{}",
             d.serial,
             old + 1,

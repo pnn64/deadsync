@@ -8,7 +8,7 @@ use super::{
 };
 use deadlib_platform::input::{PadCode, PadDir, PadEvent, PadId};
 use hidparser::{Report, ReportField, VariableField, parse_report_descriptor};
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;

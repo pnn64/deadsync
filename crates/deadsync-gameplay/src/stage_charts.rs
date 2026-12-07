@@ -3,7 +3,7 @@
 use crate::{GameplayInputPlayStyle, GameplayInputPlayerSide, gameplay_player_side_index};
 use deadsync_chart::{ChartData, GameplayChartData, SongData};
 use deadsync_core::input::MAX_PLAYERS;
-use log::warn;
+use deadlib_log::warn;
 use std::sync::Arc;
 
 pub struct GameplayChartEntryPlan {

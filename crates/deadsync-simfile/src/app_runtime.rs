@@ -19,7 +19,7 @@ use crate::song::{ParseSongOptions, SongAnalyzer, SongParseScratch};
 use deadsync_chart::{
     GameplayChartData, SongBackgroundChange, SongData, background::expand_random_background_changes,
 };
-use log::{debug, info, warn};
+use deadlib_log::{debug, info, warn};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -76,7 +76,7 @@ pub fn scan_and_load_songs_with_progress_counts<F>(
     let cache_dir = env.cache_dir.clone();
     let parse_options = parse_song_options();
     let analyzer = SongAnalyzer::new(&parse_options);
-    let capture_debug_logs = log::log_enabled!(log::Level::Debug);
+    let capture_debug_logs = deadlib_log::log_enabled!(deadlib_log::Level::Debug);
     scan_and_load_songs_with_progress_counts_runtime(
         env,
         mode,
@@ -110,7 +110,7 @@ pub fn reload_song_dirs_with_progress_counts<F>(
     let cache_dir = env.cache_dir.clone();
     let parse_options = parse_song_options();
     let analyzer = SongAnalyzer::new(&parse_options);
-    let capture_debug_logs = log::log_enabled!(log::Level::Debug);
+    let capture_debug_logs = deadlib_log::log_enabled!(deadlib_log::Level::Debug);
     reload_song_dirs_with_progress_counts_runtime(
         env,
         dirs,

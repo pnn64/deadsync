@@ -47,14 +47,19 @@ fn native_level(level: log::Level) -> Level {
     }
 }
 
-// Keep the ecosystem log facade at the integration boundary so third-party
-// records, the configured global max level, and direct startup records all
-// retain their existing semantics.
+// Keep the ecosystem facade only as an adapter for external record producers.
+// Native producers dispatch straight to the same Logger, sharing its filter,
+// thread-local context, output and synchronous flush policy.
+#[inline]
+fn platform_target_enabled(level: Level, target: &str) -> bool {
+    LOG_FILTER.enabled(level, target)
+}
+
 struct PlatformFilter;
 impl RecordFilter for PlatformFilter {
     #[inline]
     fn enabled(&self, level: Level, target: &str) -> bool {
-        LOG_FILTER.enabled(level, target)
+        platform_target_enabled(level, target)
     }
 }
 
@@ -263,13 +268,12 @@ fn open_log_file(path: &Path) -> Option<File> {
 }
 
 fn emit_info_line(message: &str) {
-    let args = format_args!("{message}");
-    let record = log::Record::builder()
-        .args(args)
-        .level(log::Level::Info)
-        .target("startup")
-        .build();
-    log::logger().log(&record);
+    // Startup diagnostics intentionally bypass the configured ceiling.
+    deadlib_log::logger().log(Record::new(
+        Level::Info,
+        "startup",
+        format_args!("{message}"),
+    ));
 }
 
 #[cfg(target_os = "linux")]
@@ -440,13 +444,29 @@ pub fn write_report_block(title: &str, lines: &[String]) {
     }
 }
 
+fn forward_max_level(level: LevelFilter) {
+    let external = match level {
+        LevelFilter::Off => log::LevelFilter::Off,
+        LevelFilter::Error => log::LevelFilter::Error,
+        LevelFilter::Warn => log::LevelFilter::Warn,
+        LevelFilter::Info => log::LevelFilter::Info,
+        LevelFilter::Debug => log::LevelFilter::Debug,
+        LevelFilter::Trace => log::LevelFilter::Trace,
+    };
+    log::set_max_level(external);
+}
+
 pub fn init(file_logging_enabled: bool, log_file_path: PathBuf) {
     FILE_LOGGING_ENABLED.store(file_logging_enabled, Ordering::Relaxed);
     let path = LOG_FILE_PATH.get_or_init(|| log_file_path);
     reset_log_file(path);
     let logger = LOGGER.get_or_init(|| native_logger(TeeWriter::new()));
-    if log::set_logger(logger).is_ok() {
-        log::set_max_level(log::LevelFilter::Trace);
+    if deadlib_log::set_logger_with_static_policy(&logger.0, platform_target_enabled).is_ok() {
+        if log::set_logger(logger).is_ok() {
+            deadlib_log::set_max_level_hook(forward_max_level)
+                .expect("only the platform installs the ecosystem logging bridge");
+        }
+        deadlib_log::set_max_level(LevelFilter::Trace);
     }
 }
 

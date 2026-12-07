@@ -357,7 +357,7 @@ fn rollback(executed: &[&Op]) -> bool {
                 }
             }
             Err(e) => {
-                log::warn!(
+                deadlib_log::warn!(
                     "updater rollback: failed to restore '{}' -> '{}': {e}",
                     op.target.display(),
                     op.staged.display(),
@@ -375,7 +375,7 @@ fn rollback(executed: &[&Op]) -> bool {
                     }
                 }
                 Err(e) => {
-                    log::warn!(
+                    deadlib_log::warn!(
                         "updater rollback: failed to restore backup '{}' -> '{}': {e}",
                         op.backup.display(),
                         op.target.display(),
@@ -423,7 +423,7 @@ pub fn apply_tar_gz(archive_path: &Path, exe_dir: &Path) -> Result<ApplyOutcome,
             let _ = fs::remove_file(apply_journal::journal_path(exe_dir));
             let _ = fs::remove_dir_all(&journal.staging_dir);
         } else {
-            log::warn!(
+            deadlib_log::warn!(
                 "updater apply failed AND rollback was incomplete; \
                  leaving journal at '{}' for next-launch recovery: {}",
                 apply_journal::journal_path(exe_dir).display(),
@@ -479,14 +479,14 @@ fn clear_quarantine(path: &Path) {
     {
         Ok(status) if status.success() => {}
         Ok(status) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "macOS quarantine cleanup returned status {} for '{}'",
                 status,
                 path.display()
             );
         }
         Err(err) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "macOS quarantine cleanup failed for '{}': {}",
                 path.display(),
                 err

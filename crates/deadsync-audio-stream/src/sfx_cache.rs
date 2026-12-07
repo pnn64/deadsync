@@ -1,7 +1,7 @@
 use crate::mix::ASSIST_TICK_BUS;
 use deadlib_audio::stream::{OutputFormat, load_and_resample_sfx, load_and_resample_wav_sfx};
 use deadlib_audio_core::{MixBus, MixControls, QueuedSfx, SfxPan, SfxSender, SfxVoiceControl};
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

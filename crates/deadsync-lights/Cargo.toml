@@ -6,7 +6,7 @@ license = "GPL-3.0"
 
 [dependencies]
 deadsync-core = { path = "../deadsync-core" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

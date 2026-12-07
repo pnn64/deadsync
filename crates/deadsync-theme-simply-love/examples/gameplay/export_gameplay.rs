@@ -134,13 +134,13 @@ fn workspace_root() -> PathBuf {
 }
 
 struct Logger;
-impl log::Log for Logger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Warn
+impl deadlib_log::Log for Logger {
+    fn enabled(&self, level: deadlib_log::Level, _: &str) -> bool {
+        level <= deadlib_log::Level::Warn
     }
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            eprintln!("{}: {}", record.level(), record.args());
+    fn log(&self, record: deadlib_log::Record<'_>) {
+        if self.enabled(record.level, record.target) {
+            eprintln!("{}: {}", record.level, record.args);
         }
     }
     fn flush(&self) {}
@@ -165,8 +165,8 @@ fn run() -> Result<()> {
     let Some(options) = options(std::env::args().skip(1))? else {
         return Ok(());
     };
-    log::set_logger(&Logger).map_err(|e| e.to_string())?;
-    log::set_max_level(log::LevelFilter::Warn);
+    deadlib_log::set_logger(&Logger).map_err(|e| e.to_string())?;
+    deadlib_log::set_max_level(deadlib_log::LevelFilter::Warn);
     let isolated = tempfile::tempdir()?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let dirs = deadsync_config::dirs::AppDirs {

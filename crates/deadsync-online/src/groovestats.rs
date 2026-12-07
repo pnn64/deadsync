@@ -213,17 +213,17 @@ pub fn warn_submit_skip(
     chart_hash: &str,
     reason: &str,
 ) {
-    log::warn!("Skipping {service_name} submit for {side:?} ({chart_hash}): {reason}.");
+    deadlib_log::warn!("Skipping {service_name} submit for {side:?} ({chart_hash}): {reason}.");
 }
 
 #[inline(always)]
 pub fn log_global_submit_skip(service_name: &str, log: GrooveStatsAutosubmitLog) {
     match log.level {
         GrooveStatsAutosubmitLogLevel::Debug => {
-            log::debug!("Skipping {service_name} submit: {}.", log.reason);
+            deadlib_log::debug!("Skipping {service_name} submit: {}.", log.reason);
         }
         GrooveStatsAutosubmitLogLevel::Warn => {
-            log::warn!("Skipping {service_name} submit: {}.", log.reason);
+            deadlib_log::warn!("Skipping {service_name} submit: {}.", log.reason);
         }
     }
 }
@@ -236,7 +236,7 @@ pub fn log_player_submit_skip(
     log: GrooveStatsAutosubmitLog,
 ) {
     match log.level {
-        GrooveStatsAutosubmitLogLevel::Debug => log::debug!(
+        GrooveStatsAutosubmitLogLevel::Debug => deadlib_log::debug!(
             "Skipping {service_name} submit for {:?} ({}): {}.",
             side,
             chart_hash,
@@ -474,7 +474,7 @@ pub fn runtime_init_with_default_log(enabled: bool, boogiestats_active: bool) {
     let service = Service::from_boogiestats_active(boogiestats_active);
     if enabled {
         let service_name = service_name(service);
-        log::debug!("Initializing {service_name} network check...");
+        deadlib_log::debug!("Initializing {service_name} network check...");
     }
     runtime_init(enabled, service, log_probe_transition);
 }
@@ -483,7 +483,7 @@ pub fn log_probe_transition(log: Option<ConnectionProbeLog>) {
     match log {
         Some(ConnectionProbeLog::Connected { service, services }) => {
             let service_name = service_name(service);
-            log::info!(
+            deadlib_log::info!(
                 "Connected to {service_name} (scores={}, leaderboards={}, autosubmit={}).",
                 services.get_scores,
                 services.leaderboard,
@@ -492,19 +492,19 @@ pub fn log_probe_transition(log: Option<ConnectionProbeLog>) {
         }
         Some(ConnectionProbeLog::MachineOffline { service }) => {
             let service_name = service_name(service);
-            log::warn!("{service_name} servicesResult != OK.");
+            deadlib_log::warn!("{service_name} servicesResult != OK.");
         }
         Some(ConnectionProbeLog::Timeout { service }) => {
             let service_name = service_name(service);
-            log::warn!("{service_name} connectivity check timed out.");
+            deadlib_log::warn!("{service_name} connectivity check timed out.");
         }
         Some(ConnectionProbeLog::InvalidResponse { service, error }) => {
             let service_name = service_name(service);
-            log::warn!("Failed to parse {service_name} response: {error}");
+            deadlib_log::warn!("Failed to parse {service_name} response: {error}");
         }
         Some(ConnectionProbeLog::CannotConnect { service, error }) => {
             let service_name = service_name(service);
-            log::warn!("HTTP error to {service_name}: {error}");
+            deadlib_log::warn!("HTTP error to {service_name}: {error}");
         }
         None => {}
     }
@@ -2444,7 +2444,7 @@ pub fn begin_ready_submit_retry_request(
     let request = take_ready_submit_retry_request(hash, side, manual, token)?;
     set_submit_ui_status(side, hash, token, GrooveStatsSubmitUiStatus::Submitting);
     arm_submit_event_ui(side, hash, token);
-    log::debug!("Retrying {service_name} submit for {side:?} ({hash}).");
+    deadlib_log::debug!("Retrying {service_name} submit for {side:?} ({hash}).");
     Some(request)
 }
 
@@ -3118,9 +3118,9 @@ pub fn submit_request(
     ) {
         Ok(success) => {
             if success.body_snippet.is_empty() {
-                log::debug!("{service_name} submit success");
+                deadlib_log::debug!("{service_name} submit success");
             } else {
-                log::debug!(
+                deadlib_log::debug!(
                     "{service_name} submit success body='{}'",
                     success.body_snippet.as_str()
                 );
@@ -3161,7 +3161,7 @@ where
                     GrooveStatsSubmitPlayerResponse::Missing => {
                         summary.rejected += 1;
                         let _ = reject_submit_player_response(player);
-                        log::warn!(
+                        deadlib_log::warn!(
                             "{service_name} submit response omitted player{} for {:?} ({}).",
                             player.slot,
                             player.side,
@@ -3173,7 +3173,7 @@ where
                     GrooveStatsSubmitPlayerResponse::HashMismatch { actual_chart_hash } => {
                         summary.rejected += 1;
                         let _ = reject_submit_player_response(player);
-                        log::warn!(
+                        deadlib_log::warn!(
                             "{service_name} submit response hash mismatch for {:?}: expected {}, got {}.",
                             player.side,
                             player.chart_hash,
@@ -3187,7 +3187,7 @@ where
                 summary.accepted += 1;
                 let _ = complete_submit_player_success(player, player_response);
                 accepted_player(player, player_response);
-                log::debug!(
+                deadlib_log::debug!(
                     "{service_name} submit succeeded for {:?} ({}) result='{}'",
                     player.side,
                     player.chart_hash,
@@ -3201,7 +3201,7 @@ where
             for player in &job.players {
                 summary.failed += 1;
                 let _ = complete_submit_player_failure(player, status);
-                log::warn!(
+                deadlib_log::warn!(
                     "{service_name} submit failed for {:?} ({}) status={:?}: {}",
                     player.side,
                     player.chart_hash,

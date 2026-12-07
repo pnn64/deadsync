@@ -268,25 +268,25 @@ fn trace_capacity_growth<Profile, OverlayActor, CapturedActor, StateDelta>(
         .collect_capacity_growth(&snapshot, &mut events);
     for event in events.iter().take(event_count).flatten() {
         match event.kind {
-            GameplayCapacityTraceKind::PendingEdges => log::debug!(
+            GameplayCapacityTraceKind::PendingEdges => deadlib_log::debug!(
                 "Gameplay vec growth frame={frame}: pending_edges capacity {} -> {} (len={})",
                 event.old_capacity,
                 event.new_capacity,
                 event.len
             ),
-            GameplayCapacityTraceKind::ReplayEdges => log::debug!(
+            GameplayCapacityTraceKind::ReplayEdges => deadlib_log::debug!(
                 "Gameplay vec growth frame={frame}: replay_edges capacity {} -> {} (len={})",
                 event.old_capacity,
                 event.new_capacity,
                 event.len
             ),
-            GameplayCapacityTraceKind::DecayingHoldIndices => log::debug!(
+            GameplayCapacityTraceKind::DecayingHoldIndices => deadlib_log::debug!(
                 "Gameplay vec growth frame={frame}: decaying_hold_indices capacity {} -> {} (len={})",
                 event.old_capacity,
                 event.new_capacity,
                 event.len
             ),
-            GameplayCapacityTraceKind::DensityGraphLifePoints(player) => log::debug!(
+            GameplayCapacityTraceKind::DensityGraphLifePoints(player) => deadlib_log::debug!(
                 "Gameplay vec growth frame={frame}: density_graph_life_points[{player}] capacity {} -> {} (len={})",
                 event.old_capacity,
                 event.new_capacity,
@@ -318,13 +318,13 @@ pub fn trace_gameplay_update<Profile, OverlayActor, CapturedActor, StateDelta>(
     let phases = frame.phases;
 
     if pending_len >= GAMEPLAY_INPUT_BACKLOG_WARN {
-        log::debug!(
+        deadlib_log::debug!(
             "Gameplay input backlog: frame={frame_counter}, pending_edges={pending_len}, replay_edges={replay_edges_len}"
         );
     }
 
     if frame.slow {
-        log::debug!(
+        deadlib_log::debug!(
             "Gameplay slow frame={} t={:.3}s total={:.3}ms hot={}({:.3}ms) pending={} decays={} phases_ms=[pre:{:.3} auto:{:.3} input:{:.3} held:{:.3} holds:{:.3} decay:{:.3} vis:{:.3} spawn:{:.3} mine:{:.3} tmiss:{:.3} cull:{:.3} judged:{:.3} density:{:.3} danger:{:.3} other:{:.3}] input_sub_ms=[queue:{:.3} state:{:.3} glow:{:.3} judge:{:.3} roll:{:.3}] density_sub_ms=[sample:{:.3}]",
             frame_counter,
             music_time_sec,
@@ -357,7 +357,7 @@ pub fn trace_gameplay_update<Profile, OverlayActor, CapturedActor, StateDelta>(
         );
     }
 
-    if log::log_enabled!(log::Level::Trace)
+    if deadlib_log::log_enabled!(deadlib_log::Level::Trace)
         && state.control.update_trace.summary.should_log_summary()
     {
         let summary = state.control.update_trace.summary;
@@ -368,7 +368,7 @@ pub fn trace_gameplay_update<Profile, OverlayActor, CapturedActor, StateDelta>(
         let summary_input_latency = summary.input_latency;
         let summary_peak_pending_edges = summary.peak_pending_edges;
         let (summary_hot_name, summary_hot_us) = gameplay_update_hot_phase(&summary_max_phase);
-        log::trace!(
+        deadlib_log::trace!(
             "Gameplay trace summary: frames={} slow={} max_total={:.3}ms max_hot={}({:.3}ms) peak_pending={} input_sub_max_ms=[queue:{:.3} state:{:.3} glow:{:.3} judge:{:.3} roll:{:.3}] input_latency_us=[samples:{} cap_store_avg:{:.1} cap_store_max:{} store_emit_avg:{:.1} store_emit_max:{} emit_queue_avg:{:.1} emit_queue_max:{} queue_proc_avg:{:.1} queue_proc_max:{} cap_proc_avg:{:.1} cap_proc_max:{}] density_sub_max_ms=[sample:{:.3}] other_max={:.3}",
             summary_frames,
             summary_slow_frames,

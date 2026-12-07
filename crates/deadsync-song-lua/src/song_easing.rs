@@ -33,7 +33,7 @@ impl SongRuntime {
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
         if elapsed_ms >= 1000. {
             let stats = output.stats;
-            log::info!(
+            deadlib_log::info!(
                 "Song lua read_eases timing: unit={unit:?} entries={} function_targets={} overlay_capture_attempts={} overlay_capture_outputs={} player_eases={} overlay_eases={} unsupported_function_eases={} probe_ms={:.3} overlay_capture_ms={:.3} elapsed_ms={elapsed_ms:.3}",
                 stats.entry_count,
                 stats.function_targets,
@@ -81,7 +81,7 @@ impl SongRuntime {
             }
             Ok(_) => {}
             Err(error) => {
-                log::debug!("Skipping song lua note-column position function ease capture: {error}")
+                deadlib_log::debug!("Skipping song lua note-column position function ease capture: {error}")
             }
         }
         let started = std::time::Instant::now();
@@ -117,7 +117,7 @@ impl SongRuntime {
             let capture_ms = started.elapsed().as_secs_f64() * 1000.;
             stats.overlay_capture_ms += capture_ms;
             if capture_ms >= 1000. {
-                log::info!(
+                deadlib_log::info!(
                     "Slow song lua function ease capture: unit={:?} start={:.3} limit={:.3} span={:?} from={:.3} to={:.3} easing={:?} probe_actors={} overlays={} capture_ms={capture_ms:.3}",
                     input.unit,
                     input.start,
@@ -144,7 +144,7 @@ impl SongRuntime {
                         &input.easing,
                         &probe.methods,
                     );
-                    log::debug!("Unsupported song lua function ease capture: {detail}");
+                    deadlib_log::debug!("Unsupported song lua function ease capture: {detail}");
                     Decision::Skip
                 }
             };

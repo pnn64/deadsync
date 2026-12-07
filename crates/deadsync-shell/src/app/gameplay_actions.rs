@@ -7,7 +7,7 @@ use deadsync_online::gameplay_lobby::{GAMEPLAY_SCREEN_NAME, GameplayLobbyAction}
 use deadsync_online::lobbies;
 use deadsync_song_lua::gameplay_session::SongLuaGameplayEffect;
 use deadsync_theme::app_requests::gameplay_exit_screen;
-use log::warn;
+use deadlib_log::warn;
 use deadlib_window::event_loop::ActiveEventLoop;
 
 const MAX_TRANSITION_LOBBY_EFFECTS: usize = 3;

@@ -615,7 +615,7 @@ impl Timer {
             )
         };
         if result == WAIT_FAILED {
-            log::warn!(
+            deadlib_log::warn!(
                 "Win32 message wait failed: {}",
                 std::io::Error::last_os_error()
             );

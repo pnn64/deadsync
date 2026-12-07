@@ -29,7 +29,7 @@ fn with_fallback(
     match portal {
         Ok(selection) => Ok(selection),
         Err(portal_error) => {
-            log::debug!("Folder portal failed; trying Zenity: {portal_error}");
+            deadlib_log::debug!("Folder portal failed; trying Zenity: {portal_error}");
             fallback().map_err(|error| {
                 DialogError::new(format!(
                     "Folder portal failed: {portal_error}; Zenity failed: {error}"

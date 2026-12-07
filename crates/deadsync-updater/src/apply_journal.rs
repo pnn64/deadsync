@@ -431,7 +431,7 @@ pub fn recover(exe_dir: &Path) -> RecoveryReport {
             // act on it, but make the situation visible: silently
             // ignoring it means a stuck install never produces any
             // signal in deadsync.log.
-            log::warn!(
+            deadlib_log::warn!(
                 "updater: journal at '{}' could not be loaded ({e}); leaving in place",
                 journal_path(exe_dir).display(),
             );
@@ -439,7 +439,7 @@ pub fn recover(exe_dir: &Path) -> RecoveryReport {
         }
     };
     if let Err(e) = journal.validate(exe_dir) {
-        log::warn!(
+        deadlib_log::warn!(
             "updater: journal at '{}' failed validation ({e}); leaving in place",
             journal_path(exe_dir).display(),
         );

@@ -1,5 +1,5 @@
 use bincode::{Decode, Encode};
-use log::warn;
+use deadlib_log::warn;
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt::Write;
 use std::fs;

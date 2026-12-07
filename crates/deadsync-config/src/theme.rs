@@ -1530,13 +1530,13 @@ impl LogLevel {
     }
 
     #[must_use]
-    pub const fn as_level_filter(self) -> log::LevelFilter {
+    pub const fn as_level_filter(self) -> deadlib_log::LevelFilter {
         match self {
-            Self::Error => log::LevelFilter::Error,
-            Self::Warn => log::LevelFilter::Warn,
-            Self::Info => log::LevelFilter::Info,
-            Self::Debug => log::LevelFilter::Debug,
-            Self::Trace => log::LevelFilter::Trace,
+            Self::Error => deadlib_log::LevelFilter::Error,
+            Self::Warn => deadlib_log::LevelFilter::Warn,
+            Self::Info => deadlib_log::LevelFilter::Info,
+            Self::Debug => deadlib_log::LevelFilter::Debug,
+            Self::Trace => deadlib_log::LevelFilter::Trace,
         }
     }
 }

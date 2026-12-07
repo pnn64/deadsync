@@ -24,7 +24,7 @@ use deadsync_theme::{
 };
 use deadsync_theme_simply_love::screens::{options, select_music};
 use deadsync_theme::select_music::DensityGraphSlot;
-use log::{debug, error, info};
+use deadlib_log::{debug, error, info};
 use std::error::Error;
 use std::time::Instant;
 use deadlib_window::{dpi::PhysicalSize, event_loop::ActiveEventLoop};

@@ -522,7 +522,7 @@ fn add_controller(ctx: &mut Ctx, controller: RawGameController) {
     let vendor_id = controller.HardwareVendorId().ok();
     let product_id = controller.HardwareProductId().ok();
     if ctx.host.device_claimed(vendor_id, product_id) {
-        log::debug!(
+        deadlib_log::debug!(
             "WGI: ignoring pad (vid={vendor_id:04x?} pid={product_id:04x?}); claimed by another input provider"
         );
         return;
@@ -858,7 +858,7 @@ fn register_hotplug_handler<T>(
     match register() {
         Ok(token) => Some(token),
         Err(err) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "WGI {label} handler registration failed ({err}); controller hotplug events disabled"
             );
             None

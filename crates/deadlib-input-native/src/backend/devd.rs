@@ -1,4 +1,4 @@
-use log::warn;
+use deadlib_log::warn;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::fd::RawFd;

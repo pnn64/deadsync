@@ -131,9 +131,9 @@ fn install_panic_hook() {
         );
         let payload = panic_payload(info);
         let backtrace = Backtrace::force_capture();
-        log::error!("Panic on thread '{thread_name}' at {location}: {payload}");
-        log::error!("{backtrace}");
-        log::logger().flush();
+        deadlib_log::error!("Panic on thread '{thread_name}' at {location}: {payload}");
+        deadlib_log::error!("{backtrace}");
+        deadlib_log::logger().flush();
     }));
 }
 
@@ -182,11 +182,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map_err(std::io::Error::other)?;
     install_panic_hook();
     // Startup default when config is missing or malformed.
-    log::set_max_level(log::LevelFilter::Warn);
+    deadlib_log::set_max_level(deadlib_log::LevelFilter::Warn);
 
     if let Some(request) = cli.apply_update.clone() {
         let code = deadsync_updater::cli::run_apply_helper(request);
-        log::logger().flush();
+        deadlib_log::logger().flush();
         std::process::exit(code);
     }
 
@@ -198,11 +198,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(()) => 0,
             Err(err) => {
                 eprintln!("Update failed: {err}");
-                log::error!("Command-line update failed: {err}");
+                deadlib_log::error!("Command-line update failed: {err}");
                 1
             }
         };
-        log::logger().flush();
+        deadlib_log::logger().flush();
         std::process::exit(code);
     }
 
@@ -210,14 +210,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::runtime::get();
     if let Some(case) = live_case.as_ref() {
         case.validate_config(&cfg).map_err(std::io::Error::other)?;
-        log::info!(
+        deadlib_log::info!(
             "Loaded deterministic performance case '{}' from isolated data root '{}'",
             case.name(),
             case.data_dir().display()
         );
     }
     deadsync_updater::action::set_install_enabled(cfg.updater_install_enabled);
-    log::set_max_level(cfg.log_level.as_level_filter());
+    deadlib_log::set_max_level(cfg.log_level.as_level_filter());
     logging::write_startup_report(
         StartupBuildInfo {
             name: "deadsync",
@@ -229,7 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     if cli.restart {
-        log::info!(
+        deadlib_log::info!(
             "Restarted after self-update to {}",
             deadsync_version::current_tag()
         );
@@ -243,7 +243,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = cli.cleanup_old.as_deref();
         let report = deadsync_updater::apply_journal::recover(&exe_dir);
         if report.journal_removed {
-            log::info!(
+            deadlib_log::info!(
                 "Updater recovery: backups_removed={} backups_restored={} installed_removed={} staging_removed={}",
                 report.backups_removed,
                 report.backups_restored,
@@ -257,7 +257,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         deadsync_updater::state::load_persisted_cache();
     }
     if cli.no_update_check || live_case.is_some() {
-        log::info!("Startup update check disabled");
+        deadlib_log::info!("Startup update check disabled");
     } else {
         deadsync_updater::state::spawn_startup_check();
     }
@@ -324,7 +324,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into());
             }
             // The game can run without audio; log the error and continue.
-            log::error!("Failed to initialize audio runtime: {e}");
+            deadlib_log::error!("Failed to initialize audio runtime: {e}");
             (
                 deadsync_audio_stream::AudioControl::without_audio(),
                 deadsync_audio_stream::MusicClock::without_audio(),

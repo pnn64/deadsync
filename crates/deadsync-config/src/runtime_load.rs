@@ -9,7 +9,7 @@ use crate::runtime::{
 use crate::runtime_state::PublishedConfigEffects;
 use crate::update::dedicated_menu_navigation_label;
 use deadlib_platform::logging;
-use log::{info, warn};
+use deadlib_log::{info, warn};
 
 #[must_use]
 pub fn bootstrap_log_to_file() -> bool {

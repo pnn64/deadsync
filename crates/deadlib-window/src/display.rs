@@ -4,8 +4,8 @@ use crate::{
 };
 pub use deadlib_platform::display::FullscreenType;
 #[cfg(not(target_os = "windows"))]
-use log::info;
-use log::warn;
+use deadlib_log::info;
+use deadlib_log::warn;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
@@ -456,7 +456,7 @@ mod platform {
             let mode = &self.fullscreen;
             // SAFETY: For a display DEVMODEW the second union contains dmDisplayFlags.
             let flags = unsafe { mode.Anonymous2.dmDisplayFlags };
-            log::info!(
+            deadlib_log::info!(
                 "Fullscreen: using EXCLUSIVE {}x{} @ {} Hz, display_flags=0x{:x} (requested {}x{} @ {} mHz)",
                 mode.dmPelsWidth,
                 mode.dmPelsHeight,
@@ -533,7 +533,7 @@ mod platform {
     ) -> Result<DEVMODEW, DisplayError> {
         let mut result = apply(&request);
         if result != DISP_CHANGE_SUCCESSFUL && request.dmFields & DM_DISPLAYFREQUENCY != 0 {
-            log::warn!(
+            deadlib_log::warn!(
                 "Fullscreen refresh {} Hz rejected ({}); retrying driver default",
                 request.dmDisplayFrequency,
                 result
@@ -545,7 +545,7 @@ mod platform {
         if result == DISP_CHANGE_SUCCESSFUL {
             return Ok(request);
         }
-        log::warn!(
+        deadlib_log::warn!(
             "Fullscreen {}x{} rejected ({}); restoring current desktop mode",
             request.dmPelsWidth,
             request.dmPelsHeight,

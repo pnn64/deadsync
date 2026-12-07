@@ -19,7 +19,7 @@ use deadlib_audio_backend_pipewire as linux_pipewire;
 use deadlib_audio_backend_pulse as linux_pulse;
 #[cfg(windows)]
 use deadlib_audio_backend_wasapi as windows_wasapi;
-use log::{debug, info, warn};
+use deadlib_log::{debug, info, warn};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

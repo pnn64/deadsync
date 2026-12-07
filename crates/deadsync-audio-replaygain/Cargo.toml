@@ -9,7 +9,7 @@ deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 bincode = { package = "deadlib-bincode", version = "=2.0.1", path = "../deadlib-bincode" }
 deadlib-audio-analysis = { path = "../deadlib-audio-analysis" }
 deadlib-audio-decode = { path = "../deadlib-audio-decode" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

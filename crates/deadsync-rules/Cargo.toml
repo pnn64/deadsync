@@ -7,7 +7,7 @@ license = "GPL-3.0"
 [dependencies]
 deadlib-text = { path = "../deadlib-text" }
 deadsync-core = { path = "../deadsync-core" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
