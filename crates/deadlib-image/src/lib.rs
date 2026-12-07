@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod imageops;
+pub mod qr;
 mod rgba;
 
 pub use rgba::{Rgba, RgbaImage};

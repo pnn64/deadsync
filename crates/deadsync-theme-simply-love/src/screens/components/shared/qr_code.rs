@@ -1,9 +1,9 @@
 use crate::act;
+use deadlib_collection::{SmallVec, smallvec};
+use deadlib_hash::FxHashMap;
+use deadlib_image::qr::{QrCode, QrCodeEcc};
 use deadlib_present::actors::{Actor, SizeSpec};
 use deadlib_render_core::{BlendMode, MeshVertex};
-use qrcodegen::{QrCode, QrCodeEcc};
-use deadlib_hash::FxHashMap;
-use deadlib_collection::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -163,29 +163,15 @@ fn build_qr_mesh(content: &str, size: f32) -> Option<QrMeshData> {
         Vec::with_capacity(modules.saturating_mul(max_runs_per_row).saturating_mul(6));
 
     for y in 0..modules_i32 {
-        let mut x = 0;
-        while x < modules_i32 {
-            if !qr.get_module(x, y) {
-                x += 1;
-                continue;
-            }
-            let run_start = x;
-            x += 1;
-            while x < modules_i32 && qr.get_module(x, y) {
-                x += 1;
-            }
+        for (start, end) in qr.dark_runs(y) {
             push_quad(
                 &mut vertices,
-                run_start as f32 * module_px,
+                start as f32 * module_px,
                 y as f32 * module_px,
-                (x - run_start) as f32 * module_px,
+                (end - start) as f32 * module_px,
                 module_px,
                 QR_BLACK,
             );
-            // The run-ending module was already observed as white.
-            if x < modules_i32 {
-                x += 1;
-            }
         }
     }
 
@@ -282,6 +268,60 @@ mod tests {
 
     fn qr_cache_len() -> usize {
         QR_CACHE.with(|cache| cache.borrow().len())
+    }
+
+    #[test]
+    fn native_mesh_matches_reference_geometry() {
+        for (content, size) in [
+            ("https://example.com/device?code=ABCD-EFGH", 96.0),
+            (
+                "https://www.groovestats.com/QR/deadbeef/T1dGaHbIcJdKeLfM10H11T12R13T14M15T16G1H2I3J4K5L6/F0R96C1V3",
+                137.25,
+            ),
+            ("1234567890", 17.3),
+            ("HELLO WORLD", 32.0),
+            ("\u{65e5}\u{672c}\u{8a9e}/\u{1f600}", 88.5),
+            (&"x".repeat(1273), 96.0),
+        ] {
+            let reference =
+                qrcodegen::QrCode::encode_text(content, qrcodegen::QrCodeEcc::High).unwrap();
+            let expected_px = size / reference.size() as f32;
+            let mut vertices = Vec::new();
+            for y in 0..reference.size() {
+                let mut x = 0;
+                while x < reference.size() {
+                    if !reference.get_module(x, y) {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    x += 1;
+                    while x < reference.size() && reference.get_module(x, y) {
+                        x += 1;
+                    }
+                    push_quad(
+                        &mut vertices,
+                        start as f32 * expected_px,
+                        y as f32 * expected_px,
+                        (x - start) as f32 * expected_px,
+                        expected_px,
+                        QR_BLACK,
+                    );
+                }
+            }
+            let actual = build_qr_mesh(content, size).unwrap();
+            assert_eq!(actual.module_px.to_bits(), expected_px.to_bits());
+            assert_eq!(actual.vertices.as_ref(), &vertices);
+        }
+        for (content, size) in [
+            ("", 96.0),
+            ("  \t", 96.0),
+            ("ABC", 0.0),
+            ("ABC", -1.0),
+            (&"x".repeat(1274), 96.0),
+        ] {
+            assert!(build_qr_mesh(content, size).is_none());
+        }
     }
 
     #[test]
