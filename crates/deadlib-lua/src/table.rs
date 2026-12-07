@@ -969,6 +969,18 @@ impl Table {
         }
     }
 
+    pub(crate) fn with_inline_string_field(key: StringId, value: Value) -> Self {
+        if value == Value::Nil {
+            return Self::with_inline_record();
+        }
+        Self {
+            array: ArrayStorage::Record(Some(Entry::new(Key::String(key), value))),
+            fields_version: 1,
+            string_keys_added: 1,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     fn inline_record(&self) -> Option<&Entry> {
         match &self.array {

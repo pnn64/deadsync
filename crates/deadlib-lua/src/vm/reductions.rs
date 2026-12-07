@@ -17,6 +17,7 @@ mod fresh_array;
 mod indexed_comparisons;
 mod pairs_count;
 mod periodic;
+mod record_chain;
 mod repeated_strings;
 mod substring;
 pub(super) mod while_numeric;
@@ -27,6 +28,9 @@ const BODY_LIMIT: usize = 32;
 pub(super) enum Reduction {
     Applied(u64),
     Retry,
+    /// Incremental collection can keep a checkpoint busy for many iterations.
+    /// Retry after a bounded interval rather than spending the ordinary attempts.
+    Deferred,
     /// Made progress before leaving the next iteration to ordinary dispatch.
     Partial,
 }
@@ -35,10 +39,12 @@ pub(super) struct Retry {
     pub frame: usize,
     pub pc: usize,
     pub attempts: u8,
+    pub delay: u8,
 }
 
 impl Retry {
     pub(super) const ATTEMPTS: u8 = 8;
+    pub(super) const DEFER_INTERVAL: u8 = 31;
 }
 
 pub(super) fn integer(value: Value) -> Option<i128> {
@@ -664,13 +670,25 @@ impl Vm {
         prototype_index: usize,
         retry: &mut Retry,
     ) -> bool {
+        if self.budget.is_some() {
+            return false;
+        }
+        if retry.delay != 0 {
+            retry.delay -= 1;
+            return true;
+        }
         retry.attempts -= 1;
-        if retry.attempts == 0 || self.budget.is_some() {
+        if retry.attempts == 0 {
             return false;
         }
         match self.reduce_numeric_loop(base, control, retry.pc, prototype, program, prototype_index)
         {
             Some(Reduction::Retry) => true,
+            Some(Reduction::Deferred) => {
+                retry.attempts = Retry::ATTEMPTS;
+                retry.delay = Retry::DEFER_INTERVAL;
+                true
+            }
             Some(Reduction::Partial) => {
                 // Only consecutive attempts without progress use the limit.
                 retry.attempts = Retry::ATTEMPTS;
@@ -709,6 +727,12 @@ impl Vm {
             .is_some_and(|first| matches!(first.op, Op::SetTable | Op::Load))
             && let Some(reduction) =
                 self.reduce_repeated_string_array(base, control, body, program, prototype_index)
+        {
+            return Some(reduction);
+        }
+        if body.first().is_some_and(|first| first.op == Op::NewTable)
+            && let Some(reduction) =
+                self.reduce_record_chain(base, control, body, program, prototype_index)
         {
             return Some(reduction);
         }

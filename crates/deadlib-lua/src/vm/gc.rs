@@ -1239,6 +1239,44 @@ impl Vm {
         Some(self.gc.phase == Phase::Pause)
     }
 
+    /// A fully initialized strong record can avoid its own frontier item.
+    /// During propagation, the first store may need one normal barrier for
+    /// the old head; subsequent heads are already marked on insertion.
+    pub(super) fn can_batch_strong_record_chain(&self, key: StringId, value: Value) -> bool {
+        if self.gc.running != 0 || self.gc.closing {
+            return false;
+        }
+        match self.gc.phase {
+            Phase::Pause | Phase::Finalize => true,
+            Phase::Propagate => {
+                // String leaves consume no frontier slot. An unmarked head
+                // needs at most one forced scan, with capacity reserved.
+                self.marked_value(value) || self.gc.work.len() < self.gc.work.capacity()
+            }
+            Phase::Sweep => {
+                let marked = match value {
+                    Value::String(id) => self.strings.bytes.marked(id.0),
+                    _ => self.marked_value(value),
+                };
+                self.tables.preserves_new_references() && self.strings.bytes.marked(key.0) && marked
+            }
+        }
+    }
+
+    /// An allocation-free complete store has passed the phase, frontier,
+    /// arena and threshold checks. Publish the first live edges exactly
+    /// as the normal marked-table write barrier would.
+    pub(super) fn record_chain_mark_new(&self) -> bool {
+        self.gc.phase == Phase::Propagate
+    }
+
+    pub(super) fn mark_record_chain_seed(&mut self, key: StringId, value: Value) {
+        if self.gc.phase == Phase::Propagate {
+            self.gc_new_value(Value::String(key));
+            self.gc_new_value(value);
+        }
+    }
+
     pub(super) fn can_reuse_loaded_program(&self) -> bool {
         self.gc.phase == Phase::Pause && self.gc.running == 0 && !self.gc.closing
     }
@@ -3855,4 +3893,35 @@ fn bounded_single_edge_trace_charges_each_key_and_terminates_cycles() {
     assert_eq!(vm.trace_some(&mut work, 3).unwrap(), 3);
     assert!(vm.tables.marked(c.0));
     assert!(work.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn record_chain_admission_marks_first_edges_and_checks_sweep_protection() {
+    let mut vm = Vm::new();
+    let Value::String(key) = vm.try_intern(b"record-chain-key").unwrap() else {
+        unreachable!()
+    };
+    let previous = vm.try_new_table().unwrap();
+    let value = Value::Table(previous);
+    vm.gc.phase = Phase::Propagate;
+    vm.tables.clear_marks();
+    vm.strings.bytes.clear_marks();
+    vm.gc.work = Work::default();
+    assert!(!vm.can_batch_strong_record_chain(key, value));
+    vm.gc.work.try_reserve(1).unwrap();
+    assert!(vm.can_batch_strong_record_chain(key, value));
+    vm.mark_record_chain_seed(key, value);
+    assert!(vm.tables.marked(previous.0));
+    assert!(vm.strings.bytes.marked(key.0));
+    assert_eq!(vm.gc.work.len(), 1);
+    assert!(vm.can_batch_strong_record_chain(key, value));
+    vm.gc.phase = Phase::Sweep;
+    assert!(!vm.can_batch_strong_record_chain(key, value));
+    vm.tables.protect_new(true);
+    assert!(vm.can_batch_strong_record_chain(key, value));
+    vm.gc.phase = Phase::Finalize;
+    assert!(vm.can_batch_strong_record_chain(key, value));
+    vm.gc.running = 1;
+    assert!(!vm.can_batch_strong_record_chain(key, value));
 }

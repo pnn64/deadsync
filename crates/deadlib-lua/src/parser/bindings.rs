@@ -1,5 +1,5 @@
 //! Lexical capture limits while parsing, including unfinished reader input.
-use super::{NameBinding, RootText, Text, hash};
+use super::{NameBinding, RootText, SHORT_TEXT_HASH, Text, hash};
 use crate::lexer::Lexeme;
 use crate::{
     Error, ErrorKind,
@@ -222,7 +222,10 @@ impl Bindings {
                 return None;
             }
             let name = &self.names[id as usize - 2];
-            if name.hash == hash && input[name.start..name.start + name.len] == *bytes {
+            if name.hash == hash
+                && (hash & SHORT_TEXT_HASH != 0
+                    || input[name.start..name.start + name.len] == *bytes)
+            {
                 return Some(id);
             }
             slot = (slot + 1) & (self.buckets.len() - 1);

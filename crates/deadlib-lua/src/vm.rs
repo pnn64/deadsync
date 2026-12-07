@@ -3160,13 +3160,22 @@ impl Vm {
                             {
                                 self.remaining -= skipped;
                             }
-                            Some(reductions::Reduction::Retry | reductions::Reduction::Partial) => {
-                                // The first call can still need a stack growth or GC checkpoint.
-                                // Retry at the backedge after ordinary dispatch has run it.
+                            Some(
+                                result @ (reductions::Reduction::Retry
+                                | reductions::Reduction::Partial
+                                | reductions::Reduction::Deferred),
+                            ) => {
+                                // Give ordinary dispatch a chance to cross a GC checkpoint.
+                                // A long incremental cycle asks for less frequent retries.
                                 reduction_retry = Some(reductions::Retry {
                                     frame: frame_index,
                                     pc: c,
                                     attempts: reductions::Retry::ATTEMPTS,
+                                    delay: if matches!(result, reductions::Reduction::Deferred) {
+                                        reductions::Retry::DEFER_INTERVAL
+                                    } else {
+                                        0
+                                    },
                                 });
                             }
                             _ => {}

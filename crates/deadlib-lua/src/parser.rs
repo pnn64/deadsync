@@ -910,7 +910,62 @@ pub(crate) enum StatementBatch<'a> {
     LeaveScope,
 }
 
-use crate::hash::hash_bytes as hash;
+// The parser's textual indices distinguish complete short spellings from
+// ordinary hash fingerprints. Up to seven bytes plus length fit in the
+// lower 59 bits. Both xor-shifts and multiplication by an odd number are
+// invertible modulo 2^60; therefore equal tagged hashes are exact equality,
+// including embedded NULs, without consulting a source span.
+const SHORT_TEXT_HASH: u64 = 1 << 60;
+const TEXT_HASH_MASK: u64 = SHORT_TEXT_HASH - 1;
+
+#[inline]
+fn hash(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let packed = match len {
+        0 => 0,
+        1 => u64::from(bytes[0]),
+        2..=3 => {
+            let first = u16::from_le_bytes(*bytes.first_chunk::<2>().unwrap());
+            let last = u16::from_le_bytes(*bytes.last_chunk::<2>().unwrap());
+            u64::from(first) | (u64::from(last) << ((len - 2) * 8))
+        }
+        4..=7 => {
+            let first = u32::from_le_bytes(*bytes.first_chunk::<4>().unwrap());
+            let last = u32::from_le_bytes(*bytes.last_chunk::<4>().unwrap());
+            u64::from(first) | (u64::from(last) << ((len - 4) * 8))
+        }
+        _ => return crate::hash::hash_bytes(bytes) & TEXT_HASH_MASK,
+    } | ((len as u64) << 56);
+    let mixed = (packed ^ (packed >> 23)).wrapping_mul(0x9e3779b185ebca87) & TEXT_HASH_MASK;
+    SHORT_TEXT_HASH | (mixed ^ (mixed >> 29))
+}
+
+#[cfg(test)]
+#[test]
+fn parser_short_text_hash_distinguishes_complete_spellings() {
+    let mut seen = std::collections::HashSet::new();
+    assert!(seen.insert(hash(b"")));
+    for a in 0..=255u8 {
+        assert!(seen.insert(hash(&[a])));
+        for b in 0..=255u8 {
+            assert!(seen.insert(hash(&[a, b])));
+        }
+    }
+    for bytes in [
+        b"abc".as_slice(),
+        b"abc\0",
+        b"abcd",
+        b"abcd\0",
+        b"abcde",
+        b"abcdef",
+        b"abcdefg",
+    ] {
+        let value = hash(bytes);
+        assert_ne!(value & SHORT_TEXT_HASH, 0);
+        assert!(seen.insert(value));
+    }
+    assert_eq!(hash(b"abcdefgh") & SHORT_TEXT_HASH, 0);
+}
 
 pub(crate) fn parse(source: &[u8]) -> Result<Ast, Error> {
     Parser::try_new()?

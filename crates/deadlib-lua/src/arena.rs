@@ -139,6 +139,78 @@ impl<T> Arena<T> {
                 .is_none_or(|identities| total.div_ceil(IDENTITY_PAGE) <= identities.pages.len())
     }
 
+    /// Number of immediately insertable elements, without reserving any
+    /// of the parallel arena columns or identity pages.
+    pub(crate) fn reserved_insertions(&self) -> usize {
+        let mut total = self
+            .values
+            .capacity()
+            .min(self.generations.capacity())
+            .min(self.free.capacity())
+            .min(self.marks.capacity().saturating_mul(64))
+            .min(u32::MAX as usize);
+        if let Some(identities) = &self.identities {
+            total = total.min(identities.pages.len().saturating_mul(IDENTITY_PAGE));
+        }
+        self.free.len() + total.saturating_sub(self.values.len())
+    }
+
+    /// Construct sequence-dependent objects in reserved slots, preserving the
+    /// exact ordinary free-list order and every generation. Publication of an
+    /// element cannot allocate. A panic in the constructor still accounts for
+    /// every earlier completed insertion.
+    #[cold]
+    pub(crate) fn insert_reserved_chain(
+        &mut self,
+        count: usize,
+        mark_new: bool,
+        mut make: impl FnMut(Option<u64>) -> T,
+    ) -> Option<u64> {
+        assert!(count <= self.reserved_insertions());
+        struct Account<'a, T> {
+            arena: &'a mut Arena<T>,
+            inserted: usize,
+        }
+        impl<T> Drop for Account<'_, T> {
+            fn drop(&mut self) {
+                self.arena.live += self.inserted;
+                self.arena
+                    .note_alloc(self.inserted.saturating_mul(size_of::<T>()));
+            }
+        }
+        let mut batch = Account {
+            arena: self,
+            inserted: 0,
+        };
+        let marked = mark_new || batch.arena.protect_new;
+        let mut last = None;
+        for _ in 0..count.min(batch.arena.free.len()) {
+            let value = make(last);
+            let slot = batch.arena.free.pop().expect("reserved free slot") as usize;
+            batch.arena.values[slot] = Some(value);
+            if marked {
+                batch.arena.marks[slot / 64] |= 1u64 << (slot % 64);
+            }
+            last = Some((u64::from(batch.arena.generations[slot]) << 32) | slot as u64);
+            batch.inserted += 1;
+        }
+        while batch.inserted < count {
+            let slot = batch.arena.values.len();
+            let value = make(last);
+            batch.arena.values.push(Some(value));
+            batch.arena.generations.push(1);
+            if slot.is_multiple_of(64) {
+                batch.arena.marks.push(0);
+            }
+            if marked {
+                batch.arena.marks[slot / 64] |= 1u64 << (slot % 64);
+            }
+            last = Some((1u64 << 32) | slot as u64);
+            batch.inserted += 1;
+        }
+        last
+    }
+
     pub fn insert(&mut self, value: T) -> u64 {
         self.try_insert(value).expect("allocate Lua arena slot")
     }
@@ -662,4 +734,41 @@ fn medium_arena_reservations_keep_all_columns_ready() {
     arena.try_reserve_medium(1).unwrap();
     assert_eq!(arena.values.capacity(), 64);
     assert!(arena.has_reserved_slots(64));
+}
+
+#[cfg(test)]
+#[test]
+fn reserved_chain_insertion_keeps_free_order_marks_and_debt() {
+    let mut arena = Arena::default();
+    let debt = AllocationDebt::new(Memory::default()).unwrap();
+    arena.track_allocations(&debt);
+    let first = arena.insert(1u64);
+    let other = arena.insert(2u64);
+    arena.remove(first).unwrap();
+    arena.try_reserve(130).unwrap();
+    let before = debt.get();
+    let tail = arena
+        .insert_reserved_chain(130, true, |last| last.unwrap_or(other))
+        .unwrap();
+    assert_eq!(debt.get() - before, 130 * size_of::<u64>());
+    assert_eq!(arena.live_len(), 131);
+    assert_eq!(arena.marked_count(), 130);
+    let mut id = tail;
+    for _ in 0..130 {
+        id = *arena.get(id).unwrap();
+    }
+    assert_eq!(id, other);
+    arena.try_reserve(2).unwrap();
+    let before = debt.get();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        arena.insert_reserved_chain(2, false, |last| {
+            if last.is_some() {
+                panic!("test constructor");
+            }
+            7
+        });
+    }));
+    assert!(result.is_err());
+    assert_eq!(arena.live_len(), 132);
+    assert_eq!(debt.get() - before, size_of::<u64>());
 }
