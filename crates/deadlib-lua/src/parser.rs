@@ -536,17 +536,17 @@ pub(crate) struct Ast {
     /// Statement and expression identifier lists.
     pub ids: crate::memory::AstBuffer<usize>,
     pub names: crate::memory::AstBuffer<Lexeme>,
-    pub fields: Vec<TableField>,
+    pub fields: crate::memory::AstBuffer<TableField>,
     overflow_fields: Vec<(Option<ExprId>, ExprId)>,
     number_records: Vec<NumberRecord>,
-    pub arms: Vec<(ExprId, Block)>,
+    pub arms: crate::memory::AstBuffer<(ExprId, Block)>,
     pub body: Block,
     pub end_line: u32,
     /// Extra stores for wide constructors minus nodes owned by child functions.
     pub entry_code_adjustment: isize,
-    pub constant_operands: Vec<(ExprId, ConstantOperand)>,
+    pub constant_operands: crate::memory::AstBuffer<(ExprId, ConstantOperand)>,
     pub root_zero_sign: Option<bool>,
-    pub functions: Vec<FunctionMetadata>,
+    pub functions: crate::memory::AstBuffer<FunctionMetadata>,
     pub root_stack: u16,
 }
 
@@ -590,6 +590,10 @@ impl Ast {
         self.stmts.detach();
         self.ids.detach();
         self.names.detach();
+        self.fields.detach();
+        self.constant_operands.detach();
+        self.functions.detach();
+        self.arms.detach();
     }
 
     /// Recycle a root batch while keeping names used by its function's constant pool.
@@ -737,8 +741,6 @@ impl Ast {
         template_source: [u32; 2],
         template_line: u32,
     ) -> Result<usize, Error> {
-        use crate::memory::fallible::VecExt;
-
         let index = self.functions.len();
         self.functions.try_push(FunctionMetadata {
             params: Span::default(),
@@ -787,10 +789,10 @@ impl Ast {
             + self.ids.allocated_capacity() * size_of::<usize>()
             + self.names.allocated_capacity() * size_of::<Lexeme>()
             + self.names.iter().map(|n| n.heap_bytes()).sum::<usize>()
-            + self.fields.capacity() * size_of::<TableField>()
+            + self.fields.allocated_capacity() * size_of::<TableField>()
             + self.overflow_fields.capacity() * size_of::<(Option<ExprId>, ExprId)>()
             + self.number_records.capacity() * size_of::<NumberRecord>()
-            + self.arms.capacity() * size_of::<(ExprId, Block)>()
+            + self.arms.allocated_capacity() * size_of::<(ExprId, Block)>()
     }
 }
 
@@ -843,29 +845,10 @@ fn compact_expression_payloads_keep_values_and_recycle_batches() {
     assert_eq!(ast.literal_number(0), None);
 }
 
-/// Move `scratch[mark..]` to the end of `pool`, returning its published span.
-/// Lists nest, so the scratch tail always belongs to the innermost open list.
-pub(crate) fn publish<T>(
-    pool: &mut Vec<T>,
-    scratch: &mut Vec<T>,
-    mark: usize,
-) -> Result<Span, Error> {
-    let len = scratch.len() - mark;
-    let start = u32::try_from(pool.len()).map_err(|_| Error::memory())?;
-    let end = pool.len().checked_add(len).ok_or_else(Error::memory)?;
-    u32::try_from(end).map_err(|_| Error::memory())?;
-    crate::memory::fallible::reserve(pool, len)?;
-    pool.extend(scratch.drain(mark..));
-    Ok(Span {
-        start,
-        len: len as u32,
-    })
-}
-
 /// Publish a completed list into the optionally scoped syntax arena.
 fn publish_syntax<T>(
     pool: &mut crate::memory::AstBuffer<T>,
-    scratch: &mut Vec<T>,
+    scratch: &mut crate::memory::AstBuffer<T>,
     mark: usize,
 ) -> Result<Span, Error> {
     let len = scratch.len() - mark;

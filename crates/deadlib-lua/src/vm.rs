@@ -1934,6 +1934,46 @@ impl Vm {
         self.open_upvalue_limit = limit;
     }
 
+    // Construct the old Lua 5.1 `arg` table once, preserving the exact
+    // ordinary numeric insertion extent. A hole followed by another live
+    // value retains ordinary hash placement and migration. Native table
+    // ordering, custom allocators and memory budgets use the original path.
+    #[cold]
+    #[inline(never)]
+    fn compatibility_arguments(&mut self, start: usize, count: usize) -> Result<TableId, Error> {
+        let prefix = if !self.lua51_table_order && self.tables.memory().uses_global_allocator() {
+            let values = &self.registers[start..start + count];
+            let extent = values
+                .iter()
+                .rposition(|value| *value != Value::Nil)
+                .map_or(0, |i| i + 1);
+            values[..extent]
+                .iter()
+                .all(|value| *value != Value::Nil)
+                .then_some(extent)
+        } else {
+            None
+        };
+        let table = if let Some(extent) = prefix {
+            let table = Table::with_argument_prefix(&self.registers[start..start + extent])
+                .map_err(|_| self.memory_failure())?;
+            self.try_insert_table(table, true)?
+        } else {
+            let table = self.try_new_table()?;
+            for i in 0..count {
+                self.raw_set(
+                    table,
+                    Value::Number((i + 1) as f64),
+                    self.registers[start + i],
+                )?;
+            }
+            table
+        };
+        let key = self.try_intern(b"n")?;
+        self.raw_set(table, key, Value::Number(count as f64))?;
+        Ok(table)
+    }
+
     fn push_frame(
         &mut self,
         function: FunctionId,
@@ -2005,16 +2045,7 @@ impl Vm {
         }
         let vararg_count = count.saturating_sub(params);
         if compat_arg {
-            let t = self.try_new_table()?;
-            for i in 0..vararg_count {
-                self.raw_set(
-                    t,
-                    Value::Number((i + 1) as f64),
-                    self.registers[vararg_start + i],
-                )?;
-            }
-            let n = self.try_intern(b"n")?;
-            self.raw_set(t, n, Value::Number(vararg_count as f64))?;
+            let t = self.compatibility_arguments(vararg_start, vararg_count)?;
             self.registers[base + params] = Value::Table(t);
         }
         self.push_record(frame! {
@@ -2067,16 +2098,7 @@ impl Vm {
         self.registers[argument_end..end].fill(Value::Nil);
         self.truncate_registers(end);
         if compat_arg {
-            let t = self.try_new_table()?;
-            for i in 0..extras {
-                self.raw_set(
-                    t,
-                    Value::Number((i + 1) as f64),
-                    self.registers[frame.stack_start + i],
-                )?;
-            }
-            let n = self.try_intern(b"n")?;
-            self.raw_set(t, n, Value::Number(extras as f64))?;
+            let t = self.compatibility_arguments(frame.stack_start, extras)?;
             self.registers[base + params] = Value::Table(t);
         }
         *self
@@ -2243,9 +2265,7 @@ impl Vm {
         self.registers.clear();
         self.resize_registers(registers);
         if compat_arg {
-            let arg = self.try_new_table()?;
-            let n = self.try_intern(b"n")?;
-            self.raw_set(arg, n, Value::Number(0.0))?;
+            let arg = self.compatibility_arguments(0, 0)?;
             self.registers[params] = Value::Table(arg);
         }
         self.frames.clear();
@@ -3677,4 +3697,28 @@ fn medium_register_growth_preserves_the_requested_minimum() {
     assert_eq!(vm.registers.capacity(), 720);
     vm.reserve_registers(1100).unwrap();
     assert!(vm.registers.capacity() >= 1100);
+}
+
+#[cfg(test)]
+#[test]
+fn compatibility_argument_prefix_preserves_nil_tail_and_hashed_holes() {
+    let source = br#"
+        local function collect(...) return arg end
+        local a = collect()
+        assert(a.n == 0 and next(a) == 'n')
+        a = collect(1, 2, 3, nil)
+        assert(a.n == 4 and #a == 3 and a[1] == 1 and a[3] == 3 and a[4] == nil)
+        a = collect(1, nil, 3)
+        assert(a.n == 3 and a[1] == 1 and a[2] == nil and a[3] == 3)
+        a[2] = 2
+        assert(#a == 3)
+        a = collect(nil, nil)
+        assert(a.n == 2 and next(a) == 'n')
+        return true
+    "#;
+    let program = crate::compile(source).unwrap();
+    for create in [Vm::try_new, Vm::try_new_with_lua51_table_order] {
+        let mut vm = create().unwrap();
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Boolean(true)]);
+    }
 }

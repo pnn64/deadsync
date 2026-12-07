@@ -835,9 +835,9 @@ impl Vm {
             + self.output.as_ref().map_or(0, Vec::capacity)
             + self.pattern_work.heap_bytes()
             + self.array_reduction.storage_bytes()
-            + self.gc.work.capacity() * std::mem::size_of::<Trace>()
+            + self.gc.work.capacity() * Work::ITEM_BYTES
             + self.gc.live.capacity() * std::mem::size_of::<u64>()
-            + self.gc.closed.capacity() * std::mem::size_of::<Trace>()
+            + self.gc.closed.capacity() * Work::ITEM_BYTES
             + self
                 .patterns
                 .values()
@@ -1581,7 +1581,7 @@ impl Vm {
         let mut modes = TableModeCache::default();
         let mut layouts = parked::Layouts::default();
         while visited < budget {
-            let Some(item) = work.last().copied() else {
+            let Some(item) = work.last() else {
                 break;
             };
             let handled = match item {
@@ -3069,7 +3069,7 @@ mod tests {
             assert_eq!(vm.trace_some(&mut work, 1).unwrap(), 1);
             assert!(vm.marked_value(function) && !vm.marked_value(replacement));
             vm.gc.work.try_reserve(work.len()).unwrap();
-            vm.gc.work.extend(work.iter().copied());
+            vm.gc.work.extend(work.iter());
             let Value::Native(id) = function else {
                 panic!("native closure")
             };
@@ -3255,9 +3255,10 @@ mod tests {
         vm.begin_gc_cycle().unwrap();
         let mut work = Work::from([Trace::Table(table, false)]);
         assert_eq!(vm.trace_some(&mut work, 1).unwrap(), 1);
-        assert!(matches!(&work[..], [Trace::TableSlice(_, 129)]));
+        assert_eq!(work.len(), 1);
+        assert!(matches!(work.last(), Some(Trace::TableSlice(_, 129))));
         vm.gc.work.try_reserve(work.len()).unwrap();
-        vm.gc.work.extend(work.iter().copied());
+        vm.gc.work.extend(work.iter());
         vm.raw_set(table, Value::Number(-1000.0), Value::Boolean(true))
             .unwrap();
         assert_eq!(vm.tables[slot_index(table.0)].trace, TableTrace::Restart);
@@ -3292,7 +3293,7 @@ mod tests {
         assert_eq!(vm.trace_some(&mut work, 2).unwrap(), 2);
         assert!(children[64..].iter().all(|&v| !vm.marked_value(v)));
         vm.gc.work.try_reserve(work.len()).unwrap();
-        vm.gc.work.extend(work.iter().copied());
+        vm.gc.work.extend(work.iter());
         vm.raw_set(table, Value::Number(1.0), Value::Boolean(true))
             .unwrap();
         assert_eq!(vm.tables[slot_index(table.0)].trace, TableTrace::Restart);
@@ -3351,7 +3352,7 @@ mod tests {
             assert_eq!(vm.trace_some(&mut work, 1).unwrap(), 1);
             assert!(children.iter().all(|&v| !vm.marked_value(v)));
             vm.gc.work.try_reserve(work.len()).unwrap();
-            vm.gc.work.extend(work.iter().copied());
+            vm.gc.work.extend(work.iter());
             if remove {
                 vm.set_metatable(Value::Table(table), None).unwrap();
             } else {
