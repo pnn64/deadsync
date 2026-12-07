@@ -939,6 +939,9 @@ dependencies = [
 [[package]]
 name = "deadlib-archive"
 version = "0.1.0"
+dependencies = [
+ "deadlib-compress",
+]
 
 [[package]]
 name = "deadlib-assets"
@@ -1705,6 +1708,7 @@ name = "deadsync-online"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "deadlib-archive",
  "deadlib-net",
  "deadlib-serialize",
  "deadlib-text",
@@ -1800,6 +1804,7 @@ dependencies = [
 name = "deadsync-shell"
 version = "0.1.0"
 dependencies = [
+ "deadlib-archive",
  "deadlib-assets",
  "deadlib-audio",
  "deadlib-audio-core",

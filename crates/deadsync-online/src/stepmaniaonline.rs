@@ -1,4 +1,5 @@
 use crate::network;
+use deadlib_archive::zip::ZipArchive;
 use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter, Write as _};
 use std::fs::{self, File, OpenOptions};
@@ -8,7 +9,6 @@ use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
-use zip::ZipArchive;
 
 pub const WEBSITE_URL: &str = "https://stepmaniaonline.net/";
 const CATALOG_URL: &str = "https://stepmaniaonline.net/api/packs";

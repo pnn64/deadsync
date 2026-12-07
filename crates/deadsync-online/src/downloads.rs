@@ -1,6 +1,7 @@
 use crate::cache_json;
 use crate::groovestats::ConnectionStatus;
 use crate::network;
+use deadlib_archive::zip::ZipArchive;
 use std::borrow::Cow;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
@@ -13,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
-use zip::ZipArchive;
 
 const ITL_UNLOCK_PACK_YEAR: u32 = 2026;
 const INVALID_PACK_CHARS: [char; 9] = ['/', '<', '>', ':', '"', '\\', '|', '?', '*'];

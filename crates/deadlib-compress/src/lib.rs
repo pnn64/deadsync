@@ -3,6 +3,7 @@
 
 pub mod checksum;
 pub mod gzip;
+pub mod raw;
 pub mod zlib;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

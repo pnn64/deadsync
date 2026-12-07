@@ -37,7 +37,7 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use zip::ZipArchive;
+use deadlib_archive::zip::ZipArchive;
 
 use super::UpdaterError;
 use super::apply_journal::{self, Journal, JournalState, Op};
@@ -142,12 +142,12 @@ fn sanitize_entry(name: &str, prefix: Option<&str>) -> Option<PathBuf> {
     }
     let stripped = match prefix {
         Some(p) => {
-            let with_slash = format!("{p}/");
-            let with_back = format!("{p}\\");
-            trimmed
-                .strip_prefix(&with_slash)
-                .or_else(|| trimmed.strip_prefix(&with_back))
-                .or_else(|| if trimmed == p { Some("") } else { None })?
+            let rest = trimmed.strip_prefix(p)?;
+            if rest.is_empty() {
+                rest
+            } else {
+                rest.strip_prefix(['/', '\\'])?
+            }
         }
         None => trimmed,
     };
@@ -173,19 +173,16 @@ pub fn extract_archive<R: Read + Seek>(reader: R, dest: &Path) -> Result<usize, 
     fs::create_dir_all(dest).map_err(|e| super::io_err_at("create_dir_all", dest, e))?;
     let mut archive =
         ZipArchive::new(reader).map_err(|e| super::io_err_op("open zip archive", e))?;
-    let mut names = Vec::with_capacity(archive.len());
-    for idx in 0..archive.len() {
-        let entry = archive
-            .by_index_raw(idx)
-            .map_err(|e| super::io_err_op("read zip entry header", e))?;
-        names.push(
-            entry
-                .name()
-                .map_err(|e| super::io_err_op("decode zip entry name", e))?
-                .into_owned(),
-        );
-    }
-    let prefix = detect_common_prefix(&names);
+    archive
+        .validate_headers()
+        .map_err(|e| super::io_err_op("read zip entry header", e))?;
+    let prefix = detect_common_prefix(
+        archive
+            .file_names()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| super::io_err_op("decode zip entry name", e))?,
+    );
+    let mut copy_buffer = vec![0; 64 * 1024];
     let mut written = 0usize;
     for idx in 0..archive.len() {
         let mut entry = archive
@@ -193,8 +190,7 @@ pub fn extract_archive<R: Read + Seek>(reader: R, dest: &Path) -> Result<usize, 
             .map_err(|e| super::io_err_op("read zip entry", e))?;
         let raw_name = entry
             .name()
-            .map_err(|e| super::io_err_op("decode zip entry name", e))?
-            .into_owned();
+            .map_err(|e| super::io_err_op("decode zip entry name", e))?;
         let Some(rel) = sanitize_entry(&raw_name, prefix.as_deref()) else {
             if entry.is_dir() {
                 continue;
@@ -228,7 +224,17 @@ pub fn extract_archive<R: Read + Seek>(reader: R, dest: &Path) -> Result<usize, 
         }
         let mut out =
             File::create(&out_path).map_err(|e| super::io_err_at("create", &out_path, e))?;
-        io::copy(&mut entry, &mut out).map_err(|e| super::io_err_at("write", &out_path, e))?;
+        loop {
+            let n = match entry.read(&mut copy_buffer) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => result.map_err(|e| super::io_err_at("write", &out_path, e))?,
+            };
+            if n == 0 {
+                break;
+            }
+            out.write_all(&copy_buffer[..n])
+                .map_err(|e| super::io_err_at("write", &out_path, e))?;
+        }
         // Avoid a per-file fsync storm here. The archive is verified
         // before extraction, and the journal can roll back an interrupted
         // apply without pinning the UI for every staged asset.
