@@ -9,7 +9,7 @@ deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-collection = { path = "../deadlib-collection" }
 chrono = "0.4.45"
 deadlib-os = { path = "../deadlib-os" }
-env_logger = "0.11.11"
+deadlib-log = { path = "../deadlib-log" }
 log = "0.4.35"
 
 [target.'cfg(windows)'.dependencies]
@@ -38,6 +38,10 @@ objc2 = { version = "0.6.5", features = ["relax-sign-encoding"] }
 objc2-app-kit = "0.3.2"
 objc2-core-foundation = "0.3.2"
 objc2-foundation = "0.3.2"
+
+[dev-dependencies]
+env_logger = "=0.11.12"
+jiff = { version = "=1.1.0", default-features = false, features = ["std"] }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

@@ -1234,6 +1234,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "deadlib-log"
+version = "0.1.0"
+
+[[package]]
 name = "deadlib-lua"
 version = "0.1.0"
 
@@ -1263,9 +1267,11 @@ dependencies = [
  "dbus",
  "deadlib-collection",
  "deadlib-hash",
+ "deadlib-log",
  "deadlib-os",
  "dispatch2",
  "env_logger",
+ "jiff",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

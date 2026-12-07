@@ -1,0 +1,9 @@
+[package]
+name = "deadlib-log"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0"
+description = "Dependency-free filtered record formatting and synchronized log sinks"
+
+[lints.clippy]
+perf = { level = "warn", priority = -1 }
