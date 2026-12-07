@@ -240,6 +240,88 @@ pub(crate) fn scan_boundary(bytes: &[u8], boundary: impl Fn(u8) -> bool) -> usiz
             .unwrap_or(tail.len())
 }
 
+/// First matching byte from a small fixed delimiter set. Return the
+/// matching lane directly instead of rescanning a vectorized block.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "avx2"
+))]
+#[allow(unsafe_code)]
+#[inline(never)]
+pub(crate) fn scan_delimiters<const N: usize>(bytes: &[u8], needles: [u8; N]) -> usize {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86 as arch;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64 as arch;
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    // SAFETY: the compilation target enables AVX2; each unaligned load
+    // reads one complete block. The fixed-size delimiter array is public.
+    unsafe {
+        let needles = needles.map(|b| arch::_mm256_set1_epi8(b as i8));
+        for (index, block) in blocks.iter().enumerate() {
+            let lanes = arch::_mm256_loadu_si256(block.as_ptr().cast());
+            let mut matches = arch::_mm256_setzero_si256();
+            for needle in needles {
+                matches = arch::_mm256_or_si256(matches, arch::_mm256_cmpeq_epi8(lanes, needle));
+            }
+            let hits = arch::_mm256_movemask_epi8(matches) as u32;
+            if hits != 0 {
+                return index * 32 + hits.trailing_zeros() as usize;
+            }
+        }
+    }
+    bytes.len() - tail.len()
+        + tail
+            .iter()
+            .position(|b| needles.contains(b))
+            .unwrap_or(tail.len())
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2",
+    not(target_feature = "avx2")
+))]
+#[allow(unsafe_code)]
+#[inline(never)]
+pub(crate) fn scan_delimiters<const N: usize>(bytes: &[u8], needles: [u8; N]) -> usize {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86 as arch;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64 as arch;
+    let (blocks, tail) = bytes.as_chunks::<16>();
+    // SAFETY: the target enables SSE2 and every unaligned load is contained
+    // in one complete 16-byte block.
+    unsafe {
+        let needles = needles.map(|b| arch::_mm_set1_epi8(b as i8));
+        for (index, block) in blocks.iter().enumerate() {
+            let lanes = arch::_mm_loadu_si128(block.as_ptr().cast());
+            let mut matches = arch::_mm_setzero_si128();
+            for needle in needles {
+                matches = arch::_mm_or_si128(matches, arch::_mm_cmpeq_epi8(lanes, needle));
+            }
+            let hits = arch::_mm_movemask_epi8(matches) as u32;
+            if hits != 0 {
+                return index * 16 + hits.trailing_zeros() as usize;
+            }
+        }
+    }
+    bytes.len() - tail.len()
+        + tail
+            .iter()
+            .position(|b| needles.contains(b))
+            .unwrap_or(tail.len())
+}
+
+#[cfg(not(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(target_feature = "avx2", target_feature = "sse2")
+)))]
+#[inline]
+pub(crate) fn scan_delimiters<const N: usize>(bytes: &[u8], needles: [u8; N]) -> usize {
+    scan_boundary(bytes, |byte| needles.contains(&byte))
+}
+
 /// Whether string.find should interpret the needle as a Lua pattern.
 pub(crate) fn has_magic(bytes: &[u8]) -> bool {
     let special = |byte| {
@@ -1693,6 +1775,29 @@ fn byte_block_masks_select_the_first_matching_lane() {
                 data[start + first] = byte.wrapping_add(1);
                 data[start + len - 1] = byte.wrapping_add(1);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn delimiter_masks_match_scalar_at_every_boundary() {
+    for len in 0..=96usize {
+        let mut bytes = [0xa5u8; 100];
+        let start = len % 4;
+        for at in 0..len {
+            bytes[start + at] = b']';
+            let view = &bytes[start..start + len];
+            for needles in [[b']', b'[', b'\n', b'\r'], [0xff, b']', 0, b'\n']] {
+                assert_eq!(
+                    scan_delimiters(view, needles),
+                    view.iter()
+                        .position(|b| needles.contains(b))
+                        .unwrap_or(view.len())
+                );
+            }
+            assert_eq!(scan_delimiters(view, [b'\n', b'\r']), len);
+            bytes[start + at] = 0xa5;
         }
     }
 }

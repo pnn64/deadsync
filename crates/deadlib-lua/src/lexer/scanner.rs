@@ -142,6 +142,14 @@ fn scan_token_boundary(bytes: &[u8], boundary: impl Fn(u8) -> bool) -> usize {
         .unwrap_or_else(|| prefix.len() + scan_boundary(rest, boundary))
 }
 
+fn scan_token_delimiters<const N: usize>(bytes: &[u8], needles: [u8; N]) -> usize {
+    let (prefix, rest) = bytes.split_at(bytes.len().min(8));
+    prefix
+        .iter()
+        .position(|b| needles.contains(b))
+        .unwrap_or_else(|| prefix.len() + crate::pattern::scan_delimiters(rest, needles))
+}
+
 fn word_boundary(byte: u8) -> bool {
     !(byte.is_ascii_alphanumeric() | (byte == b'_'))
 }
@@ -265,9 +273,7 @@ fn locale_token_end(
 }
 
 fn quoted_boundary(bytes: &[u8], quote: u8) -> usize {
-    scan_token_boundary(bytes, |byte| {
-        (byte == quote) | (byte == b'\\') | (byte == b'\n') | (byte == b'\r')
-    })
+    scan_token_delimiters(bytes, [quote, b'\\', b'\n', b'\r'])
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -421,7 +427,7 @@ impl Scanner {
         });
     }
     fn skip_line_comment(&mut self, input: &[u8]) {
-        self.pos += scan_boundary(&input[self.pos..], |byte| (byte == b'\n') | (byte == b'\r'));
+        self.pos += crate::pattern::scan_delimiters(&input[self.pos..], [b'\n', b'\r']);
     }
     fn skip_bracket_equals(&mut self, input: &[u8]) -> usize {
         if input.get(self.pos) != Some(&b'=') {
@@ -538,9 +544,7 @@ impl Scanner {
         let mut end = first;
         let nested = if equals == 0 { b'[' } else { b']' };
         loop {
-            end += scan_token_boundary(&input[end..], |byte| {
-                (byte == b']') | (byte == b'\n') | (byte == b'\r') | (byte == nested)
-            });
+            end += scan_token_delimiters(&input[end..], [b']', b'\n', b'\r', nested]);
             match input.get(end) {
                 Some(b']') => {
                     let tail = &input[end + 1..];
@@ -1240,9 +1244,8 @@ impl Scanner {
                     Some(_) => {
                         let rest = &input[self.pos..];
                         let opening = if equals == 0 { b'[' } else { b']' };
-                        let count = scan_boundary(rest, |byte| {
-                            (byte == b']') | (byte == b'\n') | (byte == b'\r') | (byte == opening)
-                        });
+                        let count =
+                            crate::pattern::scan_delimiters(rest, [b']', b'\n', b'\r', opening]);
                         if !comment {
                             self.text.try_extend_from_slice(&rest[..count])?;
                         }
