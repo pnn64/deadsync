@@ -2,7 +2,7 @@
 
 use super::{
     Kind, Lexeme, Scanner, TOKEN_START, Token, ascii_identifier_end, decimal_token, keyword,
-    word_boundary,
+    quoted_boundary, word_boundary,
 };
 use crate::Error;
 
@@ -66,8 +66,23 @@ impl DirectScanner {
     }
 
     pub(crate) fn next(&mut self, input: &[u8], token: &mut DirectToken) -> Result<(), Error> {
+        self.next_mode::<false>(input, token)
+    }
+
+    /// Complete file chunks encounter longer identifiers, comments and
+    /// strings than the tiny dynamic expression path. Keep that scanner
+    /// specialization out of the dynamic loader's hot code.
+    pub(crate) fn next_file(&mut self, input: &[u8], token: &mut DirectToken) -> Result<(), Error> {
+        self.next_mode::<true>(input, token)
+    }
+
+    fn next_mode<const FILE: bool>(
+        &mut self,
+        input: &[u8],
+        token: &mut DirectToken,
+    ) -> Result<(), Error> {
         debug_assert!(input.len() <= u32::MAX as usize);
-        if self.next_ascii(input, token)? {
+        if self.next_ascii::<FILE>(input, token)? {
             return Ok(());
         }
         let slow = &mut self.slow_token;
@@ -86,7 +101,11 @@ impl DirectScanner {
         Ok(())
     }
 
-    fn next_ascii(&mut self, input: &[u8], token: &mut DirectToken) -> Result<bool, Error> {
+    fn next_ascii<const FILE: bool>(
+        &mut self,
+        input: &[u8],
+        token: &mut DirectToken,
+    ) -> Result<bool, Error> {
         let mut start = self.scanner.pos;
         let c = loop {
             match input.get(start) {
@@ -99,6 +118,15 @@ impl DirectScanner {
                         rest = tail;
                     }
                     start = input.len() - rest.len();
+                }
+                Some(b'-')
+                    if FILE
+                        && input[start..].starts_with(b"--")
+                        && input.get(start + 2) != Some(&b'[') =>
+                {
+                    self.scanner.pos = start + 2;
+                    self.scanner.skip_line_comment(input);
+                    start = self.scanner.pos;
                 }
                 Some(&c) => break c,
                 None => {
@@ -156,6 +184,29 @@ impl DirectScanner {
                     }
                 }
                 b'-' if input.get(end) != Some(&b'-') => Kind::Minus,
+                b'\'' | b'"' if FILE => {
+                    let rest = &input[end..];
+                    let width = quoted_boundary(rest, c);
+                    if rest.get(width) != Some(&c) {
+                        return Ok(false);
+                    }
+                    payload = span(end as u32, (end + width) as u32);
+                    end += width + 1;
+                    Kind::String
+                }
+                b'[' if FILE && !matches!(input.get(end), Some(b'[' | b'=')) => Kind::LBracket,
+                b'.' if FILE => match input.get(end).copied() {
+                    Some(byte) if crate::locale::is_digit(byte) => return Ok(false),
+                    Some(b'.' | 0) if matches!(input.get(end + 1), Some(b'.' | 0)) => {
+                        end += 2;
+                        Kind::Dots
+                    }
+                    Some(b'.' | 0) => {
+                        end += 1;
+                        Kind::Concat
+                    }
+                    _ => Kind::Dot,
+                },
                 _ => return Ok(false),
             },
             kind => kind,
@@ -183,18 +234,28 @@ fn closed_tokens_keep_spelling_and_line_information() {
         b"identifier\0..\0x; 1e-",
         b"+ - * / % ^ # ( ) { } [ ] ; : , = == < <= > >= ~= ~ . .. ...",
         b"f('unterminated",
+        b"-- empty\r\n -- x\r--y\n a['one']=b[\"two\"]; r=0.5 .. .3 .. ... -- EOF",
+        b"--\n[ [==[x]==] [=  --[comment\n",
+        b"a\"abc\0def\"; '.' .. 'a\\n'; .\0\0",
         b"local a_very_long_identifier_92 = [[",
         b"  \t\x0b\x0c",
         b"\n\n\n\n\n\n\n\n\nx~=y",
     ];
-    for input in inputs {
+    for (input, file) in inputs
+        .iter()
+        .flat_map(|input| [(input, false), (input, true)])
+    {
         let mut reference = Scanner::default();
         let mut direct = DirectScanner::default();
         let mut expected = Token::default();
         let mut actual = DirectToken::default();
         loop {
             let expected_result = reference.next_closed(input, &mut expected);
-            let actual_result = direct.next(input, &mut actual);
+            let actual_result = if file {
+                direct.next_file(input, &mut actual)
+            } else {
+                direct.next(input, &mut actual)
+            };
             assert_eq!(actual_result, expected_result, "{input:?}");
             if expected_result.is_err() {
                 break;

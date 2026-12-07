@@ -1020,15 +1020,23 @@ impl Table {
         }
     }
 
+    // Used by the batched strong-link constructor. The general empty-table
+    // path is kept separate, so no ordinary table creation is changed.
+    #[inline(never)]
     pub(crate) fn with_inline_string_field(key: StringId, value: Value) -> Self {
-        if value == Value::Nil {
-            return Self::with_inline_record();
-        }
+        let present = !matches!(value, Value::Nil);
         Self {
-            array: ArrayStorage::Record(Some(Entry::new(Key::String(key), value))),
-            fields_version: 1,
-            string_keys_added: 1,
-            ..Self::default()
+            array: ArrayStorage::Record(present.then(|| Entry::new(Key::String(key), value))),
+            hash: None,
+            native51: false,
+            metatable: 0,
+            host_state: 0,
+            fields_version: u32::from(present),
+            string_keys_added: u32::from(present),
+            array_watch: 0,
+            trace: TableTrace::Idle,
+            array_watch_second: 0,
+            parser_pristine: false,
         }
     }
 
@@ -4699,5 +4707,24 @@ fn short_inline_list_arrays_keep_holes_and_expand_normally() {
             table.get(Value::Number((length + 2) as f64)),
             Value::Number(9.0)
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fresh_inline_records_preserve_default_fields_and_string_identity() {
+    let key = StringId(0x1_0000_0005);
+    for value in [
+        Value::Nil,
+        Value::Number(3.5),
+        Value::Table(TableId(0x2_0000_0007)),
+    ] {
+        let table = Table::with_inline_string_field(key, value);
+        assert_eq!(table.get_string(key), value);
+        assert_eq!(table.fields_version, u32::from(value != Value::Nil));
+        assert_eq!(table.string_keys_added, u32::from(value != Value::Nil));
+        assert!(table.metatable().is_none());
+        assert!(table.host_state().is_none());
+        assert_eq!(table.heap_bytes(), 0);
     }
 }
