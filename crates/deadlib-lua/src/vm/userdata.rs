@@ -160,7 +160,7 @@ impl Vm {
             tail_calls: 0,
             c_level_bias: 0,
         });
-        self.gc.running += 1;
+        self.gc.add_running(1);
         self.hooks.finalizers += 1;
         Ok(())
     }
@@ -170,7 +170,7 @@ impl Vm {
             .iter()
             .filter(|f| matches!(f.function(), FrameKind::Native(CONT_GC)))
             .count();
-        self.gc.running -= count;
+        self.gc.remove_running(count);
         self.hooks.finalizers -= count as u16;
     }
 
@@ -235,7 +235,7 @@ impl Vm {
         self.frames.pop();
         self.truncate_registers(frame.stack_start);
         self.top = frame.result;
-        self.gc.running -= 1;
+        self.gc.remove_running(1);
         self.hooks.finalizers -= 1;
         Ok((frame.wanted == FRAME_OPEN).then_some(0))
     }
@@ -315,7 +315,7 @@ impl Vm {
     }
 
     fn finalize_on_close(&mut self) {
-        self.gc.closing = true;
+        self.gc.begin_close();
         self.budget = self.budget.map(|n| n.max(1));
         self.separate_userdata(true);
         while !self.gc.finalizers.is_empty() {
@@ -456,7 +456,7 @@ impl Drop for Vm {
         if self.initializing {
             return;
         }
-        if !self.gc.closing {
+        if !self.gc.closing() {
             self.finalize_on_close();
         }
         let _ = self.io.flush_stdout();

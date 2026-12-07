@@ -419,7 +419,7 @@ fn protected_collection_failures_bypass_handlers_and_preserve_current_and_select
         with_vm(|vm, attempts, reject| {
             // Isolate explicit collection: the protected driver must enter the
             // callback before cold tracing storage is requested.
-            vm.gc.stopped = true;
+            vm.gc.set_stopped(true);
             let function = vm
                 .new_host_function_with_data(collect, &[], entered.clone())
                 .unwrap();
@@ -544,7 +544,7 @@ fn delivering_a_protected_memory_error_defers_automatic_collection_until_allocat
     with_vm(|vm, attempts, reject| {
         vm.reserve_registers(128).unwrap();
         vm.reserve_frames(8).unwrap();
-        vm.gc.threshold = 0;
+        vm.set_absolute_gc_threshold(0);
         let error = vm.memory_failure();
         let fixed = Value::String(vm.memory_error);
         vm.with_native_stack(|stack| {

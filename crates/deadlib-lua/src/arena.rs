@@ -36,31 +36,57 @@ impl Identities {
     }
 }
 
+#[derive(Debug)]
+struct DebtCounter {
+    allocated: std::sync::atomic::AtomicUsize,
+    // This relative checkpoint is updated by the owning VM. Keep it next to
+    // allocation debt rather than adding another field to every VM state.
+    limit: std::sync::atomic::AtomicUsize,
+}
 #[derive(Clone, Debug)]
-pub(crate) struct AllocationDebt(crate::memory::Shared<std::sync::atomic::AtomicUsize>);
+pub(crate) struct AllocationDebt(crate::memory::Shared<DebtCounter>);
 
 impl AllocationDebt {
     pub(crate) fn new(memory: Memory) -> Result<Self, Error> {
-        crate::memory::Shared::try_new_in(std::sync::atomic::AtomicUsize::new(0), memory).map(Self)
+        crate::memory::Shared::try_new_in(
+            DebtCounter {
+                allocated: std::sync::atomic::AtomicUsize::new(0),
+                limit: std::sync::atomic::AtomicUsize::new(64 * 1024),
+            },
+            memory,
+        )
+        .map(Self)
     }
 
     #[inline]
     pub(crate) fn get(&self) -> usize {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.0.allocated.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline]
     pub(crate) fn add(&self, bytes: usize) {
         // Arenas contributing to one counter belong to the same Vm. Only
         // an exclusive borrow of that Vm can update their allocation debt.
-        self.0.store(
+        self.0.allocated.store(
             self.get().saturating_add(bytes),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
 
+    #[inline]
+    pub(crate) fn limit(&self) -> usize {
+        self.0.limit.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub(crate) fn set_limit(&self, limit: usize) {
+        self.0
+            .limit
+            .store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[inline]
     pub(crate) fn clear(&self) {
-        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .allocated
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

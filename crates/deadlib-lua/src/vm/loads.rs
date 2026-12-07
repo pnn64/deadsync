@@ -1974,7 +1974,7 @@ impl Vm {
             && !self.native_protected
             && self.native_bodies.is_empty()
             && self.gc.running == 0
-            && !self.gc.closing
+            && !self.gc.closing()
             && self.gc.finalizers.is_empty()
     }
 

@@ -597,7 +597,7 @@ impl Vm {
             Err(payload) => {
                 // A Rust panic bypasses the Lua driver. Reuse the shutdown
                 // state to prevent Drop from executing interrupted Lua frames.
-                context.vm.gc.closing = true;
+                context.vm.gc.begin_close();
                 std::panic::resume_unwind(payload);
             }
         };

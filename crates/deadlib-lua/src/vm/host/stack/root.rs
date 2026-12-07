@@ -83,7 +83,7 @@ impl Vm {
             let result = match outcome {
                 Ok(result) => stack.call.abort.take().map_or(result, Err),
                 Err(payload) => {
-                    stack.call.vm.gc.closing = true;
+                    stack.call.vm.gc.begin_close();
                     std::panic::resume_unwind(payload);
                 }
             };
