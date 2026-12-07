@@ -972,6 +972,13 @@ impl RawInflater {
             .process_output::<true, true>(input, output, start, &mut self.tables)
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.inflater = Inflater::from_history(usize::MAX, Vec::new(), State::BlockFinal);
+        if let Some(tables) = self.tables.first_mut() {
+            tables.valid = false;
+        }
+    }
+
     // The wide lookup tables are derived from the current Huffman trees;
     // rebuild them lazily rather than copying the 18 KiB table allocation.
     pub(crate) fn checkpoint(&self) -> Self {

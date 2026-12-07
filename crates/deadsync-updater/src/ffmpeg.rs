@@ -587,7 +587,7 @@ fn extract_tools_from_zip(
     install_dir: &Path,
 ) -> Result<Vec<&'static str>, UpdaterError> {
     let file = fs::File::open(archive).map_err(|err| io_err_at("open", archive, err))?;
-    let mut zip = zip::ZipArchive::new(file)
+    let mut zip = deadlib_archive::zip::ZipArchive::new(file)
         .map_err(|err| io_err_op(&format!("open zip '{}'", archive.display()), err))?;
 
     let mut installed = Vec::new();

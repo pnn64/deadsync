@@ -6,14 +6,13 @@ license = "GPL-3.0"
 
 [dependencies]
 deadlib-compress = { path = "../deadlib-compress" }
-deadlib-archive = { path = "../deadlib-archive" }
+deadlib-archive = { path = "../deadlib-archive", features = ["zip"] }
 deadsync-version = { path = "../deadsync-version" }
 log = "0.4.35"
 rand = "0.10.4"
 deadlib-serialize = { path = "../deadlib-serialize" }
 sha2 = "0.11.1"
 ureq = { version = "3.5.2", features = ["rustls"] }
-zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
 libc = "0.2.191"
@@ -25,6 +24,7 @@ windows-sys = { version = "0.101.0", features = [
 ] }
 
 [dev-dependencies]
+zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tar = { version = "0.4.46", default-features = false }
 # Match the application backend selected by its existing ZIP readers.
 flate2 = { version = "1.1.11", features = ["zlib-rs"] }

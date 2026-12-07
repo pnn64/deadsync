@@ -5,5 +5,11 @@ edition = "2024"
 license = "GPL-3.0"
 description = "Native archive metadata and payload readers"
 
+[features]
+zip = ["dep:deadlib-compress"]
+
+[dependencies]
+deadlib-compress = { path = "../deadlib-compress", optional = true }
+
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

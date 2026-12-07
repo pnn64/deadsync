@@ -7,7 +7,7 @@ use deadsync_noteskin::{
 use deadsync_updater::{ReleaseAsset, UpdaterError, download};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     LazyLock, Mutex,
@@ -364,10 +364,9 @@ fn commit_pack(pack: &Path, target: &Path) -> Result<(), UpdaterError> {
     Ok(())
 }
 
-fn archive_path(name: &str) -> Result<Option<PathBuf>, UpdaterError> {
-    let prefix = format!("Noteskin-Workshop-Cel-and-Metal-{}/", workshop::COMMIT);
+fn archive_path(name: &str, prefix: &str) -> Result<Option<PathBuf>, UpdaterError> {
     let relative = name
-        .strip_prefix(&prefix)
+        .strip_prefix(prefix)
         .ok_or_else(|| UpdaterError::Io("unexpected workshop archive root".into()))?;
     if relative.is_empty() {
         return Ok(None);
@@ -408,13 +407,16 @@ fn extract_with_progress(
     target: &Path,
     mut progress: impl FnMut(usize, usize) -> bool,
 ) -> Result<(), UpdaterError> {
-    let reader = BufReader::with_capacity(128 * 1024, File::open(archive).map_err(io_error)?);
-    let mut zip = zip::ZipArchive::new(reader).map_err(|e| UpdaterError::Io(e.to_string()))?;
+    // The ZIP reader buffers the directory and compressed payloads itself.
+    let reader = File::open(archive).map_err(io_error)?;
+    let mut zip = deadlib_archive::zip::ZipArchive::new(reader)
+        .map_err(|e| UpdaterError::Io(e.to_string()))?;
     if zip.len() > MAX_ENTRIES {
         return Err(UpdaterError::Io(
             "workshop archive has too many entries".into(),
         ));
     }
+    let prefix = format!("Noteskin-Workshop-Cel-and-Metal-{}/", workshop::COMMIT);
     let mut total = 0_u64;
     let mut names = HashSet::with_capacity(zip.len());
     let mut directories = HashSet::new();
@@ -426,7 +428,7 @@ fn extract_with_progress(
             .by_index(index)
             .map_err(|e| UpdaterError::Io(e.to_string()))?;
         let name = entry.name().map_err(|e| UpdaterError::Io(e.to_string()))?;
-        let Some(relative) = archive_path(&name)? else {
+        let Some(relative) = archive_path(&name, &prefix)? else {
             continue;
         };
         if entry.is_dir() {

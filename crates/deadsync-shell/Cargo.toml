@@ -53,9 +53,10 @@ sha2 = "0.11.1"
 deadlib-collection = { path = "../deadlib-collection" }
 ureq = { version = "3.5.2", features = ["rustls"] }
 deadlib-window = { path = "../deadlib-window" }
-zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+deadlib-archive = { path = "../deadlib-archive", features = ["zip"] }
 
 [dev-dependencies]
+zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }

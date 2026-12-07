@@ -5374,7 +5374,23 @@ fn tar_runtime_uses_native_archive_reader() {
     assert!(source.contains("deadlib_archive::tar::Reader"));
     assert!(!source.contains("use tar::Archive;"));
     let archive = read_source(root.join("crates/deadlib-archive/Cargo.toml")).unwrap();
-    assert!(!archive.contains("dependencies]"));
+    assert!(archive.contains("zip = [\"dep:deadlib-compress\"]"));
+    assert!(archive.contains("deadlib-compress = { path = \"../deadlib-compress\", optional = true }"));
+    assert_eq!(archive.matches("dependencies]").count(), 1);
+    let dependencies = archive.split_once("[dependencies]").unwrap().1
+        .split_once("[lints.clippy]").unwrap().0;
+    assert_eq!(dependencies.lines().filter(|line| !line.trim().is_empty()).count(), 1);
+}
+
+#[test]
+fn zip_runtime_uses_native_archive_reader() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for owner in ["deadsync-updater", "deadsync-online", "deadsync-shell"] {
+        let manifest = read_source(root.join("crates").join(owner).join("Cargo.toml")).unwrap();
+        let runtime = manifest.split("[dev-dependencies]").next().unwrap();
+        assert!(runtime.contains("deadlib-archive = { path = \"../deadlib-archive\", features = [\"zip\"] }"));
+        assert!(!runtime.lines().any(|line| line.trim_start().starts_with("zip =")));
+    }
 }
 
 #[test]
