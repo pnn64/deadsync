@@ -5394,6 +5394,21 @@ fn zip_runtime_uses_native_archive_reader() {
 }
 
 #[test]
+fn qr_runtime_uses_dependency_free_native_image_encoder() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let owner = root.join("crates/deadsync-theme-simply-love");
+    let manifest = read_source(owner.join("Cargo.toml")).unwrap();
+    let runtime = manifest.split("[dev-dependencies]").next().unwrap();
+    assert!(!runtime.lines().any(|line| line.trim_start().starts_with("qrcodegen =")));
+    let source = production_source(&owner.join("src/screens/components/shared/qr_code.rs"));
+    assert!(source.contains("deadlib_image::qr::"));
+    assert!(!source.contains("qrcodegen::"));
+    let image = read_source(root.join("crates/deadlib-image/Cargo.toml")).unwrap();
+    let dependencies = image.split_once("[dependencies]").unwrap().1;
+    assert!(dependencies.trim().is_empty());
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [

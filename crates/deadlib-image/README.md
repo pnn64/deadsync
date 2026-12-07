@@ -1,7 +1,8 @@
 # deadlib-image
 
 Independent pure-Rust image libraries. `deadlib-image` contains precision-preserving
-sample storage; each format is a separate Cargo package under its own directory.
+sample storage and a dependency-free QR Model 2 encoder. Image file formats are
+separate Cargo packages under their own directories.
 
 | Directory | Package | Runtime dependencies |
 | --- | --- | --- |
@@ -20,3 +21,10 @@ The PNG implementation targets the [W3C PNG Third Edition](https://www.w3.org/TR
 [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951). See each format's README for its
 coverage and compatibility policies. Reference codecs used by PNG/GIF tests are
 development dependencies; the BMP crate has no runtime or development dependencies.
+
+The `qr` module generates Model 2 symbols from text or binary data, with
+numeric/alphanumeric/byte mode selection, versions 1?40, all four error
+correction levels, and automatic mask selection. Packed rows also expose
+dark runs for efficient mesh construction. Independent reference tests
+live in `deadsync-theme-simply-love/tests/native_qr.rs`; the shared image
+crate remains dependency-free.
