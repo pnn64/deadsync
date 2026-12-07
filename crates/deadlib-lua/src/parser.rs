@@ -45,9 +45,12 @@ pub(crate) enum RootText {
 }
 impl RootText {
     fn from_lexeme<'a>(text: impl Into<LexemeView<'a>>) -> Result<Self, Error> {
-        Ok(match text.into() {
-            LexemeView::Source { start, end, .. } => Self::Source { start, end },
-            LexemeView::Owned(text) => Self::Owned(Text::new(text)?),
+        let text = text.into();
+        Ok(if let Some(text) = text.owned_text() {
+            Self::Owned(Text::new(text)?)
+        } else {
+            let (start, end) = text.source_span();
+            Self::Source { start, end }
         })
     }
     pub(crate) fn bytes<'a>(&'a self, input: &'a [u8]) -> &'a [u8] {
@@ -98,27 +101,44 @@ pub(crate) enum ExprText {
         end: u32,
         string_id: u32,
     },
-    Owned(usize),
+    // A decoded spelling has the same parser constant identity as a
+    // borrowed spelling. Preserve it without enlarging the expression.
+    Owned {
+        // Use the same three-word payload as a source spelling. The two
+        // index words retain the full addressable arena range on both
+        // supported pointer widths, without a third discriminant.
+        index_low: u32,
+        index_high: u32,
+        string_id: u32,
+    },
 }
 impl ExprText {
+    fn owned_index(low: u32, high: u32) -> usize {
+        (u64::from(low) | (u64::from(high) << 32)) as usize
+    }
+
     pub(crate) fn view(self, ast: &Ast) -> LexemeView<'_> {
         match self {
             Self::Source {
                 start,
                 end,
                 string_id,
-            } => LexemeView::Source {
-                start,
-                end,
+            } => LexemeView::source(start, end, string_id),
+            Self::Owned {
+                index_low,
+                index_high,
                 string_id,
-            },
-            Self::Owned(index) => LexemeView::Owned(&ast.owned_expr_text[index]),
+            } => LexemeView::owned(
+                &ast.owned_expr_text[Self::owned_index(index_low, index_high)],
+                string_id,
+            ),
         }
     }
     pub(crate) fn set_string_slot(&mut self, slot: u32) {
-        if let Self::Source { string_id, .. } = self {
-            *string_id = slot.checked_add(1).unwrap_or(0);
-        }
+        let string_id = match self {
+            Self::Source { string_id, .. } | Self::Owned { string_id, .. } => string_id,
+        };
+        *string_id = slot.checked_add(1).unwrap_or(0);
     }
 }
 
@@ -655,7 +675,12 @@ impl Ast {
             Lexeme::Owned(text) => {
                 let index = self.owned_expr_text.len();
                 self.owned_expr_text.try_push(text)?;
-                Ok(ExprText::Owned(index))
+                let index = index as u64;
+                Ok(ExprText::Owned {
+                    index_low: index as u32,
+                    index_high: (index >> 32) as u32,
+                    string_id: 0,
+                })
             }
         }
     }
@@ -671,7 +696,12 @@ impl Ast {
                 end,
                 string_id,
             },
-            ExprText::Owned(index) => {
+            ExprText::Owned {
+                index_low,
+                index_high,
+                ..
+            } => {
+                let index = ExprText::owned_index(index_low, index_high);
                 Lexeme::Owned(std::mem::take(&mut self.owned_expr_text[index]))
             }
         }
@@ -958,3 +988,35 @@ pub(crate) fn parse(source: &[u8]) -> Result<Ast, Error> {
 
 #[cfg(test)]
 mod allocation_tests;
+
+#[cfg(test)]
+#[test]
+fn decoded_expression_text_retains_exact_constant_identity() {
+    assert_eq!(size_of::<ExprText>(), 16);
+    assert_eq!(
+        size_of::<LexemeView<'_>>(),
+        if cfg!(target_pointer_width = "64") {
+            24
+        } else {
+            16
+        }
+    );
+    let source = LexemeView::source(1, 4, 2);
+    assert_eq!(source.string_slot(), Some(1));
+    assert_eq!(source.bytes(b"abcde"), b"bcd");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        ExprText::owned_index(0x1234_5678, 0x9abc_def0),
+        0x9abc_def0_1234_5678
+    );
+    let mut ast = Ast::default();
+    let mut spelling = ast
+        .expr_text(Lexeme::Owned(Text::new(b"a\0b").unwrap()))
+        .unwrap();
+    assert_eq!(spelling.view(&ast).string_slot(), None);
+    spelling.set_string_slot(42);
+    assert_eq!(spelling.view(&ast).string_slot(), Some(42));
+    assert_eq!(spelling.view(&ast).bytes(b""), b"a\0b");
+    spelling.set_string_slot(u32::MAX);
+    assert_eq!(spelling.view(&ast).string_slot(), None);
+}
