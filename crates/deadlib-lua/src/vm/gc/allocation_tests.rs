@@ -88,7 +88,8 @@ fn rejected_table_traces_preserve_the_work_item_marks_and_slice_cursor() {
             reject.set(start + 1);
             let error = vm.trace_some(&mut work, 1).unwrap_err();
             memory(vm, error);
-            assert_eq!(&work[..], &[item]);
+            assert_eq!(work.len(), 1);
+            assert_eq!(work.last(), Some(item));
             assert_eq!(vm.tables.marked(table.0), slice);
             assert_eq!(vm.tables[slot_index(table.0)].trace, trace);
             assert!(children.iter().all(|&child| !vm.marked_value(child)));
@@ -121,7 +122,8 @@ fn rejected_thread_scratch_and_frontier_growth_leave_registers_and_marks_unchang
             reject.set(start + nth);
             let error = vm.trace_some(&mut work, 1).unwrap_err();
             memory(vm, error);
-            assert_eq!(&work[..], &[item]);
+            assert_eq!(work.len(), 1);
+            assert_eq!(work.last(), Some(item));
             assert!(!vm.threads.marked(vm.thread.0));
             assert!(
                 vm.registers

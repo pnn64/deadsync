@@ -194,6 +194,15 @@ impl Parser {
             [const { MaybeUninit::<crate::parser::resources::Key>::uninit() }; 128];
         let mut pool_buckets = [const { MaybeUninit::<u32>::uninit() }; 256];
         let mut binding_workspace = crate::parser::bindings::Workspace::default();
+        let mut resource_lists = crate::parser::resources::ListWorkspace::default();
+        let mut functions = [const { MaybeUninit::<FunctionMetadata>::uninit() }; 32];
+        let mut fields = [const { MaybeUninit::<TableField>::uninit() }; 256];
+        let mut parsed_leaves = [const { MaybeUninit::<Option<ParsedLeaf>>::uninit() }; LEAF_SLOTS];
+        let mut scratch_ids = [const { MaybeUninit::<usize>::uninit() }; 256];
+        let mut scratch_names = [const { MaybeUninit::<Lexeme>::uninit() }; 64];
+        let mut scratch_fields = [const { MaybeUninit::<TableField>::uninit() }; 128];
+        let mut scratch_arms = [const { MaybeUninit::<(ExprId, Block)>::uninit() }; 32];
+        let mut arms = [const { MaybeUninit::<(ExprId, Block)>::uninit() }; 32];
         struct Detach<'a>(&'a mut Parser);
         impl Drop for Detach<'_> {
             fn drop(&mut self) {
@@ -201,12 +210,17 @@ impl Parser {
                 // referring to scoped details. Retire those nodes before
                 // releasing the referenced workspace. The fallback restarts.
                 let ast = &mut self.0.ast;
-                if !ast.exprs.is_empty()
+                if (!ast.exprs.is_empty() || !ast.stmts.is_empty())
                     && ((!ast.methods.is_empty() && ast.methods.allocated_capacity() == 0)
                         || (!ast.folded_numbers.is_empty()
                             && ast.folded_numbers.allocated_capacity() == 0)
                         || (!ast.owned_expr_text.is_empty()
-                            && ast.owned_expr_text.allocated_capacity() == 0))
+                            && ast.owned_expr_text.allocated_capacity() == 0)
+                        || (!ast.fields.is_empty() && ast.fields.allocated_capacity() == 0)
+                        || (!ast.functions.is_empty() && ast.functions.allocated_capacity() == 0)
+                        || (!ast.arms.is_empty() && ast.arms.allocated_capacity() == 0)
+                        || (!ast.constant_operands.is_empty()
+                            && ast.constant_operands.allocated_capacity() == 0))
                 {
                     ast.clear_statement();
                 }
@@ -217,8 +231,18 @@ impl Parser {
                 self.0.ast.stmts.detach();
                 self.0.ast.ids.detach();
                 self.0.ast.names.detach();
+                self.0.ast.fields.detach();
+                self.0.ast.functions.detach();
+                self.0.ast.arms.detach();
+                self.0.scratch.ids.detach();
+                self.0.scratch.names.detach();
+                self.0.scratch.fields.detach();
+                self.0.scratch.arms.detach();
+                self.0.ast.constant_operands.detach();
+                self.0.parsed_leaves.detach();
                 self.0.resources.detach_values();
                 self.0.resources.detach_pools();
+                self.0.resources.detach_lists();
                 self.0.bindings.detach_workspace();
             }
         }
@@ -265,6 +289,56 @@ impl Parser {
                     .ids
                     .attach(NonNull::new(ids.as_mut_ptr().cast()).unwrap(), ids.len());
             }
+            if attached.0.ast.functions.capacity() == 0 {
+                attached.0.ast.functions.attach(
+                    NonNull::new(functions.as_mut_ptr().cast()).unwrap(),
+                    functions.len(),
+                );
+            }
+            if attached.0.ast.fields.capacity() == 0 {
+                attached.0.ast.fields.attach(
+                    NonNull::new(fields.as_mut_ptr().cast()).unwrap(),
+                    fields.len(),
+                );
+            }
+            if attached.0.scratch.ids.capacity() == 0 {
+                attached.0.scratch.ids.attach(
+                    NonNull::new(scratch_ids.as_mut_ptr().cast()).unwrap(),
+                    scratch_ids.len(),
+                );
+            }
+            if attached.0.scratch.names.capacity() == 0 {
+                attached.0.scratch.names.attach(
+                    NonNull::new(scratch_names.as_mut_ptr().cast()).unwrap(),
+                    scratch_names.len(),
+                );
+            }
+            if attached.0.scratch.fields.capacity() == 0 {
+                attached.0.scratch.fields.attach(
+                    NonNull::new(scratch_fields.as_mut_ptr().cast()).unwrap(),
+                    scratch_fields.len(),
+                );
+            }
+            if attached.0.scratch.arms.capacity() == 0 {
+                attached.0.scratch.arms.attach(
+                    NonNull::new(scratch_arms.as_mut_ptr().cast()).unwrap(),
+                    scratch_arms.len(),
+                );
+            }
+            if attached.0.ast.arms.capacity() == 0 {
+                attached
+                    .0
+                    .ast
+                    .arms
+                    .attach(NonNull::new(arms.as_mut_ptr().cast()).unwrap(), arms.len());
+            }
+            if attached.0.parsed_leaves.capacity() == 0 {
+                attached.0.parsed_leaves.attach(
+                    NonNull::new(parsed_leaves.as_mut_ptr().cast()).unwrap(),
+                    parsed_leaves.len(),
+                );
+            }
+            attached.0.resources.attach_lists(&mut resource_lists);
             attached.0.resources.attach_values(&mut values);
             attached.0.bindings.attach_workspace(&mut binding_workspace);
             attached
@@ -618,12 +692,12 @@ impl Parser {
                     self.bump(input)?;
                     let other = self.rblock(input)?;
                     self.rexpect(input, Kind::End)?;
-                    let arms = publish(&mut self.ast.arms, &mut self.scratch.arms, mark)?;
+                    let arms = publish_syntax(&mut self.ast.arms, &mut self.scratch.arms, mark)?;
                     return self.rstatement_node(Stmt::If(arms, Some(other)), line);
                 }
                 _ => {
                     self.rexpect(input, Kind::End)?;
-                    let arms = publish(&mut self.ast.arms, &mut self.scratch.arms, mark)?;
+                    let arms = publish_syntax(&mut self.ast.arms, &mut self.scratch.arms, mark)?;
                     return self.rstatement_node(Stmt::If(arms, None), line);
                 }
             }
@@ -1169,7 +1243,7 @@ impl Parser {
                 break;
             }
         }
-        let fields = publish(&mut self.ast.fields, &mut self.scratch.fields, mark)?;
+        let fields = publish_syntax(&mut self.ast.fields, &mut self.scratch.fields, mark)?;
         if WIDE && self.function_line == 0 && fields.len() >= WIDE_CONSTRUCTOR_FIELDS {
             let records = self
                 .ast
@@ -1494,7 +1568,7 @@ impl Parser {
             })
         {
             if self.parsed_leaves.is_empty() {
-                self.parsed_leaves.try_resize(LEAF_SLOTS, None)?;
+                self.parsed_leaves.try_resize_copy(LEAF_SLOTS, None)?;
             }
             self.parsed_leaves[slot] = Some(parsed);
         }

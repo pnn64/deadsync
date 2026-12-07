@@ -338,6 +338,12 @@ enum ArrayStorage {
     },
     // Only the default unbounded domain uses inline triplets. Custom and
     // bounded domains keep their allocation owner in the heap array.
+    Single {
+        values: [Value; 1],
+    },
+    Pair {
+        values: [Value; 2],
+    },
     Triplet {
         values: [Value; 3],
     },
@@ -446,11 +452,20 @@ impl ArrayStorage {
             Self::Heap { values, .. } => values.memory(),
             Self::Scalars(ScalarArray::Values(values)) => values.memory(),
             Self::Scalars(ScalarArray::Fractions(array)) => array.values.memory(),
-            Self::Triplet { .. } | Self::Record(_) | Self::RepeatedString { .. } => {
-                &GLOBAL_ARRAY_MEMORY
-            }
+            Self::Single { .. }
+            | Self::Pair { .. }
+            | Self::Triplet { .. }
+            | Self::Record(_)
+            | Self::RepeatedString { .. } => &GLOBAL_ARRAY_MEMORY,
             Self::SharedScalars { memory, .. } => memory,
         }
+    }
+
+    fn is_inline_list(&self) -> bool {
+        matches!(
+            self,
+            Self::Single { .. } | Self::Pair { .. } | Self::Triplet { .. }
+        )
     }
 
     fn len(&self) -> usize {
@@ -502,6 +517,8 @@ impl ArrayStorage {
     fn as_values(&self) -> Option<&[Value]> {
         match self {
             Self::Heap { values, .. } => Some(values),
+            Self::Single { values } => Some(values),
+            Self::Pair { values } => Some(values),
             Self::Triplet { values, .. } => Some(values),
             Self::Record(_) => Some(&[]),
             Self::SharedScalars { values, .. } => Some(values),
@@ -522,6 +539,8 @@ impl ArrayStorage {
                 *is_sequence = false;
                 values
             }
+            Self::Single { values } => values,
+            Self::Pair { values } => values,
             Self::Triplet { values, .. } => values,
             Self::Record(_) => &mut [],
             _ => unreachable!("array must be made writable first"),
@@ -545,7 +564,9 @@ impl ArrayStorage {
             Self::Heap { values, .. } => values.capacity(),
             Self::Scalars(ScalarArray::Values(values)) => values.capacity(),
             Self::Scalars(ScalarArray::Fractions(array)) => array.values.capacity(),
-            Self::Triplet { .. }
+            Self::Single { .. }
+            | Self::Pair { .. }
+            | Self::Triplet { .. }
             | Self::SharedScalars { .. }
             | Self::Record(_)
             | Self::RepeatedString { .. } => 0,
@@ -559,7 +580,9 @@ impl ArrayStorage {
             Self::Scalars(ScalarArray::Fractions(array)) => {
                 array.values.capacity() * size_of::<u16>()
             }
-            Self::Triplet { .. }
+            Self::Single { .. }
+            | Self::Pair { .. }
+            | Self::Triplet { .. }
             | Self::SharedScalars { .. }
             | Self::Record(_)
             | Self::RepeatedString { .. } => 0,
@@ -962,6 +985,34 @@ impl Table {
             parser_pristine: false,
         }
     }
+    /// A fresh compatibility argument table whose live values form a
+    /// consecutive prefix. Reserve only its actual array extent; the caller
+    /// adds the count field after publication through the normal barrier.
+    pub(crate) fn with_argument_prefix(values: &[Value]) -> Result<Self, Error> {
+        debug_assert!(values.iter().all(|value| *value != Value::Nil));
+        if values.is_empty() {
+            return Ok(Self::with_inline_record());
+        }
+        let small = match values {
+            [a] => Some(ArrayStorage::Single { values: [*a] }),
+            [a, b] => Some(ArrayStorage::Pair { values: [*a, *b] }),
+            [a, b, c] => Some(ArrayStorage::Triplet {
+                values: [*a, *b, *c],
+            }),
+            _ => None,
+        };
+        if let Some(array) = small {
+            return Ok(Self {
+                array,
+                ..Self::default()
+            });
+        }
+        let mut array = Buffer::default();
+        array.try_reserve_exact(values.len())?;
+        array.extend_from_slice(values);
+        Ok(Self::from_literal_array(array, false))
+    }
+
     pub(crate) fn with_inline_record() -> Self {
         Self {
             array: ArrayStorage::Record(None),
@@ -1178,6 +1229,8 @@ impl Table {
         let memory = self.array.memory();
         let array = match &self.array {
             ArrayStorage::Record(entry) => ArrayStorage::Record(*entry),
+            ArrayStorage::Single { values } => ArrayStorage::Single { values: *values },
+            ArrayStorage::Pair { values } => ArrayStorage::Pair { values: *values },
             ArrayStorage::RepeatedString { value, len } => ArrayStorage::RepeatedString {
                 value: *value,
                 len: *len,
@@ -1520,10 +1573,8 @@ impl Table {
     ) -> Result<(), Error> {
         debug_assert!(self.parser_pristine);
         self.materialize_inline_record()?;
-        if matches!(
-            self.array,
-            ArrayStorage::Triplet { .. } | ArrayStorage::RepeatedString { .. }
-        ) {
+        if self.array.is_inline_list() || matches!(self.array, ArrayStorage::RepeatedString { .. })
+        {
             self.array.expand(layout.array.len())?;
         }
         // If a reservation fails, the original contents remain available
@@ -2586,7 +2637,7 @@ impl Table {
         if end <= self.array.len() {
             return Some((end, capacity));
         }
-        if matches!(self.array, ArrayStorage::Triplet { .. }) {
+        if self.array.is_inline_list() {
             return None;
         }
         let max_capacity = capacity.saturating_add(growth_bytes / size_of::<Value>());
@@ -3090,7 +3141,7 @@ impl Table {
                 return Ok(());
             }
             if i == self.array.len() && value != Value::Nil {
-                if matches!(self.array, ArrayStorage::Triplet { .. }) {
+                if self.array.is_inline_list() {
                     self.array.expand(i + 1)?;
                 }
                 if !migrate {
@@ -3300,19 +3351,30 @@ impl Table {
             return self.native_resize(end, self.hash_part().entries.len());
         }
         if first == 0
-            && end == 3
+            && (1..=3).contains(&end)
             && self.hash.is_none()
             && self.array.allocated_capacity() == 0
             && self.array.memory().uses_global_allocator()
         {
-            self.array = ArrayStorage::Triplet {
-                values: [Value::Nil; 3],
+            // The one- and two-element layouts need no more table storage
+            // than the existing three-value inline array representation.
+            self.array = match end {
+                1 => ArrayStorage::Single {
+                    values: [Value::Nil; 1],
+                },
+                2 => ArrayStorage::Pair {
+                    values: [Value::Nil; 2],
+                },
+                3 => ArrayStorage::Triplet {
+                    values: [Value::Nil; 3],
+                },
+                _ => unreachable!("small list extent"),
             };
             self.invalidate_trace();
             self.touch_array();
             return Ok(());
         }
-        if matches!(self.array, ArrayStorage::Triplet { .. }) {
+        if self.array.is_inline_list() {
             self.array.expand(end)?;
         }
         // SETLIST includes nil fields in its array extent. Reserve before
@@ -4602,4 +4664,40 @@ fn global_triplets_keep_bounded_native_arrays_in_their_domain() {
     let table = Table::with_native51_capacity(3, 0, Memory::default()).unwrap();
     assert!(matches!(table.array, ArrayStorage::Triplet { .. }));
     assert!(table.array.memory().uses_global_allocator());
+}
+
+#[cfg(test)]
+#[test]
+fn short_inline_list_arrays_keep_holes_and_expand_normally() {
+    for length in [1usize, 2] {
+        let mut table = Table::default();
+        table.grow_list_array(length).unwrap();
+        assert!(table.array.is_inline_list());
+        assert_eq!(table.heap_bytes(), 0);
+        assert_eq!(table.array.len(), length);
+        table.set_grown_list(length - 1, Value::Number(7.0));
+        assert_eq!(table.get(Value::Number(length as f64)), Value::Number(7.0));
+        let copy = table.copy_literal().unwrap();
+        assert_eq!(copy.heap_bytes(), 0);
+        assert_eq!(
+            copy.pairs().collect::<Vec<_>>(),
+            table.pairs().collect::<Vec<_>>()
+        );
+        table
+            .set(Value::Number((length + 2) as f64), Value::Number(9.0))
+            .unwrap();
+        table
+            .set(Value::Number((length + 1) as f64), Value::Number(8.0))
+            .unwrap();
+        assert_eq!(table.array.len(), length + 2);
+        assert_eq!(table.get(Value::Number(length as f64)), Value::Number(7.0));
+        assert_eq!(
+            table.get(Value::Number((length + 1) as f64)),
+            Value::Number(8.0)
+        );
+        assert_eq!(
+            table.get(Value::Number((length + 2) as f64)),
+            Value::Number(9.0)
+        );
+    }
 }

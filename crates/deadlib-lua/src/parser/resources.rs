@@ -409,16 +409,58 @@ impl std::ops::IndexMut<ExprId> for Values {
 #[derive(Debug, Default)]
 pub(super) struct Resources {
     function: Function,
-    parents: Vec<Function>,
+    parents: AstBuffer<Function>,
     child_pools: Vec<Pool>,
     values: Values,
     tables: Vec<Table>,
-    constants: Vec<(ExprId, ConstantOperand)>,
+    constants: AstBuffer<(ExprId, ConstantOperand)>,
     /// Root constant slots touched in the current statement and their retained
     /// name indices. The sentinel denotes a previously unretained spelling.
     statement_strings: Option<Vec<(u32, u32)>>,
 }
+pub(super) struct ListWorkspace {
+    operands: [std::mem::MaybeUninit<(ExprId, ConstantOperand)>; 128],
+    parents: [std::mem::MaybeUninit<Function>; 8],
+}
+impl Default for ListWorkspace {
+    fn default() -> Self {
+        Self {
+            operands: [const { std::mem::MaybeUninit::uninit() }; 128],
+            parents: [const { std::mem::MaybeUninit::uninit() }; 8],
+        }
+    }
+}
 impl Resources {
+    /// SAFETY: workspace remains exclusive until detach_lists is called.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn attach_lists(&mut self, workspace: &mut ListWorkspace) {
+        use std::ptr::NonNull;
+        unsafe {
+            if self.constants.capacity() == 0 {
+                self.constants.attach(
+                    NonNull::new(workspace.operands.as_mut_ptr().cast()).unwrap(),
+                    workspace.operands.len(),
+                );
+            }
+            if self.parents.capacity() == 0 {
+                self.parents.attach(
+                    NonNull::new(workspace.parents.as_mut_ptr().cast()).unwrap(),
+                    workspace.parents.len(),
+                );
+            }
+        }
+    }
+    pub(super) fn detach_lists(&mut self) {
+        self.constants.detach();
+        // On an abandoned closed parse the parent stack can still hold the
+        // root pool. Restore it before releasing borrowed frame storage.
+        if self.parents.allocated_capacity() == 0 {
+            while !self.parents.is_empty() {
+                self.leave();
+            }
+        }
+        self.parents.detach();
+    }
     pub(super) fn initializer_numbers(&self, first: f64) -> Option<impl Iterator<Item = f64> + '_> {
         let pool = &self.function.pool;
         let (initializer, rest) = pool.entries.split_first()?;
@@ -610,11 +652,11 @@ impl Resources {
         Ok(())
     }
     pub(super) fn heap_bytes(&self) -> usize {
-        self.parents.capacity() * size_of::<Function>()
+        self.parents.allocated_capacity() * size_of::<Function>()
             + self.values.entries.allocated_capacity() * size_of::<Value>()
             + self.values.earlier.capacity() * size_of::<ValueRange>()
             + self.tables.capacity() * size_of::<Table>()
-            + self.constants.capacity() * size_of::<(ExprId, ConstantOperand)>()
+            + self.constants.allocated_capacity() * size_of::<(ExprId, ConstantOperand)>()
             + self
                 .statement_strings
                 .as_ref()

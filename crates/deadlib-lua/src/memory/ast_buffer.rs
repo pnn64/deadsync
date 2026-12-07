@@ -211,7 +211,7 @@ impl<T> AstBuffer<T> {
         self.len += 1;
     }
     /// Transfer a completed tail without allocating another intermediate list.
-    pub(crate) fn move_tail_from(&mut self, source: &mut Vec<T>, mark: usize) -> Result<(), Error> {
+    pub(crate) fn move_tail_from(&mut self, source: &mut Self, mark: usize) -> Result<(), Error> {
         let len = source.len().checked_sub(mark).expect("scratch tail");
         self.try_reserve(len)?;
         // SAFETY: the destination has enough uninitialized, disjoint capacity,
@@ -223,7 +223,7 @@ impl<T> AstBuffer<T> {
                 self.pointer.as_ptr().add(self.len),
                 len,
             );
-            source.set_len(mark);
+            source.len = mark;
         }
         self.len += len;
         Ok(())

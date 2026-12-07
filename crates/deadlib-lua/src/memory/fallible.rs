@@ -71,6 +71,7 @@ pub(crate) trait VecExt<T> {
     fn try_extend_from_slice(&mut self, values: &[T]) -> Result<(), Error>
     where
         T: Copy;
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn try_resize(&mut self, length: usize, value: T) -> Result<(), Error>
     where
         T: Copy;
@@ -97,6 +98,7 @@ impl<T> VecExt<T> for Vec<T> {
         self.extend_from_slice(values);
         Ok(())
     }
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn try_resize(&mut self, length: usize, value: T) -> Result<(), Error>
     where
         T: Copy,

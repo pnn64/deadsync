@@ -21,7 +21,7 @@ impl Vm {
     }
     pub(super) fn transfer_closed_work(&mut self, work: &mut Work) -> Result<(), Error> {
         self.reserve_trace_work(work, self.gc.closed.len())?;
-        work.extend(self.gc.closed.iter().copied());
+        work.extend(self.gc.closed.iter());
         self.gc.closed.clear();
         Ok(())
     }
@@ -281,7 +281,7 @@ fn try_reserve_work(
         return Ok(());
     }
     let result = work.try_reserve(additional);
-    let bytes = (work.capacity() - before) * size_of::<Trace>();
+    let bytes = (work.capacity() - before) * Work::ITEM_BYTES;
     *debt = debt.saturating_add(bytes);
     if bytes != 0 {
         combined.add(bytes);

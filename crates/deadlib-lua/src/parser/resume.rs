@@ -117,7 +117,7 @@ pub(crate) struct Spare {
     scratch: Scratch,
     bindings: Option<Bindings>,
     resources: Resources,
-    parsed_leaves: Vec<Option<recursive::ParsedLeaf>>,
+    parsed_leaves: crate::memory::AstBuffer<Option<recursive::ParsedLeaf>>,
     numeric_leaves: Vec<recursive::NumericLeaf>,
     closed_tokens: crate::lexer::ClosedTokens,
     ast: Ast,
@@ -135,18 +135,18 @@ impl Spare {
 /// lists of one kind finish before an enclosing list of that kind continues.
 #[derive(Debug, Default)]
 struct Scratch {
-    ids: Vec<usize>,
-    names: Vec<Lexeme>,
-    fields: Vec<TableField>,
-    arms: Vec<(ExprId, Block)>,
+    ids: crate::memory::AstBuffer<usize>,
+    names: crate::memory::AstBuffer<Lexeme>,
+    fields: crate::memory::AstBuffer<TableField>,
+    arms: crate::memory::AstBuffer<(ExprId, Block)>,
 }
 impl Scratch {
     fn heap_bytes(&self) -> usize {
-        self.ids.capacity() * size_of::<usize>()
-            + self.names.capacity() * size_of::<Lexeme>()
+        self.ids.allocated_capacity() * size_of::<usize>()
+            + self.names.allocated_capacity() * size_of::<Lexeme>()
             + self.names.iter().map(|n| n.heap_bytes()).sum::<usize>()
-            + self.fields.capacity() * size_of::<TableField>()
-            + self.arms.capacity() * size_of::<(ExprId, Block)>()
+            + self.fields.allocated_capacity() * size_of::<TableField>()
+            + self.arms.allocated_capacity() * size_of::<(ExprId, Block)>()
     }
 }
 
@@ -167,7 +167,7 @@ pub(crate) struct Parser {
     locals: u16,
     function_line: u32,
     bindings: Bindings,
-    parsed_leaves: Vec<Option<recursive::ParsedLeaf>>,
+    parsed_leaves: crate::memory::AstBuffer<Option<recursive::ParsedLeaf>>,
     numeric_leaves: Vec<recursive::NumericLeaf>,
     resources: Resources,
     tasks: Vec<Task>,
@@ -213,7 +213,7 @@ impl Parser {
             keep: false,
             presized: false,
             started: false,
-            parsed_leaves: Vec::new(),
+            parsed_leaves: crate::memory::AstBuffer::default(),
             numeric_leaves: Vec::new(),
         })
     }
@@ -361,10 +361,11 @@ impl Parser {
             + native_root_bytes(&self.native_events)
             + self.bindings.heap_bytes()
             + self.resources.heap_bytes()
-            + self.parsed_leaves.capacity() * size_of::<Option<recursive::ParsedLeaf>>()
+            + self.parsed_leaves.allocated_capacity() * size_of::<Option<recursive::ParsedLeaf>>()
             + self.numeric_leaves.capacity() * size_of::<recursive::NumericLeaf>()
-            + self.ast.functions.capacity() * size_of::<FunctionMetadata>()
-            + self.ast.constant_operands.capacity() * size_of::<(ExprId, ConstantOperand)>()
+            + self.ast.functions.allocated_capacity() * size_of::<FunctionMetadata>()
+            + self.ast.constant_operands.allocated_capacity()
+                * size_of::<(ExprId, ConstantOperand)>()
     }
     pub(crate) fn heap_bytes(&self) -> usize {
         let mut bytes = self.arena_bytes()
@@ -443,9 +444,14 @@ impl Parser {
         step: Option<ExprId>,
     ) -> Result<Span, Error> {
         let mark = self.scratch.ids.len();
-        fallible::reserve(&mut self.scratch.ids, 2 + usize::from(step.is_some()))?;
-        self.scratch.ids.extend([start, limit]);
-        self.scratch.ids.extend(step);
+        self.scratch
+            .ids
+            .try_reserve(2 + usize::from(step.is_some()))?;
+        self.scratch.ids.push(start);
+        self.scratch.ids.push(limit);
+        if let Some(step) = step {
+            self.scratch.ids.push(step);
+        }
         self.publish_ids(mark)
     }
     /// The last field of an open constructor if it has an implicit index.
@@ -1226,14 +1232,15 @@ impl Parser {
                         self.tasks.try_push(Task::Block)?;
                     } else {
                         self.close(Kind::End, Kind::If, line)?;
-                        let arms = publish(&mut self.ast.arms, &mut self.scratch.arms, arms)?;
+                        let arms =
+                            publish_syntax(&mut self.ast.arms, &mut self.scratch.arms, arms)?;
                         self.statement(Stmt::If(arms, None), line)?;
                     }
                 }
                 Task::IfElse(line, arms) => {
                     self.close(Kind::End, Kind::If, line)?;
                     let body = std::mem::take(&mut self.body);
-                    let arms = publish(&mut self.ast.arms, &mut self.scratch.arms, arms)?;
+                    let arms = publish_syntax(&mut self.ast.arms, &mut self.scratch.arms, arms)?;
                     self.statement(Stmt::If(arms, Some(body)), line)?;
                 }
                 Task::ForName(line) => {
@@ -1867,7 +1874,8 @@ impl Parser {
                     }
                 }
                 Task::TableEnd(line, fields) => {
-                    let fields = publish(&mut self.ast.fields, &mut self.scratch.fields, fields)?;
+                    let fields =
+                        publish_syntax(&mut self.ast.fields, &mut self.scratch.fields, fields)?;
                     self.expression(input, Expr::Table(fields, line[1]), line[0])?;
                 }
                 Task::ResourceNext(id) => self.account(input, |r, cx| r.next(id, cx))?,
