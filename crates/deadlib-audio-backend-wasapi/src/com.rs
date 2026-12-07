@@ -40,6 +40,13 @@ unsafe extern "system" {
         milliseconds: u32,
         alertable: i32,
     ) -> u32;
+    #[cfg(target_vendor = "win7")]
+    fn GetModuleHandleA(name: *const std::ffi::c_char) -> *mut c_void;
+    #[cfg(target_vendor = "win7")]
+    fn GetProcAddress(
+        module: *mut c_void,
+        name: *const std::ffi::c_char,
+    ) -> Option<unsafe extern "system" fn()>;
 }
 
 // Bound to ole32.dll by name: Windows 7 has no combase.dll, where newer import
@@ -67,10 +74,31 @@ unsafe extern "system" {
         iid: *const Guid,
         object: *mut *mut c_void,
     ) -> HResult;
+    #[cfg(not(target_vendor = "win7"))]
     pub(crate) fn CoTaskMemFree(memory: *const c_void);
     #[cfg(test)]
     pub(crate) fn CoTaskMemAlloc(size: usize) -> *mut c_void;
     fn PropVariantClear(value: *mut PropVariant) -> HResult;
+}
+
+// Dependencies can declare CoTaskMemFree as an import from combase.dll.
+// Even a raw Ole32 import can lose symbol resolution to that import library.
+// Resolve the Win7 provider explicitly once, without an eager Combase import.
+#[cfg(target_vendor = "win7")]
+pub(crate) unsafe fn CoTaskMemFree(memory: *const c_void) {
+    type Free = unsafe extern "system" fn(*const c_void);
+    static FREE: std::sync::LazyLock<Free> = std::sync::LazyLock::new(|| {
+        // The other eager Ole32 imports keep this module loaded for the
+        // lifetime of the process, and these exports exist on Windows 7.
+        let module = unsafe { GetModuleHandleA(c"ole32.dll".as_ptr()) };
+        assert!(!module.is_null(), "Ole32 is not loaded");
+        let address = unsafe { GetProcAddress(module, c"CoTaskMemFree".as_ptr()) }
+            .expect("Ole32 has no CoTaskMemFree export");
+        // SAFETY: Ole32's named export has the Free signature and system ABI.
+        unsafe { std::mem::transmute::<unsafe extern "system" fn(), Free>(address) }
+    });
+    // SAFETY: the caller owns a COM task allocation or passes null.
+    unsafe { FREE(memory) };
 }
 
 pub const WAIT_OBJECT_0: u32 = 0;
