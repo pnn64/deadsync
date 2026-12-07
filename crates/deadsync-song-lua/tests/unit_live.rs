@@ -9810,12 +9810,12 @@ fn scene_count_query(
 }
 thread_local! {static FIXTURE_QUERY_LOG_ENABLED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 struct FixtureQueryLogger;
-impl log::Log for FixtureQueryLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target() == "deadsync_song_lua::trace"
+impl deadlib_log::Log for FixtureQueryLogger {
+    fn enabled(&self, _: deadlib_log::Level, target: &str) -> bool {
+        target == "deadsync_song_lua::trace"
             && FIXTURE_QUERY_LOG_ENABLED.with(std::cell::Cell::get)
     }
-    fn log(&self, _: &log::Record<'_>) {}
+    fn log(&self, _: deadlib_log::Record<'_>) {}
     fn flush(&self) {}
 }
 struct FixtureQueryLogging(bool);
@@ -9828,8 +9828,8 @@ fn fixture_query_logging() -> FixtureQueryLogging {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     static LOGGER: FixtureQueryLogger = FixtureQueryLogger;
     INSTALL.call_once(|| {
-        log::set_logger(&LOGGER).expect("query fixture logger");
-        log::set_max_level(log::LevelFilter::Trace);
+        deadlib_log::set_logger(&LOGGER).expect("query fixture logger");
+        deadlib_log::set_max_level(deadlib_log::LevelFilter::Trace);
     });
     FixtureQueryLogging(FIXTURE_QUERY_LOG_ENABLED.with(|flag| flag.replace(true)))
 }

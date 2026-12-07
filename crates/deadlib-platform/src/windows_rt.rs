@@ -1,7 +1,7 @@
 pub use deadlib_os::host_time::{
     current_qpc_nanos, now_nanos as current_host_nanos, qpc_ticks_to_nanos,
 };
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use std::{ffi::c_void, io};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};

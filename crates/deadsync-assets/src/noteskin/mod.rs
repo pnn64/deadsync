@@ -26,7 +26,7 @@ use deadsync_noteskin::{
     compiled as noteskin_compiled, compiler as noteskin_compiler, itg as noteskin_itg,
     script as noteskin_script,
 };
-use log::warn;
+use deadlib_log::warn;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -64,7 +64,7 @@ pub fn refresh_packs(installed: &Path) -> Result<(), String> {
     if !packs.iter().any(|pack| pack.root == installed) {
         return Err("Installed pack could not be activated: check duplicate skin IDs and the 16-skin catalog limit".into());
     }
-    log::info!("Loaded {} installed noteskin packs", packs.len());
+    deadlib_log::info!("Loaded {} installed noteskin packs", packs.len());
     *PACKS
         .get_or_init(|| RwLock::new(Arc::from([])))
         .write()

@@ -77,7 +77,7 @@ impl Service {
         std::thread::spawn(move || {
             let selection =
                 deadlib_platform::folder_dialog::pick_folder(&title).unwrap_or_else(|error| {
-                    log::warn!("Could not browse for an ITGmania directory: {error}");
+                    deadlib_log::warn!("Could not browse for an ITGmania directory: {error}");
                     None
                 });
             let Some(dir) = selection else {
@@ -223,7 +223,7 @@ where
         },
         |profile_id| {
             if let Err(error) = crate::local_profiles::delete_profile(profile_id) {
-                log::warn!("Failed to delete canceled import profile {profile_id}: {error}");
+                deadlib_log::warn!("Failed to delete canceled import profile {profile_id}: {error}");
             }
         },
         profile::write_imported_favorites,
@@ -233,7 +233,7 @@ where
     if !summary.canceled && summary.already_imported_as.is_none() {
         let destination = deadsync_profile::app_runtime::local_profile_dir(&summary.profile_id);
         if let Err(error) = deadsync_score::ghost::import_directory(dir, &destination) {
-            log::warn!("Could not import all ghost histories: {error}");
+            deadlib_log::warn!("Could not import all ghost histories: {error}");
         }
     }
     Ok(summary)

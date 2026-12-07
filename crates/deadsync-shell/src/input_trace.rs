@@ -1,5 +1,5 @@
 use deadsync_theme::Screen as Screen;
-use log::trace;
+use deadlib_log::trace;
 use std::time::{Duration, Instant};
 
 const TRACE_INTERVAL: Duration = Duration::from_secs(1);
@@ -108,7 +108,7 @@ impl GameplayInputTrace {
 
     #[inline(always)]
     fn enabled(&self) -> bool {
-        log::log_enabled!(log::Level::Trace)
+        deadlib_log::log_enabled!(deadlib_log::Level::Trace)
     }
 
     #[inline(always)]

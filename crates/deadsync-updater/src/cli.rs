@@ -256,14 +256,14 @@ pub fn run_cleanup(exe_dir: &std::path::Path, staging_dir: &std::path::Path) -> 
 pub fn run_apply_helper(request: ApplyRequest) -> i32 {
     let fallback_exe = std::env::current_exe().ok();
     if !wait_for_parent_exit(request.parent_pid) {
-        log::error!(
+        deadlib_log::error!(
             "Updater helper timed out waiting for parent pid {:?}; refusing to apply",
             request.parent_pid
         );
         return 4;
     }
     let Some(sha256) = super::download::parse_hex32(&request.sha256_hex) else {
-        log::error!(
+        deadlib_log::error!(
             "Updater helper received invalid sha256 '{}'",
             request.sha256_hex
         );
@@ -272,16 +272,16 @@ pub fn run_apply_helper(request: ApplyRequest) -> i32 {
     match apply_archive_and_relaunch(&request.archive_path, &sha256) {
         Ok(ApplyOutcome::Relaunched) => 0,
         Ok(ApplyOutcome::AppliedNoRelaunch { detail }) => {
-            log::error!("Updater helper applied update but could not relaunch: {detail}");
+            deadlib_log::error!("Updater helper applied update but could not relaunch: {detail}");
             3
         }
         Err(err) => {
-            log::error!("Updater helper failed to apply update: {err}");
+            deadlib_log::error!("Updater helper failed to apply update: {err}");
             if let Some(exe) = fallback_exe
                 && let Err(spawn_err) =
                     relaunch_with_args(&exe, &[std::ffi::OsString::from("--no-update-check")])
             {
-                log::error!("Updater helper could not relaunch old binary: {spawn_err}");
+                deadlib_log::error!("Updater helper could not relaunch old binary: {spawn_err}");
             }
             1
         }

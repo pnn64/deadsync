@@ -3,7 +3,7 @@ use deadlib_assets::{AssetManager, dynamic};
 use deadlib_render_core::TextureBackend;
 use deadlib_video as video;
 use deadlib_image::RgbaImage;
-use log::warn;
+use deadlib_log::warn;
 use deadlib_hash::FxHashSet;
 use std::path::{Path, PathBuf};
 

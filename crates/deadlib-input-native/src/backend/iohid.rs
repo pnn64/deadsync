@@ -4,7 +4,7 @@ use super::{
 };
 use deadlib_platform::host_time::mach_ticks_to_nanos;
 use deadlib_platform::input::{KeyCode, PadCode, PadEvent, PadId, RawKeyboardEvent};
-use log::debug;
+use deadlib_log::debug;
 use deadlib_hash::FxHashMap;
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::{c_char, c_void};
@@ -285,7 +285,7 @@ extern "C" fn on_match(
         let product_id =
             cfnum_i32(IOHIDDeviceGetProperty(device, ctx.key_product_id)).map(|x| x as u16);
         if ctx.host.device_claimed(vendor_id, product_id) {
-            log::debug!(
+            deadlib_log::debug!(
                 "iohid: ignoring pad (vid={vendor_id:04x?} pid={product_id:04x?}); claimed by another input provider"
             );
             return;
@@ -482,7 +482,7 @@ extern "C" fn on_input(
         } else {
             None
         };
-        let debug_enabled = log::log_enabled!(log::Level::Debug);
+        let debug_enabled = deadlib_log::log_enabled!(deadlib_log::Level::Debug);
         if key_code.is_none() && !debug_enabled {
             return;
         }

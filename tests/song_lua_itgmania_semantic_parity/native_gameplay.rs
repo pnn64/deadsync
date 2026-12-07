@@ -131,25 +131,25 @@ thread_local! {
     };
 }
 
-impl log::Log for CallLog {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        (metadata.target() == "deadsync_song_lua::trace"
-            || metadata.level() == log::Level::Warn
-                && metadata.target().starts_with("deadsync_song_lua::"))
+impl deadlib_log::Log for CallLog {
+    fn enabled(&self, level: deadlib_log::Level, target: &str) -> bool {
+        (target == "deadsync_song_lua::trace"
+            || level == deadlib_log::Level::Warn
+                && target.starts_with("deadsync_song_lua::"))
             && CALL_EVENTS.try_with(|capture| capture.borrow().limit > 0).unwrap_or(false)
     }
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
+    fn log(&self, record: deadlib_log::Record<'_>) {
+        if !self.enabled(record.level, record.target) {
             return;
         }
         // Keep the real preparation error visible when the shared-session
         // fallback cannot retain a scene. Warnings are diagnostic output,
         // never command observations or new comparison requirements.
-        if record.level() == log::Level::Warn {
-            eprintln!("{}: {}", record.target(), record.args());
+        if record.level == deadlib_log::Level::Warn {
+            eprintln!("{}: {}", record.target, record.args);
             return;
         }
-        record_call_event(serde_json::from_str(&record.args().to_string())
+        record_call_event(serde_json::from_str(&record.args.to_string())
             .unwrap_or_else(|error| json!({"kind":"trace-error","error":error.to_string()})));
     }
     fn flush(&self) {}
@@ -177,14 +177,14 @@ fn start_call_log(limit: usize) -> Result<(), String> {
     if limit == 0 { return Err("call trace capacity must be positive".into()); }
     static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
     INSTALLED
-        .get_or_init(|| log::set_logger(&CALL_LOG).map_err(|error| error.to_string()))
+        .get_or_init(|| deadlib_log::set_logger(&CALL_LOG).map_err(|error| error.to_string()))
         .clone()?;
     CALL_EVENTS.with_borrow_mut(|capture| {
         capture.events.clear();
         capture.dropped = 0;
         capture.limit = limit;
     });
-    log::set_max_level(log::LevelFilter::Trace);
+    deadlib_log::set_max_level(deadlib_log::LevelFilter::Trace);
     deadsync_song_lua::trace_capture::set_sink(Some(record_native_call_event));
     Ok(())
 }
@@ -727,11 +727,12 @@ return Def.ActorFrame {{
 
     #[test]
     fn call_trace_capacity_keeps_overflow_visible() {
-        use log::Log;
+        use deadlib_log::Log;
         super::start_call_log(2).expect("local call trace");
-        let record = log::Record::builder().args(format_args!("{{}}"))
-            .target("deadsync_song_lua::trace").level(log::Level::Trace).build();
-        for _ in 0..3 { super::CALL_LOG.log(&record); }
+        let record = deadlib_log::Record::new(
+            deadlib_log::Level::Trace, "deadsync_song_lua::trace", format_args!("{{}}"),
+        );
+        for _ in 0..3 { super::CALL_LOG.log(record); }
         super::CALL_EVENTS.with_borrow(|capture| {
             assert_eq!(capture.events.len(), 2);
             assert_eq!(capture.dropped, 1);
@@ -748,7 +749,7 @@ return Def.ActorFrame {{
                 super::start_call_log(3).expect("worker call trace");
                 barrier.wait();
                 for _ in 0..owner + 2 {
-                    log::trace!(target: "deadsync_song_lua::trace", "{{\"owner\":{owner}}}");
+                    deadlib_log::trace!(target: "deadsync_song_lua::trace", "{{\"owner\":{owner}}}");
                 }
                 barrier.wait();
                 super::CALL_EVENTS.with_borrow(|capture| {

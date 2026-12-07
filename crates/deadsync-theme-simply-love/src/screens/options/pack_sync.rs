@@ -124,7 +124,7 @@ pub(super) fn begin_pack_sync(state: &mut State, selection: SyncPackSelection) {
         targets,
         confidence_percent,
     ) else {
-        log::warn!(
+        deadlib_log::warn!(
             "Failed to start pack sync for {:?}: no matching charts were found.",
             selection.pack_group
         );

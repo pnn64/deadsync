@@ -4,7 +4,7 @@ use deadsync_core::input::MAX_COLS;
 use deadsync_core::note::NoteType;
 use deadsync_core::song_time::normalized_song_rate;
 use deadsync_core::timing::{ROWS_PER_BEAT, beat_to_note_row, note_row_to_beat};
-use log::debug;
+use deadlib_log::debug;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;

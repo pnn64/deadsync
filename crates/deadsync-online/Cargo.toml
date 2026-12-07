@@ -19,7 +19,7 @@ deadsync-score = { path = "../deadsync-score" }
 deadsync-simfile = { path = "../deadsync-simfile" }
 deadsync-version = { path = "../deadsync-version" }
 chrono = "0.4.45"
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 rand = "0.10.4"
 tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 deadlib-archive = { path = "../deadlib-archive", features = ["zip"] }

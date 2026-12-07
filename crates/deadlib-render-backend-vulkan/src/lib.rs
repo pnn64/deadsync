@@ -16,7 +16,7 @@ use deadlib_render_core::{
     render_target_base_handle, resolve_textured_mesh_geometries, texture_sampler_desc,
 };
 use deadlib_math::Mat4 as Matrix4;
-use log::{debug, error, info, warn};
+use deadlib_log::{debug, error, info, warn};
 use std::{error::Error, ffi, mem, sync::Arc, time::Instant};
 use deadlib_window::{
     dpi::PhysicalSize,

@@ -1,4 +1,4 @@
-use log::{debug, info, warn};
+use deadlib_log::{debug, info, warn};
 use std::env::var_os;
 use xcb::{Extension, dpms, screensaver};
 

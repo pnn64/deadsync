@@ -312,11 +312,11 @@ pub fn write_current_screen_file(name: &str, path: &std::path::Path) {
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
-        log::warn!("Failed to create current_screen.txt parent dir: {e}");
+        deadlib_log::warn!("Failed to create current_screen.txt parent dir: {e}");
         return;
     }
     if let Err(e) = std::fs::write(path, name) {
-        log::warn!("Failed to write current_screen.txt: {e}");
+        deadlib_log::warn!("Failed to write current_screen.txt: {e}");
     }
 }
 

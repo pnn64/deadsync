@@ -673,7 +673,7 @@ fn fetch_borrowed_banner_with(
     ) {
         Ok(_) => Some(name),
         Err(error) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "Could not fetch the banner '{}' borrows from its pack: {error}",
                 staged.display()
             );
@@ -2329,7 +2329,7 @@ fn fetch_entry_to_file_with(
     if result.is_err()
         && let Err(error) = fs::remove_file(dest)
     {
-        log::warn!(
+        deadlib_log::warn!(
             "Could not remove a partial song file '{}': {error}",
             dest.display()
         );
@@ -2532,7 +2532,7 @@ fn fetch_folder_skipping_with(
     );
     drop(file);
     if let Err(error) = fs::remove_file(temp) {
-        log::warn!(
+        deadlib_log::warn!(
             "Could not remove the song download '{}': {error}",
             temp.display()
         );
@@ -2655,7 +2655,7 @@ fn download_and_extract(
                     .entries
                     .get(entry)
                     .map_or("", |meta| meta.name.as_str());
-                log::warn!("Could not read '{name}' alongside a song: {error}");
+                deadlib_log::warn!("Could not read '{name}' alongside a song: {error}");
                 None
             }
         },
@@ -2693,7 +2693,7 @@ fn extract_folder(
     if result.is_err()
         && let Err(error) = smo::remove_temp_path(&root)
     {
-        log::warn!("Could not remove a partly extracted song folder: {error}");
+        deadlib_log::warn!("Could not remove a partly extracted song folder: {error}");
     }
     result
 }

@@ -138,7 +138,7 @@ impl JudgmentPaletteCatalog {
             Ok(content) => Self::from_ini(&content, built_in),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::new(built_in),
             Err(error) => {
-                log::warn!(
+                deadlib_log::warn!(
                     "failed to load judgment palettes from '{}': {error}",
                     path.display()
                 );

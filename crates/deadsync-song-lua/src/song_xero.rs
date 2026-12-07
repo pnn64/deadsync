@@ -256,9 +256,9 @@ impl SongRuntime {
                         endpoints[1],
                         &probe.methods,
                     );
-                    log::debug!("Unsupported xero overlay function ease capture: {detail}");
+                    deadlib_log::debug!("Unsupported xero overlay function ease capture: {detail}");
                     if let Err(error) = result {
-                        log::debug!(
+                        deadlib_log::debug!(
                             "Unsupported xero overlay function ease capture for '{}': {error}",
                             entry.target
                         );

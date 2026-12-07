@@ -168,7 +168,7 @@ pub fn handle_input(state: &mut State, ev: &InputEvent, effects: &mut Vec<ThemeE
         } else {
             Screen::Menu
         };
-        log::info!("ArrowCloud QR login cancelled — returning to {next:?}.");
+        deadlib_log::info!("ArrowCloud QR login cancelled — returning to {next:?}.");
         append_dismiss_effects(
             effects,
             "assets/sounds/change.ogg",

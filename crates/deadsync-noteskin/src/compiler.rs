@@ -8,7 +8,7 @@ use crate::{
 };
 use deadlib_hash::Xxh64;
 use deadlib_lua::{Error, HostCall, HostFunction, Root, Value as LuaValue, Vm};
-use log::{info, warn};
+use deadlib_log::{info, warn};
 use deadlib_collection::SmallVec;
 use std::cmp::Ordering;
 use std::collections::HashMap;

@@ -129,11 +129,11 @@ fn load_layers(call: &mut HostCall<'_>, data: &Load, top: TableId) -> Result<Val
             let definition = match result {
                 Ok(value) if !data.plan.live || matches!(value, Value::Table(_)) => value,
                 Ok(_) => {
-                    log::warn!("Failed to load song actor '{}': must return a table; using native dummy Actor", entry.path.display());
+                    deadlib_log::warn!("Failed to load song actor '{}': must return a table; using native dummy Actor", entry.path.display());
                     Value::Table(offline::dummy(call, "Actor")?)
                 }
                 Err(error) if data.plan.live => {
-                    log::warn!("Failed to load song actor '{}': {error}; using native dummy Actor", entry.path.display());
+                    deadlib_log::warn!("Failed to load song actor '{}': {error}; using native dummy Actor", entry.path.display());
                     Value::Table(offline::dummy(call, "Actor")?)
                 }
                 Err(error) => return Err(call.error(format!("failed to execute '{}': {error}", entry.path.display()).as_bytes())),

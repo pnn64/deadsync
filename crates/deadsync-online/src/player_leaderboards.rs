@@ -6,7 +6,7 @@ use deadsync_score::{
     imported_score_chart_stats, runtime_plan_player_leaderboard_request,
     runtime_run_player_leaderboard_fetch,
 };
-use log::warn;
+use deadlib_log::warn;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;

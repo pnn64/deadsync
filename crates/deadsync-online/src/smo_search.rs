@@ -268,7 +268,7 @@ fn run(generation: u64, query: String) {
                 acc.add(result.id, points, why);
             }
         }
-        Err(error) => log::debug!("Credit search for {query:?} failed: {error}"),
+        Err(error) => deadlib_log::debug!("Credit search for {query:?} failed: {error}"),
     }
     if !publish_pass(generation, &mut acc, SearchPhase::Loading) {
         return;
@@ -281,7 +281,7 @@ fn run(generation: u64, query: String) {
                 acc.add(result.id, score::TITLE, title_why(&result));
             }
         }
-        Err(error) => log::debug!("Title search for {query:?} failed: {error}"),
+        Err(error) => deadlib_log::debug!("Title search for {query:?} failed: {error}"),
     }
     publish_pass(generation, &mut acc, SearchPhase::Ready);
 }

@@ -25,7 +25,7 @@ deadlib-text = { path = "../deadlib-text" }
 deadsync-rules = { path = "../deadsync-rules" }
 chrono = "0.4.45"
 deadlib-image = { path = "../deadlib-image" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 deadlib-collection = { path = "../deadlib-collection" }
 
 [lints.clippy]

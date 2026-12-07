@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use deadsync_rules::scroll::ScrollSpeedSetting;
-use log::{debug, info, warn};
+use deadlib_log::{debug, info, warn};
 
 use crate::pad_config::{self, PadConfigProfile};
 use crate::{

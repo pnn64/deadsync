@@ -950,6 +950,7 @@ dependencies = [
  "deadlib-hash",
  "deadlib-image",
  "deadlib-image-io",
+ "deadlib-log",
  "deadlib-present",
  "deadlib-render",
  "deadlib-render-core",
@@ -957,7 +958,6 @@ dependencies = [
  "deadlib-window",
  "gif",
  "image",
- "log",
  "serde_json",
 ]
 
@@ -975,8 +975,8 @@ dependencies = [
  "deadlib-audio-core",
  "deadlib-audio-decode",
  "deadlib-audio-resample",
+ "deadlib-log",
  "deadlib-platform",
- "log",
 ]
 
 [[package]]
@@ -1225,10 +1225,10 @@ version = "0.1.0"
 dependencies = [
  "deadlib-collection",
  "deadlib-hash",
+ "deadlib-log",
  "deadlib-platform",
  "hidparser",
  "libc",
- "log",
  "windows 0.101.0",
  "windows-sys 0.101.0",
 ]
@@ -1289,10 +1289,10 @@ dependencies = [
  "deadlib-collection",
  "deadlib-hash",
  "deadlib-image-io",
+ "deadlib-log",
  "deadlib-math",
  "deadlib-render-core",
  "deadlib-text",
- "log",
 ]
 
 [[package]]
@@ -1314,12 +1314,12 @@ name = "deadlib-render-backend-gl"
 version = "0.1.0"
 dependencies = [
  "deadlib-image",
+ "deadlib-log",
  "deadlib-math",
  "deadlib-render-core",
  "deadlib-window",
  "glow",
  "glutin",
- "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "raw-window-handle",
@@ -1331,12 +1331,12 @@ version = "0.1.0"
 dependencies = [
  "core-graphics-types 0.2.0",
  "deadlib-image",
+ "deadlib-log",
  "deadlib-math",
  "deadlib-platform",
  "deadlib-render-core",
  "deadlib-window",
  "foreign-types",
- "log",
  "metal",
  "objc",
 ]
@@ -1347,10 +1347,10 @@ version = "0.1.0"
 dependencies = [
  "as-raw-xcb-connection",
  "deadlib-image",
+ "deadlib-log",
  "deadlib-math",
  "deadlib-render-core",
  "deadlib-window",
- "log",
  "memmap2",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -1373,11 +1373,11 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "deadlib-image",
+ "deadlib-log",
  "deadlib-math",
  "deadlib-platform",
  "deadlib-render-core",
  "deadlib-window",
- "log",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-quartz-core 0.3.2",
@@ -1388,11 +1388,11 @@ name = "deadlib-render-backend-wgpu"
 version = "0.1.0"
 dependencies = [
  "deadlib-image",
+ "deadlib-log",
  "deadlib-math",
  "deadlib-platform",
  "deadlib-render-core",
  "deadlib-window",
- "log",
  "naga",
  "raw-window-handle",
  "wgpu",
@@ -1424,6 +1424,7 @@ name = "deadlib-video"
 version = "0.1.0"
 dependencies = [
  "deadlib-image",
+ "deadlib-log",
  "deadlib-render-core",
  "deadlib-serialize",
  "deadlib-video-h264",
@@ -1431,7 +1432,6 @@ dependencies = [
  "deadlib-video-mpeg2",
  "deadlib-video-mpeg4",
  "deadlib-video-vp9",
- "log",
 ]
 
 [[package]]
@@ -1458,8 +1458,8 @@ version = "0.1.0"
 name = "deadlib-window"
 version = "0.1.0"
 dependencies = [
+ "deadlib-log",
  "deadlib-platform",
- "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -1479,6 +1479,7 @@ dependencies = [
  "deadlib-assets",
  "deadlib-audio",
  "deadlib-audio-decode",
+ "deadlib-log",
  "deadlib-platform",
  "deadlib-present",
  "deadlib-serialize",
@@ -1505,7 +1506,6 @@ dependencies = [
  "deadsync-updater",
  "deadsync-version",
  "image",
- "log",
  "memmap2",
  "serde",
  "serde_json",
@@ -1525,6 +1525,7 @@ dependencies = [
  "deadlib-hash",
  "deadlib-image",
  "deadlib-image-io",
+ "deadlib-log",
  "deadlib-present",
  "deadlib-render-core",
  "deadlib-text",
@@ -1541,7 +1542,6 @@ dependencies = [
  "deadsync-simfile",
  "deadsync-song-lua",
  "image",
- "log",
  "serde_json",
  "tempfile",
 ]
@@ -1554,7 +1554,7 @@ dependencies = [
  "deadlib-audio-decode",
  "deadlib-bincode",
  "deadlib-hash",
- "log",
+ "deadlib-log",
 ]
 
 [[package]]
@@ -1564,8 +1564,8 @@ dependencies = [
  "deadlib-audio",
  "deadlib-audio-core",
  "deadlib-audio-decode",
+ "deadlib-log",
  "deadsync-core",
- "log",
 ]
 
 [[package]]
@@ -1585,11 +1585,11 @@ name = "deadsync-config"
 version = "0.1.0"
 dependencies = [
  "deadlib-audio-core",
+ "deadlib-log",
  "deadlib-platform",
  "deadlib-render-core",
  "deadsync-core",
  "deadsync-input",
- "log",
  "null-or-die-core",
  "uuid",
 ]
@@ -1603,12 +1603,12 @@ name = "deadsync-gameplay"
 version = "0.1.0"
 dependencies = [
  "deadlib-hash",
+ "deadlib-log",
  "deadlib-text",
  "deadsync-chart",
  "deadsync-core",
  "deadsync-input",
  "deadsync-rules",
- "log",
 ]
 
 [[package]]
@@ -1640,9 +1640,9 @@ version = "0.1.0"
 dependencies = [
  "deadlib-collection",
  "deadlib-hash",
+ "deadlib-log",
  "deadlib-platform",
  "deadsync-core",
- "log",
 ]
 
 [[package]]
@@ -1651,12 +1651,12 @@ version = "0.1.0"
 dependencies = [
  "deadlib-collection",
  "deadlib-hid",
+ "deadlib-log",
  "deadlib-platform",
  "deadlib-serialize",
  "deadsync-input",
  "deadsync-reflex",
  "deadsync-smx",
- "log",
  "serialport",
  "tempfile",
 ]
@@ -1666,9 +1666,9 @@ name = "deadsync-lights"
 version = "0.1.0"
 dependencies = [
  "deadlib-hid",
+ "deadlib-log",
  "deadsync-core",
  "libc",
- "log",
  "windows-sys 0.101.0",
 ]
 
@@ -1696,11 +1696,11 @@ dependencies = [
  "deadlib-hash",
  "deadlib-image",
  "deadlib-image-io",
+ "deadlib-log",
  "deadlib-lua",
  "deadlib-serialize",
  "deadlib-text",
  "image",
- "log",
  "serde_json",
 ]
 
@@ -1710,6 +1710,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "deadlib-archive",
+ "deadlib-log",
  "deadlib-net",
  "deadlib-serialize",
  "deadlib-text",
@@ -1724,7 +1725,6 @@ dependencies = [
  "deadsync-score",
  "deadsync-simfile",
  "deadsync-version",
- "log",
  "rand 0.10.4",
  "serde_json",
  "tungstenite",
@@ -1739,12 +1739,12 @@ dependencies = [
  "chrono",
  "deadlib-bincode",
  "deadlib-collection",
+ "deadlib-log",
  "deadlib-platform",
  "deadsync-chart",
  "deadsync-core",
  "deadsync-rules",
  "deadsync-score",
- "log",
  "uuid",
 ]
 
@@ -1753,6 +1753,7 @@ name = "deadsync-profile-gameplay"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "deadlib-log",
  "deadsync-chart",
  "deadsync-config",
  "deadsync-core",
@@ -1761,7 +1762,6 @@ dependencies = [
  "deadsync-rules",
  "deadsync-score",
  "deadsync-simfile",
- "log",
 ]
 
 [[package]]
@@ -1769,10 +1769,10 @@ name = "deadsync-reflex"
 version = "0.1.0"
 dependencies = [
  "deadlib-hid",
+ "deadlib-log",
  "deadlib-platform",
  "deadlib-serialize",
  "deadsync-input",
- "log",
  "tempfile",
 ]
 
@@ -1780,9 +1780,9 @@ dependencies = [
 name = "deadsync-rules"
 version = "0.1.0"
 dependencies = [
+ "deadlib-log",
  "deadlib-text",
  "deadsync-core",
- "log",
 ]
 
 [[package]]
@@ -1793,11 +1793,11 @@ dependencies = [
  "deadlib-bincode",
  "deadlib-collection",
  "deadlib-hash",
+ "deadlib-log",
  "deadlib-serialize",
  "deadsync-chart",
  "deadsync-core",
  "deadsync-rules",
- "log",
 ]
 
 [[package]]
@@ -1814,6 +1814,7 @@ dependencies = [
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-input-native",
+ "deadlib-log",
  "deadlib-platform",
  "deadlib-present",
  "deadlib-render",
@@ -1851,7 +1852,6 @@ dependencies = [
  "deadsync-updater",
  "deadsync-version",
  "image",
- "log",
  "null-or-die-core",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -1875,12 +1875,12 @@ dependencies = [
  "deadlib-collection",
  "deadlib-hash",
  "deadlib-image-io",
+ "deadlib-log",
  "deadlib-text",
  "deadsync-chart",
  "deadsync-core",
  "deadsync-rules",
  "image",
- "log",
  "memchr",
  "rssp",
  "strsim",
@@ -1894,11 +1894,11 @@ dependencies = [
  "deadlib-collection",
  "deadlib-hash",
  "deadlib-image-io",
+ "deadlib-log",
  "deadlib-platform",
  "deadsync-core",
  "hidapi 2.6.7",
  "image",
- "log",
  "rustmaniax-sdk",
 ]
 
@@ -1913,6 +1913,7 @@ dependencies = [
  "deadlib-hash",
  "deadlib-image",
  "deadlib-image-io",
+ "deadlib-log",
  "deadlib-lua",
  "deadlib-math",
  "deadlib-present",
@@ -1934,7 +1935,6 @@ dependencies = [
  "deadsync-rules",
  "deadsync-simfile",
  "image",
- "log",
  "serde_json",
  "tempfile",
  "zstd",
@@ -1985,6 +1985,7 @@ dependencies = [
  "deadlib-hash",
  "deadlib-image",
  "deadlib-image-io",
+ "deadlib-log",
  "deadlib-lua",
  "deadlib-math",
  "deadlib-platform",
@@ -2010,7 +2011,6 @@ dependencies = [
  "deadsync-song-lua",
  "deadsync-theme",
  "image",
- "log",
  "null-or-die-core",
  "qrcodegen",
  "rand 0.10.4",
@@ -2047,11 +2047,11 @@ version = "0.1.0"
 dependencies = [
  "deadlib-archive",
  "deadlib-compress",
+ "deadlib-log",
  "deadlib-serialize",
  "deadsync-version",
  "flate2",
  "libc",
- "log",
  "rand 0.10.4",
  "sha2",
  "tar",
@@ -2064,8 +2064,8 @@ dependencies = [
 name = "deadsync-version"
 version = "0.6.177"
 dependencies = [
+ "deadlib-log",
  "deadlib-text",
- "log",
 ]
 
 [[package]]

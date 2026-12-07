@@ -192,13 +192,13 @@ pub fn load_app_config(conf: &SimpleIni, default: Config) -> Config {
             parse_input_debounce_seconds: deadsync_input::parse_input_debounce_seconds,
             parse_lights_driver: |raw, default| {
                 raw.parse().unwrap_or_else(|_| {
-                    log::warn!("Ignoring unknown LightsDriver value '{raw}'");
+                    deadlib_log::warn!("Ignoring unknown LightsDriver value '{raw}'");
                     default
                 })
             },
             parse_gameplay_pad_lights: |raw, default| {
                 raw.parse().unwrap_or_else(|_| {
-                    log::warn!("Ignoring unknown GameplayPadLights value '{raw}'");
+                    deadlib_log::warn!("Ignoring unknown GameplayPadLights value '{raw}'");
                     default
                 })
             },

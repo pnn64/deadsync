@@ -268,7 +268,7 @@ fn apply_course_life_event_before_record(
 ) -> bool {
     if matches!(player.course_life, CourseLifeState::Bar) {
         let result = apply_player_runtime_life_delta_before_record(player, current_music_time, normal_delta, meter_stage_failed);
-        if result.failed_now { log::debug!("Player has failed!"); }
+        if result.failed_now { deadlib_log::debug!("Player has failed!"); }
         return true;
     }
 
@@ -503,7 +503,7 @@ fn apply_player_runtime_life_delta_before_record(
 pub fn apply_life_change(player: &mut PlayerRuntime, current_music_time: f32, delta: f32) {
     let result = apply_player_runtime_life_delta(player, current_music_time, delta);
     if result.failed_now {
-        log::debug!("Player has failed!");
+        deadlib_log::debug!("Player has failed!");
     }
 }
 

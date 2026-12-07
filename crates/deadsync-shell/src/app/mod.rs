@@ -162,7 +162,7 @@ use deadlib_window::{
     window::Window,
 };
 
-use log::{debug, error, info, trace, warn};
+use deadlib_log::{debug, error, info, trace, warn};
 use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 use std::{
@@ -621,7 +621,7 @@ fn gameplay_offset_snapshot(gs: &GameplayState) -> GameplayOffsetSnapshot {
 
 #[inline(always)]
 fn stutter_diag_enabled() -> bool {
-    log::log_enabled!(log::Level::Trace)
+    deadlib_log::log_enabled!(deadlib_log::Level::Trace)
 }
 
 #[inline(always)]
@@ -2249,7 +2249,7 @@ impl App {
                     // Remember it so the row stops asking.
                     // Bytes that are not a picture will not become one, so
                     // this answer is settled and must not be retried.
-                    log::debug!(
+                    deadlib_log::debug!(
                         "Banner for pack {} did not decode: {error}",
                         fetched.pack_id
                     );
@@ -5327,9 +5327,9 @@ impl App {
         );
         let collect_pacing_stats = uses_gameplay_present
             && (self.state.shell.gameplay_pacing_trace.capture_active()
-                || log::log_enabled!(
+                || deadlib_log::log_enabled!(
                     target: "deadsync_shell::frame_pacing_trace",
-                    log::Level::Trace
+                    deadlib_log::Level::Trace
                 ));
         let gameplay_state = match self.state.screens.current_screen {
             CurrentScreen::Gameplay => self.state.screens.gameplay_state.as_ref(),
@@ -5488,9 +5488,9 @@ impl App {
         let gameplay_storage = if uses_gameplay_present
             && (self.state.shell.gameplay_pacing_trace.capture_active()
                 || self.live_case.is_some()
-                || log::log_enabled!(
+                || deadlib_log::log_enabled!(
                     target: "deadsync_shell::frame_pacing_trace",
-                    log::Level::Trace
+                    deadlib_log::Level::Trace
                 )) {
             GameplayStorageSample::new(
                 actors.capacity(),
@@ -7121,7 +7121,7 @@ impl App {
             self.state.screens.gameplay_state.is_some(),
         ) {
             GameplayRestartRoute::MissingState => {
-                log::warn!("Ignored {label} restart: no restartable stage state.");
+                deadlib_log::warn!("Ignored {label} restart: no restartable stage state.");
                 return false;
             }
             GameplayRestartRoute::FastGameplayExit => {
@@ -7151,7 +7151,7 @@ impl App {
             }
             GameplayRestartRoute::Navigate(target) => {
                 if let Err(e) = self.handle_action(ThemeEffect::Navigate(target), event_loop) {
-                    log::error!("Failed to restart Gameplay with {label}: {e}");
+                    deadlib_log::error!("Failed to restart Gameplay with {label}: {e}");
                 } else {
                     self.state.session.gameplay_restart_count =
                         self.state.session.gameplay_restart_count.saturating_add(1);
@@ -7180,14 +7180,14 @@ impl App {
             GameplayReloadSource::Unavailable => None,
         };
         let Some(simfile_path) = simfile_path else {
-            log::warn!("Ignored {label} reload: no restartable stage state.");
+            deadlib_log::warn!("Ignored {label} reload: no restartable stage state.");
             return false;
         };
 
         let updated_song = match song_loading::reload_song_in_cache(simfile_path.as_path()) {
             Ok(song) => song,
             Err(e) => {
-                log::warn!(
+                deadlib_log::warn!(
                     "Ignored {label} reload for '{}': {e}",
                     simfile_path.display()
                 );
@@ -7223,13 +7223,13 @@ impl App {
             return false;
         }
         if !self.prepare_practice_from_eval() {
-            log::warn!("Ignored {label} practice: no replayable evaluation payload.");
+            deadlib_log::warn!("Ignored {label} practice: no replayable evaluation payload.");
             return false;
         }
         if let Err(e) =
             self.handle_action(ThemeEffect::Navigate(CurrentScreen::Practice), event_loop)
         {
-            log::error!("Failed to enter Practice with {label}: {e}");
+            deadlib_log::error!("Failed to enter Practice with {label}: {e}");
             return false;
         }
         true
@@ -7269,14 +7269,14 @@ impl App {
             )
         })
         else {
-            log::warn!("Ignored {label} reload: no practice stage state.");
+            deadlib_log::warn!("Ignored {label} reload: no practice stage state.");
             return false;
         };
 
         let updated_song = match song_loading::reload_song_in_cache(simfile_path.as_path()) {
             Ok(song) => song,
             Err(e) => {
-                log::warn!(
+                deadlib_log::warn!(
                     "Ignored {label} reload for '{}': {e}",
                     simfile_path.display()
                 );
@@ -7305,13 +7305,13 @@ impl App {
             active_color_index,
             CurrentScreen::Practice,
         ) {
-            log::warn!("Ignored {label} reload: could not rebuild practice options.");
+            deadlib_log::warn!("Ignored {label} reload: could not rebuild practice options.");
             return false;
         }
         if let Err(e) =
             self.handle_action(ThemeEffect::Navigate(CurrentScreen::Practice), event_loop)
         {
-            log::error!("Failed to reload Practice with {label}: {e}");
+            deadlib_log::error!("Failed to reload Practice with {label}: {e}");
             return false;
         }
         true
@@ -8789,7 +8789,7 @@ impl App {
     ) -> bool {
         let has_effect = !matches!(result.effect, ThemeEffect::None);
         if has_effect && let Err(e) = self.handle_action(result.effect, event_loop) {
-            log::error!("Failed to handle {label} raw key action: {e}");
+            deadlib_log::error!("Failed to handle {label} raw key action: {e}");
         }
         result.consumed || has_effect
     }
@@ -8820,7 +8820,7 @@ impl App {
                     &mut self.theme_effect_scratch,
                 );
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Content Browser text input action: {e}");
+                    deadlib_log::error!("Failed to handle Content Browser text input action: {e}");
                 }
                 return;
             }
@@ -8835,7 +8835,7 @@ impl App {
                     &mut self.theme_effect_scratch,
                 );
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Options text input action: {e}");
+                    deadlib_log::error!("Failed to handle Options text input action: {e}");
                 }
                 return;
             }
@@ -8859,7 +8859,7 @@ impl App {
                     &mut self.theme_effect_scratch,
                 );
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Select Music text input action: {e}");
+                    deadlib_log::error!("Failed to handle Select Music text input action: {e}");
                 }
                 return;
             }
@@ -8876,7 +8876,7 @@ impl App {
                     &mut self.theme_effect_scratch,
                 );
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Player Options text input action: {e}");
+                    deadlib_log::error!("Failed to handle Player Options text input action: {e}");
                 }
                 return;
             }
@@ -8886,7 +8886,7 @@ impl App {
             return;
         }
         if let Err(e) = self.handle_action(action, event_loop) {
-            log::error!("Failed to handle text input action: {e}");
+            deadlib_log::error!("Failed to handle text input action: {e}");
         }
     }
 
@@ -8923,7 +8923,7 @@ impl App {
                 );
                 if !matches!(action, ThemeEffect::None) {
                     if let Err(e) = self.handle_action(action, event_loop) {
-                        log::error!("Failed to handle Sandbox raw key action: {e}");
+                        deadlib_log::error!("Failed to handle Sandbox raw key action: {e}");
                     }
                     return true;
                 }
@@ -8943,7 +8943,7 @@ impl App {
                 if !matches!(action, ThemeEffect::None)
                     && let Err(e) = self.handle_action(action, event_loop)
                 {
-                    log::error!("Failed to handle Mappings raw key action: {e}");
+                    deadlib_log::error!("Failed to handle Mappings raw key action: {e}");
                 }
                 // On the Mappings screen, arrows/Enter/Escape are handled entirely
                 // via raw keycodes; do not route through the virtual keymap.
@@ -8976,7 +8976,7 @@ impl App {
                 );
                 if !matches!(action, ThemeEffect::None) {
                     if let Err(e) = self.handle_action(action, event_loop) {
-                        log::error!("Failed to handle Input raw key action: {e}");
+                        deadlib_log::error!("Failed to handle Input raw key action: {e}");
                     }
                     return true;
                 }
@@ -8990,7 +8990,7 @@ impl App {
                 );
                 let has_effect = !self.theme_effect_scratch.is_empty();
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Content Browser raw key action: {e}");
+                    deadlib_log::error!("Failed to handle Content Browser raw key action: {e}");
                 }
                 if consumed || has_effect {
                     return true;
@@ -9017,7 +9017,7 @@ impl App {
                 );
                 let has_effect = !self.theme_effect_scratch.is_empty();
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Options raw key action: {e}");
+                    deadlib_log::error!("Failed to handle Options raw key action: {e}");
                 }
                 if consumed || has_effect {
                     return true;
@@ -9038,7 +9038,7 @@ impl App {
                 );
                 let has_effect = !self.theme_effect_scratch.is_empty();
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Select Music raw key action: {e}");
+                    deadlib_log::error!("Failed to handle Select Music raw key action: {e}");
                 }
                 if consumed || has_effect {
                     return true;
@@ -9057,7 +9057,7 @@ impl App {
                     );
                     let has_effect = !self.theme_effect_scratch.is_empty();
                     if let Err(e) = self.drain_theme_effects(event_loop) {
-                        log::error!("Failed to handle Player Options search key: {e}");
+                        deadlib_log::error!("Failed to handle Player Options search key: {e}");
                     }
                     if consumed || has_effect {
                         return true;
@@ -9081,7 +9081,7 @@ impl App {
                     );
                     let has_effect = !self.theme_effect_scratch.is_empty();
                     if let Err(e) = self.drain_theme_effects(event_loop) {
-                        log::error!("Failed to handle Player Options mute action: {e}");
+                        deadlib_log::error!("Failed to handle Player Options mute action: {e}");
                     }
                     if consumed || has_effect {
                         return true;
@@ -9115,7 +9115,7 @@ impl App {
                     false
                 };
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Practice raw key action: {e}");
+                    deadlib_log::error!("Failed to handle Practice raw key action: {e}");
                 }
                 if consumed {
                     return true;
@@ -9277,7 +9277,7 @@ impl App {
                 if let Some(gameplay_ev) = gameplay_raw_key_event(&raw_key)
                     && let Err(e) = self.route_gameplay_event(event_loop, gameplay_ev)
                 {
-                    log::error!("Failed to handle gameplay raw key: {e}");
+                    deadlib_log::error!("Failed to handle gameplay raw key: {e}");
                     event_loop.exit();
                     return;
                 }
@@ -9297,7 +9297,7 @@ impl App {
             let mut batch = QueuedInputBatchState::new();
             let events = self.input.map_key(key, Instant::now);
             if let Err(e) = self.dispatch_input_batch(event_loop, plan, &mut batch, events) {
-                log::error!("Failed to handle input: {e}");
+                deadlib_log::error!("Failed to handle input: {e}");
                 event_loop.exit();
                 return;
             }
@@ -11167,7 +11167,7 @@ impl ApplicationHandler<UserEvent> for App {
                         if !matches!(action, ThemeEffect::None)
                             && let Err(e) = self.handle_action(action, event_loop)
                         {
-                            log::error!("Failed to handle Mappings raw pad action: {e}");
+                            deadlib_log::error!("Failed to handle Mappings raw pad action: {e}");
                         }
                     }
                     RawPadScreenRoute::Input => {
@@ -11404,7 +11404,7 @@ pub fn init_paths(dirs: &AppDirs) -> Result<(), &'static str> {
         &dirs.workshop_dir(cwd.as_deref()),
         &media_roots("noteskin-packs"),
     ) {
-        log::warn!("Cannot relocate HURG-IIDX's Workshop: {error}");
+        deadlib_log::warn!("Cannot relocate HURG-IIDX's Workshop: {error}");
     }
     deadsync_config::runtime::init_paths(dirs.config_path(), dirs.judgment_palettes_path())?;
     deadsync_assets::init_paths(dirs.asset_paths(cwd.as_deref()))?;

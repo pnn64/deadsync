@@ -271,7 +271,7 @@ fn mock_spec_enabled(value: &str) -> bool {
 /// Returns false if initialization failed (e.g., hidapi unavailable).
 pub fn init(config: InitConfig) -> bool {
     if let Some(spec) = mock_pads_env() {
-        log::info!("SMX: DEADSYNC_MOCK_PADS={spec}; native SMX disabled (no USB traffic)");
+        deadlib_log::info!("SMX: DEADSYNC_MOCK_PADS={spec}; native SMX disabled (no USB traffic)");
         return false;
     }
     if SHARED.get().is_some() {
@@ -296,7 +296,7 @@ pub fn init(config: InitConfig) -> bool {
             serial_assign_inflight: AtomicBool::new(false),
         }),
         Err(e) => {
-            log::warn!("SMX: failed to initialize SDK: {e}");
+            deadlib_log::warn!("SMX: failed to initialize SDK: {e}");
             return false;
         }
     };
@@ -307,7 +307,7 @@ pub fn init(config: InitConfig) -> bool {
     if config.p1_serial.is_some() || config.p2_serial.is_some() {
         set_player_assignment(config.p1_serial, config.p2_serial);
     }
-    log::info!("SMX: SDK initialized, polling for pads");
+    deadlib_log::info!("SMX: SDK initialized, polling for pads");
     true
 }
 
@@ -671,7 +671,7 @@ impl PadConfigData {
 #[must_use]
 pub fn capture_config(pad: usize) -> Option<PadConfigData> {
     let Some(config) = get_config(pad) else {
-        log::trace!("SMX: capture_config pad {pad} skipped (config unavailable)");
+        deadlib_log::trace!("SMX: capture_config pad {pad} skipped (config unavailable)");
         return None;
     };
     let panels = std::array::from_fn(|i| {
@@ -698,7 +698,7 @@ pub fn capture_config(pad: usize) -> Option<PadConfigData> {
 #[must_use]
 pub fn apply_config_data(pad: usize, data: &PadConfigData) -> bool {
     let Some(mut config) = get_config(pad) else {
-        log::trace!("SMX: apply_config_data pad {pad} skipped (config unavailable)");
+        deadlib_log::trace!("SMX: apply_config_data pad {pad} skipped (config unavailable)");
         return false;
     };
     for (i, p) in data.panels.iter().enumerate() {
@@ -712,7 +712,7 @@ pub fn apply_config_data(pad: usize, data: &PadConfigData) -> bool {
     config.auto_calibration_max_tare = data.auto_calibration_max_tare;
     config.panel_debounce_us = data.panel_debounce_us;
     set_config(pad, config);
-    log::trace!("SMX: apply_config_data pad {pad} written");
+    deadlib_log::trace!("SMX: apply_config_data pad {pad} written");
     true
 }
 
@@ -771,7 +771,7 @@ const fn preset_thresholds(preset: SmxPadPreset) -> PresetThresholds {
 #[must_use]
 pub fn apply_preset(pad: usize, preset: SmxPadPreset) -> bool {
     let Some(mut config) = get_config(pad) else {
-        log::trace!("SMX: apply_preset pad {pad} skipped (config unavailable)");
+        deadlib_log::trace!("SMX: apply_preset pad {pad} skipped (config unavailable)");
         return false;
     };
     let t = preset_thresholds(preset);
@@ -799,7 +799,7 @@ pub fn apply_preset(pad: usize, preset: SmxPadPreset) -> bool {
     config.auto_calibration_max_tare = 0xFFFF;
     config.panel_debounce_us = 4000;
     set_config(pad, config);
-    log::debug!("SMX: apply_preset pad {pad} -> {} preset", preset.as_str());
+    deadlib_log::debug!("SMX: apply_preset pad {pad} -> {} preset", preset.as_str());
     true
 }
 
@@ -1175,7 +1175,7 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
             *shared.uuid[pad].lock().unwrap() = uuid_from_bytes(info.serial.as_bytes());
             (*shared.serial[pad].lock().unwrap()).clone_from(&info.serial);
 
-            log::info!(
+            deadlib_log::info!(
                 "SMX: pad {pad} connected (P{} slot, jumper P{}, fw {}, serial {}, has_serial={})",
                 if pad == 1 { 2 } else { 1 },
                 if info.is_player2 { 2 } else { 1 },
@@ -1191,12 +1191,12 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
             if !info.has_serial_number
                 && !shared.serial_assign_inflight.swap(true, Ordering::AcqRel)
             {
-                log::info!("SMX: pad {pad} has no serial; scheduling assignment");
+                deadlib_log::info!("SMX: pad {pad} has no serial; scheduling assignment");
                 std::thread::spawn(|| {
                     if let Some(s) = SHARED.get() {
                         s.manager.set_serial_numbers();
                         s.serial_assign_inflight.store(false, Ordering::Release);
-                        log::info!("SMX: serial assignment complete");
+                        deadlib_log::info!("SMX: serial assignment complete");
                     }
                 });
             }
@@ -1226,7 +1226,7 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
             if let Some(slot) = shared.sensor_data.get(pad) {
                 *slot.lock().unwrap() = None;
             }
-            log::info!("SMX: pad {pad} disconnected");
+            deadlib_log::info!("SMX: pad {pad} disconnected");
             let sys_event = GpSystemEvent::Disconnected {
                 name: format!("StepManiaX pad {pad}"),
                 id: pad_device_id(pad),
@@ -1249,7 +1249,7 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
             if changed == 0 {
                 return;
             }
-            log::debug!(
+            deadlib_log::debug!(
                 "SMX: pad {pad} input {prev:#06x} -> {state:#06x} (changed {changed:#06x})"
             );
 

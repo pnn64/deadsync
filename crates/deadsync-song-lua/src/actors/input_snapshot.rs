@@ -753,7 +753,7 @@ impl Actors {
                 return None;
             }
         }
-        if log::log_enabled!(target: "deadsync_song_lua::trace", log::Level::Trace) {
+        if deadlib_log::log_enabled!(target: "deadsync_song_lua::trace", deadlib_log::Level::Trace) {
             return None;
         }
         let Value::Table(root) = root else {
@@ -810,7 +810,7 @@ impl Actors {
                 return None;
             }
         }
-        if log::log_enabled!(target: "deadsync_song_lua::trace", log::Level::Trace) {
+        if deadlib_log::log_enabled!(target: "deadsync_song_lua::trace", deadlib_log::Level::Trace) {
             return None;
         }
         let actor_table = |value| {

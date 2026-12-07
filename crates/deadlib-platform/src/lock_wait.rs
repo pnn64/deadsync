@@ -1,4 +1,4 @@
-use log::debug;
+use deadlib_log::debug;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -88,7 +88,7 @@ pub fn lock_mutex<'a, T>(
     mutex: &'a Mutex<T>,
     stats: &LockWaitStats,
 ) -> MutexGuard<'a, T> {
-    if log::max_level() < log::LevelFilter::Debug {
+    if !deadlib_log::level_enabled(deadlib_log::Level::Debug) {
         return mutex.lock().unwrap();
     }
     let start = Instant::now();

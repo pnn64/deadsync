@@ -10,7 +10,7 @@ use deadsync_core::input::MAX_PLAYERS;
 use deadsync_profile_gameplay::gameplay_pack_data;
 use deadsync_simfile::song::NativeStep;
 use deadsync_song_lua::SongLuaMediaProbes;
-use log::warn;
+use deadlib_log::warn;
 use std::sync::Arc;
 
 /// Media metadata available to the stage and headless callers using the same assets.

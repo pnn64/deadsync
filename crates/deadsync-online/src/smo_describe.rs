@@ -337,7 +337,7 @@ fn run_lookups() {
                     runtime.missing.insert(pack_id);
                 }
                 Err(error) => {
-                    log::debug!("Could not describe pack {pack_id}: {error}");
+                    deadlib_log::debug!("Could not describe pack {pack_id}: {error}");
                     runtime
                         .retry_at
                         .insert(pack_id, Instant::now() + RETRY_AFTER);
@@ -423,7 +423,7 @@ fn finish_view(generation: u64, view: View, result: Result<Vec<(u64, PackDetails
             set_view_phase(&mut runtime, view, ViewPhase::Ready);
         }
         Err(error) => {
-            log::warn!("Could not load the {view:?} pack set: {error}");
+            deadlib_log::warn!("Could not load the {view:?} pack set: {error}");
             set_view_phase(&mut runtime, view, ViewPhase::Error);
         }
     }

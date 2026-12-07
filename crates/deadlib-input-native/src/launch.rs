@@ -35,7 +35,7 @@ pub fn run_pad_backend(
         let mut emit_pad = emit_pad;
         let mut emit_sys = emit_sys;
         if let Err(err) = crate::backend::hidraw::run(&mut emit_pad, &mut emit_sys, host) {
-            log::warn!("freebsd hidraw unavailable or unusable ({err}); falling back to evdev");
+            deadlib_log::warn!("freebsd hidraw unavailable or unusable ({err}); falling back to evdev");
         }
         return crate::backend::evdev::run_pad_only(emit_pad, emit_sys, host);
     }
@@ -101,7 +101,7 @@ pub fn run_windows_backend(
         }
         #[cfg(target_vendor = "win7")]
         WindowsPadBackend::Wgi => {
-            log::warn!("WGI gamepad backend is unavailable in Windows 7 builds; using Raw Input");
+            deadlib_log::warn!("WGI gamepad backend is unavailable in Windows 7 builds; using Raw Input");
             crate::backend::w32_raw_input::run(emit_pad, emit_sys, emit_key, host);
         }
         #[cfg(not(target_vendor = "win7"))]

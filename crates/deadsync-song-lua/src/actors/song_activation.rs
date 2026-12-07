@@ -271,7 +271,7 @@ fn activate(call: &mut HostCall<'_>) -> Result<(), Error> {
                     initialized[i] = Some(value);
                 }
                 if i == 0 && data.requests.lock().unwrap().next.take().is_some() {
-                    log::warn!("Setting a new screen during an InitCommand is not allowed.");
+                    deadlib_log::warn!("Setting a new screen during an InitCommand is not allowed.");
                 }
             }
             raw_set(

@@ -6,7 +6,7 @@ use crate::{
     ModelDrawState, ModelEffectClock, ModelEffectMode, ModelEffectState, ModelTweenSegment,
     SpriteDefinition, TweenType,
 };
-use log::warn;
+use deadlib_log::warn;
 use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -2282,19 +2282,19 @@ mod tests {
             static WARNINGS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
         }
         struct CaptureWarnings;
-        impl log::Log for CaptureWarnings {
-            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-                metadata.level() == log::Level::Warn
+        impl deadlib_log::Log for CaptureWarnings {
+            fn enabled(&self, level: deadlib_log::Level, target: &str) -> bool {
+                level == deadlib_log::Level::Warn
                     && matches!(
-                        metadata.target(),
+                        target,
                         "deadsync_noteskin::script" | "deadsync_noteskin::explosion"
                     )
             }
-            fn log(&self, record: &log::Record<'_>) {
-                if self.enabled(record.metadata()) {
+            fn log(&self, record: deadlib_log::Record<'_>) {
+                if self.enabled(record.level, record.target) {
                     WARNINGS.with_borrow_mut(|warnings| {
                         if let Some(warnings) = warnings {
-                            warnings.push(record.args().to_string());
+                            warnings.push(record.args.to_string());
                         }
                     });
                 }
@@ -2302,8 +2302,8 @@ mod tests {
             fn flush(&self) {}
         }
         static LOGGER: CaptureWarnings = CaptureWarnings;
-        log::set_logger(&LOGGER).expect("this test binary has no other logger");
-        log::set_max_level(log::LevelFilter::Warn);
+        deadlib_log::set_logger(&LOGGER).expect("this test binary has no other logger");
+        deadlib_log::set_max_level(deadlib_log::LevelFilter::Warn);
         WARNINGS.with_borrow_mut(|warnings| *warnings = Some(Vec::new()));
 
         let commands = HashMap::from([(

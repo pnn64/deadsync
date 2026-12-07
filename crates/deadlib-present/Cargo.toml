@@ -13,7 +13,7 @@ deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-math = { path = "../deadlib-math" }
 deadlib-text = { path = "../deadlib-text" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 deadlib-collection = { path = "../deadlib-collection" }
 
 [dev-dependencies]

@@ -1,5 +1,5 @@
 use super::{ButtonLight, CabinetLight, Player, State};
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;

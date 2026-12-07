@@ -37,7 +37,7 @@ impl Exchange {
     fn diagnostic(&self, message: String) {
         let mut state = self.lock();
         if !state.diagnostics.contains(&message) {
-            log::warn!("Teejusb FSR: {message}");
+            deadlib_log::warn!("Teejusb FSR: {message}");
             if state.diagnostics.len() >= 16 {
                 state.diagnostics.remove(0);
             }
@@ -225,7 +225,7 @@ impl Drop for Monitor {
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
-            log::warn!("Teejusb FSR worker stopped unexpectedly");
+            deadlib_log::warn!("Teejusb FSR worker stopped unexpectedly");
         }
     }
 }

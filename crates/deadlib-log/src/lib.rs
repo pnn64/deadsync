@@ -1,10 +1,16 @@
 //! Dependency-free log record filters, formatting, scoped file context and
-//! synchronized sinks. Application-specific logging facades can adapt their
-//! borrowed records at the boundary without introducing dependencies here.
+//! synchronized sinks, and a process-wide logging facade. External logging
+//! ecosystems can adapt their borrowed records at the platform boundary.
 #![forbid(unsafe_code)]
 
 mod ansi;
 mod ansi_table;
+mod facade;
+pub use facade::{
+    __TargetCache, __cached_target_enabled, __emit, __target_enabled, Log, SetLoggerError,
+    level_enabled, logger, max_level, set_logger, set_logger_with_static_policy, set_max_level,
+    set_max_level_hook,
+};
 mod timestamp;
 
 use std::{
@@ -17,7 +23,7 @@ use std::{
 };
 use timestamp::TimestampCache;
 
-#[repr(u8)]
+#[repr(usize)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Level {
     Error = 1,
@@ -25,6 +31,17 @@ pub enum Level {
     Info,
     Debug,
     Trace,
+}
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Error => "ERROR",
+            Self::Warn => "WARN",
+            Self::Info => "INFO",
+            Self::Debug => "DEBUG",
+            Self::Trace => "TRACE",
+        })
+    }
 }
 impl Level {
     const fn padded(self) -> &'static [u8; 5] {
@@ -67,18 +84,19 @@ impl Directive {
 }
 
 /// Longest-prefix target filters, with a default for unmatched targets.
-/// The first-byte bitset skips all prefix comparisons for unrelated targets.
+/// Per-severity first-byte bitsets skip prefix comparisons when every
+/// rule for that initial byte agrees with the default decision.
 #[derive(Clone, Copy, Debug)]
 pub struct Filter {
     rules: &'static [Directive],
-    first: [u64; 4],
+    first: [[u64; 4]; 5],
     default: LevelFilter,
 }
 impl Filter {
     /// Rules must be nonempty prefixes in descending length order; for
     /// equal lengths, the earlier rule wins. Empty target uses the default.
     pub const fn new(default: LevelFilter, rules: &'static [Directive]) -> Self {
-        let mut first = [0; 4];
+        let mut first = [[0; 4]; 5];
         let mut i = 0;
         while i < rules.len() {
             let prefix = rules[i].prefix.as_bytes();
@@ -87,7 +105,13 @@ impl Filter {
                 assert!(rules[i - 1].prefix.len() >= prefix.len());
             }
             let b = prefix[0] as usize;
-            first[b / 64] |= 1u64 << (b % 64);
+            let mut level = 0;
+            while level < 5 {
+                if (rules[i].max as usize > level) != (default as usize > level) {
+                    first[level][b / 64] |= 1u64 << (b % 64);
+                }
+                level += 1;
+            }
             i += 1;
         }
         Self {
@@ -100,7 +124,7 @@ impl Filter {
     pub fn enabled(&self, level: Level, target: &str) -> bool {
         if let Some(&b) = target.as_bytes().first() {
             let b = b as usize;
-            if self.first[b / 64] & (1u64 << (b % 64)) != 0 {
+            if self.first[level as usize - 1][b / 64] & (1u64 << (b % 64)) != 0 {
                 for rule in self.rules {
                     if target.starts_with(rule.prefix) {
                         return rule.max.allows(level);
@@ -192,6 +216,7 @@ impl Formatter {
         self.bytes.extend_from_slice(stamp);
         self.bytes.push(b' ');
         self.bytes.extend_from_slice(record.level.padded());
+        let plain_prefix = self.bytes.len();
         if !record.target.is_empty() {
             self.bytes.push(b' ');
             self.bytes.extend_from_slice(record.target.as_bytes());
@@ -209,7 +234,7 @@ impl Formatter {
             write!(self.bytes, " [file: {}]", path.display())?;
         }
         self.bytes.push(b'\n');
-        ansi::strip(&mut self.bytes);
+        ansi::strip(&mut self.bytes, plain_prefix);
         Ok(&self.bytes)
     }
 }
@@ -303,6 +328,22 @@ impl<W: Write + Send, F: RecordFilter> Logger<W, F> {
     pub const fn flush(&self) {}
 }
 
+impl<W: Write + Send, F: RecordFilter + Send + Sync> Log for Logger<W, F> {
+    #[inline]
+    fn enabled(&self, level: Level, target: &str) -> bool {
+        Logger::enabled(self, level, target)
+    }
+
+    #[inline]
+    fn log(&self, record: Record<'_>) {
+        Logger::log(self, record);
+    }
+
+    fn flush(&self) {
+        Logger::flush(self);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +365,62 @@ mod tests {
         assert!(FILTER.enabled(Level::Warn, ""));
         assert!(FILTER.enabled(Level::Info, "α::text"));
         assert!(!FILTER.enabled(Level::Debug, "α::text"));
+    }
+
+    #[test]
+    fn severity_masks_preserve_longest_prefix_and_duplicate_order() {
+        const RULES: &[Directive] = &[
+            Directive::new("prefix::nested::detail", LevelFilter::Warn),
+            Directive::new("prefix::nested", LevelFilter::Trace),
+            Directive::new("prefix::other", LevelFilter::Off),
+            Directive::new("prefix", LevelFilter::Info),
+            Directive::new("prefix", LevelFilter::Trace),
+            Directive::new("other", LevelFilter::Error),
+            Directive::new("α", LevelFilter::Debug),
+        ];
+        for default in [
+            LevelFilter::Off,
+            LevelFilter::Error,
+            LevelFilter::Warn,
+            LevelFilter::Info,
+            LevelFilter::Debug,
+            LevelFilter::Trace,
+        ] {
+            let filter = Filter::new(default, RULES);
+            for level in [
+                Level::Error,
+                Level::Warn,
+                Level::Info,
+                Level::Debug,
+                Level::Trace,
+            ] {
+                for target in [
+                    "",
+                    "unrelated",
+                    "prefix::nested::detail::sub",
+                    "prefix::nested",
+                    "prefix::other::sub",
+                    "prefix::unknown",
+                    "prefix",
+                    "pre",
+                    "other",
+                    "otherwise",
+                    "α::text",
+                    "β::text",
+                ] {
+                    let expected = RULES
+                        .iter()
+                        .find(|rule| target.starts_with(rule.prefix))
+                        .map_or(default, |rule| rule.max)
+                        .allows(level);
+                    assert_eq!(
+                        filter.enabled(level, target),
+                        expected,
+                        "{default:?} {level:?} {target}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

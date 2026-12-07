@@ -347,7 +347,7 @@ fn ensure_worker(runtime: &mut RuntimeState) {
     }
 
     if started == 0 {
-        log::warn!("Could not start the banner workers; packs will show no artwork.");
+        deadlib_log::warn!("Could not start the banner workers; packs will show no artwork.");
         return;
     }
     runtime.sender = Some(jobs_tx);
@@ -382,7 +382,7 @@ fn run_worker(jobs: &Mutex<Receiver<Job>>, done: &SyncSender<FetchedBanner>) {
             Err(error) => {
                 // A missing picture stays missing; a transport failure may
                 // not repeat, so that one is allowed another go later.
-                log::debug!("Banner for pack {} failed: {error:?}", job.pack_id);
+                deadlib_log::debug!("Banner for pack {} failed: {error:?}", job.pack_id);
                 mark_failed(job.pack_id, is_settled(&error));
             }
         }

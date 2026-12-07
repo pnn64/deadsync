@@ -23,7 +23,7 @@ use deadsync_theme::{TransitionKind, TransitionState};
 use deadsync_theme_simply_love::views::OverscanAdjustmentView;
 use deadsync_theme::app_requests::QrLoginService;
 use deadsync_theme_simply_love::screens;
-use log::{debug, info, warn};
+use deadlib_log::{debug, info, warn};
 use deadlib_window::event_loop::ActiveEventLoop;
 
 pub(super) fn overscan_view() -> OverscanAdjustmentView {
@@ -565,7 +565,7 @@ impl App {
         match completion_plan.effect {
             FadeCompletionEffect::Shutdown => {
                 if let Err(e) = deadlib_platform::power::shutdown_host() {
-                    log::warn!("host shutdown failed; exiting application only: {e}");
+                    deadlib_log::warn!("host shutdown failed; exiting application only: {e}");
                 }
                 event_loop.exit();
                 return;

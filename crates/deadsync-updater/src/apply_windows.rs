@@ -380,7 +380,7 @@ fn rollback(executed: &[&Op]) -> bool {
     let mut clean = true;
     for op in executed.iter().rev() {
         if let Err(e) = rename_with_retry(&op.target, &op.staged) {
-            log::warn!(
+            deadlib_log::warn!(
                 "updater rollback: failed to restore '{}' -> '{}': {e}",
                 op.target.display(),
                 op.staged.display(),
@@ -397,7 +397,7 @@ fn rollback(executed: &[&Op]) -> bool {
             // which we tolerate.
             clear_target_for_restore(&op.target);
             if let Err(e) = rename_with_retry(&op.backup, &op.target) {
-                log::warn!(
+                deadlib_log::warn!(
                     "updater rollback: failed to restore backup '{}' -> '{}': {e}",
                     op.backup.display(),
                     op.target.display(),
@@ -421,7 +421,7 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
         match fs::rename(from, to) {
             Ok(()) => {
                 if retries > 0 {
-                    log::info!(
+                    deadlib_log::info!(
                         "updater rename succeeded after {retries} retries: '{}' -> '{}'",
                         from.display(),
                         to.display(),
@@ -437,7 +437,7 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
             {
                 retries = retries.saturating_add(1);
                 if retries == 1 {
-                    log::warn!(
+                    deadlib_log::warn!(
                         "updater rename is temporarily blocked; retrying for up to {}s: '{}' -> '{}': {error}",
                         RENAME_RETRY_TIMEOUT.as_secs(),
                         from.display(),
@@ -468,7 +468,7 @@ fn clear_target_for_restore(target: &Path) {
     match fs::remove_file(target) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => log::warn!(
+        Err(e) => deadlib_log::warn!(
             "updater rollback: failed to clear '{}' before restore: {e}",
             target.display(),
         ),
@@ -513,7 +513,7 @@ pub fn apply_zip(zip_path: &Path, exe_dir: &Path) -> Result<ApplyOutcome, Update
             let _ = fs::remove_file(apply_journal::journal_path(exe_dir));
             let _ = fs::remove_dir_all(&journal.staging_dir);
         } else {
-            log::warn!(
+            deadlib_log::warn!(
                 "updater apply failed AND rollback was incomplete; \
                  leaving journal at '{}' for next-launch recovery: {}",
                 apply_journal::journal_path(exe_dir).display(),

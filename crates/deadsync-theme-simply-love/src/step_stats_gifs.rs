@@ -1,6 +1,6 @@
 use deadlib_present::anim::EffectClock;
 use deadsync_profile::{PlayerSide, StepStatsExtra};
-use log::{info, warn};
+use deadlib_log::{info, warn};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};

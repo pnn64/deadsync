@@ -202,7 +202,7 @@ where
     Profile: GameplayProfileData,
     BuildSongLuaRuntime: SongLuaRuntimeBuilder<OverlayActor, CapturedActor, StateDelta>,
 {
-    log::debug!("Initializing Gameplay Screen...");
+    deadlib_log::debug!("Initializing Gameplay Screen...");
     let init_started = Instant::now();
     let rate = normalized_song_rate(music_rate);
 
@@ -303,7 +303,7 @@ where
     );
     let replay_mode = !replay_input.is_empty();
     if replay_mode {
-        log::debug!(
+        deadlib_log::debug!(
             "Gameplay replay mode enabled: {} recorded edges loaded.",
             replay_input.len(),
         );
@@ -489,7 +489,7 @@ where
         );
         score_valid[player] = invalid_reasons.is_empty();
         if !score_valid[player] {
-            log::debug!(
+            deadlib_log::debug!(
                 "Score validity disabled for player {} ({}): {}.",
                 player + 1,
                 charts[player].short_hash,
@@ -608,7 +608,7 @@ where
             .all(|segment| segment.ratio.is_finite() && segment.ratio > f32::EPSILON)
     });
 
-    log::debug!("Parsed {} notes from chart data.", notes.len());
+    deadlib_log::debug!("Parsed {} notes from chart data.", notes.len());
 
     let (row_entries, row_entry_ranges, note_row_entry_indices) = build_gameplay_row_indices(
         &notes,
@@ -1265,14 +1265,14 @@ where
     let finalize_ms = finalize_started.elapsed().as_secs_f64() * 1000.0;
     let total_ms = init_started.elapsed().as_secs_f64() * 1000.0;
     if total_ms >= 50.0 {
-        log::info!(
+        deadlib_log::info!(
             "Gameplay init timing: song='{}' notes={} players={} setup_ms={setup_ms:.3} note_build_ms={note_build_ms:.3} transform_ms={transform_ms:.3} cache_ms={cache_build_ms:.3} timing_ms={timing_prep_ms:.3} hud_ms={hud_prep_ms:.3} finalize_ms={finalize_ms:.3} elapsed_ms={total_ms:.3}",
             state.source.song.title,
             state.chart_runtime.notes.len(),
             state.setup.num_players,
         );
     } else {
-        log::debug!(
+        deadlib_log::debug!(
             "Gameplay init timing: song='{}' notes={} players={} setup_ms={setup_ms:.3} note_build_ms={note_build_ms:.3} transform_ms={transform_ms:.3} cache_ms={cache_build_ms:.3} timing_ms={timing_prep_ms:.3} hud_ms={hud_prep_ms:.3} finalize_ms={finalize_ms:.3} elapsed_ms={total_ms:.3}",
             state.source.song.title,
             state.chart_runtime.notes.len(),

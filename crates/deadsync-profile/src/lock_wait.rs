@@ -36,7 +36,7 @@ impl LockWaitStats {
 
 #[inline(always)]
 fn lock_wait_stats_enabled() -> bool {
-    log::max_level() >= log::LevelFilter::Debug
+    deadlib_log::level_enabled(deadlib_log::Level::Debug)
 }
 
 #[inline(always)]
@@ -56,7 +56,7 @@ fn record_lock_wait(lock_name: &str, stats: &LockWaitStats, waited_ns: u64) {
         stats.slow_wait_count.fetch_add(1, Ordering::Relaxed);
     }
     if waited_ns >= LOCK_WAIT_SPIKE_NS {
-        log::debug!(
+        deadlib_log::debug!(
             "lock-wait[{lock_name}] spike={:.3}ms",
             waited_ns as f64 / 1_000_000.0
         );
@@ -81,7 +81,7 @@ fn record_lock_wait(lock_name: &str, stats: &LockWaitStats, waited_ns: u64) {
     let max_ns = stats.wait_ns_max.swap(0, Ordering::Relaxed);
     let slow_count = stats.slow_wait_count.swap(0, Ordering::Relaxed);
     let avg_us = (total_ns as f64 / lock_count as f64) / 1_000.0;
-    log::debug!(
+    deadlib_log::debug!(
         "lock-wait[{lock_name}] n={} avg={avg_us:.3}us max={:.3}us slow(>50us)={}",
         lock_count,
         max_ns as f64 / 1_000.0,

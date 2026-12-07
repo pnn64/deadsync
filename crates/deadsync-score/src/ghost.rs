@@ -170,7 +170,7 @@ pub fn import_directory(source_profile: &Path, destination_profile: &Path) -> io
         let data = match load(source_profile, hash) {
             Ok(data) => data,
             Err(error) => {
-                log::warn!("Skipping ghost history {}: {error}", path.display());
+                deadlib_log::warn!("Skipping ghost history {}: {error}", path.display());
                 continue;
             }
         };

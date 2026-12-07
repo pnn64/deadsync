@@ -55,7 +55,7 @@ where
                 let previous_music_time = song_time_ns_to_seconds(previous_music_time_ns);
                 let music_time_sec = song_time_ns_to_seconds(music_time_ns);
                 let jump_s = song_time_ns_delta_seconds(music_time_ns, previous_music_time_ns);
-                log::warn!(
+                deadlib_log::warn!(
                     "Discarding anomalous first-frame music time jump ({jump_s:.3}s): prev={previous_music_time:.3}, now={music_time_sec:.3}, lead_in={lead_in:.3}"
                 );
                 music_time_ns = previous_music_time_ns;
@@ -183,9 +183,9 @@ where
             .is_some_and(|settled| settled >= end)
         {
             if !self.settle_completion_rows() && trace_enabled {
-                log::trace!("Music end time reached with pending score rows; completing gameplay.");
+                deadlib_log::trace!("Music end time reached with pending score rows; completing gameplay.");
             }
-            log::debug!("Music end time reached. Transitioning to evaluation.");
+            deadlib_log::debug!("Music end time reached. Transitioning to evaluation.");
             self.progress.stage.song_completed_naturally = true;
             let now = self.current_music_time_seconds();
             for player in 0..self.setup.num_players.min(MAX_PLAYERS) {
@@ -205,7 +205,7 @@ where
             .all(|player| player.fail_type == GameplayFailType::Immediate
                 && player_runtime_is_dead(player))
         {
-            log::debug!("All joined players failed. Transitioning to evaluation.");
+            deadlib_log::debug!("All joined players failed. Transitioning to evaluation.");
             self.progress.stage.song_completed_naturally = false;
             self.push_audio_command(GameplayAudioCommand::StopMusic);
             self.begin_outro_attack_clear();
@@ -237,7 +237,7 @@ where
 
         self.latch_column_judgment_health();
 
-        let trace_enabled = log::log_enabled!(log::Level::Trace);
+        let trace_enabled = deadlib_log::log_enabled!(deadlib_log::Level::Trace);
         let frame_trace_started = if trace_enabled {
             Some(Instant::now())
         } else {
@@ -645,7 +645,7 @@ where
             .mine_scan
             .pending_mine_hit_indices
             .push(ChartNoteIndex::from_validated(note_index));
-        log::debug!(
+        deadlib_log::debug!(
             "JUDGE MINE HIT MARKED: row={}, col={}, beat={:.3}, note_time={:.4}s, hit_time={:.4}s, offset_ms={:.2}, rate={:.3}",
             mark.row_index,
             mark.column,
@@ -3026,10 +3026,10 @@ where
                 ..edge
             });
         }
-        if log::log_enabled!(log::Level::Debug) {
+        if deadlib_log::log_enabled!(deadlib_log::Level::Debug) {
             let pending_len = self.pending_input_len();
             if pending_len >= GAMEPLAY_INPUT_BACKLOG_WARN {
-                log::debug!(
+                deadlib_log::debug!(
                     "Gameplay input queue pressure: pending_edges={}, num_cols={}, music_time={:.3}",
                     pending_len,
                     self.num_cols(),
@@ -3248,7 +3248,7 @@ where
             song_time_ns_from_seconds(now_music_time),
         );
         self.control.beat_tick.reset_for_row(beat_row);
-        log::debug!(
+        deadlib_log::debug!(
             "Timing ticks set to {} (F7).",
             timing_tick_mode_debug_label(mode)
         );
@@ -3270,11 +3270,11 @@ where
                     self.note_range_for_player(player),
                 );
             }
-            log::debug!("Autoplay enabled (F8). Scores for this stage will not be saved.");
+            deadlib_log::debug!("Autoplay enabled (F8). Scores for this stage will not be saved.");
             return;
         }
 
-        log::debug!("Autoplay disabled (F8).");
+        deadlib_log::debug!("Autoplay disabled (F8).");
     }
 
     #[inline(always)]
@@ -3401,7 +3401,7 @@ where
             .input_state
             .update_prepared_slot(prepared, pressed);
         if update.slot_table_full {
-            log::debug!(
+            deadlib_log::debug!(
                 "Gameplay active input slot table full; dropping held-state edge for {source:?} slot {input_slot}"
             );
         }
@@ -3666,7 +3666,7 @@ where
             .clock
             .audio_clock
             .stream_lead_in_seconds(self.music_rate());
-        log::debug!(
+        deadlib_log::debug!(
             "Starting music with {stream_lead_in:.2}s of real preroll ({lead_in:.2}s song time)"
         );
         let start_time = -self.clock.audio_clock.positive_lead_in_seconds();

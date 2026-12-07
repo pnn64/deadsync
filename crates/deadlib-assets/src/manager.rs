@@ -8,7 +8,7 @@ use crate::{
 use deadlib_present::font::{Font, FontMap};
 use deadlib_render_core::{SamplerDesc, TextureBackend, TextureHandle, TextureHandleMap, Yuv420Image};
 use deadlib_image::RgbaImage;
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use std::sync::mpsc::SyncSender;
 
 /// Read-only fonts and texture bindings for presentation.

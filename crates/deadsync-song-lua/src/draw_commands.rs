@@ -547,7 +547,7 @@ impl Capture {
         if let Some(error) = self.failure {
             return Err(error.into());
         }
-        log::debug!(
+        deadlib_log::debug!(
             "Compiled custom draws: peak_frame_operations={} capture_bytes={} pose_bytes={}",
             self.peak_ops,
             self.bytes,
@@ -666,7 +666,7 @@ fn convert(
             ));
         }
     }
-    log::debug!(
+    deadlib_log::debug!(
         "Compiled custom draw history: retained_bytes={bytes}, programs={}, pose_sequences={}",
         programs.len(),
         pose_sequences.len()

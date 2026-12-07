@@ -1,4 +1,4 @@
-use log::warn;
+use deadlib_log::warn;
 use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -222,7 +222,7 @@ pub fn clear_lookup_caches() {
             let mut cache = cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            log::debug!("Clearing {} noteskin path lookups", cache.len());
+            deadlib_log::debug!("Clearing {} noteskin path lookups", cache.len());
             cache.clear();
         }
     }

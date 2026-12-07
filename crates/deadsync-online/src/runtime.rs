@@ -9,7 +9,7 @@ pub use crate::downloads::{
     runtime_snapshots_if_changed as unlock_download_snapshots_if_changed,
     runtime_take_ready_song_reload_request_if_changed as take_ready_song_reload_request_if_changed,
 };
-use log::warn;
+use deadlib_log::warn;
 use std::path::PathBuf;
 
 struct OnlinePaths {

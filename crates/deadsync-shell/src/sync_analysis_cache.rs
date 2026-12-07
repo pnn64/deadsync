@@ -174,7 +174,7 @@ impl Cache {
     pub(crate) fn load(path: PathBuf) -> Self {
         let (entries, plots) = load_entries(&path).unwrap_or_default();
         if !entries.is_empty() {
-            log::info!("Loaded {} null-or-die sync cache entries.", entries.len());
+            deadlib_log::info!("Loaded {} null-or-die sync cache entries.", entries.len());
         }
         Self {
             path,
@@ -386,7 +386,7 @@ impl Cache {
             legacy_plot: None,
         };
         if let Err(error) = write_cache_file(&self.path, payload) {
-            log::warn!(
+            deadlib_log::warn!(
                 "Failed to write null-or-die sync cache '{}': {error}",
                 self.path.display()
             );
@@ -442,7 +442,7 @@ fn insert_entry(state: &mut CacheState, entry: CacheEntry) -> bool {
     let path = entry.simfile.path.clone();
     if !state.entries.contains_key(&path) && state.entries.len() >= MAX_CACHE_ENTRIES {
         if !state.warned_full {
-            log::warn!(
+            deadlib_log::warn!(
                 "Null-or-die sync cache reached its {MAX_CACHE_ENTRIES}-entry limit; new results will not be cached."
             );
             state.warned_full = true;
@@ -549,7 +549,7 @@ fn load_entries(
     HashMap<PathBuf, CachedPlotEntry>,
 )> {
     if fs::metadata(path).ok()?.len() > MAX_CACHE_BYTES {
-        log::warn!(
+        deadlib_log::warn!(
             "Ignoring oversized null-or-die sync cache '{}'.",
             path.display()
         );
@@ -585,7 +585,7 @@ fn write_cache_file(path: &Path, mut payload: CacheFile) -> Result<(), String> {
     let mut bytes = payload.encode_json().map_err(str::to_owned)?;
     while bytes.len() as u64 > MAX_CACHE_BYTES && !payload.plots.is_empty() {
         payload.plots.pop();
-        log::warn!(
+        deadlib_log::warn!(
             "Null-or-die cached visuals exceeded {} MiB; dropping the oldest plot.",
             MAX_CACHE_BYTES / (1024 * 1024)
         );

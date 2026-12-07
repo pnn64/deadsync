@@ -112,7 +112,7 @@ impl Surface {
                 pending: Fence::Idle,
             }
         } else {
-            log::warn!("X11 shared memory unavailable; using wire framebuffer");
+            deadlib_log::warn!("X11 shared memory unavailable; using wire framebuffer");
             Buffer::Wire(Vec::new())
         };
         Ok(Self {

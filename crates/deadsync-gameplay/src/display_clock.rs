@@ -423,7 +423,7 @@ pub fn frame_stable_display_music_time_ns(
         delta_time,
         seconds_per_second,
         first_update,
-        log::log_enabled!(log::Level::Trace),
+        deadlib_log::log_enabled!(deadlib_log::Level::Trace),
     )
 }
 

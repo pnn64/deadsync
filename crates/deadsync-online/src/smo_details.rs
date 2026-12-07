@@ -247,13 +247,13 @@ type FetchResult = Result<Fetched, String>;
 fn finish_request(generation: u64, result: FetchResult) {
     let mut runtime = lock_runtime();
     if runtime.generation != generation {
-        log::debug!("Discarding stale StepManiaOnline details generation {generation}.");
+        deadlib_log::debug!("Discarding stale StepManiaOnline details generation {generation}.");
         return;
     }
     let fetched = match result {
         Ok(fetched) => fetched,
         Err(message) => {
-            log::warn!("Could not load StepManiaOnline pack details: {message}");
+            deadlib_log::warn!("Could not load StepManiaOnline pack details: {message}");
             runtime.failed_at = Some(Instant::now());
             let mut snapshot = (*runtime.snapshot).clone();
             snapshot.phase = DetailsPhase::Error;
@@ -295,7 +295,7 @@ fn finish_request(generation: u64, result: FetchResult) {
     }
     snapshot.message = None;
     snapshot.revision = snapshot.revision.wrapping_add(1);
-    log::info!(
+    deadlib_log::info!(
         "StepManiaOnline details: {} packs known, more available: {}",
         snapshot.by_id.len(),
         snapshot.has_more
@@ -353,7 +353,7 @@ fn fetch_page(start: usize, first: bool) -> FetchResult {
         match fetch_doubles(&agent) {
             Ok((ids, rows)) => (Some(ids), rows),
             Err(error) => {
-                log::warn!("Could not read the doubles candidates: {error}");
+                deadlib_log::warn!("Could not read the doubles candidates: {error}");
                 (Some(std::collections::HashSet::new()), Vec::new())
             }
         }

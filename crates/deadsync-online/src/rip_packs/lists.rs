@@ -171,7 +171,7 @@ fn start_warm(cache_dir: &Path, force: bool) {
         .name("rip-lists".to_owned())
         .spawn(move || warm_up(&dir, first));
     if let Err(error) = spawned {
-        log::warn!("Rip Packs: could not start loading the date indexes: {error}");
+        deadlib_log::warn!("Rip Packs: could not start loading the date indexes: {error}");
         // Nothing is coming, so nothing should wait for it.
         shelve(|shelf| {
             shelf.warming = false;
@@ -396,7 +396,7 @@ fn refresh<T>(
             };
             copy.meta.fetched_at = now;
             if let Err(error) = write_meta(dir, name, &copy.meta) {
-                log::warn!("Rip Packs: could not note that {name} is unchanged: {error}");
+                deadlib_log::warn!("Rip Packs: could not note that {name} is unchanged: {error}");
             }
             Ok(Got::Kept(copy.value))
         }
@@ -413,12 +413,12 @@ fn refresh<T>(
                 };
                 if let Err(error) = save(dir, name, &bytes, &meta) {
                     // Still good for this launch; the next one asks again.
-                    log::warn!("Rip Packs: could not save {name}: {error}");
+                    deadlib_log::warn!("Rip Packs: could not save {name}: {error}");
                 }
                 Ok(Got::New(value))
             }
             Err(error) => {
-                log::warn!(
+                deadlib_log::warn!(
                     "Rip Packs: turned away a malformed {name} from itgcontent.net: {error}"
                 );
                 failed(
@@ -428,7 +428,7 @@ fn refresh<T>(
             }
         },
         Err(error) => {
-            log::warn!("Rip Packs: could not fetch {name} from itgcontent.net: {error}");
+            deadlib_log::warn!("Rip Packs: could not fetch {name} from itgcontent.net: {error}");
             failed(
                 copy,
                 format!("could not fetch {name} from itgcontent.net: {error}"),
@@ -494,14 +494,14 @@ fn read_copy<T>(
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
-            log::warn!("Rip Packs: could not read the copy of {name}: {error}");
+            deadlib_log::warn!("Rip Packs: could not read the copy of {name}: {error}");
             return None;
         }
     };
     let value = match parse(&bytes) {
         Ok(value) => value,
         Err(error) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "Rip Packs: the copy of {name} on disk is unreadable, so it is fetched again: {error}"
             );
             return None;

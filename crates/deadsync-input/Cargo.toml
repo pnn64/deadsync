@@ -8,7 +8,7 @@ license = "GPL-3.0"
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-collection = { path = "../deadlib-collection" }
 deadsync-core = { path = "../deadsync-core" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 deadlib-platform = { path = "../deadlib-platform" }
 
 [lints.clippy]

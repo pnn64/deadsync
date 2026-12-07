@@ -5,7 +5,7 @@ use deadsync_gameplay::SongLuaCompilePlayStyleLike;
 use deadsync_profile_gameplay::{
     gameplay_pack_data, gameplay_turn_option, scroll_effects_from_option,
 };
-use log::warn;
+use deadlib_log::warn;
 use std::sync::Arc;
 
 #[must_use]

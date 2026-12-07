@@ -215,12 +215,12 @@ impl App {
             return;
         };
         match plan.source {
-            SmxAssignmentSource::DistinctJumpers => log::info!(
+            SmxAssignmentSource::DistinctJumpers => deadlib_log::info!(
                 "SMX: auto-saving pad assignment from jumpers (P1={}, P2={})",
                 plan.p1_serial.as_deref().unwrap_or_default(),
                 plan.p2_serial.as_deref().unwrap_or_default(),
             ),
-            SmxAssignmentSource::SingleP1 | SmxAssignmentSource::SingleP2 => log::info!(
+            SmxAssignmentSource::SingleP1 | SmxAssignmentSource::SingleP2 => deadlib_log::info!(
                 "SMX: single pad connected, auto-assigning to its jumper side P{} (serial={})",
                 if plan.source == SmxAssignmentSource::SingleP2 {
                     2
@@ -385,7 +385,7 @@ impl App {
             // short-circuit above (connect, profile/style switch, preset change,
             // pad type becoming known), not every frame. The primary diagnostic for
             // "why did this pad get this config" on hardware we can't test here.
-            log::debug!(
+            deadlib_log::debug!(
                 "SMX: pad {pad} resolved {} '{}' (serial={}, fw={}, type={}, applied={applied})",
                 if label.preset { "preset" } else { "config" },
                 label.name,

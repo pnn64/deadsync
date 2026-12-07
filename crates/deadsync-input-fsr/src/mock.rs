@@ -92,7 +92,7 @@ impl Monitor {
         if kinds.is_empty() {
             kinds.push(MockKind::LoadCell);
         }
-        log::info!("SMX mock: providing {} fake pad(s): {kinds:?}", kinds.len());
+        deadlib_log::info!("SMX mock: providing {} fake pad(s): {kinds:?}", kinds.len());
         Self {
             pads: kinds
                 .into_iter()

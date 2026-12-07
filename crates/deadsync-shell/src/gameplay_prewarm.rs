@@ -8,7 +8,7 @@ use deadsync_assets::song_lua::{SongLuaOverlayActor, SongLuaOverlayKind};
 use deadsync_chart::{SongBackgroundChange, SongData};
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_gameplay::SongLuaRuntimeVisuals;
-use log::warn;
+use deadlib_log::warn;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -787,7 +787,7 @@ impl InputState {
         self.physical_pads.resize(self.compiled.pad_slot_capacity, None);
         self.keyboard.prepare_slots(self.compiled.key_slot_count);
         self.pad.prepare_slots(self.compiled.pad_slot_capacity);
-        log::debug!(
+        deadlib_log::debug!(
             "INPUT DEBOUNCE CLEAR: key_slots={} pad_slots={}",
             self.compiled.key_slot_count,
             self.compiled.pad_slot_count

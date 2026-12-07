@@ -24,7 +24,7 @@ pub(super) struct State {
 }
 
 fn enabled(store: &mut Store) -> bool {
-    log::log_enabled!(target: "deadsync_song_lua::trace", log::Level::Trace)
+    deadlib_log::log_enabled!(target: "deadsync_song_lua::trace", deadlib_log::Level::Trace)
         && store.trace.scene.is_some()
 }
 fn emit(event: Json) {
@@ -32,7 +32,7 @@ fn emit(event: Json) {
     let Some(event) = crate::trace_capture::emit(event) else {
         return;
     };
-    log::trace!(target: "deadsync_song_lua::trace", "{}", json::text(&event));
+    deadlib_log::trace!(target: "deadsync_song_lua::trace", "{}", json::text(&event));
 }
 
 fn observing(store: &Store) -> bool {
@@ -87,7 +87,7 @@ impl Actors {
         {
             return Ok(());
         }
-        if !log::log_enabled!(target: "deadsync_song_lua::trace", log::Level::Trace) {
+        if !deadlib_log::log_enabled!(target: "deadsync_song_lua::trace", deadlib_log::Level::Trace) {
             let store = vm.store();
             store.trace.scene = Some(store.trace.generation);
             return Ok(());

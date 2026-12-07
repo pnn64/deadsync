@@ -10,7 +10,7 @@
 //! `{data_dir}/assets/sounds/<folder>/...` overlay is automatically picked up
 //! on top of the bundled `assets/` directory.
 
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},

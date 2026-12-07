@@ -86,7 +86,7 @@ use deadsync_simfile::song_sort::{
 use deadsync_simfile::sync_offset::SongOffsetSyncChange;
 use deadsync_theme::views::{AudioPlaybackView, SmxAssignmentPadView, SmxAssignmentView};
 use deadsync_theme::{AudioCut, AudioRequest};
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use deadlib_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::ops::Range;

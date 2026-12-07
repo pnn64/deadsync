@@ -10,7 +10,7 @@ deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-audio-core = { path = "../deadlib-audio-core" }
 deadsync-core = { path = "../deadsync-core" }
 deadsync-input = { path = "../deadsync-input" }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 null-or-die = { package = "null-or-die-core", git = "https://github.com/pnn64/null-or-die", branch = "main" }
 uuid = { version = "1.29.0", features = ["v4"] }
 

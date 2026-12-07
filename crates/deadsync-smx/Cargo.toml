@@ -12,7 +12,7 @@ deadlib-platform = { path = "../deadlib-platform" }
 deadlib-image-io = { path = "../deadlib-image-io" }
 # Keep Cargo updates on the workspace's HID adapter for the SDK.
 hidapi = { version = "=2.6.7", default-features = false }
-log = "0.4.35"
+deadlib-log = { path = "../deadlib-log" }
 rustmaniax-sdk = "2.1.1"
 
 [dev-dependencies]

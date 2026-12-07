@@ -124,7 +124,7 @@ impl App {
             if intro.timeline.demonstration() == Some(demo.request) {
                 return;
             }
-            log::debug!("Attract {:?} demonstration ended", demo.request);
+            deadlib_log::debug!("Attract {:?} demonstration ended", demo.request);
             self.audio.stop_music();
             self.audio.stop_mine_sfx();
             intro.demo = None;
@@ -158,8 +158,8 @@ impl App {
                     intro.demo = Some(Box::new(demo));
                     return;
                 }
-                Ok(None) => log::debug!("Attract {kind:?} demonstration has no eligible chart"),
-                Err(error) => log::warn!("Attract {kind:?} demonstration skipped: {error}"),
+                Ok(None) => deadlib_log::debug!("Attract {kind:?} demonstration has no eligible chart"),
+                Err(error) => deadlib_log::warn!("Attract {kind:?} demonstration skipped: {error}"),
             }
             intro.timeline.finish_demonstration();
         }
@@ -303,7 +303,7 @@ impl App {
             stage.gameplay.drain_audio_commands().for_each(drop);
             self.audio.stop_music();
         }
-        log::debug!(
+        deadlib_log::debug!(
             "Attract {request:?} demonstration started for '{}' ({:.1} ms preparation)",
             stage.song().title,
             started.elapsed().as_secs_f64() * 1000.0,

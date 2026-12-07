@@ -1,4 +1,4 @@
-use log::info;
+use deadlib_log::info;
 use std::path::Path;
 use std::time::Instant;
 

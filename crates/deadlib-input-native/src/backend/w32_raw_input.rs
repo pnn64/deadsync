@@ -115,7 +115,7 @@ impl Ctx {
 
 #[cold]
 fn warn_win32(label: &str, err: &std::io::Error) {
-    log::warn!("Windows Raw Input {label} failed ({err})");
+    deadlib_log::warn!("Windows Raw Input {label} failed ({err})");
 }
 
 #[cold]
@@ -129,7 +129,7 @@ fn emit_startup_complete(ctx: &mut Ctx) {
 fn disable_backend(ctx: &mut Ctx, label: &str, err: std::io::Error) {
     RAW_INPUT_HWND.store(0, Ordering::Release);
     REGISTERED_KEYBOARD_CAPTURE.store(KEYBOARD_CAPTURE_UNKNOWN, Ordering::Release);
-    log::warn!("Windows Raw Input {label} failed ({err}); backend disabled");
+    deadlib_log::warn!("Windows Raw Input {label} failed ({err}); backend disabled");
     emit_startup_complete(ctx);
 }
 
@@ -599,7 +599,7 @@ fn add_device(ctx: &mut Ctx, h: HANDLE, initial: bool) {
     let vendor = hid.dwVendorId as u16;
     let product = hid.dwProductId as u16;
     if ctx.host.device_claimed(Some(vendor), Some(product)) {
-        log::debug!(
+        deadlib_log::debug!(
             "RawInput: ignoring pad (vid={vendor:04x} pid={product:04x}); claimed by another input provider"
         );
         return;
@@ -619,7 +619,7 @@ fn add_device(ctx: &mut Ctx, h: HANDLE, initial: bool) {
         }
     };
 
-    log::debug!(
+    deadlib_log::debug!(
         "RawInput pad connect: name={name:?} vid={vendor:04x} pid={product:04x} serial={} \
          uuid={} PadId={}",
         serial.as_deref().unwrap_or("<none:port-bound-fallback>"),

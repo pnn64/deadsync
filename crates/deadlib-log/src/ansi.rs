@@ -62,16 +62,39 @@ impl Utf8 {
     }
 }
 
-/// The common plain UTF-8 path leaves the existing record allocation alone.
-/// The exceptional path compacts printable runs in place.
-pub(crate) fn strip(bytes: &mut Vec<u8>) {
-    if bytes
-        .iter()
-        .all(|&b| (b >= 0x20 && b != 0x7f) || b.is_ascii_whitespace())
-    {
-        return;
+#[inline]
+fn plain_byte(b: u8) -> bool {
+    (b >= 0x20 && b != 0x7f) || b.is_ascii_whitespace()
+}
+
+/// Check ordinary printable records eight bytes at a time. Each word's
+/// top bits detect any byte below 0x20 or equal to DEL. A candidate word
+/// containing controls is checked exactly, including ASCII whitespace.
+#[inline]
+fn plain(bytes: &[u8]) -> bool {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const ONE: u64 = 0x0101_0101_0101_0101;
+    const DEL: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let (words, tail) = bytes.as_chunks::<8>();
+    for word in words {
+        let x = u64::from_ne_bytes(*word);
+        let low = !(x | (x << 1) | (x << 2)) & HIGH;
+        let y = x ^ DEL;
+        let del = y.wrapping_sub(ONE) & !y & HIGH;
+        if low | del != 0 && !word.iter().copied().all(plain_byte) {
+            return false;
+        }
     }
-    strip_slow(bytes);
+    tail.iter().copied().all(plain_byte)
+}
+
+/// The common plain UTF-8 path leaves the existing record allocation alone.
+/// The exceptional path compacts printable runs in place. The leading
+/// timestamp/level bytes are known printable; skip them on the fast path.
+pub(crate) fn strip(bytes: &mut Vec<u8>, plain_prefix: usize) {
+    if !plain(&bytes[plain_prefix..]) {
+        strip_slow(bytes);
+    }
 }
 
 #[cold]
@@ -116,4 +139,42 @@ fn strip_slow(bytes: &mut Vec<u8>) {
         written += read - start;
     }
     bytes.truncate(written);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_scan_matches_scalar_for_every_byte_and_tail() {
+        let mut bytes = [b'x'; 40];
+        for len in 0..=bytes.len() {
+            for index in 0..len {
+                for value in 0..=u8::MAX {
+                    bytes[index] = value;
+                    let input = &bytes[..len];
+                    assert_eq!(plain(input), input.iter().copied().all(plain_byte));
+                }
+                bytes[index] = b'x';
+            }
+        }
+        // Values next to DEL and controls exercise cross-byte carries and
+        // the exact suspicious-word fallback, including multiple controls.
+        let mut seed = 0xfeed_1234u32;
+        for _ in 0..10_000 {
+            for byte in &mut bytes {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = match seed & 3 {
+                    0 => 0x7f,
+                    1 => b'\n',
+                    2 => b'A',
+                    _ => (seed >> 24) as u8,
+                };
+            }
+            for offset in 0..8 {
+                let input = &bytes[offset..];
+                assert_eq!(plain(input), input.iter().copied().all(plain_byte));
+            }
+        }
+    }
 }

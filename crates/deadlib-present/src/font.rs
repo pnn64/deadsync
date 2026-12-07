@@ -20,7 +20,7 @@ use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use log::{debug, trace, warn};
+use deadlib_log::{debug, trace, warn};
 use deadlib_hash::{FxBuildHasher, FxHashMap};
 use deadlib_collection::SmallVec;
 

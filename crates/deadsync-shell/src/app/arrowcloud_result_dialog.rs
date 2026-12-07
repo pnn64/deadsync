@@ -71,7 +71,7 @@ impl Service {
                         match ready_tx.try_send(ready) {
                             Ok(()) => worker_pending.store(true, Ordering::Release),
                             Err(TrySendError::Full(_)) => {
-                                log::warn!("Dropped an ArrowCloud result dialog because the ready queue is full.");
+                                deadlib_log::warn!("Dropped an ArrowCloud result dialog because the ready queue is full.");
                             }
                             Err(TrySendError::Disconnected(_)) => break,
                         }
@@ -79,7 +79,7 @@ impl Service {
                 }
             });
         if let Err(error) = spawn {
-            log::warn!("Could not start the ArrowCloud result media worker: {error}.");
+            deadlib_log::warn!("Could not start the ArrowCloud result media worker: {error}.");
         }
         Self {
             request_tx,
@@ -92,12 +92,12 @@ impl Service {
         match self.request_tx.try_send(request) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
-                log::warn!(
+                deadlib_log::warn!(
                     "Dropped an ArrowCloud result dialog because the media queue is full."
                 );
             }
             Err(TrySendError::Disconnected(_)) => {
-                log::warn!(
+                deadlib_log::warn!(
                     "Could not prepare an ArrowCloud result dialog because its worker stopped."
                 );
             }
@@ -131,7 +131,7 @@ fn download_and_decode(request: ArrowCloudResultDialogRequest) -> Option<ReadyRe
     for (image_index, (&key, bytes)) in keys.iter().zip(images.into_vec()).enumerate() {
         match decode_image(bytes.as_ref()) {
             Ok(image) => textures.push((key, image)),
-            Err(error) => log::warn!(
+            Err(error) => deadlib_log::warn!(
                 "ArrowCloud result dialog image {} could not be decoded: {error}.",
                 image_index + 1
             ),

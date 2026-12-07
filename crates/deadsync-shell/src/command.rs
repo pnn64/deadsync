@@ -5,7 +5,7 @@ use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_theme::views::DensityGraphView as DensityGraphSource;
 use deadsync_theme::Screen as Screen;
 use deadsync_theme::select_music::DensityGraphSlot;
-use log::{debug, warn};
+use deadlib_log::{debug, warn};
 use std::path::PathBuf;
 
 pub struct CommandTimingResult {

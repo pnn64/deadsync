@@ -3,7 +3,7 @@ use deadsync_assets::progress::{ContentReloadEvent, ContentReloadPhase};
 use deadsync_assets::progress::{LibraryLoadProgress, LibraryLoadView};
 use deadsync_config as config;
 use deadsync_simfile::scan::SongScanMode;
-use log::info;
+use deadlib_log::info;
 use deadlib_collection::SmallVec;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -988,7 +988,7 @@ pub(crate) fn restore_pack_ini(before: PackIniBefore) -> Result<(), String> {
         None => std::fs::remove_file(&before.path),
     };
     restored.map_err(|error| {
-        log::warn!("Could not put back '{}': {error}", before.path.display());
+        deadlib_log::warn!("Could not put back '{}': {error}", before.path.display());
         format!(
             "its Pack.ini could not be put back as it was ({error}): {}",
             before.path.display()

@@ -96,17 +96,17 @@ const ARROWCLOUD_APPEARANCE_NAMES: [&str; 5] = ["Hidden", "Sudden", "Stealth", "
 
 #[inline(always)]
 pub fn warn_submit_skip(side: profile_data::PlayerSide, chart_hash: &str, reason: &str) {
-    log::warn!("Skipping ArrowCloud submit for {side:?} ({chart_hash}): {reason}.");
+    deadlib_log::warn!("Skipping ArrowCloud submit for {side:?} ({chart_hash}): {reason}.");
 }
 
 #[inline(always)]
 pub fn log_global_submit_skip(log: ArrowCloudAutosubmitLog) {
     match log.level {
         ArrowCloudAutosubmitLogLevel::Debug => {
-            log::debug!("Skipping ArrowCloud submit: {}.", log.reason);
+            deadlib_log::debug!("Skipping ArrowCloud submit: {}.", log.reason);
         }
         ArrowCloudAutosubmitLogLevel::Warn => {
-            log::warn!("Skipping ArrowCloud submit: {}.", log.reason);
+            deadlib_log::warn!("Skipping ArrowCloud submit: {}.", log.reason);
         }
     }
 }
@@ -118,7 +118,7 @@ pub fn log_player_submit_skip(
     log: ArrowCloudAutosubmitLog,
 ) {
     match log.level {
-        ArrowCloudAutosubmitLogLevel::Debug => log::debug!(
+        ArrowCloudAutosubmitLogLevel::Debug => deadlib_log::debug!(
             "Skipping ArrowCloud submit for {:?} ({}): {}.",
             side,
             chart_hash,
@@ -646,14 +646,14 @@ pub fn submit_job_request(
     match submit_score_request(job.api_key.as_str(), &job.payload) {
         Ok(success) => {
             if success.body_snippet.is_empty() {
-                log::debug!(
+                deadlib_log::debug!(
                     "ArrowCloud submit success for {:?} ({}) status={}",
                     job.side,
                     job.payload.hash,
                     success.status
                 );
             } else {
-                log::debug!(
+                deadlib_log::debug!(
                     "ArrowCloud submit success for {:?} ({}) status={} body='{}'",
                     job.side,
                     job.payload.hash,
@@ -689,11 +689,11 @@ impl ArrowCloudResultDialogRequest {
                 });
             match result {
                 Ok(bytes) if !bytes.is_empty() => images.push(bytes),
-                Ok(_) => log::warn!(
+                Ok(_) => deadlib_log::warn!(
                     "ArrowCloud result dialog image {} returned an empty body.",
                     index + 1
                 ),
-                Err(error) => log::warn!(
+                Err(error) => deadlib_log::warn!(
                     "ArrowCloud result dialog image {} could not be downloaded: {error}.",
                     index + 1
                 ),
@@ -956,7 +956,7 @@ pub fn begin_ready_submit_retry_job(
     let token = next_submit_ui_token();
     let job = take_ready_submit_retry_job(hash, side, manual, token)?;
     set_submit_ui_status(side, hash, token, ArrowCloudSubmitUiStatus::Submitting);
-    log::debug!("Retrying ArrowCloud submit for {side:?} ({hash}).");
+    deadlib_log::debug!("Retrying ArrowCloud submit for {side:?} ({hash}).");
     Some(job)
 }
 
@@ -1053,7 +1053,7 @@ where
             Err(err) => {
                 summary.failed += 1;
                 let _ = complete_submit_job_failure(&job, err.status);
-                log::warn!(
+                deadlib_log::warn!(
                     "ArrowCloud submit failed for {:?} ({}) status={:?}: {}",
                     job.side,
                     job.payload.hash,
@@ -1216,7 +1216,7 @@ pub fn submit_score_request(
     {
         Ok(body) => body,
         Err(error) => {
-            log::warn!("Could not read the bounded ArrowCloud submit response: {error}.");
+            deadlib_log::warn!("Could not read the bounded ArrowCloud submit response: {error}.");
             String::new()
         }
     };
@@ -1324,16 +1324,16 @@ pub fn runtime_init(enabled: bool, log_probe: ConnectionProbeLogFn) {
 
 pub fn runtime_init_with_default_log(enabled: bool) {
     if enabled {
-        log::debug!("Initializing ArrowCloud network check...");
+        deadlib_log::debug!("Initializing ArrowCloud network check...");
     }
     runtime_init(enabled, log_probe_transition);
 }
 
 pub fn log_probe_transition(log: Option<ConnectionProbeLog>) {
     match log {
-        Some(ConnectionProbeLog::Connected) => log::info!("Connected to ArrowCloud."),
+        Some(ConnectionProbeLog::Connected) => deadlib_log::info!("Connected to ArrowCloud."),
         Some(ConnectionProbeLog::CannotConnect { error }) => {
-            log::warn!("HTTP error to ArrowCloud: {error}");
+            deadlib_log::warn!("HTTP error to ArrowCloud: {error}");
         }
         None => {}
     }
@@ -1575,7 +1575,7 @@ where
         Ok(Some(ctx)) => ctx.self_user_id,
         Ok(None) => None,
         Err(e) => {
-            log::warn!("Could not resolve ArrowCloud user id, sending without it: {e}");
+            deadlib_log::warn!("Could not resolve ArrowCloud user id, sending without it: {e}");
             None
         }
     };

@@ -70,7 +70,7 @@ pub(super) fn apply_sprite_masks(sprites: &mut Vec<ItgLuaResolvedSprite>) {
                     )
                 });
                 if mask.is_none() {
-                    log::warn!(
+                    deadlib_log::warn!(
                         "Could not compile static noteskin depth mask '{}'",
                         sprite.slot.texture_key()
                     );

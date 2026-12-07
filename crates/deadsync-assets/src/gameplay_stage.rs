@@ -354,7 +354,7 @@ pub fn prepare_gameplay_stage(
     let runtime_profiles = gameplay_runtime_profile_data(&player_profiles, &session);
     let startup = song_lua_data.startup();
     let live_scene = song_lua_data.take_live_scene().unwrap_or_else(|error| {
-        log::warn!("Cannot attach song Lua for '{}': {error}", song.title);
+        deadlib_log::warn!("Cannot attach song Lua for '{}': {error}", song.title);
         None
     });
     let noteskin_assets = gameplay_noteskin_assets(
@@ -433,7 +433,7 @@ pub fn attach_prepared_song_lua(
         && let Err(error) = session.attach(gameplay, scene, warm_dynamic_scene)
     {
         gameplay.mods.song_lua_compile_succeeded = false;
-        log::warn!("Cannot attach prepared song Lua: {error}");
+        deadlib_log::warn!("Cannot attach prepared song Lua: {error}");
     }
 }
 

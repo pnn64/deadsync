@@ -392,7 +392,7 @@ fn ensure_worker(runtime: &mut RuntimeState) {
             }
         });
     if spawn.is_err() {
-        log::warn!("Could not start the pack page worker; detail pages will list no songs.");
+        deadlib_log::warn!("Could not start the pack page worker; detail pages will list no songs.");
         return;
     }
     runtime.sender = Some(jobs_tx);

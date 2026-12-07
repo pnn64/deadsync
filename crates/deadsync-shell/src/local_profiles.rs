@@ -158,7 +158,7 @@ pub fn create(display_name: &str) -> LocalProfileEvent {
         config::runtime_update::update_default_profiles,
     )
     .map_err(|error| {
-        log::warn!("Failed to create local profile: {error}");
+        deadlib_log::warn!("Failed to create local profile: {error}");
     });
     LocalProfileEvent::Created {
         result,
@@ -168,7 +168,7 @@ pub fn create(display_name: &str) -> LocalProfileEvent {
 
 pub fn rename(profile_id: &str, display_name: &str) -> LocalProfileEvent {
     let result = profile::rename_local_profile(profile_id, display_name).map_err(|error| {
-        log::warn!("Failed to rename local profile {profile_id}: {error}");
+        deadlib_log::warn!("Failed to rename local profile {profile_id}: {error}");
     });
     LocalProfileEvent::Renamed {
         profile_id: profile_id.to_owned(),
@@ -189,7 +189,7 @@ pub fn set_default(side: PlayerSide, profile_id: String) -> LocalProfileEvent {
 
 pub fn delete(profile_id: &str) -> LocalProfileEvent {
     let result = delete_profile(profile_id).map_err(|error| {
-        log::warn!("Failed to delete local profile {profile_id}: {error}");
+        deadlib_log::warn!("Failed to delete local profile {profile_id}: {error}");
     });
     LocalProfileEvent::Deleted {
         result,

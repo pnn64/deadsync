@@ -3,7 +3,7 @@ use crate::folders::AdditionalSongFolder;
 use crate::runtime_state::{InputRoutingConfig, RuntimeConfigStore};
 use crate::save::build_default_app_config_file;
 use deadlib_platform::coalesced_write::CoalescedFileWriter;
-use log::info;
+use deadlib_log::info;
 use null_or_die::BiasCfg;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};

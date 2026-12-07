@@ -376,7 +376,7 @@ impl State {
         Ok(())
     }
     fn finish(self) -> Vec<Track> {
-        log::debug!(
+        deadlib_log::debug!(
             "Compiled column splines: lanes={} frames={} retained_bytes={} coefficient_bytes={} dense_unique_bytes={} unshared_coefficient_bytes={}",
             self.lanes.len(),
             self.lanes

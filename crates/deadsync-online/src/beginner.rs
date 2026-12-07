@@ -211,7 +211,7 @@ fn walk(
     if let Some(verdicts) = verdicts
         && let Err(error) = write_verdicts(cache, &verdicts)
     {
-        log::warn!("Could not save the beginner verdicts: {error}");
+        deadlib_log::warn!("Could not save the beginner verdicts: {error}");
     }
 }
 

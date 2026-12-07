@@ -5,7 +5,7 @@ use crate::script::{
     parse_script_number, parse_script_sleep, parse_script_tween, split_script_token,
     tween_type_from_script_tween,
 };
-use log::warn;
+use deadlib_log::warn;
 use std::collections::HashMap;
 
 pub const ITG_TAP_EXPLOSION_WINDOWS: [&str; 7] = ["W1", "W2", "W3", "W4", "W5", "Miss", "Held"];

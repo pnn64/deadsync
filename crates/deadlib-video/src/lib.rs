@@ -8,7 +8,7 @@ mod probe_json;
 
 use deadlib_image::RgbaImage;
 use deadlib_serialize::json;
-use log::warn;
+use deadlib_log::warn;
 use probe_json::{ProbeOutput, ProbeStream};
 use std::{
     ffi::OsString,
@@ -278,7 +278,7 @@ fn native_video(path: &Path, looped: bool) -> Option<native::Video> {
     match native::Video::open(path, looped) {
         Ok(video) => video,
         Err(error) => {
-            log::debug!("Native video index for '{}': {error}", path.display());
+            deadlib_log::debug!("Native video index for '{}': {error}", path.display());
             None
         }
     }

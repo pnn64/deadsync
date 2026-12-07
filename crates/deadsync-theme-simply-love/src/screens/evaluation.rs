@@ -47,7 +47,7 @@ use deadsync_online::lobby_wait::{
 use deadsync_theme::FontRole;
 use deadsync_assets::noteskin::Noteskin;
 use deadsync_theme::views::{EvaluationScores, EvaluationStageView};
-use log::warn;
+use deadlib_log::warn;
 use std::cell::RefCell;
 use std::sync::Arc;
 

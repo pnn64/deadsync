@@ -240,7 +240,7 @@ fn gameplay_noteskin_assets_with_loaders(
                 &runtime_profiles[player].scroll_option.to_string(),
             ) {
                 Ok(skin) => return Some(skin),
-                Err(error) => log::warn!(
+                Err(error) => deadlib_log::warn!(
                     "Cannot load chart noteskin '{skin}': {error}; keeping the player's skin"
                 ),
             }
@@ -251,7 +251,7 @@ fn gameplay_noteskin_assets_with_loaders(
         let skin = options.noteskin.as_str();
         let mut result = load_itg(&style, skin)
             .or_else(|error| {
-                log::warn!("Cannot load noteskin '{skin}': {error}; using the bundled default");
+                deadlib_log::warn!("Cannot load noteskin '{skin}': {error}; using the bundled default");
                 load_itg(&style, profile_data::NoteSkin::DEFAULT_NAME)
             })
             .ok()?;
@@ -273,7 +273,7 @@ fn gameplay_noteskin_assets_with_loaders(
             }
             match load_itg(&style, selection.as_str()) {
                 Ok(source) => Arc::make_mut(&mut result).apply_part(&source, part),
-                Err(error) => log::warn!(
+                Err(error) => deadlib_log::warn!(
                     "Cannot load {part:?} from '{selection}': {error}; using the base component"
                 ),
             }
