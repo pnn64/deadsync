@@ -19,6 +19,24 @@ pub enum UserEvent {
     GamepadSystem(GamepadSystemEvent),
 }
 
+/// Convert a focused window's physical key event into the same input format
+/// used by native backends. The window event has no original OS timestamp,
+/// so use the time at which the application receives the event.
+#[cfg(any(test, target_os = "linux", target_os = "freebsd"))]
+pub(crate) fn window_keyboard_event(
+    key_event: &deadlib_window::event::KeyEvent<'_>,
+    timestamp: Instant,
+    host_nanos: u64,
+) -> Option<RawKeyboardEvent> {
+    Some(RawKeyboardEvent {
+        code: key_event.code?,
+        pressed: key_event.pressed,
+        repeat: key_event.repeat,
+        timestamp,
+        host_nanos,
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GameplayRawKeyEvent {
     pub code: KeyCode,
@@ -662,6 +680,81 @@ pub const fn allowed_gameplay_raw_action(
 mod tests {
     use super::*;
     use deadlib_platform::input::{KeyCode, PadCode, PadId};
+
+    #[test]
+    fn window_keyboard_edges_use_the_configured_input_mapping() {
+        use deadsync_input::{InputBinding, Keymap, keymap::InputState};
+        use deadlib_window::event::KeyEvent;
+
+        let mut keymap = Keymap::default();
+        keymap.bind(VirtualAction::p1_left, &[InputBinding::Key(KeyCode::KeyA)]);
+        let mut input = InputState::new(&keymap, 0.0);
+        let start = Instant::now();
+        let mut last_press = None;
+        for (index, pressed, repeat) in [
+            (0, true, false),
+            (1, true, true),
+            (2, false, false),
+            (3, true, false),
+        ] {
+            let timestamp = start + std::time::Duration::from_millis(index);
+            let host_nanos = 1_000_000 * index;
+            let raw = window_keyboard_event(
+                &KeyEvent {
+                    code: Some(KeyCode::KeyA),
+                    pressed,
+                    repeat,
+                    text: None,
+                },
+                timestamp,
+                host_nanos,
+            )
+            .unwrap();
+            let events: Vec<_> = input.map_key(input.key_event(raw), || timestamp).collect();
+            if repeat {
+                assert!(events.is_empty(), "auto-repeat must not emit another edge");
+                continue;
+            }
+            // Menu aliases may also be emitted; the configured gameplay
+            // action must appear exactly once for each physical edge.
+            let mut mapped = events
+                .iter()
+                .filter(|event| event.action == VirtualAction::p1_left);
+            let event = mapped.next().unwrap();
+            assert!(mapped.next().is_none());
+            assert_eq!(event.pressed, pressed);
+            assert_eq!(event.timestamp, timestamp);
+            assert_eq!(event.timestamp_host_nanos, host_nanos);
+            assert_eq!(input.is_down(event), event.pressed);
+            if event.pressed {
+                last_press = Some(*event);
+            }
+        }
+        input.clear();
+        assert!(
+            !input.is_down(&last_press.unwrap()),
+            "focus loss clears holds"
+        );
+    }
+
+    #[test]
+    fn window_keyboard_event_ignores_unidentified_physical_keys() {
+        use deadlib_window::event::KeyEvent;
+
+        assert!(
+            window_keyboard_event(
+                &KeyEvent {
+                    code: None,
+                    pressed: true,
+                    repeat: false,
+                    text: None,
+                },
+                Instant::now(),
+                0,
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn gameplay_raw_key_event_ignores_repeats_and_unhandled_keys() {
