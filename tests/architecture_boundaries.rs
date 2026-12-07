@@ -1571,6 +1571,7 @@ const LOGICAL_INPUT_SCAN_DIRS: &[&str] = &[
 const NATIVE_INPUT_LAUNCH_SYMBOLS: &[&str] = &[
     "run_pad_backend",
     "run_linux_backend",
+    "run_linux_pad_backend",
     "run_freebsd_backend",
     "run_macos_backend",
     "run_windows_backend",
