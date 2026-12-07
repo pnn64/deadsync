@@ -1,5 +1,7 @@
 #![cfg(target_os = "macos")]
 
+use deadlib_render_core::upload::{UploadBytes, as_bytes};
+
 mod encoder_cache;
 
 use core_graphics_types::geometry::CGSize;
@@ -115,8 +117,8 @@ impl DynamicBuffer {
         }
     }
 
-    fn upload<T: bytemuck::Pod>(&mut self, device: &DeviceRef, values: &[T]) {
-        let bytes: &[u8] = bytemuck::cast_slice(values);
+    fn upload<T: UploadBytes>(&mut self, device: &DeviceRef, values: &[T]) {
+        let bytes: &[u8] = as_bytes(values);
         if bytes.len() > self.capacity {
             *self = Self::new(device, bytes.len());
         }

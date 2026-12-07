@@ -15773,3 +15773,37 @@ fn byte_search_is_owned_by_dependency_free_text() {
         }
     }
 }
+
+#[test]
+fn render_uploads_are_native_and_bytemuck_is_test_only() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for owner in [
+        "deadlib-render-core",
+        "deadlib-render-backend-gl",
+        "deadlib-render-backend-metal",
+        "deadlib-render-backend-vulkan",
+        "deadlib-render-backend-wgpu",
+    ] {
+        let dir = root.join("crates").join(owner);
+        let manifest = read_source(dir.join("Cargo.toml")).unwrap();
+        let mut section = "";
+        for line in manifest.lines() {
+            if line.starts_with('[') {
+                section = line;
+            }
+            if line.trim_start().starts_with("bytemuck =") {
+                assert_eq!(owner, "deadlib-render-core");
+                assert_eq!(section, "[dev-dependencies]");
+            }
+        }
+        let source = read_source(dir.join("src/lib.rs")).unwrap();
+        assert!(!source.contains("bytemuck::"), "{owner}");
+        if owner != "deadlib-render-core" {
+            assert!(source.contains("deadlib_render_core::upload"), "{owner}");
+        }
+    }
+    let source = read_source(root.join("crates/deadlib-render-core/src/upload.rs")).unwrap();
+    assert!(source.contains("pub unsafe trait UploadBytes"));
+    assert!(source.contains("offset_of!"));
+    assert!(!source.contains("bytemuck"));
+}

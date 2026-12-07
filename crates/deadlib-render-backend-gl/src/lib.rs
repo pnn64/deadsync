@@ -1,3 +1,4 @@
+use deadlib_render_core::upload::as_bytes;
 use deadlib_render_core::{
     BlendMode, CameraUploadCache, DenseSlotMap, DrawOp, DrawStats, MeshSampler, RenderFrame,
     RenderTargetFrame, SamplerDesc, SamplerFilter, SamplerWrap, SpriteInstanceRaw, TMeshCacheKey,
@@ -408,14 +409,14 @@ pub fn init(
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         gl.buffer_data_u8_slice(
             glow::ARRAY_BUFFER,
-            bytemuck::cast_slice(&UNIT_QUAD_VERTICES),
+            as_bytes(&UNIT_QUAD_VERTICES),
             glow::STATIC_DRAW,
         );
 
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
         gl.buffer_data_u8_slice(
             glow::ELEMENT_ARRAY_BUFFER,
-            bytemuck::cast_slice(&QUAD_INDICES),
+            as_bytes(&QUAD_INDICES),
             glow::STATIC_DRAW,
         );
 
@@ -1376,7 +1377,7 @@ fn ensure_cached_tmesh(
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         gl.buffer_data_u8_slice(
             glow::ARRAY_BUFFER,
-            bytemuck::cast_slice(vertices),
+            as_bytes(vertices),
             glow::STATIC_DRAW,
         );
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
@@ -1432,7 +1433,7 @@ fn draw_modern_offscreen_pass(
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(shared_instance_vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&frame.sprite_instances),
+                as_bytes(&frame.sprite_instances),
                 glow::DYNAMIC_DRAW,
             );
         }
@@ -1440,7 +1441,7 @@ fn draw_modern_offscreen_pass(
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(state.mesh_vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&frame.mesh_vertices),
+                as_bytes(&frame.mesh_vertices),
                 glow::DYNAMIC_DRAW,
             );
         }
@@ -1448,7 +1449,7 @@ fn draw_modern_offscreen_pass(
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(state.tmesh_vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&state.uploads.vertices),
+                as_bytes(&state.uploads.vertices),
                 glow::DYNAMIC_DRAW,
             );
         }
@@ -1456,7 +1457,7 @@ fn draw_modern_offscreen_pass(
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(tmesh_instance_vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&frame.tmesh_instances),
+                as_bytes(&frame.tmesh_instances),
                 glow::DYNAMIC_DRAW,
             );
         }
@@ -1530,11 +1531,11 @@ fn draw_modern_offscreen_pass(
                         last_sprite_instance_start = Some(run.instance_start);
                     }
                     if last_cameras[0].update_required(run.camera) {
-                        let matrix = flipped_camera(run.camera).to_cols_array_2d();
+                        let matrix = flipped_camera(run.camera);
                         gl.uniform_matrix_4_f32_slice(
                             Some(&state.mvp_location),
                             false,
-                            bytemuck::cast_slice(&matrix),
+                            matrix.as_ref(),
                         );
                     }
                     let Some(texture) = resolved_texture(state, textures, run.texture_handle)
@@ -1579,11 +1580,11 @@ fn draw_modern_offscreen_pass(
                         last_prog = Some(1);
                     }
                     if last_cameras[1].update_required(run.camera) {
-                        let matrix = flipped_camera(run.camera).to_cols_array_2d();
+                        let matrix = flipped_camera(run.camera);
                         gl.uniform_matrix_4_f32_slice(
                             Some(&state.mesh_mvp_location),
                             false,
-                            bytemuck::cast_slice(&matrix),
+                            matrix.as_ref(),
                         );
                     }
                     gl.draw_arrays(
@@ -1633,11 +1634,11 @@ fn draw_modern_offscreen_pass(
                         last_tmesh_instance_start = Some(run.instance_start);
                     }
                     if last_cameras[2].update_required(run.camera) {
-                        let matrix = flipped_camera(run.camera).to_cols_array_2d();
+                        let matrix = flipped_camera(run.camera);
                         gl.uniform_matrix_4_f32_slice(
                             Some(&state.tmesh_mvp_location),
                             false,
-                            bytemuck::cast_slice(&matrix),
+                            matrix.as_ref(),
                         );
                     }
                     let Some(texture) = resolved_texture(state, textures, run.texture_handle)
@@ -1710,7 +1711,7 @@ fn draw_legacy_offscreen_pass(
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(state.mesh_vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&frame.mesh_vertices),
+                as_bytes(&frame.mesh_vertices),
                 glow::DYNAMIC_DRAW,
             );
         }
@@ -1718,7 +1719,7 @@ fn draw_legacy_offscreen_pass(
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(state.tmesh_vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&state.uploads.vertices),
+                as_bytes(&state.uploads.vertices),
                 glow::DYNAMIC_DRAW,
             );
         }
@@ -1756,11 +1757,11 @@ fn draw_legacy_offscreen_pass(
                     );
                     gl.disable_vertex_attrib_array(2);
                     gl.disable_vertex_attrib_array(3);
-                    let projection = camera(run.camera).to_cols_array_2d();
+                    let projection = camera(run.camera);
                     gl.uniform_matrix_4_f32_slice(
                         Some(&state.mvp_location),
                         false,
-                        bytemuck::cast_slice(&projection),
+                        projection.as_ref(),
                     );
                     bind_sprite_texture(state, texture);
                     apply_texture_sampler(gl, texture, run.texture_handle, false, None);
@@ -1855,11 +1856,11 @@ fn draw_legacy_offscreen_pass(
                     );
                     gl.disable_vertex_attrib_array(2);
                     gl.disable_vertex_attrib_array(3);
-                    let projection = camera(run.camera).to_cols_array_2d();
+                    let projection = camera(run.camera);
                     gl.uniform_matrix_4_f32_slice(
                         Some(&state.mesh_mvp_location),
                         false,
-                        bytemuck::cast_slice(&projection),
+                        projection.as_ref(),
                     );
                     gl.draw_arrays(
                         glow::TRIANGLES,
@@ -1900,11 +1901,11 @@ fn draw_legacy_offscreen_pass(
                     };
                     gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
                     bind_tmesh_vertices(gl, stride);
-                    let projection = camera(run.camera).to_cols_array_2d();
+                    let projection = camera(run.camera);
                     gl.uniform_matrix_4_f32_slice(
                         Some(&state.tmesh_mvp_location),
                         false,
-                        bytemuck::cast_slice(&projection),
+                        projection.as_ref(),
                     );
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture.primary()));
                     apply_texture_sampler(gl, texture, run.texture_handle, true, run.sampler);
@@ -2126,7 +2127,7 @@ pub fn draw(
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(shared_instance_vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(frame.sprite_instances.as_slice()),
+                as_bytes(frame.sprite_instances.as_slice()),
                 glow::DYNAMIC_DRAW,
             );
         }
@@ -2134,7 +2135,7 @@ pub fn draw(
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(state.mesh_vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(frame.mesh_vertices.as_slice()),
+                as_bytes(frame.mesh_vertices.as_slice()),
                 glow::DYNAMIC_DRAW,
             );
         }
@@ -2142,7 +2143,7 @@ pub fn draw(
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(state.tmesh_vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(state.uploads.vertices.as_slice()),
+                as_bytes(state.uploads.vertices.as_slice()),
                 glow::DYNAMIC_DRAW,
             );
         }
@@ -2153,7 +2154,7 @@ pub fn draw(
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(tmesh_instance_vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(frame.tmesh_instances.as_slice()),
+                as_bytes(frame.tmesh_instances.as_slice()),
                 glow::DYNAMIC_DRAW,
             );
         }

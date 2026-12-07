@@ -1,10 +1,10 @@
+use deadlib_math::Mat4;
 use deadlib_render_core::{
     BlendMode, DrawOp, MeshRun, MeshVertex, RenderFrame, SpriteInstanceRaw, SpriteRun,
     TexturedMeshGeometry, TexturedMeshInstanceRaw, TexturedMeshRun, TexturedMeshVertex,
     TexturedMeshVertices,
     frame_compare::{FrameMismatch, compare_render_frames, compare_render_frames_semantic},
 };
-use deadlib_math::Mat4;
 use std::sync::Arc;
 
 fn render_fixture() -> RenderFrame {
@@ -285,4 +285,47 @@ fn semantic_comparison_accepts_mesh_and_textured_mesh_coalescing() {
     actual.render_targets[0].float_color = false;
     actual.render_targets[0].depth = false;
     assert!(compare_render_frames_semantic(&expected, &actual).is_err());
+}
+
+#[test]
+fn block_comparison_reports_first_exact_record_and_bit_difference() {
+    let mut expected = render_fixture();
+    expected.sprite_instances = vec![sprite_instance(); 200];
+    expected.cameras = vec![Mat4::IDENTITY; 130];
+    let mut actual = expected.clone();
+    for i in [0, 1, 39, 40, 41, 79, 80, 81, 199] {
+        actual.sprite_instances[i].center[0] = -0.0;
+        assert_eq!(
+            compare_render_frames(&expected, &actual),
+            Err(FrameMismatch {
+                section: "sprite_instance",
+                index: i,
+                field: "value"
+            }),
+        );
+        actual.sprite_instances[i] = expected.sprite_instances[i];
+    }
+    for i in [0, 1, 63, 64, 65, 128, 129] {
+        let mut matrix = Mat4::IDENTITY;
+        matrix.w_axis.x = f32::from_bits(0x7fc0_0001);
+        expected.cameras[i] = matrix;
+        actual.cameras[i] = matrix;
+        assert_eq!(compare_render_frames(&expected, &actual), Ok(()));
+        actual.cameras[i].w_axis.x = f32::from_bits(0x7fc0_0002);
+        assert_eq!(
+            compare_render_frames(&expected, &actual),
+            Err(FrameMismatch {
+                section: "camera",
+                index: i,
+                field: "value"
+            }),
+        );
+        actual.cameras[i] = expected.cameras[i];
+    }
+    actual.sprite_instances[80].center[0] = -0.0;
+    actual.sprite_instances[81].center[0] = -0.0;
+    assert_eq!(
+        compare_render_frames(&expected, &actual).unwrap_err().index,
+        80
+    );
 }

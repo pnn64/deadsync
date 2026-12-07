@@ -1,7 +1,9 @@
+use deadlib_render_core::upload::{UploadBytes, as_bytes, bytes_equal, bytes_of};
 use deadlib_render_core::{
     BlendMode, ClockDomainTrace, DenseSlotMap, DrawOp, DrawStats, MeshSampler, PresentModePolicy,
     PresentModeTrace, PresentStats, RenderFrame, SamplerCache, SamplerDesc, SamplerFilter,
-    SamplerWrap, TMeshCacheKey, TextureHandle, TexturedMeshBufferCache, TexturedMeshUploads,
+    SamplerWrap, SpriteInstanceRaw as InstanceRaw, TMeshCacheKey, TextureHandle,
+    TexturedMeshBufferCache, TexturedMeshInstanceRaw, TexturedMeshUploads,
     TexturedMeshVertex, Yuv420Upload, draw_storage_stats, is_render_target_texture,
     render_target_base_handle, resolve_render_target_textured_mesh_geometries,
     resolve_textured_meshes, texture_sampler_desc, texture_sampler_variants,
@@ -72,44 +74,12 @@ impl Api {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Vertex {
-    pos: [f32; 2],
-    uv: [f32; 2],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct InstanceRaw {
-    center: [f32; 4],
-    size: [f32; 2],
-    rot_sin_cos: [f32; 2],
-    tint: [f32; 4],
-    uv_scale: [f32; 2],
-    uv_offset: [f32; 2],
-    local_offset: [f32; 2],
-    local_offset_rot_sin_cos: [f32; 2],
-    edge_fade: [f32; 4],
-    texture_mask: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct TexturedMeshInstanceRaw {
-    model_col0: [f32; 4],
-    model_col1: [f32; 4],
-    model_col2: [f32; 4],
-    model_col3: [f32; 4],
-    tint: [f32; 4],
-    uv_scale: [f32; 2],
-    uv_offset: [f32; 2],
-    uv_tex_shift: [f32; 2],
-    texture_mask: f32,
-    cull_mode: f32,
-    sphere_rows: [[f32; 4]; 3],
-    additive_uv: [f32; 4],
-    additive_texture: TextureHandle,
+deadlib_render_core::upload_record! {
+    #[derive(Clone, Copy)]
+    struct Vertex {
+        pos: [f32; 2],
+        uv: [f32; 2],
+    }
 }
 
 struct PipelineSet {
@@ -2571,7 +2541,7 @@ fn upload_offscreen_projections(state: &mut State, frame: &RenderFrame) {
             .render_targets
             .iter()
             .map(|target| target.cameras.as_slice()),
-        state.projection,
+        &state.projection,
         stride,
         matrix_count,
     );
@@ -2593,30 +2563,38 @@ fn upload_offscreen_projections(state: &mut State, frame: &RenderFrame) {
 fn stage_offscreen_projection_upload<'a>(
     upload: &mut Vec<u8>,
     camera_sets: impl IntoIterator<Item = &'a [Matrix4]>,
-    fallback: Matrix4,
+    fallback: &Matrix4,
     stride: usize,
     matrix_count: usize,
 ) -> bool {
     debug_assert!(stride >= PROJ_BYTES as usize);
+    if matrix_count == 0 {
+        // No offscreen targets is the usual case. Keep the allocation but
+        // invalidate the staged bytes so the next pass will upload again.
+        debug_assert!(camera_sets.into_iter().next().is_none());
+        let changed = !upload.is_empty();
+        upload.clear();
+        return changed;
+    }
     // Matrix starts need alignment; the final binding ends after its 64 bytes.
-    let required_len = if matrix_count == 0 {
-        0
-    } else {
-        (matrix_count - 1) * stride + PROJ_BYTES as usize
-    };
-    let mut changed = upload.len() != required_len;
-    upload.resize(required_len, 0);
+    let required_len = (matrix_count - 1) * stride + PROJ_BYTES as usize;
+    let resized = upload.len() != required_len;
+    if resized {
+        upload.resize(required_len, 0);
+    }
+    let mut changed = resized;
     let mut offset = 0;
+    let fallback = matrix_bytes(fallback);
     for cameras in camera_sets {
-        for matrix in cameras.iter().chain(std::iter::once(&fallback)) {
-            let bytes = bytemuck::bytes_of::<[f32; 16]>(matrix.as_ref());
-            let destination = &mut upload[offset..offset + bytes.len()];
-            if destination != bytes {
-                destination.copy_from_slice(bytes);
-                changed = true;
-            }
-            offset += stride;
-        }
+        let end = offset + cameras.len() * stride + PROJ_BYTES as usize;
+        changed |= stage_camera_set(
+            &mut upload[offset..end],
+            cameras,
+            fallback,
+            stride,
+            resized,
+        );
+        offset = end - PROJ_BYTES as usize + stride;
     }
     debug_assert_eq!(offset, matrix_count * stride);
     changed
@@ -2638,7 +2616,7 @@ fn upload_projections(state: &mut State, cameras: &[Matrix4]) {
     let changed = stage_projection_upload(
         &mut state.projection_upload,
         cameras,
-        state.projection,
+        &state.projection,
         stride,
     );
     if !changed {
@@ -2656,19 +2634,60 @@ fn upload_projections(state: &mut State, cameras: &[Matrix4]) {
 fn stage_projection_upload(
     upload: &mut Vec<u8>,
     cameras: &[Matrix4],
-    fallback: Matrix4,
+    fallback: &Matrix4,
     stride: usize,
 ) -> bool {
+    debug_assert!(stride >= PROJ_BYTES as usize);
     let required_len = cameras.len() * stride + PROJ_BYTES as usize;
-    let mut changed = upload.len() != required_len;
-    upload.resize(required_len, 0);
-    for (index, matrix) in cameras.iter().chain(std::iter::once(&fallback)).enumerate() {
-        let bytes = bytemuck::bytes_of::<[f32; 16]>(matrix.as_ref());
-        let offset = index * stride;
-        let slot = &mut upload[offset..offset + bytes.len()];
-        if slot != bytes {
-            slot.copy_from_slice(bytes);
+    let resized = upload.len() != required_len;
+    if resized {
+        upload.resize(required_len, 0);
+    }
+    stage_camera_set(upload, cameras, matrix_bytes(fallback), stride, resized) | resized
+}
+
+#[inline(always)]
+fn matrix_bytes(matrix: &Matrix4) -> &[u8; 64] {
+    bytes_of::<[f32; 16]>(matrix.as_ref()).first_chunk().unwrap()
+}
+
+#[inline(always)]
+fn stage_matrix(destination: &mut [u8; 64], source: &[u8; 64], resized: bool) -> bool {
+    if resized || !bytes_equal(destination, source) {
+        *destination = *source;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn stage_camera_set(
+    upload: &mut [u8],
+    cameras: &[Matrix4],
+    fallback: &[u8; 64],
+    stride: usize,
+    resized: bool,
+) -> bool {
+    let (slots, last) = upload.split_at_mut(cameras.len() * stride);
+    let mut changed = stage_matrix(last.first_chunk_mut().unwrap(), fallback, resized);
+    if cameras.is_empty() {
+        return changed;
+    }
+    if stride == 64 {
+        // Packed matrices form a single span, so no per-matrix comparisons.
+        let source = as_bytes(Matrix4::slice_as_cols_arrays(cameras));
+        if resized || slots != source {
+            slots.copy_from_slice(source);
             changed = true;
+        }
+    } else {
+        for (destination, matrix) in slots.chunks_exact_mut(stride).zip(cameras) {
+            changed |= stage_matrix(
+                destination.first_chunk_mut().unwrap(),
+                matrix_bytes(matrix),
+                resized,
+            );
         }
     }
     changed
@@ -2686,7 +2705,7 @@ fn set_camera(
     match proj {
         ProjState::Immediates => {
             let vp = cameras.get(camera as usize).unwrap_or(fallback);
-            pass.set_immediates(0, bytemuck::bytes_of::<[f32; 16]>(vp.as_ref()));
+            pass.set_immediates(0, bytes_of::<[f32; 16]>(vp.as_ref()));
         }
         ProjState::Uniform {
             group,
@@ -3692,8 +3711,8 @@ const INSTANCE_ATTRS: [wgpu::VertexAttribute; 10] = wgpu::vertex_attr_array![
 const PROJ_BYTES: u64 = mem::size_of::<[[f32; 4]; 4]>() as u64;
 
 #[inline(always)]
-fn cast_slice<T: bytemuck::Pod>(data: &[T]) -> &[u8] {
-    bytemuck::cast_slice(data)
+fn cast_slice<T: UploadBytes>(data: &[T]) -> &[u8] {
+    as_bytes(data)
 }
 
 #[inline(always)]
@@ -3764,6 +3783,7 @@ mod pipeline_state_tests;
 
 #[cfg(test)]
 mod tests {
+    use deadlib_render_core::upload::as_bytes;
     #[cfg(all(
         target_os = "windows",
         not(target_pointer_width = "32"),
@@ -4105,6 +4125,95 @@ mod tests {
     }
 
     #[test]
+    fn projection_staging_matches_scalar_native_endian_reference() {
+        fn reference(
+            upload: &mut Vec<u8>,
+            sets: &[&[Matrix4]],
+            fallback: &Matrix4,
+            stride: usize,
+        ) -> bool {
+            let count: usize = sets.iter().map(|c| c.len() + 1).sum();
+            let len = if count == 0 {
+                0
+            } else {
+                (count - 1) * stride + 64
+            };
+            let mut changed = upload.len() != len;
+            upload.resize(len, 0);
+            for (i, matrix) in sets
+                .iter()
+                .flat_map(|set| set.iter().chain(Some(fallback)))
+                .enumerate()
+            {
+                for (j, value) in matrix.to_cols_array().iter().enumerate() {
+                    let bytes = value.to_ne_bytes();
+                    let offset = i * stride + j * 4;
+                    let slot = &mut upload[offset..offset + 4];
+                    changed |= slot != bytes;
+                    slot.copy_from_slice(&bytes);
+                }
+            }
+            changed
+        }
+
+        let mut seed = 123456789u32;
+        let mut matrix = || {
+            Matrix4::from_cols_array(&std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                f32::from_bits(seed)
+            }))
+        };
+        let cameras: Vec<_> = (0..40).map(|_| matrix()).collect();
+        let mut dirty = cameras.clone();
+        dirty[20].w_axis.x = f32::from_bits(dirty[20].w_axis.x.to_bits() ^ 1);
+        let fallback = matrix();
+        for stride in [64, 128, 256, 512] {
+            let mut old = Vec::new();
+            let mut native = Vec::new();
+            for len in [0, 1, 1, 4, 40, 40, 8, 0, 40, 2] {
+                let values = &cameras[..len];
+                let a = reference(&mut old, &[values], &fallback, stride);
+                let b = stage_projection_upload(&mut native, values, &fallback, stride);
+                assert_eq!(a, b);
+                assert_eq!(old, native);
+                // Alignment padding is preserved, not cleared on a cache hit.
+                if len > 0 && stride > 64 {
+                    old[64] = 0x5e;
+                    native[64] = 0x5e;
+                }
+            }
+            for values in [cameras.as_slice(), dirty.as_slice(), dirty.as_slice(), &cameras[..]] {
+                let a = reference(&mut old, &[values], &fallback, stride);
+                let b = stage_projection_upload(&mut native, values, &fallback, stride);
+                assert_eq!(a, b);
+                assert_eq!(old, native);
+            }
+            for sets in [
+                vec![],
+                vec![&cameras[..0]],
+                vec![&cameras[..1], &cameras[3..7]],
+                vec![&cameras[..1], &cameras[3..7]],
+                vec![&cameras[..40], &cameras[..0], &cameras[3..9]],
+                vec![&dirty[..40], &cameras[..0], &cameras[3..9]],
+                vec![&cameras[..2]],
+                vec![],
+            ] {
+                let count = sets.iter().map(|c| c.len() + 1).sum();
+                let a = reference(&mut old, &sets, &fallback, stride);
+                let b = stage_offscreen_projection_upload(
+                    &mut native,
+                    sets.iter().copied(),
+                    &fallback,
+                    stride,
+                    count,
+                );
+                assert_eq!(a, b);
+                assert_eq!(old, native);
+            }
+        }
+    }
+
+    #[test]
     fn projection_cache_compares_float_bits() {
         let mut upload = Vec::new();
         let positive_zero = Matrix4::from_cols_array(&[0.0; 16]);
@@ -4115,19 +4224,19 @@ mod tests {
         assert!(stage_projection_upload(
             &mut upload,
             &[],
-            positive_zero,
+            &positive_zero,
             STRIDE,
         ));
         assert!(stage_projection_upload(
             &mut upload,
             &[],
-            negative_zero,
+            &negative_zero,
             STRIDE,
         ));
         assert!(!stage_projection_upload(
             &mut upload,
             &[],
-            negative_zero,
+            &negative_zero,
             STRIDE,
         ));
     }
@@ -4141,17 +4250,17 @@ mod tests {
         assert!(stage_projection_upload(
             &mut upload,
             &cameras,
-            fallback,
+            &fallback,
             STRIDE,
         ));
         assert_eq!(upload.len(), STRIDE + 64);
         assert_eq!(
             &upload[..64],
-            bytemuck::cast_slice(&cameras[0].to_cols_array())
+            as_bytes(&cameras[0].to_cols_array())
         );
         assert_eq!(
             &upload[STRIDE..STRIDE + 64],
-            bytemuck::cast_slice(&fallback.to_cols_array())
+            as_bytes(&fallback.to_cols_array())
         );
         assert!(upload[64..STRIDE].iter().all(|byte| *byte == 0));
     }
@@ -4169,7 +4278,7 @@ mod tests {
         assert!(stage_offscreen_projection_upload(
             &mut upload,
             [first.as_slice(), second.as_slice()],
-            fallback,
+            &fallback,
             STRIDE,
             5,
         ));
@@ -4177,13 +4286,13 @@ mod tests {
         let expected = [first[0], fallback, second[0], second[1], fallback];
         assert_eq!(upload.len(), (expected.len() - 1) * STRIDE + 64);
         for (slot, matrix) in upload.chunks(STRIDE).zip(&expected) {
-            assert_eq!(&slot[..64], bytemuck::cast_slice(&matrix.to_cols_array()));
+            assert_eq!(&slot[..64], as_bytes(&matrix.to_cols_array()));
             assert!(slot[64..].iter().all(|byte| *byte == 0));
         }
         assert!(!stage_offscreen_projection_upload(
             &mut upload,
             [first.as_slice(), second.as_slice()],
-            fallback,
+            &fallback,
             STRIDE,
             5,
         ));
@@ -4193,7 +4302,7 @@ mod tests {
         assert!(stage_offscreen_projection_upload(
             &mut upload,
             [empty.as_slice()],
-            fallback,
+            &fallback,
             STRIDE,
             1,
         ));
@@ -4201,13 +4310,13 @@ mod tests {
         assert_eq!(upload.len(), 64);
         assert_eq!(
             &upload[..64],
-            bytemuck::cast_slice(&fallback.to_cols_array())
+            as_bytes(&fallback.to_cols_array())
         );
 
         assert!(stage_offscreen_projection_upload(
             &mut upload,
             [first.as_slice(), second.as_slice()],
-            fallback,
+            &fallback,
             STRIDE,
             5,
         ));
@@ -4216,7 +4325,7 @@ mod tests {
         assert!(stage_offscreen_projection_upload(
             &mut upload,
             std::iter::empty::<&[Matrix4]>(),
-            fallback,
+            &fallback,
             STRIDE,
             0,
         ));
@@ -4224,7 +4333,7 @@ mod tests {
         assert!(!stage_offscreen_projection_upload(
             &mut upload,
             std::iter::empty::<&[Matrix4]>(),
-            fallback,
+            &fallback,
             STRIDE,
             0,
         ));

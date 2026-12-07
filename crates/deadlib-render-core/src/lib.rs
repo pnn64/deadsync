@@ -3,6 +3,7 @@ mod frame;
 #[cfg(any(test, feature = "test-util"))]
 pub mod frame_compare;
 mod texture_backend;
+pub mod upload;
 mod yuv;
 
 pub use frame::{
@@ -314,38 +315,25 @@ impl<V> TextureHandleMap<V> {
     }
 }
 
-#[repr(C)]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    PartialEq,
-    bytemuck::Pod,
-    bytemuck::Zeroable,
-)]
-pub struct MeshVertex {
-    pub pos: [f32; 2],
-    pub color: [f32; 4],
+upload_record! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct MeshVertex {
+        pub pos: [f32; 2],
+        pub color: [f32; 4],
+    }
 }
 
-#[repr(C)]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    bytemuck::Pod,
-    bytemuck::Zeroable,
-)]
-pub struct TexturedMeshVertex {
-    /// Object-space normal; w selects texgen (bit 0 primary, bit 1 additive).
-    /// Bit 2 enables the secondary additive texture stage.
-    pub normal: [f32; 4],
-    pub pos: [f32; 3],
-    pub uv: [f32; 2],
-    pub color: [f32; 4],
-    pub tex_matrix_scale: [f32; 2],
+upload_record! {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TexturedMeshVertex {
+        /// Object-space normal; w selects texgen (bit 0 primary, bit 1 additive).
+        /// Bit 2 enables the secondary additive texture stage.
+        pub normal: [f32; 4],
+        pub pos: [f32; 3],
+        pub uv: [f32; 2],
+        pub color: [f32; 4],
+        pub tex_matrix_scale: [f32; 2],
+    }
 }
 
 impl Default for TexturedMeshVertex {
@@ -479,26 +467,20 @@ impl Deref for TexturedMeshVertices {
     }
 }
 
-#[repr(C)]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    bytemuck::Pod,
-    bytemuck::Zeroable,
-)]
-pub struct SpriteInstanceRaw {
-    pub center: [f32; 4],
-    pub size: [f32; 2],
-    pub rot_sin_cos: [f32; 2],
-    pub tint: [f32; 4],
-    pub uv_scale: [f32; 2],
-    pub uv_offset: [f32; 2],
-    pub local_offset: [f32; 2],
-    pub local_offset_rot_sin_cos: [f32; 2],
-    pub edge_fade: [f32; 4],
-    pub texture_mask: f32,
+upload_record! {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct SpriteInstanceRaw {
+        pub center: [f32; 4],
+        pub size: [f32; 2],
+        pub rot_sin_cos: [f32; 2],
+        pub tint: [f32; 4],
+        pub uv_scale: [f32; 2],
+        pub uv_offset: [f32; 2],
+        pub local_offset: [f32; 2],
+        pub local_offset_rot_sin_cos: [f32; 2],
+        pub edge_fade: [f32; 4],
+        pub texture_mask: f32,
+    }
 }
 
 /// Which winding to discard. Encoded identically in every mesh shader.
@@ -511,32 +493,26 @@ pub enum CullMode {
     Front = 2,
 }
 
-#[repr(C)]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    bytemuck::Pod,
-    bytemuck::Zeroable,
-)]
-pub struct TexturedMeshInstanceRaw {
-    pub model_col0: [f32; 4],
-    pub model_col1: [f32; 4],
-    pub model_col2: [f32; 4],
-    pub model_col3: [f32; 4],
-    pub tint: [f32; 4],
-    pub uv_scale: [f32; 2],
-    pub uv_offset: [f32; 2],
-    pub uv_tex_shift: [f32; 2],
-    pub texture_mask: f32,
-    /// CullMode encoded as a float: none=0, back=1, front=2.
-    pub cull_mode: f32,
-    /// Affine object-to-eye transform, stored as rows for vertex attributes.
-    pub sphere_rows: [[f32; 4]; 3],
-    /// Secondary texture scale.xy / offset.zw (shares the primary translation).
-    pub additive_uv: [f32; 4],
-    pub additive_texture: TextureHandle,
+upload_record! {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TexturedMeshInstanceRaw {
+        pub model_col0: [f32; 4],
+        pub model_col1: [f32; 4],
+        pub model_col2: [f32; 4],
+        pub model_col3: [f32; 4],
+        pub tint: [f32; 4],
+        pub uv_scale: [f32; 2],
+        pub uv_offset: [f32; 2],
+        pub uv_tex_shift: [f32; 2],
+        pub texture_mask: f32,
+        /// CullMode encoded as a float: none=0, back=1, front=2.
+        pub cull_mode: f32,
+        /// Affine object-to-eye transform, stored as rows for vertex attributes.
+        pub sphere_rows: [[f32; 4]; 3],
+        /// Secondary texture scale.xy / offset.zw (shares the primary translation).
+        pub additive_uv: [f32; 4],
+        pub additive_texture: TextureHandle,
+    }
 }
 
 impl TexturedMeshInstanceRaw {

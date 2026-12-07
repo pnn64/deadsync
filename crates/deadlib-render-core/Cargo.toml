@@ -13,8 +13,10 @@ required-features = ["test-util"]
 
 [dependencies]
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
-bytemuck = { version = "1.25.2", features = ["derive"] }
 deadlib-math = { path = "../deadlib-math" }
+
+[dev-dependencies]
+bytemuck = { version = "=1.25.2", features = ["derive"] }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

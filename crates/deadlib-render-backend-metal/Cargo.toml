@@ -8,7 +8,6 @@ license = "GPL-3.0"
 cargo-clippy = []
 
 [target.'cfg(target_os = "macos")'.dependencies]
-bytemuck = "1.25.2"
 core-graphics-types = "0.2.0"
 deadlib-platform = { path = "../deadlib-platform" }
 deadlib-render-core = { path = "../deadlib-render-core" }

@@ -1,9 +1,9 @@
 //! Exact structural comparisons for renderer parity tests.
 
+use crate::upload::{UploadBytes, as_bytes, bytes_equal};
 use crate::{
     DrawOp, RenderFrame, RenderTargetFrame, SpriteInstanceRaw, SpriteRun, TexturedMeshVertices,
 };
-use bytemuck::Pod;
 use deadlib_math::Mat4;
 use std::sync::Arc;
 
@@ -259,11 +259,21 @@ fn compare_render_pass_semantic(
                     "draw_primitive",
                     index,
                     "tmesh_state",
-                    (a.blend, a.texture_handle, a.camera, a.depth_test, a.depth_write,
+                    (
+                        a.blend,
+                        a.texture_handle,
+                        a.camera,
+                        a.depth_test,
+                        a.depth_write,
                         a.depth_test_on_fail,
                         a.sampler,
                     ),
-                    (b.blend, b.texture_handle, b.camera, b.depth_test, b.depth_write,
+                    (
+                        b.blend,
+                        b.texture_handle,
+                        b.camera,
+                        b.depth_test,
+                        b.depth_write,
                         b.depth_test_on_fail,
                         b.sampler,
                     ),
@@ -395,28 +405,53 @@ fn compare_arc_identity<T: ?Sized>(
 }
 
 fn compare_mat_slices(section: &'static str, expected: &[Mat4], actual: &[Mat4]) -> CompareResult {
-    compare_count(section, expected.len(), actual.len())?;
-    for (index, (expected, actual)) in expected.iter().zip(actual.iter()).enumerate() {
-        let expected = expected.to_cols_array().map(f32::to_bits);
-        let actual = actual.to_cols_array().map(f32::to_bits);
-        compare_value(section, index, "value", expected, actual)?;
+    if expected.len() <= 8 {
+        compare_count(section, expected.len(), actual.len())?;
+        for (index, (a, b)) in expected.iter().zip(actual).enumerate() {
+            compare_pod_value::<[f32; 16]>(section, index, "value", a.as_ref(), b.as_ref())?;
+        }
+        return Ok(());
     }
-    Ok(())
+    compare_pod_slices(
+        section,
+        Mat4::slice_as_cols_arrays(expected),
+        Mat4::slice_as_cols_arrays(actual),
+    )
 }
 
-fn compare_pod_slices<T: Pod>(
+fn compare_pod_slices<T: UploadBytes>(
     section: &'static str,
     expected: &[T],
     actual: &[T],
 ) -> CompareResult {
     compare_count(section, expected.len(), actual.len())?;
-    for (index, (expected, actual)) in expected.iter().zip(actual.iter()).enumerate() {
-        compare_pod_value(section, index, "value", expected, actual)?;
+    // Tiny slices and the first record favor direct checks; in particular
+    // a mismatch at the first record must not scan a whole block first.
+    if expected.len() <= 8 {
+        for (index, (a, b)) in expected.iter().zip(actual).enumerate() {
+            compare_pod_value(section, index, "value", a, b)?;
+        }
+        return Ok(());
+    }
+    compare_pod_value(section, 0, "value", &expected[0], &actual[0])?;
+    // Compare contiguous blocks in bulk on matching frames, but localize
+    // mismatches without rescanning a potentially large prefix.
+    let block = (4096 / core::mem::size_of::<T>().max(1)).max(1);
+    for (chunk, (a, b)) in expected[1..]
+        .chunks(block)
+        .zip(actual[1..].chunks(block))
+        .enumerate()
+    {
+        if as_bytes(a) != as_bytes(b) {
+            for (index, (a, b)) in a.iter().zip(b).enumerate() {
+                compare_pod_value(section, 1 + chunk * block + index, "value", a, b)?;
+            }
+        }
     }
     Ok(())
 }
 
-fn compare_pod_slices_at<T: Pod>(
+fn compare_pod_slices_at<T: UploadBytes>(
     section: &'static str,
     index: usize,
     expected: &[T],
@@ -425,21 +460,21 @@ fn compare_pod_slices_at<T: Pod>(
     if expected.len() != actual.len() {
         return difference(section, index, "count");
     }
-    if bytemuck::cast_slice::<T, u8>(expected) == bytemuck::cast_slice::<T, u8>(actual) {
+    if as_bytes(expected) == as_bytes(actual) {
         Ok(())
     } else {
         difference(section, index, "bytes")
     }
 }
 
-fn compare_pod_value<T: Pod>(
+fn compare_pod_value<T: UploadBytes>(
     section: &'static str,
     index: usize,
     field: &'static str,
     expected: &T,
     actual: &T,
 ) -> CompareResult {
-    if bytemuck::bytes_of(expected) == bytemuck::bytes_of(actual) {
+    if bytes_equal(expected, actual) {
         Ok(())
     } else {
         difference(section, index, field)
