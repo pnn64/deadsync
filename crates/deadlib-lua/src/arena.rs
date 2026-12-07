@@ -64,12 +64,21 @@ impl AllocationDebt {
     }
 }
 
+// Every slot has an occupancy bit beside its collector mark. The two
+// columns share one allocation. Looking at either should not fetch the
+// (potentially large and cold) Option<T> payload just to test its tag.
+#[derive(Clone, Copy, Debug, Default)]
+struct LivenessWord {
+    occupied: u64,
+    marked: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct Arena<T> {
     values: Buffer<Option<T>>,
     generations: Buffer<u32>,
     free: Buffer<u32>,
-    marks: Buffer<u64>,
+    marks: Buffer<LivenessWord>,
     identities: Option<Identities>,
     live: usize,
     protect_new: bool,
@@ -188,9 +197,7 @@ impl<T> Arena<T> {
             let value = make(last);
             let slot = batch.arena.free.pop().expect("reserved free slot") as usize;
             batch.arena.values[slot] = Some(value);
-            if marked {
-                batch.arena.marks[slot / 64] |= 1u64 << (slot % 64);
-            }
+            batch.arena.publish_slot(slot, marked);
             last = Some((u64::from(batch.arena.generations[slot]) << 32) | slot as u64);
             batch.inserted += 1;
         }
@@ -200,11 +207,9 @@ impl<T> Arena<T> {
             batch.arena.values.push(Some(value));
             batch.arena.generations.push(1);
             if slot.is_multiple_of(64) {
-                batch.arena.marks.push(0);
+                batch.arena.marks.push(LivenessWord::default());
             }
-            if marked {
-                batch.arena.marks[slot / 64] |= 1u64 << (slot % 64);
-            }
+            batch.arena.publish_slot(slot, marked);
             last = Some((1u64 << 32) | slot as u64);
             batch.inserted += 1;
         }
@@ -328,14 +333,12 @@ impl<T> Arena<T> {
             self.values.push(Some(value));
             self.generations.push(1);
             if slot.is_multiple_of(64) {
-                self.marks.push(0);
+                self.marks.push(LivenessWord::default());
             }
             slot
         };
         self.live += 1;
-        if self.protect_new {
-            self.marks[slot / 64] |= 1u64 << (slot % 64);
-        }
+        self.publish_slot(slot, self.protect_new);
         self.note_alloc(std::mem::size_of::<T>());
         Ok((u64::from(self.generations[slot]) << 32) | (slot as u64))
     }
@@ -369,16 +372,28 @@ impl<T> Arena<T> {
         if self.generations.get(slot).copied() != Some((key >> 32) as u32) {
             return None;
         }
-        let value = self.remove_at(slot)?;
-        self.marks[slot / 64] &= !(1u64 << (slot % 64));
-        Some(value)
+        self.remove_at(slot)
     }
     fn remove_at(&mut self, slot: usize) -> Option<T> {
         let value = self.values[slot].take()?;
         self.release_slot(slot);
         Some(value)
     }
+    #[inline]
+    fn publish_slot(&mut self, slot: usize, marked: bool) {
+        let word = &mut self.marks[slot / 64];
+        let bit = 1u64 << (slot % 64);
+        debug_assert_eq!((word.occupied | word.marked) & bit, 0);
+        word.occupied |= bit;
+        if marked {
+            word.marked |= bit;
+        }
+    }
     fn release_slot(&mut self, slot: usize) {
+        let word = &mut self.marks[slot / 64];
+        let mask = !(1u64 << (slot % 64));
+        word.occupied &= mask;
+        word.marked &= mask;
         self.live -= 1;
         // Retire a slot at generation exhaustion rather than alias an old handle.
         if let Some(next) = self.generations[slot].checked_add(1) {
@@ -394,24 +409,29 @@ impl<T> Arena<T> {
         self.values.get_mut(slot)?.as_mut()
     }
     pub fn mark(&mut self, key: u64) -> bool {
-        self.mark_if(index(key), |arena| arena.contains(key))
+        self.mark_if(index(key), |arena| {
+            arena.generations.get(index(key)).copied() == Some((key >> 32) as u32)
+        })
     }
     pub(crate) fn mark_slot(&mut self, slot: usize) -> bool {
-        self.mark_if(slot, |arena| arena.contains_slot(slot))
+        self.mark_if(slot, |_| true)
     }
     pub(crate) fn contains_slot(&self, slot: usize) -> bool {
-        self.values.get(slot).is_some_and(Option::is_some)
+        self.marks
+            .get(slot / 64)
+            .is_some_and(|word| word.occupied & (1u64 << (slot % 64)) != 0)
     }
-    fn mark_if(&mut self, slot: usize, live: impl FnOnce(&Self) -> bool) -> bool {
+    fn mark_if(&mut self, slot: usize, valid_generation: impl FnOnce(&Self) -> bool) -> bool {
         let word = slot / 64;
         let bit = 1u64 << (slot % 64);
         let Some(&old) = self.marks.get(word) else {
             return false;
         };
-        if old & bit != 0 || !live(self) {
+        if old.occupied & !old.marked & bit == 0 || !valid_generation(self) {
             return false;
         }
-        self.marks[word] = old | bit;
+        debug_assert!(self.values[slot].is_some());
+        self.marks[word].marked = old.marked | bit;
         true
     }
     pub fn marked(&self, key: u64) -> bool {
@@ -422,15 +442,15 @@ impl<T> Arena<T> {
     pub(crate) fn slot_marked(&self, slot: usize) -> bool {
         self.marks
             .get(slot / 64)
-            .is_some_and(|bits| bits & (1u64 << (slot % 64)) != 0)
+            .is_some_and(|word| word.marked & (1u64 << (slot % 64)) != 0)
     }
     pub(crate) fn marked_word(&self, word: usize) -> u64 {
-        self.marks[word]
+        self.marks[word].marked
     }
     pub(crate) fn marked_count(&self) -> usize {
         self.marks
             .iter()
-            .map(|word| word.count_ones() as usize)
+            .map(|word| word.marked.count_ones() as usize)
             .sum()
     }
     pub(crate) fn marked_keys(&self) -> impl Iterator<Item = u64> + '_ {
@@ -446,7 +466,7 @@ impl<T> Arena<T> {
         words: std::ops::Range<usize>,
     ) -> impl Iterator<Item = usize> + '_ {
         let start = words.start;
-        let mut words = self.marks[words].iter().copied().enumerate();
+        let mut words = self.marks[words].iter().map(|word| word.marked).enumerate();
         let mut base = 0;
         let mut bits: u64 = 0;
         std::iter::from_fn(move || {
@@ -463,18 +483,16 @@ impl<T> Arena<T> {
     pub(crate) fn unmarked_values(&self) -> impl Iterator<Item = &T> {
         self.values
             .chunks(64)
-            .zip(self.marks.iter().copied())
-            .flat_map(|(values, marked)| {
-                let mut bits = !marked & (u64::MAX >> (64 - values.len()));
+            .zip(self.marks.iter())
+            .flat_map(|(values, word)| {
+                let mut bits = word.occupied & !word.marked;
                 std::iter::from_fn(move || {
-                    while bits != 0 {
-                        let slot = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        if let Some(value) = &values[slot] {
-                            return Some(value);
-                        }
+                    if bits == 0 {
+                        return None;
                     }
-                    None
+                    let slot = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(values[slot].as_ref().expect("occupied arena slot"))
                 })
             })
     }
@@ -482,14 +500,17 @@ impl<T> Arena<T> {
     pub(crate) fn at_most_marked(&self, mut limit: usize) -> bool {
         let (groups, tail) = self.marks.as_chunks::<4>();
         for &[a, b, c, d] in groups {
-            let count = a.count_ones() + b.count_ones() + c.count_ones() + d.count_ones();
+            let count = a.marked.count_ones()
+                + b.marked.count_ones()
+                + c.marked.count_ones()
+                + d.marked.count_ones();
             let Some(remaining) = limit.checked_sub(count as usize) else {
                 return false;
             };
             limit = remaining;
         }
         for &bits in tail {
-            let Some(remaining) = limit.checked_sub(bits.count_ones() as usize) else {
+            let Some(remaining) = limit.checked_sub(bits.marked.count_ones() as usize) else {
                 return false;
             };
             limit = remaining;
@@ -497,10 +518,14 @@ impl<T> Arena<T> {
         true
     }
     pub(crate) fn has_unmarked(&self) -> bool {
-        self.live != 0 && self.at_most_marked(self.live - 1)
+        self.marks
+            .iter()
+            .any(|word| word.occupied & !word.marked != 0)
     }
     pub fn clear_marks(&mut self) {
-        self.marks.fill(0);
+        for word in &mut *self.marks {
+            word.marked = 0;
+        }
     }
     pub fn protect_new(&mut self, enabled: bool) {
         self.protect_new = enabled;
@@ -548,7 +573,8 @@ impl<T> Arena<T> {
             if word == first_word {
                 range &= u64::MAX << (end % 64);
             }
-            let mut unmarked = !self.marks[word] & range;
+            let bits = self.marks[word];
+            let mut unmarked = bits.occupied & !bits.marked & range;
             range = u64::MAX;
             let word_start = word * 64;
             // Keep descending slot order so slot reuse stays the same.
@@ -572,19 +598,19 @@ impl<T> Arena<T> {
     fn dense_unmarked_end(&self, len: usize) -> usize {
         let (last, full) = self.marks.split_last().expect("occupied arena bitmap");
         let tail = u64::MAX >> (63 - (len - 1) % 64);
-        if *last != tail {
+        if last.marked != tail {
             return len;
         }
         // Sweep can start at the first group with an unmarked slot.
         let (head, quads) = full.as_rchunks::<4>();
         if let Some(quad) = quads
             .iter()
-            .rposition(|&[a, b, c, d]| a & b & c & d != u64::MAX)
+            .rposition(|&[a, b, c, d]| a.marked & b.marked & c.marked & d.marked != u64::MAX)
         {
             return (head.len() + (quad + 1) * 4) * 64;
         }
         head.iter()
-            .rposition(|&word| word != u64::MAX)
+            .rposition(|word| word.marked != u64::MAX)
             .map_or(0, |word| (word + 1) * 64)
     }
     pub fn len(&self) -> usize {
@@ -616,7 +642,7 @@ impl<T> Arena<T> {
         self.values.capacity() * std::mem::size_of::<Option<T>>()
             + self.generations.capacity() * 4
             + self.free.capacity() * 4
-            + self.marks.capacity() * 8
+            + self.marks.capacity() * size_of::<LivenessWord>()
             + self
                 .identities
                 .as_ref()
@@ -771,4 +797,37 @@ fn reserved_chain_insertion_keeps_free_order_marks_and_debt() {
     assert!(result.is_err());
     assert_eq!(arena.live_len(), 132);
     assert_eq!(debt.get() - before, size_of::<u64>());
+}
+
+#[cfg(test)]
+#[test]
+fn liveness_words_reject_vacant_future_generation_and_keep_sweep_order() {
+    let mut a = Arena::default();
+    let keys: Vec<_> = (0..145).map(|i| a.insert(i)).collect();
+    for &id in keys.iter().step_by(3) {
+        assert!(a.mark(id));
+    }
+    for &id in keys.iter().skip(1).step_by(3) {
+        assert!(a.remove(id).is_some());
+        assert!(!a.contains_slot(index(id)));
+        assert!(!a.mark(id));
+        assert!(!a.mark(id + (1u64 << 32)));
+        assert!(!a.mark_slot(index(id)));
+    }
+    assert_eq!(a.marked_count(), 49);
+    let expected: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &id)| (i % 3 == 2).then_some(index(id)))
+        .rev()
+        .collect();
+    let mut actual = Vec::new();
+    let mut cursor = a.len();
+    a.sweep_with(&mut cursor, usize::MAX, |_, i| actual.push(i));
+    assert_eq!(actual, expected);
+    assert!(!a.has_unmarked());
+    a.clear_marks();
+    assert_eq!(a.unmarked_values().count(), 49);
+    let reused = a.insert(1234);
+    assert!(a.mark(reused));
 }
