@@ -1736,6 +1736,7 @@ pub struct RuntimeOptions {
     pub delayed_back: bool,
     pub three_key_navigation: bool,
     pub use_fsrs: bool,
+    pub snek_sensor_debugging: bool,
     pub pac_drive_light_ordering: PacDriveLightOrdering,
     pub lights_simplify_bass: bool,
     pub only_dedicated_menu_buttons: bool,
@@ -1757,6 +1758,7 @@ impl Default for RuntimeOptions {
             delayed_back: DEFAULT_DELAYED_BACK,
             three_key_navigation: DEFAULT_THREE_KEY_NAVIGATION,
             use_fsrs: DEFAULT_USE_FSRS,
+            snek_sensor_debugging: true,
             pac_drive_light_ordering: PacDriveLightOrdering::default(),
             lights_simplify_bass: DEFAULT_LIGHTS_SIMPLIFY_BASS,
             only_dedicated_menu_buttons: DEFAULT_ONLY_DEDICATED_MENU_BUTTONS,
@@ -1806,6 +1808,10 @@ pub fn load_runtime_options(conf: &SimpleIni, default: RuntimeOptions) -> Runtim
             .get("Options", "UseFSRs")
             .and_then(parse_loose_bool_str)
             .unwrap_or(default.use_fsrs),
+        snek_sensor_debugging: conf
+            .get("Options", "SnekSensorDebugging")
+            .and_then(parse_loose_bool_str)
+            .unwrap_or(default.snek_sensor_debugging),
         pac_drive_light_ordering: conf
             .get("Options", "PacDriveLightOrdering")
             .map(PacDriveLightOrdering::from_preference)
@@ -1881,6 +1887,7 @@ pub fn push_runtime_navigation_option_lines(content: &mut String, options: Runti
     push_bool(content, "DelayedBack", options.delayed_back);
     push_bool(content, "ThreeKeyNavigation", options.three_key_navigation);
     push_bool(content, "UseFSRs", options.use_fsrs);
+    push_bool(content, "SnekSensorDebugging", options.snek_sensor_debugging);
 }
 
 pub fn push_runtime_lights_option_lines(content: &mut String, options: RuntimeOptions) {
@@ -2917,6 +2924,7 @@ mod tests {
             delayed_back: true,
             three_key_navigation: false,
             use_fsrs: false,
+            snek_sensor_debugging: true,
             pac_drive_light_ordering: PacDriveLightOrdering::OpenItg,
             lights_simplify_bass: false,
             only_dedicated_menu_buttons: false,
@@ -4027,6 +4035,7 @@ mod tests {
             delayed_back: false,
             three_key_navigation: true,
             use_fsrs: false,
+            snek_sensor_debugging: true,
             pac_drive_light_ordering: PacDriveLightOrdering::Sm5,
             lights_simplify_bass: true,
             only_dedicated_menu_buttons: false,
@@ -4053,6 +4062,7 @@ mod tests {
                 "DelayedBack=0\n",
                 "ThreeKeyNavigation=1\n",
                 "UseFSRs=0\n",
+                "SnekSensorDebugging=1\n",
                 "PacDriveLightOrdering=sm5\n",
                 "LightsSimplifyBass=1\n",
                 "OnlyDedicatedMenuButtons=0\n",
