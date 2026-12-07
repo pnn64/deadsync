@@ -937,6 +937,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "deadlib-archive"
+version = "0.1.0"
+
+[[package]]
 name = "deadlib-assets"
 version = "0.1.0"
 dependencies = [
@@ -2038,6 +2042,7 @@ dependencies = [
 name = "deadsync-updater"
 version = "0.1.0"
 dependencies = [
+ "deadlib-archive",
  "deadlib-compress",
  "deadlib-serialize",
  "deadsync-version",

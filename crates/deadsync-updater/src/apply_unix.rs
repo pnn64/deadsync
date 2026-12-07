@@ -26,11 +26,10 @@
 //! it touches a real install root.
 
 use std::fs::{self, File};
-use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use deadlib_archive::tar::Reader as TarReader;
 use deadlib_compress::gzip::ReplayReader;
-use tar::Archive;
 
 use super::UpdaterError;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
@@ -80,26 +79,34 @@ where
 /// plain `Normal` segment.  Returns the cleaned relative path.
 #[must_use]
 pub fn sanitize_entry(name: &str, prefix: Option<&str>) -> Option<PathBuf> {
+    sanitized_relative(name, prefix).map(|path| PathBuf::from(path.into_owned()))
+}
+
+fn sanitized_relative<'a>(name: &'a str, prefix: Option<&str>) -> Option<std::borrow::Cow<'a, str>> {
     let trimmed = name.trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
     }
     let stripped = match prefix {
         Some(p) => {
-            let with_slash = format!("{p}/");
-            let with_back = format!("{p}\\");
-            trimmed
-                .strip_prefix(&with_slash)
-                .or_else(|| trimmed.strip_prefix(&with_back))
-                .or_else(|| if trimmed == p { Some("") } else { None })?
+            let tail = trimmed.strip_prefix(p)?;
+            if tail.is_empty() {
+                tail
+            } else {
+                tail.strip_prefix(['/', '\\'])?
+            }
         }
         None => trimmed,
     };
     if stripped.is_empty() {
         return None;
     }
-    let path = PathBuf::from(stripped.replace('\\', "/"));
-    for comp in path.components() {
+    let path = if stripped.contains('\\') {
+        std::borrow::Cow::Owned(stripped.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(stripped)
+    };
+    for comp in Path::new(path.as_ref()).components() {
         match comp {
             Component::Normal(_) => {}
             Component::CurDir => {}
@@ -117,49 +124,42 @@ pub fn sanitize_entry(name: &str, prefix: Option<&str>) -> Option<PathBuf> {
 /// symlinks).
 ///
 /// Two passes: the first reads the entry list to compute the common
-/// prefix, the second writes files. Retain a bounded decoded prefix and
-/// one native decoder checkpoint so that the second pass reuses those bytes
-/// without changing tar validation or staging order.
+/// prefix and validates the physical payload ranges, the second writes files.
+/// Reuse the validated index and the bounded gzip replay prefix/checkpoint.
+/// Path checks and staging order remain identical to the original two passes.
 pub fn extract_tar_gz(zip_bytes: &[u8], dest: &Path) -> Result<usize, UpdaterError> {
     fs::create_dir_all(dest).map_err(|e| super::io_err_at("create_dir_all", dest, e))?;
     const REPLAY_BUDGET: usize = 64 * 1024 * 1024;
-    let (prefix, replay) = {
-        let dec = ReplayReader::new(zip_bytes, REPLAY_BUDGET);
-        let mut archive = Archive::new(dec);
-        let mut names = Vec::new();
-        for entry in archive
-            .entries()
-            .map_err(|e| super::io_err_op("read tar entries", e))?
+    let (entries, end, replay) = {
+        let mut archive = TarReader::new(ReplayReader::new(zip_bytes, REPLAY_BUDGET));
+        let mut entries = Vec::new();
+        while let Some(entry) = archive
+            .next_entry()
+            .map_err(|e| super::io_err_op("read tar entry", e))?
         {
-            let entry = entry.map_err(|e| super::io_err_op("read tar entry", e))?;
-            let path = entry
-                .path()
-                .map_err(|e| super::io_err_op("decode tar entry path", e))?;
-            if let Some(s) = path.to_str() {
-                names.push(s.to_string());
-            }
+            entries.push(
+                entry
+                    .into_parts()
+                    .map_err(|e| super::io_err_op("decode tar entry path", e))?,
+            );
         }
         (
-            detect_common_prefix(names),
+            entries,
+            archive.position(),
             archive.into_inner().into_replay(),
         )
     };
-    let mut archive = Archive::new(replay);
-    archive.set_preserve_permissions(true);
-    archive.set_overwrite(true);
+    let prefix = detect_common_prefix(entries.iter().filter_map(|(path, _)| path.to_str()));
+    let mut archive = TarReader::new(replay);
     let mut written = 0usize;
-    for entry in archive
-        .entries()
-        .map_err(|e| super::io_err_op("read tar entries", e))?
-    {
-        let mut entry = entry.map_err(|e| super::io_err_op("read tar entry", e))?;
-        let raw_name = entry
-            .path()
-            .map_err(|e| super::io_err_op("decode tar entry path", e))?
-            .to_string_lossy()
-            .to_string();
-        let entry_type = entry.header().entry_type();
-        let Some(rel) = sanitize_entry(&raw_name, prefix.as_deref()) else {
+    let mut out_path = PathBuf::new();
+    for (path, entry) in entries {
+        archive
+            .skip_to(entry.offset)
+            .map_err(|e| super::io_err_op("read tar entry", e))?;
+        let raw_name = path.to_string_lossy();
+        let entry_type = entry.kind;
+        let Some(rel) = sanitized_relative(&raw_name, prefix.as_deref()) else {
             if entry_type.is_dir() {
                 continue;
             }
@@ -167,7 +167,9 @@ pub fn extract_tar_gz(zip_bytes: &[u8], dest: &Path) -> Result<usize, UpdaterErr
                 "rejected unsafe archive entry '{raw_name}'"
             )));
         };
-        let out_path = dest.join(&rel);
+        out_path.clear();
+        out_path.push(dest);
+        out_path.push(rel.as_ref());
         if entry_type.is_dir() {
             fs::create_dir_all(&out_path)
                 .map_err(|e| super::io_err_at("create_dir_all", &out_path, e))?;
@@ -192,7 +194,9 @@ pub fn extract_tar_gz(zip_bytes: &[u8], dest: &Path) -> Result<usize, UpdaterErr
         }
         let mut out =
             File::create(&out_path).map_err(|e| super::io_err_at("create", &out_path, e))?;
-        io::copy(&mut entry, &mut out).map_err(|e| super::io_err_at("write", &out_path, e))?;
+        archive
+            .copy_payload(entry.stored_size, &mut out)
+            .map_err(|e| super::io_err_at("write", &out_path, e))?;
         // Avoid a per-file fsync storm here. The archive is verified
         // before extraction, and the journal can roll back an interrupted
         // apply without pinning the UI for every staged asset.
@@ -201,12 +205,15 @@ pub fn extract_tar_gz(zip_bytes: &[u8], dest: &Path) -> Result<usize, UpdaterErr
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Ok(mode) = entry.header().mode() {
+            if let Some(mode) = entry.mode() {
                 let _ = fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode));
             }
         }
         written += 1;
     }
+    archive
+        .skip_to(end)
+        .map_err(|e| super::io_err_op("read tar entry", e))?;
     Ok(written)
 }
 
@@ -245,7 +252,7 @@ fn plan_ops(
                 }
                 true
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(super::io_err_at("metadata", &target, e)),
         };
         if !target_existed && apply_journal::is_portability_marker(rel) {

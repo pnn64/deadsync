@@ -5364,6 +5364,20 @@ fn gzip_runtime_uses_native_compression() {
 }
 
 #[test]
+fn tar_runtime_uses_native_archive_reader() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest = read_source(root.join("crates/deadsync-updater/Cargo.toml")).unwrap();
+    let runtime = manifest.split("[dev-dependencies]").next().unwrap();
+    assert!(!runtime.lines().any(|line| line.trim_start().starts_with("tar =")));
+    assert!(runtime.contains("deadlib-archive"));
+    let source = read_source(root.join("crates/deadsync-updater/src/apply_unix.rs")).unwrap();
+    assert!(source.contains("deadlib_archive::tar::Reader"));
+    assert!(!source.contains("use tar::Archive;"));
+    let archive = read_source(root.join("crates/deadlib-archive/Cargo.toml")).unwrap();
+    assert!(!archive.contains("dependencies]"));
+}
+
+#[test]
 fn migrated_device_configs_use_native_serialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for (name, config) in [

@@ -1,0 +1,9 @@
+[package]
+name = "deadlib-archive"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0"
+description = "Native archive metadata and payload readers"
+
+[lints.clippy]
+perf = { level = "warn", priority = -1 }
