@@ -536,10 +536,11 @@ impl Vm {
             && invoke.op == Op::Call && invoke.a == load.a && invoke.b == 0 && matches!(invoke.c, 1 | OPEN))
             || !(1..=23).contains(&last.saturating_sub(first))
             || prototype.debug.native.is_some()
-            || self.open_upvalues.iter().any(|&id| {
-                matches!(self.upvalues[id as usize], Cell::Open(thread, slot)
+            || (first - 1 < self.open_upvalue_limit
+                && self.open_upvalues.iter().any(|&id| {
+                    matches!(self.upvalues[id as usize], Cell::Open(thread, slot)
                     if thread == self.thread && (first - 1..=last).contains(&slot))
-            })
+                }))
             || self.frames.len() == self.frames.capacity()
             || self.frames.len() + 1 >= usize::from(self.call_slots)
             || self.registers.capacity() - self.registers.len() < 3

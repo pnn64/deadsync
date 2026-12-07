@@ -1854,7 +1854,48 @@ impl Vm {
         Ok(())
     }
 
+    // The short-call decoders only inspect immutable code. No cached
+    // FunctionId or repeated decoder probe is needed for ordinary closures.
+    #[cfg(target_pointer_width = "64")]
+    fn ordinary_call(prototype: &Prototype) -> bool {
+        if prototype.compat_arg {
+            return true;
+        }
+        let code = prototype.code();
+        if !prototype.vararg {
+            if code.iter().take(3).any(|i| i.op == Op::Return) {
+                return false;
+            }
+            if prototype.upvalues.is_empty()
+                && prototype.registers <= 16
+                && code.len() <= 32
+                && code.iter().any(|i| i.op == Op::GetGlobal)
+                && code.iter().any(|i| i.op == Op::SetGlobal)
+            {
+                return false;
+            }
+        }
+        if prototype.registers > 32 {
+            return true;
+        }
+        if prototype.vararg {
+            return false;
+        }
+        !code
+            .iter()
+            .take(12)
+            .find(|i| !matches!(i.op, Op::Move | Op::Load | Op::GetUpvalue))
+            .is_some_and(|i| i.op == Op::TailCall)
+    }
+
     fn insert_closure(&mut self, closure: Closure) -> FunctionId {
+        #[cfg(target_pointer_width = "64")]
+        let closure = {
+            let mut closure = closure;
+            let prototype = &self.programs[closure.program].data.prototypes[closure.prototype];
+            closure.upvalues.ordinary_call = Self::ordinary_call(prototype);
+            closure
+        };
         let bytes = closure.upvalues.heap_bytes();
         self.functions.note_alloc(bytes);
         let id = FunctionId(self.functions.insert(closure));
@@ -3268,6 +3309,21 @@ impl Vm {
                         }
                     }
                     Op::Call | Op::TailCall | Op::CallIter => {
+                        #[cfg(target_pointer_width = "64")]
+                        if i.op == Op::Call
+                            && let Value::Function(callee) = self.registers[a]
+                            && self.functions[slot_index(callee.0)].upvalues.ordinary_call
+                        {
+                            let count = if i.b == OPEN_ARGS {
+                                self.top.checked_sub(a + 1).ok_or_else(|| {
+                                    Error::new(ErrorKind::Runtime, 0, "invalid open argument range")
+                                })?
+                            } else {
+                                usize::from(i.b)
+                            };
+                            self.push_frame(callee, a, count, i.c)?;
+                            continue 'frames;
+                        }
                         if i.op == Op::Call
                             && i.b == 2
                             && i.c == 1
