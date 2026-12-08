@@ -325,6 +325,21 @@ impl App {
             event_loop.exit();
             return;
         }
+        let raw_frames = self.state.shell.gameplay_pacing_trace.raw_frames();
+        let raw_path = runtime.spec.artifact_dir.join("frames.csv");
+        if raw_frames.len() != report.frames as usize {
+            error!("Performance case collected an incomplete raw timing trace");
+            event_loop.exit();
+            return;
+        }
+        if let Err(error) = crate::frame_pacing_trace::write_frames(&raw_path, raw_frames) {
+            error!(
+                "Performance case cannot write '{}': {error}",
+                raw_path.display()
+            );
+            event_loop.exit();
+            return;
+        }
         let artifact = LiveCaseArtifact {
             schema: crate::live_case::LIVE_CASE_SCHEMA,
             case_name: &runtime.spec.name,

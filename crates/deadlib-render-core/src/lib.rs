@@ -4,6 +4,7 @@ mod frame;
 pub mod frame_compare;
 mod texture_backend;
 pub mod upload;
+pub mod vulkan_surface_policy;
 mod yuv;
 
 pub use frame::{
@@ -806,17 +807,44 @@ pub enum BlendMode {
 pub enum BackendType {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan,
-    #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-    VulkanWgpu,
+    #[cfg(all(
+        any(target_os = "windows", target_os = "linux"),
+        not(target_pointer_width = "32"),
+        not(target_vendor = "win7")
+    ))]
+    VulkanPaced,
     #[cfg(target_os = "macos")]
     Metal,
-    #[cfg(target_os = "macos")]
-    MetalWgpu,
     OpenGL,
-    OpenGLWgpu,
     Software,
-    #[cfg(target_os = "windows")]
-    DirectX,
+}
+
+impl BackendType {
+    /// The paced Vulkan backend replaces the retired Vulkan abstraction.
+    /// Keep portable settings usable on platforms that lack this implementation.
+    #[must_use]
+    pub const fn preferred_vulkan() -> Self {
+        #[cfg(all(
+            any(target_os = "windows", target_os = "linux"),
+            not(target_pointer_width = "32"),
+            not(target_vendor = "win7")
+        ))]
+        {
+            Self::VulkanPaced
+        }
+        #[cfg(all(
+            not(any(target_os = "windows", target_os = "linux")),
+            not(target_pointer_width = "32"),
+            not(target_vendor = "win7")
+        ))]
+        {
+            Self::Vulkan
+        }
+        #[cfg(any(target_pointer_width = "32", target_vendor = "win7"))]
+        {
+            Self::OpenGL
+        }
+    }
 }
 
 impl core::fmt::Display for BackendType {
@@ -824,17 +852,16 @@ impl core::fmt::Display for BackendType {
         match self {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             Self::Vulkan => f.write_str("Vulkan"),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            Self::VulkanWgpu => f.write_str("Vulkan (wgpu)"),
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            Self::VulkanPaced => f.write_str("Vulkan (paced)"),
             #[cfg(target_os = "macos")]
             Self::Metal => f.write_str("Metal"),
-            #[cfg(target_os = "macos")]
-            Self::MetalWgpu => f.write_str("Metal (wgpu)"),
             Self::OpenGL => f.write_str("OpenGL"),
-            Self::OpenGLWgpu => f.write_str("OpenGL (wgpu)"),
             Self::Software => f.write_str("Software"),
-            #[cfg(target_os = "windows")]
-            Self::DirectX => f.write_str("DirectX"),
         }
     }
 }
@@ -846,47 +873,42 @@ impl core::str::FromStr for BackendType {
         match s.trim() {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             name if name.eq_ignore_ascii_case("vulkan") => Ok(Self::Vulkan),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            name if name.eq_ignore_ascii_case("vulkan-wgpu")
+            name if name.eq_ignore_ascii_case("vulkan (paced)")
+                || name.eq_ignore_ascii_case("vulkan-paced")
+                || name.eq_ignore_ascii_case("vulkan_paced")
+                || name.eq_ignore_ascii_case("vulkan-wgpu")
                 || name.eq_ignore_ascii_case("vulkan_wgpu")
                 || name.eq_ignore_ascii_case("wgpu-vulkan")
                 || name.eq_ignore_ascii_case("vulkan (wgpu)") =>
             {
-                Ok(Self::VulkanWgpu)
+                Ok(Self::preferred_vulkan())
             }
             #[cfg(target_os = "macos")]
             name if name.eq_ignore_ascii_case("metal")
                 || name.eq_ignore_ascii_case("metal-native")
                 || name.eq_ignore_ascii_case("metal_native")
-                || name.eq_ignore_ascii_case("native-metal") =>
-            {
-                Ok(Self::Metal)
-            }
-            #[cfg(target_os = "macos")]
-            name if name.eq_ignore_ascii_case("metal-wgpu")
+                || name.eq_ignore_ascii_case("native-metal")
+                || name.eq_ignore_ascii_case("metal-wgpu")
                 || name.eq_ignore_ascii_case("metal_wgpu")
                 || name.eq_ignore_ascii_case("wgpu-metal")
                 || name.eq_ignore_ascii_case("metal (wgpu)") =>
             {
-                Ok(Self::MetalWgpu)
+                Ok(Self::Metal)
             }
-            name if name.eq_ignore_ascii_case("opengl") => Ok(Self::OpenGL),
-            name if name.eq_ignore_ascii_case("opengl-wgpu")
+            // OpenGL is the portable native fallback for removed DX12/GLES.
+            name if name.eq_ignore_ascii_case("opengl")
+                || name.eq_ignore_ascii_case("opengl-wgpu")
                 || name.eq_ignore_ascii_case("opengl_wgpu")
                 || name.eq_ignore_ascii_case("wgpu-opengl")
-                || name.eq_ignore_ascii_case("opengl (wgpu)") =>
-            {
-                Ok(Self::OpenGLWgpu)
-            }
-            name if name.eq_ignore_ascii_case("software") || name.eq_ignore_ascii_case("cpu") => {
-                Ok(Self::Software)
-            }
-            #[cfg(target_os = "windows")]
-            name if name.eq_ignore_ascii_case("directx")
+                || name.eq_ignore_ascii_case("opengl (wgpu)")
+                || name.eq_ignore_ascii_case("directx")
                 || name.eq_ignore_ascii_case("dx12")
                 || name.eq_ignore_ascii_case("directx (wgpu)") =>
             {
-                Ok(Self::DirectX)
+                Ok(Self::OpenGL)
+            }
+            name if name.eq_ignore_ascii_case("software") || name.eq_ignore_ascii_case("cpu") => {
+                Ok(Self::Software)
             }
             _ => Err(format!("'{s}' is not a valid video renderer")),
         }
@@ -1124,20 +1146,28 @@ mod tests {
         for filter in [SamplerFilter::Linear, SamplerFilter::Nearest] {
             for wrap in [SamplerWrap::Clamp, SamplerWrap::Repeat] {
                 for mipmaps in [false, true] {
-                    let texture = SamplerDesc { filter, wrap, mipmaps };
+                    let texture = SamplerDesc {
+                        filter,
+                        wrap,
+                        mipmaps,
+                    };
                     for handle in [
                         1,
                         render_target_texture_handle(7),
                         render_target_sample_handle(render_target_texture_handle(7), true),
                     ] {
                         let sprite = texture_sampler_desc(texture, handle, false, None);
-                        let mesh = texture_sampler_desc(texture, handle, true, Some(MeshSampler::Texture));
+                        let mesh =
+                            texture_sampler_desc(texture, handle, true, Some(MeshSampler::Texture));
                         assert_eq!(mesh, sprite, "{texture:?}, handle={handle}");
                         assert!(texture_sampler_variants(texture).contains(&mesh));
                     }
                     assert_eq!(MeshSampler::Texture.apply(texture), texture);
                     // None still selects the established model-repeat policy.
-                    assert_eq!(texture_sampler_desc(texture, 1, true, None).wrap, SamplerWrap::Repeat);
+                    assert_eq!(
+                        texture_sampler_desc(texture, 1, true, None).wrap,
+                        SamplerWrap::Repeat
+                    );
                 }
             }
         }
@@ -1187,15 +1217,44 @@ mod tests {
         assert!(!Yuv420Upload { u: &[0], ..valid }.is_valid());
     }
 
+    #[test]
+    fn retired_renderer_names_migrate_to_native_choices() {
+        for old in [
+            "Vulkan (wgpu)",
+            "vulkan-wgpu",
+            "vulkan_wgpu",
+            "wgpu-vulkan",
+            "Vulkan (paced)",
+            "VULKAN-PACED",
+        ] {
+            assert_eq!(old.parse(), Ok(BackendType::preferred_vulkan()), "{old}");
+        }
+        for old in [
+            "OpenGL (wgpu)",
+            "opengl-wgpu",
+            "opengl_wgpu",
+            "wgpu-opengl",
+            "DirectX",
+            "DX12",
+            "DirectX (wgpu)",
+        ] {
+            assert_eq!(old.parse(), Ok(BackendType::OpenGL), "{old}");
+        }
+        assert_eq!(
+            BackendType::preferred_vulkan().to_string().parse(),
+            Ok(BackendType::preferred_vulkan())
+        );
+        assert_eq!("invalid renderer".parse::<BackendType>().is_err(), true);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn metal_backend_names_distinguish_native_and_wgpu() {
+    fn metal_backend_names_migrate_to_native() {
         assert_eq!("metal".parse(), Ok(BackendType::Metal));
         assert_eq!("Metal".parse(), Ok(BackendType::Metal));
         assert_eq!("metal-native".parse(), Ok(BackendType::Metal));
-        assert_eq!("Metal (wgpu)".parse(), Ok(BackendType::MetalWgpu));
-        assert_eq!("wgpu-metal".parse(), Ok(BackendType::MetalWgpu));
+        assert_eq!("Metal (wgpu)".parse(), Ok(BackendType::Metal));
+        assert_eq!("wgpu-metal".parse(), Ok(BackendType::Metal));
         assert_eq!(BackendType::Metal.to_string(), "Metal");
-        assert_eq!(BackendType::MetalWgpu.to_string(), "Metal (wgpu)");
     }
 }

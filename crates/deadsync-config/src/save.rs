@@ -904,21 +904,45 @@ mod tests {
     }
 
     #[test]
+    fn retired_renderer_settings_save_canonical_native_names() {
+        for (old, expected) in [
+            ("Vulkan (wgpu)", BackendType::preferred_vulkan()),
+            ("OpenGL (wgpu)", BackendType::OpenGL),
+            ("DirectX", BackendType::OpenGL),
+            #[cfg(target_os = "macos")]
+            ("Metal (wgpu)", BackendType::Metal),
+        ] {
+            let mut ini = SimpleIni::new();
+            ini.load_str(&format!("[Options]\nVideoRenderer={old}\n"));
+            let cfg = crate::load::load_app_config(&ini, Config::default());
+            assert_eq!(cfg.video_renderer, expected, "{old}");
+            let content = build_saved_app_config_file(
+                &cfg, &Keymap::default(), "", &[], &[], "", "", "", "",
+            );
+            let mut saved = SimpleIni::new();
+            saved.load_str(&content);
+            assert_eq!(
+                saved.get("Options", "VideoRenderer"),
+                Some(expected.to_string().as_str()),
+            );
+        }
+    }
+
+    #[test]
     fn max_fps_off_round_trips() {
         for video_renderer in [
             BackendType::OpenGL,
-            BackendType::OpenGLWgpu,
             BackendType::Software,
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendType::Vulkan,
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendType::VulkanWgpu,
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendType::VulkanPaced,
             #[cfg(target_os = "macos")]
             BackendType::Metal,
-            #[cfg(target_os = "macos")]
-            BackendType::MetalWgpu,
-            #[cfg(target_os = "windows")]
-            BackendType::DirectX,
         ] {
             for max_fps in [0, 5, 144] {
                 let mut cfg = Config {

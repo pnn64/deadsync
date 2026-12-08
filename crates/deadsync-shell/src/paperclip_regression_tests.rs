@@ -694,7 +694,7 @@ return Def.ActorFrame {
                             };
                             let mut state = build_test_state_with_lua_preparation(&fixture.simfile,
                                 GameplayViewport::new(854.0, 480.0), session, profiles,
-                                "Vulkan (wgpu)", Some(70.0), requested_runtime, None,
+                                "Vulkan (paced)", Some(70.0), requested_runtime, None,
                                 Some(GameplayConfig { global_offset_seconds: -0.008, ..Default::default() }), true);
                             assert!(state.mods.song_lua_compile_succeeded);
                             assert!(state.song_lua.is_some(), "Paperclip's mutable stage-stat reads retain the VM in either requested mode");

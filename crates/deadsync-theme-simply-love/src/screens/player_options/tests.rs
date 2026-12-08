@@ -2536,7 +2536,7 @@ pub(super) mod tests {
             .unwrap();
         let metrics = Metrics::centered(200.0, 200.0);
         for kind in [
-            BackendType::VulkanWgpu,
+            BackendType::preferred_vulkan(),
             BackendType::OpenGL,
             BackendType::Vulkan,
         ] {
@@ -3804,7 +3804,7 @@ pub(super) mod tests {
             )
             .unwrap();
         let mut backend = deadlib_render::create_backend(
-            BackendType::VulkanWgpu,
+            BackendType::preferred_vulkan(),
             Arc::new(window),
             metrics.projection(),
             false,

@@ -1,21 +1,24 @@
-// Software texture lookup checks traverse wgpu's nested Send/Sync bounds.
-#![recursion_limit = "256"]
-
 use deadlib_render_backend_gl as opengl;
 #[cfg(target_os = "macos")]
 use deadlib_render_backend_metal as metal;
 use deadlib_render_backend_software as software;
 #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
 use deadlib_render_backend_vulkan as vulkan;
-use deadlib_render_backend_wgpu as wgpu_core;
 use deadlib_render_core::TextureBackend;
+#[cfg(all(
+    any(target_os = "windows", target_os = "linux"),
+    not(target_pointer_width = "32"),
+    not(target_vendor = "win7")
+))]
+use vulkan::paced;
 // The renderer and its core contract form one public umbrella.
+use deadlib_image::RgbaImage;
 pub use deadlib_render_core::{
     BackendType, BlendMode, CameraUploadCache, ClockDomainTrace, DRAW_STORAGE_NAMES,
     DRAW_STORAGE_SLOTS, DenseSlotMap, DrawOp, DrawStats, DrawStorageStats, FastU64Map,
-    INVALID_TEXTURE_HANDLE, INVALID_TMESH_CACHE_KEY, MeshRun, MeshSampler, MeshVertex, PresentModePolicy,
-    PresentModeTrace, PresentStats, ProjectionMatrix, RENDER_TARGET_TEXTURE_BIT, RenderFrame,
-    RenderTargetFrame, SAMPLER_DESC_COUNT, SOFTWARE_MESH_STORAGE_SLOT,
+    INVALID_TEXTURE_HANDLE, INVALID_TMESH_CACHE_KEY, MeshRun, MeshSampler, MeshVertex,
+    PresentModePolicy, PresentModeTrace, PresentStats, ProjectionMatrix, RENDER_TARGET_TEXTURE_BIT,
+    RenderFrame, RenderTargetFrame, SAMPLER_DESC_COUNT, SOFTWARE_MESH_STORAGE_SLOT,
     SOFTWARE_OBJECTS_STORAGE_SLOT, SOFTWARE_TMESH_STORAGE_SLOT, SamplerCache, SamplerDesc,
     SamplerFilter, SamplerWrap, SpriteInstanceRaw, SpriteRun, TMeshCacheKey, TextureHandle,
     TextureHandleMap, TexturedMeshBufferCache, TexturedMeshGeometry, TexturedMeshInstanceRaw,
@@ -25,9 +28,8 @@ pub use deadlib_render_core::{
     render_target_texture_handle, render_target_uses_nearest, resolve_textured_mesh_geometries,
     resolve_textured_meshes,
 };
-use deadlib_image::RgbaImage;
-use std::{error::Error, sync::Arc};
 use deadlib_window::window::Window;
+use std::{error::Error, sync::Arc};
 
 mod window_size;
 pub use window_size::{
@@ -41,17 +43,16 @@ pub use window_size::{
 pub enum Texture {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan(vulkan::Texture),
-    #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-    VulkanWgpu(wgpu_core::Texture),
+    #[cfg(all(
+        any(target_os = "windows", target_os = "linux"),
+        not(target_pointer_width = "32"),
+        not(target_vendor = "win7")
+    ))]
+    VulkanPaced(paced::Texture),
     #[cfg(target_os = "macos")]
     Metal(metal::Texture),
-    #[cfg(target_os = "macos")]
-    MetalWgpu(wgpu_core::Texture),
     OpenGL(opengl::Texture),
-    OpenGLWgpu(wgpu_core::Texture),
     Software(software::Texture),
-    #[cfg(target_os = "windows")]
-    DirectX(wgpu_core::Texture),
 }
 
 struct SoftwareTextureLookup<'a>(&'a TextureHandleMap<Texture>);
@@ -64,22 +65,6 @@ struct MetalTextureLookup<'a>(&'a TextureHandleMap<Texture>);
 #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
 struct VulkanTextureLookup<'a>(&'a TextureHandleMap<Texture>);
 
-#[derive(Clone, Copy)]
-enum WgpuTextureKind {
-    #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-    Vulkan,
-    #[cfg(target_os = "macos")]
-    MetalWgpu,
-    OpenGL,
-    #[cfg(target_os = "windows")]
-    DirectX,
-}
-
-struct WgpuTextureLookup<'a> {
-    textures: &'a TextureHandleMap<Texture>,
-    kind: WgpuTextureKind,
-}
-
 #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
 impl vulkan::TextureLookup for VulkanTextureLookup<'_> {
     fn vulkan_texture(&self, handle: TextureHandle) -> Option<&vulkan::Texture> {
@@ -90,6 +75,25 @@ impl vulkan::TextureLookup for VulkanTextureLookup<'_> {
     }
 }
 
+#[cfg(all(
+    any(target_os = "windows", target_os = "linux"),
+    not(target_pointer_width = "32"),
+    not(target_vendor = "win7")
+))]
+struct PacedTextureLookup<'a>(&'a TextureHandleMap<Texture>);
+#[cfg(all(
+    any(target_os = "windows", target_os = "linux"),
+    not(target_pointer_width = "32"),
+    not(target_vendor = "win7")
+))]
+impl paced::TextureLookup for PacedTextureLookup<'_> {
+    fn native_texture(&self, handle: TextureHandle) -> Option<&paced::Texture> {
+        match self.0.get(&handle)? {
+            Texture::VulkanPaced(texture) => Some(texture),
+            _ => None,
+        }
+    }
+}
 impl opengl::TextureLookup for OpenGlTextureLookup<'_> {
     fn opengl_texture(&self, handle: TextureHandle) -> Option<&opengl::Texture> {
         match self.0.get(&handle)? {
@@ -109,21 +113,6 @@ impl metal::TextureLookup for MetalTextureLookup<'_> {
     }
 }
 
-impl wgpu_core::TextureLookup for WgpuTextureLookup<'_> {
-    fn wgpu_texture(&self, handle: TextureHandle) -> Option<&wgpu_core::Texture> {
-        match (self.kind, self.textures.get(&handle)?) {
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            (WgpuTextureKind::Vulkan, Texture::VulkanWgpu(texture)) => Some(texture),
-            #[cfg(target_os = "macos")]
-            (WgpuTextureKind::MetalWgpu, Texture::MetalWgpu(texture)) => Some(texture),
-            (WgpuTextureKind::OpenGL, Texture::OpenGLWgpu(texture)) => Some(texture),
-            #[cfg(target_os = "windows")]
-            (WgpuTextureKind::DirectX, Texture::DirectX(texture)) => Some(texture),
-            _ => None,
-        }
-    }
-}
-
 impl software::TextureLookup for SoftwareTextureLookup<'_> {
     fn software_texture(&self, handle: TextureHandle) -> Option<&software::Texture> {
         match self.0.get(&handle)? {
@@ -137,17 +126,16 @@ impl software::TextureLookup for SoftwareTextureLookup<'_> {
 enum BackendImpl {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan(Box<vulkan::State>),
-    #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-    VulkanWgpu(Box<wgpu_core::State>),
+    #[cfg(all(
+        any(target_os = "windows", target_os = "linux"),
+        not(target_pointer_width = "32"),
+        not(target_vendor = "win7")
+    ))]
+    VulkanPaced(Box<paced::State>),
     #[cfg(target_os = "macos")]
     Metal(Box<metal::State>),
-    #[cfg(target_os = "macos")]
-    MetalWgpu(Box<wgpu_core::State>),
     OpenGL(Box<opengl::State>),
-    OpenGLWgpu(Box<wgpu_core::State>),
     Software(Box<software::State>),
-    #[cfg(target_os = "windows")]
-    DirectX(Box<wgpu_core::State>),
 }
 
 /// A public, opaque wrapper around the active rendering backend.
@@ -169,14 +157,14 @@ impl Backend {
                 &VulkanTextureLookup(textures),
                 apply_present_back_pressure,
             ),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(state) => wgpu_core::draw(
-                state,
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendImpl::VulkanPaced(state) => state.draw(
                 frame,
-                &WgpuTextureLookup {
-                    textures,
-                    kind: WgpuTextureKind::Vulkan,
-                },
+                &PacedTextureLookup(textures),
                 apply_present_back_pressure,
             ),
             #[cfg(target_os = "macos")]
@@ -186,45 +174,16 @@ impl Backend {
                 &MetalTextureLookup(textures),
                 apply_present_back_pressure,
             ),
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(state) => wgpu_core::draw(
-                state,
-                frame,
-                &WgpuTextureLookup {
-                    textures,
-                    kind: WgpuTextureKind::MetalWgpu,
-                },
-                apply_present_back_pressure,
-            ),
             BackendImpl::OpenGL(state) => opengl::draw(
                 state,
                 frame,
                 &OpenGlTextureLookup(textures),
                 apply_present_back_pressure,
             ),
-            BackendImpl::OpenGLWgpu(state) => wgpu_core::draw(
-                state,
-                frame,
-                &WgpuTextureLookup {
-                    textures,
-                    kind: WgpuTextureKind::OpenGL,
-                },
-                apply_present_back_pressure,
-            ),
             BackendImpl::Software(state) => software::draw(
                 state,
                 frame,
                 &SoftwareTextureLookup(textures),
-                apply_present_back_pressure,
-            ),
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(state) => wgpu_core::draw(
-                state,
-                frame,
-                &WgpuTextureLookup {
-                    textures,
-                    kind: WgpuTextureKind::DirectX,
-                },
                 apply_present_back_pressure,
             ),
         }
@@ -234,17 +193,16 @@ impl Backend {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendImpl::Vulkan(state) => vulkan::request_screenshot(state),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(state) => wgpu_core::request_screenshot(state),
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendImpl::VulkanPaced(state) => state.request_screenshot(),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::request_screenshot(state),
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(state) => wgpu_core::request_screenshot(state),
             BackendImpl::OpenGL(state) => opengl::request_screenshot(state),
-            BackendImpl::OpenGLWgpu(state) => wgpu_core::request_screenshot(state),
             BackendImpl::Software(state) => software::request_screenshot(state),
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(state) => wgpu_core::request_screenshot(state),
         }
     }
 
@@ -253,19 +211,18 @@ impl Backend {
             BackendImpl::OpenGL(state) => opengl::capture_frame(state),
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendImpl::Vulkan(state) => vulkan::capture_frame(state),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(state) => wgpu_core::capture_frame(state),
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendImpl::VulkanPaced(state) => state.capture_frame(),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::capture_frame(state),
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(state) => wgpu_core::capture_frame(state),
-            BackendImpl::OpenGLWgpu(state) => wgpu_core::capture_frame(state),
             BackendImpl::Software(_) => Err(std::io::Error::other(
                 "Screenshot capture is not implemented for Software renderer yet",
             )
             .into()),
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(state) => wgpu_core::capture_frame(state),
         }
     }
 
@@ -280,17 +237,16 @@ impl Backend {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendImpl::Vulkan(state) => vulkan::resize(state, width, height),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(state) => wgpu_core::resize(state, width, height),
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendImpl::VulkanPaced(state) => state.resize(width, height),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::resize(state, width, height),
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(state) => wgpu_core::resize(state, width, height),
             BackendImpl::OpenGL(state) => opengl::resize(state, width, height),
-            BackendImpl::OpenGLWgpu(state) => wgpu_core::resize(state, width, height),
             BackendImpl::Software(state) => software::resize(state, width, height),
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(state) => wgpu_core::resize(state, width, height),
         }
     }
 
@@ -299,17 +255,16 @@ impl Backend {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendImpl::Vulkan(state) => vulkan::set_default_projection(state, projection),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(state) => wgpu_core::set_default_projection(state, projection),
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendImpl::VulkanPaced(state) => state.set_default_projection(projection),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::set_default_projection(state, projection),
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(state) => wgpu_core::set_default_projection(state, projection),
             BackendImpl::OpenGL(state) => opengl::set_default_projection(state, projection),
-            BackendImpl::OpenGLWgpu(state) => wgpu_core::set_default_projection(state, projection),
             BackendImpl::Software(state) => software::set_default_projection(state, projection),
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(state) => wgpu_core::set_default_projection(state, projection),
         }
     }
 
@@ -317,17 +272,16 @@ impl Backend {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendImpl::Vulkan(state) => vulkan::cleanup(state),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(state) => wgpu_core::cleanup(state),
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendImpl::VulkanPaced(state) => state.cleanup(),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::cleanup(state),
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(state) => wgpu_core::cleanup(state),
             BackendImpl::OpenGL(state) => opengl::cleanup(state),
-            BackendImpl::OpenGLWgpu(state) => wgpu_core::cleanup(state),
             BackendImpl::Software(state) => software::cleanup(state),
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(state) => wgpu_core::cleanup(state),
         }
     }
 
@@ -342,37 +296,26 @@ impl Backend {
                 let tex = vulkan::create_texture(state, image, sampler)?;
                 Ok(Texture::Vulkan(tex))
             }
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(state) => {
-                let tex = wgpu_core::create_texture(state, image, sampler)?;
-                Ok(Texture::VulkanWgpu(tex))
-            }
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendImpl::VulkanPaced(state) => state
+                .create_texture(image, sampler)
+                .map(Texture::VulkanPaced),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => {
                 let tex = metal::create_texture(state, image, sampler)?;
                 Ok(Texture::Metal(tex))
             }
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(state) => {
-                let tex = wgpu_core::create_texture(state, image, sampler)?;
-                Ok(Texture::MetalWgpu(tex))
-            }
             BackendImpl::OpenGL(state) => {
                 let tex = opengl::create_texture(state, image, sampler)?;
                 Ok(Texture::OpenGL(tex))
             }
-            BackendImpl::OpenGLWgpu(state) => {
-                let tex = wgpu_core::create_texture(state, image, sampler)?;
-                Ok(Texture::OpenGLWgpu(tex))
-            }
             BackendImpl::Software(_state) => {
                 let tex = software::create_texture(image, sampler)?;
                 Ok(Texture::Software(tex))
-            }
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(state) => {
-                let tex = wgpu_core::create_texture(state, image, sampler)?;
-                Ok(Texture::DirectX(tex))
             }
         }
     }
@@ -387,31 +330,24 @@ impl Backend {
             (BackendImpl::Vulkan(state), Texture::Vulkan(texture)) => {
                 vulkan::update_texture(state, texture, image)
             }
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            (BackendImpl::VulkanWgpu(state), Texture::VulkanWgpu(texture)) => {
-                wgpu_core::update_texture(state, texture, image)
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            (BackendImpl::VulkanPaced(state), Texture::VulkanPaced(texture)) => {
+                state.update_texture(texture, image)
             }
             #[cfg(target_os = "macos")]
             (BackendImpl::Metal(state), Texture::Metal(texture)) => {
                 metal::update_texture(state, texture, image)
             }
-            #[cfg(target_os = "macos")]
-            (BackendImpl::MetalWgpu(state), Texture::MetalWgpu(texture)) => {
-                wgpu_core::update_texture(state, texture, image)
-            }
             (BackendImpl::OpenGL(state), Texture::OpenGL(texture)) => {
                 opengl::update_texture(state, texture, image)?;
                 Ok(())
             }
-            (BackendImpl::OpenGLWgpu(state), Texture::OpenGLWgpu(texture)) => {
-                wgpu_core::update_texture(state, texture, image)
-            }
             (BackendImpl::Software(_state), Texture::Software(texture)) => {
                 software::update_texture(texture, image)
-            }
-            #[cfg(target_os = "windows")]
-            (BackendImpl::DirectX(state), Texture::DirectX(texture)) => {
-                wgpu_core::update_texture(state, texture, image)
             }
             _ => Err(std::io::Error::other("texture/backend mismatch").into()),
         }
@@ -427,30 +363,23 @@ impl Backend {
             BackendImpl::Vulkan(state) => {
                 vulkan::create_yuv420_texture(state, upload, sampler).map(Texture::Vulkan)
             }
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(state) => {
-                wgpu_core::create_yuv420_texture(state, upload, sampler).map(Texture::VulkanWgpu)
-            }
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendImpl::VulkanPaced(state) => state
+                .create_yuv420_texture(upload, sampler)
+                .map(Texture::VulkanPaced),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => {
                 metal::create_yuv420_texture(state, upload, sampler).map(Texture::Metal)
             }
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(state) => {
-                wgpu_core::create_yuv420_texture(state, upload, sampler).map(Texture::MetalWgpu)
-            }
             BackendImpl::OpenGL(state) => opengl::create_yuv420_texture(state, upload, sampler)
                 .map(Texture::OpenGL)
                 .map_err(Into::into),
-            BackendImpl::OpenGLWgpu(state) => {
-                wgpu_core::create_yuv420_texture(state, upload, sampler).map(Texture::OpenGLWgpu)
-            }
             BackendImpl::Software(_) => {
                 software::create_yuv420_texture(upload, sampler).map(Texture::Software)
-            }
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(state) => {
-                wgpu_core::create_yuv420_texture(state, upload, sampler).map(Texture::DirectX)
             }
         }
     }
@@ -465,30 +394,23 @@ impl Backend {
             (BackendImpl::Vulkan(state), Texture::Vulkan(texture)) => {
                 vulkan::update_yuv420_texture(state, texture, upload)
             }
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            (BackendImpl::VulkanWgpu(state), Texture::VulkanWgpu(texture)) => {
-                wgpu_core::update_yuv420_texture(state, texture, upload)
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            (BackendImpl::VulkanPaced(state), Texture::VulkanPaced(texture)) => {
+                state.update_yuv420_texture(texture, upload)
             }
             #[cfg(target_os = "macos")]
             (BackendImpl::Metal(state), Texture::Metal(texture)) => {
                 metal::update_yuv420_texture(state, texture, upload)
             }
-            #[cfg(target_os = "macos")]
-            (BackendImpl::MetalWgpu(state), Texture::MetalWgpu(texture)) => {
-                wgpu_core::update_yuv420_texture(state, texture, upload)
-            }
             (BackendImpl::OpenGL(state), Texture::OpenGL(texture)) => {
                 opengl::update_yuv420_texture(state, texture, upload).map_err(Into::into)
             }
-            (BackendImpl::OpenGLWgpu(state), Texture::OpenGLWgpu(texture)) => {
-                wgpu_core::update_yuv420_texture(state, texture, upload)
-            }
             (BackendImpl::Software(_), Texture::Software(texture)) => {
                 software::update_yuv420_texture(texture, upload)
-            }
-            #[cfg(target_os = "windows")]
-            (BackendImpl::DirectX(state), Texture::DirectX(texture)) => {
-                wgpu_core::update_yuv420_texture(state, texture, upload)
             }
             _ => Err(std::io::Error::other("texture/backend mismatch").into()),
         }
@@ -499,22 +421,29 @@ impl Backend {
         match texture {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             Texture::Vulkan(texture) => vulkan::texture_is_yuv420(texture),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            Texture::VulkanWgpu(texture) => wgpu_core::texture_is_yuv420(texture),
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            Texture::VulkanPaced(texture) => texture.is_yuv420(),
             #[cfg(target_os = "macos")]
             Texture::Metal(texture) => metal::texture_is_yuv420(texture),
-            #[cfg(target_os = "macos")]
-            Texture::MetalWgpu(texture) => wgpu_core::texture_is_yuv420(texture),
             Texture::OpenGL(texture) => opengl::texture_is_yuv420(texture),
-            Texture::OpenGLWgpu(texture) => wgpu_core::texture_is_yuv420(texture),
             Texture::Software(texture) => software::texture_is_yuv420(texture),
-            #[cfg(target_os = "windows")]
-            Texture::DirectX(texture) => wgpu_core::texture_is_yuv420(texture),
         }
     }
 
     pub fn retire_texture(&mut self, texture: Texture) {
         match (&mut self.0, texture) {
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            (BackendImpl::VulkanPaced(state), Texture::VulkanPaced(texture)) => {
+                state.retire_texture(texture)
+            }
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             (BackendImpl::Vulkan(state), Texture::Vulkan(texture)) => {
                 vulkan::retire_texture(state, texture);
@@ -536,16 +465,14 @@ impl Backend {
                 // Vulkan textures are cleaned up by their Drop implementation.
                 drop(old_textures);
             }
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(_) => {
-                drop(old_textures);
-            }
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendImpl::VulkanPaced(_) => drop(old_textures),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(_) => {
-                drop(old_textures);
-            }
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(_) => {
                 drop(old_textures);
             }
             BackendImpl::OpenGL(state) => {
@@ -555,14 +482,7 @@ impl Backend {
                     }
                 }
             }
-            BackendImpl::OpenGLWgpu(_) => {
-                drop(old_textures);
-            }
             BackendImpl::Software(_) => {
-                drop(old_textures);
-            }
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(_) => {
                 drop(old_textures);
             }
         }
@@ -572,21 +492,20 @@ impl Backend {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendImpl::Vulkan(state) => vulkan::wait_for_idle(state),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(state) => wgpu_core::wait_for_idle(state),
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendImpl::VulkanPaced(state) => state.wait_for_idle(),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::wait_for_idle(state),
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(state) => wgpu_core::wait_for_idle(state),
             BackendImpl::OpenGL(_) => {
                 // This is a no-op for OpenGL.
             }
-            BackendImpl::OpenGLWgpu(state) => wgpu_core::wait_for_idle(state),
             BackendImpl::Software(_) => {
                 // CPU renderer is synchronous; nothing to wait for.
             }
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(state) => wgpu_core::wait_for_idle(state),
         }
     }
 }
@@ -702,8 +621,12 @@ pub fn create_backend_with_options(
             gfx_debug_enabled,
             options.vulkan_instance_names,
         )?)),
-        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        BackendType::VulkanWgpu => BackendImpl::VulkanWgpu(Box::new(wgpu_core::init_vulkan(
+        #[cfg(all(
+            any(target_os = "windows", target_os = "linux"),
+            not(target_pointer_width = "32"),
+            not(target_vendor = "win7")
+        ))]
+        BackendType::VulkanPaced => BackendImpl::VulkanPaced(Box::new(paced::State::new(
             window,
             projection,
             vsync_enabled,
@@ -718,14 +641,6 @@ pub fn create_backend_with_options(
             present_mode_policy,
             gfx_debug_enabled,
         )?)),
-        #[cfg(target_os = "macos")]
-        BackendType::MetalWgpu => BackendImpl::MetalWgpu(Box::new(wgpu_core::init_metal(
-            window,
-            projection,
-            vsync_enabled,
-            present_mode_policy,
-            gfx_debug_enabled,
-        )?)),
         BackendType::OpenGL => BackendImpl::OpenGL(Box::new(opengl::init(
             window,
             projection,
@@ -733,24 +648,9 @@ pub fn create_backend_with_options(
             gfx_debug_enabled,
             high_dpi_enabled,
         )?)),
-        BackendType::OpenGLWgpu => BackendImpl::OpenGLWgpu(Box::new(wgpu_core::init_opengl(
-            window,
-            projection,
-            vsync_enabled,
-            present_mode_policy,
-            gfx_debug_enabled,
-        )?)),
         BackendType::Software => {
             BackendImpl::Software(Box::new(software::init(window, projection, vsync_enabled)?))
         }
-        #[cfg(target_os = "windows")]
-        BackendType::DirectX => BackendImpl::DirectX(Box::new(wgpu_core::init_dx12(
-            window,
-            projection,
-            vsync_enabled,
-            present_mode_policy,
-            gfx_debug_enabled,
-        )?)),
     };
     Ok(Backend(backend_impl))
 }
@@ -766,27 +666,20 @@ impl Backend {
             BackendImpl::Vulkan(state) => {
                 vulkan::set_present_config(state, vsync_enabled, present_mode_policy);
             }
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(state) => {
-                wgpu_core::set_present_config(state, vsync_enabled, present_mode_policy);
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            BackendImpl::VulkanPaced(state) => {
+                state.set_present_config(vsync_enabled, present_mode_policy)
             }
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => {
                 metal::set_present_config(state, vsync_enabled, present_mode_policy)
             }
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(state) => {
-                wgpu_core::set_present_config(state, vsync_enabled, present_mode_policy)
-            }
             BackendImpl::OpenGL(state) => opengl::set_vsync_enabled(state, vsync_enabled),
-            BackendImpl::OpenGLWgpu(state) => {
-                wgpu_core::set_present_config(state, vsync_enabled, present_mode_policy);
-            }
             BackendImpl::Software(_) => {}
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(state) => {
-                wgpu_core::set_present_config(state, vsync_enabled, present_mode_policy);
-            }
         }
     }
 }

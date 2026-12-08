@@ -86,6 +86,16 @@ repository. The remaining packages above support other parts of the application.
 See [native audio backends](docs/native-audio-backends.md) for the dependency
 boundary, shared host clock, and standalone silence/reopen checks on each platform.
 
+### Native renderers
+
+The game now ships only native renderers. On supported 64-bit Windows and
+Linux targets, **Vulkan (paced)** is the native renderer developed to preserve
+the smooth presentation behavior of the former WGPU backend. **Vulkan** is
+the original independent implementation, retained as a comparison/fallback.
+OpenGL, Software and (on macOS) Metal remain available. Existing saved WGPU
+renderer choices are mapped to native equivalents automatically; see
+[renderer migration](tools/wgpu-vulkan-reference/removed.md).
+
 ### macOS build dependencies (Homebrew)
 
 Install the toolchain and native libraries:
@@ -98,9 +108,8 @@ brew install vulkan-loader molten-vk
 - **molten-vk** — the Vulkan-to-Metal driver that makes Vulkan actually run on Apple GPUs.
 - The **Xcode Command Line Tools** provide the compiler and linker.
 
-DeadSync also includes a direct native **Metal** renderer that does not use
-wgpu. Choose `Metal` under Graphics > Video Renderer to use it, or choose
-`Metal (wgpu)` to keep using wgpu's Metal backend. The native renderer itself
+DeadSync also includes a direct native **Metal** renderer. Choose `Metal`
+under Graphics > Video Renderer to use it. The native renderer itself
 needs only Apple's system Metal framework; the Homebrew Vulkan packages above
 remain necessary while the Vulkan backend is part of the default build.
 

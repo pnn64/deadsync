@@ -25,6 +25,8 @@ use deadlib_window::{
 };
 
 mod native_surface;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+pub mod paced;
 
 // --- Constants ---
 const MAX_FRAMES_IN_FLIGHT: usize = 3;

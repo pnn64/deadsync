@@ -29,7 +29,7 @@ impl Capture {
     fn accepts(&self, level: usize, target: &str) -> bool {
         self.active.load(Ordering::Relaxed)
             && !target.starts_with("ureq_proto::util")
-            && (!target.starts_with("wgpu") || level <= Level::Warn as usize)
+            && (!target.starts_with("calloop") || level <= Level::Warn as usize)
     }
     fn record(&self, level: usize, target: &str, args: std::fmt::Arguments<'_>) {
         if self.accepts(level, target) {
@@ -123,7 +123,7 @@ fn native_facade_matches_external_calls_and_concurrent_level_updates() {
             for target in [
                 "",
                 "ordinary",
-                "wgpu_core::device",
+                "calloop::loop_logic",
                 "ureq_proto::util",
                 "α::text",
             ] {

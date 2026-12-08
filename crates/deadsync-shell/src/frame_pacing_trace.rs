@@ -5,7 +5,9 @@ use deadlib_render_core::{
 };
 use std::time::{Duration, Instant};
 
+mod raw;
 mod wire;
+pub(crate) use raw::write_frames;
 pub(crate) use wire::GameplayPacingReport;
 use wire::{NamedPhaseTail, PhaseTail, StorageSlotReport};
 
@@ -228,6 +230,7 @@ impl PhaseHist {
 
 pub struct GameplayPacingTrace {
     capture_frames: Option<u32>,
+    raw_frames: Vec<raw::FrameTiming>,
     started_at: Instant,
     frames: u32,
     chain_frames: u32,
@@ -293,6 +296,7 @@ impl GameplayPacingTrace {
     const fn with_phase_storage(now: Instant, phase_hists: Box<[PhaseHist]>) -> Self {
         Self {
             capture_frames: None,
+            raw_frames: Vec::new(),
             started_at: now,
             frames: 0,
             chain_frames: 0,
@@ -371,6 +375,11 @@ impl GameplayPacingTrace {
         self.reset(now);
         self.storage.seed(warmed_storage);
         self.capture_frames = Some(frames);
+        self.raw_frames = Vec::with_capacity(frames as usize);
+    }
+
+    pub(crate) fn raw_frames(&self) -> &[raw::FrameTiming] {
+        &self.raw_frames
     }
 
     #[inline(always)]
@@ -564,15 +573,25 @@ impl GameplayPacingTrace {
             self.present_margin_max_ns = self.present_margin_max_ns.max(present.present_margin_ns);
             self.present_margin_samples = self.present_margin_samples.saturating_add(1);
         }
-        if self
-            .capture_frames
-            .is_some_and(|capture_frames| self.frames >= capture_frames)
-        {
-            let report = self.report();
-            self.reset(now);
-            return Some(report);
-        }
-        if self.capture_frames.is_none() && now.duration_since(self.started_at) >= LOG_INTERVAL {
+        if let Some(capture_frames) = self.capture_frames {
+            self.raw_frames.push(raw::FrameTiming::new(
+                dt_us,
+                pre_redraw_gap_us,
+                request_to_redraw_us,
+                phases,
+                draw_us,
+                draw_stats,
+                self.display_error_last_us,
+                display_catching_up,
+            ));
+            if self.frames >= capture_frames {
+                let report = self.report();
+                let raw_frames = std::mem::take(&mut self.raw_frames);
+                self.reset(now);
+                self.raw_frames = raw_frames;
+                return Some(report);
+            }
+        } else if now.duration_since(self.started_at) >= LOG_INTERVAL {
             self.log_and_reset(now);
         }
         None
@@ -954,6 +973,7 @@ mod tests {
         let now = Instant::now();
         let mut trace = GameplayPacingTrace::new(now);
         trace.start_capture(now, 2, GameplayStorageSample::default());
+        let raw_capacity = trace.raw_frames.capacity();
 
         let first = trace.record_frame_if_enabled(
             true,
@@ -993,6 +1013,8 @@ mod tests {
         assert_eq!(report.other_frames, 1);
         assert_eq!(report.frame_avg_us, 15_000.0);
         assert!(!trace.capture_active());
+        assert_eq!(trace.raw_frames().len(), 2);
+        assert_eq!(trace.raw_frames.capacity(), raw_capacity);
     }
 
     #[test]

@@ -79,7 +79,7 @@ fn sphere_material_pixels() {
         .build()
         .expect("event loop");
     for kind in [
-        BackendType::VulkanWgpu,
+        BackendType::preferred_vulkan(),
         BackendType::OpenGL,
         BackendType::Vulkan,
     ] {
