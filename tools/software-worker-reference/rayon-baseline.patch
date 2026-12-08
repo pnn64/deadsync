@@ -1,0 +1,62 @@
+diff --git a/crates/deadlib-render-backend-software/src/lib.rs b/crates/deadlib-render-backend-software/src/lib.rs
+index 52af3ac14..9ce0834eb 100644
+--- a/crates/deadlib-render-backend-software/src/lib.rs
++++ b/crates/deadlib-render-backend-software/src/lib.rs
+@@ -258,0 +259,29 @@ struct WorkerPool {
++impl WorkerPool {
++    fn new(threads: usize) -> Result<Self, rayon::ThreadPoolBuildError> {
++        Ok(Self {
++            threads,
++            pool: rayon::ThreadPoolBuilder::new()
++                .num_threads(threads)
++                .thread_name(|index| format!("software-render-{index}"))
++                .build()?,
++        })
++    }
++
++    fn run(
++        &mut self,
++        pixels: &mut [u32],
++        depth: &mut [f32],
++        chunk: usize,
++        draw: impl Fn(usize, &mut [u32], &mut [f32]) -> u32 + Sync + Send,
++    ) -> u32 {
++        self.pool.install(|| {
++            pixels
++                .par_chunks_mut(chunk)
++                .zip(depth.par_chunks_mut(chunk))
++                .enumerate()
++                .map(|(index, (pixels, depth))| draw(index, pixels, depth))
++                .reduce(|| 0, u32::saturating_add)
++        })
++    }
++}
++
+@@ -576,7 +605 @@ fn ensure_worker_pool(state: &mut State, threads: usize) -> Result<(), Box<dyn E
+-    state.worker_pool = Some(WorkerPool {
+-        threads,
+-        pool: rayon::ThreadPoolBuilder::new()
+-            .num_threads(threads)
+-            .thread_name(|index| format!("software-render-{index}"))
+-            .build()?,
+-    });
++    state.worker_pool = Some(WorkerPool::new(threads)?);
+@@ -1026 +1049 @@ pub fn draw(
+-        state.worker_pool.as_ref().map(|worker| &worker.pool)
++        state.worker_pool.as_mut()
+@@ -1041,6 +1064,2 @@ pub fn draw(
+-        worker_pool.install(|| {
+-            pixels
+-                .par_chunks_mut(w * SOFTWARE_ROW_CHUNK)
+-                .zip(state.depth.par_chunks_mut(w * SOFTWARE_ROW_CHUNK))
+-                .enumerate()
+-                .map(|(chunk_index, (stripe, depth))| {
++        worker_pool.run(pixels, &mut state.depth, w * SOFTWARE_ROW_CHUNK,
++                |chunk_index, stripe, depth| {
+@@ -1066,2 +1084,0 @@ pub fn draw(
+-                .reduce(|| 0, u32::saturating_add)
+-        })
+@@ -7051,0 +7069,3 @@ mod sprite_prepare_performance;
++
++#[cfg(test)]
++mod worker_pool_performance;

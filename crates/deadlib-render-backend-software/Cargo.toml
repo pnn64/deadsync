@@ -9,7 +9,6 @@ deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-math = { path = "../deadlib-math" }
 deadlib-image = { path = "../deadlib-image" }
 deadlib-log = { path = "../deadlib-log" }
-rayon = "1.12.0"
 deadlib-window = { path = "../deadlib-window" }
 
 [target.'cfg(windows)'.dependencies]

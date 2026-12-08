@@ -8,6 +8,26 @@ mod backend {
     include!("../src/lib.rs");
 
     #[test]
+    fn warmed_raster_workers_do_not_allocate_on_the_submitter() {
+        let mut pool = WorkerPool::new(8).unwrap();
+        let mut pixels = vec![0; 320 * 240];
+        let mut depth = vec![0.0; pixels.len()];
+        let draw = |_, pixels: &mut [u32], depth: &mut [f32]| {
+            pixels.fill(7);
+            depth.fill(1.0);
+            1
+        };
+        for _ in 0..8 {
+            assert_eq!(pool.run(&mut pixels, &mut depth, 320 * 32, draw), 8);
+        }
+        crate::perf::assert_no_churn(|| {
+            for _ in 0..32 {
+                assert_eq!(pool.run(&mut pixels, &mut depth, 320 * 32, draw), 8);
+            }
+        });
+    }
+
+    #[test]
     fn opacity_scan_has_no_allocation_churn() {
         let mut image = RgbaImage::from_pixel(512, 512, deadlib_image::Rgba([17, 31, 43, 255]));
         for pixel in [0, 1, 131_072, 262_143] {
