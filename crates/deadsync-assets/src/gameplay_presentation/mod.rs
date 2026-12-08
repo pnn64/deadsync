@@ -56,6 +56,8 @@ pub fn start_sfx(restart_count: u32) -> Option<PathBuf> {
 pub struct GameplayRenderView {
     pub notefield: ViewOverride,
     pub hide_gameplay_hud: bool,
+    /// Preserve player feedback when the surrounding screen HUD is hidden.
+    pub keep_notefield_hud: bool,
     pub hud_motion: GameplayHudMotion,
     pub smx_overlay_alpha: f32,
 }
@@ -65,6 +67,7 @@ impl Default for GameplayRenderView {
         Self {
             notefield: ViewOverride::default(),
             hide_gameplay_hud: false,
+            keep_notefield_hud: false,
             hud_motion: GameplayHudMotion::Settled,
             smx_overlay_alpha: 1.0,
         }
@@ -76,6 +79,7 @@ impl From<GameplayRenderView> for GameplayFrameView {
         Self {
             notefield: view.notefield,
             hide_gameplay_hud: view.hide_gameplay_hud,
+            keep_notefield_hud: view.keep_notefield_hud,
         }
     }
 }

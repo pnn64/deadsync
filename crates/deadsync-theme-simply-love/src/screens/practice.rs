@@ -822,6 +822,7 @@ pub fn practice_view(
     gameplay_screen::ActorViewOverride {
         notefield,
         hide_gameplay_hud: true,
+        keep_notefield_hud: true,
         ..Default::default()
     }
 }

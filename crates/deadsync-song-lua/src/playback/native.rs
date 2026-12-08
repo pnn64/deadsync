@@ -195,7 +195,7 @@ pub(super) fn compose_frame<P: deadsync_gameplay::GameplayProfileData, S: Notesk
         screen_actor_end,
         players,
         direct_proxy_len: 0,
-        underlay_visible: !view.hide_gameplay_hud,
+        underlay_visible: !view.hide_notefield_underlay(),
         screen_projection: Matrix4::IDENTITY,
     }
 }
