@@ -11,7 +11,9 @@
 //! unknown (`0.0`) rather than reconstructing them without full timing data.
 
 use crate::{Grade, LOCAL_SCORE_VERSION, LocalScoreEntry, compute_local_lamp, grade_to_code};
-use chrono::{NaiveDateTime, TimeZone};
+use deadlib_os::calendar::parse_local_millis;
+#[cfg(test)]
+use deadlib_os::calendar::{DateFormat, LocalDateTime};
 
 /// A single `ITGmania` high-score record, parsed from `Stats.xml`.
 ///
@@ -97,57 +99,11 @@ pub fn grade_from_itg(grade: &str) -> Option<Grade> {
     Some(crate::grade_from_code(code))
 }
 
-// ITGmania writes this fixed-width form. Unusual inputs continue through
-// Chrono's format parser, including leap seconds and relaxed field widths.
-#[inline]
-fn canonical_itg_datetime(input: &str) -> Option<Option<NaiveDateTime>> {
-    let bytes = input.as_bytes();
-    if bytes.len() != 19
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b' '
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || bytes[5] > b'1'
-        || bytes[17] >= b'6'
-    {
-        return None;
-    }
-    let number = |digits: &[u8]| {
-        digits.iter().try_fold(0u32, |value, digit| {
-            digit
-                .is_ascii_digit()
-                .then(|| value * 10 + u32::from(digit - b'0'))
-        })
-    };
-    let year = number(&bytes[..4])? as i32;
-    let month = number(&bytes[5..7])?;
-    let day = number(&bytes[8..10])?;
-    let hour = number(&bytes[11..13])?;
-    let minute = number(&bytes[14..16])?;
-    let second = number(&bytes[17..19])?;
-    // A canonical but out-of-range date is already known to be invalid;
-    // distinguish it from a different format so it is not parsed twice.
-    Some(
-        chrono::NaiveDate::from_ymd_opt(year, month, day)
-            .and_then(|date| date.and_hms_opt(hour, minute, second)),
-    )
-}
-
 /// Parses an `ITGmania` `<DateTime>` (`"YYYY-MM-DD HH:MM:SS"`, local time) into
 /// epoch milliseconds. Returns `None` if the string can't be parsed.
 #[must_use]
 pub fn parse_itg_datetime_ms(date_time: &str) -> Option<i64> {
-    let date_time = date_time.trim();
-    let naive = canonical_itg_datetime(date_time)
-        .unwrap_or_else(|| NaiveDateTime::parse_from_str(date_time, "%Y-%m-%d %H:%M:%S").ok())?;
-    // ITGmania writes timestamps in machine-local time. Interpret them the same
-    // way; if the local offset is ambiguous (DST fold) take the earliest.
-    match chrono::Local.from_local_datetime(&naive) {
-        chrono::offset::LocalResult::Single(dt) => Some(dt.timestamp_millis()),
-        chrono::offset::LocalResult::Ambiguous(dt, _) => Some(dt.timestamp_millis()),
-        chrono::offset::LocalResult::None => None,
-    }
+    parse_local_millis(date_time)
 }
 
 /// Converts an [`ImportedHighScore`] into a `DeadSync` [`LocalScoreEntry`].
@@ -245,12 +201,9 @@ mod tests {
     fn parses_datetime_round_numbers() {
         // Round-trip through local time: parse then reformat must match.
         let ms = parse_itg_datetime_ms("2023-04-15 21:07:33").expect("parse");
-        let dt = chrono::Local
-            .timestamp_millis_opt(ms)
-            .single()
-            .expect("local");
+        let dt = LocalDateTime::from_millis(ms).expect("local");
         assert_eq!(
-            dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+            dt.format(DateFormat::Timestamp).to_string(),
             "2023-04-15 21:07:33"
         );
         assert_eq!(parse_itg_datetime_ms("not a date"), None);

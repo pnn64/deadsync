@@ -1,4 +1,4 @@
-use chrono::{Local, TimeZone};
+use deadlib_os::calendar::{DateFormat, LocalDateTime};
 use deadsync_core::input::InputSource;
 use deadsync_core::song_time::{SongTimeNs, song_time_ns_invalid};
 use deadlib_collection::SmallVec;
@@ -107,39 +107,9 @@ pub struct MachineReplayPlay {
 }
 
 pub(crate) fn local_score_date_string(played_at_ms: i64) -> String {
-    let Some(dt) = Local.timestamp_millis_opt(played_at_ms).single() else {
-        return String::new();
-    };
-    format_local_score_datetime(dt.fixed_offset())
-}
-
-fn format_local_score_datetime(dt: chrono::DateTime<chrono::FixedOffset>) -> String {
-    use chrono::format::{Item, Numeric, Pad};
-    const ITEMS: [Item<'static>; 11] = [
-        Item::Numeric(Numeric::Year, Pad::Zero),
-        Item::Literal("-"),
-        Item::Numeric(Numeric::Month, Pad::Zero),
-        Item::Literal("-"),
-        Item::Numeric(Numeric::Day, Pad::Zero),
-        Item::Literal(" "),
-        Item::Numeric(Numeric::Hour, Pad::Zero),
-        Item::Literal(":"),
-        Item::Numeric(Numeric::Minute, Pad::Zero),
-        Item::Literal(":"),
-        Item::Numeric(Numeric::Second, Pad::Zero),
-    ];
-    let Some(local) = dt.naive_utc().checked_add_offset(*dt.offset()) else {
-        // DateTime formatting also supports local dates just outside NaiveDate's
-        // range. Preserve that behavior at the representable UTC boundaries.
-        return dt.format("%Y-%m-%d %H:%M:%S").to_string();
-    };
-    // Include room for Chrono's signed, six-digit years.
-    let mut out = String::with_capacity(22);
-    local
-        .format_with_items(ITEMS.iter())
-        .write_to(&mut out)
-        .expect("write local score date to String");
-    out
+    LocalDateTime::from_millis(played_at_ms).map_or_else(String::new, |dt| {
+        dt.format(DateFormat::Timestamp).as_str().to_owned()
+    })
 }
 
 const LEADERBOARD_MONTH_ABBR: [&str; 12] = [

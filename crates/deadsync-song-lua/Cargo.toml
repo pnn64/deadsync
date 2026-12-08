@@ -23,7 +23,7 @@ deadlib-present = { path = "../deadlib-present" }
 deadlib-serialize = { path = "../deadlib-serialize" }
 deadlib-text = { path = "../deadlib-text" }
 deadsync-rules = { path = "../deadsync-rules" }
-chrono = "0.4.45"
+deadlib-os = { path = "../deadlib-os" }
 deadlib-image = { path = "../deadlib-image" }
 deadlib-log = { path = "../deadlib-log" }
 deadlib-collection = { path = "../deadlib-collection" }

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+use deadlib_os::calendar::{CivilDateTime, DateFormat, LocalDateTime};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
@@ -187,9 +187,9 @@ fn timestamped_backup_path(path: &Path) -> Option<PathBuf> {
     let modified = std::fs::metadata(path)
         .and_then(|meta| meta.modified())
         .unwrap_or_else(|_| SystemTime::now());
-    let stamp = DateTime::<Local>::from(modified)
-        .format("%Y-%m-%d_%H%M%S")
-        .to_string();
+    let stamp = LocalDateTime::from_system_time(modified)
+        .expect("file timestamp outside supported calendar range")
+        .format(DateFormat::FileStamp);
     let name = |suffix: &str| match &ext {
         Some(ext) => format!("{stem}-{stamp}{suffix}.{ext}"),
         None => format!("{stem}-{stamp}{suffix}"),
@@ -415,7 +415,7 @@ pub fn write_startup_report(build: StartupBuildInfo, lines: &[String]) {
     emit_info_line("--------------------------------------");
     emit_info_line(&format!(
         "Log starting {}",
-        Local::now().format("%Y-%m-%d %H:%M:%S")
+        CivilDateTime::local_now().format(DateFormat::Timestamp)
     ));
     emit_info_line(&format!("OS: {}", os_summary()));
     emit_info_line(&format!("CPU: {}", cpu_summary()));

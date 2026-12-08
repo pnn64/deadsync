@@ -1,5 +1,5 @@
 //! Simply Love's December Easter egg, using the machine's local calendar.
-use chrono::{Datelike, Local};
+use deadlib_os::calendar::CivilDateTime;
 use deadsync_config::{app_config::Config, theme::ThemeFlag};
 
 pub const HAT_TEXTURE: &str = "holiday/hat.png";
@@ -8,7 +8,7 @@ pub const SNOWFLAKE_TEXTURE: &str = "holiday/snowflake.png";
 /// Respect the global Easter Eggs switch as well as the independent opt-out.
 #[must_use]
 pub fn active(config: &Config) -> bool {
-    enabled(config) && december(Local::now().month())
+    enabled(config) && december(CivilDateTime::local_now().month())
 }
 
 const fn december(month: u32) -> bool {

@@ -1,4 +1,4 @@
-use chrono::{Datelike, Local, Timelike};
+use deadlib_os::calendar::CivilDateTime;
 
 pub const SONG_LUA_STARTUP_MESSAGE: &str = "__songlua_startup";
 
@@ -22,7 +22,7 @@ pub struct SongLuaDateGlobals {
 
 #[must_use]
 pub fn song_lua_local_date_globals() -> SongLuaDateGlobals {
-    let now = Local::now();
+    let now = CivilDateTime::local_now();
     SongLuaDateGlobals {
         year: now.year(),
         month_of_year: now.month0() as i32,

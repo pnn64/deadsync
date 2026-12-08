@@ -2490,7 +2490,7 @@ fn cache_submit_success_from_app_runtime(job: &ArrowCloudSubmitJob) {
             job.ex_percent,
             job.hard_ex_percent,
             job.is_fail,
-            chrono::Utc::now(),
+            deadlib_os::calendar::UtcDateTime::now(),
         );
     }
 }

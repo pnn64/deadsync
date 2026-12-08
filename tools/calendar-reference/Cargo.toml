@@ -1,0 +1,19 @@
+[package]
+name = "calendar-reference"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = []
+native = ["dep:deadlib-os"]
+
+[dependencies]
+chrono = "=0.4.45"
+deadlib-os = { path = "../../crates/deadlib-os", optional = true }
+
+[profile.release]
+lto = true
+panic = "abort"

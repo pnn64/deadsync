@@ -36,7 +36,7 @@ deadsync-rules = { path = "../deadsync-rules" }
 deadsync-score = { path = "../deadsync-score" }
 deadsync-simfile = { path = "../deadsync-simfile" }
 deadsync-theme = { path = "../deadsync-theme" }
-chrono = "0.4.45"
+deadlib-os = { path = "../deadlib-os" }
 deadlib-math = { path = "../deadlib-math" }
 deadlib-image = { path = "../deadlib-image" }
 deadlib-log = { path = "../deadlib-log" }

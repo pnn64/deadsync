@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(feature = "test-support")]
 use crate::host_clocks::Inputs;
-use chrono::Datelike;
+use deadlib_os::calendar::Date;
 
 #[derive(Clone)]
 struct Calendar {
@@ -23,9 +23,7 @@ pub(super) fn install_for_date(
     let day_of_year = date
         .month_of_year
         .checked_add(1)
-        .and_then(|month| {
-            chrono::NaiveDate::from_ymd_opt(date.year, month as u32, date.day_of_month as u32)
-        })
+        .and_then(|month| Date::new(date.year, month as u32, date.day_of_month as u32))
         .map(|date| date.ordinal0() as i32);
     #[cfg(feature = "test-support")]
     let inputs = std::sync::Arc::new(std::sync::Mutex::new(Inputs::new(_context)));

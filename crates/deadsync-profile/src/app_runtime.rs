@@ -255,7 +255,7 @@ pub fn write_ac_submit_scores_for_id(
     ex_percent: f64,
     hard_ex_percent: f64,
     is_fail: bool,
-    submitted_at: chrono::DateTime<chrono::Utc>,
+    submitted_at: deadlib_os::calendar::UtcDateTime,
 ) {
     deadsync_score::runtime_write_logged_ac_submit_scores(
         profile_id,
@@ -1232,7 +1232,9 @@ pub fn update_machine_default_light_brightness(percent: u8, base_common: &Player
 
 pub fn load_profile_for_side(side: PlayerSide) {
     let defaults = crate::runtime_machine_player_defaults();
-    let today = chrono::Local::now().date_naive().to_string();
+    let today = deadlib_os::calendar::CivilDateTime::local_now()
+        .date()
+        .to_string();
     let mut default_profile = crate::default_profile_with_player_options(&defaults.new_profile);
     default_profile.calories_burned_day.clone_from(&today);
     let load = crate::runtime_load_profile_for_side(

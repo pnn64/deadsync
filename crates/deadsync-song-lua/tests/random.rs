@@ -152,11 +152,11 @@ fn explicit_zero_seed_selects_the_current_wall_clock_seed() {
     let mut context = SongLuaCompileContext::new(".", "zero seed");
     context.random_seed = 73;
     let mut runtime = SongRuntime::new(&context).unwrap();
-    let before = chrono::Utc::now().timestamp();
+    let before = deadlib_os::calendar::UtcDateTime::now().timestamp();
     let zero =
         compile(b"math.randomseed(0); return math.random(),math.random(),math.random()").unwrap();
     let actual = runtime.vm_mut().execute(&zero).unwrap().to_vec();
-    let after = chrono::Utc::now().timestamp();
+    let after = deadlib_os::calendar::UtcDateTime::now().timestamp();
     assert!(
         after >= before && after - before < 10,
         "clock changed during test"

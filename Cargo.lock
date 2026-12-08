@@ -670,19 +670,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chrono"
-version = "0.4.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
-dependencies = [
- "iana-time-zone",
- "js-sys",
- "num-traits",
- "wasm-bindgen",
- "windows-link 0.2.1",
-]
-
-[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1295,7 +1282,6 @@ version = "0.1.0"
 name = "deadlib-platform"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "dbus",
  "deadlib-collection",
  "deadlib-hash",
@@ -1552,12 +1538,12 @@ dependencies = [
 name = "deadsync-assets"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "deadlib-assets",
  "deadlib-hash",
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-log",
+ "deadlib-os",
  "deadlib-present",
  "deadlib-render-core",
  "deadlib-text",
@@ -1740,10 +1726,10 @@ dependencies = [
 name = "deadsync-online"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "deadlib-archive",
  "deadlib-log",
  "deadlib-net",
+ "deadlib-os",
  "deadlib-serialize",
  "deadlib-text",
  "deadsync-chart",
@@ -1768,10 +1754,10 @@ dependencies = [
 name = "deadsync-profile"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "deadlib-bincode",
  "deadlib-collection",
  "deadlib-log",
+ "deadlib-os",
  "deadlib-platform",
  "deadsync-chart",
  "deadsync-core",
@@ -1784,8 +1770,8 @@ dependencies = [
 name = "deadsync-profile-gameplay"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "deadlib-log",
+ "deadlib-os",
  "deadsync-chart",
  "deadsync-config",
  "deadsync-core",
@@ -1821,11 +1807,11 @@ dependencies = [
 name = "deadsync-score"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "deadlib-bincode",
  "deadlib-collection",
  "deadlib-hash",
  "deadlib-log",
+ "deadlib-os",
  "deadlib-serialize",
  "deadsync-chart",
  "deadsync-core",
@@ -1938,7 +1924,6 @@ dependencies = [
 name = "deadsync-song-lua"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "deadlib-assets",
  "deadlib-audio-decode",
  "deadlib-collection",
@@ -1948,6 +1933,7 @@ dependencies = [
  "deadlib-log",
  "deadlib-lua",
  "deadlib-math",
+ "deadlib-os",
  "deadlib-present",
  "deadlib-render",
  "deadlib-render-core",
@@ -2011,7 +1997,6 @@ name = "deadsync-theme-simply-love"
 version = "0.6.1602"
 dependencies = [
  "askama",
- "chrono",
  "deadlib-assets",
  "deadlib-collection",
  "deadlib-hash",
@@ -2020,6 +2005,7 @@ dependencies = [
  "deadlib-log",
  "deadlib-lua",
  "deadlib-math",
+ "deadlib-os",
  "deadlib-platform",
  "deadlib-present",
  "deadlib-render",
@@ -2733,30 +2719,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
  "typenum",
-]
-
-[[package]]
-name = "iana-time-zone"
-version = "0.1.65"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
-dependencies = [
- "android_system_properties",
- "core-foundation-sys",
- "iana-time-zone-haiku",
- "js-sys",
- "log",
- "wasm-bindgen",
- "windows-core 0.62.2",
-]
-
-[[package]]
-name = "iana-time-zone-haiku"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
-dependencies = [
- "cc",
 ]
 
 [[package]]
