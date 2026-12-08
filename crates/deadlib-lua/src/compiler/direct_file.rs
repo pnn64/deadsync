@@ -208,6 +208,7 @@ fn emit_admitted_file(
         scanner,
         token,
         condition_mode: false,
+        reserved_control: None,
         negating_logical: false,
         debug_stack: 0,
         debug_extra: 0,
@@ -383,6 +384,7 @@ struct Frontend<'a> {
     scanner: DirectScanner,
     token: DirectToken,
     condition_mode: bool,
+    reserved_control: Option<u8>,
     negating_logical: bool,
     debug_stack: u16,
     debug_extra: u16,
@@ -897,13 +899,26 @@ impl Frontend<'_> {
         depth: u8,
         method: bool,
     ) -> ParseResult<Value> {
-        // Arguments require the callee to be at the top temporary. In a
-        // reserved numeric-for control window the callee instead needs a
-        // separate working base and a subsequent move. Leave that shape to
-        // the complete compiler until it can be lowered without a gap.
-        if !self.compiler.top_temporary(dst) {
+        // A numeric-for control consumes exactly one result, including when
+        // its callee is below the reserved four-register control window.
+        // Mirror the full compiler's separate working call base and move.
+        let result = dst;
+        let outer_next = self.compiler.function.next;
+        let dst = if self.compiler.top_temporary(dst) {
+            dst
+        } else if self.reserved_control == Some(dst)
+            && wanted == 1
+            && !method
+            && name.is_some()
+            && matches!(
+                value,
+                Value::Global(_) | Value::Local(_) | Value::Upvalue(_)
+            )
+        {
+            self.alloc()?
+        } else {
             return Err(DirectError::Fallback);
-        }
+        };
         let call_line = self.token.end_line;
         if self.token.kind == Kind::LParen && self.token.line != self.previous_line {
             return Err(DirectError::Fallback);
@@ -1003,8 +1018,20 @@ impl Frontend<'_> {
         };
         c.record_call_site(name, kind, dst)?;
         let pc = c.emit_direct(Op::Call, dst, argc, wanted)?;
-        c.reset(saved);
-        Ok(Value::Call(dst, pc as u32))
+        if result != dst {
+            c.emit_direct(Op::Move, result, u16::from(dst), 0)?;
+            c.reset(outer_next);
+            // Only a complete scalar control operand uses this relocation.
+            // A suffix or another operator requires the ordinary compiler's
+            // more general work-register/evaluation-order rules.
+            if !matches!(self.token.kind, Kind::Comma | Kind::Do) {
+                return Err(DirectError::Fallback);
+            }
+            Ok(Value::Register(result))
+        } else {
+            c.reset(saved);
+            Ok(Value::Call(dst, pc as u32))
+        }
     }
 
     fn bracket_expression(&mut self, dst: u8, depth: u8) -> ParseResult<u16> {
@@ -1960,6 +1987,7 @@ impl Frontend<'_> {
         let stack = std::mem::take(&mut self.debug_stack);
         let extra = std::mem::take(&mut self.debug_extra);
         let condition = std::mem::take(&mut self.condition_mode);
+        let reserved_control = self.reserved_control.take();
         let negating = std::mem::take(&mut self.negating_logical);
         let last_label = self.last_label.take();
         let nil_run = self.nil_run.take();
@@ -2015,6 +2043,7 @@ impl Frontend<'_> {
         self.debug_stack = stack;
         self.debug_extra = extra;
         self.condition_mode = condition;
+        self.reserved_control = reserved_control;
         self.negating_logical = negating;
         self.last_label = last_label;
         self.nil_run = nil_run;
@@ -2546,7 +2575,10 @@ impl Frontend<'_> {
             }
             return Ok(Value::Number(number).into());
         }
-        self.expression(dst, 0, depth)
+        let previous = self.reserved_control.replace(dst);
+        let value = self.expression(dst, 0, depth);
+        self.reserved_control = previous;
+        value
     }
 
     fn numeric_for_statement(&mut self, depth: u8) -> ParseResult<()> {
@@ -3115,6 +3147,16 @@ fn direct_file_frontend_probe_structural() {
     }
     assert_eq!(mismatches, 0);
     let source = b"for i=f(1),10 do print(i) end";
+    let expected = crate::compile_named(source, name).unwrap();
+    let actual = compile_direct_file(source, ChunkName::Bytes(name), &mut spare)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        crate::chunk51::dump(&actual.data, actual.data.entry as usize).unwrap(),
+        crate::chunk51::dump(&expected.data, expected.data.entry as usize).unwrap()
+    );
+    // A nonterminal relocated call still uses the complete compiler.
+    let source = b"for i=f(1)+1,10 do print(i) end";
     assert!(crate::compile_named(source, name).is_ok());
     assert!(
         compile_direct_file(source, ChunkName::Bytes(name), &mut spare)
@@ -3168,6 +3210,65 @@ fn direct_file_frontend_probe_other_official_sources() {
 
 #[cfg(test)]
 #[test]
+fn direct_file_frontend_probe_reserved_control_calls() {
+    let name = b"=control-calls";
+    let mut spare = Spare::default();
+    let sources: &[&[u8]] = &[
+        b"local sum=0; for i=1,tonumber('3') do sum=sum+i end; return sum",
+        b"local sum=0; for i=tonumber('1'),3,tonumber('1') do sum=sum+i end; return sum",
+        b"local bound=tonumber; local sum=0; for i=1,bound('3') do sum=sum+i end; return sum",
+        b"local values={...}; for i=1,select('#',...) do assert(values[i]==select(i,...)) end; return values[1]",
+        b"local v={...}; for i=1,select('#',...) do assert(v[i]==select(i,...)) end; assert(v[select('#',...)+1]==nil); return true",
+        b"local function f() local function g() for i=f(1),10 do end end end",
+    ];
+    let dump = |program: &Program| {
+        crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
+    };
+    for &source in sources {
+        let general = crate::compile_named(source, name).unwrap();
+        let actual = compile_direct_file(source, ChunkName::Bytes(name), &mut spare)
+            .unwrap()
+            .unwrap_or_else(|| panic!("unexpected fallback: {}", String::from_utf8_lossy(source)));
+        assert_eq!(
+            dump(&actual),
+            dump(&general),
+            "{}",
+            String::from_utf8_lossy(source)
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn relocated_control_calls_do_not_escape_their_expression_or_function() {
+    let name = b"=control-boundaries";
+    let mut spare = Spare::default();
+    let dump = |program: &Program| {
+        crate::chunk51::dump(&program.data, program.data.entry as usize).unwrap()
+    };
+    for source in [
+        b"for j=1,tonumber('2')+1 do end".as_slice(),
+        b"for j=1,(tonumber('2')) do end",
+        b"for j=1,g().limit do end",
+        b"for j=1,g(function() local a,b,c,d = 0; return h(a,b,c,d) end) do end",
+        b"for j=g(function() for k=1,h() do end; return 1 end),2 do end",
+    ] {
+        let expected = crate::compile_named(source, name).unwrap();
+        if let Some(actual) =
+            compile_direct_file(source, ChunkName::Bytes(name), &mut spare).unwrap()
+        {
+            assert_eq!(
+                dump(&actual),
+                dump(&expected),
+                "{}",
+                String::from_utf8_lossy(source)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn direct_file_frontend_probe_recycles_function_pool() {
     assert!(size_of::<Value>() <= 16);
     assert!(size_of::<Expression>() <= 40);
@@ -3202,7 +3303,7 @@ fn direct_file_frontend_probe_recycles_function_pool() {
         }
         assert!(
             compile_direct_file(
-                b"local function f() local function g() for i=f(1),10 do end end end",
+                b"local function f() local function g() for i=f(1)+1,10 do end end end",
                 ChunkName::Bytes(name),
                 &mut spare
             )
