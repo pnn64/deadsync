@@ -5,9 +5,14 @@ use crate::lexer::{DirectScanner, DirectToken};
 pub(crate) enum Literal {
     Scalar(Constant),
     String(Lexeme),
+    Variadic { table_line: Option<u32> },
 }
 
 pub(crate) fn scan(source: &[u8]) -> Result<Option<(Literal, u32, u32)>, Error> {
+    scan_mode::<false>(source)
+}
+
+fn scan_mode<const VARIADIC: bool>(source: &[u8]) -> Result<Option<(Literal, u32, u32)>, Error> {
     if source.len() < 128
         && let Some(tail) = source.strip_prefix(b"return [=")
         && let Some(literal) = scan_short_long_string(source.len(), tail)
@@ -20,14 +25,33 @@ pub(crate) fn scan(source: &[u8]) -> Result<Option<(Literal, u32, u32)>, Error> 
     if token.kind != Kind::Return {
         return Ok(None);
     }
+    let return_line = token.end_line;
     scanner.next(source, &mut token)?;
-    let value_line = token.end_line;
+    let mut value_line = token.end_line;
     let literal = match token.kind {
         Kind::Nil => Literal::Scalar(Constant::Nil),
         Kind::False => Literal::Scalar(Constant::Boolean(false)),
         Kind::True => Literal::Scalar(Constant::Boolean(true)),
         Kind::Number => Literal::Scalar(Constant::Number(token.number())),
         Kind::String => Literal::String(scanner.take_text(token)),
+        Kind::Dots if VARIADIC => Literal::Variadic { table_line: None },
+        Kind::LBrace if VARIADIC => {
+            scanner.next(source, &mut token)?;
+            if token.kind != Kind::Dots {
+                return Ok(None);
+            }
+            scanner.next(source, &mut token)?;
+            if matches!(token.kind, Kind::Comma | Kind::Semi) {
+                scanner.next(source, &mut token)?;
+            }
+            if token.kind != Kind::RBrace {
+                return Ok(None);
+            }
+            value_line = token.end_line;
+            Literal::Variadic {
+                table_line: Some(return_line),
+            }
+        }
         _ => return Ok(None),
     };
     scanner.next(source, &mut token)?;
@@ -79,11 +103,14 @@ pub(crate) fn compile_literal_return(
     name: ChunkName<'_>,
     spare: &mut Spare,
 ) -> Result<Option<Program>, Error> {
-    let (literal, value_line, final_line) = match scan(source) {
+    let (literal, value_line, final_line) = match scan_mode::<true>(source) {
         Ok(Some(literal)) => literal,
         Err(error) if error.kind() == ErrorKind::Memory => return Err(error),
         _ => return Ok(None),
     };
+    if let Literal::Variadic { table_line } = &literal {
+        return compile_variadic_return(name, spare, *table_line, value_line, final_line).map(Some);
+    }
     let (mut prototypes, mut reused, name_storage) = match spare.code.take(3) {
         Some(saved) => saved.into_parts(),
         None => (
@@ -104,6 +131,7 @@ pub(crate) fn compile_literal_return(
             };
             (constant, bytes)
         }
+        Literal::Variadic { .. } => unreachable!("variadic literal published separately"),
     };
     let nil = matches!(constant, Constant::Nil);
     reused.constant_pool.try_replace_one(constant, strings)?;
@@ -175,6 +203,162 @@ pub(crate) fn compile_literal_return(
     let program = Program::try_new_reusing_name(prototypes, 0, name, name_storage)?;
     program.verify()?;
     Ok(Some(program))
+}
+
+// A single open vararg result, optionally collected by a list constructor,
+// needs no constants, names, nested compiler state or expression arena.
+#[inline(never)]
+fn compile_variadic_return(
+    name: ChunkName<'_>,
+    spare: &mut Spare,
+    table_line: Option<u32>,
+    value_line: u32,
+    final_line: u32,
+) -> Result<Program, Error> {
+    use crate::bytecode::{OPEN, OPEN_ARGS};
+    let count = if table_line.is_some() { 5 } else { 3 };
+    let (mut prototypes, mut reused, name_storage) = match spare.code.take(count) {
+        Some(saved) => saved.into_parts(),
+        None => (
+            fallible::with_capacity(1)?,
+            PrototypeBody::default(),
+            Box::default(),
+        ),
+    };
+    reused.constant_pool.try_replace(&mut Vec::new(), &[])?;
+    let instruction = |op, a, b, c| Instruction { op, a, b, c };
+    let meta = |line, gc_live| InstructionMetadata {
+        line,
+        hook_line: line,
+        gc_live,
+    };
+    if let Some(line) = table_line {
+        reused.instructions.try_copy_from(
+            &[
+                instruction(Op::NewTable, 0, 0, 0),
+                instruction(Op::Vararg, 1, 0, OPEN),
+                instruction(Op::SetList, 0, OPEN_ARGS, 1),
+                instruction(Op::Return, 0, 0, 1),
+                instruction(Op::Return, 0, 0, 0),
+            ],
+            &[
+                meta(line, 0x10000),
+                meta(value_line, 0x20001),
+                meta(value_line, 0x20002),
+                meta(value_line, 0x10001),
+                meta(final_line, 0),
+            ],
+        )?;
+    } else {
+        reused.instructions.try_copy_from(
+            &[
+                instruction(Op::Vararg, 0, 0, OPEN),
+                instruction(Op::Return, 0, 0, OPEN),
+                instruction(Op::Return, 0, 0, 0),
+            ],
+            &[
+                meta(value_line, 0x10000),
+                meta(value_line, 0x10001),
+                meta(final_line, 0),
+            ],
+        )?;
+    }
+    let mut lines = [0; 3];
+    let mut n = 0;
+    for line in [table_line.unwrap_or(value_line), value_line, final_line] {
+        if n == 0 || lines[n - 1] != line {
+            lines[n] = line;
+            n += 1;
+        }
+    }
+    let mut debug = reused.debug;
+    debug.stack = 2;
+    debug.storage.try_replace(
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &lines[..n],
+        &DebugNames::default(),
+        &[],
+    )?;
+    prototypes.push(Prototype::new(
+        PrototypeBody {
+            instructions: reused.instructions,
+            constant_pool: reused.constant_pool,
+            gc_maps: RegisterMaps::Prefix {
+                start: 0,
+                len: if table_line.is_some() { 3 } else { 2 },
+            },
+            registers: 2,
+            vararg: true,
+            debug,
+            ..PrototypeBody::default()
+        },
+        [0; 2],
+    ));
+    let program = Program::try_new_reusing_name(prototypes, 0, name, name_storage)?;
+    program.verify()?;
+    Ok(program)
+}
+
+#[cfg(test)]
+#[test]
+fn minimal_variadic_returns_match_general_code_metadata_and_native_dump() {
+    let mut spare = Spare::default();
+    for source in [
+        b"return ...".as_slice(),
+        b"return {...}",
+        b"return \n {\n ...\n } ;",
+        b"return \n ...\n;",
+        b"return { ... , }",
+        b"return { ... ; }",
+        b"return {\n ... --comment\n}",
+        b"-- leading\r\nreturn -- comment\n{...}\n;",
+        b"return ... -- trailing\n",
+        b"return { --[[ x ]] ... ; --[[ y ]] }",
+    ] {
+        let general = crate::compile_named(source, b"=variadic").unwrap();
+        let direct = compile_literal_return(source, ChunkName::Bytes(b"=variadic"), &mut spare)
+            .unwrap()
+            .expect("direct variadic return");
+        let got = &direct.data.prototypes[0];
+        let expected = &general.data.prototypes[0];
+        assert_eq!(got.code().len(), expected.code().len(), "{source:?}");
+        for (i, j) in got.code().iter().zip(expected.code()) {
+            assert_eq!((i.op, i.a, i.b, i.c), (j.op, j.a, j.b, j.c), "{source:?}");
+        }
+        assert!(
+            got.metadata()
+                .iter()
+                .zip(expected.metadata().iter())
+                .all(|(a, b)| (a.line, a.hook_line, a.gc_live) == (b.line, b.hook_line, b.gc_live)),
+            "{source:?}"
+        );
+        assert!(got.gc_maps.iter().eq(expected.gc_maps.iter()));
+        assert_eq!(got.debug.active_lines(), expected.debug.active_lines());
+        assert!(got.constants().is_empty());
+        assert_eq!(
+            crate::chunk51::dump(&direct.data, 0).unwrap(),
+            crate::chunk51::dump(&general.data, 0).unwrap(),
+            "{source:?}"
+        );
+    }
+    for bad in [
+        b"return {...,1}".as_slice(),
+        b"return ..., 1",
+        b"return {...,;}",
+        b"return {...} extra",
+        b"return (...)",
+    ] {
+        assert!(
+            compile_literal_return(bad, ChunkName::Bytes(b"=variadic"), &mut spare)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let mut vm = crate::Vm::new();
+    let p=crate::compile(b"local f=assert(loadstring('return {...}'));local a=f(1,nil,3);assert(a[1]==1 and a[2]==nil and a[3]==3);local g=assert(loadstring('return ...'));local x,y,z=g(1,nil,3);assert(x==1 and y==nil and z==3);return true").unwrap();
+    assert_eq!(vm.execute(&p).unwrap(), &[crate::Value::Boolean(true)]);
 }
 
 #[cfg(test)]
