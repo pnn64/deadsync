@@ -440,6 +440,18 @@ pub(super) fn compile(
     compile_named(source, ChunkName::Bytes(name), depth, spare)
 }
 
+#[inline]
+fn contains_ellipsis(mut bytes: &[u8]) -> bool {
+    while let Some(dot) = crate::pattern::find_byte(bytes, b'.') {
+        let tail = &bytes[dot + 1..];
+        if tail.starts_with(b"..") {
+            return true;
+        }
+        bytes = tail;
+    }
+    false
+}
+
 fn compile_named(
     source: &[u8],
     name: ChunkName<'_>,
@@ -472,6 +484,20 @@ fn compile_named(
     if let Some(program) = spare.find_text(source, name, depth, parse_locale, preamble.as_ref()) {
         return program;
     }
+    let file_direct =
+        (128..=16 * 1024).contains(&source.len()) && depth <= 96 && preamble.is_none();
+    // The tiny closed-chunk emitter does not parse open varargs. A medium
+    // source containing their spelling can try the complete emitter first;
+    // quoted/comment occurrences remain harmless because either path can
+    // decline, and both preserve the ordinary parser as final authority.
+    let prefer_file = file_direct && source.len() <= 2048 && contains_ellipsis(source);
+    if prefer_file
+        && let Some(program) =
+            crate::compiler::compile_direct_file(source, name, &mut spare.compiler)?
+        && parse_locale == crate::locale::revision()
+    {
+        return Ok(program);
+    }
     // Large sources qualify only for direct numeric table emission.
     if depth <= 96
         && let Some(program) = crate::compiler::compile_direct(source, name, &mut spare.compiler)?
@@ -481,9 +507,8 @@ fn compile_named(
     // A complete in-memory source, like an owned closed file, has no
     // reader callback that can observe incremental parser state. Keep the
     // short dynamic emitter and existing reusable source templates first.
-    if (128..=16 * 1024).contains(&source.len())
-        && depth <= 96
-        && preamble.is_none()
+    if file_direct
+        && !prefer_file
         && let Some(program) =
             crate::compiler::compile_direct_file(source, name, &mut spare.compiler)?
         && parse_locale == crate::locale::revision()
@@ -2271,4 +2296,28 @@ fn first_closed_file_needs_no_persistent_loading_continuation() {
     let mut vm = Vm::new();
     assert!(vm.load_file(Some(path)).is_err());
     assert!(vm.loads.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn variadic_frontend_preference_preserves_complete_source_and_fallbacks() {
+    for mut source in [
+        b"local t={...}; for i=1,select('#',...) do assert(t[i]==select(i,...)) end; return t[1]"
+            .to_vec(),
+        b"local text='...'; local n=3; return n".to_vec(),
+        b"local text=1; -- ... in a comment\nreturn text".to_vec(),
+    ] {
+        source.extend_from_slice(b"\n-- Medium complete source with comments exercising ordinary admission. This is not part of the compiled body.\n");
+        assert!((128..2048).contains(&source.len()) && contains_ellipsis(&source));
+        let name = b"=variadic-order";
+        let expected = crate::compile_named(&source, name).unwrap();
+        let actual =
+            compile_named(&source, ChunkName::Bytes(name), 0, &mut Spare::default()).unwrap();
+        assert_eq!(
+            crate::chunk51::dump(&actual.data, 0).unwrap(),
+            crate::chunk51::dump(&expected.data, 0).unwrap()
+        );
+    }
+    assert!(!contains_ellipsis(b"a.b .. c"));
+    assert!(contains_ellipsis(b"a..."));
 }
