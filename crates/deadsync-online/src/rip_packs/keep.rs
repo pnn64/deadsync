@@ -44,7 +44,7 @@ use crate::network;
 use crate::pack_archive::{self, ArchiveError, PackIndex};
 use crate::smo_songs::{self, PackCache};
 use crate::stepmaniaonline::{self, PackInfo, StepManiaOnlineError};
-use chrono::{Local, NaiveDate};
+use deadlib_os::calendar::{CivilDateTime, Date};
 use deadsync_chart::song::ITG_SYNC_OFFSET_SECONDS;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -168,7 +168,7 @@ fn keep(job: &KeepJob) -> Result<PathBuf, String> {
     // all fail has still used it. Unsaved, it is still unique on disk once
     // the pack lands, so a history that cannot be written does not stop it.
     let number = next_number(read_history(&job.history), &job.songs_root);
-    let day = Local::now().date_naive();
+    let day = CivilDateTime::local_now().date();
     let folder = booster_folder_name(number, day);
     if let Err(error) = write_history(&job.history, number) {
         deadlib_log::warn!("Could not save the booster count: {error}");
@@ -411,12 +411,8 @@ fn next_number(history: u32, songs_root: &Path) -> u32 {
     history.max(on_disk).saturating_add(1)
 }
 
-fn booster_folder_name(number: u32, day: NaiveDate) -> String {
-    format!(
-        "{}{number} - {}",
-        super::BOOSTER_PREFIX,
-        day.format("%Y-%m-%d")
-    )
+fn booster_folder_name(number: u32, day: Date) -> String {
+    format!("{}{number} - {}", super::BOOSTER_PREFIX, day)
 }
 
 /// What an earlier run was doing when it was closed: a song's download and
@@ -867,7 +863,7 @@ fn commit_booster(
 /// what the site takes -- the pack's number and day, its eras and Expert
 /// range, and for each card that landed its picture's name (`-` for none)
 /// and its meter.
-fn banner_url(number: u32, day: NaiveDate, options: &RipOptions, landed: &[&RipSong]) -> String {
+fn banner_url(number: u32, day: Date, options: &RipOptions, landed: &[&RipSong]) -> String {
     let eras: Vec<&str> = options.limiting_eras().into_iter().map(era_key).collect();
     let art: Vec<&str> = landed
         .iter()
@@ -876,7 +872,7 @@ fn banner_url(number: u32, day: NaiveDate, options: &RipOptions, landed: &[&RipS
     let meters: Vec<String> = landed.iter().map(|song| song.meter.to_string()).collect();
     format!(
         "{BANNER_URL}?n={number}&d={}&e={}&lo={}&hi={}&a={}&m={}",
-        day.format("%Y-%m-%d"),
+        day,
         eras.join(","),
         options.lo,
         options.hi,
@@ -959,8 +955,8 @@ mod tests {
         }
     }
 
-    fn day(year: i32, month: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(year, month, day).expect("a real day")
+    fn day(year: i32, month: u32, day: u32) -> Date {
+        Date::new(year, month, day).expect("a real day")
     }
 
     /// A fetched song in the scratch folder: one simfile.

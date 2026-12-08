@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+use deadlib_os::calendar::{DateFormat, LocalDateTime};
 use std::sync::Arc;
 
 /// Retained footer clock shared by the Evaluation screen family.
@@ -18,22 +18,22 @@ pub struct FooterClock {
 
 impl FooterClock {
     pub(crate) fn new() -> Self {
-        Self::at(Local::now())
+        Self::at(LocalDateTime::now())
     }
 
-    fn at(now: DateTime<Local>) -> Self {
+    fn at(now: LocalDateTime) -> Self {
         Self {
             check_elapsed: 0.0,
             minute: now.timestamp().div_euclid(60),
-            text: Arc::from(now.format("%Y/%m/%d %H:%M").to_string()),
+            text: Arc::from(now.format(DateFormat::Footer).as_str()),
         }
     }
 
     pub(crate) fn update(&mut self, dt: f32) {
-        self.update_with(dt, Local::now);
+        self.update_with(dt, LocalDateTime::now);
     }
 
-    fn update_with(&mut self, dt: f32, now: impl FnOnce() -> DateTime<Local>) {
+    fn update_with(&mut self, dt: f32, now: impl FnOnce() -> LocalDateTime) {
         if dt.is_finite() && dt > 0.0 {
             self.check_elapsed += dt;
         }
@@ -48,7 +48,7 @@ impl FooterClock {
             return;
         }
         self.minute = minute;
-        self.text = Arc::from(now.format("%Y/%m/%d %H:%M").to_string());
+        self.text = Arc::from(now.format(DateFormat::Footer).as_str());
     }
 
     #[inline(always)]
@@ -60,19 +60,12 @@ impl FooterClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn reads_once_per_second_and_formats_once_per_minute() {
-        let first = Local.timestamp_opt(0, 0).single().expect("valid timestamp");
-        let same_minute = Local
-            .timestamp_opt(30, 0)
-            .single()
-            .expect("valid timestamp");
-        let next_minute = Local
-            .timestamp_opt(60, 0)
-            .single()
-            .expect("valid timestamp");
+        let first = LocalDateTime::from_timestamp(0, 0).expect("valid timestamp");
+        let same_minute = LocalDateTime::from_timestamp(30, 0).expect("valid timestamp");
+        let next_minute = LocalDateTime::from_timestamp(60, 0).expect("valid timestamp");
         let mut clock = FooterClock::at(first);
         let first_text = Arc::clone(clock.text());
 
@@ -95,13 +88,13 @@ mod tests {
         assert!(!Arc::ptr_eq(clock.text(), &first_text));
         assert_eq!(
             clock.text().as_ref(),
-            next_minute.format("%Y/%m/%d %H:%M").to_string()
+            next_minute.format(DateFormat::Footer).as_str().to_owned()
         );
     }
 
     #[test]
     fn ignores_non_positive_and_invalid_deltas() {
-        let first = Local.timestamp_opt(0, 0).single().expect("valid timestamp");
+        let first = LocalDateTime::from_timestamp(0, 0).expect("valid timestamp");
         let mut clock = FooterClock::at(first);
 
         for dt in [0.0, -1.0, f32::NAN, f32::INFINITY] {

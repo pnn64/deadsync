@@ -5,7 +5,7 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
-chrono = "0.4.45"
+deadlib-os = { path = "../deadlib-os" }
 deadsync-config = { path = "../deadsync-config" }
 deadsync-chart = { path = "../deadsync-chart" }
 deadsync-core = { path = "../deadsync-core" }

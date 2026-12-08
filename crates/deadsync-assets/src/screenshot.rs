@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Local};
+use deadlib_os::calendar::{CivilDateTime, DateFormat};
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -252,18 +252,18 @@ pub fn save_screenshot_image(
     image: &deadlib_image::RgbaImage,
     song_info: Option<(&str, Option<u32>)>,
 ) -> Result<PathBuf, ScreenshotSaveError> {
-    let now = Local::now();
+    let now = CivilDateTime::local_now();
     let dir = screenshot_month_dir(root, now);
     std::fs::create_dir_all(&dir)?;
 
-    let stamp = now.format("%Y-%m-%d_%H%M%S").to_string();
-    let stem = screenshot_file_stem(&stamp, song_info);
+    let stamp = now.format(DateFormat::FileStamp);
+    let stem = screenshot_file_stem(stamp.as_str(), song_info);
     let path = allocate_screenshot_path(&dir, &stem)?;
     deadlib_image_io::save_png(&path, image)?;
     Ok(path)
 }
 
-fn screenshot_month_dir(root: &Path, now: DateTime<Local>) -> PathBuf {
+fn screenshot_month_dir(root: &Path, now: CivilDateTime) -> PathBuf {
     let month_idx = now.month0() as usize;
     let month_name = MONTH_NAMES.get(month_idx).copied().unwrap_or("Unknown");
     root.join(format!("{:04}", now.year()))

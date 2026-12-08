@@ -31,7 +31,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use chrono::{Datelike, Utc};
+use deadlib_os::calendar::Date;
 use deadlib_text::unicode::{is_combining_mark, nfkc};
 
 use super::lists::{ChartFirsts, PackDates};
@@ -151,7 +151,7 @@ const fn year_of(day: u32) -> u32 {
 /// Today, UTC, as `YYYYMMDD`.
 #[must_use]
 pub(super) fn today() -> u32 {
-    let now = Utc::now().date_naive();
+    let now = Date::utc_today();
     u32::try_from(now.year()).unwrap_or(0) * 10_000 + now.month() * 100 + now.day()
 }
 

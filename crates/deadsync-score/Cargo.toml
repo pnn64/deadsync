@@ -7,7 +7,7 @@ license = "GPL-3.0"
 [dependencies]
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 bincode = { package = "deadlib-bincode", version = "=2.0.1", path = "../deadlib-bincode" }
-chrono = "0.4.45"
+deadlib-os = { path = "../deadlib-os" }
 deadsync-chart = { path = "../deadsync-chart" }
 deadsync-core = { path = "../deadsync-core" }
 deadsync-rules = { path = "../deadsync-rules" }

@@ -7,7 +7,6 @@ license = "GPL-3.0"
 [dependencies]
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-collection = { path = "../deadlib-collection" }
-chrono = "0.4.45"
 deadlib-os = { path = "../deadlib-os" }
 deadlib-log = { path = "../deadlib-log" }
 log = "0.4.35"

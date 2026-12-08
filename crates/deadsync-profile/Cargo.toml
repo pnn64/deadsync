@@ -7,7 +7,7 @@ license = "GPL-3.0"
 [dependencies]
 bincode = { package = "deadlib-bincode", version = "=2.0.1", path = "../deadlib-bincode" }
 deadlib-collection = { path = "../deadlib-collection" }
-chrono = "0.4.45"
+deadlib-os = { path = "../deadlib-os" }
 deadlib-platform = { path = "../deadlib-platform" }
 deadlib-log = { path = "../deadlib-log" }
 uuid = { version = "1.29.0", features = ["v4", "v5"] }

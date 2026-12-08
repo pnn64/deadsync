@@ -6,7 +6,7 @@ mod native_actor_inventory;
 mod native_json_reference;
 
 use super::*;
-use chrono::{Datelike, Local};
+use deadlib_os::calendar::CivilDateTime;
 use deadlib_present::actors::{TextAlign, TextAttribute};
 use deadlib_present::anim::{EffectClock, EffectMode};
 use std::{
@@ -6862,7 +6862,7 @@ return Def.ActorFrame{}
         .map(|value| value.parse::<i32>().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(parts.len(), 6);
-    let now = Local::now();
+    let now = CivilDateTime::local_now();
     assert_eq!(parts[0], now.year());
     assert_eq!(parts[1], now.month0() as i32);
     assert_eq!(parts[2], now.day() as i32);

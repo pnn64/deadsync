@@ -1274,7 +1274,9 @@ where
     RuntimeProfile:
         Deref<Target = deadsync_profile::Profile> + deadsync_gameplay::GameplayProfileData,
 {
-    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let date = deadlib_os::calendar::CivilDateTime::local_now()
+        .date()
+        .to_string();
     let song = gs.song();
     let song_dir = deadsync_score::itl_song_dir(song);
     let group_name = deadsync_simfile::runtime_cache::song_pack_group_for_song(song);

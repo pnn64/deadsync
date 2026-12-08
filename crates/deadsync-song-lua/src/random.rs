@@ -41,7 +41,7 @@ impl Drop for RandomSnapshot {
 fn effective_seed(seed: i32) -> u32 {
     // Match the established song API: an explicit zero selects wall time.
     if seed == 0 {
-        chrono::Utc::now().timestamp() as u32
+        deadlib_os::calendar::UtcDateTime::now().timestamp() as u32
     } else {
         seed as u32
     }

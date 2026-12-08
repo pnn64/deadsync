@@ -1,6 +1,6 @@
 use bincode::{Decode, Encode};
 use deadlib_collection::bit_mask;
-use chrono::{Datelike, Local};
+use deadlib_os::calendar::CivilDateTime;
 use deadlib_platform::atomic_write::{AtomicFile, write_atomic};
 use deadsync_core::session_flow::{GameFlag, MachinePreferredPlayMode, MachinePreferredPlayStyle};
 use deadsync_rules::judgment::JudgeGrade;
@@ -3717,7 +3717,7 @@ pub fn create_local_profile_dir(
     profile.weight_pounds = 0;
     profile.birth_year = 0;
     profile.ignore_step_count_calories = false;
-    profile.calories_burned_day = Local::now().date_naive().to_string();
+    profile.calories_burned_day = CivilDateTime::local_now().date().to_string();
     profile.calories_burned_today = 0.0;
 
     write_profile_ini_dir(&dir, &id, &profile)?;
@@ -3783,7 +3783,7 @@ pub fn create_local_profile_from_import_dir(
         weight_pounds: clamp_weight_pounds(data.weight_pounds.min(i32::MAX as u32) as i32),
         birth_year: data.birth_year.min(i32::MAX as u32) as i32,
         ignore_step_count_calories: data.ignore_step_count_calories,
-        calories_burned_day: Local::now().date_naive().to_string(),
+        calories_burned_day: CivilDateTime::local_now().date().to_string(),
         calories_burned_today: 0.0,
         player_options_singles: data.options_singles.clone(),
         player_options_doubles: data.options_doubles.clone(),
@@ -10708,7 +10708,7 @@ impl Profile {
     #[inline(always)]
     #[must_use]
     pub fn age_years(&self) -> i32 {
-        self.age_years_for(Local::now().year())
+        self.age_years_for(CivilDateTime::local_now().year())
     }
 
     #[inline(always)]

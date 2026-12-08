@@ -103,9 +103,9 @@ members = [
     "crates/deadlib-video-vp9",
     "tools/audio-backend-probe",
 ]
-# Shader generation, JSON reference checks and Unicode table regeneration are
+# Shader generation, JSON/calendar reference checks and Unicode table regeneration are
 # opt-in developer tools with isolated dependency graphs.
-exclude = ["tools/vulkan-shaders", "tools/json-reference", "tools/unicode-tablegen"]
+exclude = ["tools/vulkan-shaders", "tools/json-reference", "tools/unicode-tablegen", "tools/calendar-reference"]
 resolver = "3"
 
 # Single source of truth for the application version. The root `deadsync`

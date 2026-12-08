@@ -1,5 +1,5 @@
 use bincode::{Decode, Encode};
-use chrono::{DateTime, TimeZone, Utc};
+use deadlib_os::calendar::{UtcDateTime, parse_rfc3339};
 use deadsync_core::input::InputSource;
 use deadsync_core::note::NoteType;
 use deadsync_core::song_time::{SongTimeNs, song_time_ns_from_seconds, song_time_ns_invalid};
@@ -395,7 +395,7 @@ impl AcScoreCacheState {
         ex_percent: f64,
         hard_ex_percent: f64,
         is_fail: bool,
-        submitted_at: DateTime<Utc>,
+        submitted_at: UtcDateTime,
     ) -> Option<Arc<HashMap<String, ArrowCloudScores>>> {
         let new_scores = ArrowCloudScores {
             itg: arrowcloud_score_from_submit_percent(itg_percent, is_fail, submitted_at),
@@ -1253,7 +1253,7 @@ pub fn runtime_merge_ac_submit_scores(
     ex_percent: f64,
     hard_ex_percent: f64,
     is_fail: bool,
-    submitted_at: DateTime<Utc>,
+    submitted_at: UtcDateTime,
     score_paths: ProfilePathsFn,
 ) -> ScoreCacheRuntimeResult {
     let mut result = runtime_ensure_ac_score_cache_loaded(profile_id, score_paths);
@@ -1288,7 +1288,7 @@ pub fn runtime_write_ac_submit_scores(
     ex_percent: f64,
     hard_ex_percent: f64,
     is_fail: bool,
-    submitted_at: DateTime<Utc>,
+    submitted_at: UtcDateTime,
     score_paths: ProfilePathsFn,
 ) -> Vec<(ScoreCacheRuntimeKind, ScoreCacheRuntimeResult)> {
     vec![(
@@ -1379,7 +1379,7 @@ pub fn runtime_write_logged_ac_submit_scores(
     ex_percent: f64,
     hard_ex_percent: f64,
     is_fail: bool,
-    submitted_at: DateTime<Utc>,
+    submitted_at: UtcDateTime,
     score_paths: ProfilePathsFn,
 ) {
     log_score_cache_results(runtime_write_ac_submit_scores(
@@ -2956,7 +2956,7 @@ pub struct ArrowCloudScore {
     /// 0.0..=1.0, from the API percent divided by 100.
     pub score_percent: f64,
     pub server_grade: Option<ArrowCloudServerGrade>,
-    pub played_at: Option<DateTime<Utc>>,
+    pub played_at: Option<UtcDateTime>,
     pub play_id: Option<i64>,
     pub is_fail: bool,
 }
@@ -2986,7 +2986,7 @@ impl<C> Decode<C> for ArrowCloudScore {
         let played_at_ms = Option::<i64>::decode(decoder)?;
         let play_id = Option::<i64>::decode(decoder)?;
         let is_fail = bool::decode(decoder)?;
-        let played_at = played_at_ms.and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+        let played_at = played_at_ms.and_then(|ms| UtcDateTime::from_millis(ms));
         Ok(Self {
             score_percent,
             server_grade,
@@ -3055,53 +3055,6 @@ impl ArrowCloudScores {
     }
 }
 
-#[inline]
-fn arrowcloud_canonical_utc(date: &str) -> Option<DateTime<Utc>> {
-    let bytes = date.as_bytes();
-    if (bytes.len() == 20 || bytes.len() == 24)
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes[10] == b'T'
-        && bytes[13] == b':'
-        && bytes[16] == b':'
-        && bytes[bytes.len() - 1] == b'Z'
-        && (bytes.len() == 20 || bytes[19] == b'.')
-        && bytes[5] <= b'1'
-        && bytes[17] < b'6'
-    {
-        let digits = |part: &[u8]| {
-            part.iter().try_fold(0u32, |value, &byte| {
-                byte.is_ascii_digit()
-                    .then(|| value * 10 + u32::from(byte - b'0'))
-            })
-        };
-        let canonical = || {
-            let year = digits(&bytes[..4])?;
-            let month = digits(&bytes[5..7])?;
-            let day = digits(&bytes[8..10])?;
-            let hour = digits(&bytes[11..13])?;
-            let minute = digits(&bytes[14..16])?;
-            let second = digits(&bytes[17..19])?;
-            let millis = if bytes.len() == 24 {
-                digits(&bytes[20..23])?
-            } else {
-                0
-            };
-            // Chrono's general parser retains its leap-second representation.
-            if second >= 60 {
-                return None;
-            }
-            chrono::NaiveDate::from_ymd_opt(year as i32, month, day)?
-                .and_hms_milli_opt(hour, minute, second, millis)
-                .map(|time| time.and_utc())
-        };
-        if let Some(parsed) = canonical() {
-            return Some(parsed);
-        }
-    }
-    None
-}
-
 pub fn arrowcloud_score_from_retrieve_fields(
     score: Option<f64>,
     grade: Option<&str>,
@@ -3111,13 +3064,7 @@ pub fn arrowcloud_score_from_retrieve_fields(
 ) -> Option<ArrowCloudScore> {
     let percent_0_100 = score?.clamp(0.0, 100.0);
     let server_grade = grade.and_then(ArrowCloudServerGrade::from_server_str);
-    let played_at = date.and_then(|date| {
-        arrowcloud_canonical_utc(date).or_else(|| {
-            DateTime::parse_from_rfc3339(date)
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc))
-        })
-    });
+    let played_at = date.and_then(parse_rfc3339);
     Some(ArrowCloudScore {
         score_percent: percent_0_100 / 100.0,
         server_grade,
@@ -3131,7 +3078,7 @@ pub fn arrowcloud_score_from_retrieve_fields(
 pub fn arrowcloud_score_from_submit_percent(
     percent_0_100: f64,
     is_fail: bool,
-    submitted_at: DateTime<Utc>,
+    submitted_at: UtcDateTime,
 ) -> Option<ArrowCloudScore> {
     if !percent_0_100.is_finite() {
         return None;
@@ -7970,7 +7917,7 @@ mod tests {
                 itg: Some(ArrowCloudScore {
                     score_percent: 0.9,
                     server_grade: None,
-                    played_at: Some(Utc.timestamp_opt(1, 0).unwrap()),
+                    played_at: Some(UtcDateTime::from_timestamp(1, 0).unwrap()),
                     play_id: Some(1),
                     is_fail: false,
                 }),
@@ -10186,7 +10133,7 @@ mod tests {
 
     #[test]
     fn arrowcloud_submit_percent_clamps_and_rejects_nan() {
-        let submitted_at = Utc.timestamp_millis_opt(1_777_835_417_504).unwrap();
+        let submitted_at = UtcDateTime::from_millis(1_777_835_417_504).unwrap();
         let score = arrowcloud_score_from_submit_percent(120.0, false, submitted_at)
             .expect("finite submit percent should decode");
 
@@ -11621,7 +11568,7 @@ mod tests {
         let original = ArrowCloudScore {
             score_percent: 0.9989,
             server_grade: Some(ArrowCloudServerGrade::Tristar),
-            played_at: Some(Utc.timestamp_millis_opt(1_777_835_417_504).unwrap()),
+            played_at: Some(UtcDateTime::from_millis(1_777_835_417_504).unwrap()),
             play_id: Some(12345),
             is_fail: false,
         };
@@ -11663,7 +11610,7 @@ mod tests {
             itg: arrowcloud_score_from_submit_percent(
                 98.5,
                 false,
-                Utc.timestamp_opt(1, 0).unwrap(),
+                UtcDateTime::from_timestamp(1, 0).unwrap(),
             ),
             ..ArrowCloudScores::default()
         };
