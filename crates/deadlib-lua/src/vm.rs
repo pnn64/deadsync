@@ -1879,6 +1879,31 @@ impl Vm {
             return true;
         }
         if prototype.vararg {
+            // The forwarding decoders both reject an instruction outside
+            // their union on a compulsory straight-line prefix. Stop before
+            // any branch/return/relay: a later instruction might not execute.
+            // The fixed-return and numeric-leaf decoders reject varargs
+            // outright, so these closures can enter the normal frame directly.
+            for i in code.iter().take(12) {
+                match i.op {
+                    Op::Return | Op::TailCall | Op::Jump | Op::JumpTrue | Op::JumpFalse => {
+                        return false;
+                    }
+                    Op::Move if i.c == 0 => {}
+                    Op::Load if i.b == 0 => {}
+                    Op::GetUpvalue
+                    | Op::Vararg
+                    | Op::Close
+                    | Op::Neg
+                    | Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::Mod
+                    | Op::Pow => {}
+                    _ => return true,
+                }
+            }
             return false;
         }
         !code
@@ -3804,4 +3829,34 @@ fn compatibility_argument_prefix_preserves_nil_tail_and_hashed_holes() {
         let mut vm = create().unwrap();
         assert_eq!(vm.execute(&program).unwrap(), [Value::Boolean(true)]);
     }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn vararg_admission_retains_forwarding_and_skips_impossible_decoders() {
+    let mut vm = Vm::new();
+    vm.execute(&crate::compile(b"function materialize(...) return {...} end; function dynamic(...) if select('#',...)>0 then return ... end end; function drop1(a,...) return ... end; function add(...) local a,b=...; return a+b end").unwrap()).unwrap();
+    for (name, ordinary) in [
+        (b"materialize".as_slice(), true),
+        (b"dynamic".as_slice(), true),
+        (b"drop1".as_slice(), false),
+        (b"add".as_slice(), false),
+    ] {
+        let Value::Function(f) = vm.get_global(name).unwrap() else {
+            panic!("function");
+        };
+        assert_eq!(
+            vm.functions[slot_index(f.0)].upvalues.ordinary_call,
+            ordinary,
+            "{name:?}"
+        );
+        if ordinary {
+            for count in 0..=8 {
+                assert!(forwarding::Plan::build(&vm, f, count).is_none());
+                assert!(forwarding::numeric::Plan::build(&vm, f, count).is_none());
+            }
+        }
+    }
+    let p=crate::compile(b"local a=materialize(1,nil,3); assert(a[1]==1 and a[2]==nil and a[3]==3); assert(dynamic(4)==4 and drop1(1,2)==2 and add(2,3)==5);return 11").unwrap();
+    assert_eq!(vm.execute(&p).unwrap(), &[Value::Number(11.0)]);
 }
