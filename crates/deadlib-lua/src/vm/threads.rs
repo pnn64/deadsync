@@ -541,19 +541,85 @@ impl Vm {
             &mut outgoing.active_native,
             &mut incoming.active_native,
         );
-        rotate_thread_field(
-            &mut self.substitutions,
-            &mut outgoing.substitutions,
-            &mut incoming.substitutions,
-        );
-        rotate_thread_field(&mut self.sorts, &mut outgoing.sorts, &mut incoming.sorts);
-        rotate_thread_field(&mut self.loads, &mut outgoing.loads, &mut incoming.loads);
-        rotate_thread_field(
-            &mut self.tracebacks,
-            &mut outgoing.tracebacks,
-            &mut incoming.tracebacks,
-        );
-        rotate_thread_field(&mut self.hooks, &mut outgoing.hooks, &mut incoming.hooks);
+        // Empty global vectors have no storage, no elements and no distinct
+        // allocator domain to transfer. Most coroutine switches need only
+        // the actual Lua registers/frames and the scalar control fields.
+        let cold_capacity = self.substitutions.capacity()
+            | outgoing.substitutions.capacity()
+            | incoming.substitutions.capacity()
+            | self.sorts.capacity()
+            | outgoing.sorts.capacity()
+            | incoming.sorts.capacity()
+            | self.loads.capacity()
+            | outgoing.loads.capacity()
+            | incoming.loads.capacity()
+            | self.tracebacks.capacity()
+            | outgoing.tracebacks.capacity()
+            | incoming.tracebacks.capacity();
+        if cold_capacity != 0 || !self.registers.memory().uses_global_allocator() {
+            rotate_thread_field(
+                &mut self.substitutions,
+                &mut outgoing.substitutions,
+                &mut incoming.substitutions,
+            );
+            rotate_thread_field(&mut self.sorts, &mut outgoing.sorts, &mut incoming.sorts);
+            rotate_thread_field(&mut self.loads, &mut outgoing.loads, &mut incoming.loads);
+            rotate_thread_field(
+                &mut self.tracebacks,
+                &mut outgoing.tracebacks,
+                &mut incoming.tracebacks,
+            );
+        } else {
+            #[cfg(debug_assertions)]
+            {
+                debug_assert!(
+                    self.substitutions.is_empty()
+                        && self.substitutions.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    outgoing.substitutions.is_empty()
+                        && outgoing.substitutions.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    incoming.substitutions.is_empty()
+                        && incoming.substitutions.memory().uses_global_allocator()
+                );
+                debug_assert!(self.sorts.is_empty() && self.sorts.memory().uses_global_allocator());
+                debug_assert!(
+                    outgoing.sorts.is_empty() && outgoing.sorts.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    incoming.sorts.is_empty() && incoming.sorts.memory().uses_global_allocator()
+                );
+                debug_assert!(self.loads.is_empty() && self.loads.memory().uses_global_allocator());
+                debug_assert!(
+                    outgoing.loads.is_empty() && outgoing.loads.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    incoming.loads.is_empty() && incoming.loads.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    self.tracebacks.is_empty() && self.tracebacks.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    outgoing.tracebacks.is_empty()
+                        && outgoing.tracebacks.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    incoming.tracebacks.is_empty()
+                        && incoming.tracebacks.memory().uses_global_allocator()
+                );
+            }
+        }
+        // Three untouched global records own no hook controls or storage.
+        // Their placeholders are interchangeable; all used/custom records
+        // retain their exact three-way ownership rotation.
+        if !(self.hooks.untouched_global()
+            && outgoing.hooks.untouched_global()
+            && incoming.hooks.untouched_global())
+        {
+            rotate_thread_field(&mut self.hooks, &mut outgoing.hooks, &mut incoming.hooks);
+        }
         exchange(line, &mut outgoing.line, &mut incoming.line);
         self.thread = id;
     }

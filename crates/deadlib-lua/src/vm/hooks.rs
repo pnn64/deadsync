@@ -70,19 +70,70 @@ pub(super) struct Hooks {
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) enum Callback {
-    #[default]
     None,
     Lua,
     Host(u64),
+    // Semantically no installed hook, but no allocation or non-default
+    // control has ever belonged to this global record. Retire this state
+    // before installation, activation, scratch reservation or finalization.
+    #[default]
+    Pristine,
 }
 impl Hooks {
     pub fn new_in(memory: Memory) -> Self {
         Self {
+            callback: if memory.uses_global_allocator() {
+                Callback::Pristine
+            } else {
+                Callback::None
+            },
             hidden: Buffer::new_in(memory.clone()),
             popped: Buffer::new_in(memory),
             ..Self::default()
         }
     }
+    #[inline]
+    pub(super) fn mark_used(&mut self) {
+        if matches!(self.callback, Callback::Pristine) {
+            self.callback = Callback::None;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn untouched_global(&self) -> bool {
+        if !matches!(self.callback, Callback::Pristine) {
+            return false;
+        }
+        // Keep the ownership invariant executable in debug tests. No
+        // ignored stale control or retained allocation may cross threads.
+        debug_assert!(
+            matches!(self.callback, Callback::Pristine)
+                && self.mask == 0
+                && self.count == 0
+                && self.ticks == 0
+                && self.host_running.is_none()
+                && self.host_owner.is_none()
+                && self.hidden_start == 0
+                && self.hidden.capacity() == 0
+                && self.hidden.memory().uses_global_allocator()
+                && self.popped_start == 0
+                && self.popped.capacity() == 0
+                && self.popped.memory().uses_global_allocator()
+                && !self.yielding
+                && self.yield_base == 0
+                && self.yield_end == 0
+                && self.yield_owner.is_none()
+                && self.resumed_top.is_none()
+                && self.finalizers == 0
+                && self.running.is_none()
+                && self.enter.is_none()
+                && self.tail.is_none()
+                && self.last.is_none()
+                && self.skip.is_none()
+        );
+        true
+    }
+
     #[inline]
     pub fn preserve_popped(&mut self, registers: &[Value], end: usize) {
         if self.popped.is_empty() {
@@ -99,6 +150,7 @@ impl Hooks {
         self.running.is_none() && self.finalizers == 0
     }
     fn tick(&mut self) -> bool {
+        self.mark_used();
         self.ticks = self.ticks.wrapping_sub(1);
         let hit = self.mask & COUNT != 0 && self.ticks == 0;
         if hit {
@@ -232,6 +284,7 @@ impl Vm {
             } else {
                 &mut self.threads[slot_index(thread.0)].hooks
             };
+            state.mark_used();
             state.mask = mask;
             state.callback = if value == Value::Nil || mask == 0 {
                 Callback::None
@@ -274,6 +327,7 @@ impl Vm {
     }
     pub(super) fn hook_call_record(&mut self, frame: Frame) {
         if self.hooks.mask & CALL != 0 && self.hooks.allowed() && visible(frame) {
+            self.hooks.mark_used();
             self.hooks.enter = Some((self.frames.len() - 1) as u16);
         }
     }
@@ -288,7 +342,7 @@ impl Vm {
             return Ok(());
         }
         match self.hooks.callback {
-            Callback::None => return Ok(()),
+            Callback::None | Callback::Pristine => return Ok(()),
             Callback::Host(id) => return self.host_hook(id, event, line, owner),
             Callback::Lua => {}
         }
@@ -323,6 +377,7 @@ impl Vm {
             tail_calls: 0,
             c_level_bias: 0,
         });
+        self.hooks.mark_used();
         self.hooks.running = Some((self.frames.len() - 1) as u16);
         if let Some(actual) = self.start_call(base + 1, 2, 0, false)? {
             self.finish_call(base + 1, actual, 0);
@@ -361,6 +416,7 @@ impl Vm {
         count: usize,
     ) -> Result<(), Error> {
         self.push_frame(function, call, count, OPEN)?;
+        self.hooks.mark_used();
         self.hooks.tail = Some((self.frames.len() - 1) as u16);
         Ok(())
     }
@@ -408,6 +464,7 @@ impl Vm {
         pc: usize,
         line: u32,
     ) -> Result<bool, Error> {
+        self.hooks.mark_used();
         if self.hooks.yield_owner == Some(index)
             && self.threads[slot_index(self.thread.0)]
                 .resumed_values

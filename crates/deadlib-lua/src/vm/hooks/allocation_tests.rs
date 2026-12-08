@@ -239,6 +239,7 @@ fn instruction_hook_reservation_keeps_the_pending_instruction_and_counter_on_fai
         frames.try_reserve_exact(1).unwrap();
         frames.push(vm.frames[0]);
         vm.frames = frames;
+        vm.hooks.mark_used();
         vm.hooks.mask = COUNT;
         vm.hooks.count = 1;
         vm.hooks.ticks = 1;
@@ -276,6 +277,7 @@ fn tail_hook_reservation_preserves_both_activations_and_argument_copies_for_retr
             Value::Number(42.),
         ]);
         vm.push_frame(function, call, 3, OPEN).unwrap();
+        vm.hooks.mark_used();
         vm.hooks.tail = Some(1);
         let mut registers = Buffer::new_in(vm.registers.memory().clone());
         registers.try_reserve_exact(vm.registers.len()).unwrap();
@@ -332,6 +334,7 @@ fn debug_hook_storage_and_result_failures_do_not_replace_installed_controls() {
                 registers.push(Value::Nil);
             }
             vm.registers = registers;
+            vm.hooks.mark_used();
             vm.hooks.callback = Callback::Host(id);
             vm.hooks.mask = RETURN;
             vm.hooks.count = 13;

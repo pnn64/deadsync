@@ -199,6 +199,7 @@ impl NativeStack<'_, '_> {
             return Err(error.with_value(value));
         }
         if self.call.hook.is_some() {
+            self.call.vm.hooks.mark_used();
             self.call.vm.hooks.yielding = true;
             let thread = self.thread_id();
             self.call.vm.threads[slot_index(thread.0)].resume_status =

@@ -161,6 +161,7 @@ impl Vm {
             c_level_bias: 0,
         });
         self.gc.add_running(1);
+        self.hooks.mark_used();
         self.hooks.finalizers += 1;
         Ok(())
     }
