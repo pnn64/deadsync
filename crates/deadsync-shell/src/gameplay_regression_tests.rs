@@ -8507,6 +8507,263 @@ return Def.ActorFrame {
     }
 
     #[test]
+    fn practice_playback_keeps_player_feedback_with_screen_hud_hidden() {
+        use deadsync_gameplay::practice::PracticeViewRequest;
+        use deadsync_gameplay::practice::editor::{PracticeEditorCommand, PracticePlayRange};
+        use deadsync_theme_simply_love::screens::practice;
+
+        let simfile = write_fixture("practice-hud-feedback", generated_sprite_core_simfile());
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                let metrics = space::Metrics::centered(854.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(1280, 720);
+                space::set_overscan(0, 0, 0, 0);
+                let assets = fixture_assets();
+                let mut actors = Vec::new();
+                let mut text_cache = compose::TextLayoutCache::default();
+                let mut scratch = compose::ComposeScratch::default();
+
+                // Enable each option independently so the presence of one
+                // widget cannot mask a regression in another.
+                for option in [
+                    "none",
+                    "column flash",
+                    "error bar",
+                    "error text",
+                    "pacemaker",
+                ] {
+                    let mut profiles = std::array::from_fn(|_| profile_data::Profile::default());
+                    let profile = &mut profiles[0];
+                    profile.noteskin = profile_data::NoteSkin::new("lambda");
+                    profile.column_flash_mask = profile_data::ColumnFlashMask::empty();
+                    match option {
+                        "none" => {}
+                        "column flash" => {
+                            profile.column_flash_on_miss = true;
+                            profile.column_flash_mask = profile_data::ColumnFlashMask::MISS;
+                        }
+                        "error bar" => {
+                            profile.error_bar_active_mask = profile_data::ErrorBarMask::COLORFUL
+                        }
+                        "error text" => {
+                            profile.error_bar_active_mask = profile_data::ErrorBarMask::TEXT
+                        }
+                        "pacemaker" => {
+                            profile.mini_indicator = profile_data::MiniIndicator::Pacemaker
+                        }
+                        _ => unreachable!(),
+                    }
+                    profile.text_error_bar_scalable = true;
+                    profile.text_error_bar_threshold_ms = 10;
+                    let gameplay = build_test_state(
+                        &simfile,
+                        GameplayViewport::new(1280.0, 720.0),
+                        GameplaySession::default(),
+                        profiles,
+                    );
+                    let mut practice = practice::init(
+                        gameplay,
+                        deadsync_theme_simply_love::views::PracticeRuntimeView::default(),
+                    );
+                    assert_eq!(
+                        practice.session.execute(
+                            &mut practice.gameplay.stage.gameplay,
+                            PracticeEditorCommand::Play(PracticePlayRange::WholeSong),
+                            |_, seconds| seconds,
+                            |_, _| {},
+                        ),
+                        PracticeViewRequest::PlaybackStarted,
+                    );
+                    set_fixture_time(&mut practice.gameplay, 2.5);
+                    let judgment = Judgment {
+                        time_error_ms: -40.0,
+                        time_error_music_ns: -40_000_000,
+                        grade: JudgeGrade::Great,
+                        window: Some(TimingWindow::W3),
+                        miss_because_held: false,
+                    };
+                    practice.gameplay.error_bar_register_tap(0, &judgment, 2.5);
+                    practice.gameplay.players_runtime.players[0].scoring_counts[2] = 1;
+                    practice
+                        .gameplay
+                        .trigger_column_flash_for_grade(0, JudgeGrade::Miss);
+                    let player = &practice.gameplay.players_runtime.players[0];
+                    assert_eq!(
+                        player.error_bar_color_ticks.iter().any(Option::is_some),
+                        option == "error bar",
+                    );
+                    assert_eq!(player.error_bar_text.is_some(), option == "error text");
+                    assert_eq!(
+                        practice.gameplay.column_flashes_for_columns(0, 4)[0].is_some(),
+                        option == "column flash",
+                    );
+                    practice.gameplay.boundary.total_elapsed_in_screen += 0.05;
+                    let view = practice::practice_view(&practice.session, &practice.presentation);
+                    assert!(view.hide_gameplay_hud);
+                    assert!(view.keep_notefield_hud);
+                    for scripted in [false, true] {
+                        if scripted {
+                            let mut full =
+                                deadsync_song_lua::playback::FrameScratch::new(&practice.gameplay);
+                            full.enable_dynamic_scene();
+                            practice.gameplay.song_scratch = Some(Box::new(full));
+                        }
+                        assert_eq!(
+                            practice.gameplay.song_frame().uses_song_lua_compositor(),
+                            scripted
+                        );
+                        let visible = compose_fixture_frame_with_view(
+                            &mut practice.gameplay,
+                            &assets,
+                            &metrics,
+                            &mut actors,
+                            &mut text_cache,
+                            &mut scratch,
+                            view,
+                            &FIXTURE_TEXTURES,
+                        );
+                        assert!(!actor_tree_has_text(&actors, "F0 Sprite Core"));
+                        let hidden = compose_fixture_frame_with_view(
+                            &mut practice.gameplay,
+                            &assets,
+                            &metrics,
+                            &mut actors,
+                            &mut text_cache,
+                            &mut scratch,
+                            screen_gameplay::ActorViewOverride {
+                                keep_notefield_hud: false,
+                                ..view
+                            },
+                            &FIXTURE_TEXTURES,
+                        );
+                        assert_eq!(
+                            compare_render_frames_semantic(&visible, &hidden) != Ok(()),
+                            option != "none",
+                            "Practice must render {option} (scripted={scripted})",
+                        );
+                        assert!(!actor_tree_has_text(&actors, "F0 Sprite Core"));
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn practice_feedback_respects_song_lua_underlay_visibility_and_proxies() {
+        for proxy in [false, true] {
+            let simfile = write_fixture(
+                &format!("practice-underlay-proxy-{proxy}"),
+                generated_pipeline_song_lua_simfile(),
+            );
+            let lua_dir = simfile.parent().unwrap().join("lua");
+            fs::create_dir_all(&lua_dir).unwrap();
+            fs::write(
+                lua_dir.join("default.lua"),
+                format!(
+                    r#"
+return Def.ActorFrame {{
+    OnCommand=function(self)
+        SCREENMAN:GetTopScreen():GetChild("Underlay"):visible(false)
+        self:sleep(1000)
+    end,
+    {}
+}}
+"#,
+                    if proxy {
+                        r#"Def.ActorProxy {
+        OnCommand=function(self)
+            local target = SCREENMAN:GetTopScreen():GetChild("Underlay")
+            self:SetTarget(target)
+            target:visible(false)
+            self:visible(true)
+        end,
+    },"#
+                    } else {
+                        ""
+                    }
+                ),
+            )
+            .unwrap();
+            with_session(
+                profile_data::PlayStyle::Single,
+                profile_data::PlayerSide::P1,
+                true,
+                false,
+                || {
+                    let metrics = space::Metrics::centered(854.0, 480.0);
+                    space::set_current_metrics(metrics);
+                    space::set_current_window_px(1280, 720);
+                    let mut profiles = std::array::from_fn(|_| profile_data::Profile::default());
+                    profiles[0].noteskin = profile_data::NoteSkin::new("lambda");
+                    profiles[0].column_flash_on_miss = true;
+                    profiles[0].column_flash_mask = profile_data::ColumnFlashMask::MISS;
+                    let mut state = build_compiled_test_state(
+                        &simfile,
+                        GameplayViewport::new(1280.0, 720.0),
+                        GameplaySession::default(),
+                        profiles,
+                    );
+                    set_fixture_time(&mut state, 0.0);
+                    assert!(state.song_frame().uses_song_lua_compositor());
+                    let visuals = state.gameplay.song_lua_visuals();
+                    assert_eq!(
+                        visuals.overlays.iter().any(|overlay| matches!(
+                            &overlay.kind,
+                            deadsync_assets::song_lua::SongLuaOverlayKind::ActorProxy {
+                                target: deadsync_assets::song_lua::SongLuaProxyTarget::Underlay { .. }
+                            }
+                        )),
+                        proxy,
+                        "fixture must compile its Underlay proxy",
+                    );
+                    assert!(
+                        visuals
+                            .foreground_beats
+                            .as_ref()
+                            .is_none_or(|range| range.contains(&state.current_beat())),
+                        "fixture foreground must be active",
+                    );
+                    state.trigger_column_flash_for_grade(0, JudgeGrade::Miss);
+                    assert!(state.column_flashes_for_columns(0, 4)[0].is_some());
+                    state.boundary.total_elapsed_in_screen += 0.05;
+                    let assets = fixture_assets();
+                    let mut actors = Vec::new();
+                    let mut text_cache = compose::TextLayoutCache::default();
+                    let mut scratch = compose::ComposeScratch::default();
+                    let mut render = |keep_notefield_hud| {
+                        compose_fixture_frame_with_view(
+                            &mut state,
+                            &assets,
+                            &metrics,
+                            &mut actors,
+                            &mut text_cache,
+                            &mut scratch,
+                            screen_gameplay::ActorViewOverride {
+                                hide_gameplay_hud: true,
+                                keep_notefield_hud,
+                                ..Default::default()
+                            },
+                            &FIXTURE_TEXTURES,
+                        )
+                    };
+                    let hidden = render(false);
+                    let practice = render(true);
+                    assert_eq!(
+                        compare_render_frames_semantic(&hidden, &practice) != Ok(()),
+                        proxy,
+                        "Hidden Underlay feedback must only render through an explicit proxy",
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
     fn practice_editor_ignores_player_scroll_mods() {
         let simfile = write_fixture("practice-scroll-mods", generated_sprite_core_simfile());
         with_session(

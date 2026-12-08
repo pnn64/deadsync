@@ -21,6 +21,8 @@ use deadsync_noteskin::NoteskinSlot;
 pub struct GameplayFrameView {
     pub notefield: ViewOverride,
     pub hide_gameplay_hud: bool,
+    /// Keep player feedback in Underlay even when screen HUD chrome is hidden.
+    pub keep_notefield_hud: bool,
 }
 
 /// Song-authored content included in a frame.
@@ -152,6 +154,7 @@ where
             .map(GameplayProfileData::hide_song_background),
         notefield: frame_view.notefield,
         hide_gameplay_hud: frame_view.hide_gameplay_hud,
+        keep_notefield_hud: frame_view.keep_notefield_hud,
         apply_attacks: song_content.apply_attacks,
         show_song_visuals: song_content.show_song_visuals,
     };

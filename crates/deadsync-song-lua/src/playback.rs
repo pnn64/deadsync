@@ -15081,8 +15081,15 @@ pub struct FrameOptions {
     pub notefield: NotefieldViewOverride,
     pub hide_song_bg: [bool; MAX_PLAYERS],
     pub hide_gameplay_hud: bool,
+    pub keep_notefield_hud: bool,
     pub apply_attacks: bool,
     pub show_song_visuals: bool,
+}
+
+impl FrameOptions {
+    const fn hide_notefield_underlay(self) -> bool {
+        self.hide_gameplay_hud && !self.keep_notefield_hud
+    }
 }
 
 /// Fragments retain their original placement around the shared chart layers.
@@ -15548,6 +15555,13 @@ pub fn compose_frame<P: deadsync_gameplay::GameplayProfileData, S: NoteskinSlot 
     // originals still need populated HUD sources when a proxy draws them.
     let [hide_underlay_hud, hide_overlay_hud] = hidden_gameplay_hud_layers(
         hide_gameplay_hud,
+        hidden_song_layers,
+        [proxy_requests.underlay, proxy_requests.overlay],
+    );
+    // Practice hides the screen HUD, not player feedback. Lua visibility and
+    // Underlay proxies still own that feedback just as in regular gameplay.
+    let [hide_notefield_underlay, _] = hidden_gameplay_hud_layers(
+        view.hide_notefield_underlay(),
         hidden_song_layers,
         [proxy_requests.underlay, proxy_requests.overlay],
     );
@@ -16575,7 +16589,7 @@ pub fn compose_frame<P: deadsync_gameplay::GameplayProfileData, S: NoteskinSlot 
             retain_underlay_original,
         );
     }
-    if !hide_underlay_hud && underlay_proxy_source.is_some() {
+    if !hide_notefield_underlay && underlay_proxy_source.is_some() {
         let start = actors.len();
         for player in 0..MAX_PLAYERS {
             actors.append(&mut notefield_underlay_actors[player]);
@@ -16782,7 +16796,7 @@ pub fn compose_frame<P: deadsync_gameplay::GameplayProfileData, S: NoteskinSlot 
         screen_actor_end,
         players: segment_players,
         direct_proxy_len,
-        underlay_visible: !hide_underlay_hud && retain_underlay_original,
+        underlay_visible: !hide_notefield_underlay && retain_underlay_original,
         screen_projection,
     }
 }
