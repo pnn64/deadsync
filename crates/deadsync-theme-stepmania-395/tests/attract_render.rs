@@ -45,7 +45,7 @@ fn native_attract_captures() {
     space::set_current_metrics(metrics);
     space::set_current_window_px(640, 480);
     let mut backend = create_backend(
-        BackendType::VulkanWgpu,
+        BackendType::preferred_vulkan(),
         window,
         metrics.projection(),
         false,

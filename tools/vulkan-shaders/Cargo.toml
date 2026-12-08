@@ -4,11 +4,28 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0"
 publish = false
+default-run = "deadsync-vulkan-shaders"
 
 # This is a separate developer-only workspace. Never pull the native
 # shader compiler into the game workspace, including --workspace builds.
 [workspace]
 resolver = "3"
 
+[features]
+default = ["glsl"]
+glsl = ["dep:shaderc"]
+paced-wgsl = ["dep:naga"]
+
+[[bin]]
+name = "deadsync-vulkan-shaders"
+path = "src/main.rs"
+required-features = ["glsl"]
+
+[[bin]]
+name = "paced"
+path = "src/bin/paced.rs"
+required-features = ["paced-wgsl"]
+
 [dependencies]
-shaderc = { version = "=0.10.1", features = ["build-from-source"] }
+shaderc = { version = "=0.10.1", features = ["build-from-source"], optional = true }
+naga = { version = "=31.0.1", features = ["wgsl-in", "spv-out"], optional = true }

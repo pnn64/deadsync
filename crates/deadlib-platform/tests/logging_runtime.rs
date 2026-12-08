@@ -17,7 +17,7 @@ fn logging_runtime_child() {
     assert_eq!(log::max_level(), log::LevelFilter::Warn);
     deadlib_log::info!(target:"ordinary","filtered global level");
     log::info!(target:"ordinary","filtered external global level");
-    log::warn!(target:"wgpu_core::device","visible GPU warning");
+    log::warn!(target:"calloop::loop_logic","visible GPU warning");
     deadlib_log::warn!(target:"native","visible native warning");
     log::error!(target:"ureq_proto::util","suppressed protocol fixture");
     deadlib_log::error!(target:"ureq_proto::util","suppressed native protocol fixture");
@@ -67,7 +67,7 @@ fn runtime_logging_preserves_stderr_file_policy_and_startup_records() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     let file = fs::read_to_string(&path).unwrap();
     for expected in [
-        "WARN  wgpu_core::device] visible GPU warning",
+        "WARN  calloop::loop_logic] visible GPU warning",
         "WARN  native] visible native warning",
         "WARN  external_audio] third    fourth [file: track.ogg]",
         "DEBUG ordinary] external level restored",

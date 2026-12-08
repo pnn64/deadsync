@@ -198,7 +198,7 @@ fn manual_player_draws_keep_recorded_pixels() {
             .unwrap(),
     );
     let mut backend = deadlib_render::create_backend(
-        BackendType::VulkanWgpu,
+        BackendType::preferred_vulkan(),
         window,
         deadlib_present::space::Metrics::centered(640.0, 480.0).projection(),
         false,
@@ -415,7 +415,7 @@ fn manual_player_compositor_matches_native_geometry() {
         (640, 480),
         &session,
         &config,
-        BackendType::VulkanWgpu,
+        BackendType::preferred_vulkan(),
     );
     let compiled = prepared.primary.as_mut().expect("manual fixture compiled");
     assert!(!compiled.compiled.player_actors[0].initial_state.visible);
@@ -6252,7 +6252,7 @@ fn compile_display_size_fixture(display_size: (u32, u32)) -> CompiledSongLua {
             display_size,
             &GameplaySession::default(),
             &GameplayConfig::default(),
-            BackendType::VulkanWgpu,
+            BackendType::preferred_vulkan(),
         );
         prepared.primary.unwrap().compiled
     })
@@ -6325,7 +6325,7 @@ fn song_lua_preloaded_aft_chain_preserves_pixels() {
             .unwrap(),
     );
     let mut backend = deadlib_render::create_backend(
-        BackendType::VulkanWgpu,
+        BackendType::preferred_vulkan(),
         window,
         metrics.projection(),
         false,
@@ -13735,7 +13735,7 @@ fn compositor_runs_without_a_theme_and_preserves_lua_across_hud_styles() {
         (854, 480),
         &session,
         &config,
-        BackendType::VulkanWgpu,
+        BackendType::preferred_vulkan(),
     );
     assert!(
         prepared.primary.is_some(),

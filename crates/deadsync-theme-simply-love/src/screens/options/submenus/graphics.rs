@@ -304,56 +304,35 @@ pub(in crate::screens::options) const GRAPHICS_OPTIONS_ITEMS: &[Item] = &[
     },
 ];
 
-#[cfg(all(
-    target_os = "windows",
-    not(target_vendor = "win7"),
-    not(target_pointer_width = "32")
-))]
-pub(in crate::screens::options) const VIDEO_RENDERER_LABELS: &[Choice] = &[
-    localized_choice("OptionsGraphics", "RendererOpenGL"),
-    localized_choice("OptionsGraphics", "RendererVulkan"),
-    localized_choice("OptionsGraphics", "RendererDirectX"),
-    localized_choice("OptionsGraphics", "RendererOpenGLWgpu"),
-    localized_choice("OptionsGraphics", "RendererVulkanWgpu"),
-    localized_choice("OptionsGraphics", "RendererSoftware"),
-];
-#[cfg(all(
-    target_os = "windows",
-    any(target_vendor = "win7", target_pointer_width = "32")
-))]
-pub(in crate::screens::options) const VIDEO_RENDERER_LABELS: &[Choice] = &[
-    localized_choice("OptionsGraphics", "RendererOpenGL"),
-    localized_choice("OptionsGraphics", "RendererDirectX"),
-    localized_choice("OptionsGraphics", "RendererOpenGLWgpu"),
-    localized_choice("OptionsGraphics", "RendererSoftware"),
-];
-#[cfg(all(target_os = "macos", not(target_pointer_width = "32")))]
-pub(in crate::screens::options) const VIDEO_RENDERER_LABELS: &[Choice] = &[
-    localized_choice("OptionsGraphics", "RendererOpenGL"),
-    localized_choice("OptionsGraphics", "RendererVulkan"),
-    localized_choice("OptionsGraphics", "RendererMetalNative"),
-    localized_choice("OptionsGraphics", "RendererMetal"),
-    localized_choice("OptionsGraphics", "RendererOpenGLWgpu"),
-    localized_choice("OptionsGraphics", "RendererVulkanWgpu"),
-    localized_choice("OptionsGraphics", "RendererSoftware"),
-];
-#[cfg(all(
-    not(any(target_os = "windows", target_os = "macos")),
-    not(target_pointer_width = "32")
-))]
-pub(in crate::screens::options) const VIDEO_RENDERER_LABELS: &[Choice] = &[
-    localized_choice("OptionsGraphics", "RendererOpenGL"),
-    localized_choice("OptionsGraphics", "RendererVulkan"),
-    localized_choice("OptionsGraphics", "RendererOpenGLWgpu"),
-    localized_choice("OptionsGraphics", "RendererVulkanWgpu"),
-    localized_choice("OptionsGraphics", "RendererSoftware"),
-];
-#[cfg(all(not(target_os = "windows"), target_pointer_width = "32"))]
-pub(in crate::screens::options) const VIDEO_RENDERER_LABELS: &[Choice] = &[
-    localized_choice("OptionsGraphics", "RendererOpenGL"),
-    localized_choice("OptionsGraphics", "RendererOpenGLWgpu"),
-    localized_choice("OptionsGraphics", "RendererSoftware"),
-];
+// Build the labels from the same ordered choices the menu uses. This avoids
+// a second platform/feature-specific index table drifting out of sync.
+const fn video_renderer_labels() -> [Choice; RendererChoice::ALL.len()] {
+    let mut labels =
+        [localized_choice("OptionsGraphics", "RendererOpenGL"); RendererChoice::ALL.len()];
+    let mut i = 0;
+    while i < RendererChoice::ALL.len() {
+        let key = match RendererChoice::ALL[i] {
+            RendererChoice::OpenGl => "RendererOpenGL",
+            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+            RendererChoice::Vulkan => "RendererVulkan",
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux"),
+                not(target_pointer_width = "32"),
+                not(target_vendor = "win7")
+            ))]
+            RendererChoice::VulkanPaced => "RendererVulkanPaced",
+            #[cfg(target_os = "macos")]
+            RendererChoice::Metal => "RendererMetal",
+
+            RendererChoice::Software => "RendererSoftware",
+        };
+        labels[i] = localized_choice("OptionsGraphics", key);
+        i += 1;
+    }
+    labels
+}
+
+pub(in crate::screens::options) const VIDEO_RENDERER_LABELS: &[Choice] = &video_renderer_labels();
 
 pub(in crate::screens::options) const DISPLAY_ASPECT_RATIO_CHOICES: &[Choice] = &[
     literal_choice(DISPLAY_ASPECT_RATIO_LABELS[0]),

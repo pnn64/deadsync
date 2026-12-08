@@ -57,7 +57,7 @@ fn engine_initialization_receives_host_identity_and_log_path() {
     assert!(shell.contains("engine_name: c\"DeadSync Engine\""));
     assert!(!vulkan.contains("c\"DeadSync"));
 
-    for backend in ["metal", "wgpu"] {
+    for backend in ["metal"] {
         let source = read_source(root.join(format!("crates/deadlib-render-backend-{backend}/src/lib.rs")))
             .expect("graphics backend source");
         assert!(!source.contains("set_label(\"DeadSync"));
@@ -1658,7 +1658,6 @@ const RENDER_BACKEND_IMPORTS: &[&str] = &[
     "deadlib_render_backend_gl",
     "deadlib_render_backend_software",
     "deadlib_render_backend_vulkan",
-    "deadlib_render_backend_wgpu",
 ];
 
 const LIGHTS_IMPORT_SCAN_DIRS: &[&str] = &[
@@ -5074,20 +5073,6 @@ fn winit_is_private_to_the_window_backend() {
 }
 
 #[test]
-fn wgpu_synchronous_executor_is_dependency_free() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let backend = root.join("crates/deadlib-render-backend-wgpu");
-    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
-    let lock = read_source(root.join("Cargo.lock")).unwrap();
-    let source = read_source(backend.join("src/lib.rs")).unwrap();
-    assert!(!manifest.contains("pollster ="));
-    assert!(!lock.contains("name = \"pollster\""));
-    assert!(!source.contains("pollster::"));
-    assert!(source.contains("mod block_on;"));
-    assert!(backend.join("src/block_on.rs").is_file());
-}
-
-#[test]
 fn native_xml_readers_are_owned_by_dependency_free_deadlib_serialize() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");
@@ -5668,6 +5653,78 @@ fn sha256_is_owned_by_dependency_free_deadlib_hash() {
     let source = read_source(root.join("crates/deadsync-updater/src/download.rs")).unwrap();
     assert!(source.contains("deadlib_hash::sha256(bytes)"));
     assert!(!source.contains("sha2::"));
+}
+
+#[test]
+fn paced_vulkan_owns_its_vulkan_resources() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend = root.join("crates/deadlib-render-backend-vulkan");
+    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
+    assert!(!manifest.lines().any(|line| line.trim_start().starts_with("wgpu =")));
+    let owner = read_source(backend.join("src/lib.rs")).unwrap();
+    assert!(owner.contains("mod paced;"));
+    assert!(owner.contains("any(target_os = \"windows\", target_os = \"linux\")"));
+    for file in [
+        "context.rs", "swapchain.rs", "queue.rs", "clear.rs",
+        "resources.rs", "textures.rs", "pipelines.rs", "scene.rs",
+        "offscreen.rs", "retire.rs", "assets.rs", "backend.rs", "completion.rs",
+        "memory.rs", "descriptors.rs", "adapter.rs",
+    ] {
+        let source = read_source(backend.join("src/paced").join(file)).unwrap();
+        assert!(!source.contains("wgpu::"), "{file} borrows the reference driver");
+        assert!(!source.contains("as_hal"), "{file} borrows wgpu's native handles");
+    }
+    let context = read_source(backend.join("src/paced/context.rs")).unwrap();
+    let adapter = read_source(backend.join("src/paced/adapter.rs")).unwrap();
+    let swapchain = read_source(backend.join("src/paced/swapchain.rs")).unwrap();
+    assert!(context.contains("create_instance(") && context.contains("create_device("));
+    assert!(context.contains("adapter::select(") && adapter.contains("get_physical_device_features2(") && adapter.contains("surface_contract(") && adapter.contains("require_formats("));
+    assert!(swapchain.contains("native_min_image_count("));
+    assert!(swapchain.contains("acquire_next_image(") && swapchain.contains("queue_present("));
+    let pipelines = read_source(backend.join("src/paced/pipelines.rs")).unwrap();
+    let scene = read_source(backend.join("src/paced/scene.rs")).unwrap();
+    assert!(pipelines.contains("include_bytes!") && pipelines.contains("create_graphics_pipelines("));
+    assert!(scene.contains("resolve_textured_meshes(") && scene.contains("cmd_draw_indexed("));
+    let offscreen = read_source(backend.join("src/paced/offscreen.rs")).unwrap();
+    let textures = read_source(backend.join("src/paced/textures.rs")).unwrap();
+    assert!(scene.contains("resolve_render_target_textured_mesh_geometries("));
+    assert!(offscreen.contains("self.retired.push(last,") && offscreen.contains("self.retired.collect(completed)"));
+    assert!(textures.contains("record_updates(") && textures.contains("cmd_copy_buffer_to_image("));
+    let assets = read_source(backend.join("src/paced/assets.rs")).unwrap();
+    assert!(assets.contains("finish_pending(") && assets.contains("self.pending_retired.push("));
+    let facade = read_source(root.join("crates/deadlib-render/src/lib.rs")).unwrap();
+    assert!(facade.contains("any(target_os = \"windows\", target_os = \"linux\")"));
+    assert!(facade.contains("paced::State::new("));
+    assert!(!facade.contains("wgpu_core"));
+    let completion = read_source(backend.join("src/paced/completion.rs")).unwrap();
+    assert!(completion.contains("#[cfg(target_os = \"linux\")]") && completion.contains("const fn current_host_nanos() -> u64") && completion.contains("ClockDomainTrace::Unknown"));
+    assert!(adapter.contains("reference_exposes_nvidia(") && adapter.contains("optimus_blocks_presentation("));
+    let memory = read_source(backend.join("src/paced/memory.rs")).unwrap();
+    let descriptors = read_source(backend.join("src/paced/descriptors.rs")).unwrap();
+    assert!(memory.contains("FreeRanges") && memory.contains("MemoryDedicatedAllocateInfo"));
+    assert!(descriptors.contains("FREE_DESCRIPTOR_SET") && descriptors.contains("reset_descriptor_pool("));
+    assert!(!manifest.lines().any(|line| line.trim_start().starts_with("naga =")));
+}
+
+#[test]
+fn renderer_workspace_has_no_wgpu_or_runtime_shader_compiler() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    assert!(!root.join("crates/deadlib-render-backend-wgpu").exists());
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    for prefix in ["wgpu", "naga", "gpu-allocator", "pollster"] {
+        assert!(!lock.contains(&format!("name = \"{prefix}\"")));
+        assert!(!lock.contains(&format!("name = \"{prefix}-")));
+    }
+    let facade = read_source(root.join("crates/deadlib-render/src/lib.rs")).unwrap();
+    assert!(facade.contains("BackendType::VulkanPaced"));
+    assert!(!facade.contains("DEADSYNC_NATIVE_VULKAN_PREVIEW"));
+    let app = read_source(root.join("Cargo.toml")).unwrap();
+    assert!(!app.contains("deadlib-render-backend-wgpu"));
+    for name in ["deadlib-render", "deadsync-shell", "deadsync-theme", "deadsync-theme-simply-love"] {
+        let manifest = read_source(root.join("crates").join(name).join("Cargo.toml")).unwrap();
+        assert!(!manifest.contains("wgpu-backends"));
+        assert!(!manifest.contains("native-wgpu-vulkan-preview"));
+    }
 }
 
 #[test]
@@ -10553,7 +10610,7 @@ fn render_contract_imports_do_not_use_engine_gfx_facade() {
     }
     if wgpu_backend_path.exists() {
         failures.push(format!(
-            "{} still exists; use deadlib-render-backend-wgpu",
+            "{} still exists; the WGPU renderer was removed",
             rel_path(&root, &wgpu_backend_path)
         ));
     }
@@ -15815,7 +15872,6 @@ fn render_uploads_are_native_and_bytemuck_is_test_only() {
         "deadlib-render-backend-gl",
         "deadlib-render-backend-metal",
         "deadlib-render-backend-vulkan",
-        "deadlib-render-backend-wgpu",
     ] {
         let dir = root.join("crates").join(owner);
         let manifest = read_source(dir.join("Cargo.toml")).unwrap();

@@ -1,33 +1,32 @@
 use super::App;
-use crate::{ActiveTheme, Command};
 use crate::graphics::{
     GraphicsChangeContext, GraphicsDisplaySync, GraphicsRuntimeSettings,
     GraphicsRuntimeUpdate as RuntimeUpdate, GraphicsWindowPlan, RendererStartupSettings,
-    RendererSwitchRequest, apply_display_aspect_ratio,
-    apply_graphics_runtime_settings, apply_recreate_display_change,
-    apply_renderer_switch_restore_display, apply_runtime_display_mode, apply_runtime_resolution,
-    available_monitor_specs, begin_renderer_switch, graphics_change_context, graphics_change_plan,
-    graphics_runtime_updates, recreate_display_sync, refresh_present_config,
-    renderer_startup_config, renderer_switch_begin_plan, renderer_switch_failure_plan,
-    renderer_switch_plan, renderer_switch_success_plan,
-    restore_display_sync, runtime_display_mode_sync, start_renderer_runtime, startup_display_sync,
-    sync_renderer_window_size,
+    RendererSwitchRequest, apply_display_aspect_ratio, apply_graphics_runtime_settings,
+    apply_recreate_display_change, apply_renderer_switch_restore_display,
+    apply_runtime_display_mode, apply_runtime_resolution, available_monitor_specs,
+    begin_renderer_switch, graphics_change_context, graphics_change_plan, graphics_runtime_updates,
+    recreate_display_sync, refresh_present_config, renderer_startup_config,
+    renderer_switch_begin_plan, renderer_switch_failure_plan, renderer_switch_plan,
+    renderer_switch_success_plan, restore_display_sync, runtime_display_mode_sync,
+    start_renderer_runtime, startup_display_sync, sync_renderer_window_size,
 };
+use crate::{ActiveTheme, Command};
+use deadlib_log::{debug, error, info};
 use deadlib_platform::display::FullscreenType;
 use deadlib_render_core::{BackendType, PresentModePolicy};
+use deadlib_window::{dpi::PhysicalSize, event_loop::ActiveEventLoop};
 use deadsync_config as config;
 use deadsync_config::app_config::DisplayMode;
+use deadsync_theme::select_music::DensityGraphSlot;
 use deadsync_theme::views::{GraphicsMonitorView, GraphicsOptionsView, GraphicsVideoModeView};
 use deadsync_theme::{
     DisplayModeChoice, FullscreenChoice, GraphicsRequest, PresentPolicyChoice, RendererChoice,
     ThemeResources,
 };
 use deadsync_theme_simply_love::screens::{options, select_music};
-use deadsync_theme::select_music::DensityGraphSlot;
-use deadlib_log::{debug, error, info};
 use std::error::Error;
 use std::time::Instant;
-use deadlib_window::{dpi::PhysicalSize, event_loop::ActiveEventLoop};
 
 fn renderer_switch_resource_reset_commands() -> Vec<Command> {
     vec![
@@ -50,17 +49,18 @@ const fn runtime_backend_type(choice: RendererChoice) -> BackendType {
     match choice {
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         RendererChoice::Vulkan => BackendType::Vulkan,
-        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        RendererChoice::VulkanWgpu => BackendType::VulkanWgpu,
+        #[cfg(all(
+            any(target_os = "windows", target_os = "linux"),
+            not(target_pointer_width = "32"),
+            not(target_vendor = "win7")
+        ))]
+        RendererChoice::VulkanPaced => BackendType::VulkanPaced,
         #[cfg(target_os = "macos")]
         RendererChoice::Metal => BackendType::Metal,
-        #[cfg(target_os = "macos")]
-        RendererChoice::MetalWgpu => BackendType::MetalWgpu,
+
         RendererChoice::OpenGl => BackendType::OpenGL,
-        RendererChoice::OpenGlWgpu => BackendType::OpenGLWgpu,
+
         RendererChoice::Software => BackendType::Software,
-        #[cfg(target_os = "windows")]
-        RendererChoice::DirectX => BackendType::DirectX,
     }
 }
 
@@ -90,17 +90,18 @@ const fn theme_renderer_choice(backend: BackendType) -> RendererChoice {
     match backend {
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         BackendType::Vulkan => RendererChoice::Vulkan,
-        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        BackendType::VulkanWgpu => RendererChoice::VulkanWgpu,
+        #[cfg(all(
+            any(target_os = "windows", target_os = "linux"),
+            not(target_pointer_width = "32"),
+            not(target_vendor = "win7")
+        ))]
+        BackendType::VulkanPaced => RendererChoice::VulkanPaced,
         #[cfg(target_os = "macos")]
         BackendType::Metal => RendererChoice::Metal,
-        #[cfg(target_os = "macos")]
-        BackendType::MetalWgpu => RendererChoice::MetalWgpu,
+
         BackendType::OpenGL => RendererChoice::OpenGl,
-        BackendType::OpenGLWgpu => RendererChoice::OpenGlWgpu,
+
         BackendType::Software => RendererChoice::Software,
-        #[cfg(target_os = "windows")]
-        BackendType::DirectX => RendererChoice::DirectX,
     }
 }
 
@@ -621,14 +622,26 @@ mod tests {
     fn embedded_judgment_atlases_match_the_gameplay_frame_grids() {
         for flag in deadsync_config::theme::ThemeFlag::CHOICES {
             let mount = crate::theme_registry::mount(flag);
-            let Some(hud) = mount.stage.gameplay_hud() else { continue; };
+            let Some(hud) = mount.stage.gameplay_hud() else {
+                continue;
+            };
             let tap = hud.default_tap_atlas;
             let hold = hud.default_hold_atlas;
             for (key, [width, height], cols, rows) in [
-                (tap.key, tap.frame_size, tap.frame_cols as u32, tap.frame_rows as u32),
+                (
+                    tap.key,
+                    tap.frame_size,
+                    tap.frame_cols as u32,
+                    tap.frame_rows as u32,
+                ),
                 (hold.key, hold.frame_size, 1, 2),
             ] {
-                let png = mount.resources.embedded_pngs.iter().find(|png| png.key == key).unwrap();
+                let png = mount
+                    .resources
+                    .embedded_pngs
+                    .iter()
+                    .find(|png| png.key == key)
+                    .unwrap();
                 let atlas = image::load_from_memory_with_format(png.bytes, image::ImageFormat::Png)
                     .expect("embedded judgment atlas decodes")
                     .into_rgba8();

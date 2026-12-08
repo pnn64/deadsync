@@ -99,7 +99,7 @@ impl LiveCase {
             config::app_config::DisplayMode::Windowed => "Windowed",
             config::app_config::DisplayMode::Fullscreen(kind) => kind.as_str(),
         };
-        let matches = actual_renderer.eq_ignore_ascii_case(expected.renderer.trim())
+        let matches = expected.renderer.parse::<deadlib_render_core::BackendType>() == Ok(actual.video_renderer)
             && actual.vsync == expected.vsync
             && actual.max_fps == expected.max_fps
             && actual_present.eq_ignore_ascii_case(expected.present_mode.trim())

@@ -44,6 +44,23 @@ and tool changes and verifies that the game dependency graph excludes the
 shader compiler. The loader/driver dependencies required to run Vulkan
 remain in place.
 
+## Paced Vulkan shaders
+
+The paced renderer embeds eight SPIR-V 1.3 modules under
+`crates/deadlib-render-backend-vulkan/src/paced/spirv/`. Their four WGSL
+sources live beside them in `paced/shaders/`; they are preserved verbatim
+from the proven native implementation. The separate tool provides a pinned
+Naga 31.0.1 developer-only writer to reproduce these exact modules, with no
+WGPU crate or runtime shader compiler in the game.
+
+```sh
+cargo run --locked --manifest-path tools/vulkan-shaders/Cargo.toml --no-default-features --features paced-wgsl --bin paced -- --check
+cargo run --locked --manifest-path tools/vulkan-shaders/Cargo.toml --no-default-features --features paced-wgsl --bin paced -- --write
+```
+
+Validate the resulting modules with `spirv-val --target-env vulkan1.1`.
+Keep the source, writer settings and generated SPIR-V together.
+
 ## Migration evidence
 
 The seven release modules are byte-identical to fresh output from the

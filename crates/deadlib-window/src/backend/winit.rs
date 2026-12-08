@@ -308,6 +308,15 @@ impl<T: 'static> EventLoopBuilder<T> {
         self
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn with_any_thread(&mut self, any_thread: bool) -> &mut Self {
+        // Explicit auxiliary/test event loops may opt out of main-thread
+        // construction. Both backend extensions set the same Linux flag;
+        // this does not force either X11 or Wayland.
+        ::winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut self.0, any_thread);
+        self
+    }
+
     pub fn build(&mut self) -> Result<EventLoop<T>, EventLoopError> {
         self.0.build().map(EventLoop).map_err(EventLoopError)
     }

@@ -1769,7 +1769,7 @@ mod tests {
     fn renderer_and_mode_change_recreates_directly_in_target_mode() {
         let plan = graphics_change_plan(
             GraphicsChangeRequest {
-                renderer: Some(BackendType::OpenGLWgpu),
+                renderer: Some(BackendType::OpenGL),
                 display_mode: Some(DisplayMode::Fullscreen(FullscreenType::Exclusive)),
                 resolution: Some((1920, 1080)),
                 ..request()
@@ -1779,7 +1779,7 @@ mod tests {
         assert_eq!(
             plan.window,
             GraphicsWindowPlan::Recreate {
-                renderer: BackendType::OpenGLWgpu,
+                renderer: BackendType::OpenGL,
                 resolution: Some((1920, 1080)),
                 force_recreate: false,
                 display: Some(RecreateDisplayChange {
@@ -1883,7 +1883,7 @@ mod tests {
     fn monitor_change_is_synced_before_renderer_recreation() {
         let plan = graphics_change_plan(
             GraphicsChangeRequest {
-                renderer: Some(BackendType::OpenGLWgpu),
+                renderer: Some(BackendType::OpenGL),
                 monitor_requested: true,
                 ..request()
             },
@@ -1940,7 +1940,7 @@ mod tests {
 
         let recreated = graphics_change_plan(
             GraphicsChangeRequest {
-                renderer: Some(BackendType::OpenGLWgpu),
+                renderer: Some(BackendType::OpenGL),
                 present_config_changed: true,
                 ..request()
             },

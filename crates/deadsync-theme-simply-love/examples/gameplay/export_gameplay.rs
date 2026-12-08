@@ -236,7 +236,7 @@ fn export(
     window: Arc<deadlib_window::window::Window>,
 ) -> Result<()> {
     let mut backend = deadlib_render::create_backend(
-        BackendType::VulkanWgpu,
+        BackendType::preferred_vulkan(),
         window,
         Metrics::centered(640.0, 480.0).projection(),
         false,

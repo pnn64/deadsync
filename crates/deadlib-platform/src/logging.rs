@@ -28,9 +28,6 @@ const LOG_FILTER: Filter = Filter::new(
         Directive::new("ureq_proto::util", LevelFilter::Off),
         // Keep window-loop internals quiet.
         Directive::new("calloop", LevelFilter::Warn),
-        // Prefix matches also cover wgpu_core, wgpu_hal and wgpu_types.
-        Directive::new("wgpu", LevelFilter::Warn),
-        Directive::new("naga", LevelFilter::Warn),
         // Prefix matches also cover ureq_proto (except the override above).
         Directive::new("ureq", LevelFilter::Debug),
     ],
@@ -520,11 +517,6 @@ mod tests {
                 }
             })
             .filter_level(log::LevelFilter::Trace)
-            .filter_module("wgpu", log::LevelFilter::Warn)
-            .filter_module("wgpu_core", log::LevelFilter::Warn)
-            .filter_module("wgpu_hal", log::LevelFilter::Warn)
-            .filter_module("wgpu_types", log::LevelFilter::Warn)
-            .filter_module("naga", log::LevelFilter::Warn)
             .filter_module("calloop", log::LevelFilter::Warn)
             .filter_module("ureq_proto::util", log::LevelFilter::Off)
             .filter_module("ureq_proto", log::LevelFilter::Debug)
@@ -555,13 +547,6 @@ mod tests {
             "",
             "startup",
             "deadlib_audio",
-            "wgpu",
-            "wgpu_core::device",
-            "wgpu_hal",
-            "wgpu_types",
-            "wgpu_custom",
-            "naga::front",
-            "nagafoo",
             "calloop",
             "calloopish",
             "ureq",

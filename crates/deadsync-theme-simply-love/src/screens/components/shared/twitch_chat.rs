@@ -600,7 +600,7 @@ mod tests {
         );
         let metrics = Metrics::centered(854.0, 480.0);
         let mut backend = deadlib_render::create_backend(
-            deadlib_render::BackendType::VulkanWgpu,
+            deadlib_render::BackendType::preferred_vulkan(),
             window,
             metrics.projection(),
             false,

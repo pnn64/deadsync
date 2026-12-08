@@ -8,7 +8,6 @@ license = "GPL-3.0"
 deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-render-backend-gl = { path = "../deadlib-render-backend-gl" }
 deadlib-render-backend-software = { path = "../deadlib-render-backend-software" }
-deadlib-render-backend-wgpu = { path = "../deadlib-render-backend-wgpu" }
 deadlib-image = { path = "../deadlib-image" }
 deadlib-window = { path = "../deadlib-window" }
 
