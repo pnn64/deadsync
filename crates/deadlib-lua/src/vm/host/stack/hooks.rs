@@ -83,6 +83,7 @@ impl NativeStack<'_, '_> {
         } else {
             &mut self.call.vm.threads[slot_index(thread.0)].hooks
         };
+        state.mark_used();
         state.callback = callback;
         state.mask = mask;
         state.count = count;
@@ -103,7 +104,7 @@ impl NativeStack<'_, '_> {
         };
         Ok(NativeHookInfo {
             function: match state.callback {
-                Callback::None => NativeHook::None,
+                Callback::None | Callback::Pristine => NativeHook::None,
                 Callback::Lua => NativeHook::Lua,
                 Callback::Host(id) => NativeHook::Host(Value::Native(id)),
             },
@@ -282,6 +283,7 @@ impl Vm {
     }
 
     fn reserve_hook_scratch(&mut self, hidden: usize, popped: usize) -> Result<(), Error> {
+        self.hooks.mark_used();
         let before = self.hooks.hidden.capacity();
         self.hooks
             .hidden
