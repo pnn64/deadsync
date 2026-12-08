@@ -83,8 +83,8 @@ pub fn from_source(source: &str) -> SongFixture {
     let temp = tempfile::tempdir().expect("temporary song fixture");
     let archive_path = store().join(entry["archive"].as_str().unwrap());
     if let Some(expected) = entry["sha256"].as_str() {
-        use sha2::{Digest, Sha256};
-        let actual = Sha256::digest(fs::read(&archive_path).unwrap()).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        use deadlib_hash::Sha256;
+        let actual = Sha256::digest(&fs::read(&archive_path).unwrap()).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         assert_eq!(actual, expected, "input bundle checksum differs");
     }
     let input = fs::File::open(archive_path).unwrap();

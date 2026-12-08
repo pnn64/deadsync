@@ -351,7 +351,7 @@ mod looping_rooms {
     /// ordinary non-Lua update/composition paths.
     #[test]
     fn looping_rooms_matches_native_attack_transitions_and_final_tilt() {
-        use sha2::{Digest, Sha256};
+        use deadlib_hash::Sha256;
         let decoder = zstd::stream::read::Decoder::new(
             include_bytes!(
                 "../../../tests/fixtures/itgmania-song-lua-micro/looping-rooms-native.json.zst"

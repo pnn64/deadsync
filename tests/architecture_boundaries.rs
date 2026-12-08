@@ -5654,6 +5654,23 @@ fn software_presentation_is_owned_by_the_native_backend() {
 }
 
 #[test]
+fn sha256_is_owned_by_dependency_free_deadlib_hash() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!lock.contains("name = \"sha2\""));
+    for owner in ["deadsync-updater", "deadsync-shell"] {
+        let manifest = read_source(root.join("crates").join(owner).join("Cargo.toml")).unwrap();
+        assert!(!manifest.lines().any(|line| line.trim_start().starts_with("sha2 =")));
+        assert!(manifest.contains("deadlib-hash ="));
+    }
+    let hash = read_source(root.join("crates/deadlib-hash/Cargo.toml")).unwrap();
+    assert!(!hash.contains("dependencies]"));
+    let source = read_source(root.join("crates/deadsync-updater/src/download.rs")).unwrap();
+    assert!(source.contains("deadlib_hash::sha256(bytes)"));
+    assert!(!source.contains("sha2::"));
+}
+
+#[test]
 fn software_raster_workers_are_native_and_rayon_free() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let backend = root.join("crates/deadlib-render-backend-software");

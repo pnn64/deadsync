@@ -2,7 +2,7 @@ use deadsync_assets::song_lua::MEDIA_PROBES;
 use super::*;
 use deadsync_song_lua::playback::actor_conformance::{WholeSongComposer, compose_overlay_states};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use deadlib_hash::Sha256;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;

@@ -5,10 +5,10 @@
 //! regular renderer, audio runtime, Gameplay initialization, frame loop, and
 //! presentation path are used unchanged.
 
+use deadlib_hash::Sha256;
 use deadlib_serialize::json;
 use deadsync_config as config;
 use deadsync_profile::{PlayStyle, PlayerSide};
-use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -350,9 +350,7 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    digest_hex(hasher.finalize().as_ref())
+    digest_hex(&deadlib_hash::sha256(bytes))
 }
 
 fn digest_hex(bytes: &[u8]) -> String {

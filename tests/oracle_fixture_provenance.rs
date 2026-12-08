@@ -1,5 +1,5 @@
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use deadlib_hash::Sha256;
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};

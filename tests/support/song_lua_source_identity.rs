@@ -1,7 +1,7 @@
 //! Check replay inputs against the source archive attached to a capture.
 //! This belongs to the harness: ordinary gameplay accepts edited songs.
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use deadlib_hash::Sha256;
 use std::{
     collections::BTreeSet,
     fs::{self, File},

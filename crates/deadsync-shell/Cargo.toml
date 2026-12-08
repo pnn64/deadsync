@@ -48,7 +48,6 @@ deadlib-image = { path = "../deadlib-image" }
 deadlib-log = { path = "../deadlib-log" }
 null-or-die = { package = "null-or-die-core", git = "https://github.com/pnn64/null-or-die", branch = "main" }
 rand = "0.10.4"
-sha2 = "0.11.1"
 deadlib-collection = { path = "../deadlib-collection" }
 ureq = { version = "3.5.2", features = ["rustls"] }
 deadlib-window = { path = "../deadlib-window" }

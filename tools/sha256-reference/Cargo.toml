@@ -1,0 +1,23 @@
+﻿[package]
+name = "sha256-reference"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# This comparison tool is not a member of the dependency-free app workspace.
+[workspace]
+
+[features]
+native = ["dep:deadlib-hash"]
+
+[dependencies]
+sha2 = "=0.11.3"
+deadlib-hash = { path = "../../crates/deadlib-hash", features = ["std"], optional = true }
+
+[profile.release]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
+lto = true
+debug = false
+panic = "abort"
