@@ -150,6 +150,7 @@ deadlib-log = { path = "crates/deadlib-log" }
 [dev-dependencies]
 deadlib-serialize = { path = "crates/deadlib-serialize" }
 deadlib-assets = { path = "crates/deadlib-assets" }
+deadlib-hash = { path = "crates/deadlib-hash", features = ["std"] }
 deadlib-present = { path = "crates/deadlib-present", features = ["conformance"] }
 deadsync-chart = { path = "crates/deadsync-chart" }
 deadsync-core = { path = "crates/deadsync-core" }
@@ -167,7 +168,6 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 memmap2 = "0.9.12"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
-sha2 = "0.11.1"
 tar = "0.4.46"
 tempfile = "3.27.0"
 zstd = "0.14.4"
@@ -261,7 +261,7 @@ opt-level = 3
 
 # Full-song fixtures verify large native traces and every archive member.
 # Keep SHA-256 fast when running the default cargo test profile.
-[profile.dev.package.sha2]
+[profile.dev.package.deadlib-hash]
 opt-level = 3
 
 # Retained modcharts update dense meshes during gameplay. Keep the scene bridge

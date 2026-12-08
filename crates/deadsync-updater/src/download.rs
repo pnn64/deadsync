@@ -22,7 +22,7 @@
 //! functions and decides what to do with the resulting path.
 
 use super::{ReleaseAsset, UpdaterError, user_agent};
-use sha2::{Digest, Sha256};
+use deadlib_hash::Sha256;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -156,9 +156,7 @@ pub fn verify_sha256(actual: &[u8; 32], expected: &[u8; 32]) -> bool {
 /// Hash the supplied bytes with SHA-256.
 #[must_use]
 pub fn sha256_of(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher.finalize().into()
+    deadlib_hash::sha256(bytes)
 }
 
 /// Stream-hash the file at `path` with SHA-256.  Used by the apply path
@@ -178,7 +176,7 @@ pub fn sha256_of_file(path: &Path) -> Result<[u8; 32], UpdaterError> {
         }
         hasher.update(&buf[..read]);
     }
-    Ok(hasher.finalize().into())
+    Ok(hasher.finalize())
 }
 
 /// Parse a `sha256sum`-style sidecar.  The sidecar may contain multiple
@@ -502,7 +500,7 @@ fn stream_to_file<R: Read>(
     }
     drop(file);
 
-    let actual: [u8; 32] = hasher.finalize().into();
+    let actual: [u8; 32] = hasher.finalize();
     if !verify_sha256(&actual, expected_sha256) {
         return Err(UpdaterError::ChecksumMismatch {
             expected: sha256_hex(expected_sha256),

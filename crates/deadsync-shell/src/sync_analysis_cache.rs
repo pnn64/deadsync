@@ -1,6 +1,6 @@
+use deadlib_hash::Sha256;
 use deadlib_serialize::json;
 use null_or_die::{BiasCfg, BiasKernel, KernelTarget};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -534,7 +534,7 @@ fn file_sha256(path: &Path) -> Option<[u8; 32]> {
         }
         hasher.update(&buffer[..read]);
     }
-    Some(hasher.finalize().into())
+    Some(hasher.finalize())
 }
 
 fn quantized_delta(bias_ms: f64) -> f32 {

@@ -2,7 +2,7 @@
 mod source_identity;
 
 use serde_json::json;
-use sha2::{Digest, Sha256};
+use deadlib_hash::Sha256;
 use std::{fs, path::PathBuf};
 
 fn hash(bytes: &[u8]) -> String {

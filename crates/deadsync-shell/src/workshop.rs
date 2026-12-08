@@ -590,7 +590,7 @@ mod tests {
 
     #[test]
     fn generated_download_installs_and_reinstalls_workshop() {
-        use sha2::{Digest, Sha256};
+        use deadlib_hash::Sha256;
         let stage = create_stage(&std::env::temp_dir()).unwrap();
         let png: &[u8] = include_bytes!("../../../assets/noteskins/dance/cel/_mine tex.png");
         let source = archive(&stage, &[
@@ -605,7 +605,7 @@ mod tests {
             ("LICENSE", b"generated fixture"), ("README.md", b"generated fixture"),
         ]);
         let bytes = fs::read(source).unwrap();
-        let expected: [u8; 32] = Sha256::digest(&bytes).into();
+        let expected: [u8; 32] = Sha256::digest(&bytes);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let asset = ReleaseAsset { name: "workshop.zip".into(),
             browser_download_url: format!("http://{}/source.zip", listener.local_addr().unwrap()),
