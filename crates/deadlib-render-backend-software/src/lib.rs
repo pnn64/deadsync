@@ -9,12 +9,13 @@ use deadlib_render_core::{
     texture_sampler_desc,
 };
 use deadlib_log::info;
-use rayon::prelude::*;
 use std::{error::Error, num::NonZeroU32, sync::Arc, time::Instant};
 use deadlib_window::{dpi::PhysicalSize, window::Window};
 
 mod texture_upload;
 mod surface;
+mod worker_pool;
+use worker_pool::WorkerPool;
 use texture_upload::{texture_is_opaque, update_yuv420_image, yuv420_to_rgba};
 
 const SOFTWARE_ROW_CHUNK: usize = 32;
@@ -251,11 +252,6 @@ impl<'a> From<&'a RenderTargetFrame> for SoftwarePass<'a> {
     }
 }
 
-struct WorkerPool {
-    threads: usize,
-    pool: rayon::ThreadPool,
-}
-
 /// Frame-local raster input built once before parallel row stripes execute.
 ///
 /// Prepared vertices, conservative row intervals, and sprite triangle
@@ -329,7 +325,7 @@ impl PreparedObject {
 
 /// Frame-local painter-order membership for the software worker stripes.
 ///
-/// The render thread owns and rebuilds it after frame preparation; Rayon
+/// The render thread owns and rebuilds it after frame preparation; raster
 /// workers only read it. Its lifetime is one frame, while the three vectors
 /// retain a session high-water capacity (64 stripes and 4,096 memberships are
 /// prewarmed). A larger frame may grow them during preparation, never during
@@ -573,13 +569,7 @@ fn ensure_worker_pool(state: &mut State, threads: usize) -> Result<(), Box<dyn E
     {
         return Ok(());
     }
-    state.worker_pool = Some(WorkerPool {
-        threads,
-        pool: rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|index| format!("software-render-{index}"))
-            .build()?,
-    });
+    state.worker_pool = Some(WorkerPool::new(threads)?);
     Ok(())
 }
 
@@ -1023,7 +1013,7 @@ pub fn draw(
     }
 
     let worker_pool = if use_parallel {
-        state.worker_pool.as_ref().map(|worker| &worker.pool)
+        state.worker_pool.as_mut()
     } else {
         None
     };
@@ -1038,33 +1028,31 @@ pub fn draw(
     let stripe_bins = &state.stripe_bins;
     let vertices = if let Some(worker_pool) = worker_pool {
         let pixels: &mut [u32] = buffer;
-        worker_pool.install(|| {
-            pixels
-                .par_chunks_mut(w * SOFTWARE_ROW_CHUNK)
-                .zip(state.depth.par_chunks_mut(w * SOFTWARE_ROW_CHUNK))
-                .enumerate()
-                .map(|(chunk_index, (stripe, depth))| {
-                    stripe.fill(clear);
-                    let y_start = chunk_index * SOFTWARE_ROW_CHUNK;
-                    let y_end = y_start + stripe.len() / w;
-                    draw_rows(
-                        software_frame,
-                        prepared_objects,
-                        Some(stripe_bins.stripe(chunk_index)),
-                        prepared_mesh_triangles,
-                        prepared_tmesh_triangles,
-                        &resolved_textures,
-                        w,
-                        h,
-                        y_start,
-                        y_end,
-                        &mut byte_writer(stripe),
-                        fixed_vertices,
-                        depth,
-                    )
-                })
-                .reduce(|| 0, u32::saturating_add)
-        })
+        worker_pool.run(
+            pixels,
+            &mut state.depth,
+            w * SOFTWARE_ROW_CHUNK,
+            |chunk_index, stripe, depth| {
+                stripe.fill(clear);
+                let y_start = chunk_index * SOFTWARE_ROW_CHUNK;
+                let y_end = y_start + stripe.len() / w;
+                draw_rows(
+                    software_frame,
+                    prepared_objects,
+                    Some(stripe_bins.stripe(chunk_index)),
+                    prepared_mesh_triangles,
+                    prepared_tmesh_triangles,
+                    &resolved_textures,
+                    w,
+                    h,
+                    y_start,
+                    y_end,
+                    &mut byte_writer(stripe),
+                    fixed_vertices,
+                    depth,
+                )
+            },
+        )
     } else {
         buffer.fill(clear);
         let depth = &mut state.depth;
@@ -7049,3 +7037,6 @@ mod environment_raster_performance;
 
 #[cfg(test)]
 mod sprite_prepare_performance;
+
+#[cfg(test)]
+mod worker_pool_performance;

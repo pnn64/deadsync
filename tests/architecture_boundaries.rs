@@ -5654,6 +5654,21 @@ fn software_presentation_is_owned_by_the_native_backend() {
 }
 
 #[test]
+fn software_raster_workers_are_native_and_rayon_free() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend = root.join("crates/deadlib-render-backend-software");
+    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let renderer = read_source(backend.join("src/lib.rs")).unwrap();
+    assert!(!manifest.lines().any(|line| line.trim_start().starts_with("rayon =")));
+    assert!(!lock.contains("name = \"rayon\""));
+    assert!(!lock.contains("name = \"rayon-core\""));
+    assert!(!renderer.contains("rayon::"));
+    assert!(renderer.contains("worker_pool.run("));
+    assert!(backend.join("src/worker_pool.rs").is_file());
+}
+
+#[test]
 fn vulkan_window_surfaces_are_owned_by_the_native_backend() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let backend = root.join("crates/deadlib-render-backend-vulkan");

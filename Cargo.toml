@@ -162,7 +162,8 @@ deadsync-score = { path = "crates/deadsync-score" }
 deadsync-simfile = { path = "crates/deadsync-simfile" }
 deadsync-song-lua = { path = "crates/deadsync-song-lua", features = ["test-support"] }
 deadsync-theme-simply-love = { path = "crates/deadsync-theme-simply-love", features = ["test-support"] }
-image = "0.25.10"
+# Reference-image tests only need these formats, not the parallel AVIF/EXR codecs.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "gif"] }
 memmap2 = "0.9.12"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
