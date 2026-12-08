@@ -481,7 +481,7 @@ fn compile_named(
     // A complete in-memory source, like an owned closed file, has no
     // reader callback that can observe incremental parser state. Keep the
     // short dynamic emitter and existing reusable source templates first.
-    if (512..=16 * 1024).contains(&source.len())
+    if (128..=16 * 1024).contains(&source.len())
         && depth <= 96
         && preamble.is_none()
         && let Some(program) =
