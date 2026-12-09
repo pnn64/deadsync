@@ -913,6 +913,8 @@ mod tests {
             ("vulkan-preview", BackendType::preferred_vulkan_preview()),
             ("OpenGL (Preview)", BackendType::preferred_opengl_preview()),
             ("opengl-preview", BackendType::preferred_opengl_preview()),
+            ("Metal (Preview)", BackendType::preferred_metal_preview()),
+            ("metal-preview", BackendType::preferred_metal_preview()),
             ("OpenGL (wgpu)", BackendType::OpenGL),
             ("DirectX", BackendType::OpenGL),
             #[cfg(target_os = "macos")]
@@ -947,6 +949,8 @@ mod tests {
             BackendType::VulkanPreview,
             #[cfg(target_os = "macos")]
             BackendType::Metal,
+            #[cfg(target_os = "macos")]
+            BackendType::MetalPreview,
         ] {
             for max_fps in [0, 5, 144] {
                 let mut cfg = Config {

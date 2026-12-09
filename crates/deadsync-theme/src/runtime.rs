@@ -138,6 +138,8 @@ pub enum RendererChoice {
     VulkanPreview,
     #[cfg(target_os = "macos")]
     Metal,
+    #[cfg(target_os = "macos")]
+    MetalPreview,
     #[default]
     OpenGl,
     #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
@@ -156,6 +158,8 @@ impl RendererChoice {
         Self::VulkanPreview,
         #[cfg(target_os = "macos")]
         Self::Metal,
+        #[cfg(target_os = "macos")]
+        Self::MetalPreview,
         Self::Software,
     ];
 
@@ -321,7 +325,7 @@ mod tests {
         #[cfg(all(target_os = "macos", not(target_pointer_width = "32")))]
         assert_eq!(
             RendererChoice::ALL,
-            &[OpenGl, Vulkan, VulkanPreview, Metal, Software]
+            &[OpenGl, Vulkan, VulkanPreview, Metal, MetalPreview, Software]
         );
         #[cfg(all(
             not(target_os = "macos"),

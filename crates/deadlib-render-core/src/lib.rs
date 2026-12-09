@@ -811,6 +811,8 @@ pub enum BackendType {
     VulkanPreview,
     #[cfg(target_os = "macos")]
     Metal,
+    #[cfg(target_os = "macos")]
+    MetalPreview,
     OpenGL,
     #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
     OpenGLPreview,
@@ -818,6 +820,19 @@ pub enum BackendType {
 }
 
 impl BackendType {
+    /// Independent experimental Metal path, with portable fallback.
+    #[must_use]
+    pub const fn preferred_metal_preview() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MetalPreview
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::OpenGL
+        }
+    }
+
     /// Resolve the single native Vulkan implementation, or its portable
     /// fallback on targets where Vulkan is disabled.
     #[must_use]
@@ -868,6 +883,8 @@ impl core::fmt::Display for BackendType {
             Self::VulkanPreview => f.write_str("Vulkan (Preview)"),
             #[cfg(target_os = "macos")]
             Self::Metal => f.write_str("Metal"),
+            #[cfg(target_os = "macos")]
+            Self::MetalPreview => f.write_str("Metal (Preview)"),
             Self::OpenGL => f.write_str("OpenGL"),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             Self::OpenGLPreview => f.write_str("OpenGL (Preview)"),
@@ -897,6 +914,12 @@ impl core::str::FromStr for BackendType {
                 || name.eq_ignore_ascii_case("vulkan (wgpu)") =>
             {
                 Ok(Self::preferred_vulkan())
+            }
+            name if name.eq_ignore_ascii_case("metal (preview)")
+                || name.eq_ignore_ascii_case("metal-preview")
+                || name.eq_ignore_ascii_case("metal_preview") =>
+            {
+                Ok(Self::preferred_metal_preview())
             }
             #[cfg(target_os = "macos")]
             name if name.eq_ignore_ascii_case("metal")
@@ -1301,6 +1324,19 @@ mod tests {
         assert_eq!(preview, BackendType::OpenGL);
     }
 
+    #[test]
+    fn metal_preview_is_explicit_and_round_trips() {
+        let preview = BackendType::preferred_metal_preview();
+        for name in ["Metal (Preview)", "metal-preview", "METAL_PREVIEW"] {
+            assert_eq!(name.parse(), Ok(preview), "{name}");
+        }
+        assert_eq!(preview.to_string().parse(), Ok(preview));
+        #[cfg(target_os = "macos")]
+        assert_ne!(preview, BackendType::Metal);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(preview, BackendType::OpenGL);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn metal_backend_names_migrate_to_native() {
@@ -1310,5 +1346,7 @@ mod tests {
         assert_eq!("Metal (wgpu)".parse(), Ok(BackendType::Metal));
         assert_eq!("wgpu-metal".parse(), Ok(BackendType::Metal));
         assert_eq!(BackendType::Metal.to_string(), "Metal");
+        assert_eq!("metal-preview".parse(), Ok(BackendType::MetalPreview));
+        assert_eq!(BackendType::MetalPreview.to_string(), "Metal (Preview)");
     }
 }
