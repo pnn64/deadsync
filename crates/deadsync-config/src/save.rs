@@ -913,6 +913,11 @@ mod tests {
             ("vulkan-preview", BackendType::preferred_vulkan_preview()),
             ("OpenGL (Preview)", BackendType::preferred_opengl_preview()),
             ("opengl-preview", BackendType::preferred_opengl_preview()),
+            (
+                "DirectX (Preview)",
+                BackendType::preferred_directx_preview(),
+            ),
+            ("directx-preview", BackendType::preferred_directx_preview()),
             ("Metal (Preview)", BackendType::preferred_metal_preview()),
             ("metal-preview", BackendType::preferred_metal_preview()),
             ("OpenGL (wgpu)", BackendType::OpenGL),
@@ -942,6 +947,8 @@ mod tests {
             BackendType::OpenGL,
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             BackendType::OpenGLPreview,
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendType::DirectXPreview,
             BackendType::Software,
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendType::Vulkan,

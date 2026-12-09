@@ -816,10 +816,25 @@ pub enum BackendType {
     OpenGL,
     #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
     OpenGLPreview,
+    #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+    DirectXPreview,
     Software,
 }
 
 impl BackendType {
+    /// Independent Direct3D 11 preview, available only on modern Windows.
+    #[must_use]
+    pub const fn preferred_directx_preview() -> Self {
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        {
+            Self::DirectXPreview
+        }
+        #[cfg(not(all(target_os = "windows", not(target_vendor = "win7"))))]
+        {
+            Self::OpenGL
+        }
+    }
+
     /// Independent experimental Metal path, with portable fallback.
     #[must_use]
     pub const fn preferred_metal_preview() -> Self {
@@ -888,6 +903,8 @@ impl core::fmt::Display for BackendType {
             Self::OpenGL => f.write_str("OpenGL"),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             Self::OpenGLPreview => f.write_str("OpenGL (Preview)"),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            Self::DirectXPreview => f.write_str("DirectX (Preview)"),
             Self::Software => f.write_str("Software"),
         }
     }
@@ -938,6 +955,12 @@ impl core::str::FromStr for BackendType {
                 || name.eq_ignore_ascii_case("opengl_preview") =>
             {
                 Ok(Self::preferred_opengl_preview())
+            }
+            name if name.eq_ignore_ascii_case("directx (preview)")
+                || name.eq_ignore_ascii_case("directx-preview")
+                || name.eq_ignore_ascii_case("directx_preview") =>
+            {
+                Ok(Self::preferred_directx_preview())
             }
             // OpenGL is the portable native fallback for removed DX12/GLES.
             name if name.eq_ignore_ascii_case("opengl")
@@ -1105,6 +1128,22 @@ impl core::str::FromStr for PresentModePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directx_preview_is_explicit_opt_in() {
+        let preview = BackendType::preferred_directx_preview();
+        for name in ["DirectX (Preview)", "directx-preview", "DIRECTX_PREVIEW"] {
+            assert_eq!(name.parse(), Ok(preview));
+        }
+        // In particular, old DX12 configs must not silently opt into a new backend.
+        for name in ["DirectX", "dx12", "DirectX (wgpu)"] {
+            assert_eq!(name.parse(), Ok(BackendType::OpenGL));
+        }
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        assert_eq!(preview.to_string(), "DirectX (Preview)");
+        #[cfg(not(all(target_os = "windows", not(target_vendor = "win7"))))]
+        assert_eq!(preview, BackendType::OpenGL);
+    }
 
     #[test]
     fn opengl_preview_is_explicit_opt_in() {

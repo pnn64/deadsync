@@ -25,6 +25,8 @@ pub use deadlib_render_core::{
 use deadlib_window::window::Window;
 use std::{error::Error, sync::Arc};
 
+#[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+mod directx_preview;
 #[cfg(target_os = "macos")]
 mod metal_preview;
 #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
@@ -46,6 +48,8 @@ pub enum Texture {
     OpenGL(opengl::Texture),
     #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
     OpenGLPreview(opengl_preview::Texture),
+    #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+    DirectXPreview(directx_preview::Texture),
     #[cfg(target_os = "macos")]
     MetalPreview(metal_preview::Texture),
     Software(software::Texture),
@@ -106,6 +110,8 @@ enum BackendImpl {
     OpenGL(Box<opengl::State>),
     #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
     OpenGLPreview(Box<opengl_preview::State>),
+    #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+    DirectXPreview(Box<directx_preview::State>),
     #[cfg(target_os = "macos")]
     MetalPreview(Box<metal_preview::State>),
     Software(Box<software::State>),
@@ -144,6 +150,8 @@ impl Backend {
             ),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             BackendImpl::OpenGLPreview(state) => state.draw(frame, textures),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectXPreview(state) => state.draw(frame, textures),
             #[cfg(target_os = "macos")]
             BackendImpl::MetalPreview(state) => state.draw(frame, textures),
             BackendImpl::OpenGL(state) => opengl::draw(
@@ -169,6 +177,8 @@ impl Backend {
             BackendImpl::Metal(state) => metal::request_screenshot(state),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             BackendImpl::OpenGLPreview(state) => state.request_screenshot(),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectXPreview(state) => state.request_screenshot(),
             #[cfg(target_os = "macos")]
             BackendImpl::MetalPreview(state) => state.request_screenshot(),
             BackendImpl::OpenGL(state) => opengl::request_screenshot(state),
@@ -180,6 +190,8 @@ impl Backend {
         match &mut self.0 {
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             BackendImpl::OpenGLPreview(state) => state.capture_frame(),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectXPreview(state) => state.capture_frame(),
             #[cfg(target_os = "macos")]
             BackendImpl::MetalPreview(state) => state.capture_frame(),
             BackendImpl::OpenGL(state) => opengl::capture_frame(state),
@@ -209,6 +221,8 @@ impl Backend {
             BackendImpl::Metal(state) => metal::resize(state, width, height),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             BackendImpl::OpenGLPreview(state) => state.resize(width, height),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectXPreview(state) => state.resize(width, height),
             #[cfg(target_os = "macos")]
             BackendImpl::MetalPreview(state) => state.resize(width, height),
             BackendImpl::OpenGL(state) => opengl::resize(state, width, height),
@@ -225,6 +239,8 @@ impl Backend {
             BackendImpl::Metal(state) => metal::set_default_projection(state, projection),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             BackendImpl::OpenGLPreview(state) => state.set_default_projection(projection),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectXPreview(state) => state.set_default_projection(projection),
             #[cfg(target_os = "macos")]
             BackendImpl::MetalPreview(state) => state.set_default_projection(projection),
             BackendImpl::OpenGL(state) => opengl::set_default_projection(state, projection),
@@ -240,6 +256,8 @@ impl Backend {
             BackendImpl::Metal(state) => metal::cleanup(state),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             BackendImpl::OpenGLPreview(state) => state.cleanup(),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectXPreview(state) => state.cleanup(),
             #[cfg(target_os = "macos")]
             BackendImpl::MetalPreview(state) => state.cleanup(),
             BackendImpl::OpenGL(state) => opengl::cleanup(state),
@@ -264,6 +282,10 @@ impl Backend {
             BackendImpl::OpenGLPreview(state) => state
                 .create_texture(image, sampler)
                 .map(Texture::OpenGLPreview),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectXPreview(state) => state
+                .create_texture(image, sampler)
+                .map(Texture::DirectXPreview),
             #[cfg(target_os = "macos")]
             BackendImpl::MetalPreview(state) => state
                 .create_texture(image, sampler)
@@ -295,6 +317,10 @@ impl Backend {
             }
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             (BackendImpl::OpenGLPreview(state), Texture::OpenGLPreview(texture)) => {
+                state.update_texture(texture, image)
+            }
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            (BackendImpl::DirectXPreview(state), Texture::DirectXPreview(texture)) => {
                 state.update_texture(texture, image)
             }
             #[cfg(target_os = "macos")]
@@ -330,6 +356,10 @@ impl Backend {
             BackendImpl::OpenGLPreview(state) => state
                 .create_yuv420_texture(upload, sampler)
                 .map(Texture::OpenGLPreview),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectXPreview(state) => state
+                .create_yuv420_texture(upload, sampler)
+                .map(Texture::DirectXPreview),
             #[cfg(target_os = "macos")]
             BackendImpl::MetalPreview(state) => state
                 .create_yuv420_texture(upload, sampler)
@@ -361,6 +391,10 @@ impl Backend {
             (BackendImpl::OpenGLPreview(state), Texture::OpenGLPreview(texture)) => {
                 state.update_yuv420_texture(texture, upload)
             }
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            (BackendImpl::DirectXPreview(state), Texture::DirectXPreview(texture)) => {
+                state.update_yuv420_texture(texture, upload)
+            }
             #[cfg(target_os = "macos")]
             (BackendImpl::MetalPreview(state), Texture::MetalPreview(texture)) => {
                 state.update_yuv420_texture(texture, upload)
@@ -385,6 +419,8 @@ impl Backend {
             Texture::OpenGL(texture) => opengl::texture_is_yuv420(texture),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             Texture::OpenGLPreview(texture) => texture.is_yuv420(),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            Texture::DirectXPreview(texture) => texture.is_yuv420(),
             #[cfg(target_os = "macos")]
             Texture::MetalPreview(texture) => texture.is_yuv420(),
             Texture::Software(texture) => software::texture_is_yuv420(texture),
@@ -397,6 +433,10 @@ impl Backend {
             (BackendImpl::Vulkan(state), Texture::Vulkan(texture)) => state.retire_texture(texture),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             (BackendImpl::OpenGLPreview(state), Texture::OpenGLPreview(texture)) => {
+                state.delete_texture(texture)
+            }
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            (BackendImpl::DirectXPreview(state), Texture::DirectXPreview(texture)) => {
                 state.delete_texture(texture)
             }
             #[cfg(target_os = "macos")]
@@ -425,6 +465,14 @@ impl Backend {
             BackendImpl::OpenGLPreview(state) => {
                 for tex in old_textures.into_values() {
                     if let Texture::OpenGLPreview(texture) = tex {
+                        state.delete_texture(texture);
+                    }
+                }
+            }
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectXPreview(state) => {
+                for tex in old_textures.into_values() {
+                    if let Texture::DirectXPreview(texture) = tex {
                         state.delete_texture(texture);
                     }
                 }
@@ -458,6 +506,8 @@ impl Backend {
             BackendImpl::Metal(state) => metal::wait_for_idle(state),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             BackendImpl::OpenGLPreview(state) => state.wait_for_idle(),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectXPreview(state) => state.wait_for_idle(),
             #[cfg(target_os = "macos")]
             BackendImpl::MetalPreview(state) => state.wait_for_idle(),
             BackendImpl::OpenGL(_) => {
@@ -609,6 +659,10 @@ pub fn create_backend_with_options(
         BackendType::OpenGLPreview => BackendImpl::OpenGLPreview(Box::new(
             opengl_preview::State::new(window, projection, options)?,
         )),
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        BackendType::DirectXPreview => BackendImpl::DirectXPreview(Box::new(
+            directx_preview::State::new(window, projection, options)?,
+        )),
         #[cfg(target_os = "macos")]
         BackendType::MetalPreview => BackendImpl::MetalPreview(Box::new(
             metal_preview::State::new(window, projection, options)?,
@@ -649,6 +703,10 @@ impl Backend {
             }
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             BackendImpl::OpenGLPreview(state) => state.set_vsync(vsync_enabled),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectXPreview(state) => {
+                state.set_present_config(vsync_enabled, present_mode_policy)
+            }
             #[cfg(target_os = "macos")]
             BackendImpl::MetalPreview(state) => state.set_vsync(vsync_enabled),
             BackendImpl::OpenGL(state) => opengl::set_vsync_enabled(state, vsync_enabled),

@@ -16,6 +16,7 @@ deadlib-render-backend-vulkan = { path = "../deadlib-render-backend-vulkan" }
 
 [target.'cfg(all(target_os = "windows", not(target_vendor = "win7")))'.dependencies]
 deadlib-render-backend-gl-preview = { path = "../deadlib-render-backend-gl-preview" }
+deadlib-render-backend-directx-preview = { path = "../deadlib-render-backend-directx-preview" }
 deadlib-log = { path = "../deadlib-log" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
