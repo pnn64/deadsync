@@ -351,24 +351,28 @@ fn parse_song_source(
     Ok(song)
 }
 
-/// Authored Steps retain their Song::GetAllSteps order even when their style
-/// cannot be selected for gameplay in DeadSync.
-#[derive(Debug, Clone, PartialEq, Eq, bincode::Encode, bincode::Decode)]
-pub struct NativeStepMetadata {
-    pub chart_type: String,
-    pub difficulty: String,
-    pub description: String,
-    pub chart_name: String,
-    pub credit: String,
-    pub meter: u32,
-    pub music_file: String,
-    pub playable_index: Option<usize>,
+bincode::wire_struct! {
+    /// Authored Steps retain their Song::GetAllSteps order even when their style
+    /// cannot be selected for gameplay in DeadSync.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NativeStepMetadata {
+        pub chart_type: String,
+        pub difficulty: String,
+        pub description: String,
+        pub chart_name: String,
+        pub credit: String,
+        pub meter: u32,
+        pub music_file: String,
+        pub playable_index: Option<usize>,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, bincode::Encode, bincode::Decode)]
-pub enum NativeStep {
-    Playable(usize),
-    Unplayed(NativeStepMetadata),
+bincode::wire_enum! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum NativeStep {
+        0 => Playable(value: usize),
+        1 => Unplayed(value: NativeStepMetadata),
+    }
 }
 
 impl NativeStep {

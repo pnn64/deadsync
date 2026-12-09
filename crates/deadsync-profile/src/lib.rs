@@ -1,4 +1,3 @@
-use bincode::{Decode, Encode};
 use deadlib_collection::bit_mask;
 use deadlib_os::calendar::CivilDateTime;
 use deadlib_platform::atomic_write::{AtomicFile, write_atomic};
@@ -7149,17 +7148,21 @@ pub struct LocalProfileSummary {
 
 const PROFILE_STATS_VERSION_V1: u16 = 1;
 
-#[derive(Debug, Clone, Copy, Encode, Decode)]
-struct LegacyProfileStatsV1 {
-    version: u16,
-    current_combo: u32,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Copy)]
+    struct LegacyProfileStatsV1 {
+        version: u16,
+        current_combo: u32,
+    }
 }
 
-#[derive(Debug, Clone, Encode, Decode)]
-struct ProfileStatsV1 {
-    version: u16,
-    current_combo: u32,
-    known_pack_names: Vec<String>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone)]
+    struct ProfileStatsV1 {
+        version: u16,
+        current_combo: u32,
+        known_pack_names: Vec<String>,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

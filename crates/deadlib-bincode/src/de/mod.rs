@@ -25,15 +25,14 @@ pub use self::decoder::DecoderImpl;
 ///
 /// This trait should be implemented for types which do not have references to data in the reader. For types that contain e.g. `&str` and `&[u8]`, implement [`BorrowDecode`] instead.
 ///
-/// Whenever you derive `Decode` for your type, the base trait `BorrowDecode` is automatically implemented.
-///
-/// This trait is implemented automatically by `#[derive(bincode::Decode)]` with
-/// an unbounded `Context`. Types containing lifetimes receive `BorrowDecode`
-/// instead.
+/// The `wire_struct!`, `wire_unit_enum!` and `wire_enum!` schema macros
+/// implement both `Decode` and `BorrowDecode` for owned types, with an
+/// unbounded `Context`. Use the borrowed schema mode for data tied to the
+/// input lifetime.
 ///
 /// # Implementing this trait manually
 ///
-/// If you want to implement this trait for your type, the easiest way is to add a `#[derive(bincode::Decode)]`, build and check your `target/generated/bincode/` folder. This should generate a `<Struct name>_Decode.rs` file.
+/// Implement fields in their persisted order, using the same configuration and context.
 ///
 /// For this struct:
 ///
@@ -98,8 +97,8 @@ pub trait Decode<Context>: Sized {
 ///
 /// This trait should be implemented for types that contain borrowed data, like `&str` and `&[u8]`. If your type does not have borrowed data, consider implementing [Decode] instead.
 ///
-/// This trait is implemented automatically by `#[derive(bincode::Decode)]` for
-/// types containing a lifetime.
+/// The borrowed mode of `wire_struct!` also implements this trait for
+/// named structures whose fields borrow directly from the reader.
 pub trait BorrowDecode<'de, Context>: Sized {
     /// Attempt to decode this type with the given [`BorrowDecode`].
     fn borrow_decode<D: BorrowDecoder<'de, Context = Context>>(

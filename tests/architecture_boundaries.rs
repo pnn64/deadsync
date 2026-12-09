@@ -5707,6 +5707,30 @@ fn paced_vulkan_owns_its_vulkan_resources() {
 }
 
 #[test]
+fn bincode_wire_schemas_are_dependency_free_and_nonprocedural() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let codec = root.join("crates/deadlib-bincode");
+    let manifest = read_source(codec.join("Cargo.toml")).unwrap();
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!manifest.contains("dependencies]"));
+    assert!(!codec.join("build.rs").exists());
+    assert!(!codec.join("derive").exists());
+    assert!(!lock.contains("name = \"deadlib-bincode-derive\""));
+    assert!(!read_source(codec.join("src/lib.rs"))
+        .unwrap()
+        .contains("bincode_derive::"));
+    let wire = read_source(codec.join("src/wire.rs")).unwrap();
+    for define in [
+        "macro_rules! wire_struct",
+        "macro_rules! wire_enum",
+        "macro_rules! wire_unit_enum",
+    ] {
+        assert!(wire.contains(define), "{define}");
+    }
+    assert!(!wire.contains("proc_macro"));
+}
+
+#[test]
 fn renderer_workspace_has_no_wgpu_or_runtime_shader_compiler() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     assert!(!root.join("crates/deadlib-render-backend-wgpu").exists());

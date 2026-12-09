@@ -6,12 +6,12 @@
 //! standard bincode wire format for structured application data.
 //!
 //! ```rust
-//! use bincode::{Decode, Encode};
-//!
-//! #[derive(Debug, PartialEq, Encode, Decode)]
-//! struct SaveData {
-//!     name: String,
-//!     score: u32,
+//! bincode::wire_struct! {
+//!     #[derive(Debug, PartialEq)]
+//!     struct SaveData {
+//!         name: String,
+//!         score: u32,
+//!     }
 //! }
 //!
 //! let input = SaveData { name: "player".into(), score: 500 };
@@ -29,6 +29,7 @@ mod impls;
 mod unty;
 pub(crate) mod utils;
 pub(crate) mod varint;
+mod wire;
 
 pub mod config;
 #[macro_use]
@@ -36,7 +37,6 @@ pub mod de;
 pub mod enc;
 pub mod error;
 
-pub use bincode_derive::{BorrowDecode, Decode, Encode};
 pub use de::{BorrowDecode, Decode};
 pub use enc::Encode;
 pub use impls::{encode_into_slice, encode_into_vec, encode_to_vec, encoded_size};

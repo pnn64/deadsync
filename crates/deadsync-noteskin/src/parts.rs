@@ -61,20 +61,21 @@ pub fn itg_column_xs(num_cols: usize) -> Vec<i32> {
         .collect()
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, bincode::Encode, bincode::Decode,
-)]
-#[repr(usize)]
-pub enum Quantization {
-    Q4th = 0,
-    Q8th,
-    Q12th,
-    Q16th,
-    Q24th,
-    Q32nd,
-    Q48th,
-    Q64th,
-    Q192nd,
+bincode::wire_unit_enum! {
+    list;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[repr(usize)]
+    pub enum Quantization {
+        Q4th = 0,
+        Q8th = 1,
+        Q12th = 2,
+        Q16th = 3,
+        Q24th = 4,
+        Q32nd = 5,
+        Q48th = 6,
+        Q64th = 7,
+        Q192nd = 8,
+    }
 }
 
 impl Quantization {

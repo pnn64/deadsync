@@ -1,4 +1,3 @@
-use bincode::{Decode, Encode};
 use deadlib_audio_analysis::ReplayGainInfo;
 use deadlib_hash::{Xxh64, xxh64};
 use deadlib_hash::FxHashMap;
@@ -20,32 +19,38 @@ const CACHE_VERSION_V1: u32 = 1;
 /// only until the hash is backfilled on the first fresh check.
 pub const CONTENT_HASH_UNKNOWN: u64 = 0;
 
-#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq)]
-pub struct ReplayGainCacheEntry {
-    pub path_hash: u64,
-    pub mtime_unix_nanos: u64,
-    /// xxhash64 of the raw source-file bytes. Lets us tell "same audio, new
-    /// timestamp" from a genuinely edited file, so a timestamp-only change
-    /// doesn't force a re-analysis. `CONTENT_HASH_UNKNOWN` for entries migrated
-    /// from v1.
-    pub content_hash: u64,
-    pub lufs: f32,
-    pub true_peak_linear: f32,
+bincode::wire_struct! {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct ReplayGainCacheEntry {
+        pub path_hash: u64,
+        pub mtime_unix_nanos: u64,
+        /// xxhash64 of the raw source-file bytes. Lets us tell "same audio, new
+        /// timestamp" from a genuinely edited file, so a timestamp-only change
+        /// doesn't force a re-analysis. `CONTENT_HASH_UNKNOWN` for entries migrated
+        /// from v1.
+        pub content_hash: u64,
+        pub lufs: f32,
+        pub true_peak_linear: f32,
+    }
 }
 
-/// Legacy v1 cache entry (no `content_hash`). Only used to decode and migrate
-/// pre-existing cache files written by older builds.
-#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq)]
-struct ReplayGainCacheEntryV1 {
-    path_hash: u64,
-    mtime_unix_nanos: u64,
-    lufs: f32,
-    true_peak_linear: f32,
+bincode::wire_struct! {
+    /// Legacy v1 cache entry (no `content_hash`). Only used to decode and migrate
+    /// pre-existing cache files written by older builds.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct ReplayGainCacheEntryV1 {
+        path_hash: u64,
+        mtime_unix_nanos: u64,
+        lufs: f32,
+        true_peak_linear: f32,
+    }
 }
 
-#[derive(Encode, Decode, Default, Clone, Debug, PartialEq)]
-struct ReplayGainCacheFileV1 {
-    entries: Vec<ReplayGainCacheEntryV1>,
+bincode::wire_struct! {
+    #[derive(Default, Clone, Debug, PartialEq)]
+    struct ReplayGainCacheFileV1 {
+        entries: Vec<ReplayGainCacheEntryV1>,
+    }
 }
 
 impl From<ReplayGainCacheEntryV1> for ReplayGainCacheEntry {
@@ -101,9 +106,11 @@ impl ReplayGainCacheEntry {
     }
 }
 
-#[derive(Encode, Decode, Default, Clone, Debug, PartialEq)]
-pub struct ReplayGainCacheFile {
-    pub entries: Vec<ReplayGainCacheEntry>,
+bincode::wire_struct! {
+    #[derive(Default, Clone, Debug, PartialEq)]
+    pub struct ReplayGainCacheFile {
+        pub entries: Vec<ReplayGainCacheEntry>,
+    }
 }
 
 pub type ReplayGainEntryMap = FxHashMap<u64, ReplayGainCacheEntry>;

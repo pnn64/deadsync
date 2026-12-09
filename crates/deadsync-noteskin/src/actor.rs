@@ -1,4 +1,3 @@
-use bincode::{Decode, Encode};
 use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -48,50 +47,60 @@ struct LocalFunction {
     body: String,
 }
 
-#[derive(Debug, Default, Clone, Encode, Decode)]
-pub struct ItgLuaSpriteDecl {
-    pub texture_expr: String,
-    pub frame0: usize,
-    pub frame_count: usize,
-    pub frame_indices: Option<Vec<usize>>,
-    pub frame_delays: Option<Vec<f32>>,
-    pub commands: HashMap<String, String>,
+bincode::wire_struct! {
+    #[derive(Debug, Default, Clone)]
+    pub struct ItgLuaSpriteDecl {
+        pub texture_expr: String,
+        pub frame0: usize,
+        pub frame_count: usize,
+        pub frame_indices: Option<Vec<usize>>,
+        pub frame_delays: Option<Vec<f32>>,
+        pub commands: HashMap<String, String>,
+    }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Encode, Decode)]
-pub struct ItgLuaModelDecl {
-    pub meshes_expr: Option<String>,
-    pub materials_expr: Option<String>,
-    pub bones_expr: Option<String>,
-    pub texture_expr: Option<String>,
-    pub frame0: usize,
-    pub commands: HashMap<String, String>,
+bincode::wire_struct! {
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub struct ItgLuaModelDecl {
+        pub meshes_expr: Option<String>,
+        pub materials_expr: Option<String>,
+        pub bones_expr: Option<String>,
+        pub texture_expr: Option<String>,
+        pub frame0: usize,
+        pub commands: HashMap<String, String>,
+    }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Encode, Decode)]
-pub struct ItgLuaRefDecl {
-    pub button_override: Option<String>,
-    pub element: String,
-    pub wrapper_expr: Option<String>,
-    pub frame_override: Option<usize>,
-    pub condition_expr: Option<String>,
-    pub commands: HashMap<String, String>,
+bincode::wire_struct! {
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub struct ItgLuaRefDecl {
+        pub button_override: Option<String>,
+        pub element: String,
+        pub wrapper_expr: Option<String>,
+        pub frame_override: Option<usize>,
+        pub condition_expr: Option<String>,
+        pub commands: HashMap<String, String>,
+    }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Encode, Decode)]
-pub struct ItgLuaPathRefDecl {
-    pub path_expr: String,
-    pub arg_expr: Option<String>,
-    pub frame_override: Option<usize>,
-    pub commands: HashMap<String, String>,
+bincode::wire_struct! {
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub struct ItgLuaPathRefDecl {
+        pub path_expr: String,
+        pub arg_expr: Option<String>,
+        pub frame_override: Option<usize>,
+        pub commands: HashMap<String, String>,
+    }
 }
 
-#[derive(Debug, Default, Clone, Encode, Decode)]
-pub struct ItgLuaActorDecl {
-    pub sprites: Vec<ItgLuaSpriteDecl>,
-    pub models: Vec<ItgLuaModelDecl>,
-    pub refs: Vec<ItgLuaRefDecl>,
-    pub path_refs: Vec<ItgLuaPathRefDecl>,
+bincode::wire_struct! {
+    #[derive(Debug, Default, Clone)]
+    pub struct ItgLuaActorDecl {
+        pub sprites: Vec<ItgLuaSpriteDecl>,
+        pub models: Vec<ItgLuaModelDecl>,
+        pub refs: Vec<ItgLuaRefDecl>,
+        pub path_refs: Vec<ItgLuaPathRefDecl>,
+    }
 }
 
 #[must_use]

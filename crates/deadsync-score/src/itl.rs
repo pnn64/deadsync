@@ -1,5 +1,5 @@
 use crate::CachedItlScore;
-use bincode::{Decode, Encode};
+use bincode::Encode;
 use deadlib_serialize::json;
 use deadlib_log::warn;
 use deadlib_hash::{FxBuildHasher, FxHashMap};
@@ -13,10 +13,12 @@ use std::sync::{Arc, LazyLock, Mutex};
 mod wire;
 pub use wire::{ItlFileData, ItlHashEntry, ItlJudgments};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Encode, Decode)]
-pub struct OnlineItlSelfScoreKey {
-    pub chart_hash: String,
-    pub api_key: String,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub struct OnlineItlSelfScoreKey {
+        pub chart_hash: String,
+        pub api_key: String,
+    }
 }
 
 /// Borrowed view of [`OnlineItlSelfScoreKey`] for allocation-free cache probes.

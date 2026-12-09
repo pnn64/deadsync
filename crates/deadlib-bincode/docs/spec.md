@@ -99,11 +99,12 @@ Enums are encoded with their variant first, followed by optionally the variant f
 Both named and unnamed fields are serialized with their values only, and therefore encode to the same value.
 
 ```rust
-#[derive(bincode::Encode)]
-pub enum SomeEnum {
-    A,
-    B(u32),
-    C { value: u32 },
+bincode::wire_enum! {
+    pub enum SomeEnum {
+        0 => A,
+        1 => B(value: u32),
+        2 => C { value: u32 },
+    }
 }
 
 // SomeEnum::A
@@ -249,11 +250,12 @@ assert_eq!(encoded.as_slice(), &[
 This applies to any type `T` that implements `Encode`/`Decode`
 
 ```rust
-#[derive(bincode::Encode)]
-struct Foo {
-    first: u8,
-    second: u8
-};
+bincode::wire_struct! {
+    struct Foo {
+        first: u8,
+        second: u8,
+    }
+}
 
 let arr: [Foo; 2] = [
     Foo {
@@ -298,10 +300,10 @@ Enum variants are encoded with a discriminant followed by optional variant paylo
 
 ### Discriminant Allocation
 
-- Discriminants are automatically assigned by the derive macro in declaration order
+- Declarative wire schemas specify ordinal tags explicitly in declaration order
   - First variant starts at 0
   - Subsequent variants increment by 1
-- Explicit discriminant indices are currently not supported
+- Wire schema macros require contiguous ordinal tags; they reject gaps and reordering
 - Discriminant is always represented as a `u32` during serialization. See [Discriminant Representation](#discriminant-representation) for more details.
 - Maintains the original enum variant semantics during encoding
 
