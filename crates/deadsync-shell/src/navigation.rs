@@ -304,6 +304,16 @@ pub const fn fade_completion_plan(intent: ExitIntent) -> FadeCompletionPlan {
     }
 }
 
+/// Name written to `save/current_screen.txt` for `screen`. Gameplay with two
+/// players gets its own name so stream tools can switch to a 2P scene. It keeps
+/// the `ScreenGameplay` prefix so setups that match on that prefix still work.
+pub const fn current_screen_file_name(screen: Screen, player_count: usize) -> &'static str {
+    match screen {
+        Screen::Gameplay if player_count >= 2 => "ScreenGameplay2P",
+        _ => screen.current_screen_file_name(),
+    }
+}
+
 #[inline]
 pub fn write_current_screen_file(name: &str, path: &std::path::Path) {
     if !deadsync_config::runtime::get().write_current_screen {
@@ -1023,5 +1033,13 @@ mod tests {
         assert!(!plan.step_screen);
         assert!(plan.sync_input_capture);
         assert!(matches!(fade_in, TransitionState::Idle));
+    }
+
+    #[test]
+    fn current_screen_file_name_marks_two_player_gameplay() {
+        assert_eq!(current_screen_file_name(Screen::Gameplay, 1), "ScreenGameplay");
+        assert_eq!(current_screen_file_name(Screen::Gameplay, 2), "ScreenGameplay2P");
+        assert_eq!(current_screen_file_name(Screen::SelectMusic, 2), "ScreenSelectMusic");
+        assert_eq!(current_screen_file_name(Screen::Evaluation, 2), "ScreenEvaluationStage");
     }
 }

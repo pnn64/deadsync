@@ -15282,9 +15282,13 @@ fn transition_presentation_and_playback_timing_have_separate_owners() {
     ] {
         assert!(contains_rust(&navigation, policy), "missing shared stage policy {policy}");
     }
+    assert!(
+        contains_rust(&navigation, "_ => screen.current_screen_file_name()"),
+        "current_screen.txt must fall back to the stable screen names"
+    );
     let adapter = production_source(&root.join("crates/deadsync-shell/src/app/screen_nav.rs"));
     for handoff in [
-        "target.current_screen_file_name()",
+        "current_screen_file_name(target, profile::get_session_play_style().player_count())",
         "(self.state.screens.transitions.exit)(screen, target)",
         "(self.state.screens.transitions.entry)(screen)",
         "state.presentation.entry(",
