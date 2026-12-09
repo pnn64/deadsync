@@ -12,6 +12,8 @@ fn console_write(io: &mut io::Io, output: &mut Option<Vec<u8>>, bytes: &[u8]) {
 }
 
 impl Vm {
+    #[cold]
+    #[inline(never)]
     pub(super) fn debug_console_step(&mut self, frame: Frame) -> Result<Option<usize>, Error> {
         let base = frame.base;
         if frame.pc() == 2 {

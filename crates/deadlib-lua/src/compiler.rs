@@ -1748,6 +1748,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             number
         }
     }
+    #[inline(never)]
     fn constant(&mut self, mut k: Constant) -> Result<u32, Error> {
         if let Constant::Number(number) = &mut k {
             *number = self.normalized_number(*number);

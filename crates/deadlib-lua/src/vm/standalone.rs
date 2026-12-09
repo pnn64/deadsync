@@ -165,6 +165,8 @@ impl Vm {
         self.finish_execution(result)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn standalone_driver(&mut self, frame: Frame) -> Result<Option<usize>, Error> {
         let index = self.frames.len() - 1;
         match frame.pc {
@@ -197,6 +199,8 @@ impl Vm {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn standalone_native(
         &mut self,
         id: u64,

@@ -780,6 +780,7 @@ impl HashPart {
     }
 
     #[cold]
+    #[inline(never)]
     fn grow_records(&mut self, needed: usize, slots: usize) -> Result<(), Error> {
         let capacity = self.entries.capacity();
         if (1024..16384).contains(&capacity) && self.entries.memory().uses_global_allocator() {
@@ -1355,6 +1356,7 @@ impl Table {
     // The original entry, including a deleted key used as a next() cursor,
     // retains its position when a second key or an array is introduced.
     #[cold]
+    #[inline(never)]
     fn materialize_inline_record(&mut self) -> Result<(), Error> {
         let ArrayStorage::Record(entry) = self.array else {
             return Ok(());
@@ -1736,6 +1738,8 @@ impl Table {
         }
     }
     // All storage was reserved before tombstones or traversal positions change.
+    #[cold]
+    #[inline(never)]
     fn rebuild(&mut self, slots: usize, live: usize) {
         if live < self.hash_part().entries.len() {
             self.hash_part_mut()
@@ -2354,6 +2358,7 @@ impl Table {
     }
 
     #[cold]
+    #[inline(never)]
     fn materialize_identity_range(&mut self) -> Result<(), Error> {
         let part = self.hash_part_mut();
         let range = part.identity_range().expect("identity range");

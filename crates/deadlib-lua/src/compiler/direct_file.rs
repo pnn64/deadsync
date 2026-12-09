@@ -2737,6 +2737,8 @@ impl Frontend<'_, '_> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn repeat_statement(&mut self, depth: u8) -> ParseResult<()> {
         self.advance()?;
         let f = &mut *self.compiler.function;

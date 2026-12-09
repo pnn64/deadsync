@@ -270,6 +270,8 @@ impl Constants {
         self.lookup_strings = false;
         self.shared_source = None;
     }
+    #[cold]
+    #[inline(never)]
     fn rebuild(&mut self) -> Result<(), Error> {
         self.slots.clear();
         self.slots
@@ -393,6 +395,7 @@ impl Constants {
     pub fn string(&mut self, bytes: &[u8]) -> Result<Option<u32>, Error> {
         self.string_with_binder(bytes, None)
     }
+    #[inline(never)]
     pub fn string_with_binder(
         &mut self,
         bytes: &[u8],
@@ -448,6 +451,7 @@ impl Constants {
     }
 
     #[cold]
+    #[inline(never)]
     fn shared_string(&self, bytes: &[u8]) -> Result<Option<Constant>, Error> {
         let Some(source) = &self.shared_source else {
             return Ok(None);
@@ -504,13 +508,23 @@ impl Constants {
     ) -> Result<Option<u32>, Error> {
         self.source_string_with_binder(spelling, source, None)
     }
+    #[inline(always)]
     pub fn source_string_with_binder<'a>(
         &mut self,
         spelling: impl Into<LexemeView<'a>>,
         source: &[u8],
         binder: Option<&mut (dyn ConstantBinder + '_)>,
     ) -> Result<Option<u32>, Error> {
-        let spelling = spelling.into();
+        self.source_string_view_with_binder(spelling.into(), source, binder)
+    }
+
+    #[inline(never)]
+    fn source_string_view_with_binder(
+        &mut self,
+        spelling: LexemeView<'_>,
+        source: &[u8],
+        binder: Option<&mut (dyn ConstantBinder + '_)>,
+    ) -> Result<Option<u32>, Error> {
         let Some(slot) = spelling.string_slot() else {
             return self.string_with_binder(spelling.bytes(source), binder);
         };

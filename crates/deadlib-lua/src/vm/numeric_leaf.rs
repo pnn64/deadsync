@@ -241,6 +241,7 @@ impl Vm {
             && self.sort_gc_ready()
     }
 
+    #[inline(never)]
     pub(super) fn try_numeric_leaf_call(
         &mut self,
         cache: &mut Cache,

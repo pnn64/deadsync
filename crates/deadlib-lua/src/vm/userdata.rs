@@ -175,6 +175,8 @@ impl Vm {
         self.hooks.finalizers -= count as u16;
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn finalizer_step(&mut self, frame: Frame) -> Result<Option<usize>, Error> {
         let base = frame.base;
         let owner = self.frames.len() - 1;
@@ -241,6 +243,7 @@ impl Vm {
         Ok((frame.wanted == FRAME_OPEN).then_some(0))
     }
 
+    #[inline(never)]
     pub(super) fn collect_step(&mut self, frame: Frame) -> Result<Option<usize>, Error> {
         let index = self.frames.len() - 1;
         if frame.pc == 0 {
