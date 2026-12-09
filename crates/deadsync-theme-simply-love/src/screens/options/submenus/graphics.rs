@@ -313,6 +313,8 @@ const fn video_renderer_labels() -> [Choice; RendererChoice::ALL.len()] {
     while i < RendererChoice::ALL.len() {
         let key = match RendererChoice::ALL[i] {
             RendererChoice::OpenGl => "RendererOpenGL",
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            RendererChoice::OpenGlPreview => "RendererOpenGLPreview",
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             RendererChoice::Vulkan => "RendererVulkan",
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]

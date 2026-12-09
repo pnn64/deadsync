@@ -260,6 +260,7 @@ fn rgba_data(image: &RgbaImage) -> PixelData<'_> {
 fn draw_stats(s: Stats) -> DrawStats {
     let us = |ns: u64| (ns / 1000).min(u32::MAX as u64) as u32;
     DrawStats {
+        present_deferred: false,
         vertices: s.vertices,
         acquire_us: us(s.acquire_ns),
         submit_us: us(s.submit_ns),

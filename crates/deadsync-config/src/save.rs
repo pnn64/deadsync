@@ -911,6 +911,8 @@ mod tests {
             ("Vulkan (wgpu)", BackendType::preferred_vulkan()),
             ("Vulkan (Preview)", BackendType::preferred_vulkan_preview()),
             ("vulkan-preview", BackendType::preferred_vulkan_preview()),
+            ("OpenGL (Preview)", BackendType::preferred_opengl_preview()),
+            ("opengl-preview", BackendType::preferred_opengl_preview()),
             ("OpenGL (wgpu)", BackendType::OpenGL),
             ("DirectX", BackendType::OpenGL),
             #[cfg(target_os = "macos")]
@@ -936,6 +938,8 @@ mod tests {
     fn max_fps_off_round_trips() {
         for video_renderer in [
             BackendType::OpenGL,
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendType::OpenGLPreview,
             BackendType::Software,
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendType::Vulkan,

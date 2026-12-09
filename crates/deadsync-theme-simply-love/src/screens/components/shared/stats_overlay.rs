@@ -185,6 +185,8 @@ const fn backend_key(backend: BackendType) -> u8 {
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         BackendType::VulkanPreview => 1,
         BackendType::OpenGL => 2,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        BackendType::OpenGLPreview => 3,
 
         #[cfg(target_os = "macos")]
         BackendType::Metal => 4,
