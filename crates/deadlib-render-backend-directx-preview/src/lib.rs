@@ -176,15 +176,15 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(s) => write!(f, "invalid DirectX preview request: {s}"),
+            Self::Invalid(s) => write!(f, "invalid DirectX request: {s}"),
             Self::Unavailable(s) => write!(f, "DirectX capability unavailable: {s}"),
             Self::HResult { operation, code } => {
                 write!(f, "{operation}: HRESULT 0x{:08x}", *code as u32)
             }
             Self::Os(e) => write!(f, "DirectX Win32: {e}"),
-            Self::Timeout => f.write_str("DirectX preview GPU wait timed out"),
+            Self::Timeout => f.write_str("DirectX GPU wait timed out"),
             Self::Poisoned => {
-                f.write_str("DirectX preview needs recreation after a failed operation")
+                f.write_str("DirectX needs recreation after a failed operation")
             }
         }
     }

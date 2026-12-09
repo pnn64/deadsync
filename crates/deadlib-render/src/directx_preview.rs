@@ -389,7 +389,7 @@ impl State {
         let mut renderer = unsafe { scene::SceneRenderer::new_win32(raw.hwnd.get() as _, config)? };
         renderer.set_tearing_enabled(options.present_mode_policy == PresentModePolicy::Immediate);
         info!(
-            "DirectX (Preview): {} | {:?} | cameras={:?} slots=2 vsync={} policy={}",
+            "DirectX: {} | {:?} | cameras={:?} slots=2 vsync={} policy={}",
             renderer.device(),
             renderer.capabilities(),
             renderer.camera_mode(),
@@ -553,13 +553,13 @@ impl State {
         let (w, h) = self
             .capture_size
             .take()
-            .ok_or_else(|| std::io::Error::other("No captured DirectX preview frame available"))?;
+            .ok_or_else(|| std::io::Error::other("No captured DirectX frame available"))?;
         let bytes = self
             .renderer
             .take_capture()
-            .ok_or_else(|| std::io::Error::other("No captured DirectX preview pixels"))?;
+            .ok_or_else(|| std::io::Error::other("No captured DirectX pixels"))?;
         RgbaImage::from_raw(w, h, bytes)
-            .ok_or_else(|| std::io::Error::other("DirectX preview screenshot dimensions").into())
+            .ok_or_else(|| std::io::Error::other("DirectX screenshot dimensions").into())
     }
     pub(super) fn resize(&mut self, width: u32, height: u32) {
         match self.renderer.resize(width, height) {
@@ -585,7 +585,7 @@ impl State {
     }
     pub(super) fn wait_for_idle(&mut self) {
         if let Err(e) = self.renderer.wait_idle() {
-            warn!("DirectX (Preview) idle: {e}");
+            warn!("DirectX idle: {e}");
         }
     }
     pub(super) fn cleanup(&mut self) {
@@ -631,7 +631,7 @@ impl State {
     }
     pub(super) fn delete_texture(&mut self, texture: Texture) {
         if let Err(e) = self.renderer.delete_texture(texture.id) {
-            warn!("DirectX (Preview) retire failed: {e}");
+            warn!("DirectX retire failed: {e}");
         }
     }
 }

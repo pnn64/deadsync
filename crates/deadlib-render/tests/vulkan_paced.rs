@@ -111,7 +111,10 @@ fn retired_config_aliases_select_native_renderers() {
     assert_eq!("Vulkan (Preview)".parse(), Ok(BackendType::VulkanPreview));
     assert_eq!(BackendType::VulkanPreview.to_string(), "Vulkan (Preview)");
     assert_eq!("OpenGL (wgpu)".parse(), Ok(BackendType::OpenGL));
-    assert_eq!("DirectX".parse(), Ok(BackendType::OpenGL));
+    assert_eq!(
+        "DirectX".parse(),
+        Ok(BackendType::preferred_directx_preview())
+    );
 }
 
 #[test]

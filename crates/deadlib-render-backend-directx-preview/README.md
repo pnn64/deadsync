@@ -2,11 +2,13 @@
 
 **Independent experimental renderer (compact and ordered-scene paths).**
 The crate is standalone, and the application exposes the ordered-scene
-path as the opt-in **DirectX (Preview)** renderer on modern Windows.
+path as the opt-in **DirectX** renderer on modern Windows.
 The established native renderer choices and defaults remain unchanged.
-The old `DirectX`, `dx12` and `DirectX (wgpu)` aliases still resolve
-to native OpenGL; the explicit preview alias falls back to OpenGL on
-non-Windows and on the Windows 7 target.
+`DirectX (Preview)`, `directx-preview` and `directx_preview` remain
+accepted configuration aliases. `DirectX` is now the canonical name.
+The retired `dx12` and `DirectX (wgpu)` aliases still resolve to
+native OpenGL; DirectX falls back to OpenGL on non-Windows and on
+the Windows 7 target.
 
 The implementation uses only Rust std, the Windows D3D11 runtime,
 DXGI interfaces obtained through the device, and ordinary Win32
@@ -143,7 +145,7 @@ per-slot streaming buffers and the original bounded presentation path.
   sampling the scene/audio epoch for late admission.
 
 The developer-only A/B host uses actual render-core fixtures with
-the existing OpenGL renderer as the reference (the current legacy
+the existing OpenGL renderer as the reference (the former legacy
 DirectX alias). Cross-API main framebuffer comparisons allow at most
 two 8-bit channel levels of raster/filter/blend rounding difference;
 the AFT fixture requires exact equality, and alpha must be exact in both.
@@ -176,8 +178,8 @@ See [the second-pass performance report](../../docs/performance/2026-12-09-direc
 
 ## Deadsync integration
 
-Select **DirectX (Preview)** under the graphics options, or set
-`VideoRenderer=DirectX (Preview)` in the local configuration. Only the
+Select **DirectX** under the graphics options, or set
+`VideoRenderer=DirectX` in the local configuration. Only the
 Windows x64/x86 (non-win7) build exposes this choice. Driver capability
 checks choose the actual D3D feature level, flip/discard mode and
 retirement mechanism. `Vsync=1` uses interval-one present;
