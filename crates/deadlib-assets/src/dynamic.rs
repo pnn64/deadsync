@@ -123,21 +123,10 @@ fn read_raw_banner_header(reader: &mut impl Read, file_len: usize) -> Option<(u3
 }
 
 fn validate_raw_banner(reader: &mut impl Read, file_len: usize) -> Option<()> {
-    let (_, _, payload_len) = read_raw_banner_header(reader, file_len)?;
-    // Prewarming only needs to verify the cache. Read every payload byte so
-    // truncation and I/O errors still trigger rebuilding, without owning pixels.
-    let mut remaining = payload_len;
-    if remaining == 0 {
-        return Some(());
-    }
-    // Larger chunks amortize file reads without an image-sized heap allocation.
-    let mut buffer = [0_u8; 64 * 1024];
-    while remaining != 0 {
-        let count = remaining.min(buffer.len());
-        reader.read_exact(&mut buffer[..count]).ok()?;
-        remaining -= count;
-    }
-    Some(())
+    // Prewarming checks the header against the opened file's length, not its
+    // pixels. Payload I/O errors are handled by the full read when the image
+    // is actually loaded, which can then rebuild the cache from its source.
+    read_raw_banner_header(reader, file_len).map(|_| ())
 }
 
 pub fn save_raw_cached_banner_image(cache_path: &Path, rgba: &RgbaImage) -> bool {
@@ -1033,6 +1022,93 @@ mod tests {
         write_raw_cached_banner(&mut actual, &rgba).unwrap();
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn raw_banner_prewarm_reads_only_the_header() {
+        let rgba = RgbaImage::from_pixel(512, 128, deadlib_image::Rgba([1, 2, 3, 4]));
+        let mut bytes = Vec::new();
+        write_raw_cached_banner(&mut bytes, &rgba).unwrap();
+        let file_len = bytes.len();
+
+        // The reader exposes no payload bytes, but the opened file's metadata
+        // would report its complete length. Prewarming must not request pixels.
+        let mut header = &bytes[..BANNER_CACHE_HEADER_SIZE];
+        assert_eq!(validate_raw_banner(&mut header, file_len), Some(()));
+        assert!(header.is_empty());
+    }
+
+    #[test]
+    fn raw_banner_prewarm_rejects_invalid_headers_and_lengths() {
+        let rgba = test_rgba([1, 2, 3, 4]);
+        let mut bytes = Vec::new();
+        write_raw_cached_banner(&mut bytes, &rgba).unwrap();
+        let file_len = bytes.len();
+        assert_eq!(
+            validate_raw_banner(&mut bytes.as_slice(), file_len - 1),
+            None
+        );
+        assert_eq!(
+            validate_raw_banner(&mut bytes.as_slice(), file_len + 1),
+            None
+        );
+        assert_eq!(validate_raw_banner(&mut &bytes[..8], file_len), None);
+
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] ^= 1;
+        assert_eq!(
+            validate_raw_banner(&mut bad_magic.as_slice(), file_len),
+            None
+        );
+
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(validate_raw_banner(&mut bytes.as_slice(), file_len), None);
+    }
+
+    #[test]
+    fn artwork_prewarm_reuses_fresh_cache_and_rebuilds_invalid_or_stale_cache() {
+        let dir = TempDir::new("prewarm-cache-freshness");
+        let src = dir.path().join("banner.png");
+        let cache_dir = dir.path().join("cache");
+        let opts = BannerCacheOptions { enabled: true };
+        let expected = test_rgba([1, 2, 3, 4]);
+        write_test_png(&src, [1, 2, 3, 4]);
+        let (cache_path, _) = dynamic_image_cache_path_for(&src, opts, &cache_dir).unwrap();
+        assert!(save_raw_cached_banner_image(&cache_path, &expected));
+
+        assert!(
+            !ensure_cached_dynamic_image_on_disk(&src, opts, &cache_dir, |_| {
+                panic!("fresh artwork cache must not decode its source")
+            })
+            .unwrap()
+        );
+
+        let rebuild = || {
+            ensure_cached_dynamic_image_on_disk(&src, opts, &cache_dir, deadlib_image_io::open)
+                .unwrap()
+        };
+
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&cache_path)
+            .unwrap();
+        file.set_len((BANNER_CACHE_HEADER_SIZE + 3) as u64).unwrap();
+        drop(file);
+        assert!(rebuild());
+        assert_eq!(
+            load_cached_banner_image(&cache_path, &src),
+            Some(expected.clone())
+        );
+
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&cache_path)
+            .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+        drop(file);
+        assert!(rebuild());
+        assert_eq!(load_cached_banner_image(&cache_path, &src), Some(expected));
     }
 
     #[test]
