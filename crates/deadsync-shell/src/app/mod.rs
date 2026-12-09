@@ -3281,6 +3281,16 @@ impl App {
                     path.to_string_lossy().as_ref(),
                 ))
             });
+        // Song Lua can change the player count during stage preparation.
+        let player_count = gs.num_players();
+        if self.state.screens.current_screen == CurrentScreen::Gameplay
+            && player_count != profile::get_session_play_style().player_count()
+        {
+            crate::navigation::write_current_screen_file(
+                crate::navigation::current_screen_file_name(CurrentScreen::Gameplay, player_count),
+                &self.dirs.current_screen_path(),
+            );
+        }
         self.state.screens.gameplay_state = Some(gs);
         if let Some(gs) = self.state.screens.gameplay_state.as_mut() {
             crate::gameplay_runtime::enter(
