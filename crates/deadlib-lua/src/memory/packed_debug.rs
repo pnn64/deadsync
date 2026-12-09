@@ -76,14 +76,19 @@ impl Ends {
 
 pub(crate) enum ActiveLines<'a> {
     Slice(&'a [u32]),
-    Mask { first: u32, bits: u64 },
+    Mask256 { first: u32, bits: [u64; 4] },
 }
 
 impl ActiveLines<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Slice(lines) => lines.len(),
-            Self::Mask { bits, .. } => bits.count_ones() as usize,
+            Self::Mask256 { bits, .. } => {
+                (bits[0].count_ones()
+                    + bits[1].count_ones()
+                    + bits[2].count_ones()
+                    + bits[3].count_ones()) as usize
+            }
         }
     }
 }
@@ -290,11 +295,14 @@ impl PackedDebug {
                 ActiveLines::Slice(lines) => {
                     ptr::copy_nonoverlapping(lines.as_ptr(), line, lines.len());
                 }
-                ActiveLines::Mask { first, mut bits } => {
-                    while bits != 0 {
-                        line.write(first.wrapping_add(bits.trailing_zeros()));
-                        line = line.add(1);
-                        bits &= bits - 1;
+                ActiveLines::Mask256 { first, bits } => {
+                    for (word, mut bits) in bits.into_iter().enumerate() {
+                        let base = first.wrapping_add((word as u32) * 64);
+                        while bits != 0 {
+                            line.write(base.wrapping_add(bits.trailing_zeros()));
+                            line = line.add(1);
+                            bits &= bits - 1;
+                        }
                     }
                 }
             }
@@ -530,9 +538,9 @@ mod tests {
                 &mut upvalues,
                 &mut locals,
                 &mut calls,
-                ActiveLines::Mask {
+                ActiveLines::Mask256 {
                     first: 3,
-                    bits: (1 << 6) | (1 << 17),
+                    bits: [(1 << 6) | (1 << 17), 0, 0, 0],
                 },
                 &DebugNames {
                     bytes: b"other".to_vec(),

@@ -291,7 +291,6 @@ impl Cache {
 
 pub(super) struct Window<'a> {
     pub code: &'a [Instruction],
-    pub hints: &'a mut [[u32; 2]; simple::FIELD_HINTS],
     pub caller: FunctionId,
     pub env: TableId,
     pub base: usize,
@@ -469,7 +468,7 @@ impl Vm {
                         Value::Function(function)
                     } else {
                         let value = self.tables[slot_index(window.env.0)]
-                            .get_string_cached(key, &mut window.hints[pc % simple::FIELD_HINTS][0]);
+                            .get_string_cached(key, &mut self.field_hints[pc % simple::FIELD_HINTS][0]);
                         if value == Value::Function(function) {
                             // The selector's state field is the only value that
                             // can change before this window exits.

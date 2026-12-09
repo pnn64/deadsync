@@ -675,6 +675,8 @@ impl Vm {
         Some(1)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn io_native(&mut self, id: u64, base: usize, count: usize) -> Result<usize, Error> {
         debug_assert!(callback(id).is_none());
         let arg = self.argument(base, count, 0);

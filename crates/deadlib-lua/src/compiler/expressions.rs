@@ -18,7 +18,7 @@ pub(super) fn constructor_hint(mut count: usize) -> u16 {
     }
 }
 
-impl<'a> Compiler<'a> {
+impl<'a> Compiler<'a, '_> {
     fn leaf(expr: &Expr) -> bool {
         matches!(
             expr,

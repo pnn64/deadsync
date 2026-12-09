@@ -84,6 +84,8 @@ impl Vm {
         self.check_c_depth(depth)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn check_iterator_call(&mut self) -> Result<(), Error> {
         // Unlike a scheduled native continuation, an iterator boundary has
         // not been installed when its call is checked.

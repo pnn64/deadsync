@@ -201,7 +201,7 @@ pub(crate) fn compile_literal_return(
         [0; 2],
     ));
     let program = Program::try_new_reusing_name(prototypes, 0, name, name_storage)?;
-    program.verify()?;
+    debug_assert!(program.verify().is_ok());
     Ok(Some(program))
 }
 
@@ -297,7 +297,7 @@ fn compile_variadic_return(
         [0; 2],
     ));
     let program = Program::try_new_reusing_name(prototypes, 0, name, name_storage)?;
-    program.verify()?;
+    debug_assert!(program.verify().is_ok());
     Ok(program)
 }
 

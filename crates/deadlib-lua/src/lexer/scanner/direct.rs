@@ -110,6 +110,15 @@ impl DirectScanner {
         let c = loop {
             match input.get(start) {
                 Some(b' ' | b'\t' | 11 | 12) => start += 1,
+                Some(b'\n')
+                    if input.get(start + 1) != Some(&b'\r') && self.scanner.line < u32::MAX =>
+                {
+                    self.scanner.line += 1;
+                    start += 1;
+                    while matches!(input.get(start), Some(b' ')) {
+                        start += 1;
+                    }
+                }
                 Some(b'\n' | b'\r') => {
                     self.scanner.pos = start;
                     self.scanner.newline(input, true)?;
@@ -124,9 +133,13 @@ impl DirectScanner {
                         && input[start..].starts_with(b"--")
                         && input.get(start + 2) != Some(&b'[') =>
                 {
-                    self.scanner.pos = start + 2;
-                    self.scanner.skip_line_comment(input);
-                    start = self.scanner.pos;
+                    start += 2;
+                    while let Some(&b) = input.get(start) {
+                        if b == b'\n' || b == b'\r' {
+                            break;
+                        }
+                        start += 1;
+                    }
                 }
                 Some(&c) => break c,
                 None => {

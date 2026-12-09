@@ -5,6 +5,7 @@ use crate::vm::{Cell, FrameKind, NEXT, PAIRS_NEXT, Value, Vm, slot_index};
 
 impl Vm {
     #[cold]
+    #[inline(never)]
     pub(in crate::vm) fn batch_checked_pairs(
         &mut self,
         code: &[Instruction],

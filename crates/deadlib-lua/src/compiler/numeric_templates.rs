@@ -95,7 +95,7 @@ impl NumericTemplates {
     }
 }
 
-impl Compiler<'_> {
+impl Compiler<'_, '_> {
     fn numeric_signature(&self, id: ExprId, stack: u16) -> Option<(Key, Arguments)> {
         self.template_locale?;
         let (expr, span) = &self.ast.exprs[id];

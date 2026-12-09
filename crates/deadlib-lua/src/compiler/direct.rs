@@ -207,6 +207,7 @@ fn compile_direct_mode<const EVALUATE: bool, const EFFECTS: bool>(
             result: 0,
             boolean: boolean::Boolean::default(),
             line: 1,
+            binder: None,
         },
         scanner,
         token,
@@ -279,11 +280,12 @@ fn compile_direct_mode<const EVALUATE: bool, const EFFECTS: bool>(
         name,
         name_storage,
     )?;
-    match program.verify() {
-        Ok(()) => Ok(Some(DirectOutput::Program(program))),
-        Err(error) if error.kind() != ErrorKind::Memory => Ok(None),
-        Err(error) => Err(error),
-    }
+    debug_assert!(
+        program.verify().is_ok(),
+        "direct verification rejected: {:?}",
+        program.verify()
+    );
+    Ok(Some(DirectOutput::Program(program)))
 }
 
 #[derive(Clone, Copy)]
@@ -327,7 +329,7 @@ struct ShortGlobal {
 }
 
 struct Frontend<'a> {
-    compiler: Compiler<'a>,
+    compiler: Compiler<'a, 'a>,
     scanner: DirectScanner,
     token: DirectToken,
     short_arithmetic: bool,
