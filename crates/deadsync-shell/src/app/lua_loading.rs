@@ -326,6 +326,67 @@ mod tests {
     }
 
     #[test]
+    fn current_screen_file_tracks_players_added_by_song_lua() {
+        on_app_thread(|| {
+            with_session(
+                profile_data::PlayStyle::Single,
+                profile_data::PlayerSide::P1,
+                true,
+                false,
+                || {
+                    struct RestoreWriteCurrentScreen(bool);
+                    impl Drop for RestoreWriteCurrentScreen {
+                        fn drop(&mut self) {
+                            config::runtime_update::update_write_current_screen(self.0);
+                        }
+                    }
+                    let _restore =
+                        RestoreWriteCurrentScreen(config::runtime::get().write_current_screen);
+                    config::runtime_update::update_write_current_screen(true);
+                    let root = tempfile::tempdir().unwrap();
+                    let mut app = test_app(root.path());
+                    let song = song(root.path());
+                    std::fs::write(
+                        root.path().join("main.lua"),
+                        r#"
+                        return Def.Actor {
+                            OnCommand = function(self)
+                                if not GAMESTATE:IsSideJoined(PLAYER_2) then
+                                    GAMESTATE:JoinPlayer(PLAYER_2)
+                                    GAMESTATE:SetCurrentSteps(PLAYER_2, GAMESTATE:GetCurrentSteps(PLAYER_1))
+                                    SCREENMAN:SetNewScreen('ScreenGameplay')
+                                end
+                            end
+                        }
+                        "#,
+                    )
+                    .unwrap();
+                    app.state.screens.current_screen = CurrentScreen::SelectMusic;
+                    let wheel = &mut app.state.screens.select_music_state;
+                    wheel.entries = vec![select_music::MusicWheelEntry::Song(song)];
+                    wheel.selected_index = 0;
+                    wheel.selected_steps_index = 0;
+                    wheel.preferred_difficulty_index = 3;
+                    wheel.active_color_index = 5;
+                    let path = app.dirs.current_screen_path();
+                    let (target, _) = app.prepare_global_fade_entry(CurrentScreen::Gameplay);
+                    assert_eq!(target, CurrentScreen::Gameplay);
+                    assert!(app.pending_gameplay_init.is_some());
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "ScreenGameplay");
+                    finish_pending_stage(&mut app);
+                    let gameplay = app.state.screens.gameplay_state.as_ref().unwrap();
+                    assert_eq!(gameplay.num_players(), 2);
+                    assert_eq!(
+                        profile::get_session_play_style(),
+                        profile_data::PlayStyle::Single,
+                    );
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "ScreenGameplay2P");
+                },
+            )
+        });
+    }
+
+    #[test]
     fn practice_restart_load_failure_restores_options_for_the_requested_stage() {
         on_app_thread(|| {
             with_session(
