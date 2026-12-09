@@ -21,6 +21,17 @@ use std::{sync::Arc, time::Instant};
 #[allow(dead_code)]
 mod fixture;
 
+fn selected_backend() -> BackendType {
+    if std::env::var_os("DEADLIB_VULKAN_PREVIEW").is_some() {
+        BackendType::VulkanPreview
+    } else {
+        BackendType::Vulkan
+    }
+}
+fn selected_validation() -> bool {
+    selected_backend() == BackendType::Vulkan
+        || std::env::var_os("DEADLIB_VULKAN_PREVIEW_VALIDATE").is_some()
+}
 type Assets = TextureHandleMap<Texture>;
 fn video_rgba(frame: &fixture::VideoFrame) -> RgbaImage {
     let [w, h] = frame.rgba_extent();
@@ -97,6 +108,8 @@ fn retired_config_aliases_select_native_renderers() {
     assert_eq!("Vulkan (wgpu)".parse(), Ok(BackendType::Vulkan));
     assert_eq!("Vulkan (paced)".parse(), Ok(BackendType::Vulkan));
     assert_eq!(BackendType::Vulkan.to_string(), "Vulkan");
+    assert_eq!("Vulkan (Preview)".parse(), Ok(BackendType::VulkanPreview));
+    assert_eq!(BackendType::VulkanPreview.to_string(), "Vulkan (Preview)");
     assert_eq!("OpenGL (wgpu)".parse(), Ok(BackendType::OpenGL));
     assert_eq!("DirectX".parse(), Ok(BackendType::OpenGL));
 }
@@ -116,7 +129,7 @@ fn preview_adapter_initialization() {
     );
     let start = Instant::now();
     let mut backend = create_backend(
-        BackendType::Vulkan,
+        selected_backend(),
         window,
         ProjectionMatrix::IDENTITY,
         false,
@@ -152,12 +165,12 @@ fn preview_application_pixels() {
     );
     let projection = ProjectionMatrix::from_translation([0.09, -0.07, 0.0].into());
     let mut backend = create_backend(
-        BackendType::Vulkan,
+        selected_backend(),
         Arc::clone(&window),
         projection,
         false,
         PresentModePolicy::Immediate,
-        true,
+        selected_validation(),
         true,
     )
     .unwrap();
@@ -317,7 +330,7 @@ fn preview_application_pacing() {
             );
             let (vsync, policy, _) = CASES[0];
             let mut backend = create_backend(
-                BackendType::Vulkan,
+                selected_backend(),
                 window,
                 ProjectionMatrix::IDENTITY,
                 vsync,
@@ -469,7 +482,7 @@ fn preview_asset_pressure() {
             .unwrap(),
     );
     let mut backend = create_backend(
-        BackendType::Vulkan,
+        selected_backend(),
         window,
         ProjectionMatrix::IDENTITY,
         false,

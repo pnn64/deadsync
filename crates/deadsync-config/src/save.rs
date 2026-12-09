@@ -909,6 +909,8 @@ mod tests {
             ("Vulkan", BackendType::preferred_vulkan()),
             ("Vulkan (paced)", BackendType::preferred_vulkan()),
             ("Vulkan (wgpu)", BackendType::preferred_vulkan()),
+            ("Vulkan (Preview)", BackendType::preferred_vulkan_preview()),
+            ("vulkan-preview", BackendType::preferred_vulkan_preview()),
             ("OpenGL (wgpu)", BackendType::OpenGL),
             ("DirectX", BackendType::OpenGL),
             #[cfg(target_os = "macos")]
@@ -937,6 +939,8 @@ mod tests {
             BackendType::Software,
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendType::Vulkan,
+            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+            BackendType::VulkanPreview,
             #[cfg(target_os = "macos")]
             BackendType::Metal,
         ] {

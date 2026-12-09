@@ -49,6 +49,8 @@ const fn runtime_backend_type(choice: RendererChoice) -> BackendType {
     match choice {
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         RendererChoice::Vulkan => BackendType::Vulkan,
+        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+        RendererChoice::VulkanPreview => BackendType::VulkanPreview,
         #[cfg(target_os = "macos")]
         RendererChoice::Metal => BackendType::Metal,
 
@@ -84,6 +86,8 @@ const fn theme_renderer_choice(backend: BackendType) -> RendererChoice {
     match backend {
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         BackendType::Vulkan => RendererChoice::Vulkan,
+        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+        BackendType::VulkanPreview => RendererChoice::VulkanPreview,
         #[cfg(target_os = "macos")]
         BackendType::Metal => RendererChoice::Metal,
 

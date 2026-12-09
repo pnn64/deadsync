@@ -262,6 +262,8 @@ impl ClearResources {
                 .layers(1);
             r.framebuffers
                 .push(unsafe { device.create_framebuffer(&framebuffer, None)? });
+        }
+        for _ in 0..sc.slot_count() {
             let pool_info = vk::CommandPoolCreateInfo::default()
                 .queue_family_index(r.ctx.family)
                 .flags(vk::CommandPoolCreateFlags::TRANSIENT);
@@ -635,7 +637,7 @@ impl NativeClear {
                     scene.rebuild_main(self.resources.as_ref().unwrap().pass)?;
                     *format = sc.config.format;
                 }
-                scene.ensure_slots(sc.images.len())?;
+                scene.ensure_slots(sc.slot_count())?;
             } else {
                 self.scene = Some((
                     sc.config.format,
@@ -643,7 +645,7 @@ impl NativeClear {
                         Arc::clone(&self.ctx),
                         self.resources.as_ref().unwrap().pass,
                         &mut self.queue,
-                        sc.images.len(),
+                        sc.slot_count(),
                         uploads,
                     )?,
                 ));
@@ -748,11 +750,7 @@ impl NativeClear {
         sampler: SamplerDesc,
         data: PixelData<'_>,
     ) -> Result<Texture> {
-        let scene = &mut self
-            .scene
-            .as_mut()
-            .ok_or("Vulkan scene unavailable")?
-            .1;
+        let scene = &mut self.scene.as_mut().ok_or("Vulkan scene unavailable")?.1;
         scene.collect_assets(self.queue.last(), self.queue.completed());
         scene.create_asset(sampler, data, self.queue.completed())
     }

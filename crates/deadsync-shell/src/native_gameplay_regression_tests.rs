@@ -266,8 +266,13 @@ fn native_gameplay_composition_captures() {
                     .unwrap(),
             );
             let metrics = space::Metrics::centered(640.0, 480.0);
+            let preview = std::env::var_os("DEADSYNC_NATIVE_GAMEPLAY_VULKAN_PREVIEW").is_some();
             let mut backend = deadlib_render::create_backend(
-                deadlib_render_core::BackendType::preferred_vulkan(),
+                if preview {
+                    deadlib_render_core::BackendType::preferred_vulkan_preview()
+                } else {
+                    deadlib_render_core::BackendType::preferred_vulkan()
+                },
                 window,
                 metrics.projection(),
                 false,

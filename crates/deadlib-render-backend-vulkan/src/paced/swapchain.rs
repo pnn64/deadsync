@@ -46,13 +46,18 @@ struct Active {
 /// tests. The acquire slot and the image index are intentionally distinct.
 struct FrameTracker {
     previous: Vec<u64>,
+    image_count: usize,
     next: usize,
     active: Option<Active>,
 }
 impl FrameTracker {
     fn new(count: usize) -> Self {
+        Self::with_slots(count, count)
+    }
+    fn with_slots(image_count: usize, slots: usize) -> Self {
         Self {
-            previous: vec![0; count],
+            previous: vec![0; slots],
+            image_count,
             next: 0,
             active: None,
         }
@@ -65,7 +70,7 @@ impl FrameTracker {
     }
     fn acquired(&mut self, image: usize, suboptimal: bool) -> Result<Acquired> {
         let (slot, _) = self.next_slot()?;
-        if image >= self.previous.len() {
+        if image >= self.image_count {
             return Err("driver returned invalid swapchain image index".into());
         }
         let frame = Acquired {
@@ -103,6 +108,33 @@ impl FrameTracker {
     }
 }
 
+#[test]
+fn one_gpu_slot_rotates_across_three_wsi_images() {
+    let mut tracker = FrameTracker::with_slots(3, 1);
+    assert_eq!(tracker.next_slot().unwrap(), (0, 0));
+    let frame = tracker.acquired(2, false).unwrap();
+    assert_eq!((frame.slot, frame.image), (0, 2));
+    tracker.submitted(7);
+    tracker.presenting().unwrap();
+    assert_eq!(tracker.next_slot().unwrap(), (0, 7));
+    assert_eq!(tracker.acquired(1, false).unwrap().slot, 0);
+    tracker.submitted(8);
+    tracker.presenting().unwrap();
+    assert!(tracker.acquired(3, false).is_err());
+}
+
+#[test]
+fn two_gpu_slots_rotate_independently_of_three_wsi_images() {
+    let mut tracker = FrameTracker::with_slots(3, 2);
+    for (image, slot, previous, value) in [(2, 0, 0, 1), (0, 1, 0, 2), (1, 0, 1, 3), (2, 1, 2, 4)] {
+        assert_eq!(tracker.next_slot().unwrap(), (slot, previous));
+        let frame = tracker.acquired(image, false).unwrap();
+        assert_eq!((frame.slot, frame.image), (slot, image));
+        tracker.submitted(value);
+        tracker.presenting().unwrap();
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Config {
     pub(super) format: vk::Format,
@@ -115,6 +147,7 @@ pub(super) struct Config {
     pub(super) minimum_images: u32,
     pub(super) maximum_images: u32,
     pub(super) acquire_fence: bool,
+    pub(super) modern_preview: bool,
 }
 
 fn mode_from_vk(mode: vk::PresentModeKHR) -> Option<Mode> {
@@ -297,6 +330,7 @@ fn choose_config(
         ),
         minimum_images: caps.min_image_count,
         maximum_images: caps.max_image_count,
+        modern_preview: false,
         acquire_fence: surface_policy::native_fifo_acquire_fence(
             cfg!(target_os = "windows"),
             chosen,
@@ -395,9 +429,21 @@ impl Swapchain {
             ctx.surface_api
                 .get_physical_device_surface_present_modes(ctx.physical, ctx.surface())?
         };
-        let config = choose_config(caps, &pairs, &modes, size, vsync, policy)?;
+        let mut config = choose_config(caps, &pairs, &modes, size, vsync, policy)?;
+        let flags = ctx.modern_swapchain_flags()?;
+        config.modern_preview = !flags.is_empty();
+        if config.modern_preview {
+            config.requested_images =
+                deadlib_render_backend_vulkan_preview::interop::preview_image_count(
+                    config.minimum_images,
+                    config.maximum_images,
+                    config.requested_images,
+                );
+        }
+
         let api = swapchain::Device::new(&ctx.instance, ctx.device());
         let info = vk::SwapchainCreateInfoKHR::default()
+            .flags(flags)
             .surface(ctx.surface())
             .min_image_count(config.requested_images)
             .image_format(config.format)
@@ -429,16 +475,37 @@ impl Swapchain {
         if sc.images.len() < config.requested_images as usize {
             return Err("driver allocated too few swapchain images".into());
         }
-        sc.tracker = FrameTracker::new(sc.images.len());
-        sc.acquire.reserve_exact(sc.images.len());
+        // Overlap one CPU frame and one GPU frame without using every WSI
+        // image as a GPU submission slot. Two slots avoid the long waits
+        // seen with a single slot under dynamic texture/video workloads.
+        let slot_count = if config.modern_preview {
+            sc.images.len().min(2)
+        } else {
+            sc.images.len()
+        };
+        sc.tracker = FrameTracker::with_slots(sc.images.len(), slot_count);
+        sc.acquire.reserve_exact(slot_count);
         sc.present.reserve_exact(sc.images.len());
-        for _ in &sc.images {
+        for _ in 0..slot_count {
             sc.acquire.push(unsafe {
                 sc.ctx
                     .device()
                     .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
             });
+        }
+        for _ in &sc.images {
             sc.present.push(Vec::with_capacity(2));
+            // Preview allocates ordinary and split-submit semaphores up front.
+            if config.modern_preview {
+                for _ in 0..2 {
+                    let semaphore = unsafe {
+                        sc.ctx
+                            .device()
+                            .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
+                    };
+                    sc.present.last_mut().unwrap().push(semaphore);
+                }
+            }
         }
         if config.acquire_fence {
             sc.fifo_fence = unsafe {
@@ -448,7 +515,7 @@ impl Swapchain {
             };
         }
         println!(
-            "native-wsi swapchain mode={:?} format={:?} extent={}x{} min={} max={} requested={} actual={} fifo_fence={}",
+            "native-wsi swapchain mode={:?} format={:?} extent={}x{} min={} max={} requested={} actual={} fifo_fence={} preview_requested={} preview_modern={} slots={}",
             config.mode,
             config.format,
             size.width,
@@ -457,9 +524,16 @@ impl Swapchain {
             config.maximum_images,
             config.requested_images,
             sc.images.len(),
-            config.acquire_fence
+            config.acquire_fence,
+            sc.ctx.preview_requested,
+            config.modern_preview,
+            slot_count
         );
         Ok(Some(sc))
+    }
+
+    pub(super) fn slot_count(&self) -> usize {
+        self.acquire.len()
     }
 
     pub(super) fn acquire(&mut self, queue: &mut QueueSync) -> Result<AcquireOutcome> {

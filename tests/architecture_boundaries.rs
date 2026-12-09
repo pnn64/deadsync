@@ -5784,7 +5784,7 @@ fn renderer_workspace_has_no_wgpu_or_runtime_shader_compiler() {
 }
 
 #[test]
-fn vulkan_has_one_renderer_and_one_public_choice() {
+fn vulkan_has_native_and_explicit_preview_choices() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let backend = root.join("crates/deadlib-render-backend-vulkan");
     let owner = read_source(backend.join("src/lib.rs")).unwrap();
@@ -5801,7 +5801,40 @@ fn vulkan_has_one_renderer_and_one_public_choice() {
     assert!(!core.contains("VulkanPaced"));
     assert!(!theme.contains("VulkanPaced"));
     assert_eq!(facade.matches("BackendType::Vulkan =>").count(), 1);
+    assert_eq!(facade.matches("BackendType::VulkanPreview =>").count(),1);
+    assert!(facade.contains("vulkan::State::new_preview"));
+    assert!(core.contains("Self::VulkanPreview => f.write_str(\"Vulkan (Preview)\")"));
     assert!(facade.contains("options.vulkan_instance_names"));
+}
+
+#[test]
+fn vulkan_deadline_preview_is_dependency_free_and_explicitly_bridged() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let preview = root.join("crates/deadlib-render-backend-vulkan-preview");
+    let manifest = read_source(preview.join("Cargo.toml")).unwrap();
+    assert!(preview.join("src/renderer.rs").is_file());
+    assert!(!preview.join("build.rs").exists());
+    let mut dependencies = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            dependencies = line.contains("dependencies");
+        } else if dependencies && !line.is_empty() && !line.starts_with('#') {
+            panic!("Vulkan preview has a Cargo dependency: {line}");
+        }
+    }
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let package = lock
+        .split("[[package]]")
+        .find(|section| section.contains("name = \"deadlib-render-backend-vulkan-preview\""))
+        .expect("preview workspace lock entry");
+    assert!(!package.contains("dependencies ="));
+    for owner in ["crates/deadlib-render", ""] {
+        let production=read_source(root.join(owner).join("Cargo.toml")).unwrap();
+        assert!(!production.lines().any(|line| line.trim_start().starts_with("deadlib-render-backend-vulkan-preview =")));
+    }
+    let bridge=read_source(root.join("crates/deadlib-render-backend-vulkan/Cargo.toml")).unwrap();
+    assert!(bridge.contains("deadlib-render-backend-vulkan-preview = { path = \"../deadlib-render-backend-vulkan-preview\" }"));
+
 }
 
 #[test]
