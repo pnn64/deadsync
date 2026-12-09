@@ -5838,6 +5838,43 @@ fn vulkan_deadline_preview_is_dependency_free_and_explicitly_bridged() {
 }
 
 #[test]
+fn opengl_deadline_preview_is_dependency_free_and_explicitly_bridged() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let name = "deadlib-render-backend-gl-preview";
+    let preview = root.join("crates").join(name);
+    let manifest = read_source(preview.join("Cargo.toml")).unwrap();
+    assert!(preview.join("src/renderer.rs").is_file());
+    assert!(!preview.join("build.rs").exists());
+    let mut dependencies = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            dependencies = line.contains("dependencies");
+        } else if dependencies && !line.is_empty() && !line.starts_with('#') {
+            panic!("OpenGL preview has a Cargo dependency: {line}");
+        }
+    }
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let package = lock
+        .split("[[package]]")
+        .find(|section| section.contains(&format!("name = \"{name}\"")))
+        .expect("preview workspace lock entry");
+    assert!(!package.contains("dependencies ="));
+    for owner in ["", "crates/deadlib-render-backend-gl"] {
+        let production = read_source(root.join(owner).join("Cargo.toml")).unwrap();
+        assert!(
+            !production
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{name} =")))
+        );
+    }
+    let bridge = read_source(root.join("crates/deadlib-render/Cargo.toml")).unwrap();
+    assert!(bridge.contains("deadlib-render-backend-gl-preview = { path = \"../deadlib-render-backend-gl-preview\" }"));
+    let facade = read_source(root.join("crates/deadlib-render/src/lib.rs")).unwrap();
+    assert_eq!(facade.matches("BackendType::OpenGLPreview =>").count(), 1);
+    assert!(facade.contains("mod opengl_preview;"));
+}
+
+#[test]
 fn software_raster_workers_are_native_and_rayon_free() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let backend = root.join("crates/deadlib-render-backend-software");

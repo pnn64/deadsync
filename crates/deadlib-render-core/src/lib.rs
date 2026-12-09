@@ -812,6 +812,8 @@ pub enum BackendType {
     #[cfg(target_os = "macos")]
     Metal,
     OpenGL,
+    #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+    OpenGLPreview,
     Software,
 }
 
@@ -842,6 +844,19 @@ impl BackendType {
             Self::OpenGL
         }
     }
+    /// The independent WGL preview is opt-in on modern Windows. Other
+    /// platforms and the Windows 7 target keep the existing native GL path.
+    #[must_use]
+    pub const fn preferred_opengl_preview() -> Self {
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        {
+            Self::OpenGLPreview
+        }
+        #[cfg(not(all(target_os = "windows", not(target_vendor = "win7"))))]
+        {
+            Self::OpenGL
+        }
+    }
 }
 
 impl core::fmt::Display for BackendType {
@@ -854,6 +869,8 @@ impl core::fmt::Display for BackendType {
             #[cfg(target_os = "macos")]
             Self::Metal => f.write_str("Metal"),
             Self::OpenGL => f.write_str("OpenGL"),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            Self::OpenGLPreview => f.write_str("OpenGL (Preview)"),
             Self::Software => f.write_str("Software"),
         }
     }
@@ -892,6 +909,12 @@ impl core::str::FromStr for BackendType {
                 || name.eq_ignore_ascii_case("metal (wgpu)") =>
             {
                 Ok(Self::Metal)
+            }
+            name if name.eq_ignore_ascii_case("opengl (preview)")
+                || name.eq_ignore_ascii_case("opengl-preview")
+                || name.eq_ignore_ascii_case("opengl_preview") =>
+            {
+                Ok(Self::preferred_opengl_preview())
             }
             // OpenGL is the portable native fallback for removed DX12/GLES.
             name if name.eq_ignore_ascii_case("opengl")
@@ -1000,6 +1023,8 @@ pub struct PresentStats {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DrawStats {
+    /// A bounded presentation attempt deliberately skipped a busy GPU slot.
+    pub present_deferred: bool,
     pub vertices: u32,
     pub acquire_us: u32,
     pub submit_us: u32,
@@ -1057,6 +1082,19 @@ impl core::str::FromStr for PresentModePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opengl_preview_is_explicit_opt_in() {
+        let preview = BackendType::preferred_opengl_preview();
+        for name in ["OpenGL (Preview)", "opengl-preview", "OPENGL_PREVIEW"] {
+            assert_eq!(name.parse(), Ok(preview));
+        }
+        assert_eq!("OpenGL".parse(), Ok(BackendType::OpenGL));
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        assert_eq!(preview.to_string(), "OpenGL (Preview)");
+        #[cfg(not(all(target_os = "windows", not(target_vendor = "win7"))))]
+        assert_eq!(preview, BackendType::OpenGL);
+    }
 
     #[test]
     fn render_target_sample_handles_preserve_identity_and_filter() {

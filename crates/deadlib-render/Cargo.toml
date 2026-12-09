@@ -14,6 +14,10 @@ deadlib-window = { path = "../deadlib-window" }
 [target.'cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))'.dependencies]
 deadlib-render-backend-vulkan = { path = "../deadlib-render-backend-vulkan" }
 
+[target.'cfg(all(target_os = "windows", not(target_vendor = "win7")))'.dependencies]
+deadlib-render-backend-gl-preview = { path = "../deadlib-render-backend-gl-preview" }
+deadlib-log = { path = "../deadlib-log" }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 deadlib-render-backend-metal = { path = "../deadlib-render-backend-metal" }
 

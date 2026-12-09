@@ -1,0 +1,605 @@
+//! Windows-only adapter from engine render records into the dependency-free
+//! preview. It owns the HWND reference after the context and keeps all bridge
+//! scratch at its high-water mark. No changes to the native GL backend.
+use crate::{BackendOptions, Texture as FacadeTexture};
+use deadlib_image::RgbaImage;
+use deadlib_log::{info, warn};
+use deadlib_render_backend_gl_preview::{DeferredReason, FrameOutcome, WglOptions, scene};
+use deadlib_render_core::*;
+use deadlib_window::{
+    raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    window::Window,
+};
+use std::{
+    error::Error,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+// Fence waiting is bounded; driver calls and SwapBuffers may still block.
+// The shell samples the next scene rather than submitting a stale frame.
+const FENCE_BUDGET: Duration = Duration::from_millis(2);
+
+pub struct Texture {
+    id: scene::TextureId,
+    yuv: bool,
+}
+impl Texture {
+    pub const fn is_yuv420(&self) -> bool {
+        self.yuv
+    }
+}
+fn rgba(image: &RgbaImage) -> scene::TextureData<'_> {
+    scene::TextureData::Rgba {
+        width: image.width(),
+        height: image.height(),
+        pixels: image.as_raw(),
+    }
+}
+fn yuv(v: Yuv420Upload<'_>) -> scene::TextureData<'_> {
+    scene::TextureData::Yuv420 {
+        width: v.width,
+        height: v.height,
+        y: v.y,
+        u: v.u,
+        v: v.v,
+        levels: v.levels,
+        coeffs: v.coeffs,
+    }
+}
+fn filter(f: SamplerFilter) -> scene::Filter {
+    match f {
+        SamplerFilter::Linear => scene::Filter::Linear,
+        SamplerFilter::Nearest => scene::Filter::Nearest,
+    }
+}
+fn wrap(w: SamplerWrap) -> scene::Wrap {
+    match w {
+        SamplerWrap::Clamp => scene::Wrap::Clamp,
+        SamplerWrap::Repeat => scene::Wrap::Repeat,
+    }
+}
+fn sampler(s: SamplerDesc) -> scene::Sampler {
+    scene::Sampler {
+        filter: filter(s.filter),
+        wrap: wrap(s.wrap),
+    }
+}
+fn mesh_sampler(s: Option<MeshSampler>) -> scene::MeshSampler {
+    match s {
+        None => scene::MeshSampler::DefaultRepeat,
+        Some(MeshSampler::Texture) => scene::MeshSampler::Texture,
+        Some(MeshSampler::Override { filter: f, wrap: w }) => {
+            scene::MeshSampler::Override(scene::Sampler {
+                filter: filter(f),
+                wrap: wrap(w),
+            })
+        }
+    }
+}
+fn blend(b: BlendMode) -> scene::Blend {
+    match b {
+        BlendMode::Alpha => scene::Blend::Alpha,
+        BlendMode::Add => scene::Blend::Add,
+        BlendMode::Multiply => scene::Blend::Multiply,
+        BlendMode::Subtract => scene::Blend::Subtract,
+        BlendMode::NoEffect => scene::Blend::NoEffect,
+    }
+}
+fn texture_ref(
+    textures: &TextureHandleMap<FacadeTexture>,
+    handle: TextureHandle,
+) -> scene::TextureRef {
+    if is_render_target_texture(handle) {
+        return scene::TextureRef::Target {
+            handle: render_target_base_handle(handle),
+            nearest: render_target_uses_nearest(handle),
+        };
+    }
+    match textures.get(&handle) {
+        Some(FacadeTexture::OpenGLPreview(t)) => t.id.into(),
+        _ => scene::TextureRef::Missing,
+    }
+}
+// All records are repr(C), initialized float lanes (plus the u64 metadata
+// lane in textured instances). Check every offset and alignment before
+// borrowing the producer's arrays without layout conversion or copying.
+macro_rules! layout {($a:ty,$b:ty,$($field:ident),*)=>{const _:()={
+    assert!(size_of::<$a>()==size_of::<$b>());assert!(align_of::<$a>()>=align_of::<$b>());
+    $(assert!(std::mem::offset_of!($a,$field)==std::mem::offset_of!($b,$field));)*
+};};}
+layout!(
+    SpriteInstanceRaw,
+    scene::FullSprite,
+    center,
+    size,
+    rot_sin_cos,
+    tint,
+    uv_scale,
+    uv_offset,
+    local_offset,
+    local_offset_rot_sin_cos,
+    edge_fade,
+    texture_mask
+);
+layout!(MeshVertex, scene::MeshVertex, pos, color);
+layout!(
+    TexturedMeshVertex,
+    scene::TexturedVertex,
+    normal,
+    pos,
+    uv,
+    color,
+    tex_matrix_scale
+);
+layout!(
+    TexturedMeshInstanceRaw,
+    scene::TexturedInstance,
+    model_col0,
+    model_col1,
+    model_col2,
+    model_col3,
+    tint,
+    uv_scale,
+    uv_offset,
+    uv_tex_shift,
+    texture_mask,
+    cull_mode,
+    sphere_rows,
+    additive_uv,
+    additive_texture
+);
+const _: () = {
+    assert!(size_of::<ProjectionMatrix>() == size_of::<scene::Matrix>());
+    assert!(align_of::<ProjectionMatrix>() >= align_of::<scene::Matrix>());
+    assert!(std::mem::offset_of!(ProjectionMatrix, x_axis) == 0);
+    assert!(std::mem::offset_of!(ProjectionMatrix, y_axis) == 16);
+    assert!(std::mem::offset_of!(ProjectionMatrix, z_axis) == 32);
+    assert!(std::mem::offset_of!(ProjectionMatrix, w_axis) == 48);
+};
+macro_rules! view {
+    ($name:ident,$a:ty,$b:ty) => {
+        #[inline]
+        fn $name(s: &[$a]) -> &[$b] {
+            // SAFETY: the checked records above have identical size, initialized
+            // representation and sufficient alignment. The borrow cannot escape s.
+            unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), s.len()) }
+        }
+    };
+}
+view!(sprites, SpriteInstanceRaw, scene::FullSprite);
+view!(meshes, MeshVertex, scene::MeshVertex);
+view!(vertices, TexturedMeshVertex, scene::TexturedVertex);
+view!(instances, TexturedMeshInstanceRaw, scene::TexturedInstance);
+view!(matrices, ProjectionMatrix, scene::Matrix);
+
+struct Retained {
+    id: scene::GeometryId,
+    count: usize,
+}
+struct Scratch {
+    sprites: Vec<scene::FullSprite>,
+    mesh: Vec<scene::MeshVertex>,
+    instances: Vec<scene::TexturedInstance>,
+    ops: Vec<scene::DrawOp>,
+    target_ranges: Vec<std::ops::Range<usize>>,
+    uploads: TexturedMeshUploads,
+    retained: DenseSlotMap<Retained>,
+    geometry_base: usize,
+}
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            sprites: Vec::with_capacity(4096),
+            mesh: Vec::with_capacity(2048),
+            instances: Vec::with_capacity(512),
+            ops: Vec::with_capacity(1024),
+            target_ranges: Vec::with_capacity(16),
+            uploads: TexturedMeshUploads::with_capacity(1024, 64),
+            retained: DenseSlotMap::with_capacity(256),
+            geometry_base: 0,
+        }
+    }
+    fn prepare(
+        &mut self,
+        renderer: &mut scene::SceneRenderer,
+        frame: &RenderFrame,
+        textures: &TextureHandleMap<FacadeTexture>,
+    ) -> Result<std::ops::Range<usize>> {
+        self.sprites.clear();
+        self.mesh.clear();
+        self.instances.clear();
+        self.ops.clear();
+        self.target_ranges.clear();
+        self.geometry_base = 0;
+        // Retained identities and source signatures persist across graph and
+        // main passes, using the same resolution contract as native GL.
+        let cached = &mut self.retained;
+        resolve_textured_mesh_geometries(
+            frame
+                .render_targets
+                .iter()
+                .flat_map(|p| p.tmesh_geometries.iter())
+                .chain(&frame.tmesh_geometries),
+            &mut self.uploads,
+            |key, v| {
+                if let Some((slot, entry)) = cached.get(key) {
+                    return (entry.count == v.len()).then_some(slot);
+                }
+                let id = renderer.retain_geometry(vertices(v)).ok()?;
+                Some(cached.insert(key, Retained { id, count: v.len() }))
+            },
+        );
+        let flat = !frame.render_targets.is_empty();
+        for p in &frame.render_targets {
+            let range = self.append(
+                &p.sprite_instances,
+                &p.mesh_vertices,
+                &p.tmesh_instances,
+                p.tmesh_geometries.len(),
+                &p.ops,
+                textures,
+                true,
+            )?;
+            self.target_ranges.push(range);
+        }
+        self.append(
+            &frame.sprite_instances,
+            &frame.mesh_vertices,
+            &frame.tmesh_instances,
+            frame.tmesh_geometries.len(),
+            &frame.ops,
+            textures,
+            flat,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn append(
+        &mut self,
+        s: &[SpriteInstanceRaw],
+        m: &[MeshVertex],
+        i: &[TexturedMeshInstanceRaw],
+        geometry_count: usize,
+        commands: &[DrawOp],
+        textures: &TextureHandleMap<FacadeTexture>,
+        flat: bool,
+    ) -> Result<std::ops::Range<usize>> {
+        let start = self.ops.len();
+        let (sb, mb, ib) = (
+            u32::try_from(self.sprites.len())?,
+            u32::try_from(self.mesh.len())?,
+            u32::try_from(self.instances.len())?,
+        );
+        if flat {
+            self.sprites.extend_from_slice(sprites(s));
+            self.mesh.extend_from_slice(meshes(m));
+            self.instances.extend_from_slice(instances(i));
+        }
+        let source = &self.uploads.sources[self.geometry_base..self.geometry_base + geometry_count];
+        // Commands remain in final painter order; no sorting/rebatching.
+        for op in commands {
+            let converted = match *op {
+                DrawOp::Sprite(r) => scene::DrawOp::Sprite(scene::SpriteRun {
+                    first: sb.checked_add(r.instance_start).ok_or(
+                        deadlib_render_backend_gl_preview::Error::Invalid("sprite offset"),
+                    )?,
+                    count: r.instance_count,
+                    texture: texture_ref(textures, r.texture_handle),
+                    blend: blend(r.blend),
+                    camera: r.camera,
+                }),
+                DrawOp::Mesh(r) => scene::DrawOp::Mesh(scene::MeshRun {
+                    first: mb.checked_add(r.vertex_start).ok_or(
+                        deadlib_render_backend_gl_preview::Error::Invalid("mesh offset"),
+                    )?,
+                    count: r.vertex_count,
+                    blend: blend(r.blend),
+                    camera: r.camera,
+                }),
+                DrawOp::TexturedMesh(r) => {
+                    let Some(source) = source.get(r.geometry as usize) else {
+                        continue;
+                    };
+                    let geometry = if let Some(key) = source.buffer_key() {
+                        let Some(entry) = self.retained.get_slot(key) else {
+                            continue;
+                        };
+                        scene::Geometry::Retained(entry.id)
+                    } else {
+                        scene::Geometry::Transient {
+                            first: source.vertex_start(),
+                            count: source.vertex_count(),
+                        }
+                    };
+                    scene::DrawOp::Textured(scene::TexturedRun {
+                        first: ib.checked_add(r.instance_start).ok_or(
+                            deadlib_render_backend_gl_preview::Error::Invalid(
+                                "textured instance offset",
+                            ),
+                        )?,
+                        count: r.instance_count,
+                        geometry,
+                        texture: texture_ref(textures, r.texture_handle),
+                        additive: texture_ref(textures, r.additive_texture),
+                        blend: blend(r.blend),
+                        camera: r.camera,
+                        sampler: mesh_sampler(r.sampler),
+                        depth: scene::Depth::from_flags(
+                            r.depth_test,
+                            r.depth_write,
+                            r.depth_test_on_fail,
+                        ),
+                        clear_depth: r.clear_depth,
+                    })
+                }
+            };
+            self.ops.push(converted);
+        }
+        self.geometry_base += geometry_count;
+        Ok(start..self.ops.len())
+    }
+}
+
+pub(super) struct State {
+    // Drop context before releasing its native HWND, even on init/switch error.
+    renderer: scene::SceneRenderer,
+    _window: Arc<Window>,
+    projection: scene::Matrix,
+    scratch: Scratch,
+    size: (u32, u32),
+    vsync: bool,
+    requested: bool,
+    capture_size: Option<(u32, u32)>,
+    configuration_error: Option<deadlib_render_backend_gl_preview::Error>,
+    deferred: u64,
+}
+impl State {
+    pub(super) fn new(
+        window: Arc<Window>,
+        projection: ProjectionMatrix,
+        options: BackendOptions<'_>,
+    ) -> Result<Self> {
+        let raw = window.window_handle()?.as_raw();
+        let RawWindowHandle::Win32(raw) = raw else {
+            return Err(deadlib_render_backend_gl_preview::Error::Unavailable("Win32 HWND").into());
+        };
+        let size = window.inner_size();
+        // SAFETY: Win32 handle is obtained from the retained window, which is
+        // owned by the main render thread. No other GL context is used during
+        // this backend's lifetime; switching drops it before a new window.
+        let renderer = unsafe {
+            scene::SceneRenderer::new_win32(
+                raw.hwnd.get() as _,
+                scene::SceneConfig {
+                    width: size.width,
+                    height: size.height,
+                    vsync: options.vsync_enabled,
+                    ..Default::default()
+                },
+                WglOptions::default(),
+            )?
+        };
+        info!(
+            "OpenGL (Preview): {} | {} | upload={:?} slots=2 base_instance={} vsync={} (bounded fence wait, no full-context pressure wait)",
+            renderer.version(),
+            renderer.device(),
+            renderer.upload_mode(),
+            renderer.base_instance(),
+            options.vsync_enabled
+        );
+        Ok(Self {
+            renderer,
+            _window: window,
+            projection: projection.to_cols_array(),
+            scratch: Scratch::new(),
+            size: (size.width, size.height),
+            vsync: options.vsync_enabled,
+            requested: false,
+            capture_size: None,
+            configuration_error: None,
+            deferred: 0,
+        })
+    }
+    pub(super) fn draw(
+        &mut self,
+        frame: &RenderFrame,
+        textures: &TextureHandleMap<FacadeTexture>,
+    ) -> Result<DrawStats> {
+        if let Some(e) = &self.configuration_error {
+            return Err(std::io::Error::other(e.to_string()).into());
+        }
+        if self.size.0 == 0 || self.size.1 == 0 {
+            return Ok(DrawStats {
+                present_deferred: true,
+                ..Default::default()
+            });
+        }
+        let started = Instant::now();
+        let range = self.scratch.prepare(&mut self.renderer, frame, textures)?;
+        let s = &self.scratch;
+        let (sprites, mesh, instances) = if frame.render_targets.is_empty() {
+            (
+                sprites(&frame.sprite_instances),
+                meshes(&frame.mesh_vertices),
+                instances(&frame.tmesh_instances),
+            )
+        } else {
+            (&s.sprites[..], &s.mesh[..], &s.instances[..])
+        };
+        self.renderer.reserve_frame(
+            sprites.len(),
+            mesh.len(),
+            s.uploads.vertices.len(),
+            instances.len(),
+            frame.render_targets.len(),
+        )?;
+        let view = scene::SceneFrame {
+            clear_color: frame.clear_color,
+            projection: self.projection,
+            cameras: matrices(&frame.cameras),
+            sprites,
+            mesh,
+            textured_vertices: vertices(&s.uploads.vertices),
+            textured_instances: instances,
+            targets: &[],
+            ops: &s.ops[range],
+            updates: &[],
+        };
+        let passes = frame
+            .render_targets
+            .iter()
+            .zip(&s.target_ranges)
+            .map(|(p, r)| scene::OffscreenPass {
+                handle: p.texture_handle,
+                width: p.width,
+                height: p.height,
+                viewport: p.viewport,
+                float_color: p.float_color,
+                alpha: p.alpha,
+                depth: p.depth,
+                preserve: p.preserve,
+                cameras: matrices(&p.cameras),
+                ops: &s.ops[r.clone()],
+            });
+        let prepare_us = elapsed_us(started);
+        let now = Instant::now();
+        // SAFETY: zip and map borrow immutable frame and scratch slices;
+        // clones yield identical descriptors in identical order.
+        let outcome = unsafe {
+            self.renderer
+                .draw_with_targets(&view, passes, now + FENCE_BUDGET, self.requested)?
+        };
+        let mut stats = DrawStats {
+            backend_prepare_us: prepare_us,
+            storage: draw_storage_stats(frame, Some(&s.uploads)),
+            ..Default::default()
+        };
+        stats.present_stats.mode = if self.vsync {
+            PresentModeTrace::Fifo
+        } else {
+            PresentModeTrace::Immediate
+        };
+        match outcome {
+            FrameOutcome::Presented(r) => {
+                stats.vertices = r.vertices.min(u64::from(u32::MAX)) as u32;
+                stats.gpu_wait_us = ns_us(r.wait_ns);
+                stats.backend_upload_us = ns_us(r.upload_ns);
+                stats.backend_record_us = ns_us(r.record_ns);
+                stats.present_us = ns_us(r.present_ns);
+                // Serial denotes submission only. GL provides no portable
+                // actual present-completion timestamp or WSI image count.
+                stats.present_stats.submitted_present_id = r.serial as u32;
+                if self.requested {
+                    self.requested = false;
+                    self.capture_size = Some(self.size);
+                }
+            }
+            FrameOutcome::Deferred { reason, wait_ns } => {
+                stats.present_deferred = true;
+                stats.gpu_wait_us = ns_us(wait_ns);
+                if reason == DeferredReason::GpuBusy {
+                    self.deferred = self.deferred.saturating_add(1);
+                    if self.deferred == 1 || self.deferred.is_multiple_of(1024) {
+                        warn!(
+                            "OpenGL (Preview): GPU busy, deferred {} frames (cumulative)",
+                            self.deferred
+                        );
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+    pub(super) fn request_screenshot(&mut self) {
+        self.requested = true;
+    }
+    pub(super) fn capture_frame(&mut self) -> Result<RgbaImage> {
+        let Some((w, h)) = self.capture_size.take() else {
+            return Err(std::io::Error::other("No captured OpenGL preview frame available").into());
+        };
+        let bytes = self
+            .renderer
+            .take_capture()
+            .ok_or_else(|| std::io::Error::other("No captured OpenGL preview pixels"))?;
+        RgbaImage::from_raw(w, h, bytes)
+            .ok_or_else(|| std::io::Error::other("OpenGL preview screenshot dimensions").into())
+    }
+    pub(super) fn resize(&mut self, width: u32, height: u32) {
+        match self.renderer.resize(width, height) {
+            Ok(()) => {
+                self.size = (width, height);
+                self.configuration_error = None;
+            }
+            Err(e) => self.configuration_error = Some(e),
+        }
+    }
+    pub(super) fn set_default_projection(&mut self, projection: ProjectionMatrix) {
+        self.projection = projection.to_cols_array();
+    }
+    pub(super) fn set_vsync(&mut self, enabled: bool) {
+        match self.renderer.set_vsync(enabled) {
+            Ok(()) => self.vsync = enabled,
+            Err(e) => warn!("Failed to set OpenGL (Preview) VSync: {e}"),
+        }
+    }
+    pub(super) fn wait_for_idle(&mut self) {
+        if let Err(e) = self.renderer.wait_idle() {
+            warn!("OpenGL (Preview) idle: {e}");
+        }
+    }
+    pub(super) fn cleanup(&mut self) {
+        self.wait_for_idle();
+    }
+    fn create(&mut self, data: scene::TextureData<'_>, desc: SamplerDesc) -> Result<Texture> {
+        self.renderer.reserve_texture_slots(1)?;
+        let yuv = matches!(data, scene::TextureData::Yuv420 { .. });
+        // The engine can update any asset in place; Single uses one physical
+        // image even for dynamic assets. No duplicated textures for stills.
+        let id = self.renderer.create_texture(data, sampler(desc), true)?;
+        Ok(Texture { id, yuv })
+    }
+    pub(super) fn create_texture(
+        &mut self,
+        image: &RgbaImage,
+        desc: SamplerDesc,
+    ) -> Result<Texture> {
+        self.create(rgba(image), desc)
+    }
+    pub(super) fn create_yuv420_texture(
+        &mut self,
+        upload: Yuv420Upload<'_>,
+        desc: SamplerDesc,
+    ) -> Result<Texture> {
+        self.create(yuv(upload), desc)
+    }
+    pub(super) fn update_texture(&mut self, texture: &Texture, image: &RgbaImage) -> Result<()> {
+        self.renderer.update_texture_now(scene::TextureUpdate {
+            texture: texture.id,
+            data: rgba(image),
+        })?;
+        Ok(())
+    }
+    pub(super) fn update_yuv420_texture(
+        &mut self,
+        texture: &Texture,
+        upload: Yuv420Upload<'_>,
+    ) -> Result<()> {
+        self.renderer.update_texture_now(scene::TextureUpdate {
+            texture: texture.id,
+            data: yuv(upload),
+        })?;
+        Ok(())
+    }
+    pub(super) fn delete_texture(&mut self, texture: Texture) {
+        if let Err(e) = self.renderer.delete_texture(texture.id) {
+            warn!("OpenGL (Preview) retire failed: {e}");
+        }
+    }
+}
+fn ns_us(ns: u64) -> u32 {
+    (ns / 1000).min(u64::from(u32::MAX)) as u32
+}
+fn elapsed_us(start: Instant) -> u32 {
+    start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32
+}

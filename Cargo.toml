@@ -75,6 +75,7 @@ members = [
     "crates/deadsync-profile-gameplay",
     "crates/deadlib-render-core",
     "crates/deadlib-render-backend-gl",
+    "crates/deadlib-render-backend-gl-preview",
     "crates/deadlib-render-backend-metal",
     "crates/deadlib-render-backend-software",
     "crates/deadlib-render-backend-vulkan",

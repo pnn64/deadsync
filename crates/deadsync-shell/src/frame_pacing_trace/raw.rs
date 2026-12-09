@@ -73,7 +73,8 @@ impl FrameTiming {
                 | (u8::from(present.waited_for_image) << 1)
                 | (u8::from(present.applied_back_pressure) << 2)
                 | (u8::from(present.queue_idle_waited) << 3)
-                | (u8::from(present.suboptimal) << 4),
+                | (u8::from(present.suboptimal) << 4)
+                | (u8::from(draw.present_deferred) << 5),
             in_flight: present.in_flight_images,
         }
     }
@@ -130,6 +131,7 @@ mod tests {
         draw.present_stats.actual_interval_ns = 80_000_000;
         draw.present_stats.waited_for_image = true;
         draw.present_stats.suboptimal = true;
+        draw.present_deferred = true;
         let frame = FrameTiming::new(
             81_001,
             100,
@@ -142,7 +144,7 @@ mod tests {
         );
         assert_eq!(frame.frame_us, 81_001);
         assert_eq!(frame.present_interval_ns, 80_000_000);
-        assert_eq!(frame.flags, 0b10011);
+        assert_eq!(frame.flags, 0b110011);
         assert_eq!(frame.display_error_us, -2);
         assert_eq!(frame.vertices, 128);
         assert_eq!(frame.submitted, 43);

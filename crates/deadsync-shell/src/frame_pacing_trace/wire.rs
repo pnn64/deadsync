@@ -77,6 +77,7 @@ pub(crate) struct GameplayPacingReport {
     pub(crate) present_max_us: u32,
     pub(crate) present_over_1ms: u32,
     pub(crate) present_over_3ms: u32,
+    pub(crate) present_deferred_frames: u32,
     pub(crate) sort_fallback_frames: u32,
     pub(crate) sprite_gather_frames: u32,
     pub(crate) sprites_gathered: u64,
@@ -156,6 +157,10 @@ impl Encode for GameplayPacingReport {
             object.field_name(json_field!("present_max_us"), &self.present_max_us);
             object.field_name(json_field!("present_over_1ms"), &self.present_over_1ms);
             object.field_name(json_field!("present_over_3ms"), &self.present_over_3ms);
+            object.field_name(
+                json_field!("present_deferred_frames"),
+                &self.present_deferred_frames,
+            );
             object.field_name(
                 json_field!("sort_fallback_frames"),
                 &self.sort_fallback_frames,

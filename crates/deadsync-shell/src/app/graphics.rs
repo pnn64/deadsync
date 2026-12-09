@@ -55,6 +55,8 @@ const fn runtime_backend_type(choice: RendererChoice) -> BackendType {
         RendererChoice::Metal => BackendType::Metal,
 
         RendererChoice::OpenGl => BackendType::OpenGL,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        RendererChoice::OpenGlPreview => BackendType::OpenGLPreview,
 
         RendererChoice::Software => BackendType::Software,
     }
@@ -92,6 +94,8 @@ const fn theme_renderer_choice(backend: BackendType) -> RendererChoice {
         BackendType::Metal => RendererChoice::Metal,
 
         BackendType::OpenGL => RendererChoice::OpenGl,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        BackendType::OpenGLPreview => RendererChoice::OpenGlPreview,
 
         BackendType::Software => RendererChoice::Software,
     }
