@@ -96,6 +96,17 @@ impl Library {
         })
     }
 
+    /// Look up an optional callable symbol without allocating a diagnostic.
+    ///
+    /// A null address cannot be called, even if the loader considers it a
+    /// valid symbol. As with `symbol`, the address is valid only while this
+    /// library remains open.
+    #[must_use]
+    pub fn symbol_address(&self, symbol: &CStr) -> Option<NonNull<c_void>> {
+        // SAFETY: the library is open and the CStr is NUL-terminated.
+        NonNull::new(unsafe { dlsym(self.handle.as_ptr(), symbol.as_ptr()) })
+    }
+
     /// A function from this library, typed as `F`.
     ///
     /// # Safety
@@ -231,6 +242,8 @@ mod tests {
             unsafe { library.function(b"abs\0") }.expect("abs exists");
         // SAFETY: `abs` takes and returns plain integers.
         assert_eq!(unsafe { abs(-7) }, 7);
+        assert_eq!(library.symbol_address(c"abs"), library.symbol(b"abs\0").ok());
+        assert!(library.symbol_address(c"deadlib_os_missing_symbol").is_none());
         let missing = library.symbol(b"deadlib_os_missing_symbol\0").unwrap_err();
         assert!(missing.contains("deadlib_os_missing_symbol"), "{missing}");
         assert!(library.symbol(b"abs").is_err());
