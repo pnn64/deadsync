@@ -921,7 +921,7 @@ mod tests {
             ("Metal (Preview)", BackendType::preferred_metal_preview()),
             ("metal-preview", BackendType::preferred_metal_preview()),
             ("OpenGL (wgpu)", BackendType::OpenGL),
-            ("DirectX", BackendType::OpenGL),
+            ("DirectX", BackendType::preferred_directx_preview()),
             #[cfg(target_os = "macos")]
             ("Metal (wgpu)", BackendType::Metal),
         ] {

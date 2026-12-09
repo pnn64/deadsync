@@ -904,7 +904,7 @@ impl core::fmt::Display for BackendType {
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
             Self::OpenGLPreview => f.write_str("OpenGL (Preview)"),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-            Self::DirectXPreview => f.write_str("DirectX (Preview)"),
+            Self::DirectXPreview => f.write_str("DirectX"),
             Self::Software => f.write_str("Software"),
         }
     }
@@ -956,7 +956,8 @@ impl core::str::FromStr for BackendType {
             {
                 Ok(Self::preferred_opengl_preview())
             }
-            name if name.eq_ignore_ascii_case("directx (preview)")
+            name if name.eq_ignore_ascii_case("directx")
+                || name.eq_ignore_ascii_case("directx (preview)")
                 || name.eq_ignore_ascii_case("directx-preview")
                 || name.eq_ignore_ascii_case("directx_preview") =>
             {
@@ -968,7 +969,6 @@ impl core::str::FromStr for BackendType {
                 || name.eq_ignore_ascii_case("opengl_wgpu")
                 || name.eq_ignore_ascii_case("wgpu-opengl")
                 || name.eq_ignore_ascii_case("opengl (wgpu)")
-                || name.eq_ignore_ascii_case("directx")
                 || name.eq_ignore_ascii_case("dx12")
                 || name.eq_ignore_ascii_case("directx (wgpu)") =>
             {
@@ -1130,17 +1130,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn directx_preview_is_explicit_opt_in() {
+    fn directx_name_and_preview_aliases_round_trip() {
         let preview = BackendType::preferred_directx_preview();
-        for name in ["DirectX (Preview)", "directx-preview", "DIRECTX_PREVIEW"] {
+        for name in [
+            "DirectX",
+            "DIRECTX",
+            "DirectX (Preview)",
+            "directx-preview",
+            "DIRECTX_PREVIEW",
+        ] {
             assert_eq!(name.parse(), Ok(preview));
         }
         // In particular, old DX12 configs must not silently opt into a new backend.
-        for name in ["DirectX", "dx12", "DirectX (wgpu)"] {
+        for name in ["dx12", "DirectX (wgpu)"] {
             assert_eq!(name.parse(), Ok(BackendType::OpenGL));
         }
         #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-        assert_eq!(preview.to_string(), "DirectX (Preview)");
+        assert_eq!(preview.to_string(), "DirectX");
+        assert_eq!(preview.to_string().parse(), Ok(preview));
         #[cfg(not(all(target_os = "windows", not(target_vendor = "win7"))))]
         assert_eq!(preview, BackendType::OpenGL);
     }
@@ -1334,7 +1341,6 @@ mod tests {
             "opengl-wgpu",
             "opengl_wgpu",
             "wgpu-opengl",
-            "DirectX",
             "DX12",
             "DirectX (wgpu)",
         ] {
