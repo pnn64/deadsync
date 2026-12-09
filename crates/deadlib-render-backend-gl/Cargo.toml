@@ -8,11 +8,13 @@ license = "GPL-3.0"
 deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-math = { path = "../deadlib-math" }
 glow = "0.18.0"
-glutin = "0.32.3"
 deadlib-image = { path = "../deadlib-image" }
 deadlib-log = { path = "../deadlib-log" }
 raw-window-handle = "0.6.2"
 deadlib-window = { path = "../deadlib-window" }
+
+[target.'cfg(unix)'.dependencies]
+deadlib-os = { path = "../deadlib-os" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6.5", features = ["relax-sign-encoding"] }

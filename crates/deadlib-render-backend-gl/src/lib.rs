@@ -9,21 +9,13 @@ use deadlib_render_core::{
 };
 use deadlib_math::Mat4 as Matrix4;
 use glow::{HasContext, PixelPackData, PixelUnpackData, UniformLocation};
-use glutin::{
-    config::{Api as ConfigApi, Config, ConfigTemplateBuilder},
-    context::{ContextAttributes, ContextAttributesBuilder, PossiblyCurrentContext},
-    display::{Display, DisplayApiPreference},
-    prelude::*,
-    surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface},
-};
 use deadlib_image::RgbaImage;
 use deadlib_log::{debug, info, warn};
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
+#[cfg(target_os = "macos")]
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     error::Error,
-    ffi::CStr,
     mem,
-    num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -32,8 +24,8 @@ use std::{
 };
 use deadlib_window::window::Window;
 
-#[cfg(all(unix, not(target_os = "macos")))]
-use glutin::context::{ContextApi, GlProfile, Version};
+mod native_context;
+use native_context::NativeContext;
 
 #[cfg(target_os = "macos")]
 fn logical_px_for_physical(px: u32, scale: f64) -> u32 {
@@ -291,8 +283,7 @@ struct LegacyTMeshUniforms {
 
 pub struct State {
     gl: glow::Context,
-    gl_surface: Surface<WindowSurface>,
-    gl_context: PossiblyCurrentContext,
+    gl_context: NativeContext,
     path: GlPath,
     base_instance: bool,
     program: glow::Program,
@@ -340,8 +331,8 @@ pub fn init(
         debug!("OpenGL debug context requested.");
     }
 
-    let (gl_surface, gl_context, gl, api) =
-        create_opengl_context(&window, vsync_enabled, gfx_debug_enabled, high_dpi_enabled)?;
+    let (gl_context, gl, api) =
+        create_opengl_context(Arc::clone(&window), vsync_enabled, gfx_debug_enabled, high_dpi_enabled)?;
     #[cfg(target_os = "macos")]
     set_macos_opengl_high_dpi_surface(&window, high_dpi_enabled);
     info!("OpenGL context API: {}", api.label());
@@ -608,8 +599,7 @@ pub fn init(
     };
 
     let (initial_width, initial_height) = opengl_render_size(&window, high_dpi_enabled);
-    let (surface_width, surface_height) = surface_extent(initial_width, initial_height);
-    gl_surface.resize(&gl_context, surface_width, surface_height);
+    gl_context.resize(initial_width, initial_height);
     info!(
         "OpenGL render size: {}x{} high_dpi={} window_physical={}x{} scale={:.2}",
         initial_width,
@@ -659,7 +649,6 @@ pub fn init(
 
     let state = State {
         gl,
-        gl_surface,
         gl_context,
         path,
         base_instance,
@@ -707,15 +696,7 @@ pub fn set_vsync_enabled(state: &mut State, enabled: bool) {
         return;
     }
     state.vsync_enabled = enabled;
-    let interval = if enabled {
-        SwapInterval::Wait(std::num::NonZeroU32::new(1).unwrap())
-    } else {
-        SwapInterval::DontWait
-    };
-    if let Err(e) = state
-        .gl_surface
-        .set_swap_interval(&state.gl_context, interval)
-    {
+    if let Err(e) = state.gl_context.set_swap_interval(enabled) {
         warn!("Failed to update OpenGL swap interval (VSync): {e:?}");
     } else {
         debug!(
@@ -2792,7 +2773,7 @@ pub fn draw(
     }
 
     let present_started = Instant::now();
-    state.gl_surface.swap_buffers(&state.gl_context)?;
+    state.gl_context.swap_buffers()?;
     stats.present_us = elapsed_us_since(present_started);
     if apply_present_back_pressure {
         // Mirror ITGmania's uncapped GL path: block here so the CPU does not
@@ -2864,9 +2845,7 @@ pub fn resize(state: &mut State, width: u32, height: u32) {
     if width == 0 || height == 0 {
         return;
     }
-    let (w, h) = surface_extent(width, height);
-
-    state.gl_surface.resize(&state.gl_context, w, h);
+    state.gl_context.resize(width, height);
     // SAFETY: the OpenGL context remains current for this surface, so updating the
     // viewport to match the resized window is valid here.
     unsafe {
@@ -2923,213 +2902,13 @@ pub fn cleanup(state: &mut State) {
 }
 
 fn create_opengl_context(
-    window: &Window,
+    window: Arc<Window>,
     vsync_enabled: bool,
     gfx_debug_enabled: bool,
     high_dpi_enabled: bool,
-) -> Result<
-    (
-        Surface<WindowSurface>,
-        PossiblyCurrentContext,
-        glow::Context,
-        GlApi,
-    ),
-    Box<dyn Error>,
-> {
-    let display_handle = window.display_handle()?.as_raw();
-
-    #[cfg(target_os = "windows")]
-    let (display, vsync_logic) = {
-        debug!("Using WGL for OpenGL context.");
-        let preference = DisplayApiPreference::Wgl(None);
-        // SAFETY: `display_handle` comes from the live winit window and remains
-        // valid for the duration of context creation.
-        let display = unsafe { Display::new(display_handle, preference)? };
-
-        let vsync_logic = move |display: &Display| {
-            debug!("Attempting to set VSync via wglSwapIntervalEXT...");
-            type SwapIntervalFn = extern "system" fn(i32) -> i32;
-            let proc_name = c"wglSwapIntervalEXT";
-            let proc = display.get_proc_address(proc_name);
-            if proc.is_null() {
-                warn!("wglSwapIntervalEXT function not found. Cannot control VSync.");
-            } else {
-                // SAFETY: `proc` was looked up specifically as `wglSwapIntervalEXT`
-                // and is only called when non-null, so this cast matches the WGL
-                // extension signature.
-                let f: SwapIntervalFn = unsafe { std::mem::transmute(proc) };
-                let interval = i32::from(vsync_enabled);
-                if f(interval) != 0 {
-                    debug!(
-                        "Successfully set VSync to: {}",
-                        if vsync_enabled { "on" } else { "off" }
-                    );
-                } else {
-                    warn!("wglSwapIntervalEXT call failed. VSync state may not be as requested.");
-                }
-            }
-        };
-        (display, vsync_logic)
-    };
-
-    #[cfg(not(target_os = "windows"))]
-    let (display, vsync_logic) = {
-        // Select the appropriate DisplayApiPreference based on the OS
-        #[cfg(target_os = "macos")]
-        let preference = {
-            debug!("Using CGL for OpenGL context.");
-            DisplayApiPreference::Cgl
-        };
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let preference = {
-            debug!("Using EGL for OpenGL context.");
-            DisplayApiPreference::Egl
-        };
-
-        // The rest of the logic is common for macOS and Linux/BSD
-        // SAFETY: `display_handle` comes from the live winit window and remains
-        // valid for the duration of context creation.
-        let display = unsafe { Display::new(display_handle, preference)? };
-
-        let vsync_logic = move |_display: &Display,
-                                surface: &Surface<WindowSurface>,
-                                context: &PossiblyCurrentContext| {
-            use glutin::surface::SwapInterval;
-            let interval = if vsync_enabled {
-                SwapInterval::Wait(std::num::NonZeroU32::new(1).unwrap())
-            } else {
-                SwapInterval::DontWait
-            };
-
-            if let Err(e) = surface.set_swap_interval(context, interval) {
-                warn!("Failed to set swap interval (VSync): {:?}", e);
-            } else {
-                debug!(
-                    "Successfully set VSync to: {}",
-                    if vsync_enabled { "on" } else { "off" }
-                );
-            }
-        };
-        (display, vsync_logic)
-    };
-
-    let (width, height) = opengl_render_size(window, high_dpi_enabled);
-    let raw_window_handle = window.window_handle()?.as_raw();
-    #[cfg(target_os = "windows")]
-    let (surface, context, api) = {
-        let config = find_config(
-            &display,
-            raw_window_handle,
-            ConfigApi::OPENGL,
-            "desktop OpenGL",
-        )?;
-        let context_attributes = ContextAttributesBuilder::new()
-            .with_debug(gfx_debug_enabled)
-            .build(Some(raw_window_handle));
-        let (surface, context) = create_window_surface_context(
-            &display,
-            &config,
-            raw_window_handle,
-            width,
-            height,
-            context_attributes,
-        )?;
-        (surface, context, GlApi::Desktop)
-    };
-
-    #[cfg(target_os = "macos")]
-    let (surface, context, api) = {
-        let config = find_config(
-            &display,
-            raw_window_handle,
-            ConfigApi::OPENGL,
-            "desktop OpenGL",
-        )?;
-        let context_attributes = ContextAttributesBuilder::new()
-            .with_debug(gfx_debug_enabled)
-            .build(Some(raw_window_handle));
-        let (surface, context) = create_window_surface_context(
-            &display,
-            &config,
-            raw_window_handle,
-            width,
-            height,
-            context_attributes,
-        )?;
-        (surface, context, GlApi::Desktop)
-    };
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let (surface, context, api) = {
-        let try_desktop =
-            || -> Result<(Surface<WindowSurface>, PossiblyCurrentContext), Box<dyn Error>> {
-                let config = find_config(
-                    &display,
-                    raw_window_handle,
-                    ConfigApi::OPENGL,
-                    "desktop OpenGL",
-                )?;
-                let context_attributes = ContextAttributesBuilder::new()
-                    .with_debug(gfx_debug_enabled)
-                    .with_profile(GlProfile::Core)
-                    .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
-                    .build(Some(raw_window_handle));
-                create_window_surface_context(
-                    &display,
-                    &config,
-                    raw_window_handle,
-                    width,
-                    height,
-                    context_attributes,
-                )
-            };
-
-        match try_desktop() {
-            Ok((surface, context)) => (surface, context, GlApi::Desktop),
-            Err(desktop_err) => {
-                warn!(
-                    "Desktop OpenGL context creation failed over EGL: {desktop_err}. Retrying with OpenGL ES 3.0."
-                );
-                let config = find_config(
-                    &display,
-                    raw_window_handle,
-                    ConfigApi::GLES3,
-                    "OpenGL ES 3.x",
-                )?;
-                let context_attributes = ContextAttributesBuilder::new()
-                    .with_debug(gfx_debug_enabled)
-                    .with_context_api(ContextApi::Gles(Some(Version::new(3, 0))))
-                    .build(Some(raw_window_handle));
-                let (surface, context) = create_window_surface_context(
-                    &display,
-                    &config,
-                    raw_window_handle,
-                    width,
-                    height,
-                    context_attributes,
-                )
-                .map_err(|gles_err| {
-                    std::io::Error::other(format!(
-                        "Failed to create an OpenGL ES 3.0 context after desktop OpenGL fallback. desktop={desktop_err}; gles={gles_err}"
-                    ))
-                })?;
-                (surface, context, GlApi::Gles)
-            }
-        }
-    };
-
-    #[cfg(target_os = "windows")]
-    vsync_logic(&display);
-    #[cfg(not(target_os = "windows"))]
-    vsync_logic(&display, &surface, &context);
-
-    // SAFETY: `display.get_proc_address` is valid while the display/context are
-    // alive, and `glow` only stores the function pointers returned by this loader.
-    unsafe {
-        let gl = glow::Context::from_loader_function_cstr(|s: &CStr| display.get_proc_address(s));
-        Ok((surface, context, gl, api))
-    }
+) -> Result<(NativeContext, glow::Context, GlApi), Box<dyn Error>> {
+    let (width, height) = opengl_render_size(&window, high_dpi_enabled);
+    NativeContext::create(window, width, height, gfx_debug_enabled, vsync_enabled)
 }
 
 fn create_graphics_program(
@@ -3376,58 +3155,6 @@ fn legacy_tmesh_uniforms(
     })
 }
 
-fn find_config(
-    display: &Display,
-    raw_window_handle: RawWindowHandle,
-    api: ConfigApi,
-    label: &str,
-) -> Result<Config, Box<dyn Error>> {
-    let template = ConfigTemplateBuilder::new()
-        .with_api(api)
-        .with_alpha_size(0)
-        .with_depth_size(24)
-        .with_stencil_size(0)
-        .with_transparency(false)
-        .compatible_with_native_window(raw_window_handle)
-        .build();
-    // SAFETY: `display` is live and `template` contains the raw window handle
-    // borrowed from the live winit window for the duration of this call.
-    unsafe { display.find_configs(template)?.next() }
-        .ok_or_else(|| std::io::Error::other(format!("Failed to find a suitable {label} config")))
-        .map_err(Into::into)
-}
-
-fn create_window_surface_context(
-    display: &Display,
-    config: &Config,
-    raw_window_handle: RawWindowHandle,
-    width: u32,
-    height: u32,
-    context_attributes: ContextAttributes,
-) -> Result<(Surface<WindowSurface>, PossiblyCurrentContext), Box<dyn Error>> {
-    let (width, height) = surface_extent(width, height);
-    let surface_attributes =
-        SurfaceAttributesBuilder::<WindowSurface>::new().build(raw_window_handle, width, height);
-    // SAFETY: `display`, `config`, and `surface_attributes` all refer to the live
-    // window and chosen GL config for this thread, so creating the window surface
-    // is valid here.
-    let surface = unsafe { display.create_window_surface(config, &surface_attributes)? };
-    // SAFETY: `display`, `config`, and `context_attributes` refer to the same live
-    // window/config pair as the surface above, so creating and making the GL
-    // context current on that surface is valid here.
-    let context =
-        unsafe { display.create_context(config, &context_attributes)? }.make_current(&surface)?;
-    Ok((surface, context))
-}
-
-#[inline(always)]
-fn surface_extent(width: u32, height: u32) -> (NonZeroU32, NonZeroU32) {
-    (
-        NonZeroU32::new(width.max(1)).expect("surface width is clamped to at least 1"),
-        NonZeroU32::new(height.max(1)).expect("surface height is clamped to at least 1"),
-    )
-}
-
 #[cfg(all(
     test,
     target_os = "windows",
@@ -3441,18 +3168,9 @@ mod tests {
     use super::{
         GlApi, GlPath, GlVersion, SamplerFilter, Texture, base_instance_capability,
         changed_texture_sampler, clamp_vertex_count, gl_state_update, parse_gl_version,
-        surface_extent,
     };
     use deadlib_render_core::{SamplerDesc, SamplerWrap};
     use std::sync::atomic::{AtomicU8, Ordering};
-
-    #[test]
-    fn surface_extent_clamps_zero_dims() {
-        assert_eq!(surface_extent(0, 0).0.get(), 1);
-        assert_eq!(surface_extent(0, 0).1.get(), 1);
-        assert_eq!(surface_extent(1920, 1080).0.get(), 1920);
-        assert_eq!(surface_extent(1920, 1080).1.get(), 1080);
-    }
 
     #[test]
     fn camera_uniform_preserves_column_bits_and_borrows_selected_storage() {
@@ -3588,3 +3306,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod native_context_bench;

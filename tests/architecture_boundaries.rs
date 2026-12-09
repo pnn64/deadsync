@@ -5731,6 +5731,37 @@ fn bincode_wire_schemas_are_dependency_free_and_nonprocedural() {
 }
 
 #[test]
+fn opengl_context_is_native_without_glutin() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend = root.join("crates/deadlib-render-backend-gl");
+    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!manifest.lines().any(|line| line.trim_start().starts_with("glutin =")));
+    for package in [
+        "glutin",
+        "glutin_egl_sys",
+        "glutin_glx_sys",
+        "glutin_wgl_sys",
+        "gl_generator",
+        "khronos_api",
+    ] {
+        assert!(!lock.contains(&format!("name = \"{package}\"")), "{package}");
+    }
+    let source = read_source(backend.join("src/lib.rs")).unwrap();
+    assert!(source.contains("gl_context: NativeContext"));
+    assert!(!source.contains("glutin::"));
+    for (file, native_call) in [
+        ("wgl.rs", "wglCreateContext"),
+        ("egl.rs", "eglCreateContext"),
+        ("cgl.rs", "NSOpenGLContext"),
+    ] {
+        let source = read_source(backend.join("src/native_context").join(file)).unwrap();
+        assert!(source.contains(native_call), "{file}");
+        assert!(!source.contains("glutin::"), "{file}");
+    }
+}
+
+#[test]
 fn renderer_workspace_has_no_wgpu_or_runtime_shader_compiler() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     assert!(!root.join("crates/deadlib-render-backend-wgpu").exists());
