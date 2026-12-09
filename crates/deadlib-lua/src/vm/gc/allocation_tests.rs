@@ -569,3 +569,40 @@ fn delivering_a_protected_memory_error_defers_automatic_collection_until_allocat
         vm.collect_garbage().unwrap();
     });
 }
+
+#[test]
+fn reserved_small_table_traces_preserve_exact_frontier_without_allocating() {
+    for mode in [b"".as_slice(), b"k", b"v", b"kv"] {
+        with_vm(|vm, attempts, reject| {
+            let table = vm.new_table();
+            let meta = vm.new_table();
+            let mode_key = vm.try_intern(b"__mode").unwrap();
+            let mode_value = vm.try_intern(mode).unwrap();
+            vm.raw_set(meta, mode_key, mode_value).unwrap();
+            vm.set_metatable(Value::Table(table), Some(meta)).unwrap();
+            for index in 1..=4 {
+                let child = vm.new_table();
+                vm.raw_set(table, Value::Number(f64::from(index)), Value::Table(child))
+                    .unwrap();
+            }
+            for (name, value) in [(b"a".as_slice(), Value::Number(1.)), (b"b", mode_value)] {
+                let key = vm.try_intern(name).unwrap();
+                vm.raw_set(table, key, value).unwrap();
+            }
+            vm.gc.phase = Phase::Propagate;
+            let item = Trace::Table(table, true);
+            let mut exact = one(vm, item);
+            assert_eq!(vm.trace_some(&mut exact, 1).unwrap(), 1);
+            assert!(exact.len() > 1);
+            let mut ready = Work::new_in(vm.functions.memory().clone());
+            ready.try_reserve_exact(24).unwrap();
+            ready.push(item);
+            let attempts_before = attempts.get();
+            reject.set(attempts_before + 1);
+            assert_eq!(vm.trace_some(&mut ready, 1).unwrap(), 1);
+            assert_eq!(attempts.get(), attempts_before);
+            assert!(ready.iter().eq(exact.iter()));
+            reject.set(0);
+        });
+    }
+}

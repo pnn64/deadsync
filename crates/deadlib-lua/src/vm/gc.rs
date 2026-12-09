@@ -1603,6 +1603,79 @@ impl Vm {
         Some((thread.globals, *entry))
     }
 
+    /// Consume the string suffix of a newly marked program in the same
+    /// LIFO order as the ordinary frontier. Reserve the full ordinary queue
+    /// first (the caller already did), charge every leaf, then publish only
+    /// the still-unvisited prefix. A partial step leaves precisely the old
+    /// frontier, including capacity and duplicate edges.
+    #[inline(never)]
+    fn trace_program_leaf_suffix(&mut self, slot: usize, work: &mut Work, budget: usize) -> usize {
+        let program = &self.programs[slot];
+        let mut remaining = budget;
+        let strings = &mut self.strings.bytes;
+        // The two explicit name columns can consume a bounded contiguous
+        // suffix without constructing one Trace for each string.
+        let debug_count = remaining.min(program.debug_strings.len());
+        let debug_prefix = program.debug_strings.len() - debug_count;
+        for id in program.debug_strings[debug_prefix..].iter().rev() {
+            strings.mark(id.0);
+        }
+        remaining -= debug_count;
+        let mut names_end = program.upvalue_names.len();
+        let mut partial_names = 0;
+        while remaining != 0 && names_end != 0 {
+            names_end -= 1;
+            let names = &program.upvalue_names[names_end];
+            let count = remaining.min(names.len());
+            partial_names = names.len() - count;
+            for id in names[partial_names..].iter().rev() {
+                strings.mark(id.0);
+            }
+            remaining -= count;
+            if partial_names != 0 {
+                break;
+            }
+        }
+        let mut constants_end = program.constants.len();
+        while remaining != 0 && constants_end != 0 {
+            let value = program.constants[constants_end - 1];
+            match value {
+                Value::String(id) => {
+                    strings.mark(id.0);
+                    remaining -= 1;
+                }
+                scalar if edge(scalar).is_none() => {}
+                // Keep unexpected object constants in the original queue.
+                _ => break,
+            }
+            constants_end -= 1;
+        }
+        // The consumed suffix is exactly the top of the ordinary queue.
+        // Emit its unvisited prefix in the original forward order.
+        work.extend(
+            program.constants[..constants_end]
+                .iter()
+                .copied()
+                .filter_map(edge),
+        );
+        for names in &program.upvalue_names[..names_end] {
+            work.extend(names.iter().map(|&id| Trace::String(id)));
+        }
+        if partial_names != 0 {
+            work.extend(
+                program.upvalue_names[names_end][..partial_names]
+                    .iter()
+                    .map(|&id| Trace::String(id)),
+            );
+        }
+        work.extend(
+            program.debug_strings[..debug_prefix]
+                .iter()
+                .map(|&id| Trace::String(id)),
+        );
+        budget - remaining
+    }
+
     fn trace_some(&mut self, work: &mut Work, budget: usize) -> Result<usize, Error> {
         self.trace_some_with_refresh(work, budget, None)
     }
@@ -1862,16 +1935,7 @@ impl Vm {
                 }
                 Trace::Program(i) => {
                     if self.programs.mark_slot(i) {
-                        work.extend(self.programs[i].constants.iter().copied().filter_map(edge));
-                        for names in &self.programs[i].upvalue_names {
-                            work.extend(names.iter().map(|&name| Trace::String(name)));
-                        }
-                        work.extend(
-                            self.programs[i]
-                                .debug_strings
-                                .iter()
-                                .map(|&id| Trace::String(id)),
-                        );
+                        visited += self.trace_program_leaf_suffix(i, work, budget - visited);
                     }
                 }
                 Trace::Cell(i) => {
@@ -3964,4 +4028,72 @@ fn record_chain_admission_marks_first_edges_and_checks_sweep_protection() {
     assert!(vm.can_batch_strong_record_chain(key, value));
     vm.gc.add_running(1);
     assert!(!vm.can_batch_strong_record_chain(key, value));
+}
+
+#[cfg(test)]
+#[test]
+fn sliced_program_leaves_match_exact_incremental_frontier_and_marks() {
+    let mut vm = Vm::new_bare();
+    let program=crate::compile(b"local x='one';local y='two';return function(a) local z='three';return x,y,z,a,'one',10 end").unwrap();
+    let function = vm.bind_new_program(&program).unwrap();
+    let slot = vm.functions[slot_index(function.0)].program;
+    let Value::String(sentinel) = vm.intern(b"sentinel outside program") else {
+        unreachable!()
+    };
+    let bound = &vm.programs[slot];
+    let leaves = bound
+        .constants
+        .iter()
+        .copied()
+        .filter_map(edge)
+        .chain(
+            bound
+                .upvalue_names
+                .iter()
+                .flat_map(|names| names.iter().map(|&id| Trace::String(id))),
+        )
+        .chain(bound.debug_strings.iter().map(|&id| Trace::String(id)))
+        .collect::<Vec<_>>();
+    assert!(leaves.len() >= 5 && leaves.iter().all(|item| matches!(item, Trace::String(_))));
+    let mut expected_capacity = None;
+    for budget in 1..=leaves.len() + 3 {
+        vm.programs.clear_marks();
+        vm.strings.bytes.clear_marks();
+        let mut work = Work::with_capacity(2);
+        work.push(Trace::String(sentinel));
+        work.push(Trace::Program(slot));
+        assert_eq!(
+            vm.trace_some(&mut work, budget).unwrap(),
+            budget.min(leaves.len() + 2)
+        );
+        assert!(vm.programs.slot_marked(slot));
+        if let Some(capacity) = expected_capacity {
+            assert_eq!(work.capacity(), capacity);
+        } else {
+            expected_capacity = Some(work.capacity());
+        }
+        let consumed = (budget - 1).min(leaves.len());
+        let remaining = leaves.len() - consumed;
+        for &item in &leaves {
+            let Trace::String(id) = item else {
+                unreachable!()
+            };
+            assert_eq!(
+                vm.strings.bytes.marked(id.0),
+                leaves[remaining..].contains(&item)
+            );
+        }
+        assert_eq!(
+            vm.strings.bytes.marked(sentinel.0),
+            budget > leaves.len() + 1
+        );
+        let expected = if budget > leaves.len() + 1 {
+            Vec::new()
+        } else {
+            std::iter::once(Trace::String(sentinel))
+                .chain(leaves[..remaining].iter().copied())
+                .collect()
+        };
+        assert_eq!(work.iter().collect::<Vec<_>>(), expected);
+    }
 }

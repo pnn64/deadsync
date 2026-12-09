@@ -87,6 +87,21 @@ impl Vm {
             }
         };
         let (next, array, entries) = table.trace_slice(cursor, TABLE_TRACE_SLOTS);
+        // Bounded steps often retain enough frontier space for a small
+        // physical slice, but less than the universal two-edge-per-slot
+        // bound. The current item supplies one slot. If every possible
+        // edge fits, counting live keys and values cannot change the
+        // reservation and only repeats the subsequent trace scan.
+        if !direct_leaves {
+            let upper = array.len()
+                + 2 * entries.len()
+                + usize::from(next.is_some())
+                + usize::from(cursor == 0 && table.metatable().is_some())
+                + usize::from(cursor == 0 && table.host_state().is_some());
+            if upper.saturating_sub(1) <= work.capacity() - work.len() {
+                return 0;
+            }
+        }
         // Full marking can leave a smaller queue after marking leaves in
         // place. Make a wide scan reserve once instead of counting every
         // subsequent slice. An unsuccessful reservation falls back to the
