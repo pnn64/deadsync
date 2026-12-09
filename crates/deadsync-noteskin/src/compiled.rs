@@ -1,4 +1,3 @@
-use bincode::{Decode, Encode};
 use deadlib_log::warn;
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt::Write;
@@ -13,49 +12,59 @@ pub const ACTOR_RECURSION_MAX_DEPTH: usize = 24;
 pub const ACTOR_FILE_RECURSION_MAX_DEPTH: usize = 48;
 static CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Encode, Decode, Default, PartialEq, Eq)]
-pub struct CompiledLoader {
-    pub version: u32,
-    pub game: String,
-    pub skin: String,
-    pub entries: Vec<CompiledLoaderEntry>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct CompiledLoader {
+        pub version: u32,
+        pub game: String,
+        pub skin: String,
+        pub entries: Vec<CompiledLoaderEntry>,
+    }
 }
 
-#[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
-pub struct CompiledLoaderEntry {
-    pub button: String,
-    pub element: String,
-    /// None is the default (4th); only differing color variants are stored.
-    pub color: Option<Quantization>,
-    pub load_button: String,
-    pub load_element: String,
-    pub blank: bool,
-    pub rotation_x: Option<i32>,
-    pub rotation_y: Option<i32>,
-    pub rotation_z: Option<i32>,
-    pub init_command: Option<String>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CompiledLoaderEntry {
+        pub button: String,
+        pub element: String,
+        /// None is the default (4th); only differing color variants are stored.
+        pub color: Option<Quantization>,
+        pub load_button: String,
+        pub load_element: String,
+        pub blank: bool,
+        pub rotation_x: Option<i32>,
+        pub rotation_y: Option<i32>,
+        pub rotation_z: Option<i32>,
+        pub init_command: Option<String>,
+    }
 }
 
-#[derive(Debug, Clone, Encode, Decode, Default)]
-pub struct CompiledActors {
-    pub version: u32,
-    pub files: Vec<CompiledActorFile>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Default)]
+    pub struct CompiledActors {
+        pub version: u32,
+        pub files: Vec<CompiledActorFile>,
+    }
 }
 
-#[derive(Debug, Clone, Encode, Decode)]
-pub struct CompiledActorFile {
-    pub key: String,
-    pub decl: noteskin_actor::ItgLuaActorDecl,
+bincode::wire_struct! {
+    #[derive(Debug, Clone)]
+    pub struct CompiledActorFile {
+        pub key: String,
+        pub decl: noteskin_actor::ItgLuaActorDecl,
+    }
 }
 
-#[derive(Debug, Clone, Encode, Decode, Default)]
-pub struct CompiledNoteskinBundle {
-    pub version: u32,
-    pub game: String,
-    pub skin: String,
-    pub source_hash: String,
-    pub loader: CompiledLoader,
-    pub actors: CompiledActors,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Default)]
+    pub struct CompiledNoteskinBundle {
+        pub version: u32,
+        pub game: String,
+        pub skin: String,
+        pub source_hash: String,
+        pub loader: CompiledLoader,
+        pub actors: CompiledActors,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

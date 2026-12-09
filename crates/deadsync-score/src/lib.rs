@@ -85,27 +85,30 @@ pub use leaderboard::*;
 pub use local_store::*;
 pub use select_music::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
-pub enum Grade {
-    Quint,
-    Tier01,
-    Tier02,
-    Tier03,
-    Tier04,
-    Tier05,
-    Tier06,
-    Tier07,
-    Tier08,
-    Tier09,
-    Tier10,
-    Tier11,
-    Tier12,
-    Tier13,
-    Tier14,
-    Tier15,
-    Tier16,
-    Tier17,
-    Failed,
+bincode::wire_unit_enum! {
+    range;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Grade {
+        Quint = 0,
+        Tier01 = 1,
+        Tier02 = 2,
+        Tier03 = 3,
+        Tier04 = 4,
+        Tier05 = 5,
+        Tier06 = 6,
+        Tier07 = 7,
+        Tier08 = 8,
+        Tier09 = 9,
+        Tier10 = 10,
+        Tier11 = 11,
+        Tier12 = 12,
+        Tier13 = 13,
+        Tier14 = 14,
+        Tier15 = 15,
+        Tier16 = 16,
+        Tier17 = 17,
+        Failed = 18,
+    }
 }
 
 impl Grade {
@@ -175,19 +178,23 @@ impl Grade {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode)]
-pub struct CachedScore {
-    pub grade: Grade,
-    pub score_percent: f64,
-    pub lamp_index: Option<u8>,
-    pub lamp_judge_count: Option<u8>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct CachedScore {
+        pub grade: Grade,
+        pub score_percent: f64,
+        pub lamp_index: Option<u8>,
+        pub lamp_judge_count: Option<u8>,
+    }
 }
 
-/// An earned full-combo lamp, independent of the highest percentage score.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
-pub struct CachedLamp {
-    pub index: u8,
-    pub judge_count: Option<u8>,
+bincode::wire_struct! {
+    /// An earned full-combo lamp, independent of the highest percentage score.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CachedLamp {
+        pub index: u8,
+        pub judge_count: Option<u8>,
+    }
 }
 
 impl CachedLamp {
@@ -221,24 +228,28 @@ pub struct CachedWheelScores {
     pub pass_rate_hundredths: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
-pub struct LocalScoreBestScalar {
-    pub grade: Grade,
-    pub percent: f64,
+bincode::wire_struct! {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct LocalScoreBestScalar {
+        pub grade: Grade,
+        pub percent: f64,
+    }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Encode, Decode)]
-pub struct LocalScoreIndex {
-    pub best_itg: HashMap<String, CachedScore>,
-    pub best_ex: HashMap<String, LocalScoreBestScalar>,
-    pub best_hard_ex: HashMap<String, LocalScoreBestScalar>,
-    pub best_pass_rate: HashMap<String, u32>,
-    // Part of the session profile index under the local-score mutex, with at
-    // most one lamp per saved chart. Rebuilt at profile load and updated on
-    // score append; wheel reads only look up entries, never scan or insert.
-    // Misses fall back to available score lamps. No independent eviction or
-    // maintenance; snapshots, destruction and logging follow the score index.
-    pub best_lamp: HashMap<String, CachedLamp>,
+bincode::wire_struct! {
+    #[derive(Debug, Default, Clone, PartialEq)]
+    pub struct LocalScoreIndex {
+        pub best_itg: HashMap<String, CachedScore>,
+        pub best_ex: HashMap<String, LocalScoreBestScalar>,
+        pub best_hard_ex: HashMap<String, LocalScoreBestScalar>,
+        pub best_pass_rate: HashMap<String, u32>,
+        // Part of the session profile index under the local-score mutex, with at
+        // most one lamp per saved chart. Rebuilt at profile load and updated on
+        // score append; wheel reads only look up entries, never scan or insert.
+        // Misses fall back to available score lamps. No independent eviction or
+        // maintenance; snapshots, destruction and logging follow the score index.
+        pub best_lamp: HashMap<String, CachedLamp>,
+    }
 }
 
 #[derive(Default)]
@@ -2869,29 +2880,32 @@ impl RejectReason {
     }
 }
 
-/// Server-side grade name returned by `ArrowCloud`'s grading systems.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
-pub enum ArrowCloudServerGrade {
-    Sex,
-    Quint,
-    Quad,
-    Tristar,
-    Twostar,
-    Star,
-    SPlus,
-    S,
-    SMinus,
-    APlus,
-    A,
-    AMinus,
-    BPlus,
-    B,
-    BMinus,
-    CPlus,
-    C,
-    CMinus,
-    D,
-    Failed,
+bincode::wire_unit_enum! {
+    range;
+    /// Server-side grade name returned by `ArrowCloud`'s grading systems.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ArrowCloudServerGrade {
+        Sex = 0,
+        Quint = 1,
+        Quad = 2,
+        Tristar = 3,
+        Twostar = 4,
+        Star = 5,
+        SPlus = 6,
+        S = 7,
+        SMinus = 8,
+        APlus = 9,
+        A = 10,
+        AMinus = 11,
+        BPlus = 12,
+        B = 13,
+        BMinus = 14,
+        CPlus = 15,
+        C = 16,
+        CMinus = 17,
+        D = 18,
+        Failed = 19,
+    }
 }
 
 impl ArrowCloudServerGrade {
@@ -3028,12 +3042,14 @@ impl ArrowCloudScore {
     }
 }
 
-/// Cached AC scores for a single chart, one entry per global leaderboard.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Encode, Decode)]
-pub struct ArrowCloudScores {
-    pub itg: Option<ArrowCloudScore>,
-    pub ex: Option<ArrowCloudScore>,
-    pub hard_ex: Option<ArrowCloudScore>,
+bincode::wire_struct! {
+    /// Cached AC scores for a single chart, one entry per global leaderboard.
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    pub struct ArrowCloudScores {
+        pub itg: Option<ArrowCloudScore>,
+        pub ex: Option<ArrowCloudScore>,
+        pub hard_ex: Option<ArrowCloudScore>,
+    }
 }
 
 impl ArrowCloudScores {
@@ -4361,19 +4377,23 @@ pub fn fix_local_ex_grade(grade: Grade, ex_score_percent: f64) -> Grade {
 pub const LOCAL_SCORE_VERSION: u16 = 1;
 pub const LOCAL_SCORE_INDEX_VERSION: u16 = 5;
 
-#[derive(Debug, Clone, Encode, Decode)]
-struct LocalScoreIndexFile {
-    version: u16,
-    index: LocalScoreIndex,
+bincode::wire_struct! {
+    #[derive(Debug, Clone)]
+    struct LocalScoreIndexFile {
+        version: u16,
+        index: LocalScoreIndex,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode)]
-pub struct LocalReplayEdge {
-    pub event_music_time_ns: SongTimeNs,
-    pub lane: u8,
-    pub pressed: bool,
-    // 0 = Keyboard, 1 = Gamepad
-    pub source: u8,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct LocalReplayEdge {
+        pub event_music_time_ns: SongTimeNs,
+        pub lane: u8,
+        pub pressed: bool,
+        // 0 = Keyboard, 1 = Gamepad
+        pub source: u8,
+    }
 }
 
 impl LocalReplayEdge {
@@ -4679,52 +4699,56 @@ pub fn local_summary_score_save_decision(
     LocalSummaryScoreSaveDecision::Save
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode)]
-pub struct LocalScoreHeader {
-    pub version: u16,
-    pub played_at_ms: i64,
-    pub music_rate: f32,
-    pub score_percent: f64,
-    pub grade_code: u8,
-    pub lamp_index: Option<u8>,
-    pub lamp_judge_count: Option<u8>,
-    pub ex_score_percent: f64,
-    pub hard_ex_score_percent: f64,
-    // Fantastic, Excellent, Great, Decent, WayOff, Miss (row judgments)
-    pub judgment_counts: [u32; 6],
-    pub holds_held: u32,
-    pub holds_total: u32,
-    pub rolls_held: u32,
-    pub rolls_total: u32,
-    pub mines_avoided: u32,
-    pub mines_total: u32,
-    pub hands_achieved: u32,
-    pub fail_time: Option<f32>,
-    pub beat0_time_ns: SongTimeNs,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct LocalScoreHeader {
+        pub version: u16,
+        pub played_at_ms: i64,
+        pub music_rate: f32,
+        pub score_percent: f64,
+        pub grade_code: u8,
+        pub lamp_index: Option<u8>,
+        pub lamp_judge_count: Option<u8>,
+        pub ex_score_percent: f64,
+        pub hard_ex_score_percent: f64,
+        // Fantastic, Excellent, Great, Decent, WayOff, Miss (row judgments)
+        pub judgment_counts: [u32; 6],
+        pub holds_held: u32,
+        pub holds_total: u32,
+        pub rolls_held: u32,
+        pub rolls_total: u32,
+        pub mines_avoided: u32,
+        pub mines_total: u32,
+        pub hands_achieved: u32,
+        pub fail_time: Option<f32>,
+        pub beat0_time_ns: SongTimeNs,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
-pub struct LocalScoreEntry {
-    pub version: u16,
-    pub played_at_ms: i64,
-    pub music_rate: f32,
-    pub score_percent: f64,
-    pub grade_code: u8,
-    pub lamp_index: Option<u8>,
-    pub lamp_judge_count: Option<u8>,
-    pub ex_score_percent: f64,
-    pub hard_ex_score_percent: f64,
-    pub judgment_counts: [u32; 6],
-    pub holds_held: u32,
-    pub holds_total: u32,
-    pub rolls_held: u32,
-    pub rolls_total: u32,
-    pub mines_avoided: u32,
-    pub mines_total: u32,
-    pub hands_achieved: u32,
-    pub fail_time: Option<f32>,
-    pub beat0_time_ns: SongTimeNs,
-    pub replay: Vec<LocalReplayEdge>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct LocalScoreEntry {
+        pub version: u16,
+        pub played_at_ms: i64,
+        pub music_rate: f32,
+        pub score_percent: f64,
+        pub grade_code: u8,
+        pub lamp_index: Option<u8>,
+        pub lamp_judge_count: Option<u8>,
+        pub ex_score_percent: f64,
+        pub hard_ex_score_percent: f64,
+        pub judgment_counts: [u32; 6],
+        pub holds_held: u32,
+        pub holds_total: u32,
+        pub rolls_held: u32,
+        pub rolls_total: u32,
+        pub mines_avoided: u32,
+        pub mines_total: u32,
+        pub hands_achieved: u32,
+        pub fail_time: Option<f32>,
+        pub beat0_time_ns: SongTimeNs,
+        pub replay: Vec<LocalReplayEdge>,
+    }
 }
 
 impl LocalScoreEntry {
@@ -5090,23 +5114,27 @@ pub fn update_local_score_index(
 }
 
 #[cfg(test)]
-#[derive(Debug, Clone, Encode, Decode)]
-struct GsScoreEntryV1 {
-    score_percent: f64,
-    grade_code: u8,
-    lamp_index: Option<u8>,
-    username: String,
-    fetched_at_ms: i64,
+bincode::wire_struct! {
+    #[derive(Debug, Clone)]
+    struct GsScoreEntryV1 {
+        score_percent: f64,
+        grade_code: u8,
+        lamp_index: Option<u8>,
+        username: String,
+        fetched_at_ms: i64,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
-pub struct GsScoreEntry {
-    pub score_percent: f64,
-    pub grade_code: u8,
-    pub lamp_index: Option<u8>,
-    pub lamp_judge_count: Option<u8>,
-    pub username: String,
-    pub fetched_at_ms: i64,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct GsScoreEntry {
+        pub score_percent: f64,
+        pub grade_code: u8,
+        pub lamp_index: Option<u8>,
+        pub lamp_judge_count: Option<u8>,
+        pub username: String,
+        pub fetched_at_ms: i64,
+    }
 }
 
 #[must_use]
@@ -5136,25 +5164,29 @@ pub fn cached_score_from_gs_entry(entry: &GsScoreEntry) -> CachedScore {
     ))
 }
 
-#[derive(bincode::BorrowDecode)]
-struct GsScoreEntryV1Ref<'a> {
-    score_percent: f64,
-    grade_code: u8,
-    lamp_index: Option<u8>,
-    username: &'a str,
-    fetched_at_ms: i64,
+bincode::wire_struct! {
+    borrow;
+    struct GsScoreEntryV1Ref<'a> {
+        score_percent: f64,
+        grade_code: u8,
+        lamp_index: Option<u8>,
+        username: &'a str,
+        fetched_at_ms: i64,
+    }
 }
 
 // The wire fields/order match GsScoreEntry. Readers that only compare or
 // summarize scores can borrow the username from their reusable input buffer.
-#[derive(bincode::BorrowDecode)]
-pub(crate) struct GsScoreEntryRef<'a> {
-    pub score_percent: f64,
-    pub grade_code: u8,
-    pub lamp_index: Option<u8>,
-    pub lamp_judge_count: Option<u8>,
-    pub username: &'a str,
-    pub fetched_at_ms: i64,
+bincode::wire_struct! {
+    borrow;
+    pub(crate) struct GsScoreEntryRef<'a> {
+        pub score_percent: f64,
+        pub grade_code: u8,
+        pub lamp_index: Option<u8>,
+        pub lamp_judge_count: Option<u8>,
+        pub username: &'a str,
+        pub fetched_at_ms: i64,
+    }
 }
 
 impl GsScoreEntryRef<'_> {

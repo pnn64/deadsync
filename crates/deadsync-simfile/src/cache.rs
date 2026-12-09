@@ -1,5 +1,5 @@
 use crate::song::SONG_ANALYSIS_MONO_THRESHOLD;
-use bincode::{Decode, Encode};
+use bincode::Encode;
 use deadlib_hash::xxh64;
 use deadsync_chart::{
     ArrowStats, ChartData, ChartDisplayBpm, GameplayChartData, MatrixRatingInput,
@@ -58,22 +58,24 @@ impl fmt::Display for SongCacheWriteError {
     }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct CachedArrowStats {
-    pub total_arrows: u32,
-    pub left: u32,
-    pub down: u32,
-    pub up: u32,
-    pub right: u32,
-    pub total_steps: u32,
-    pub jumps: u32,
-    pub hands: u32,
-    pub mines: u32,
-    pub holds: u32,
-    pub rolls: u32,
-    pub lifts: u32,
-    pub fakes: u32,
-    pub holding: i32,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct CachedArrowStats {
+        pub total_arrows: u32,
+        pub left: u32,
+        pub down: u32,
+        pub up: u32,
+        pub right: u32,
+        pub total_steps: u32,
+        pub jumps: u32,
+        pub hands: u32,
+        pub mines: u32,
+        pub holds: u32,
+        pub rolls: u32,
+        pub lifts: u32,
+        pub fakes: u32,
+        pub holding: i32,
+    }
 }
 
 impl From<&rssp::stats::ArrowStats> for CachedArrowStats {
@@ -118,18 +120,20 @@ impl From<CachedArrowStats> for ArrowStats {
     }
 }
 
-#[derive(Clone, Copy, Encode, Decode)]
-pub struct CachedTechCounts {
-    pub crossovers: u32,
-    pub half_crossovers: u32,
-    pub full_crossovers: u32,
-    pub footswitches: u32,
-    pub up_footswitches: u32,
-    pub down_footswitches: u32,
-    pub sideswitches: u32,
-    pub jacks: u32,
-    pub brackets: u32,
-    pub doublesteps: u32,
+bincode::wire_struct! {
+    #[derive(Clone, Copy)]
+    pub struct CachedTechCounts {
+        pub crossovers: u32,
+        pub half_crossovers: u32,
+        pub full_crossovers: u32,
+        pub footswitches: u32,
+        pub up_footswitches: u32,
+        pub down_footswitches: u32,
+        pub sideswitches: u32,
+        pub jacks: u32,
+        pub brackets: u32,
+        pub doublesteps: u32,
+    }
 }
 
 impl From<&rssp::TechCounts> for CachedTechCounts {
@@ -166,10 +170,12 @@ impl From<CachedTechCounts> for TechCounts {
     }
 }
 
-#[derive(Clone, Copy, Encode, Decode, PartialEq)]
-pub struct CachedMatrixInput {
-    pub effective_bpm: f64,
-    pub measures: usize,
+bincode::wire_struct! {
+    #[derive(Clone, Copy, PartialEq)]
+    pub struct CachedMatrixInput {
+        pub effective_bpm: f64,
+        pub measures: usize,
+    }
 }
 
 impl From<rssp::matrix::MatrixRatingInput> for CachedMatrixInput {
@@ -190,22 +196,24 @@ impl From<CachedMatrixInput> for MatrixRatingInput {
     }
 }
 
-#[derive(Clone, Copy, Encode, Decode)]
-pub struct CachedStaminaCounts {
-    pub anchors: u32,
-    pub triangles: u32,
-    pub boxes: u32,
-    pub towers: u32,
-    pub doritos: u32,
-    pub hip_breakers: u32,
-    pub copters: u32,
-    pub spirals: u32,
-    pub candles: u32,
-    pub candle_percent: f64,
-    pub staircases: u32,
-    pub mono: u32,
-    pub mono_percent: f64,
-    pub sweeps: u32,
+bincode::wire_struct! {
+    #[derive(Clone, Copy)]
+    pub struct CachedStaminaCounts {
+        pub anchors: u32,
+        pub triangles: u32,
+        pub boxes: u32,
+        pub towers: u32,
+        pub doritos: u32,
+        pub hip_breakers: u32,
+        pub copters: u32,
+        pub spirals: u32,
+        pub candles: u32,
+        pub candle_percent: f64,
+        pub staircases: u32,
+        pub mono: u32,
+        pub mono_percent: f64,
+        pub sweeps: u32,
+    }
 }
 
 impl From<&StaminaCounts> for CachedStaminaCounts {
@@ -250,55 +258,67 @@ impl From<CachedStaminaCounts> for StaminaCounts {
     }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub enum SerializableSongBackgroundChangeTarget {
-    File(String),
-    Animation(String),
-    NoSongBg,
-    Random,
+bincode::wire_enum! {
+    #[derive(Clone)]
+    pub enum SerializableSongBackgroundChangeTarget {
+        0 => File(value: String),
+        1 => Animation(value: String),
+        2 => NoSongBg,
+        3 => Random,
+    }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct SerializableSongBackgroundChange {
-    pub start_beat: f32,
-    pub target: SerializableSongBackgroundChangeTarget,
-    pub rate: f32,
-    pub effect: String,
-    pub file2: Option<String>,
-    pub transition: String,
-    pub color1: Option<[f32; 4]>,
-    pub color2: Option<[f32; 4]>,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct SerializableSongBackgroundChange {
+        pub start_beat: f32,
+        pub target: SerializableSongBackgroundChangeTarget,
+        pub rate: f32,
+        pub effect: String,
+        pub file2: Option<String>,
+        pub transition: String,
+        pub color1: Option<[f32; 4]>,
+        pub color2: Option<[f32; 4]>,
+    }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct SerializableSongForegroundLuaChange {
-    pub start_beat: f32,
-    pub path: String,
-    pub name: String,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct SerializableSongForegroundLuaChange {
+        pub start_beat: f32,
+        pub path: String,
+        pub name: String,
+    }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct SerializableSongForegroundChange {
-    pub start_beat: f32,
-    pub path: String,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct SerializableSongForegroundChange {
+        pub start_beat: f32,
+        pub path: String,
+    }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct SerializableSongBackgroundLuaChange {
-    pub start_beat: f32,
-    pub path: String,
-    pub source: String,
-    pub effect: String,
-    pub color1: Option<[f32; 4]>,
-    pub layer: u8,
-    pub activations: Vec<SerializableSongBackgroundLuaActivation>,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct SerializableSongBackgroundLuaChange {
+        pub start_beat: f32,
+        pub path: String,
+        pub source: String,
+        pub effect: String,
+        pub color1: Option<[f32; 4]>,
+        pub layer: u8,
+        pub activations: Vec<SerializableSongBackgroundLuaActivation>,
+    }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct SerializableSongBackgroundLuaActivation {
-    pub start_beat: f32,
-    pub rate: f32,
-    pub transition: String,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct SerializableSongBackgroundLuaActivation {
+        pub start_beat: f32,
+        pub rate: f32,
+        pub transition: String,
+    }
 }
 
 impl From<&SongBackgroundChange> for SerializableSongBackgroundChange {
@@ -473,10 +493,13 @@ impl From<SerializableSongBackgroundLuaChange> for SongBackgroundLuaChange {
     }
 }
 
-#[derive(Clone, Copy, Encode, Decode)]
-enum CachedSpeedUnit {
-    Beats,
-    Seconds,
+bincode::wire_unit_enum! {
+    range;
+    #[derive(Clone, Copy)]
+    enum CachedSpeedUnit {
+        Beats = 0,
+        Seconds = 1,
+    }
 }
 
 impl From<SpeedUnit> for CachedSpeedUnit {
@@ -497,12 +520,14 @@ impl From<CachedSpeedUnit> for SpeedUnit {
     }
 }
 
-#[derive(Clone, Copy, Encode, Decode)]
-struct CachedSpeedSegment {
-    beat: f32,
-    ratio: f32,
-    delay: f32,
-    unit: CachedSpeedUnit,
+bincode::wire_struct! {
+    #[derive(Clone, Copy)]
+    struct CachedSpeedSegment {
+        beat: f32,
+        ratio: f32,
+        delay: f32,
+        unit: CachedSpeedUnit,
+    }
 }
 
 impl From<&SpeedSegment> for CachedSpeedSegment {
@@ -527,19 +552,21 @@ impl From<CachedSpeedSegment> for SpeedSegment {
     }
 }
 
-#[derive(Clone, Default, Encode, Decode)]
-pub struct CachedTimingSegments {
-    beat0_offset_adjust: f32,
-    bpms: Vec<(f32, f32)>,
-    stops: Vec<(f32, f32)>,
-    delays: Vec<(f32, f32)>,
-    warps: Vec<(f32, f32)>,
-    speeds: Vec<CachedSpeedSegment>,
-    scrolls: Vec<(f32, f32)>,
-    fakes: Vec<(f32, f32)>,
-    time_signatures: Vec<(f32, i32, i32)>,
-    tickcounts: Vec<(f32, u8)>,
-    combos: Vec<(f32, u32, u32)>,
+bincode::wire_struct! {
+    #[derive(Clone, Default)]
+    pub struct CachedTimingSegments {
+        beat0_offset_adjust: f32,
+        bpms: Vec<(f32, f32)>,
+        stops: Vec<(f32, f32)>,
+        delays: Vec<(f32, f32)>,
+        warps: Vec<(f32, f32)>,
+        speeds: Vec<CachedSpeedSegment>,
+        scrolls: Vec<(f32, f32)>,
+        fakes: Vec<(f32, f32)>,
+        time_signatures: Vec<(f32, i32, i32)>,
+        tickcounts: Vec<(f32, u8)>,
+        combos: Vec<(f32, u32, u32)>,
+    }
 }
 
 impl From<&TimingSegments> for CachedTimingSegments {
@@ -776,14 +803,17 @@ impl From<CachedTimingSegments> for TimingSegments {
     }
 }
 
-#[derive(Clone, Copy, Encode, Decode, PartialEq, Eq)]
-pub enum CachedNoteType {
-    Tap,
-    Hold,
-    Roll,
-    Mine,
-    Lift,
-    Fake,
+bincode::wire_unit_enum! {
+    range;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum CachedNoteType {
+        Tap = 0,
+        Hold = 1,
+        Roll = 2,
+        Mine = 3,
+        Lift = 4,
+        Fake = 5,
+    }
 }
 
 impl From<NoteType> for CachedNoteType {
@@ -812,13 +842,15 @@ impl From<CachedNoteType> for NoteType {
     }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct CachedParsedNote {
-    pub player: u8,
-    pub row_index: u32,
-    pub column: u8,
-    pub note_type: CachedNoteType,
-    pub tail_row_index: Option<u32>,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct CachedParsedNote {
+        pub player: u8,
+        pub row_index: u32,
+        pub column: u8,
+        pub note_type: CachedNoteType,
+        pub tail_row_index: Option<u32>,
+    }
 }
 
 impl From<&ParsedNote> for CachedParsedNote {
@@ -845,24 +877,28 @@ impl From<CachedParsedNote> for ParsedNote {
     }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct CachedChartPayload {
-    pub offset: f32,
-    pub notes: Vec<u8>,
-    pub parsed_notes: Vec<CachedParsedNote>,
-    pub row_to_beat: Vec<f32>,
-    pub timing_segments: CachedTimingSegments,
-    pub chart_attacks: Option<String>,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct CachedChartPayload {
+        pub offset: f32,
+        pub notes: Vec<u8>,
+        pub parsed_notes: Vec<CachedParsedNote>,
+        pub row_to_beat: Vec<f32>,
+        pub timing_segments: CachedTimingSegments,
+        pub chart_attacks: Option<String>,
+    }
 }
 
-#[derive(Encode)]
-struct BorrowedCachedChartPayload<'a> {
-    offset: f32,
-    notes: &'a [u8],
-    parsed_notes: &'a [CachedParsedNote],
-    row_to_beat: &'a [f32],
-    timing_segments: &'a CachedTimingSegments,
-    chart_attacks: Option<&'a str>,
+bincode::wire_struct! {
+    encode;
+    struct BorrowedCachedChartPayload<'a> {
+        offset: f32,
+        notes: &'a [u8],
+        parsed_notes: &'a [CachedParsedNote],
+        row_to_beat: &'a [f32],
+        timing_segments: &'a CachedTimingSegments,
+        chart_attacks: Option<&'a str>,
+    }
 }
 
 impl<'a> From<&'a SerializableChartData> for BorrowedCachedChartPayload<'a> {
@@ -878,93 +914,101 @@ impl<'a> From<&'a SerializableChartData> for BorrowedCachedChartPayload<'a> {
     }
 }
 
-#[derive(Clone, Copy, Encode, Decode)]
-pub struct CachedChartPayloadIndex {
-    pub offset: u64,
-    pub len: u64,
+bincode::wire_struct! {
+    #[derive(Clone, Copy)]
+    pub struct CachedChartPayloadIndex {
+        pub offset: u64,
+        pub len: u64,
+    }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub enum CachedChartDisplayBpm {
-    Specified { min: f64, max: f64 },
-    Random,
+bincode::wire_enum! {
+    #[derive(Clone)]
+    pub enum CachedChartDisplayBpm {
+        0 => Specified { min: f64, max: f64 },
+        1 => Random,
+    }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct SerializableChartData {
-    pub chart_type: String,
-    pub difficulty: String,
-    pub description: String,
-    pub chart_name: String,
-    pub meter: u32,
-    pub step_artist: String,
-    pub music_file: String,
-    pub music_path: Option<String>,
-    pub offset: f32,
-    pub notes: Vec<u8>,
-    pub parsed_notes: Vec<CachedParsedNote>,
-    pub row_to_beat: Vec<f32>,
-    pub timing_segments: CachedTimingSegments,
-    pub short_hash: String,
-    pub stats: CachedArrowStats,
-    pub tech_counts: CachedTechCounts,
-    pub mines_nonfake: u32,
-    pub stamina_counts: CachedStaminaCounts,
-    pub total_streams: u32,
-    pub matrix_rating: f64,
-    pub matrix_profile: Box<[CachedMatrixInput]>,
-    pub max_nps: f64,
-    pub sn_detailed_breakdown: String,
-    pub sn_partial_breakdown: String,
-    pub sn_simple_breakdown: String,
-    pub detailed_breakdown: String,
-    pub partial_breakdown: String,
-    pub simple_breakdown: String,
-    pub chart_attacks: Option<String>,
-    pub total_measures: usize,
-    pub measure_nps_vec: Vec<f64>,
-    pub display_bpm: Option<CachedChartDisplayBpm>,
-    pub min_bpm: f64,
-    pub max_bpm: f64,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct SerializableChartData {
+        pub chart_type: String,
+        pub difficulty: String,
+        pub description: String,
+        pub chart_name: String,
+        pub meter: u32,
+        pub step_artist: String,
+        pub music_file: String,
+        pub music_path: Option<String>,
+        pub offset: f32,
+        pub notes: Vec<u8>,
+        pub parsed_notes: Vec<CachedParsedNote>,
+        pub row_to_beat: Vec<f32>,
+        pub timing_segments: CachedTimingSegments,
+        pub short_hash: String,
+        pub stats: CachedArrowStats,
+        pub tech_counts: CachedTechCounts,
+        pub mines_nonfake: u32,
+        pub stamina_counts: CachedStaminaCounts,
+        pub total_streams: u32,
+        pub matrix_rating: f64,
+        pub matrix_profile: Box<[CachedMatrixInput]>,
+        pub max_nps: f64,
+        pub sn_detailed_breakdown: String,
+        pub sn_partial_breakdown: String,
+        pub sn_simple_breakdown: String,
+        pub detailed_breakdown: String,
+        pub partial_breakdown: String,
+        pub simple_breakdown: String,
+        pub chart_attacks: Option<String>,
+        pub total_measures: usize,
+        pub measure_nps_vec: Vec<f64>,
+        pub display_bpm: Option<CachedChartDisplayBpm>,
+        pub min_bpm: f64,
+        pub max_bpm: f64,
+    }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct SerializableSongData {
-    pub simfile_path: String,
-    pub title: String,
-    pub subtitle: String,
-    pub translit_title: String,
-    pub translit_subtitle: String,
-    pub artist: String,
-    pub translit_artist: String,
-    pub genre: String,
-    pub banner_path: Option<String>,
-    pub background_path: Option<String>,
-    pub background_changes: Vec<SerializableSongBackgroundChange>,
-    pub background_layer2_changes: Vec<SerializableSongBackgroundChange>,
-    pub foreground_changes: Vec<SerializableSongForegroundChange>,
-    pub background_lua_changes: Vec<SerializableSongBackgroundLuaChange>,
-    pub foreground_lua_changes: Vec<SerializableSongForegroundLuaChange>,
-    pub has_lua: bool,
-    pub cdtitle_path: Option<String>,
-    pub music_path: Option<String>,
-    pub display_bpm: String,
-    pub offset: f32,
-    pub sample_start: Option<f32>,
-    pub sample_length: Option<f32>,
-    pub min_bpm: f64,
-    pub max_bpm: f64,
-    pub normalized_bpms: String,
-    pub song_timing: Option<CachedTimingSegments>,
-    pub music_length_seconds: f32,
-    pub first_second: f32,
-    pub total_length_seconds: i32,
-    pub precise_last_second_seconds: f32,
-    pub precise_note_first_second_seconds: Option<f32>,
-    pub precise_note_last_second_seconds: Option<f32>,
-    pub last_second_hint: f32,
-    pub native_steps: Vec<crate::song::NativeStep>,
-    pub charts: Vec<SerializableChartData>,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct SerializableSongData {
+        pub simfile_path: String,
+        pub title: String,
+        pub subtitle: String,
+        pub translit_title: String,
+        pub translit_subtitle: String,
+        pub artist: String,
+        pub translit_artist: String,
+        pub genre: String,
+        pub banner_path: Option<String>,
+        pub background_path: Option<String>,
+        pub background_changes: Vec<SerializableSongBackgroundChange>,
+        pub background_layer2_changes: Vec<SerializableSongBackgroundChange>,
+        pub foreground_changes: Vec<SerializableSongForegroundChange>,
+        pub background_lua_changes: Vec<SerializableSongBackgroundLuaChange>,
+        pub foreground_lua_changes: Vec<SerializableSongForegroundLuaChange>,
+        pub has_lua: bool,
+        pub cdtitle_path: Option<String>,
+        pub music_path: Option<String>,
+        pub display_bpm: String,
+        pub offset: f32,
+        pub sample_start: Option<f32>,
+        pub sample_length: Option<f32>,
+        pub min_bpm: f64,
+        pub max_bpm: f64,
+        pub normalized_bpms: String,
+        pub song_timing: Option<CachedTimingSegments>,
+        pub music_length_seconds: f32,
+        pub first_second: f32,
+        pub total_length_seconds: i32,
+        pub precise_last_second_seconds: f32,
+        pub precise_note_first_second_seconds: Option<f32>,
+        pub precise_note_last_second_seconds: Option<f32>,
+        pub last_second_hint: f32,
+        pub native_steps: Vec<crate::song::NativeStep>,
+        pub charts: Vec<SerializableChartData>,
+    }
 }
 
 /// Cache note endpoints before catalog preferences; fallback zero is not a note.
@@ -1040,135 +1084,142 @@ fn song_length_chart_candidate(chart: &SerializableChartData, has_non_edit: bool
     !chart.chart_type.eq_ignore_ascii_case("lights-cabinet")
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct CachedChartMeta {
-    pub chart_type: String,
-    pub difficulty: String,
-    pub description: String,
-    pub chart_name: String,
-    pub meter: u32,
-    pub step_artist: String,
-    pub music_file: String,
-    pub music_path: Option<String>,
-    pub short_hash: String,
-    pub stats: CachedArrowStats,
-    pub radar_numerators: [f32; 5],
-    pub tech_counts: CachedTechCounts,
-    pub mines_nonfake: u32,
-    pub stamina_counts: CachedStaminaCounts,
-    pub total_streams: u32,
-    pub matrix_rating: f64,
-    pub matrix_profile: Box<[CachedMatrixInput]>,
-    pub max_nps: f64,
-    pub sn_detailed_breakdown: String,
-    pub sn_partial_breakdown: String,
-    pub sn_simple_breakdown: String,
-    pub detailed_breakdown: String,
-    pub partial_breakdown: String,
-    pub simple_breakdown: String,
-    pub total_measures: usize,
-    pub measure_nps_vec: Vec<f64>,
-    pub measure_seconds_vec: Vec<f32>,
-    pub first_second: f32,
-    pub has_note_data: bool,
-    pub has_chart_attacks: bool,
-    pub possible_grade_points: i32,
-    pub holds_total: u32,
-    pub rolls_total: u32,
-    pub mines_total: u32,
-    pub display_bpm: Option<CachedChartDisplayBpm>,
-    pub min_bpm: f64,
-    pub max_bpm: f64,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct CachedChartMeta {
+        pub chart_type: String,
+        pub difficulty: String,
+        pub description: String,
+        pub chart_name: String,
+        pub meter: u32,
+        pub step_artist: String,
+        pub music_file: String,
+        pub music_path: Option<String>,
+        pub short_hash: String,
+        pub stats: CachedArrowStats,
+        pub radar_numerators: [f32; 5],
+        pub tech_counts: CachedTechCounts,
+        pub mines_nonfake: u32,
+        pub stamina_counts: CachedStaminaCounts,
+        pub total_streams: u32,
+        pub matrix_rating: f64,
+        pub matrix_profile: Box<[CachedMatrixInput]>,
+        pub max_nps: f64,
+        pub sn_detailed_breakdown: String,
+        pub sn_partial_breakdown: String,
+        pub sn_simple_breakdown: String,
+        pub detailed_breakdown: String,
+        pub partial_breakdown: String,
+        pub simple_breakdown: String,
+        pub total_measures: usize,
+        pub measure_nps_vec: Vec<f64>,
+        pub measure_seconds_vec: Vec<f32>,
+        pub first_second: f32,
+        pub has_note_data: bool,
+        pub has_chart_attacks: bool,
+        pub possible_grade_points: i32,
+        pub holds_total: u32,
+        pub rolls_total: u32,
+        pub mines_total: u32,
+        pub display_bpm: Option<CachedChartDisplayBpm>,
+        pub min_bpm: f64,
+        pub max_bpm: f64,
+    }
 }
 
-#[derive(Clone, Encode, Decode)]
-pub struct CachedSongMeta {
-    pub simfile_path: String,
-    pub title: String,
-    pub subtitle: String,
-    pub translit_title: String,
-    pub translit_subtitle: String,
-    pub artist: String,
-    pub translit_artist: String,
-    pub genre: String,
-    pub banner_path: Option<String>,
-    pub background_path: Option<String>,
-    pub background_changes: Vec<SerializableSongBackgroundChange>,
-    pub background_layer2_changes: Vec<SerializableSongBackgroundChange>,
-    pub foreground_changes: Vec<SerializableSongForegroundChange>,
-    pub background_lua_changes: Vec<SerializableSongBackgroundLuaChange>,
-    pub foreground_lua_changes: Vec<SerializableSongForegroundLuaChange>,
-    pub has_lua: bool,
-    pub cdtitle_path: Option<String>,
-    pub music_path: Option<String>,
-    pub display_bpm: String,
-    pub offset: f32,
-    pub sample_start: Option<f32>,
-    pub sample_length: Option<f32>,
-    pub min_bpm: f64,
-    pub max_bpm: f64,
-    pub normalized_bpms: String,
-    pub song_timing: Option<CachedTimingSegments>,
-    pub music_length_seconds: f32,
-    pub first_second: f32,
-    pub total_length_seconds: i32,
-    pub precise_last_second_seconds: f32,
-    pub precise_note_first_second_seconds: Option<f32>,
-    pub precise_note_last_second_seconds: Option<f32>,
-    pub last_second_hint: f32,
-    pub native_steps: Vec<crate::song::NativeStep>,
-    pub charts: Vec<CachedChartMeta>,
+bincode::wire_struct! {
+    #[derive(Clone)]
+    pub struct CachedSongMeta {
+        pub simfile_path: String,
+        pub title: String,
+        pub subtitle: String,
+        pub translit_title: String,
+        pub translit_subtitle: String,
+        pub artist: String,
+        pub translit_artist: String,
+        pub genre: String,
+        pub banner_path: Option<String>,
+        pub background_path: Option<String>,
+        pub background_changes: Vec<SerializableSongBackgroundChange>,
+        pub background_layer2_changes: Vec<SerializableSongBackgroundChange>,
+        pub foreground_changes: Vec<SerializableSongForegroundChange>,
+        pub background_lua_changes: Vec<SerializableSongBackgroundLuaChange>,
+        pub foreground_lua_changes: Vec<SerializableSongForegroundLuaChange>,
+        pub has_lua: bool,
+        pub cdtitle_path: Option<String>,
+        pub music_path: Option<String>,
+        pub display_bpm: String,
+        pub offset: f32,
+        pub sample_start: Option<f32>,
+        pub sample_length: Option<f32>,
+        pub min_bpm: f64,
+        pub max_bpm: f64,
+        pub normalized_bpms: String,
+        pub song_timing: Option<CachedTimingSegments>,
+        pub music_length_seconds: f32,
+        pub first_second: f32,
+        pub total_length_seconds: i32,
+        pub precise_last_second_seconds: f32,
+        pub precise_note_first_second_seconds: Option<f32>,
+        pub precise_note_last_second_seconds: Option<f32>,
+        pub last_second_hint: f32,
+        pub native_steps: Vec<crate::song::NativeStep>,
+        pub charts: Vec<CachedChartMeta>,
+    }
 }
 
-#[derive(Encode, Decode)]
-pub struct CachedSong {
-    pub cache_version: u8,
-    pub rssp_version: String,
-    pub mono_threshold: usize,
-    pub directory_hash: u64,
-    pub data: CachedSongMeta,
-    pub chart_payloads: Vec<CachedChartPayloadIndex>,
+bincode::wire_struct! {
+    pub struct CachedSong {
+        pub cache_version: u8,
+        pub rssp_version: String,
+        pub mono_threshold: usize,
+        pub directory_hash: u64,
+        pub data: CachedSongMeta,
+        pub chart_payloads: Vec<CachedChartPayloadIndex>,
+    }
 }
 
-#[derive(Encode)]
-struct BorrowedCachedChartMeta<'a> {
-    chart_type: &'a str,
-    difficulty: &'a str,
-    description: &'a str,
-    chart_name: &'a str,
-    meter: u32,
-    step_artist: &'a str,
-    music_file: &'a str,
-    music_path: Option<&'a str>,
-    short_hash: &'a str,
-    stats: &'a CachedArrowStats,
-    radar_numerators: [f32; 5],
-    tech_counts: CachedTechCounts,
-    mines_nonfake: u32,
-    stamina_counts: CachedStaminaCounts,
-    total_streams: u32,
-    matrix_rating: f64,
-    matrix_profile: &'a [CachedMatrixInput],
-    max_nps: f64,
-    sn_detailed_breakdown: &'a str,
-    sn_partial_breakdown: &'a str,
-    sn_simple_breakdown: &'a str,
-    detailed_breakdown: &'a str,
-    partial_breakdown: &'a str,
-    simple_breakdown: &'a str,
-    total_measures: usize,
-    measure_nps_vec: &'a [f64],
-    measure_seconds_vec: Vec<f32>,
-    first_second: f32,
-    has_note_data: bool,
-    has_chart_attacks: bool,
-    possible_grade_points: i32,
-    holds_total: u32,
-    rolls_total: u32,
-    mines_total: u32,
-    display_bpm: Option<&'a CachedChartDisplayBpm>,
-    min_bpm: f64,
-    max_bpm: f64,
+bincode::wire_struct! {
+    encode;
+    struct BorrowedCachedChartMeta<'a> {
+        chart_type: &'a str,
+        difficulty: &'a str,
+        description: &'a str,
+        chart_name: &'a str,
+        meter: u32,
+        step_artist: &'a str,
+        music_file: &'a str,
+        music_path: Option<&'a str>,
+        short_hash: &'a str,
+        stats: &'a CachedArrowStats,
+        radar_numerators: [f32; 5],
+        tech_counts: CachedTechCounts,
+        mines_nonfake: u32,
+        stamina_counts: CachedStaminaCounts,
+        total_streams: u32,
+        matrix_rating: f64,
+        matrix_profile: &'a [CachedMatrixInput],
+        max_nps: f64,
+        sn_detailed_breakdown: &'a str,
+        sn_partial_breakdown: &'a str,
+        sn_simple_breakdown: &'a str,
+        detailed_breakdown: &'a str,
+        partial_breakdown: &'a str,
+        simple_breakdown: &'a str,
+        total_measures: usize,
+        measure_nps_vec: &'a [f64],
+        measure_seconds_vec: Vec<f32>,
+        first_second: f32,
+        has_note_data: bool,
+        has_chart_attacks: bool,
+        possible_grade_points: i32,
+        holds_total: u32,
+        rolls_total: u32,
+        mines_total: u32,
+        display_bpm: Option<&'a CachedChartDisplayBpm>,
+        min_bpm: f64,
+        max_bpm: f64,
+    }
 }
 
 struct BorrowedCachedCharts<'a> {
@@ -1190,53 +1241,57 @@ impl Encode for BorrowedCachedCharts<'_> {
     }
 }
 
-#[derive(Encode)]
-struct BorrowedCachedSongMeta<'a> {
-    simfile_path: &'a str,
-    title: &'a str,
-    subtitle: &'a str,
-    translit_title: &'a str,
-    translit_subtitle: &'a str,
-    artist: &'a str,
-    translit_artist: &'a str,
-    genre: &'a str,
-    banner_path: Option<&'a str>,
-    background_path: Option<&'a str>,
-    background_changes: &'a [SerializableSongBackgroundChange],
-    background_layer2_changes: &'a [SerializableSongBackgroundChange],
-    foreground_changes: &'a [SerializableSongForegroundChange],
-    background_lua_changes: &'a [SerializableSongBackgroundLuaChange],
-    foreground_lua_changes: &'a [SerializableSongForegroundLuaChange],
-    has_lua: bool,
-    cdtitle_path: Option<&'a str>,
-    music_path: Option<&'a str>,
-    display_bpm: &'a str,
-    offset: f32,
-    sample_start: Option<f32>,
-    sample_length: Option<f32>,
-    min_bpm: f64,
-    max_bpm: f64,
-    normalized_bpms: &'a str,
-    song_timing: Option<&'a CachedTimingSegments>,
-    music_length_seconds: f32,
-    first_second: f32,
-    total_length_seconds: i32,
-    precise_last_second_seconds: f32,
-    precise_note_first_second_seconds: Option<f32>,
-    precise_note_last_second_seconds: Option<f32>,
-    last_second_hint: f32,
-    native_steps: &'a [crate::song::NativeStep],
-    charts: BorrowedCachedCharts<'a>,
+bincode::wire_struct! {
+    encode;
+    struct BorrowedCachedSongMeta<'a> {
+        simfile_path: &'a str,
+        title: &'a str,
+        subtitle: &'a str,
+        translit_title: &'a str,
+        translit_subtitle: &'a str,
+        artist: &'a str,
+        translit_artist: &'a str,
+        genre: &'a str,
+        banner_path: Option<&'a str>,
+        background_path: Option<&'a str>,
+        background_changes: &'a [SerializableSongBackgroundChange],
+        background_layer2_changes: &'a [SerializableSongBackgroundChange],
+        foreground_changes: &'a [SerializableSongForegroundChange],
+        background_lua_changes: &'a [SerializableSongBackgroundLuaChange],
+        foreground_lua_changes: &'a [SerializableSongForegroundLuaChange],
+        has_lua: bool,
+        cdtitle_path: Option<&'a str>,
+        music_path: Option<&'a str>,
+        display_bpm: &'a str,
+        offset: f32,
+        sample_start: Option<f32>,
+        sample_length: Option<f32>,
+        min_bpm: f64,
+        max_bpm: f64,
+        normalized_bpms: &'a str,
+        song_timing: Option<&'a CachedTimingSegments>,
+        music_length_seconds: f32,
+        first_second: f32,
+        total_length_seconds: i32,
+        precise_last_second_seconds: f32,
+        precise_note_first_second_seconds: Option<f32>,
+        precise_note_last_second_seconds: Option<f32>,
+        last_second_hint: f32,
+        native_steps: &'a [crate::song::NativeStep],
+        charts: BorrowedCachedCharts<'a>,
+    }
 }
 
-#[derive(Encode)]
-struct BorrowedCachedSong<'a> {
-    cache_version: u8,
-    rssp_version: &'static str,
-    mono_threshold: usize,
-    directory_hash: u64,
-    data: BorrowedCachedSongMeta<'a>,
-    chart_payloads: &'a [CachedChartPayloadIndex],
+bincode::wire_struct! {
+    encode;
+    struct BorrowedCachedSong<'a> {
+        cache_version: u8,
+        rssp_version: &'static str,
+        mono_threshold: usize,
+        directory_hash: u64,
+        data: BorrowedCachedSongMeta<'a>,
+        chart_payloads: &'a [CachedChartPayloadIndex],
+    }
 }
 
 impl From<CachedChartDisplayBpm> for ChartDisplayBpm {

@@ -10,9 +10,10 @@ hashes are SHA-256:
 | `unty` | 0.0.4 | `6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae` | `5455639ae05f42202a270f16bb4d79f6791d9b70` |
 | `virtue` | 0.0.18 | `051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1` | `1ecc01325a038c4f28aa8de25caae7c6eb91c66f` |
 
-The original bincode README is retained as `UPSTREAM-README.md`. The nested
-derive crate retains the bincode-derive and Virtue upstream READMEs separately.
-Original license files are kept beside each incorporated component.
+The original bincode README is retained as `UPSTREAM-README.md`. The former
+nested derive crate and its incorporated Virtue code have been removed; their
+source provenance and license files remain in Git history. Original license
+files are kept beside the remaining incorporated components.
 
 ## Initial fork adaptations
 
@@ -81,3 +82,14 @@ produced by the retained surface under `config::standard()`.
   contiguous input region for owned, borrowed, and caller-reused decoding.
 - Copy allocating byte vectors directly from slice readers without zero-filling
   their destination first; retain initialized buffers for other readers.
+
+## Dependency-free wire schemas
+
+The separate derive crate and embedded Virtue parser/generator are removed.
+All retained consumer schemas now use declarative macros in `src/wire.rs`
+or manual trait implementations. The persisted field order, ordinal enum
+tags, context parameters, borrowed lifetimes and invalid-variant diagnostics
+are preserved. Fieldless enums directly encode their contiguous u32 tags.
+The normal library has no dependency or build script. The retired upstream
+derive API is a deliberate source-level migration; the bincode 2 wire format
+remains unchanged.

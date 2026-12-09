@@ -14,6 +14,3 @@ keywords = ["binary", "encode", "decode", "serialization"]
 [lib]
 name = "bincode"
 path = "src/lib.rs"
-
-[dependencies]
-bincode_derive = { package = "deadlib-bincode-derive", version = "=2.0.1", path = "derive" }

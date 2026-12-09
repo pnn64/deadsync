@@ -1,4 +1,3 @@
-use bincode::{Decode, Encode};
 use std::collections::{HashMap, HashSet};
 
 #[test]
@@ -56,28 +55,32 @@ fn signed_zigzag_matches_unsigned_wire_across_widths_and_endianness() {
     check!(i128, u128, values);
 }
 
-#[derive(Debug, PartialEq, Encode, Decode)]
-struct PersistedData {
-    enabled: bool,
-    signed: (i8, i16, i32),
-    wide_signed: i64,
-    unsigned: (u8, u16, u32),
-    wide_unsigned: u64,
-    index: usize,
-    floats: (f32, f64),
-    name: String,
-    aliases: Vec<String>,
-    samples: Box<[u16]>,
-    optional: Option<[u8; 4]>,
-    by_name: HashMap<String, u32>,
-    seen: HashSet<u16>,
-    state: State,
+bincode::wire_struct! {
+    #[derive(Debug, PartialEq)]
+    struct PersistedData {
+        enabled: bool,
+        signed: (i8, i16, i32),
+        wide_signed: i64,
+        unsigned: (u8, u16, u32),
+        wide_unsigned: u64,
+        index: usize,
+        floats: (f32, f64),
+        name: String,
+        aliases: Vec<String>,
+        samples: Box<[u16]>,
+        optional: Option<[u8; 4]>,
+        by_name: HashMap<String, u32>,
+        seen: HashSet<u16>,
+        state: State,
+    }
 }
 
-#[derive(Debug, PartialEq, Encode, Decode)]
-enum State {
-    Idle,
-    Active { lane: u8, offset: i32 },
+bincode::wire_enum! {
+    #[derive(Debug, PartialEq)]
+    enum State {
+        0 => Idle,
+        1 => Active { lane: u8, offset: i32 },
+    }
 }
 
 fn persisted_data() -> PersistedData {

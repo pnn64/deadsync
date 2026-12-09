@@ -4,10 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static BORROWED_DROPS: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Debug, PartialEq, Encode, BorrowDecode)]
-struct BorrowedPayload<'a> {
-    name: &'a str,
-    bytes: &'a [u8],
+bincode::wire_struct! {
+    encode_borrow;
+    #[derive(Debug, PartialEq)]
+    struct BorrowedPayload<'a> {
+        name: &'a str,
+        bytes: &'a [u8],
+    }
 }
 
 struct DropTrackedBorrowed<'a>(&'a str);
