@@ -446,6 +446,7 @@ impl Offscreen {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 #[test]
 #[ignore = "requires native Vulkan and synchronization validation"]
 fn target_retirement_waits_for_actual_gpu_completion() {

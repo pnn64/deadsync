@@ -315,12 +315,6 @@ const fn video_renderer_labels() -> [Choice; RendererChoice::ALL.len()] {
             RendererChoice::OpenGl => "RendererOpenGL",
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             RendererChoice::Vulkan => "RendererVulkan",
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            RendererChoice::VulkanPaced => "RendererVulkanPaced",
             #[cfg(target_os = "macos")]
             RendererChoice::Metal => "RendererMetal",
 

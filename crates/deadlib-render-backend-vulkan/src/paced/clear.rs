@@ -751,7 +751,7 @@ impl NativeClear {
         let scene = &mut self
             .scene
             .as_mut()
-            .ok_or("paced Vulkan scene unavailable")?
+            .ok_or("Vulkan scene unavailable")?
             .1;
         scene.collect_assets(self.queue.last(), self.queue.completed());
         scene.create_asset(sampler, data, self.queue.completed())
@@ -759,7 +759,7 @@ impl NativeClear {
     pub(super) fn update_asset(&mut self, texture: &Texture, data: PixelData<'_>) -> Result<()> {
         self.scene
             .as_mut()
-            .ok_or("paced Vulkan scene unavailable")?
+            .ok_or("Vulkan scene unavailable")?
             .1
             .update_asset(texture, data, self.queue.completed())
     }

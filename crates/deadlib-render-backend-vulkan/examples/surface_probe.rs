@@ -23,7 +23,7 @@ fn probe(window: &Window) {
         extensions.push(ash::khr::portability_enumeration::NAME);
         flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
     }
-    let entry = Entry::linked();
+    let entry = unsafe { Entry::load() }.expect("Vulkan loader");
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
     let info = vk::InstanceCreateInfo::default()
         .application_info(&app)

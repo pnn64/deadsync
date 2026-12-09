@@ -6,7 +6,7 @@ mod clear;
 mod completion;
 mod context;
 mod descriptors;
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
 mod live_tests;
 mod memory;
 mod offscreen;

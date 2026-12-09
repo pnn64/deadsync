@@ -88,13 +88,13 @@ boundary, shared host clock, and standalone silence/reopen checks on each platfo
 
 ### Native renderers
 
-The game now ships only native renderers. On supported 64-bit Windows and
-Linux targets, **Vulkan (paced)** is the native renderer developed to preserve
-the smooth presentation behavior of the former WGPU backend. **Vulkan** is
-the original independent implementation, retained as a comparison/fallback.
-OpenGL, Software and (on macOS) Metal remain available. Existing saved WGPU
-renderer choices are mapped to native equivalents automatically; see
-[renderer migration](tools/wgpu-vulkan-reference/removed.md).
+The game ships only native renderers. **Vulkan** is the native renderer
+developed to preserve the smooth presentation behavior of the former WGPU
+backend (previously named Vulkan (paced)). The original independent Vulkan
+implementation has been retired. OpenGL, Software and (on macOS) Metal
+remain available. Existing Vulkan, Vulkan (paced), and Vulkan (wgpu) saved
+choices resolve to the same backend; on Windows 7 and 32-bit builds they
+fall back to OpenGL. See [Vulkan consolidation](docs/performance/2026-12-09-single-vulkan-backend.md).
 
 ### macOS build dependencies (Homebrew)
 

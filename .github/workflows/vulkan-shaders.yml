@@ -31,14 +31,10 @@ jobs:
       - name: Install shader tool prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential cmake ninja-build python3 spirv-tools
-      - name: Test shader regeneration and freshness checks
-        run: cargo test --locked --manifest-path tools/vulkan-shaders/Cargo.toml
-      - name: Verify SPIR-V correctness and freshness
-        run: cargo run --locked --manifest-path tools/vulkan-shaders/Cargo.toml -- --check
-      - name: Verify paced Vulkan SPIR-V
+          sudo apt-get install --no-install-recommends -y build-essential spirv-tools
+      - name: Verify Vulkan SPIR-V correctness and freshness
         run: |
-          cargo run --locked --manifest-path tools/vulkan-shaders/Cargo.toml --no-default-features --features paced-wgsl --bin paced -- --check
+          cargo run --locked --manifest-path tools/vulkan-shaders/Cargo.toml -- --check
           for module in crates/deadlib-render-backend-vulkan/src/paced/spirv/*.spv; do
             spirv-val --target-env vulkan1.1 "$module"
           done

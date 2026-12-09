@@ -1359,7 +1359,7 @@ end }
             let mut state = build_test_state_with_renderer(&fixture.simfile, GameplayViewport::design(),
                 GameplaySession::default(), std::array::from_fn(|_| profile_data::Profile {
                     noteskin: profile_data::NoteSkin::new("cel"), ..Default::default()
-                }), "Vulkan (paced)");
+                }), "Vulkan");
             assert!(state.song_lua.is_none(), "Vulkan must render compiled Lua");
             state.presentation.background.media.background_texture_key = deadlib_assets::media_path_key(
                 state.song().background_path.as_deref().expect("Sharkmode background"));
@@ -6347,7 +6347,7 @@ return Def.ActorFrame {
                     GameplayViewport::design(),
                     GameplaySession::default(),
                     profiles,
-                    "Vulkan (paced)",
+                    "Vulkan",
                     until_beat,
                 );
                 let layers = &state.gameplay.song_lua_visuals().foreground_visual_layers;
@@ -9263,7 +9263,7 @@ return Def.ActorFrame{}
                 });
                 // Compare the native OpenGL geometry with the user's renderer.
                 let mut state = build_test_state_with_lua_mode_and_clocks(&simfile, GameplayViewport::design(),
-                    GameplaySession::default(), profiles, "Vulkan (paced)", None, false, None,
+                    GameplaySession::default(), profiles, "Vulkan", None, false, None,
                     Some(GameplayConfig { fast_note_rendering: true, global_offset_seconds: 0.0, ..Default::default() }));
                 state.set_live_autoplay_enabled(true);
                 let mut assets = fixture_assets();
@@ -9595,7 +9595,7 @@ return Def.ActorFrame{}
                                 ..Default::default()
                             },
                             profiles,
-                            "Vulkan (paced)",
+                            "Vulkan",
                         );
                         assert!(state.song_lua.is_none(), "ending regression must use Baked Lua");
                         state.set_live_autoplay_enabled(true);
@@ -10489,7 +10489,7 @@ return Def.ActorFrame{}
                 };
                 let mut state = build_test_state_with_lua_mode_and_clocks(
                     &simfile, GameplayViewport::design(), session(), profiles(),
-                    "Vulkan (paced)", None, false, Some(&native_clocks), Some(native_config()));
+                    "Vulkan", None, false, Some(&native_clocks), Some(native_config()));
                 assert!((state.gameplay.timing().get_time_for_beat_exact(0.0) - 0.059).abs() < 0.000001,
                     "runtime timing matches the native compiler clock");
                 state.set_live_autoplay_enabled(true);
@@ -10846,7 +10846,7 @@ return Def.ActorFrame{}
                     // with no imported clocks, and advances at normal 60 Hz.
                     drop(state);
                     let mut production = build_test_state_with_lua_mode_and_clocks(&simfile,
-                        GameplayViewport::design(), session(), profiles(), "Vulkan (paced)",
+                        GameplayViewport::design(), session(), profiles(), "Vulkan",
                         None, false, None, Some(native_config()));
                     production.set_live_autoplay_enabled(true);
                     production.set_current_music_time_ns(0);

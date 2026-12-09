@@ -5,12 +5,6 @@ use deadlib_render_backend_software as software;
 #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
 use deadlib_render_backend_vulkan as vulkan;
 use deadlib_render_core::TextureBackend;
-#[cfg(all(
-    any(target_os = "windows", target_os = "linux"),
-    not(target_pointer_width = "32"),
-    not(target_vendor = "win7")
-))]
-use vulkan::paced;
 // The renderer and its core contract form one public umbrella.
 use deadlib_image::RgbaImage;
 pub use deadlib_render_core::{
@@ -43,12 +37,6 @@ pub use window_size::{
 pub enum Texture {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan(vulkan::Texture),
-    #[cfg(all(
-        any(target_os = "windows", target_os = "linux"),
-        not(target_pointer_width = "32"),
-        not(target_vendor = "win7")
-    ))]
-    VulkanPaced(paced::Texture),
     #[cfg(target_os = "macos")]
     Metal(metal::Texture),
     OpenGL(opengl::Texture),
@@ -64,32 +52,11 @@ struct MetalTextureLookup<'a>(&'a TextureHandleMap<Texture>);
 
 #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
 struct VulkanTextureLookup<'a>(&'a TextureHandleMap<Texture>);
-
 #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
 impl vulkan::TextureLookup for VulkanTextureLookup<'_> {
-    fn vulkan_texture(&self, handle: TextureHandle) -> Option<&vulkan::Texture> {
+    fn native_texture(&self, handle: TextureHandle) -> Option<&vulkan::Texture> {
         match self.0.get(&handle)? {
             Texture::Vulkan(texture) => Some(texture),
-            _ => None,
-        }
-    }
-}
-
-#[cfg(all(
-    any(target_os = "windows", target_os = "linux"),
-    not(target_pointer_width = "32"),
-    not(target_vendor = "win7")
-))]
-struct PacedTextureLookup<'a>(&'a TextureHandleMap<Texture>);
-#[cfg(all(
-    any(target_os = "windows", target_os = "linux"),
-    not(target_pointer_width = "32"),
-    not(target_vendor = "win7")
-))]
-impl paced::TextureLookup for PacedTextureLookup<'_> {
-    fn native_texture(&self, handle: TextureHandle) -> Option<&paced::Texture> {
-        match self.0.get(&handle)? {
-            Texture::VulkanPaced(texture) => Some(texture),
             _ => None,
         }
     }
@@ -126,12 +93,6 @@ impl software::TextureLookup for SoftwareTextureLookup<'_> {
 enum BackendImpl {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan(Box<vulkan::State>),
-    #[cfg(all(
-        any(target_os = "windows", target_os = "linux"),
-        not(target_pointer_width = "32"),
-        not(target_vendor = "win7")
-    ))]
-    VulkanPaced(Box<paced::State>),
     #[cfg(target_os = "macos")]
     Metal(Box<metal::State>),
     OpenGL(Box<opengl::State>),
@@ -151,20 +112,9 @@ impl Backend {
     ) -> Result<DrawStats, Box<dyn Error>> {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => vulkan::draw(
-                state,
+            BackendImpl::Vulkan(state) => state.draw(
                 frame,
                 &VulkanTextureLookup(textures),
-                apply_present_back_pressure,
-            ),
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendImpl::VulkanPaced(state) => state.draw(
-                frame,
-                &PacedTextureLookup(textures),
                 apply_present_back_pressure,
             ),
             #[cfg(target_os = "macos")]
@@ -192,13 +142,7 @@ impl Backend {
     pub fn request_screenshot(&mut self) {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => vulkan::request_screenshot(state),
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendImpl::VulkanPaced(state) => state.request_screenshot(),
+            BackendImpl::Vulkan(state) => state.request_screenshot(),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::request_screenshot(state),
             BackendImpl::OpenGL(state) => opengl::request_screenshot(state),
@@ -210,13 +154,7 @@ impl Backend {
         match &mut self.0 {
             BackendImpl::OpenGL(state) => opengl::capture_frame(state),
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => vulkan::capture_frame(state),
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendImpl::VulkanPaced(state) => state.capture_frame(),
+            BackendImpl::Vulkan(state) => state.capture_frame(),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::capture_frame(state),
             BackendImpl::Software(_) => Err(std::io::Error::other(
@@ -236,13 +174,7 @@ impl Backend {
     pub fn resize(&mut self, width: u32, height: u32) {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => vulkan::resize(state, width, height),
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendImpl::VulkanPaced(state) => state.resize(width, height),
+            BackendImpl::Vulkan(state) => state.resize(width, height),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::resize(state, width, height),
             BackendImpl::OpenGL(state) => opengl::resize(state, width, height),
@@ -254,13 +186,7 @@ impl Backend {
     pub fn set_default_projection(&mut self, projection: ProjectionMatrix) {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => vulkan::set_default_projection(state, projection),
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendImpl::VulkanPaced(state) => state.set_default_projection(projection),
+            BackendImpl::Vulkan(state) => state.set_default_projection(projection),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::set_default_projection(state, projection),
             BackendImpl::OpenGL(state) => opengl::set_default_projection(state, projection),
@@ -271,13 +197,7 @@ impl Backend {
     pub fn cleanup(&mut self) {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => vulkan::cleanup(state),
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendImpl::VulkanPaced(state) => state.cleanup(),
+            BackendImpl::Vulkan(state) => state.cleanup(),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::cleanup(state),
             BackendImpl::OpenGL(state) => opengl::cleanup(state),
@@ -292,18 +212,9 @@ impl Backend {
     ) -> Result<Texture, Box<dyn Error>> {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => {
-                let tex = vulkan::create_texture(state, image, sampler)?;
-                Ok(Texture::Vulkan(tex))
-            }
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendImpl::VulkanPaced(state) => state
+            BackendImpl::Vulkan(state) => state
                 .create_texture(image, sampler)
-                .map(Texture::VulkanPaced),
+                .map(Texture::Vulkan),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => {
                 let tex = metal::create_texture(state, image, sampler)?;
@@ -328,14 +239,6 @@ impl Backend {
         match (&mut self.0, texture) {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             (BackendImpl::Vulkan(state), Texture::Vulkan(texture)) => {
-                vulkan::update_texture(state, texture, image)
-            }
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            (BackendImpl::VulkanPaced(state), Texture::VulkanPaced(texture)) => {
                 state.update_texture(texture, image)
             }
             #[cfg(target_os = "macos")]
@@ -360,17 +263,9 @@ impl Backend {
     ) -> Result<Texture, Box<dyn Error>> {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => {
-                vulkan::create_yuv420_texture(state, upload, sampler).map(Texture::Vulkan)
-            }
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendImpl::VulkanPaced(state) => state
+            BackendImpl::Vulkan(state) => state
                 .create_yuv420_texture(upload, sampler)
-                .map(Texture::VulkanPaced),
+                .map(Texture::Vulkan),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => {
                 metal::create_yuv420_texture(state, upload, sampler).map(Texture::Metal)
@@ -392,14 +287,6 @@ impl Backend {
         match (&mut self.0, texture) {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             (BackendImpl::Vulkan(state), Texture::Vulkan(texture)) => {
-                vulkan::update_yuv420_texture(state, texture, upload)
-            }
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            (BackendImpl::VulkanPaced(state), Texture::VulkanPaced(texture)) => {
                 state.update_yuv420_texture(texture, upload)
             }
             #[cfg(target_os = "macos")]
@@ -420,13 +307,7 @@ impl Backend {
     pub const fn texture_is_yuv420(texture: &Texture) -> bool {
         match texture {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            Texture::Vulkan(texture) => vulkan::texture_is_yuv420(texture),
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            Texture::VulkanPaced(texture) => texture.is_yuv420(),
+            Texture::Vulkan(texture) => texture.is_yuv420(),
             #[cfg(target_os = "macos")]
             Texture::Metal(texture) => metal::texture_is_yuv420(texture),
             Texture::OpenGL(texture) => opengl::texture_is_yuv420(texture),
@@ -436,17 +317,9 @@ impl Backend {
 
     pub fn retire_texture(&mut self, texture: Texture) {
         match (&mut self.0, texture) {
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            (BackendImpl::VulkanPaced(state), Texture::VulkanPaced(texture)) => {
-                state.retire_texture(texture)
-            }
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             (BackendImpl::Vulkan(state), Texture::Vulkan(texture)) => {
-                vulkan::retire_texture(state, texture);
+                state.retire_texture(texture)
             }
             (BackendImpl::OpenGL(state), Texture::OpenGL(texture)) => {
                 opengl::delete_texture(state, &texture);
@@ -461,16 +334,7 @@ impl Backend {
         let old_textures = std::mem::take(textures);
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(_) => {
-                // Vulkan textures are cleaned up by their Drop implementation.
-                drop(old_textures);
-            }
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendImpl::VulkanPaced(_) => drop(old_textures),
+            BackendImpl::Vulkan(_) => drop(old_textures),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(_) => {
                 drop(old_textures);
@@ -491,13 +355,7 @@ impl Backend {
     pub fn wait_for_idle(&mut self) {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => vulkan::wait_for_idle(state),
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendImpl::VulkanPaced(state) => state.wait_for_idle(),
+            BackendImpl::Vulkan(state) => state.wait_for_idle(),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => metal::wait_for_idle(state),
             BackendImpl::OpenGL(_) => {
@@ -611,27 +469,17 @@ pub fn create_backend_with_options(
         high_dpi_enabled,
         ..
     } = options;
+    #[cfg(all(not(target_os = "macos"), any(target_pointer_width = "32", target_vendor = "win7")))]
+    let _ = present_mode_policy;
     let backend_impl = match backend_type {
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        BackendType::Vulkan => BackendImpl::Vulkan(Box::new(vulkan::init_with_instance_names(
-            &window,
-            projection,
-            vsync_enabled,
-            present_mode_policy,
-            gfx_debug_enabled,
-            options.vulkan_instance_names,
-        )?)),
-        #[cfg(all(
-            any(target_os = "windows", target_os = "linux"),
-            not(target_pointer_width = "32"),
-            not(target_vendor = "win7")
-        ))]
-        BackendType::VulkanPaced => BackendImpl::VulkanPaced(Box::new(paced::State::new(
+        BackendType::Vulkan => BackendImpl::Vulkan(Box::new(vulkan::State::new_with_instance_names(
             window,
             projection,
             vsync_enabled,
             present_mode_policy,
             gfx_debug_enabled,
+            options.vulkan_instance_names,
         )?)),
         #[cfg(target_os = "macos")]
         BackendType::Metal => BackendImpl::Metal(Box::new(metal::init(
@@ -661,17 +509,11 @@ impl Backend {
         vsync_enabled: bool,
         present_mode_policy: PresentModePolicy,
     ) {
+        #[cfg(all(not(target_os = "macos"), any(target_pointer_width = "32", target_vendor = "win7")))]
+        let _ = present_mode_policy;
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendImpl::Vulkan(state) => {
-                vulkan::set_present_config(state, vsync_enabled, present_mode_policy);
-            }
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendImpl::VulkanPaced(state) => {
                 state.set_present_config(vsync_enabled, present_mode_policy)
             }
             #[cfg(target_os = "macos")]

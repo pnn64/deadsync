@@ -93,9 +93,10 @@ fn report_pixel(index: usize, image: &RgbaImage) {
 
 #[test]
 fn retired_config_aliases_select_native_renderers() {
-    assert_eq!("Vulkan (wgpu)".parse(), Ok(BackendType::VulkanPaced));
-    assert_eq!("Vulkan (paced)".parse(), Ok(BackendType::VulkanPaced));
-    assert_eq!(BackendType::VulkanPaced.to_string(), "Vulkan (paced)");
+    assert_eq!("Vulkan".parse(), Ok(BackendType::Vulkan));
+    assert_eq!("Vulkan (wgpu)".parse(), Ok(BackendType::Vulkan));
+    assert_eq!("Vulkan (paced)".parse(), Ok(BackendType::Vulkan));
+    assert_eq!(BackendType::Vulkan.to_string(), "Vulkan");
     assert_eq!("OpenGL (wgpu)".parse(), Ok(BackendType::OpenGL));
     assert_eq!("DirectX".parse(), Ok(BackendType::OpenGL));
 }
@@ -115,7 +116,7 @@ fn preview_adapter_initialization() {
     );
     let start = Instant::now();
     let mut backend = create_backend(
-        BackendType::VulkanPaced,
+        BackendType::Vulkan,
         window,
         ProjectionMatrix::IDENTITY,
         false,
@@ -151,7 +152,7 @@ fn preview_application_pixels() {
     );
     let projection = ProjectionMatrix::from_translation([0.09, -0.07, 0.0].into());
     let mut backend = create_backend(
-        BackendType::VulkanPaced,
+        BackendType::Vulkan,
         Arc::clone(&window),
         projection,
         false,
@@ -316,7 +317,7 @@ fn preview_application_pacing() {
             );
             let (vsync, policy, _) = CASES[0];
             let mut backend = create_backend(
-                BackendType::VulkanPaced,
+                BackendType::Vulkan,
                 window,
                 ProjectionMatrix::IDENTITY,
                 vsync,
@@ -468,7 +469,7 @@ fn preview_asset_pressure() {
             .unwrap(),
     );
     let mut backend = create_backend(
-        BackendType::VulkanPaced,
+        BackendType::Vulkan,
         window,
         ProjectionMatrix::IDENTITY,
         false,

@@ -10,12 +10,12 @@ fn current_host_nanos() -> u64 {
     deadlib_platform::windows_rt::current_host_nanos()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "windows"))]
 #[inline(always)]
 const fn current_host_nanos() -> u64 {
-    // The application's WGPU renderer publishes completed present IDs on
-    // Linux, but not a calibrated host timestamp. Preserve that contract;
-    // GPU completion is not a compositor/scanout timestamp.
+    // Preserve the non-Windows completion contract: publish completed
+    // present IDs without a calibrated host timestamp. GPU completion
+    // is not a compositor/scanout timestamp.
     0
 }
 

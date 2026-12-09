@@ -1,11 +1,10 @@
-//! Independent Vulkan ownership for the WGPU WSI migration. Only the existing
-//! native window-handle translation is reused; neither renderer's device,
-//! queue, swapchain, command pools or resources are borrowed.
+//! Native Vulkan instance, surface, device and memory ownership.
 use super::{
     adapter::{self, CompletionKind},
     memory::{Allocation, Allocator, Request},
 };
 use crate::native_surface;
+use deadlib_render_core::VulkanInstanceNames;
 use ash::{
     Device, Entry, Instance,
     ext::debug_utils,
@@ -95,25 +94,35 @@ pub(super) struct Context {
 }
 
 impl Context {
+    #[cfg(test)]
     pub(super) fn new(
         window: Arc<Window>,
         force_fences: bool,
         validation: bool,
     ) -> Result<Arc<Self>> {
+        Self::new_with_instance_names(window, force_fences, validation, VulkanInstanceNames::default())
+    }
+
+    pub(super) fn new_with_instance_names(
+        window: Arc<Window>,
+        force_fences: bool,
+        validation: bool,
+        names: VulkanInstanceNames<'_>,
+    ) -> Result<Arc<Self>> {
         let entry = unsafe { Entry::load()? };
         let loader_version =
             unsafe { entry.try_enumerate_instance_version()? }.unwrap_or(vk::API_VERSION_1_0);
         if loader_version < vk::API_VERSION_1_1 {
-            return Err("native WSI prototype requires a Vulkan 1.1 loader".into());
+            return Err("Vulkan requires a Vulkan 1.1 loader".into());
         }
         let api_version = loader_version.min(vk::API_VERSION_1_3);
-        let base = native_surface::InstanceExtensions::new(window.display_handle()?.as_raw())?;
-        let mut extensions = base.as_slice().to_vec();
+        let mut base = native_surface::InstanceExtensions::new(window.display_handle()?.as_raw())?;
         let mut flags = vk::InstanceCreateFlags::empty();
-        if cfg!(target_os = "macos") {
-            extensions.push(ash::khr::portability_enumeration::NAME.as_ptr());
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
+            base.push(ash::khr::portability_enumeration::NAME);
             flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
         }
+        let mut extensions = base.as_slice().to_vec();
         let layer = c"VK_LAYER_KHRONOS_validation";
         let instance_layers = if validation || cfg!(target_os = "linux") {
             unsafe { entry.enumerate_instance_layer_properties()? }
@@ -173,9 +182,7 @@ impl Context {
         let mut validation_features =
             vk::ValidationFeaturesEXT::default().enabled_validation_features(&validation_modes);
         let layer_ptrs = [layer.as_ptr()];
-        let app = vk::ApplicationInfo::default()
-            .application_name(c"DeadSync native WSI prototype")
-            .api_version(api_version);
+        let app = application_info(names, api_version);
         let mut info = vk::InstanceCreateInfo::default()
             .application_info(&app)
             .enabled_extension_names(&extensions)
@@ -312,7 +319,7 @@ impl Context {
             driver_info
         );
         deadlib_log::info!(
-            "Vulkan paced adapter: {} [{}], driver {}, vendor=0x{:04x}, device=0x{:04x}, PCI {}, type={:?}, queue family={}, completion={}",
+            "Vulkan adapter: {} [{}], driver {}, vendor=0x{:04x}, device=0x{:04x}, PCI {}, type={:?}, queue family={}, completion={}",
             device_name,
             driver_name,
             driver_info,
@@ -432,4 +439,32 @@ impl Drop for Context {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+
+fn application_info(names: VulkanInstanceNames<'_>, api_version: u32) -> vk::ApplicationInfo<'_> {
+    vk::ApplicationInfo::default()
+        .application_name(names.application_name)
+        .application_version(vk::make_api_version(0, 1, 0, 0))
+        .engine_name(names.engine_name)
+        .engine_version(vk::make_api_version(0, 1, 0, 0))
+        .api_version(api_version)
+}
+
+#[cfg(test)]
+#[test]
+fn application_info_uses_host_instance_names() {
+    let app = std::ffi::CString::new("Planetarium").unwrap();
+    let engine = std::ffi::CString::new("Observatory Engine").unwrap();
+    let names = VulkanInstanceNames {
+        application_name: app.as_c_str(),
+        engine_name: engine.as_c_str(),
+    };
+    let info = application_info(names, vk::API_VERSION_1_1);
+    assert_eq!(info.p_application_name, app.as_ptr());
+    assert_eq!(info.p_engine_name, engine.as_ptr());
+    assert_eq!(info.api_version, vk::API_VERSION_1_1);
+    let names = VulkanInstanceNames::default();
+    assert_eq!(names.application_name, c"Application");
+    assert_eq!(names.engine_name, c"DeadLib");
 }

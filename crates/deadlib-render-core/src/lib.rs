@@ -807,12 +807,6 @@ pub enum BlendMode {
 pub enum BackendType {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan,
-    #[cfg(all(
-        any(target_os = "windows", target_os = "linux"),
-        not(target_pointer_width = "32"),
-        not(target_vendor = "win7")
-    ))]
-    VulkanPaced,
     #[cfg(target_os = "macos")]
     Metal,
     OpenGL,
@@ -820,23 +814,11 @@ pub enum BackendType {
 }
 
 impl BackendType {
-    /// The paced Vulkan backend replaces the retired Vulkan abstraction.
-    /// Keep portable settings usable on platforms that lack this implementation.
+    /// Resolve the single native Vulkan implementation, or its portable
+    /// fallback on targets where Vulkan is disabled.
     #[must_use]
     pub const fn preferred_vulkan() -> Self {
-        #[cfg(all(
-            any(target_os = "windows", target_os = "linux"),
-            not(target_pointer_width = "32"),
-            not(target_vendor = "win7")
-        ))]
-        {
-            Self::VulkanPaced
-        }
-        #[cfg(all(
-            not(any(target_os = "windows", target_os = "linux")),
-            not(target_pointer_width = "32"),
-            not(target_vendor = "win7")
-        ))]
+        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         {
             Self::Vulkan
         }
@@ -852,12 +834,6 @@ impl core::fmt::Display for BackendType {
         match self {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             Self::Vulkan => f.write_str("Vulkan"),
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            Self::VulkanPaced => f.write_str("Vulkan (paced)"),
             #[cfg(target_os = "macos")]
             Self::Metal => f.write_str("Metal"),
             Self::OpenGL => f.write_str("OpenGL"),
@@ -871,9 +847,8 @@ impl core::str::FromStr for BackendType {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim() {
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            name if name.eq_ignore_ascii_case("vulkan") => Ok(Self::Vulkan),
-            name if name.eq_ignore_ascii_case("vulkan (paced)")
+            name if name.eq_ignore_ascii_case("vulkan")
+                || name.eq_ignore_ascii_case("vulkan (paced)")
                 || name.eq_ignore_ascii_case("vulkan-paced")
                 || name.eq_ignore_ascii_case("vulkan_paced")
                 || name.eq_ignore_ascii_case("vulkan-wgpu")
@@ -1220,12 +1195,14 @@ mod tests {
     #[test]
     fn retired_renderer_names_migrate_to_native_choices() {
         for old in [
+            "Vulkan",
             "Vulkan (wgpu)",
             "vulkan-wgpu",
             "vulkan_wgpu",
             "wgpu-vulkan",
             "Vulkan (paced)",
             "VULKAN-PACED",
+            "vulkan_paced",
         ] {
             assert_eq!(old.parse(), Ok(BackendType::preferred_vulkan()), "{old}");
         }

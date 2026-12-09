@@ -172,11 +172,10 @@ impl Pipelines {
         with_depth: bool,
         alpha: bool,
     ) -> Result<vk::Pipeline> {
-        // The native and WGPU backends already consume the same C-layout
-        // upload records. Reuse exactly their vertex attribute descriptions.
-        let (sprite_bindings, sprite_attrs) = crate::vertex_input_descriptions_textured_instanced();
-        let (mesh_bindings, mesh_attrs) = crate::vertex_input_descriptions_mesh();
-        let (tmesh_bindings, tmesh_attrs) = crate::textured_mesh_vertex_input();
+        // The Vulkan shaders consume the shared C-layout upload records.
+        let (sprite_bindings, sprite_attrs) = crate::vertex_input::vertex_input_descriptions_textured_instanced();
+        let (mesh_bindings, mesh_attrs) = crate::vertex_input::vertex_input_descriptions_mesh();
+        let (tmesh_bindings, tmesh_attrs) = crate::vertex_input::textured_mesh_vertex_input();
         let (bindings, attrs): (&[_], &[_]) = match kind {
             Kind::Sprite | Kind::Yuv => (&sprite_bindings, &sprite_attrs),
             Kind::Mesh => (&mesh_bindings, &mesh_attrs),

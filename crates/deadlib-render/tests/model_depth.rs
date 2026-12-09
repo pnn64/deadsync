@@ -80,11 +80,7 @@ fn model_depth_isolation() {
         .with_any_thread(true)
         .build()
         .expect("event loop");
-    for kind in [
-        BackendType::VulkanPaced,
-        BackendType::OpenGL,
-        BackendType::Vulkan,
-    ] {
+    for kind in [BackendType::Vulkan, BackendType::OpenGL] {
         let window = Arc::new(
             event_loop
                 .create_window(
