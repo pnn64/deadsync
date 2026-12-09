@@ -906,6 +906,8 @@ mod tests {
     #[test]
     fn retired_renderer_settings_save_canonical_native_names() {
         for (old, expected) in [
+            ("Vulkan", BackendType::preferred_vulkan()),
+            ("Vulkan (paced)", BackendType::preferred_vulkan()),
             ("Vulkan (wgpu)", BackendType::preferred_vulkan()),
             ("OpenGL (wgpu)", BackendType::OpenGL),
             ("DirectX", BackendType::OpenGL),
@@ -935,12 +937,6 @@ mod tests {
             BackendType::Software,
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendType::Vulkan,
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                not(target_pointer_width = "32"),
-                not(target_vendor = "win7")
-            ))]
-            BackendType::VulkanPaced,
             #[cfg(target_os = "macos")]
             BackendType::Metal,
         ] {

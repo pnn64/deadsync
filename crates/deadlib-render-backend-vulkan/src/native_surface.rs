@@ -62,7 +62,7 @@ pub(super) struct CreatedSurface {
     // Metal surfaces refer to the actual layer, not just the NSView. Keep
     // an owning reference until the renderer has destroyed its VkSurfaceKHR.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub(super) layer: Option<objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>>,
+    pub(super) _layer: Option<objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>>,
 }
 
 /// # Safety
@@ -143,7 +143,7 @@ pub(super) unsafe fn create_surface(
     Ok(CreatedSurface {
         handle,
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        layer: None,
+        _layer: None,
     })
 }
 
@@ -223,7 +223,7 @@ mod apple {
         }?;
         Ok(CreatedSurface {
             handle,
-            layer: Some(layer),
+            _layer: Some(layer),
         })
     }
 }

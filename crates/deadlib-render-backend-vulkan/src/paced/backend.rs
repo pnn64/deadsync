@@ -1,5 +1,4 @@
-//! Experimental application-facing backend. The feature is opt-in and the
-//! default renderer selection still uses the original WGPU implementation.
+//! Application-facing native Vulkan backend.
 use super::{
     assets::{Texture, TextureLookup},
     clear::{NativeClear, Stats},
@@ -9,7 +8,8 @@ use super::{
 use ash::vk;
 use deadlib_image::RgbaImage;
 use deadlib_render_core::{
-    DrawStats, PresentModePolicy, ProjectionMatrix, RenderFrame, SamplerDesc, Yuv420Upload,
+    DrawStats, PresentModePolicy, ProjectionMatrix, RenderFrame, SamplerDesc, VulkanInstanceNames,
+    Yuv420Upload,
 };
 use deadlib_window::window::Window;
 use std::sync::Arc;
@@ -31,15 +31,34 @@ impl State {
         policy: PresentModePolicy,
         debug: bool,
     ) -> Result<Self> {
+        Self::new_with_instance_names(
+            window,
+            projection,
+            vsync,
+            policy,
+            debug,
+            VulkanInstanceNames::default(),
+        )
+    }
+
+    pub fn new_with_instance_names(
+        window: Arc<Window>,
+        projection: ProjectionMatrix,
+        vsync: bool,
+        policy: PresentModePolicy,
+        debug: bool,
+        names: VulkanInstanceNames<'_>,
+    ) -> Result<Self> {
         let size = window.inner_size();
         let size = vk::Extent2D {
             width: size.width,
             height: size.height,
         };
-        let ctx = Context::new(
+        let ctx = Context::new_with_instance_names(
             window,
             cfg!(test) && std::env::var_os("DEADLIB_NATIVE_WSI_FORCE_FENCES").is_some(),
             debug,
+            names,
         )?;
         let mut renderer = NativeClear::new(ctx)?;
         renderer.configure_scene(
@@ -52,9 +71,9 @@ impl State {
             &[],
         )?;
         if !renderer.has_scene() {
-            return Err("paced Vulkan requires a drawable at initialization".into());
+            return Err("Vulkan requires a drawable at initialization".into());
         }
-        deadlib_log::info!("Vulkan (paced) native backend enabled");
+        deadlib_log::info!("Vulkan native backend enabled");
         renderer.set_projection(projection);
         if size.width == 0 || size.height == 0 {
             renderer.configure_scene(size, vsync, policy, &[])?;
@@ -103,7 +122,7 @@ impl State {
     pub fn resize(&mut self, width: u32, height: u32) {
         self.size = vk::Extent2D { width, height };
         if let Err(error) = self.reconfigure(false) {
-            deadlib_log::warn!("paced Vulkan resize: {error}");
+            deadlib_log::warn!("Vulkan resize: {error}");
         }
     }
     pub fn set_present_config(&mut self, vsync: bool, policy: PresentModePolicy) {
@@ -113,7 +132,7 @@ impl State {
         self.vsync = vsync;
         self.policy = policy;
         if let Err(error) = self.reconfigure(false) {
-            deadlib_log::warn!("paced Vulkan present config: {error}");
+            deadlib_log::warn!("Vulkan present config: {error}");
         }
     }
     pub fn set_default_projection(&mut self, projection: ProjectionMatrix) {
@@ -169,7 +188,7 @@ impl State {
             self.requested = false;
             if !capture {
                 self.renderer.take_capture();
-                deadlib_log::warn!("paced Vulkan surface does not support screenshots");
+                deadlib_log::warn!("Vulkan surface does not support screenshots");
             }
         }
         if stats.lost || stats.outdated || stats.suboptimal {
@@ -180,7 +199,7 @@ impl State {
     }
     pub fn wait_for_idle(&mut self) {
         if let Err(error) = self.renderer.wait_idle() {
-            deadlib_log::warn!("paced Vulkan idle: {error}");
+            deadlib_log::warn!("Vulkan idle: {error}");
         }
     }
     pub fn cleanup(&mut self) {

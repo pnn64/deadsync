@@ -134,12 +134,6 @@ pub enum RevealPathKind {
 pub enum RendererChoice {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan,
-    #[cfg(all(
-        any(target_os = "windows", target_os = "linux"),
-        not(target_pointer_width = "32"),
-        not(target_vendor = "win7")
-    ))]
-    VulkanPaced,
     #[cfg(target_os = "macos")]
     Metal,
     #[default]
@@ -154,12 +148,6 @@ impl RendererChoice {
         Self::Vulkan,
         #[cfg(target_os = "macos")]
         Self::Metal,
-        #[cfg(all(
-            any(target_os = "windows", target_os = "linux"),
-            not(target_pointer_width = "32"),
-            not(target_vendor = "win7")
-        ))]
-        Self::VulkanPaced,
         Self::Software,
     ];
 
@@ -305,8 +293,12 @@ mod tests {
         ))]
         assert_eq!(
             RendererChoice::ALL,
-            &[OpenGl, Vulkan, VulkanPaced, Software]
+            &[OpenGl, Vulkan, Software]
         );
+        #[cfg(all(target_os = "macos", not(target_pointer_width = "32")))]
+        assert_eq!(RendererChoice::ALL, &[OpenGl, Vulkan, Metal, Software]);
+        #[cfg(all(not(target_os = "macos"), any(target_pointer_width = "32", target_vendor = "win7")))]
+        assert_eq!(RendererChoice::ALL, &[OpenGl, Software]);
     }
 
     #[test]

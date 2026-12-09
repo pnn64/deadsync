@@ -580,7 +580,7 @@ mod looping_rooms {
                 };
                 let mut state = build_test_state_with_lua_mode_and_clocks(&simfile,
                     GameplayViewport::design(), GameplaySession::default(), profiles,
-                    "Vulkan (paced)", None, false, None, Some(config));
+                    "Vulkan", None, false, None, Some(config));
                 assert!(!state.song().has_lua && state.song_lua.is_none(), "exercise the non-Lua compositor");
                 assert!((state.gameplay.timing().get_time_for_beat_exact(0.0) - 0.017).abs() < 0.000001);
                 state.set_live_autoplay_enabled(true);

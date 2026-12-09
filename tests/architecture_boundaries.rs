@@ -45,7 +45,7 @@ fn renderer_and_shell_cues_use_theme_resources() {
 #[test]
 fn engine_initialization_receives_host_identity_and_log_path() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let vulkan = read_source(root.join("crates/deadlib-render-backend-vulkan/src/lib.rs"))
+    let vulkan = read_source(root.join("crates/deadlib-render-backend-vulkan/src/paced/context.rs"))
         .expect("Vulkan backend source");
     let render = production_source(&root.join("crates/deadlib-render/src/lib.rs"));
     let shell = production_source(&root.join("crates/deadsync-shell/src/graphics.rs"));
@@ -5663,7 +5663,7 @@ fn paced_vulkan_owns_its_vulkan_resources() {
     assert!(!manifest.lines().any(|line| line.trim_start().starts_with("wgpu =")));
     let owner = read_source(backend.join("src/lib.rs")).unwrap();
     assert!(owner.contains("mod paced;"));
-    assert!(owner.contains("any(target_os = \"windows\", target_os = \"linux\")"));
+    assert!(owner.contains("pub use paced::{State, Texture, TextureLookup};"));
     for file in [
         "context.rs", "swapchain.rs", "queue.rs", "clear.rs",
         "resources.rs", "textures.rs", "pipelines.rs", "scene.rs",
@@ -5693,11 +5693,11 @@ fn paced_vulkan_owns_its_vulkan_resources() {
     let assets = read_source(backend.join("src/paced/assets.rs")).unwrap();
     assert!(assets.contains("finish_pending(") && assets.contains("self.pending_retired.push("));
     let facade = read_source(root.join("crates/deadlib-render/src/lib.rs")).unwrap();
-    assert!(facade.contains("any(target_os = \"windows\", target_os = \"linux\")"));
-    assert!(facade.contains("paced::State::new("));
+    assert!(facade.contains("all(not(target_pointer_width = \"32\"), not(target_vendor = \"win7\"))"));
+    assert!(facade.contains("vulkan::State::new_with_instance_names("));
     assert!(!facade.contains("wgpu_core"));
     let completion = read_source(backend.join("src/paced/completion.rs")).unwrap();
-    assert!(completion.contains("#[cfg(target_os = \"linux\")]") && completion.contains("const fn current_host_nanos() -> u64") && completion.contains("ClockDomainTrace::Unknown"));
+    assert!(completion.contains("#[cfg(not(target_os = \"windows\"))]") && completion.contains("const fn current_host_nanos() -> u64") && completion.contains("ClockDomainTrace::Unknown"));
     assert!(adapter.contains("reference_exposes_nvidia(") && adapter.contains("optimus_blocks_presentation("));
     let memory = read_source(backend.join("src/paced/memory.rs")).unwrap();
     let descriptors = read_source(backend.join("src/paced/descriptors.rs")).unwrap();
@@ -5771,7 +5771,8 @@ fn renderer_workspace_has_no_wgpu_or_runtime_shader_compiler() {
         assert!(!lock.contains(&format!("name = \"{prefix}-")));
     }
     let facade = read_source(root.join("crates/deadlib-render/src/lib.rs")).unwrap();
-    assert!(facade.contains("BackendType::VulkanPaced"));
+    assert!(facade.contains("vulkan::State::new_with_instance_names("));
+    assert!(!facade.contains("VulkanPaced"));
     assert!(!facade.contains("DEADSYNC_NATIVE_VULKAN_PREVIEW"));
     let app = read_source(root.join("Cargo.toml")).unwrap();
     assert!(!app.contains("deadlib-render-backend-wgpu"));
@@ -5780,6 +5781,27 @@ fn renderer_workspace_has_no_wgpu_or_runtime_shader_compiler() {
         assert!(!manifest.contains("wgpu-backends"));
         assert!(!manifest.contains("native-wgpu-vulkan-preview"));
     }
+}
+
+#[test]
+fn vulkan_has_one_renderer_and_one_public_choice() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend = root.join("crates/deadlib-render-backend-vulkan");
+    let owner = read_source(backend.join("src/lib.rs")).unwrap();
+    let facade = read_source(root.join("crates/deadlib-render/src/lib.rs")).unwrap();
+    let core = read_source(root.join("crates/deadlib-render-core/src/lib.rs")).unwrap();
+    let theme = read_source(root.join("crates/deadsync-theme/src/runtime.rs")).unwrap();
+    assert!(owner.contains("pub use paced::{State, Texture, TextureLookup};"));
+    assert!(!owner.contains("pub mod paced;"));
+    assert!(!owner.contains("pub struct State"));
+    assert!(!backend.join("src/shaders").exists());
+    assert!(!backend.join("src/staging_tests.rs").exists());
+    assert!(!backend.join("build.rs").exists());
+    assert!(!facade.contains("VulkanPaced"));
+    assert!(!core.contains("VulkanPaced"));
+    assert!(!theme.contains("VulkanPaced"));
+    assert_eq!(facade.matches("BackendType::Vulkan =>").count(), 1);
+    assert!(facade.contains("options.vulkan_instance_names"));
 }
 
 #[test]
@@ -5803,7 +5825,7 @@ fn vulkan_window_surfaces_are_owned_by_the_native_backend() {
     let backend = root.join("crates/deadlib-render-backend-vulkan");
     let manifest = read_source(backend.join("Cargo.toml")).unwrap();
     let lock = read_source(root.join("Cargo.lock")).unwrap();
-    let renderer = read_source(backend.join("src/lib.rs")).unwrap();
+    let renderer = read_source(backend.join("src/paced/context.rs")).unwrap();
     assert!(!manifest.contains("ash-window ="));
     assert!(!lock.contains("name = \"ash-window\""));
     assert!(!renderer.contains("ash_window::"));
