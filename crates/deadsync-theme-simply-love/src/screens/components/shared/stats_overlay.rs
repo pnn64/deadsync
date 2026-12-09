@@ -190,6 +190,8 @@ const fn backend_key(backend: BackendType) -> u8 {
 
         #[cfg(target_os = "macos")]
         BackendType::Metal => 4,
+        #[cfg(target_os = "macos")]
+        BackendType::MetalPreview => 6,
         BackendType::Software => 5,
     }
 }

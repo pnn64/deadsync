@@ -1131,6 +1131,7 @@ dependencies = [
  "deadlib-render-backend-gl",
  "deadlib-render-backend-gl-preview",
  "deadlib-render-backend-metal",
+ "deadlib-render-backend-metal-preview",
  "deadlib-render-backend-software",
  "deadlib-render-backend-vulkan",
  "deadlib-render-core",
@@ -1172,6 +1173,10 @@ dependencies = [
  "metal",
  "objc",
 ]
+
+[[package]]
+name = "deadlib-render-backend-metal-preview"
+version = "0.1.0"
 
 [[package]]
 name = "deadlib-render-backend-software"

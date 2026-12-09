@@ -321,6 +321,8 @@ const fn video_renderer_labels() -> [Choice; RendererChoice::ALL.len()] {
             RendererChoice::VulkanPreview => "RendererVulkanPreview",
             #[cfg(target_os = "macos")]
             RendererChoice::Metal => "RendererMetal",
+            #[cfg(target_os = "macos")]
+            RendererChoice::MetalPreview => "RendererMetalPreview",
 
             RendererChoice::Software => "RendererSoftware",
         };

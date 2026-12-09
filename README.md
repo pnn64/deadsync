@@ -109,9 +109,11 @@ brew install vulkan-loader molten-vk
 - The **Xcode Command Line Tools** provide the compiler and linker.
 
 DeadSync also includes a direct native **Metal** renderer. Choose `Metal`
-under Graphics > Video Renderer to use it. The native renderer itself
-needs only Apple's system Metal framework; the Homebrew Vulkan packages above
-remain necessary while the Vulkan backend is part of the default build.
+under Graphics > Video Renderer to use it. The separate opt-in
+`Metal (Preview)` backend uses a bounded, independent drawable acquisition
+worker and persistent per-slot GPU streams; native Metal remains available.
+Both Metal renderers need only Apple's system Metal framework; the Homebrew
+Vulkan packages above remain necessary while the Vulkan backend is part of the default build.
 
 You do **not** need the LunarG Vulkan SDK for a normal build/run on macOS — the
 Homebrew loader + MoltenVK are enough. Install the SDK only if you want the

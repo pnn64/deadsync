@@ -20,6 +20,8 @@ deadlib-log = { path = "../deadlib-log" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 deadlib-render-backend-metal = { path = "../deadlib-render-backend-metal" }
+deadlib-render-backend-metal-preview = { path = "../deadlib-render-backend-metal-preview" }
+deadlib-log = { path = "../deadlib-log" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

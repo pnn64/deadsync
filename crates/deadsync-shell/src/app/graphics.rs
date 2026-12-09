@@ -53,6 +53,8 @@ const fn runtime_backend_type(choice: RendererChoice) -> BackendType {
         RendererChoice::VulkanPreview => BackendType::VulkanPreview,
         #[cfg(target_os = "macos")]
         RendererChoice::Metal => BackendType::Metal,
+        #[cfg(target_os = "macos")]
+        RendererChoice::MetalPreview => BackendType::MetalPreview,
 
         RendererChoice::OpenGl => BackendType::OpenGL,
         #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
@@ -92,6 +94,8 @@ const fn theme_renderer_choice(backend: BackendType) -> RendererChoice {
         BackendType::VulkanPreview => RendererChoice::VulkanPreview,
         #[cfg(target_os = "macos")]
         BackendType::Metal => RendererChoice::Metal,
+        #[cfg(target_os = "macos")]
+        BackendType::MetalPreview => RendererChoice::MetalPreview,
 
         BackendType::OpenGL => RendererChoice::OpenGl,
         #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]

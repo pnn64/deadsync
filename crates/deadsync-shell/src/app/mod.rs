@@ -5328,6 +5328,10 @@ impl App {
         } else {
             self.option_previews.idle();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(backend) = &self.backend {
+            backend.prepare_drawable();
+        }
         let fonts = self.asset_manager.fonts();
         let build_screen_started = Instant::now();
         let collect_text_layout_stats = stutter_diag_enabled();
