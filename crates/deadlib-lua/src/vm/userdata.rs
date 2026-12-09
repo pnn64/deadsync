@@ -413,6 +413,8 @@ impl Vm {
         self.userdata.get_mut(id.0).map(|u| u.bytes.as_mut())
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn proxy_native(
         &mut self,
         closure: u64,

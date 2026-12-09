@@ -242,6 +242,8 @@ impl Vm {
             self.hooks.resumed_top = None;
         }
     }
+    #[cold]
+    #[inline(never)]
     pub(super) fn hook_native(
         &mut self,
         id: u64,

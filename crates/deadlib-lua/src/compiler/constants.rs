@@ -1,14 +1,21 @@
 //! Append-ordered constants with a temporary index for larger function pools.
 use crate::{
-    Error,
+    Error, Value,
     bytecode::{ChunkName, Constant, SharedChunkName},
     lexer::LexemeView,
     memory::{AstBuffer, PackedConstants, fallible::VecExt},
 };
 
+/// Direct VM constant binder used during synchronous VM-owned compilation.
+pub(crate) trait ConstantBinder {
+    fn intern_string(&mut self, bytes: &[u8]) -> Result<Value, Error>;
+    fn commit_prototype(&mut self, values: &[Value]) -> Result<(), Error>;
+}
+
 #[derive(Default)]
 pub(super) struct Constants {
     values: Vec<Constant>,
+    bound: AstBuffer<Value>,
     strings: AstBuffer<u8>,
     slots: AstBuffer<u32>,
     /// Maps parser constant slots to one-based IDs assigned during emission.
@@ -126,6 +133,7 @@ impl<'a> Key<'a> {
 /// Root constant indexes and source bytes can live in bounded synchronous
 /// compiler storage; the published constant records remain independently owned.
 pub(super) struct Workspace {
+    bound: [std::mem::MaybeUninit<Value>; 256],
     strings: [std::mem::MaybeUninit<u8>; 1024],
     slots: [std::mem::MaybeUninit<u32>; 256],
     source_ids: [std::mem::MaybeUninit<u32>; 256],
@@ -133,6 +141,7 @@ pub(super) struct Workspace {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
+            bound: [const { std::mem::MaybeUninit::uninit() }; 256],
             strings: [const { std::mem::MaybeUninit::uninit() }; 1024],
             slots: [const { std::mem::MaybeUninit::uninit() }; 256],
             source_ids: [const { std::mem::MaybeUninit::uninit() }; 256],
@@ -154,6 +163,7 @@ impl Constants {
                 }
             }
         }
+        attach(&mut self.bound, &mut workspace.bound);
         attach(&mut self.strings, &mut workspace.strings);
         attach(&mut self.slots, &mut workspace.slots);
         attach(&mut self.source_ids, &mut workspace.source_ids);
@@ -161,19 +171,25 @@ impl Constants {
     pub(super) fn detach_workspace(&mut self) {
         debug_assert!(
             self.values.is_empty()
+                && self.bound.is_empty()
                 && self.strings.is_empty()
                 && self.slots.is_empty()
                 && self.source_ids.is_empty()
         );
+        self.bound.detach();
         self.strings.detach();
         self.slots.detach();
         self.source_ids.detach();
     }
     #[cfg(test)]
     pub(super) fn workspace_owned(&self) -> bool {
-        self.strings.capacity() == self.strings.allocated_capacity()
+        self.bound.capacity() == self.bound.allocated_capacity()
+            && self.strings.capacity() == self.strings.allocated_capacity()
             && self.slots.capacity() == self.slots.allocated_capacity()
             && self.source_ids.capacity() == self.source_ids.allocated_capacity()
+    }
+    pub(super) fn bound_values(&self) -> &[Value] {
+        &self.bound
     }
     pub(super) fn retain_source(&mut self, source: &[u8], name: ChunkName<'_>) {
         if let ChunkName::Shared(owner) = name
@@ -234,6 +250,7 @@ impl Constants {
     }
 
     #[cold]
+    #[inline(never)]
     pub fn finish_transferring<const ALLOW_SPARE: bool>(
         &mut self,
         mut pool: PackedConstants,
@@ -246,6 +263,7 @@ impl Constants {
     }
     pub fn clear(&mut self) {
         self.values.clear();
+        self.bound.clear();
         self.strings.clear();
         self.slots.clear();
         self.source_ids.clear();
@@ -329,6 +347,13 @@ impl Constants {
         Ok(Some(id))
     }
     pub fn intern(&mut self, value: Constant) -> Result<Option<u32>, Error> {
+        self.intern_with_binder(value, None)
+    }
+    pub fn intern_with_binder(
+        &mut self,
+        value: Constant,
+        binder: Option<&mut (dyn ConstantBinder + '_)>,
+    ) -> Result<Option<u32>, Error> {
         let key = Key::from_constant(&value, &[]);
         if matches!(key, Key::String(_)) {
             self.enable_string_lookup();
@@ -340,14 +365,55 @@ impl Constants {
         };
         match entry {
             Entry::Present(id) => Ok(Some(id)),
-            Entry::Vacant(slot, tag) => self.append(value, slot, tag),
+            Entry::Vacant(slot, tag) => {
+                let bound = match binder {
+                    Some(binder) => Some(match &value {
+                        Constant::Nil => Value::Nil,
+                        Constant::Boolean(v) => Value::Boolean(*v),
+                        Constant::Number(v) => Value::Number(*v),
+                        Constant::String(_)
+                        | Constant::PooledString { .. }
+                        | Constant::SharedString(_) => binder.intern_string(
+                            value.string(&self.strings).expect("constant string"),
+                        )?,
+                    }),
+                    None => None,
+                };
+                let id = self.append(value, slot, tag)?;
+                if id.is_some()
+                    && let Some(bound) = bound
+                {
+                    self.bound.try_push(bound)?;
+                }
+                Ok(id)
+            }
         }
     }
+    #[cfg(test)]
     pub fn string(&mut self, bytes: &[u8]) -> Result<Option<u32>, Error> {
+        self.string_with_binder(bytes, None)
+    }
+    pub fn string_with_binder(
+        &mut self,
+        bytes: &[u8],
+        binder: Option<&mut (dyn ConstantBinder + '_)>,
+    ) -> Result<Option<u32>, Error> {
         self.enable_string_lookup();
         match self.lookup(bytes)? {
             Entry::Present(id) => Ok(Some(id)),
-            Entry::Vacant(slot, tag) => self.append_string(bytes, slot, tag),
+            Entry::Vacant(slot, tag) => {
+                let bound = match binder {
+                    Some(binder) => Some(binder.intern_string(bytes)?),
+                    None => None,
+                };
+                let id = self.append_string(bytes, slot, tag)?;
+                if id.is_some()
+                    && let Some(bound) = bound
+                {
+                    self.bound.try_push(bound)?;
+                }
+                Ok(id)
+            }
         }
     }
 
@@ -430,14 +496,23 @@ impl Constants {
         Ok(id)
     }
 
+    #[cfg(test)]
     pub fn source_string<'a>(
         &mut self,
         spelling: impl Into<LexemeView<'a>>,
         source: &[u8],
     ) -> Result<Option<u32>, Error> {
+        self.source_string_with_binder(spelling, source, None)
+    }
+    pub fn source_string_with_binder<'a>(
+        &mut self,
+        spelling: impl Into<LexemeView<'a>>,
+        source: &[u8],
+        binder: Option<&mut (dyn ConstantBinder + '_)>,
+    ) -> Result<Option<u32>, Error> {
         let spelling = spelling.into();
         let Some(slot) = spelling.string_slot() else {
-            return self.string(spelling.bytes(source));
+            return self.string_with_binder(spelling.bytes(source), binder);
         };
         if let Some(id) = self.source_id(slot) {
             debug_assert_eq!(
@@ -448,11 +523,21 @@ impl Constants {
         }
         let bytes = spelling.bytes(source);
         let id = if self.lookup_strings {
-            self.string(bytes)?
+            self.string_with_binder(bytes, binder)?
         } else {
             // The parser already established that different slots denote
             // different strings. Keep IDs in first-emission order.
-            self.append_string(bytes, LINEAR, 0)?
+            let bound = match binder {
+                Some(binder) => Some(binder.intern_string(bytes)?),
+                None => None,
+            };
+            let id = self.append_string(bytes, LINEAR, 0)?;
+            if id.is_some()
+                && let Some(bound) = bound
+            {
+                self.bound.try_push(bound)?;
+            }
+            id
         };
         self.remember_source(slot, id)?;
         Ok(id)

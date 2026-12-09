@@ -388,6 +388,7 @@ impl Vm {
         self.try_finish_buffer(bytes)
     }
 
+    #[inline(never)]
     pub(super) fn string_native(
         &mut self,
         id: u64,
@@ -632,6 +633,8 @@ impl Vm {
         self.registers[base] = value;
         Ok(1)
     }
+    #[cold]
+    #[inline(never)]
     pub(super) fn match_iterator(&mut self, id: u64, base: usize) -> Result<usize, Error> {
         let index = slot_index(id);
         if self.body_code(self.thread, self.active_native.expect("active iterator"))

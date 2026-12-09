@@ -115,7 +115,8 @@ impl<Threads> Context<'_, Threads> {
 /// neither call out nor fail, and a host handler's resolver answers without a
 /// call when `resolvers` permits it. `None` defers any other function handler,
 /// a non-table handler or a long chain to the general interpreter.
-#[inline]
+#[cold]
+#[inline(never)]
 pub(super) fn inherited(
     tables: &Arena<Table>,
     index_name: StringId,

@@ -1,7 +1,7 @@
 //! Statement scheduling and register allocation.
 use super::*;
 
-impl<'a> Compiler<'a> {
+impl<'a> Compiler<'a, '_> {
     pub(super) fn statement(&mut self, id: StmtId) -> Result<(), Error> {
         let (stmt, line) = &self.ast.stmts[id];
         self.line = *line;

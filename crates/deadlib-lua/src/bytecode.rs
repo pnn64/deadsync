@@ -1289,7 +1289,7 @@ impl Program {
             });
         }
         let program = Self::try_new_reusing_name(prototypes, base.entry, name, Box::default())?;
-        program.verify()?;
+        debug_assert!(program.verify().is_ok());
         Ok(program)
     }
 

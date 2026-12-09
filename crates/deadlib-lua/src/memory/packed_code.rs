@@ -136,6 +136,24 @@ impl CompactMetadata {
             extra[self.index()][1]
         }
     }
+    #[inline(always)]
+    pub(crate) fn hook_compact(self) -> u32 {
+        if self.narrow() {
+            self.common_hook()
+        } else {
+            debug_assert!(self.extended());
+            self.ext_hook()
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn without_hook_compact(self) -> Self {
+        if self.narrow() {
+            Self(self.0 & !Self::HOOK)
+        } else {
+            debug_assert!(self.extended());
+            Self(self.0 & !Self::EXT_HOOK)
+        }
+    }
     #[inline]
     fn live(self, extra: &[[u32; 3]]) -> u32 {
         if self.narrow() {
@@ -155,6 +173,10 @@ pub(crate) struct MetadataPool {
 impl MetadataPool {
     pub(crate) fn clear(&mut self) {
         self.extra.clear();
+    }
+    #[inline(always)]
+    pub(crate) fn is_compact(&self) -> bool {
+        self.extra.is_empty()
     }
     #[inline]
     pub(crate) fn hook(&self, info: CompactMetadata) -> u32 {
@@ -530,6 +552,39 @@ impl PackedCode {
             self.words.set_len(words);
         }
         Self::append_overflow(&mut self.words, lines)?;
+        self.count = count;
+        Ok(())
+    }
+
+    /// Publish compact instructions and metadata when no wide overflow record exists.
+    pub(crate) fn try_write_compact_infallible(
+        &mut self,
+        count: usize,
+        mut emit: impl FnMut(usize) -> (Instruction, CompactMetadata),
+    ) -> Result<(), Error> {
+        let words = count
+            .checked_mul(Self::COMPACT_WORDS)
+            .ok_or_else(Error::memory)?;
+        self.words.clear();
+        if self.words.capacity() < words {
+            fallible::reserve_exact(&mut self.words, words)?;
+        }
+        self.count = 0;
+        #[cfg(test)]
+        {
+            self.missing_metadata = false;
+        }
+        // SAFETY: the reserved block covers two aligned columns for `count` items.
+        unsafe {
+            let code = self.words.as_mut_ptr().cast::<Instruction>();
+            let metadata = code.add(count).cast::<CompactMetadata>();
+            for pc in 0..count {
+                let (instruction, info) = emit(pc);
+                code.add(pc).write(instruction);
+                metadata.add(pc).write(info);
+            }
+            self.words.set_len(words);
+        }
         self.count = count;
         Ok(())
     }

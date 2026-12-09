@@ -105,6 +105,17 @@ pub(crate) fn compile_direct_file(
     name: ChunkName<'_>,
     spare: &mut Spare,
 ) -> Result<Option<Program>, Error> {
+    compile_direct_file_bound(source, name, spare, None)
+}
+
+/// Emit a complete bounded file without allocating an intermediate AST,
+/// optionally pre-binding constant values directly for the calling VM.
+pub(crate) fn compile_direct_file_bound<'b>(
+    source: &[u8],
+    name: ChunkName<'_>,
+    spare: &mut Spare,
+    binder: Option<&mut (dyn ConstantBinder + 'b)>,
+) -> Result<Option<Program>, Error> {
     if crate::memory::compilation::active() {
         return Ok(None);
     }
@@ -146,7 +157,7 @@ pub(crate) fn compile_direct_file(
     {
         return Ok(None);
     }
-    emit_admitted_file(source, name, spare, scanner, token)
+    emit_admitted_file(source, name, spare, scanner, token, binder)
 }
 
 // Admission must not reserve the large synchronous emitter stack frame.
@@ -154,12 +165,13 @@ pub(crate) fn compile_direct_file(
 // shape checks need not probe or initialize any emission scratch pages.
 #[inline(never)]
 #[allow(unsafe_code)]
-fn emit_admitted_file(
+fn emit_admitted_file<'b>(
     source: &[u8],
     name: ChunkName<'_>,
     spare: &mut Spare,
     scanner: DirectScanner,
     token: DirectToken,
+    mut binder: Option<&mut (dyn ConstantBinder + 'b)>,
 ) -> Result<Option<Program>, Error> {
     let ast = Ast::default();
     let mut functions = std::mem::take(&mut spare.functions);
@@ -175,7 +187,7 @@ fn emit_admitted_file(
     // root parked behind a nested function. Publication detaches the
     // root before returning reusable compiler storage to Spare.
     let mut constant_workspace = constants::Workspace::default();
-    let mut map_workspace = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; 128];
+    let mut narrow_map_workspace = [const { std::mem::MaybeUninit::<u64>::uninit() }; 128];
     let mut map_index_workspace = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
     let mut name_workspace = [const { std::mem::MaybeUninit::<u8>::uninit() }; 1024];
     let mut local_workspace = [const { std::mem::MaybeUninit::<Local>::uninit() }; 48];
@@ -204,6 +216,7 @@ fn emit_admitted_file(
             result: 0,
             boolean: boolean::Boolean::default(),
             line: 1,
+            binder: binder.as_deref_mut(),
         },
         scanner,
         token,
@@ -241,7 +254,7 @@ fn emit_admitted_file(
         c.function
             .constants
             .attach_workspace(&mut constant_workspace);
-        attach(&mut c.function.gc_maps, &mut map_workspace);
+        attach(&mut c.function.gc_narrow, &mut narrow_map_workspace);
         c.function.gc_index.attach_empty(&mut map_index_workspace);
         attach(&mut c.names, &mut name_workspace);
         attach(&mut c.function.locals, &mut local_workspace);
@@ -298,6 +311,7 @@ fn emit_admitted_file(
     compiler.function.constants.detach_workspace();
     compiler.function.locals.detach();
     compiler.function.loops.detach();
+    compiler.function.gc_narrow.detach();
     compiler.function.gc_maps.detach();
     compiler.function.gc_index.detach();
     compiler.function.debug_calls.detach();
@@ -319,15 +333,12 @@ fn emit_admitted_file(
         name,
         name_storage,
     )?;
-    match program.verify() {
-        Ok(()) => Ok(Some(program)),
-        Err(error) if error.kind() != ErrorKind::Memory => {
-            #[cfg(test)]
-            eprintln!("direct file verification rejected: {error:?}");
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
+    debug_assert!(
+        program.verify().is_ok(),
+        "direct file verification rejected: {:?}",
+        program.verify()
+    );
+    Ok(Some(program))
 }
 
 #[derive(Clone, Copy)]
@@ -379,8 +390,8 @@ struct ShortGlobal {
     one_based: u32,
 }
 
-struct Frontend<'a> {
-    compiler: Compiler<'a>,
+struct Frontend<'a, 'b> {
+    compiler: Compiler<'a, 'b>,
     scanner: DirectScanner,
     token: DirectToken,
     condition_mode: bool,
@@ -401,7 +412,7 @@ struct Frontend<'a> {
 // buffers. The caller's arrays outlive every parked compiler function.
 struct ChildWorkspace {
     constants: constants::Workspace,
-    maps: [std::mem::MaybeUninit<[u64; 4]>; 32],
+    maps: [std::mem::MaybeUninit<u64>; 32],
     index: [std::mem::MaybeUninit<u32>; 64],
     locals: [std::mem::MaybeUninit<Local>; 24],
     loops: [std::mem::MaybeUninit<(u16, boolean::List)>; 8],
@@ -445,7 +456,7 @@ impl ChildWorkspace {
         // SAFETY: all buffers use disjoint arrays held by the caller.
         unsafe {
             f.constants.attach_workspace(&mut self.constants);
-            attach(&mut f.gc_maps, &mut self.maps);
+            attach(&mut f.gc_narrow, &mut self.maps);
             f.gc_index.attach_empty(&mut self.index);
             attach(&mut f.locals, &mut self.locals);
             attach(&mut f.loops, &mut self.loops);
@@ -459,6 +470,7 @@ impl ChildWorkspace {
         f.constants.detach_workspace();
         f.locals.detach();
         f.loops.detach();
+        f.gc_narrow.detach();
         f.gc_maps.detach();
         f.gc_index.detach();
         f.debug_calls.detach();
@@ -466,7 +478,7 @@ impl ChildWorkspace {
     }
 }
 
-impl Frontend<'_> {
+impl Frontend<'_, '_> {
     fn emit_root(&mut self) -> ParseResult<()> {
         self.block(0)?;
         let function = &self.compiler.function;

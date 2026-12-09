@@ -60,11 +60,30 @@ impl Index {
     pub(super) fn get(&self, maps: &[[u64; 4]], key: &[u64; 4]) -> Option<u16> {
         self.get_hashed::<false>(maps, key, mask_hash(key))
     }
-    /// A function which has never allocated register 64 has only low-word
-    /// maps. The zero high words contribute nothing to the same index hash.
+    #[cfg(test)]
     pub(super) fn get_narrow(&self, maps: &[[u64; 4]], key: &[u64; 4]) -> Option<u16> {
         debug_assert_eq!(key[1..], [0; 3]);
         self.get_hashed::<true>(maps, key, narrow_hash(key[0]))
+    }
+    #[inline]
+    pub(super) fn get_narrow_u64(&self, maps: &[u64], key: u64) -> Option<u16> {
+        let hash = narrow_hash(key);
+        let tag = hash as u32 & !Self::INDEX_MASK;
+        let mask = self.slots.len() - 1;
+        let mut slot = hash & mask;
+        loop {
+            let word = self.slots[slot];
+            if word == 0 {
+                return None;
+            }
+            if word & !Self::INDEX_MASK == tag {
+                let index = (word & Self::INDEX_MASK) - 1;
+                if maps[index as usize] == key {
+                    return Some(index as u16);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
     }
     #[inline]
     fn get_hashed<const NARROW: bool>(
@@ -105,6 +124,18 @@ impl Index {
         self.slots.fill(0);
         for (index, key) in maps.iter().enumerate() {
             self.insert(key, index as u16);
+        }
+        Ok(())
+    }
+    pub(super) fn reserve_narrow(&mut self, maps: &[u64], count: usize) -> Result<(), Error> {
+        if count <= Self::LINEAR_LIMIT || count <= self.slots.len() / 2 {
+            return Ok(());
+        }
+        self.slots
+            .try_resize_copy((2 * count).next_power_of_two(), 0)?;
+        self.slots.fill(0);
+        for (index, &key) in maps.iter().enumerate() {
+            self.insert_narrow(key, index as u16);
         }
         Ok(())
     }

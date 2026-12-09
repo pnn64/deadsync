@@ -47,6 +47,8 @@ impl Vm {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn os_native(&mut self, id: u64, base: usize, count: usize) -> Result<usize, Error> {
         match id {
             SETLOCALE => {

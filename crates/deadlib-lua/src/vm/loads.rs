@@ -228,6 +228,35 @@ impl Spare {
 /// Sources above this size release their storage instead of retaining it.
 const SPARE_SOURCE_LIMIT: usize = crate::parser::SOURCE_REUSE_LIMIT;
 
+struct VmConstantBinder<'a> {
+    strings: &'a mut Strings,
+    cache: &'a mut [Option<(ShortConstant, StringId)>; 32],
+    values: &'a mut crate::memory::AstBuffer<Value>,
+}
+
+impl crate::compiler::ConstantBinder for VmConstantBinder<'_> {
+    fn intern_string(&mut self, bytes: &[u8]) -> Result<Value, Error> {
+        let Some(key) = ShortConstant::new(bytes) else {
+            return self.strings.try_intern(bytes).map(Value::String);
+        };
+        let slot = key.slot();
+        if let Some((cached, id)) = self.cache[slot]
+            && cached == key
+            && self.strings.bytes.contains(id.0)
+        {
+            self.strings.bytes.preserve_new_reference(id.0);
+            return Ok(Value::String(id));
+        }
+        let id = self.strings.try_intern(bytes)?;
+        self.cache[slot] = Some((key, id));
+        Ok(Value::String(id))
+    }
+
+    fn commit_prototype(&mut self, values: &[Value]) -> Result<(), Error> {
+        self.values.try_extend_from_slice(values)
+    }
+}
+
 impl Vm {
     /// Compile source or a native Lua chunk using this VM's compiler workspace.
     ///
@@ -313,11 +342,84 @@ impl Vm {
         if !binary && self.strings.bytes[name_index].len() > 512 && memory.uses_global_allocator() {
             self.strings.bytes[name_index].share_chunk_name()?;
         }
-        let bytes = &self.strings.bytes[slot_index(source.0)];
-        let name = self.strings.bytes[name_index].chunk_name();
-        let program = Workspace::new(memory)?
-            .run(|| compile_named(bytes, name, depth, &mut self.compile_spare))?;
-        let function = self.load_fresh(&program)?;
+        let source_bytes = &self.strings.bytes[slot_index(source.0)];
+        let function = if !binary
+            && depth <= 96
+            && memory.uses_global_allocator()
+            && memory.budget_usage().is_none()
+            && !crate::memory::compilation::active()
+            && ((128..=2048).contains(&source_bytes.len())
+                || (!source_bytes.is_empty()
+                    && source_bytes.len() < 128
+                    && !source_bytes.contains(&b'\n')
+                    && !source_bytes.contains(&b'\r')))
+            && source == name
+            && contains_ellipsis(source_bytes)
+            && source_templates::Preamble::scan(source_bytes).is_none()
+        {
+            let mut source_copy = [std::mem::MaybeUninit::<u8>::uninit(); 2048];
+            let len = self.strings.bytes[slot_index(source.0)].len();
+            // SAFETY: `len <= 2048` and both regions are disjoint.
+            #[allow(unsafe_code)]
+            let copied: &[u8] = unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.strings.bytes[slot_index(source.0)].as_ptr(),
+                    source_copy.as_mut_ptr().cast::<u8>(),
+                    len,
+                );
+                std::slice::from_raw_parts(source_copy.as_ptr().cast::<u8>(), len)
+            };
+            let mut bound_storage = [const { std::mem::MaybeUninit::<Value>::uninit() }; 256];
+            let mut bound = crate::memory::AstBuffer::default();
+            struct BoundGuard<'a>(&'a mut crate::memory::AstBuffer<Value>);
+            impl Drop for BoundGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.clear();
+                    self.0.detach();
+                }
+            }
+            let bound = BoundGuard(&mut bound);
+            // SAFETY: BoundGuard clears and detaches before bound_storage drops.
+            #[allow(unsafe_code)]
+            unsafe {
+                bound.0.attach(
+                    std::ptr::NonNull::new(bound_storage.as_mut_ptr().cast()).unwrap(),
+                    bound_storage.len(),
+                );
+            }
+            let parse_locale = crate::locale::revision();
+            let direct = Workspace::new(memory)?.run(|| {
+                let mut binder = VmConstantBinder {
+                    strings: &mut self.strings,
+                    cache: &mut self.compile_spare.constant_strings,
+                    values: bound.0,
+                };
+                crate::compiler::compile_direct_file_bound(
+                    copied,
+                    ChunkName::Bytes(copied),
+                    &mut self.compile_spare.compiler,
+                    Some(&mut binder),
+                )
+            })?;
+            if let Some(program) = direct
+                && parse_locale == crate::locale::revision()
+            {
+                self.load_fresh_prebuilt(&program, bound.0)?
+            } else {
+                drop(bound);
+                let bytes = &self.strings.bytes[slot_index(source.0)];
+                let name = self.strings.bytes[name_index].chunk_name();
+                let program = Workspace::new(memory)?
+                    .run(|| compile_named(bytes, name, depth, &mut self.compile_spare))?;
+                self.load_fresh(&program)?
+            }
+        } else {
+            let bytes = &self.strings.bytes[slot_index(source.0)];
+            let name = self.strings.bytes[name_index].chunk_name();
+            let program = Workspace::new(memory)?
+                .run(|| compile_named(bytes, name, depth, &mut self.compile_spare))?;
+            self.load_fresh(&program)?
+        };
         if let Some(key) = key
             && key.locale == crate::locale::revision()
         {
@@ -1028,8 +1130,9 @@ impl Loading {
         &mut self,
         stream: &mut io::Stream,
         spare: &mut Spare,
+        prebind: Option<(&mut Strings, &mut crate::memory::AstBuffer<Value>)>,
         whole: bool,
-    ) -> Result<Option<Result<Option<Program>, Error>>, (i32, bool)> {
+    ) -> Result<Option<Result<Option<(Program, bool)>, Error>>, (i32, bool)> {
         if !whole
             || !self.file.is_some_and(|file| file.owned && file.phase == 0)
             || self.source.capacity() != 0
@@ -1069,6 +1172,40 @@ impl Loading {
         }
         job.0.file.as_mut().expect("owned file reader").phase = 4;
         job.0.closed = true;
+        if let Some((strings, bound)) = prebind
+            && (512..=16 * 1024).contains(&job.0.source.len())
+            && job.0.native_depth <= 96
+            && job.0.parse_locale == crate::locale::revision()
+            && job.0.source.memory().budget_usage().is_none()
+            && job.0.parser.can_visit_statements()
+            && source_templates::Preamble::scan(&job.0.source).is_none()
+        {
+            let direct = job.0.workspace.clone().run(|| {
+                let mut binder = VmConstantBinder {
+                    strings,
+                    cache: &mut spare.constant_strings,
+                    values: bound,
+                };
+                crate::compiler::compile_direct_file_bound(
+                    &job.0.source,
+                    ChunkName::Bytes(&job.0.name),
+                    &mut spare.compiler,
+                    Some(&mut binder),
+                )
+            });
+            match direct {
+                Ok(Some(program)) if job.0.parse_locale == crate::locale::revision() => {
+                    return Ok(Some(Ok(Some((program, true)))));
+                }
+                Ok(_) => {
+                    bound.clear();
+                }
+                Err(error) => {
+                    bound.clear();
+                    return Ok(Some(Err(error)));
+                }
+            }
+        }
         let mut parsed = job.0.resume(spare);
         if matches!(parsed, Ok(None)) {
             // Defensive continuation: if a parser ever needs another step,
@@ -1077,7 +1214,7 @@ impl Loading {
                 parsed = Err(error);
             }
         }
-        Ok(Some(parsed))
+        Ok(Some(parsed.map(|opt| opt.map(|program| (program, false)))))
     }
 
     #[cfg(windows)]
@@ -1086,8 +1223,9 @@ impl Loading {
         &mut self,
         _: &mut io::Stream,
         _: &mut Spare,
+        _: Option<(&mut Strings, &mut crate::memory::AstBuffer<Value>)>,
         _: bool,
-    ) -> Result<Option<Result<Option<Program>, Error>>, (i32, bool)> {
+    ) -> Result<Option<Result<Option<(Program, bool)>, Error>>, (i32, bool)> {
         Ok(None)
     }
 
@@ -1435,6 +1573,7 @@ impl Vm {
     #[cfg(not(windows))]
     #[cold]
     #[inline(never)]
+    #[allow(unsafe_code)]
     fn try_local_scoped_file(
         &mut self,
         id: u64,
@@ -1446,7 +1585,29 @@ impl Vm {
         let before = stream.heap_bytes();
         let source_before = job.source.allocated_capacity();
         let arena_before = job.arena_bytes();
-        let scoped = job.try_scoped_file(stream, &mut self.compile_spare, true);
+        let mut bound_storage = [const { std::mem::MaybeUninit::<Value>::uninit() }; 256];
+        let mut bound = crate::memory::AstBuffer::default();
+        struct BoundGuard<'a>(&'a mut crate::memory::AstBuffer<Value>);
+        impl Drop for BoundGuard<'_> {
+            fn drop(&mut self) {
+                self.0.clear();
+                self.0.detach();
+            }
+        }
+        let bound = BoundGuard(&mut bound);
+        // SAFETY: BoundGuard clears and detaches before bound_storage drops.
+        unsafe {
+            bound.0.attach(
+                std::ptr::NonNull::new(bound_storage.as_mut_ptr().cast()).unwrap(),
+                bound_storage.len(),
+            );
+        }
+        let scoped = job.try_scoped_file(
+            stream,
+            &mut self.compile_spare,
+            Some((&mut self.strings, bound.0)),
+            true,
+        );
         let growth = stream.heap_bytes().saturating_sub(before);
         self.io.files.note_alloc(growth);
         self.gc_note_control(
@@ -1458,7 +1619,7 @@ impl Vm {
         let compiled = match scoped {
             Ok(None) => return Ok(LocalFileProgress::Pending(job, false)),
             Ok(Some(Ok(None))) => return Ok(LocalFileProgress::Pending(job, true)),
-            Ok(Some(result)) => result.map(|program| program.expect("completed source")),
+            Ok(Some(result)) => result.map(|pair| pair.expect("completed source")),
             Err((code, reopen)) => {
                 let result = (|| {
                     let name = job.name.try_to_vec()?;
@@ -1472,7 +1633,14 @@ impl Vm {
         };
         let result = (|| -> Result<Result<FunctionId, Value>, Error> {
             Ok(match compiled {
-                Ok(program) => self.load_fresh(&program).map_err(|error| {
+                Ok((program, true)) => {
+                    self.load_fresh_prebuilt(&program, bound.0).map_err(|error| {
+                        error
+                            .value()
+                            .expect("binding failure has fixed Lua diagnostic")
+                    })
+                }
+                Ok((program, false)) => self.load_fresh(&program).map_err(|error| {
                     error
                         .value()
                         .expect("binding failure has fixed Lua diagnostic")
@@ -1486,6 +1654,7 @@ impl Vm {
                 }
             })
         })();
+        drop(bound);
         self.finish_file_job(job);
         self.file_load_result(id, frame, result?)
             .map(LocalFileProgress::Complete)
@@ -1628,11 +1797,9 @@ impl Vm {
         let before = stream.heap_bytes();
         let source_before = self.loads[index].source.allocated_capacity();
         let arena_before = self.loads[index].arena_bytes();
-        let scoped = self.loads[index].try_scoped_file(
-            stream,
-            &mut self.compile_spare,
-            self.budget.is_none(),
-        );
+        let scoped = self.loads[index]
+            .try_scoped_file(stream, &mut self.compile_spare, None, self.budget.is_none())
+            .map(|opt| opt.map(|res| res.map(|opt| opt.map(|(program, _)| program))));
         let (read, scoped) = match scoped {
             Ok(Some(parsed)) => (Ok(()), Some(parsed)),
             Ok(None) => (

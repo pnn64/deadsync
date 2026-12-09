@@ -985,6 +985,7 @@ impl Vm {
         }
         self.threads[slot_index(target.0)].status = Status::Running;
     }
+    #[inline(never)]
     pub(super) fn coroutine_native(
         &mut self,
         id: u64,

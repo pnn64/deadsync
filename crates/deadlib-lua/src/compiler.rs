@@ -21,9 +21,10 @@ use crate::{
 mod boolean;
 mod buffers;
 mod constants;
+pub(crate) use constants::ConstantBinder;
 mod direct;
 mod direct_file;
-pub(crate) use direct_file::compile_direct_file;
+pub(crate) use direct_file::{compile_direct_file, compile_direct_file_bound};
 mod expressions;
 mod numeric_templates;
 mod register_map_index;
@@ -117,6 +118,12 @@ impl std::ops::DerefMut for Emission {
         &mut self.instruction
     }
 }
+struct PrefixSlots([u8; 65]);
+impl Default for PrefixSlots {
+    fn default() -> Self {
+        Self([0; 65])
+    }
+}
 #[derive(Default)]
 struct Function {
     code: crate::memory::AstBuffer<Emission>,
@@ -124,8 +131,11 @@ struct Function {
     file_code_estimate: u16,
     /// The direct parser can redirect these exits through a source jump.
     pending_jumps: boolean::List,
-    // An empty dense table keeps the function in consecutive-prefix mode.
+    // Empty dense tables keep the function in consecutive-prefix mode.
+    gc_narrow: crate::memory::AstBuffer<u64>,
     gc_maps: crate::memory::AstBuffer<[u64; 4]>,
+    gc_prefix_slots: PrefixSlots,
+    gc_prefix_dirty: bool,
     gc_prefix_start: u8,
     gc_prefix_len: u8,
     gc_index: register_map_index::Index,
@@ -142,6 +152,7 @@ struct Function {
     params: u16,
     vararg: bool,
     compat_arg: bool,
+    has_jump: bool,
     defined: [u32; 2],
     debug_upvalues: Vec<DebugName>,
     debug_locals: crate::memory::AstBuffer<DebugLocal>,
@@ -174,7 +185,12 @@ impl Function {
         self.line_pairs.clear();
         self.file_code_estimate = 0;
         self.pending_jumps = boolean::List::default();
+        self.gc_narrow.clear();
         self.gc_maps.clear();
+        if self.gc_prefix_dirty {
+            self.gc_prefix_slots.0.fill(0);
+            self.gc_prefix_dirty = false;
+        }
         self.gc_prefix_start = 0;
         self.gc_prefix_len = 0;
         self.gc_index.clear();
@@ -191,6 +207,7 @@ impl Function {
         self.params = 0;
         self.vararg = false;
         self.compat_arg = false;
+        self.has_jump = false;
         self.defined = [0; 2];
         self.debug_upvalues.clear();
         self.debug_locals.clear();
@@ -205,7 +222,7 @@ impl Function {
     }
 }
 
-struct Compiler<'a> {
+struct Compiler<'a, 'b> {
     ast: &'a Ast,
     source: &'a [u8],
     // Move only a pointer when entering or leaving a nested function.
@@ -225,6 +242,7 @@ struct Compiler<'a> {
     result: u8,
     boolean: boolean::Boolean,
     line: u32,
+    binder: Option<&'a mut (dyn ConstantBinder + 'b)>,
 }
 
 /// Code generation storage kept between compilations by one owner.
@@ -335,6 +353,7 @@ fn compile_with_template_storage<const SCOPED: bool>(
     // The published bytecode and constants never borrow this workspace.
     let mut task_workspace = [const { std::mem::MaybeUninit::<Task<'static>>::uninit() }; 64];
     let mut constants_workspace = constants::Workspace::default();
+    let mut narrow_map_workspace = [const { std::mem::MaybeUninit::<u64>::uninit() }; 128];
     let mut map_workspace = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; 128];
     let mut index_workspace = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
     let mut call_workspace = [const { std::mem::MaybeUninit::<DebugCall>::uninit() }; 64];
@@ -374,6 +393,7 @@ fn compile_with_template_storage<const SCOPED: bool>(
             c.function
                 .constants
                 .attach_workspace(&mut constants_workspace);
+            attach(&mut c.function.gc_narrow, &mut narrow_map_workspace);
             attach(&mut c.function.gc_maps, &mut map_workspace);
             c.function.gc_index.attach_empty(&mut index_workspace);
             attach(&mut c.function.debug_calls, &mut call_workspace);
@@ -449,6 +469,7 @@ fn compile_closed_statements_inner(
     // attachment before this uninitialized workspace goes out of scope.
     let mut task_workspace = [const { std::mem::MaybeUninit::<Task<'static>>::uninit() }; 64];
     let mut constant_workspace = constants::Workspace::default();
+    let mut narrow_map_workspace = [const { std::mem::MaybeUninit::<u64>::uninit() }; 128];
     let mut register_map_workspace = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; 128];
     let mut register_index_workspace = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
     let map_slots = if source.len() < 4096 { 128 } else { 64 };
@@ -462,7 +483,7 @@ fn compile_closed_statements_inner(
     let mut debug_local_workspace = [const { std::mem::MaybeUninit::<DebugLocal>::uninit() }; 64];
     let mut emission_workspace = [const { std::mem::MaybeUninit::<Emission>::uninit() }; 768];
     let mut prototype_workspace = [const { std::mem::MaybeUninit::<Prototype>::uninit() }; 16];
-    let mut pending: Option<Compiler<'_>> = None;
+    let mut pending: Option<Compiler<'_, '_>> = None;
     let mut scopes = crate::memory::AstBuffer::default();
     if !crate::memory::compilation::active() {
         // SAFETY: the scope stack is destroyed before its backing array.
@@ -508,6 +529,13 @@ fn compile_closed_statements_inner(
                     // compiler. Published maps copy their records, and both
                     // temporary buffers detach before transfer to Spare.
                     unsafe {
+                        if compiler.function.gc_narrow.capacity() == 0 {
+                            compiler.function.gc_narrow.attach(
+                                std::ptr::NonNull::new(narrow_map_workspace.as_mut_ptr().cast())
+                                    .unwrap(),
+                                map_slots,
+                            );
+                        }
                         if compiler.function.gc_maps.capacity() == 0 {
                             compiler.function.gc_maps.attach(
                                 std::ptr::NonNull::new(register_map_workspace.as_mut_ptr().cast())
@@ -674,7 +702,7 @@ fn compile_closed_statements_inner(
     c.finish_root::<false>(spare, recycle_root, name, &mut [])
 }
 
-impl<'a> Compiler<'a> {
+impl<'a, 'b> Compiler<'a, 'b> {
     fn begin(
         ast: &'a Ast,
         source: &'a [u8],
@@ -711,14 +739,16 @@ impl<'a> Compiler<'a> {
             result: 0,
             boolean: boolean::Boolean::default(),
             line: 1,
+            binder: None,
         })
     }
 
-    fn with_ast<'b>(self, ast: &'b Ast, source: &'b [u8]) -> Compiler<'b> {
+    fn with_ast<'c>(self, ast: &'c Ast, source: &'c [u8]) -> Compiler<'c, 'c> {
         Compiler {
             ast,
             source,
             tasks: recycle(self.tasks),
+            binder: None,
             ..self
         }
     }
@@ -738,6 +768,7 @@ impl<'a> Compiler<'a> {
         self.function.loops.detach();
         self.names.detach();
         self.assignment_targets.detach();
+        self.function.gc_narrow.detach();
         self.function.gc_maps.detach();
         self.function.gc_index.detach();
         self.function.debug_calls.detach();
@@ -757,7 +788,7 @@ impl<'a> Compiler<'a> {
             name,
             name_storage,
         )?;
-        p.verify()?;
+        debug_assert!(p.verify().is_ok());
         spare.templates = self.templates;
         spare.numeric_templates = self.numeric_templates;
         Ok(p)
@@ -786,7 +817,9 @@ impl<'a> Compiler<'a> {
         scratch: &mut [std::mem::MaybeUninit<u32>],
     ) -> Result<(u32, Box<[u8]>), Error> {
         let f = &mut *self.function;
-        boolean::thread_jumps(&mut f.code);
+        if f.has_jump {
+            boolean::thread_jumps(&mut f.code);
+        }
         for &pc in &f.logical_tests {
             let i = f.code[pc];
             if i.c as usize > pc
@@ -838,19 +871,203 @@ impl<'a> Compiler<'a> {
                 std::mem::take(&mut p.instructions)
             });
         let mut previous: Option<Instruction> = None;
-        let first_line = f.defined[0].clamp(1, u32::MAX - 63);
-        let mut nearby_lines = 0u64;
+        let first_line = f.defined[0].clamp(1, u32::MAX - 255);
+        let mut nearby_lines = [0u64; 4];
+        if !REUSE && f.line_pairs.is_compact() {
+            let code: &[Emission] = &f.code;
+            let active_lines = &mut f.active_lines;
+            let mut overflow_error: Option<Error> = None;
+            instructions.try_write_compact_infallible(instruction_count, |pc| {
+                let emitted = code[pc];
+                let original_hook = emitted.metadata.hook_compact();
+                let mut instruction = emitted.instruction;
+                if original_hook != 0 {
+                    let offset = original_hook.wrapping_sub(first_line);
+                    if offset < 256 {
+                        nearby_lines[(offset >> 6) as usize] |= 1u64 << (offset & 63);
+                    } else if active_lines.last().copied() != Some(original_hook)
+                        && overflow_error.is_none()
+                        && let Err(err) = active_lines.try_push(original_hook)
+                    {
+                        overflow_error = Some(err);
+                    }
+                }
+                let mut metadata = emitted.metadata;
+                match instruction.op {
+                    Op::JumpFalse | Op::JumpTrue => {
+                        if previous.is_some_and(|p| {
+                            matches!(
+                                p.op,
+                                Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Bool
+                            ) && p.a == instruction.a
+                        }) {
+                            metadata = metadata.without_hook_compact();
+                        }
+                        previous = Some(instruction);
+                    }
+                    Op::Bool => {
+                        if code[pc + 1..]
+                            .iter()
+                            .find(|next| next.op != Op::Close)
+                            .is_some_and(|next| {
+                                matches!(next.op, Op::JumpFalse | Op::JumpTrue)
+                                    && next.a == instruction.a
+                            })
+                        {
+                            metadata = metadata.without_hook_compact();
+                        }
+                        previous = Some(instruction);
+                    }
+                    Op::Load => {
+                        instruction.b &= 1;
+                        previous = Some(instruction);
+                    }
+                    Op::Jump => {
+                        if instruction.b == 0
+                            && (instruction.c as usize) < pc
+                            && let Some([compare, branch, update, body @ ..]) =
+                                code.get(instruction.c as usize..pc)
+                            && matches!(compare.op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
+                            && branch.op == Op::JumpFalse
+                            && branch.b == COMPARE_BRANCH
+                            && branch.c as usize == pc + 1
+                            && matches!(update.op, Op::Add | Op::Sub)
+                            && body.len() <= 32
+                            && body.iter().all(|i| {
+                                matches!(i.op, Op::Add | Op::Call | Op::Close | Op::Load | Op::Move)
+                            })
+                            && body
+                                .iter()
+                                .any(|i| i.op == Op::Call && i.b == 2 && i.c == 1)
+                        {
+                            instruction.b = NUMERIC_WHILE;
+                        }
+                        previous = Some(instruction);
+                        if instruction.b == direct::HOOK_JUMP {
+                            instruction.b = 0;
+                        }
+                    }
+                    Op::Close => {}
+                    _ => {
+                        previous = Some(instruction);
+                    }
+                }
+                (instruction, metadata)
+            })?;
+            if let Some(err) = overflow_error {
+                return Err(err);
+            }
+        } else {
+            Self::write_instructions_slow::<REUSE>(
+                f,
+                &mut instructions,
+                instruction_count,
+                first_line,
+                &mut nearby_lines,
+                scratch,
+            )?;
+        }
+        let active_lines = if f.active_lines.is_empty() {
+            crate::memory::ActiveLines::Mask256 {
+                first: first_line,
+                bits: nearby_lines,
+            }
+        } else {
+            Self::finish_active_lines_slow::<REUSE>(&mut f.active_lines, first_line, nearby_lines, scratch)?;
+            crate::memory::ActiveLines::Slice(&f.active_lines)
+        };
+        let mut debug = old_body
+            .as_mut()
+            .map_or_else(DebugInfo::default, |p| std::mem::take(&mut p.debug));
+        debug.stack = f.debug_stack;
+        debug.storage.try_replace_with_lines_reusing_calls(
+            &mut f.debug_upvalues,
+            &mut f.debug_locals,
+            &mut f.debug_calls,
+            active_lines,
+            &f.debug_names,
+            &f.debug_temporaries,
+            REUSE && f.file_code_estimate != 0 && !self.prototypes.is_empty(),
+        )?;
+        if let Some(binder) = self.binder.as_deref_mut() {
+            debug_assert_eq!(f.constants.bound_values().len(), f.constants.len());
+            binder.commit_prototype(f.constants.bound_values())?;
+        }
+        let old_constants = old_body
+            .as_mut()
+            .map_or_else(crate::memory::PackedConstants::default, |p| {
+                std::mem::take(&mut p.constant_pool)
+            });
+        // The large entry function has no later siblings that can use its
+        // constant workspace. Keep reusable buffers for small source loads.
+        let constants = if NUMERIC_TABLE
+            || (REUSE && f.file_code_estimate != 0 && !self.prototypes.is_empty())
+        {
+            f.constants.finish_transferring::<true>(old_constants)?
+        } else if self.source.len() > SOURCE_REUSE_LIMIT && self.parents.is_empty() {
+            f.constants.finish_transferring::<false>(old_constants)?
+        } else {
+            f.constants.finish_reusing(old_constants)?
+        };
+        Self::push_prototype(
+            &mut self.prototypes,
+            Prototype::new(
+                PrototypeBody {
+                    instructions,
+                    gc_maps: if f.gc_maps.is_empty() && f.gc_narrow.is_empty() {
+                        RegisterMaps::Prefix {
+                            start: f.gc_prefix_start,
+                            len: f.gc_prefix_len,
+                        }
+                    } else if f.gc_maps.is_empty() {
+                        let old_maps = old_body
+                            .as_mut()
+                            .map(|body| std::mem::take(&mut body.gc_maps));
+                        let old_narrow = match old_maps {
+                            Some(RegisterMaps::Narrow(maps)) => Some(maps),
+                            _ => None,
+                        };
+                        RegisterMaps::Narrow(copy_boxed(&f.gc_narrow, old_narrow)?)
+                    } else {
+                        Self::finish_wide_gc_maps(f, old_body.as_mut())?
+                    },
+                    constant_pool: constants,
+                    registers: f.max.max(f.debug_stack).max(2),
+                    params: f.params,
+                    vararg: f.vararg,
+                    compat_arg: f.compat_arg,
+                    upvalues: upvalues.try_into_boxed_slice()?,
+                    bindings: Box::default(),
+                    debug,
+                    ..PrototypeBody::default()
+                },
+                f.defined,
+            ),
+        )?;
+        f.reset();
+        Ok((id, name_storage))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_instructions_slow<const REUSE: bool>(
+        f: &mut Function,
+        instructions: &mut crate::memory::PackedCode,
+        instruction_count: usize,
+        first_line: u32,
+        nearby_lines: &mut [u64; 4],
+        scratch: &mut [std::mem::MaybeUninit<u32>],
+    ) -> Result<(), Error> {
+        let mut previous: Option<Instruction> = None;
         let mut lower =
             |code: &[Emission], pc: usize, lines: &mut MetadataPool| -> Result<_, Error> {
                 let emitted = &code[pc];
                 let original_hook = lines.hook(emitted.metadata);
                 let mut instruction = emitted.instruction;
-                // Active lines include comparisons and branches whose individual
-                // hook events are coalesced below.
                 if original_hook != 0 {
                     let offset = original_hook.wrapping_sub(first_line);
-                    if offset < 64 {
-                        nearby_lines |= 1 << offset;
+                    if offset < 256 {
+                        nearby_lines[(offset >> 6) as usize] |= 1u64 << (offset & 63);
                     } else if f.active_lines.last().copied() != Some(original_hook) {
                         f.active_lines.try_push(original_hook)?;
                     }
@@ -884,6 +1101,7 @@ impl<'a> Compiler<'a> {
                 }
                 if instruction.op == Op::Jump
                     && instruction.b == 0
+                    && (instruction.c as usize) < pc
                     && let Some([compare, branch, update, body @ ..]) =
                         code.get(instruction.c as usize..pc)
                     && matches!(compare.op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
@@ -916,7 +1134,6 @@ impl<'a> Compiler<'a> {
                 Ok((instruction, encoded))
             };
         if REUSE {
-            // REUSE is restricted to large owned emission blocks.
             let mut records = std::mem::take(&mut f.code).into_vec();
             instructions.try_write_reusing(
                 &mut records,
@@ -932,108 +1149,65 @@ impl<'a> Compiler<'a> {
                 lower(&f.code, pc, lines)
             })?;
         }
-        let active_lines = if f.active_lines.is_empty() {
-            crate::memory::ActiveLines::Mask {
-                first: first_line,
-                bits: nearby_lines,
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_active_lines_slow<const REUSE: bool>(
+        active_lines: &mut Vec<u32>,
+        first_line: u32,
+        nearby_lines: [u64; 4],
+        scratch: &mut [std::mem::MaybeUninit<u32>],
+    ) -> Result<(), Error> {
+        let extra_bits = (nearby_lines[0].count_ones()
+            + nearby_lines[1].count_ones()
+            + nearby_lines[2].count_ones()
+            + nearby_lines[3].count_ones()) as usize;
+        fallible::reserve(active_lines, extra_bits)?;
+        for (word, mut bits) in nearby_lines.into_iter().enumerate() {
+            let base = first_line.wrapping_add((word as u32) * 64);
+            while bits != 0 {
+                active_lines.push(base + bits.trailing_zeros());
+                bits &= bits - 1;
             }
+        }
+        if !REUSE || !crate::memory::PackedDebug::sort_dense_lines(active_lines, scratch) {
+            active_lines.sort_unstable();
+            active_lines.dedup();
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_wide_gc_maps(
+        f: &Function,
+        old_body: Option<&mut PrototypeBody>,
+    ) -> Result<RegisterMaps, Error> {
+        let old_maps = old_body.map(|body| std::mem::take(&mut body.gc_maps));
+        if f.max <= 64 {
+            let maps = match old_maps {
+                Some(RegisterMaps::Narrow(mut maps)) if maps.len() == f.gc_maps.len() => {
+                    for (target, source) in maps.iter_mut().zip(&f.gc_maps) {
+                        *target = source[0];
+                    }
+                    maps
+                }
+                _ => {
+                    let mut maps = fallible::with_capacity(f.gc_maps.len())?;
+                    maps.extend(f.gc_maps.iter().map(|mask| mask[0]));
+                    maps.try_into_boxed_slice()?
+                }
+            };
+            Ok(RegisterMaps::Narrow(maps))
         } else {
-            fallible::reserve(&mut f.active_lines, nearby_lines.count_ones() as usize)?;
-            while nearby_lines != 0 {
-                f.active_lines
-                    .push(first_line + nearby_lines.trailing_zeros());
-                nearby_lines &= nearby_lines - 1;
-            }
-            if !REUSE || !crate::memory::PackedDebug::sort_dense_lines(&mut f.active_lines, scratch)
-            {
-                f.active_lines.sort_unstable();
-                f.active_lines.dedup();
-            }
-            crate::memory::ActiveLines::Slice(&f.active_lines)
-        };
-        let mut debug = old_body
-            .as_mut()
-            .map_or_else(DebugInfo::default, |p| std::mem::take(&mut p.debug));
-        debug.stack = f.debug_stack;
-        debug.storage.try_replace_with_lines_reusing_calls(
-            &mut f.debug_upvalues,
-            &mut f.debug_locals,
-            &mut f.debug_calls,
-            active_lines,
-            &f.debug_names,
-            &f.debug_temporaries,
-            REUSE && f.file_code_estimate != 0 && !self.prototypes.is_empty(),
-        )?;
-        let old_constants = old_body
-            .as_mut()
-            .map_or_else(crate::memory::PackedConstants::default, |p| {
-                std::mem::take(&mut p.constant_pool)
-            });
-        // The large entry function has no later siblings that can use its
-        // constant workspace. Keep reusable buffers for small source loads.
-        let constants = if NUMERIC_TABLE
-            || (REUSE && f.file_code_estimate != 0 && !self.prototypes.is_empty())
-        {
-            f.constants.finish_transferring::<true>(old_constants)?
-        } else if self.source.len() > SOURCE_REUSE_LIMIT && self.parents.is_empty() {
-            f.constants.finish_transferring::<false>(old_constants)?
-        } else {
-            f.constants.finish_reusing(old_constants)?
-        };
-        Self::push_prototype(
-            &mut self.prototypes,
-            Prototype::new(
-                PrototypeBody {
-                    instructions,
-                    gc_maps: if f.gc_maps.is_empty() {
-                        RegisterMaps::Prefix {
-                            start: f.gc_prefix_start,
-                            len: f.gc_prefix_len,
-                        }
-                    } else {
-                        let old_maps = old_body
-                            .as_mut()
-                            .map(|body| std::mem::take(&mut body.gc_maps));
-                        if f.max <= 64 {
-                            let maps = match old_maps {
-                                Some(RegisterMaps::Narrow(mut maps))
-                                    if maps.len() == f.gc_maps.len() =>
-                                {
-                                    for (target, source) in maps.iter_mut().zip(&f.gc_maps) {
-                                        *target = source[0];
-                                    }
-                                    maps
-                                }
-                                _ => {
-                                    let mut maps = fallible::with_capacity(f.gc_maps.len())?;
-                                    maps.extend(f.gc_maps.iter().map(|mask| mask[0]));
-                                    maps.try_into_boxed_slice()?
-                                }
-                            };
-                            RegisterMaps::Narrow(maps)
-                        } else {
-                            let old_maps = match old_maps {
-                                Some(RegisterMaps::Owned(maps)) => Some(maps),
-                                _ => None,
-                            };
-                            RegisterMaps::Owned(copy_boxed(&f.gc_maps, old_maps)?)
-                        }
-                    },
-                    constant_pool: constants,
-                    registers: f.max.max(f.debug_stack).max(2),
-                    params: f.params,
-                    vararg: f.vararg,
-                    compat_arg: f.compat_arg,
-                    upvalues: upvalues.try_into_boxed_slice()?,
-                    bindings: Box::default(),
-                    debug,
-                    ..PrototypeBody::default()
-                },
-                f.defined,
-            ),
-        )?;
-        f.reset();
-        Ok((id, name_storage))
+            let old_maps = match old_maps {
+                Some(RegisterMaps::Owned(maps)) => Some(maps),
+                _ => None,
+            };
+            Ok(RegisterMaps::Owned(copy_boxed(&f.gc_maps, old_maps)?))
+        }
     }
     #[inline]
     fn push_prototype(
@@ -1174,11 +1348,12 @@ impl<'a> Compiler<'a> {
                     f.live[0] = live;
                     // Truncating a known prefix stays in the same index range
                     // unless it moves below the first recorded prefix.
-                    f.gc_last = if f.gc_last.is_some() && f.gc_maps.is_empty() {
-                        next.checked_sub(u16::from(f.gc_prefix_start))
-                    } else {
-                        None
-                    };
+                    f.gc_last =
+                        if f.gc_last.is_some() && f.gc_narrow.is_empty() && f.gc_maps.is_empty() {
+                            next.checked_sub(u16::from(f.gc_prefix_start))
+                        } else {
+                            None
+                        };
                 }
                 f.debug_hidden[0] &= mask;
             }
@@ -1197,6 +1372,7 @@ impl<'a> Compiler<'a> {
             f.debug_hidden[word + 1..].fill(0);
         }
     }
+    #[inline]
     fn live_register(&mut self, register: u16) -> bool {
         if register < 256 {
             let f = &mut self.function;
@@ -1208,6 +1384,7 @@ impl<'a> Compiler<'a> {
                 f.gc_last = match f.gc_last {
                     Some(index)
                         if word == 0
+                            && f.gc_narrow.is_empty()
                             && f.gc_maps.is_empty()
                             && register == u16::from(f.gc_prefix_start) + index =>
                     {
@@ -1237,26 +1414,119 @@ impl<'a> Compiler<'a> {
     }
 
     fn find_live_map(&mut self) -> Result<u16, Error> {
-        if self.function.max <= 64 {
-            self.find_live_map_mode::<true>()
+        if self.function.max <= 64 && self.function.gc_maps.is_empty() {
+            self.find_live_map_narrow()
         } else {
-            self.find_live_map_mode::<false>()
+            self.find_live_map_wide()
         }
     }
-    #[inline]
-    fn find_live_map_mode<const NARROW: bool>(&mut self) -> Result<u16, Error> {
-        // All maps in a function that fits in one word have zero upper
-        // words. Keep the ordinary lookup and insertion independent of
-        // the wide mask loads.
-        let mask = if NARROW {
-            [self.function.live[0], 0, 0, 0]
+    fn find_live_map_narrow(&mut self) -> Result<u16, Error> {
+        let low = self.function.live[0];
+        let is_prefix = low & low.wrapping_add(1) == 0;
+        if self.function.gc_narrow.is_empty() {
+            if is_prefix {
+                let count = low.trailing_ones() as u8;
+                let f = &mut self.function;
+                if f.gc_prefix_len == 0 {
+                    f.gc_prefix_start = count;
+                }
+                if let Some(index) = count.checked_sub(f.gc_prefix_start)
+                    && index <= f.gc_prefix_len
+                {
+                    if index == f.gc_prefix_len {
+                        f.gc_prefix_len += 1;
+                    }
+                    f.gc_last = Some(u16::from(index));
+                    return Ok(u16::from(index));
+                }
+            }
+            self.promote_gc_maps_narrow()?;
+        }
+        let f = &mut self.function;
+        if is_prefix {
+            let count = low.trailing_ones() as usize;
+            let slot = f.gc_prefix_slots.0[count];
+            if slot != 0 {
+                let index = u16::from(slot - 1);
+                f.gc_last = Some(index);
+                return Ok(index);
+            }
+            let index = u16::try_from(f.gc_narrow.len())
+                .map_err(|_| self.error(ErrorKind::Limit, "too many GC register maps"))?;
+            let next_count = usize::from(index) + 1;
+            let f = &mut self.function;
+            f.gc_index.reserve_narrow(&f.gc_narrow, next_count)?;
+            f.gc_narrow.try_push(low)?;
+            if next_count > register_map_index::Index::LINEAR_LIMIT {
+                f.gc_index.insert_narrow(low, index);
+            }
+            if index < 255 {
+                f.gc_prefix_slots.0[count] = (index + 1) as u8;
+            }
+            f.gc_last = Some(index);
+            return Ok(index);
+        }
+        let maps = &f.gc_narrow;
+        let present = if maps.len() > register_map_index::Index::LINEAR_LIMIT {
+            f.gc_index.get_narrow_u64(maps, low)
         } else {
-            self.function.live
+            maps.iter().position(|&m| m == low).map(|i| i as u16)
         };
-        let narrow = NARROW;
+        if let Some(index) = present {
+            f.gc_last = Some(index);
+            return Ok(index);
+        }
+        let index = u16::try_from(maps.len())
+            .map_err(|_| self.error(ErrorKind::Limit, "too many GC register maps"))?;
+        let next_count = usize::from(index) + 1;
+        let f = &mut self.function;
+        f.gc_index.reserve_narrow(&f.gc_narrow, next_count)?;
+        f.gc_narrow.try_push(low)?;
+        if next_count > register_map_index::Index::LINEAR_LIMIT {
+            f.gc_index.insert_narrow(low, index);
+        }
+        f.gc_last = Some(index);
+        Ok(index)
+    }
+    #[cold]
+    fn promote_gc_maps_narrow(&mut self) -> Result<(), Error> {
+        let f = &mut self.function;
+        let start = f.gc_prefix_start;
+        let len = f.gc_prefix_len;
+        f.gc_narrow.try_reserve(usize::from(len) + 1)?;
+        for i in 0..len {
+            let k = usize::from(start + i);
+            let mask = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
+            f.gc_narrow.push(mask);
+            f.gc_prefix_slots.0[k] = i + 1;
+        }
+        f.gc_prefix_dirty = true;
+        f.gc_prefix_len = 0;
+        f.gc_index.reserve_narrow(&f.gc_narrow, f.gc_narrow.len())
+    }
+    #[cold]
+    fn promote_narrow_to_wide(&mut self) -> Result<(), Error> {
+        let f = &mut self.function;
+        f.gc_maps.try_reserve(f.gc_narrow.len() + 1)?;
+        for &low in &f.gc_narrow {
+            f.gc_maps.push([low, 0, 0, 0]);
+        }
+        f.gc_narrow.clear();
+        if f.gc_prefix_dirty {
+            f.gc_prefix_slots.0.fill(0);
+            f.gc_prefix_dirty = false;
+        }
+        Ok(())
+    }
+    #[cold]
+    fn find_live_map_wide(&mut self) -> Result<u16, Error> {
+        if !self.function.gc_narrow.is_empty() {
+            self.promote_narrow_to_wide()?;
+        }
+        let mask = self.function.live;
         if self.function.gc_maps.is_empty() {
             let low = mask[0];
-            if low & low.wrapping_add(1) == 0 && (narrow || mask[1..] == [0; 3]) {
+            if low & low.wrapping_add(1) == 0 && mask[1..] == [0; 3] {
                 let count = low.trailing_ones() as u8;
                 let f = &mut self.function;
                 if f.gc_prefix_len == 0 {
@@ -1274,22 +1544,11 @@ impl<'a> Compiler<'a> {
             }
             self.promote_gc_maps()?;
         }
-        // Small functions need only a few maps. Their dense vector avoids both
-        // hashing and an additional allocation until a larger index is useful.
         let maps = &self.function.gc_maps;
         let present = if maps.len() > register_map_index::Index::LINEAR_LIMIT {
-            if narrow {
-                self.function.gc_index.get_narrow(maps, &mask)
-            } else {
-                self.function.gc_index.get(maps, &mask)
-            }
+            self.function.gc_index.get(maps, &mask)
         } else {
-            let index = if narrow {
-                maps.iter().position(|m| m[0] == mask[0])
-            } else {
-                maps.iter().position(|m| *m == mask)
-            };
-            index.map(|i| i as u16)
+            maps.iter().position(|m| *m == mask).map(|i| i as u16)
         };
         if let Some(index) = present {
             self.function.gc_last = Some(index);
@@ -1302,11 +1561,7 @@ impl<'a> Compiler<'a> {
         f.gc_index.reserve(&f.gc_maps, count)?;
         f.gc_maps.try_push(mask)?;
         if count > register_map_index::Index::LINEAR_LIMIT {
-            if narrow {
-                f.gc_index.insert_narrow(mask[0], index);
-            } else {
-                f.gc_index.insert(&mask, index);
-            }
+            f.gc_index.insert(&mask, index);
         }
         f.gc_last = Some(index);
         Ok(index)
@@ -1352,10 +1607,12 @@ impl<'a> Compiler<'a> {
                 let removed = self.function.code.pop().unwrap();
                 let before = self.function.line_pairs.live(removed.metadata) as u16 as usize;
                 let f = &mut self.function;
-                f.live = if f.gc_maps.is_empty() {
-                    RegisterMaps::prefix(f.gc_prefix_start, f.gc_prefix_len)[before]
-                } else {
+                f.live = if !f.gc_maps.is_empty() {
                     f.gc_maps[before]
+                } else if !f.gc_narrow.is_empty() {
+                    [f.gc_narrow[before], 0, 0, 0]
+                } else {
+                    RegisterMaps::prefix(f.gc_prefix_start, f.gc_prefix_len)[before]
                 };
                 f.gc_last = Some(before as u16);
                 assert_eq!(f.line_pairs.hook(removed.metadata), 0);
@@ -1368,6 +1625,9 @@ impl<'a> Compiler<'a> {
         }
         if pc >= u32::MAX as usize {
             return Err(self.error(ErrorKind::Limit, "function has too many instructions"));
+        }
+        if op == Op::Jump {
+            self.function.has_jump = true;
         }
         let before = self.live_map()?;
         // A destination already live retains the previous map index.
@@ -1423,23 +1683,21 @@ impl<'a> Compiler<'a> {
         if code.len() == code.capacity() {
             self.reserve_emission()?;
         }
-        let metadata =
-            self.function
-                .line_pairs
-                .initial(self.line, op != Op::Close, before, after)?;
+        let hidden_move = op == Op::Move
+            && (c == OPEN
+                || u16::from(a) == b
+                || (self.function.debug_named[usize::from(a) / 64] & (1u64 << (a % 64)) == 0
+                    && self.function.debug_named[usize::from(b) / 64] & (1u64 << (b % 64)) == 0));
+        let hook = op != Op::Close && !hidden_move;
+        let metadata = self
+            .function
+            .line_pairs
+            .initial(self.line, hook, before, after)?;
         self.function.code.push(Emission {
             instruction: Instruction { op, a, b, c },
             metadata,
         });
-        self.function.hook_visible += usize::from(op != Op::Close && self.line != 0);
-        if op == Op::Move
-            && (c == OPEN
-                || u16::from(a) == b
-                || (self.function.debug_named[usize::from(a) / 64] & (1u64 << (a % 64)) == 0
-                    && self.function.debug_named[usize::from(b) / 64] & (1u64 << (b % 64)) == 0))
-        {
-            self.debug_line(0)?;
-        }
+        self.function.hook_visible += usize::from(hook && self.line != 0);
         Ok(pc)
     }
 
@@ -1496,19 +1754,19 @@ impl<'a> Compiler<'a> {
         }
         self.function
             .constants
-            .intern(k)?
+            .intern_with_binder(k, self.binder.as_deref_mut())?
             .ok_or_else(|| self.error(ErrorKind::Limit, "too many constants"))
     }
-    fn string_constant<'b>(&mut self, spelling: impl Into<LexemeView<'b>>) -> Result<u32, Error> {
+    fn string_constant<'c>(&mut self, spelling: impl Into<LexemeView<'c>>) -> Result<u32, Error> {
         self.function
             .constants
-            .source_string(spelling.into(), self.source)?
+            .source_string_with_binder(spelling.into(), self.source, self.binder.as_deref_mut())?
             .ok_or_else(|| self.error(ErrorKind::Limit, "too many constants"))
     }
-    fn load_string<'b>(
+    fn load_string<'c>(
         &mut self,
         dst: u8,
-        spelling: impl Into<LexemeView<'b>>,
+        spelling: impl Into<LexemeView<'c>>,
     ) -> Result<(), Error> {
         let id = self.string_constant(spelling)?;
         self.emit(Op::Load, dst, 0, id)?;

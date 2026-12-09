@@ -8,7 +8,6 @@ const SITES: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(super) struct Pending {
-    pub begin: usize,
     pub end: usize,
     pub register: u8,
 }

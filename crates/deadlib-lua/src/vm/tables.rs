@@ -90,6 +90,7 @@ impl Vm {
     fn set_index(&mut self, table: TableId, index: i64, value: Value) -> Result<(), Error> {
         self.raw_set(table, key(index), value)
     }
+    #[inline(never)]
     pub(super) fn table_native(
         &mut self,
         id: u64,

@@ -233,6 +233,28 @@ impl<T, const EMBEDDED: bool> Buffer<T, EMBEDDED> {
             self.len += 1;
         }
     }
+    #[inline(always)]
+    pub(crate) fn push_within_capacity(&mut self, value: T)
+    where
+        T: Copy,
+    {
+        debug_assert!(self.len < self.capacity());
+        // SAFETY: caller verified `len < capacity`.
+        unsafe { self.raw.pointer.as_ptr().add(self.len).write(value) };
+        self.len += 1;
+    }
+    #[inline(always)]
+    pub(crate) fn extend_fill_within_capacity(&mut self, end: usize, value: T)
+    where
+        T: Copy,
+    {
+        debug_assert!(end <= self.capacity());
+        while self.len < end {
+            // SAFETY: caller verified `end <= capacity` and `T: Copy`.
+            unsafe { self.raw.pointer.as_ptr().add(self.len).write(value) };
+            self.len += 1;
+        }
+    }
     #[inline]
     pub(crate) fn extend_with(&mut self, end: usize, mut value_at: impl FnMut(usize) -> T)
     where

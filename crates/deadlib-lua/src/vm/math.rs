@@ -202,6 +202,7 @@ impl Vm {
         self.number(self.argument(base, count, index))
             .ok_or_else(|| self.argument_type_error(base, count, index, "number"))
     }
+    #[inline(never)]
     pub(super) fn math_native(
         &mut self,
         id: u64,
@@ -292,6 +293,8 @@ impl Vm {
         self.registers[base] = Value::Number(result);
         Ok(1)
     }
+    #[cold]
+    #[inline(never)]
     pub(super) fn tonumber_native(&mut self, base: usize, count: usize) -> Result<Value, Error> {
         let radix = self.integer_argument(base, count, 1, Some(10))? as i32;
         if radix == 10 {

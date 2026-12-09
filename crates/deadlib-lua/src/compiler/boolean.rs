@@ -152,7 +152,7 @@ impl Default for Boolean {
         }
     }
 }
-impl Compiler<'_> {
+impl Compiler<'_, '_> {
     pub(super) fn list_push(&mut self, list: &mut List, pc: usize) {
         list.push(&mut self.function.code, pc);
     }

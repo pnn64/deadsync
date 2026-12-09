@@ -112,7 +112,7 @@ impl Templates {
     }
 }
 
-impl Compiler<'_> {
+impl Compiler<'_, '_> {
     pub(super) fn reuse_template(
         &mut self,
         source: Source,

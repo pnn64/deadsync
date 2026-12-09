@@ -82,7 +82,7 @@ pub(super) enum Task<'a> {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Task<'_>>() <= 48);
 
-impl<'a> Compiler<'a> {
+impl<'a> Compiler<'a, '_> {
     pub(super) fn run(&mut self) -> Result<(), Error> {
         while let Some(task) = self.tasks.pop() {
             match task {

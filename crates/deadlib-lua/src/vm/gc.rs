@@ -2683,6 +2683,8 @@ impl Vm {
         };
         Ok((result, dispatch))
     }
+    #[cold]
+    #[inline(never)]
     pub(super) fn gc_native(&mut self, id: u64, base: usize, count: usize) -> Result<bool, Error> {
         if id == GC_INFO {
             self.registers[base] = Value::Number((self.heap_stats().live_bytes / 1024) as f64);

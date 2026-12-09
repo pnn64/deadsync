@@ -682,6 +682,37 @@ impl<T> Arena<T> {
             debt.add(bytes);
         }
     }
+
+    /// Borrow a slot guaranteed to be occupied by VM GC reachability.
+    ///
+    /// # Safety
+    /// `index` must be in bounds and currently occupied.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn get_live_unchecked(&self, index: usize) -> &T {
+        debug_assert!(index < self.values.len());
+        debug_assert!(self.marks[index / 64].occupied & (1u64 << (index % 64)) != 0);
+        // SAFETY: caller upholds live-slot reachability.
+        unsafe { self.values.get_unchecked(index).as_ref().unwrap_unchecked() }
+    }
+
+    /// Mutably borrow a slot guaranteed to be occupied by VM GC reachability.
+    ///
+    /// # Safety
+    /// `index` must be in bounds and currently occupied.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn get_live_unchecked_mut(&mut self, index: usize) -> &mut T {
+        debug_assert!(index < self.values.len());
+        debug_assert!(self.marks[index / 64].occupied & (1u64 << (index % 64)) != 0);
+        // SAFETY: caller upholds live-slot reachability.
+        unsafe {
+            self.values
+                .get_unchecked_mut(index)
+                .as_mut()
+                .unwrap_unchecked()
+        }
+    }
 }
 impl<T> Index<usize> for Arena<T> {
     type Output = T;

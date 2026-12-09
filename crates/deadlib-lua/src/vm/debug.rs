@@ -267,6 +267,8 @@ impl Vm {
         self.try_insert_table(table, true)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn debug_native(
         &mut self,
         id: u64,
