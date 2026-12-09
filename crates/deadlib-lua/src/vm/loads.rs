@@ -1123,7 +1123,6 @@ impl Loading {
     // The source remains scoped to this call; a longer or growing file
     // transparently spills to the ordinary owned buffer.
     #[cfg(not(windows))]
-    #[cold]
     #[inline(never)]
     #[allow(unsafe_code)]
     fn try_scoped_file(
@@ -1571,7 +1570,6 @@ impl Vm {
         Ok((!bytes.is_empty()).then_some(bytes))
     }
     #[cfg(not(windows))]
-    #[cold]
     #[inline(never)]
     #[allow(unsafe_code)]
     fn try_local_scoped_file(

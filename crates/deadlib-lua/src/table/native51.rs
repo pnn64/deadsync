@@ -188,6 +188,8 @@ impl Table {
         self.hash_part_mut().slots[hole] = 0;
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn native_set(
         &mut self,
         key: Key,

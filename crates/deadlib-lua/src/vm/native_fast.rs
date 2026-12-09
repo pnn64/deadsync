@@ -1193,10 +1193,9 @@ impl Vm {
         true
     }
 
-    // A fixed consumer needs no materialized open unpack result window.
-    // Keep the normal builtin whenever its arguments, observers, or the
-    // next instruction require the full C-call behavior.
-    #[cold]
+    // A fixed or open consumer can avoid pushing a native frame for `unpack`.
+    // Keep the normal builtin whenever its arguments, observers, or capacity
+    // require full C-call behavior.
     #[inline(never)]
     pub(super) fn try_inline_unpack(
         &mut self,
@@ -1215,10 +1214,12 @@ impl Vm {
             || !self.registers.memory().uses_global_allocator()
             || !self.loads.is_empty()
             || !self.sort_fast_context()
-            || !self.can_skip_gc_checkpoint()
         {
             return false;
         }
+        let Some(pause_idle) = self.scalar_call_checkpoint() else {
+            return false;
+        };
         let Some((id, start, results)) = self.unpack_range(call, usize::from(instruction.b)) else {
             return false;
         };
@@ -1239,9 +1240,6 @@ impl Vm {
                 return false;
             };
             let destination = base + usize::from(next.a);
-            let live = prototype
-                .gc_maps
-                .mask((prototype.instructions.live_at(*pc) >> 16) as usize);
             let dead = |live: &[u64; 4], first: usize, end: usize| {
                 (first.max(base)..end.min(base + usize::from(prototype.registers))).all(|slot| {
                     let register = slot - base;
@@ -1253,11 +1251,16 @@ impl Vm {
                 && next.c != OPEN
                 && destination + 2 == call
                 && self.registers[destination] == Value::Native(7)
-                && dead(
-                    &live,
-                    (destination + next.c as usize).max(call),
-                    call + results,
-                )
+                && {
+                    let live = prototype
+                        .gc_maps
+                        .mask((prototype.instructions.live_at(*pc) >> 16) as usize);
+                    dead(
+                        &live,
+                        (destination + next.c as usize).max(call),
+                        call + results,
+                    )
+                }
             {
                 let wanted = next.c as usize;
                 let selected = match self.registers[destination + 1] {
@@ -1295,7 +1298,8 @@ impl Vm {
                 if !selected {
                     return false;
                 }
-            } else if next.op == Op::SetList
+            } else if pause_idle
+                && next.op == Op::SetList
                 && next.b == OPEN_ARGS
                 && next.c == 1
                 && destination + 1 == call
@@ -1325,7 +1329,27 @@ impl Vm {
                     self.truncate_registers(frame_end);
                 }
             } else {
-                return false;
+                let end = call + results;
+                if end > self.registers.capacity() {
+                    return false;
+                }
+                if end > self.registers.len() {
+                    self.registers.extend_fill_within_capacity(end, Value::Nil);
+                }
+                if results != 0 {
+                    let slots = &mut self.registers[call..end];
+                    let table = &self.tables[slot_index(id.0)];
+                    if let Some(values) = table.array_slice(start, start + results as i64 - 1) {
+                        slots.copy_from_slice(values);
+                    } else {
+                        for (offset, value) in slots.iter_mut().enumerate() {
+                            *value = table.get_integer(start + offset as i64);
+                        }
+                    }
+                }
+                self.top = end;
+                self.gc.pending = false;
+                return true;
             }
             *error_line = prototype.instruction_line(*pc);
             *pc += 1;
@@ -1360,6 +1384,7 @@ impl Vm {
         }
     }
 
+    #[inline(never)]
     pub(super) fn try_fast_math(&mut self, id: u64, call: usize, count: usize) -> Option<usize> {
         if count == 0 || !self.sort_fast_context() {
             return None;

@@ -287,6 +287,7 @@ impl Strings {
     }
 
     #[cold]
+    #[inline(never)]
     fn try_add_growing(&mut self, bytes: ByteString) -> Result<StringId, Error> {
         let len = self.buckets.len();
         let size = len.checked_mul(2).ok_or_else(Error::memory)?.max(16);
@@ -317,6 +318,7 @@ impl Strings {
     fn intern(&mut self, bytes: &[u8]) -> StringId {
         self.try_intern(bytes).expect("allocate Lua string")
     }
+    #[inline(never)]
     fn try_intern(&mut self, bytes: &[u8]) -> Result<StringId, Error> {
         let hash = Self::hash(bytes);
         match self.probe(bytes, hash) {
@@ -324,12 +326,20 @@ impl Strings {
                 self.bytes.preserve_new_reference(id.0);
                 Ok(id)
             }
-            Err(vacant) => {
-                let (string, growth) = Self::copy_bytes(&self.bytes, &mut self.short, bytes, hash)?;
-                self.bytes.note_alloc(growth);
-                self.try_add(string, vacant)
-            }
+            Err(vacant) => self.try_intern_miss(bytes, hash, vacant),
         }
+    }
+
+    #[inline(never)]
+    fn try_intern_miss(
+        &mut self,
+        bytes: &[u8],
+        hash: usize,
+        vacant: usize,
+    ) -> Result<StringId, Error> {
+        let (string, growth) = Self::copy_bytes(&self.bytes, &mut self.short, bytes, hash)?;
+        self.bytes.note_alloc(growth);
+        self.try_add(string, vacant)
     }
     fn copy_bytes(
         arena: &Arena<ByteString>,
@@ -2066,7 +2076,6 @@ impl Vm {
     // ordinary numeric insertion extent. A hole followed by another live
     // value retains ordinary hash placement and migration. Native table
     // ordering, custom allocators and memory budgets use the original path.
-    #[cold]
     #[inline(never)]
     fn compatibility_arguments(&mut self, start: usize, count: usize) -> Result<TableId, Error> {
         let prefix = if !self.lua51_table_order && self.tables.memory().uses_global_allocator() {

@@ -47,6 +47,25 @@ impl Vm {
         }
         self.start_lua_call(call, count, wanted, tail)
     }
+    #[cold]
+    #[inline(never)]
+    fn resolve_call_metafield(
+        &mut self,
+        call: usize,
+        count: &mut usize,
+        target: Value,
+    ) -> Result<Value, Error> {
+        let handler = self.metafield(target, Meta::Call);
+        if !matches!(handler, Value::Function(_) | Value::Native(_)) {
+            return Err(self.type_error(target, "call", Some(call)));
+        }
+        self.resize_registers(self.registers.len().max(call + *count + 2));
+        self.registers.copy_within(call..call + *count + 1, call + 1);
+        self.registers[call] = handler;
+        *count += 1;
+        Ok(handler)
+    }
+
     pub(super) fn start_lua_call(
         &mut self,
         call: usize,
@@ -56,17 +75,7 @@ impl Vm {
     ) -> Result<Option<usize>, Error> {
         let callee = match self.registers[call] {
             callable @ (Value::Function(_) | Value::Native(_)) => callable,
-            target => {
-                let handler = self.metafield(target, Meta::Call);
-                if !matches!(handler, Value::Function(_) | Value::Native(_)) {
-                    return Err(self.type_error(target, "call", Some(call)));
-                }
-                self.resize_registers(self.registers.len().max(call + count + 2));
-                self.registers.copy_within(call..call + count + 1, call + 1);
-                self.registers[call] = handler;
-                count += 1;
-                handler
-            }
+            target => self.resolve_call_metafield(call, &mut count, target)?,
         };
         match callee {
             Value::Function(id) => {
@@ -659,6 +668,7 @@ impl Vm {
             }
         }
     }
+    #[inline(never)]
     fn default_string(&mut self, value: Value) -> Result<Value, Error> {
         match value {
             Value::String(_) => Ok(value),
@@ -684,6 +694,7 @@ impl Vm {
             }
         }
     }
+    #[inline(never)]
     fn print_step(&mut self, frame: Frame) -> Result<Option<usize>, Error> {
         let base = frame.base;
         let index = self.frames.len() - 1;

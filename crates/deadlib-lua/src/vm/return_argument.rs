@@ -54,7 +54,7 @@ impl Cache {
 }
 
 impl Vm {
-    #[inline]
+    #[inline(never)]
     pub(super) fn try_return_argument(
         &mut self,
         projection: Projection,
