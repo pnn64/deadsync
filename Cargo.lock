@@ -1128,6 +1128,7 @@ version = "0.1.0"
 dependencies = [
  "deadlib-image",
  "deadlib-log",
+ "deadlib-render-backend-directx-preview",
  "deadlib-render-backend-gl",
  "deadlib-render-backend-gl-preview",
  "deadlib-render-backend-metal",
@@ -1137,6 +1138,10 @@ dependencies = [
  "deadlib-render-core",
  "deadlib-window",
 ]
+
+[[package]]
+name = "deadlib-render-backend-directx-preview"
+version = "0.1.0"
 
 [[package]]
 name = "deadlib-render-backend-gl"

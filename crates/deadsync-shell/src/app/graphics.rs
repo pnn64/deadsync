@@ -59,6 +59,8 @@ const fn runtime_backend_type(choice: RendererChoice) -> BackendType {
         RendererChoice::OpenGl => BackendType::OpenGL,
         #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
         RendererChoice::OpenGlPreview => BackendType::OpenGLPreview,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        RendererChoice::DirectXPreview => BackendType::DirectXPreview,
 
         RendererChoice::Software => BackendType::Software,
     }
@@ -100,6 +102,8 @@ const fn theme_renderer_choice(backend: BackendType) -> RendererChoice {
         BackendType::OpenGL => RendererChoice::OpenGl,
         #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
         BackendType::OpenGLPreview => RendererChoice::OpenGlPreview,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        BackendType::DirectXPreview => RendererChoice::DirectXPreview,
 
         BackendType::Software => RendererChoice::Software,
     }
@@ -694,6 +698,9 @@ mod tests {
 
     #[test]
     fn neutral_graphics_choices_map_to_runtime_types() {
+        for &choice in RendererChoice::ALL {
+            assert_eq!(theme_renderer_choice(runtime_backend_type(choice)), choice);
+        }
         assert_eq!(
             runtime_backend_type(RendererChoice::OpenGl),
             BackendType::OpenGL

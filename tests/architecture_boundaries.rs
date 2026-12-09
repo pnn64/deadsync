@@ -5875,6 +5875,82 @@ fn opengl_deadline_preview_is_dependency_free_and_explicitly_bridged() {
 }
 
 #[test]
+fn directx_deadline_preview_is_dependency_free_and_explicitly_bridged() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let name = "deadlib-render-backend-directx-preview";
+    let preview = root.join("crates").join(name);
+    for file in [
+        "src/abi.rs",
+        "src/renderer.rs",
+        "shaders/sprite.hlsl",
+        "src/scene.rs",
+        "src/scene_d3d.rs",
+        "src/scene_d3d/record.rs",
+        "src/scene_d3d/resources.rs",
+        "shaders/scene.hlsl",
+        "shaders/vs_sprite.dxbc",
+        "shaders/vs_sprite_strip.dxbc",
+        "shaders/ps_sprite.dxbc",
+        "shaders/ps_yuv.dxbc",
+        "shaders/vs_mesh.dxbc",
+        "shaders/ps_mesh.dxbc",
+        "shaders/vs_model.dxbc",
+        "shaders/ps_model.dxbc",
+        "shaders/vs_indexed.dxbc",
+        "shaders/vs_strip.dxbc",
+        "shaders/ps_main.dxbc",
+    ] {
+        assert!(preview.join(file).is_file(), "missing {file}");
+    }
+    assert!(!preview.join("build.rs").exists());
+    let manifest = read_source(preview.join("Cargo.toml")).unwrap();
+    let mut dependencies = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            dependencies = line.contains("dependencies");
+        } else if dependencies && !line.is_empty() && !line.starts_with('#') {
+            panic!("DirectX preview has a Cargo dependency: {line}");
+        }
+    }
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let package = lock
+        .split("[[package]]")
+        .find(|section| section.contains(&format!("name = \"{name}\"")))
+        .expect("preview workspace lock entry");
+    assert!(!package.contains("dependencies ="));
+    for owner in [
+        "",
+        "crates/deadlib-render-backend-gl",
+        "crates/deadlib-render-backend-vulkan",
+        "crates/deadlib-render-backend-gl-preview",
+        "crates/deadlib-render-backend-metal",
+        "crates/deadlib-render-backend-metal-preview",
+        "crates/deadlib-render-backend-vulkan-preview",
+        "crates/deadlib-render-backend-software",
+    ] {
+        let manifest = read_source(root.join(owner).join("Cargo.toml")).unwrap();
+        assert!(
+            !manifest
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{name} =")))
+        );
+    }
+    let abi = read_source(preview.join("src/abi.rs")).unwrap();
+    assert!(
+        !abi.contains("D3DCompile"),
+        "shader compilation must remain offline"
+    );
+    let facade = read_source(root.join("crates/deadlib-render/src/lib.rs")).unwrap();
+    assert_eq!(facade.matches("BackendType::DirectXPreview =>").count(), 1);
+    assert!(facade.contains("#[cfg(all(target_os = \"windows\", not(target_vendor = \"win7\")))]\nmod directx_preview;"));
+    let manifest = read_source(root.join("crates/deadlib-render/Cargo.toml")).unwrap();
+    assert!(manifest.contains("deadlib-render-backend-directx-preview = { path = \"../deadlib-render-backend-directx-preview\" }"));
+    let windows = manifest.split("[target.'cfg(all(target_os = \"windows\", not(target_vendor = \"win7\")))'.dependencies]").nth(1).unwrap().split('[').next().unwrap();
+    assert!(windows.contains("deadlib-render-backend-directx-preview"));
+    assert!(root.join("crates/deadlib-render/src/directx_preview.rs").is_file());
+}
+
+#[test]
 fn metal_deadline_preview_is_dependency_free_and_explicitly_bridged() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let name = "deadlib-render-backend-metal-preview";

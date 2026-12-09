@@ -144,6 +144,8 @@ pub enum RendererChoice {
     OpenGl,
     #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
     OpenGlPreview,
+    #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+    DirectXPreview,
     Software,
 }
 
@@ -152,6 +154,8 @@ impl RendererChoice {
         Self::OpenGl,
         #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
         Self::OpenGlPreview,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        Self::DirectXPreview,
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         Self::Vulkan,
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
@@ -314,14 +318,24 @@ mod tests {
         ))]
         assert_eq!(
             RendererChoice::ALL,
-            &[OpenGl, OpenGlPreview, Vulkan, VulkanPreview, Software]
+            &[
+                OpenGl,
+                OpenGlPreview,
+                DirectXPreview,
+                Vulkan,
+                VulkanPreview,
+                Software
+            ]
         );
         #[cfg(all(
             target_os = "windows",
             target_pointer_width = "32",
             not(target_vendor = "win7")
         ))]
-        assert_eq!(RendererChoice::ALL, &[OpenGl, OpenGlPreview, Software]);
+        assert_eq!(
+            RendererChoice::ALL,
+            &[OpenGl, OpenGlPreview, DirectXPreview, Software]
+        );
         #[cfg(all(target_os = "macos", not(target_pointer_width = "32")))]
         assert_eq!(
             RendererChoice::ALL,
