@@ -212,9 +212,7 @@ impl Backend {
     ) -> Result<Texture, Box<dyn Error>> {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => state
-                .create_texture(image, sampler)
-                .map(Texture::Vulkan),
+            BackendImpl::Vulkan(state) => state.create_texture(image, sampler).map(Texture::Vulkan),
             #[cfg(target_os = "macos")]
             BackendImpl::Metal(state) => {
                 let tex = metal::create_texture(state, image, sampler)?;
@@ -318,9 +316,7 @@ impl Backend {
     pub fn retire_texture(&mut self, texture: Texture) {
         match (&mut self.0, texture) {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            (BackendImpl::Vulkan(state), Texture::Vulkan(texture)) => {
-                state.retire_texture(texture)
-            }
+            (BackendImpl::Vulkan(state), Texture::Vulkan(texture)) => state.retire_texture(texture),
             (BackendImpl::OpenGL(state), Texture::OpenGL(texture)) => {
                 opengl::delete_texture(state, &texture);
             }
@@ -469,11 +465,25 @@ pub fn create_backend_with_options(
         high_dpi_enabled,
         ..
     } = options;
-    #[cfg(all(not(target_os = "macos"), any(target_pointer_width = "32", target_vendor = "win7")))]
+    #[cfg(all(
+        not(target_os = "macos"),
+        any(target_pointer_width = "32", target_vendor = "win7")
+    ))]
     let _ = present_mode_policy;
     let backend_impl = match backend_type {
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        BackendType::Vulkan => BackendImpl::Vulkan(Box::new(vulkan::State::new_with_instance_names(
+        BackendType::Vulkan => {
+            BackendImpl::Vulkan(Box::new(vulkan::State::new_with_instance_names(
+                window,
+                projection,
+                vsync_enabled,
+                present_mode_policy,
+                gfx_debug_enabled,
+                options.vulkan_instance_names,
+            )?))
+        }
+        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+        BackendType::VulkanPreview => BackendImpl::Vulkan(Box::new(vulkan::State::new_preview(
             window,
             projection,
             vsync_enabled,
@@ -509,7 +519,10 @@ impl Backend {
         vsync_enabled: bool,
         present_mode_policy: PresentModePolicy,
     ) {
-        #[cfg(all(not(target_os = "macos"), any(target_pointer_width = "32", target_vendor = "win7")))]
+        #[cfg(all(
+            not(target_os = "macos"),
+            any(target_pointer_width = "32", target_vendor = "win7")
+        ))]
         let _ = present_mode_policy;
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]

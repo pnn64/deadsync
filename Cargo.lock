@@ -1201,12 +1201,17 @@ dependencies = [
  "deadlib-log",
  "deadlib-math",
  "deadlib-platform",
+ "deadlib-render-backend-vulkan-preview",
  "deadlib-render-core",
  "deadlib-window",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-quartz-core 0.3.2",
 ]
+
+[[package]]
+name = "deadlib-render-backend-vulkan-preview"
+version = "0.1.0"
 
 [[package]]
 name = "deadlib-render-core"

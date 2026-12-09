@@ -8,6 +8,7 @@ license = "GPL-3.0"
 ash = "0.38.0"
 deadlib-platform = { path = "../deadlib-platform" }
 deadlib-render-core = { path = "../deadlib-render-core" }
+deadlib-render-backend-vulkan-preview = { path = "../deadlib-render-backend-vulkan-preview" }
 deadlib-math = { path = "../deadlib-math" }
 deadlib-image = { path = "../deadlib-image" }
 deadlib-log = { path = "../deadlib-log" }

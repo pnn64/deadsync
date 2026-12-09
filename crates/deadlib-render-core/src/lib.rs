@@ -807,6 +807,8 @@ pub enum BlendMode {
 pub enum BackendType {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan,
+    #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+    VulkanPreview,
     #[cfg(target_os = "macos")]
     Metal,
     OpenGL,
@@ -827,6 +829,19 @@ impl BackendType {
             Self::OpenGL
         }
     }
+    /// Experimental Vulkan presentation path; portable fallback stays
+    /// consistent with the established Vulkan choice.
+    #[must_use]
+    pub const fn preferred_vulkan_preview() -> Self {
+        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+        {
+            Self::VulkanPreview
+        }
+        #[cfg(any(target_pointer_width = "32", target_vendor = "win7"))]
+        {
+            Self::OpenGL
+        }
+    }
 }
 
 impl core::fmt::Display for BackendType {
@@ -834,6 +849,8 @@ impl core::fmt::Display for BackendType {
         match self {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             Self::Vulkan => f.write_str("Vulkan"),
+            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+            Self::VulkanPreview => f.write_str("Vulkan (Preview)"),
             #[cfg(target_os = "macos")]
             Self::Metal => f.write_str("Metal"),
             Self::OpenGL => f.write_str("OpenGL"),
@@ -847,6 +864,12 @@ impl core::str::FromStr for BackendType {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim() {
+            name if name.eq_ignore_ascii_case("vulkan (preview)")
+                || name.eq_ignore_ascii_case("vulkan-preview")
+                || name.eq_ignore_ascii_case("vulkan_preview") =>
+            {
+                Ok(Self::preferred_vulkan_preview())
+            }
             name if name.eq_ignore_ascii_case("vulkan")
                 || name.eq_ignore_ascii_case("vulkan (paced)")
                 || name.eq_ignore_ascii_case("vulkan-paced")
@@ -1222,6 +1245,22 @@ mod tests {
             Ok(BackendType::preferred_vulkan())
         );
         assert_eq!("invalid renderer".parse::<BackendType>().is_err(), true);
+    }
+
+    #[test]
+    fn preview_renderer_is_explicit_and_round_trips() {
+        let preview = BackendType::preferred_vulkan_preview();
+        for name in ["Vulkan (Preview)", "vulkan-preview", "VULKAN_PREVIEW"] {
+            assert_eq!(name.parse(), Ok(preview), "{name}");
+        }
+        assert_eq!(preview.to_string().parse(), Ok(preview));
+        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+        {
+            assert_ne!(preview, BackendType::preferred_vulkan());
+            assert_eq!(preview.to_string(), "Vulkan (Preview)");
+        }
+        #[cfg(any(target_pointer_width = "32", target_vendor = "win7"))]
+        assert_eq!(preview, BackendType::OpenGL);
     }
 
     #[cfg(target_os = "macos")]

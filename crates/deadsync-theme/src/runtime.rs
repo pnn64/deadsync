@@ -134,6 +134,8 @@ pub enum RevealPathKind {
 pub enum RendererChoice {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan,
+    #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+    VulkanPreview,
     #[cfg(target_os = "macos")]
     Metal,
     #[default]
@@ -146,6 +148,8 @@ impl RendererChoice {
         Self::OpenGl,
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         Self::Vulkan,
+        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+        Self::VulkanPreview,
         #[cfg(target_os = "macos")]
         Self::Metal,
         Self::Software,
@@ -293,11 +297,17 @@ mod tests {
         ))]
         assert_eq!(
             RendererChoice::ALL,
-            &[OpenGl, Vulkan, Software]
+            &[OpenGl, Vulkan, VulkanPreview, Software]
         );
         #[cfg(all(target_os = "macos", not(target_pointer_width = "32")))]
-        assert_eq!(RendererChoice::ALL, &[OpenGl, Vulkan, Metal, Software]);
-        #[cfg(all(not(target_os = "macos"), any(target_pointer_width = "32", target_vendor = "win7")))]
+        assert_eq!(
+            RendererChoice::ALL,
+            &[OpenGl, Vulkan, VulkanPreview, Metal, Software]
+        );
+        #[cfg(all(
+            not(target_os = "macos"),
+            any(target_pointer_width = "32", target_vendor = "win7")
+        ))]
         assert_eq!(RendererChoice::ALL, &[OpenGl, Software]);
     }
 
