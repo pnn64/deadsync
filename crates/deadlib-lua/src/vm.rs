@@ -1733,6 +1733,31 @@ impl Vm {
             .map_err(|_| self.memory_failure())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn bind_program_upvalue_names(
+        &mut self,
+        program: &Program,
+        memory: &Memory,
+    ) -> Result<Buffer<Buffer<StringId>>, Error> {
+        let mut upvalue_names = Buffer::new_in(memory.clone());
+        upvalue_names.try_reserve_exact(program.data.prototypes.len())?;
+        for prototype in &program.data.prototypes {
+            let defined_names = prototype.debug.upvalue_names();
+            let mut names = Buffer::new_in(memory.clone());
+            names.try_reserve_exact(defined_names.len())?;
+            for name in defined_names {
+                let Value::String(id) = self.try_intern(prototype.debug.name(name))? else {
+                    unreachable!()
+                };
+                names.push(id);
+            }
+            upvalue_names.push(names);
+        }
+        Ok(upvalue_names)
+    }
+
+    #[inline(never)]
     fn bind_prebuilt_program(
         &mut self,
         program: &Program,
@@ -1748,27 +1773,16 @@ impl Vm {
             .unwrap_or_else(|| Buffer::new_in(memory.clone()));
         constants.try_reserve_exact(bound.len())?;
         constants.extend_from_slice(bound);
-        let mut upvalue_names = Buffer::new_in(memory.clone());
         let has_names = program
             .data
             .prototypes
             .iter()
             .any(|prototype| !prototype.debug.upvalue_names().is_empty());
-        if has_names {
-            upvalue_names.try_reserve_exact(program.data.prototypes.len())?;
-            for prototype in &program.data.prototypes {
-                let defined_names = prototype.debug.upvalue_names();
-                let mut names = Buffer::new_in(memory.clone());
-                names.try_reserve_exact(defined_names.len())?;
-                for name in defined_names {
-                    let Value::String(id) = self.try_intern(prototype.debug.name(name))? else {
-                        unreachable!()
-                    };
-                    names.push(id);
-                }
-                upvalue_names.push(names);
-            }
-        }
+        let upvalue_names = if has_names {
+            self.bind_program_upvalue_names(program, &memory)?
+        } else {
+            Buffer::new_in(memory.clone())
+        };
         self.publish_loaded_program(program, memory, budget, constants, upvalue_names)
     }
 
@@ -1782,15 +1796,11 @@ impl Vm {
             .unwrap_or_else(|| Buffer::new_in(memory.clone()));
         constants.try_reserve_exact(program.data.bound_constant_count)?;
         // An empty name table represents a program without any named captures.
-        let mut upvalue_names = Buffer::new_in(memory.clone());
         let has_names = program
             .data
             .prototypes
             .iter()
             .any(|prototype| !prototype.debug.upvalue_names().is_empty());
-        if has_names {
-            upvalue_names.try_reserve_exact(program.data.prototypes.len())?;
-        }
         for (index, prototype) in program.data.prototypes.iter().enumerate() {
             if !prototype
                 .shared_owner()
@@ -1805,19 +1815,12 @@ impl Vm {
                     }
                 }
             }
-            if has_names {
-                let defined_names = prototype.debug.upvalue_names();
-                let mut names = Buffer::new_in(memory.clone());
-                names.try_reserve_exact(defined_names.len())?;
-                for name in defined_names {
-                    let Value::String(id) = self.try_intern(prototype.debug.name(name))? else {
-                        unreachable!()
-                    };
-                    names.push(id);
-                }
-                upvalue_names.push(names);
-            }
         }
+        let upvalue_names = if has_names {
+            self.bind_program_upvalue_names(program, &memory)?
+        } else {
+            Buffer::new_in(memory.clone())
+        };
         debug_assert_eq!(constants.len(), program.data.bound_constant_count);
         self.publish_loaded_program(program, memory, budget, constants, upvalue_names)
     }

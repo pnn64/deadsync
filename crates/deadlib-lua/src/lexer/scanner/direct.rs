@@ -1,8 +1,8 @@
 //! Compact tokens for the parser of small, closed source chunks.
 
 use super::{
-    Kind, Lexeme, Scanner, TOKEN_START, Token, ascii_identifier_end, decimal_token, keyword,
-    quoted_boundary, word_boundary,
+    Kind, Lexeme, Scanner, TOKEN_START, Token, WORD_CLASS, ascii_identifier_end_slow,
+    decimal_token, keyword, quoted_boundary_slow,
 };
 use crate::Error;
 
@@ -76,15 +76,9 @@ impl DirectScanner {
         self.next_mode::<true>(input, token)
     }
 
-    fn next_mode<const FILE: bool>(
-        &mut self,
-        input: &[u8],
-        token: &mut DirectToken,
-    ) -> Result<(), Error> {
-        debug_assert!(input.len() <= u32::MAX as usize);
-        if self.next_ascii::<FILE>(input, token)? {
-            return Ok(());
-        }
+    #[cold]
+    #[inline(never)]
+    fn next_slow(&mut self, input: &[u8], token: &mut DirectToken) -> Result<(), Error> {
         let slow = &mut self.slow_token;
         self.scanner.next_closed(input, slow)?;
         let payload = match (&slow.text, slow.kind) {
@@ -99,6 +93,30 @@ impl DirectScanner {
             payload,
         };
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_crlf_newline(&mut self, input: &[u8], start: usize) -> Result<usize, Error> {
+        self.scanner.pos = start;
+        self.scanner.newline(input, true)?;
+        let mut rest = &input[self.scanner.pos..];
+        while let Some((b"        ", tail)) = rest.split_first_chunk::<8>() {
+            rest = tail;
+        }
+        Ok(input.len() - rest.len())
+    }
+
+    fn next_mode<const FILE: bool>(
+        &mut self,
+        input: &[u8],
+        token: &mut DirectToken,
+    ) -> Result<(), Error> {
+        debug_assert!(input.len() <= u32::MAX as usize);
+        if self.next_ascii::<FILE>(input, token)? {
+            return Ok(());
+        }
+        self.next_slow(input, token)
     }
 
     fn next_ascii<const FILE: bool>(
@@ -120,13 +138,7 @@ impl DirectScanner {
                     }
                 }
                 Some(b'\n' | b'\r') => {
-                    self.scanner.pos = start;
-                    self.scanner.newline(input, true)?;
-                    let mut rest = &input[self.scanner.pos..];
-                    while let Some((b"        ", tail)) = rest.split_first_chunk::<8>() {
-                        rest = tail;
-                    }
-                    start = input.len() - rest.len();
+                    start = self.skip_crlf_newline(input, start)?;
                 }
                 Some(b'-')
                     if FILE
@@ -161,14 +173,21 @@ impl DirectScanner {
         let kind = match TOKEN_START[usize::from(c)] {
             Kind::Name => {
                 let mut kind = Kind::Name;
-                if let Some(&next) = input.get(end) {
-                    if !word_boundary(next) {
-                        end += 1 + ascii_identifier_end(&input[end + 1..]);
-                        kind = keyword(&input[start..end]);
-                    }
-                    if input.get(end).is_some_and(|&byte| byte >= 128) {
-                        return Ok(false);
-                    }
+                let limit = input.len().min(start + 16);
+                while end < limit && WORD_CLASS[usize::from(input[end])] == 1 {
+                    end += 1;
+                }
+                if end == limit
+                    && end < input.len()
+                    && WORD_CLASS[usize::from(input[end])] == 1
+                {
+                    end += 1 + ascii_identifier_end_slow(&input[end + 1..]);
+                }
+                if end < input.len() && WORD_CLASS[usize::from(input[end])] == 2 {
+                    return Ok(false);
+                }
+                if end - start >= 2 {
+                    kind = keyword(&input[start..end]);
                 }
                 payload = span(start as u32, end as u32);
                 kind
@@ -199,7 +218,18 @@ impl DirectScanner {
                 b'-' if input.get(end) != Some(&b'-') => Kind::Minus,
                 b'\'' | b'"' if FILE => {
                     let rest = &input[end..];
-                    let width = quoted_boundary(rest, c);
+                    let mut width = 0usize;
+                    let limit = rest.len().min(16);
+                    while width < limit {
+                        let b = rest[width];
+                        if b == c || b == b'\\' || b == b'\n' || b == b'\r' {
+                            break;
+                        }
+                        width += 1;
+                    }
+                    if width == limit && limit == 16 {
+                        width += quoted_boundary_slow(&rest[16..], c);
+                    }
                     if rest.get(width) != Some(&c) {
                         return Ok(false);
                     }

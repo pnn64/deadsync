@@ -811,6 +811,75 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.finish_with_storage::<false, false>(pool, &mut [])
     }
 
+    #[cold]
+    #[inline(never)]
+    fn finish_upvalues(
+        names: &[u8],
+        f: &mut Function,
+    ) -> Result<Box<[Upvalue]>, Error> {
+        fallible::reserve(&mut f.debug_upvalues, f.upvalues.len())?;
+        let mut upvalues = fallible::with_capacity(f.upvalues.len())?;
+        for &(name, value) in &f.upvalues {
+            f.debug_upvalues.push(DebugName::store(
+                &mut f.debug_names,
+                &names[name.range()],
+            )?);
+            upvalues.push(value);
+        }
+        upvalues.try_into_boxed_slice()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_body(
+        prototypes: &mut crate::memory::AstBuffer<Prototype>,
+        pool: &mut buffers::Pool,
+        code_len: usize,
+    ) -> Result<(Option<PrototypeBody>, Box<[u8]>), Error> {
+        if let Some(saved) = pool.take(code_len) {
+            let (slot, body, name) = saved.into_parts();
+            *prototypes = crate::memory::AstBuffer::from_vec(slot);
+            Ok((Some(body), name))
+        } else {
+            prototypes.clear();
+            prototypes.try_reserve_exact(1)?;
+            Ok((None, Box::default()))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_numeric_while_jump(code: &[Emission], start: usize, pc: usize) -> bool {
+        let Some([compare, branch, update, body @ ..]) = code.get(start..pc) else {
+            return false;
+        };
+        matches!(compare.op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
+            && branch.op == Op::JumpFalse
+            && branch.b == COMPARE_BRANCH
+            && branch.c as usize == pc + 1
+            && matches!(update.op, Op::Add | Op::Sub)
+            && body.len() <= 32
+            && body
+                .iter()
+                .all(|i| matches!(i.op, Op::Add | Op::Call | Op::Close | Op::Load | Op::Move))
+            && body.iter().any(|i| i.op == Op::Call && i.b == 2 && i.c == 1)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow_active_line(
+        active_lines: &mut Vec<u32>,
+        original_hook: u32,
+        overflow_error: &mut Option<Error>,
+    ) {
+        if active_lines.last().copied() != Some(original_hook)
+            && overflow_error.is_none()
+            && let Err(err) = active_lines.try_push(original_hook)
+        {
+            *overflow_error = Some(err);
+        }
+    }
+
     fn finish_with_storage<const REUSE: bool, const NUMERIC_TABLE: bool>(
         &mut self,
         pool: Option<&mut buffers::Pool>,
@@ -839,29 +908,15 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 local.end = f.code.len() as u32;
             }
         }
-        fallible::reserve(&mut f.debug_upvalues, f.upvalues.len())?;
-        let mut upvalues = fallible::with_capacity(f.upvalues.len())?;
-        for &(name, value) in &f.upvalues {
-            f.debug_upvalues.push(DebugName::store(
-                &mut f.debug_names,
-                &self.names[name.range()],
-            )?);
-            upvalues.push(value);
-        }
-        let mut name_storage = Box::default();
-        let mut old_body = if let Some(pool) = pool {
-            if let Some(saved) = pool.take(f.code.len()) {
-                let (slot, body, name) = saved.into_parts();
-                self.prototypes = crate::memory::AstBuffer::from_vec(slot);
-                name_storage = name;
-                Some(body)
-            } else {
-                self.prototypes.clear();
-                self.prototypes.try_reserve_exact(1)?;
-                None
-            }
+        let upvalues = if f.upvalues.is_empty() {
+            Box::default()
         } else {
-            None
+            Self::finish_upvalues(&self.names, f)?
+        };
+        let (mut old_body, name_storage) = if let Some(pool) = pool {
+            Self::take_pooled_body(&mut self.prototypes, pool, f.code.len())?
+        } else {
+            (None, Box::default())
         };
         let id = self.prototypes.len() as u32;
         let instruction_count = f.code.len();
@@ -885,11 +940,12 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     let offset = original_hook.wrapping_sub(first_line);
                     if offset < 256 {
                         nearby_lines[(offset >> 6) as usize] |= 1u64 << (offset & 63);
-                    } else if active_lines.last().copied() != Some(original_hook)
-                        && overflow_error.is_none()
-                        && let Err(err) = active_lines.try_push(original_hook)
-                    {
-                        overflow_error = Some(err);
+                    } else {
+                        Self::push_overflow_active_line(
+                            active_lines,
+                            original_hook,
+                            &mut overflow_error,
+                        );
                     }
                 }
                 let mut metadata = emitted.metadata;
@@ -925,20 +981,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     Op::Jump => {
                         if instruction.b == 0
                             && (instruction.c as usize) < pc
-                            && let Some([compare, branch, update, body @ ..]) =
-                                code.get(instruction.c as usize..pc)
-                            && matches!(compare.op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
-                            && branch.op == Op::JumpFalse
-                            && branch.b == COMPARE_BRANCH
-                            && branch.c as usize == pc + 1
-                            && matches!(update.op, Op::Add | Op::Sub)
-                            && body.len() <= 32
-                            && body.iter().all(|i| {
-                                matches!(i.op, Op::Add | Op::Call | Op::Close | Op::Load | Op::Move)
-                            })
-                            && body
-                                .iter()
-                                .any(|i| i.op == Op::Call && i.b == 2 && i.c == 1)
+                            && Self::is_numeric_while_jump(code, instruction.c as usize, pc)
                         {
                             instruction.b = NUMERIC_WHILE;
                         }
@@ -1036,7 +1079,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     params: f.params,
                     vararg: f.vararg,
                     compat_arg: f.compat_arg,
-                    upvalues: upvalues.try_into_boxed_slice()?,
+                    upvalues,
                     bindings: Box::default(),
                     debug,
                     ..PrototypeBody::default()
@@ -1413,6 +1456,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.find_live_map()
     }
 
+    #[inline(never)]
     fn find_live_map(&mut self) -> Result<u16, Error> {
         if self.function.max <= 64 && self.function.gc_maps.is_empty() {
             self.find_live_map_narrow()
@@ -1489,6 +1533,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         Ok(index)
     }
     #[cold]
+    #[inline(never)]
     fn promote_gc_maps_narrow(&mut self) -> Result<(), Error> {
         let f = &mut self.function;
         let start = f.gc_prefix_start;
@@ -1505,6 +1550,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         f.gc_index.reserve_narrow(&f.gc_narrow, f.gc_narrow.len())
     }
     #[cold]
+    #[inline(never)]
     fn promote_narrow_to_wide(&mut self) -> Result<(), Error> {
         let f = &mut self.function;
         f.gc_maps.try_reserve(f.gc_narrow.len() + 1)?;
@@ -1519,6 +1565,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         Ok(())
     }
     #[cold]
+    #[inline(never)]
     fn find_live_map_wide(&mut self) -> Result<u16, Error> {
         if !self.function.gc_narrow.is_empty() {
             self.promote_narrow_to_wide()?;
@@ -1567,6 +1614,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         Ok(index)
     }
     #[cold]
+    #[inline(never)]
     fn promote_gc_maps(&mut self) -> Result<(), Error> {
         let f = &mut self.function;
         let maps = RegisterMaps::prefix(f.gc_prefix_start, f.gc_prefix_len);
@@ -1702,6 +1750,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
     }
 
     #[cold]
+    #[inline(never)]
     fn reserve_emission(&mut self) -> Result<(), Error> {
         let function = &mut self.function;
         let code = &mut function.code;

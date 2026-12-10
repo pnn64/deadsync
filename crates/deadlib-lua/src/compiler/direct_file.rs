@@ -1743,14 +1743,7 @@ impl Frontend<'_, '_> {
                     false
                 }
                 Kind::LParen => {
-                    let saved = self.compiler.function.next;
-                    let dst = self.alloc()?;
-                    let mut value = Value::Register(dst).into();
-                    self.primary_into(dst, depth, &mut value)?;
-                    if !value.yes.is_empty() || !value.no.is_empty() {
-                        return Err(DirectError::Fallback);
-                    }
-                    self.discard_call_result(value.value, saved)?;
+                    self.lparen_statement(depth)?;
                     false
                 }
                 Kind::Function => {
@@ -1774,9 +1767,7 @@ impl Frontend<'_, '_> {
                     false
                 }
                 Kind::Do => {
-                    self.advance()?;
-                    self.scoped_block(depth)?;
-                    self.expect(Kind::End)?;
+                    self.do_statement(depth)?;
                     false
                 }
                 Kind::Return => {
@@ -1784,25 +1775,7 @@ impl Frontend<'_, '_> {
                     true
                 }
                 Kind::Break => {
-                    if self.compiler.function.loops.is_empty() {
-                        return Err(DirectError::Fallback);
-                    }
-                    self.advance()?;
-                    self.compiler.line = self.previous_line;
-                    let saved = self.compiler.function.loops.last().unwrap().0;
-                    if self
-                        .compiler
-                        .function
-                        .locals
-                        .iter()
-                        .any(|l| u16::from(l.reg) >= saved && l.captured)
-                    {
-                        self.compiler.close(saved)?;
-                        self.compiler.debug_line(self.compiler.line)?;
-                    }
-                    let exits = self.source_jump()?;
-                    let f = &mut *self.compiler.function;
-                    f.loops.last_mut().unwrap().1.join(&mut f.code, exits);
+                    self.break_statement()?;
                     true
                 }
                 _ => return Err(DirectError::Fallback),
@@ -1891,19 +1864,71 @@ impl Frontend<'_, '_> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn lparen_statement(&mut self, depth: u8) -> ParseResult<()> {
+        let saved = self.compiler.function.next;
+        let dst = self.alloc()?;
+        let mut value = Value::Register(dst).into();
+        self.primary_into(dst, depth, &mut value)?;
+        if !value.yes.is_empty() || !value.no.is_empty() {
+            return Err(DirectError::Fallback);
+        }
+        self.discard_call_result(value.value, saved)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn do_statement(&mut self, depth: u8) -> ParseResult<()> {
+        self.advance()?;
+        self.scoped_block(depth)?;
+        self.expect(Kind::End)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn break_statement(&mut self) -> ParseResult<()> {
+        if self.compiler.function.loops.is_empty() {
+            return Err(DirectError::Fallback);
+        }
+        self.advance()?;
+        self.compiler.line = self.previous_line;
+        let saved = self.compiler.function.loops.last().unwrap().0;
+        if self
+            .compiler
+            .function
+            .locals
+            .iter()
+            .any(|l| u16::from(l.reg) >= saved && l.captured)
+        {
+            self.compiler.close(saved)?;
+            self.compiler.debug_line(self.compiler.line)?;
+        }
+        let exits = self.source_jump()?;
+        let f = &mut *self.compiler.function;
+        f.loops.last_mut().unwrap().1.join(&mut f.code, exits);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn local_function_statement(&mut self, depth: u8) -> ParseResult<()> {
+        let name = self.name()?;
+        let line = self.token.end_line;
+        let register = self.alloc()?;
+        self.compiler
+            .bind(name.bytes(self.compiler.source), register)?;
+        self.function_body(register, depth, line, false)?;
+        let function = &mut *self.compiler.function;
+        let debug = function.locals.last().expect("bound local function").debug;
+        function.debug_locals[debug].start = function.code.len() as u32;
+        Ok(())
+    }
+
     fn local(&mut self, depth: u8) -> ParseResult<()> {
         self.advance()?;
         if self.take(Kind::Function)? {
-            let name = self.name()?;
-            let line = self.token.end_line;
-            let register = self.alloc()?;
-            self.compiler
-                .bind(name.bytes(self.compiler.source), register)?;
-            self.function_body(register, depth, line, false)?;
-            let function = &mut *self.compiler.function;
-            let debug = function.locals.last().expect("bound local function").debug;
-            function.debug_locals[debug].start = function.code.len() as u32;
-            return Ok(());
+            return self.local_function_statement(depth);
         }
         let name = self.name()?;
         if self.token.kind == Kind::Comma {
@@ -2656,6 +2681,8 @@ impl Frontend<'_, '_> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn generic_for_statement(&mut self, first: Lexeme, depth: u8) -> ParseResult<()> {
         let mut names = [const { None }; MAX_LOCAL_NAMES];
         names[0] = Some(first);

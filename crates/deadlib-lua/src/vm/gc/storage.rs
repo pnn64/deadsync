@@ -102,12 +102,13 @@ impl Vm {
                 return 0;
             }
         }
-        // Full marking can leave a smaller queue after marking leaves in
-        // place. Make a wide scan reserve once instead of counting every
-        // subsequent slice. An unsuccessful reservation falls back to the
+        // Full/direct marking can leave a smaller queue after marking leaves in
+        // place. Make wide (>2 slice) scans reserve once instead of counting
+        // every subsequent slice. An unsuccessful reservation falls back to the
         // actual edge count, which can fit in the existing queue.
         if direct_leaves
-            && (cursor != 0 || next.is_some())
+            && cursor != 0
+            && next.is_some()
             && try_reserve_work(
                 work,
                 TABLE_SLICE_WORK,
@@ -117,6 +118,23 @@ impl Vm {
             .is_ok()
         {
             return 0;
+        }
+        if direct_leaves {
+            let mut count = usize::from(next.is_some())
+                + usize::from(cursor == 0 && table.metatable().is_some())
+                + usize::from(cursor == 0 && table.host_state().is_some());
+            if !weak_values {
+                for &value in array {
+                    count += usize::from(self.direct_leaf_pushes(value));
+                }
+            }
+            for entry in entries.iter().filter(|entry| entry.value != Value::Nil) {
+                count += usize::from(self.direct_leaf_pushes(entry.trace_key(weak_keys)));
+                if !weak_values {
+                    count += usize::from(self.direct_leaf_pushes(entry.value));
+                }
+            }
+            return count;
         }
         let array_edges = if weak_values {
             array
@@ -135,6 +153,22 @@ impl Vm {
             count += usize::from(table_edge(entry.value, weak_values).is_some());
         }
         count
+    }
+
+    #[inline]
+    fn direct_leaf_pushes(&self, value: Value) -> bool {
+        match value {
+            Value::Nil
+            | Value::Boolean(_)
+            | Value::Number(_)
+            | Value::LightUserdata(_)
+            | Value::String(_) => false,
+            Value::Table(id) => !self.tables.marked(id.0),
+            Value::Native(id) if id < 256 => {
+                !self.marked_native(id) && !self.tables.marked(self.native_environment(id).0)
+            }
+            _ => true,
+        }
     }
     pub(super) fn thread_trace_count(&self, id: ThreadId) -> (usize, usize) {
         let t = &self.threads[slot_index(id.0)];

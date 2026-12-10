@@ -261,7 +261,12 @@ impl TableLeaves<'_> {
                 }
                 Trace::Table(env, false)
             }
-            Value::Table(id) => Trace::Table(id, false),
+            Value::Table(id) => {
+                if self.tables.marked(id.0) {
+                    return;
+                }
+                Trace::Table(id, false)
+            }
             Value::Function(id) => Trace::Function(id, false),
             Value::Thread(id) => Trace::Thread(id, false),
             Value::Userdata(id) => Trace::Userdata(id, false),
@@ -1409,12 +1414,14 @@ impl Vm {
             id < 256 && self.gc.natives[id as usize / 64] & (1u64 << (id % 64)) != 0
         }
     }
-    fn trace_thread(&mut self, id: ThreadId, work: &mut Work) {
+    #[cold]
+    #[inline(never)]
+    fn trace_thread_extras(&self, id: ThreadId, work: &mut Work) {
         let t = &self.threads[slot_index(id.0)];
-        let hooks = if id == self.thread {
-            &self.hooks
+        let (hooks, subs, sorts, loads) = if id == self.thread {
+            (&self.hooks, &self.substitutions, &self.sorts, &self.loads)
         } else {
-            &t.hooks
+            (&t.hooks, &t.substitutions, &t.sorts, &t.loads)
         };
         if let hooks::Callback::Host(function) = hooks.callback {
             work.push(Trace::Native(function, false));
@@ -1436,15 +1443,52 @@ impl Vm {
         if let Some(parent) = t.resumer {
             work.push(Trace::Thread(parent, false));
         }
-        let (registers, frames, open, env, top, subs, sorts) = if id == self.thread {
+        for job in subs {
+            work.extend(job.roots().filter_map(edge));
+        }
+        for job in sorts {
+            work.extend(job.roots().into_iter().filter_map(edge));
+        }
+        work.extend(
+            loads
+                .iter()
+                .filter_map(|j| j.file.map(|f| Trace::File(f.key))),
+        );
+        work.extend(
+            loads
+                .iter()
+                .flat_map(loads::Loading::roots)
+                .filter_map(edge),
+        );
+    }
+
+    fn trace_thread(&mut self, id: ThreadId, work: &mut Work) {
+        let t = &self.threads[slot_index(id.0)];
+        let (hooks, subs, sorts, loads) = if id == self.thread {
+            (&self.hooks, &self.substitutions, &self.sorts, &self.loads)
+        } else {
+            (&t.hooks, &t.substitutions, &t.sorts, &t.loads)
+        };
+        if matches!(hooks.callback, hooks::Callback::Host(_))
+            || hooks.host_running.is_some()
+            || !hooks.hidden.is_empty()
+            || !t.host_states.is_empty()
+            || t.resumer.is_some()
+            || !subs.is_empty()
+            || !sorts.is_empty()
+            || !loads.is_empty()
+        {
+            self.trace_thread_extras(id, work);
+        }
+        let t = &self.threads[slot_index(id.0)];
+        let (registers, frames, open, env, top, hooks) = if id == self.thread {
             (
                 &self.registers,
                 &self.frames,
                 &self.open_upvalues,
                 self.globals,
                 self.top,
-                &self.substitutions,
-                &self.sorts,
+                &self.hooks,
             )
         } else {
             (
@@ -1453,8 +1497,7 @@ impl Vm {
                 &t.open_upvalues,
                 t.globals,
                 t.top,
-                &t.substitutions,
-                &t.sorts,
+                &t.hooks,
             )
         };
         work.push(Trace::Table(env, false));
@@ -1529,28 +1572,6 @@ impl Vm {
             work.extend(registers[..prefix].iter().copied().filter_map(edge));
             work.extend(registers[api].iter().copied().filter_map(edge));
         }
-        for job in subs {
-            work.extend(job.roots().filter_map(edge));
-        }
-        for job in sorts {
-            work.extend(job.roots().into_iter().filter_map(edge));
-        }
-        let loads = if id == self.thread {
-            &self.loads
-        } else {
-            &t.loads
-        };
-        work.extend(
-            loads
-                .iter()
-                .filter_map(|j| j.file.map(|f| Trace::File(f.key))),
-        );
-        work.extend(
-            loads
-                .iter()
-                .flat_map(loads::Loading::roots)
-                .filter_map(edge),
-        );
         // Lua 5.1 clears unused stack slots while traversing a thread. Clear
         // scalar values too: debug.getlocal can observe them after collection.
         // Native scratch windows and aliased argument/upvalue slots below the
@@ -1559,11 +1580,15 @@ impl Vm {
         if use_bitmap {
             if id == self.thread {
                 clear_unused_registers(&mut self.registers, &self.frames, live);
-                clear_popped_hook_slots(&mut self.hooks, live);
+                if !self.hooks.popped.is_empty() {
+                    clear_popped_hook_slots(&mut self.hooks, live);
+                }
             } else {
                 let thread = &mut self.threads[slot_index(id.0)];
                 clear_unused_registers(&mut thread.registers, &thread.frames, live);
-                clear_popped_hook_slots(&mut thread.hooks, live);
+                if !thread.hooks.popped.is_empty() {
+                    clear_popped_hook_slots(&mut thread.hooks, live);
+                }
             }
         }
         self.shrink_thread_calls(id);
@@ -1676,8 +1701,132 @@ impl Vm {
         budget - remaining
     }
 
+    #[cold]
+    #[inline(never)]
+    fn trace_quiet_parked_thread(
+        &mut self,
+        id: ThreadId,
+        work: &mut Work,
+        budget: usize,
+        layouts: &mut parked::Layouts,
+    ) -> Result<bool, Error> {
+        let Some(thread) = self.threads.get(id.0) else {
+            return Ok(false);
+        };
+        if !Self::quiet_parked_thread(thread) {
+            return Ok(false);
+        }
+        if thread.status == threads::Status::Dead {
+            // A completed stack with no attached roots only retains
+            // its environment. Popping the thread frees that slot.
+            let env = thread.globals;
+            work.pop();
+            self.threads.mark(id.0);
+            if budget != usize::MAX || !self.tables.marked(env.0) {
+                work.push(Trace::Table(env, false));
+            }
+            return Ok(true);
+        }
+        if let Some((env, entry)) = Self::dormant_thread_roots(thread) {
+            // There are no frames or extra roots to size. In an
+            // unbounded pass, skip edges that were already marked.
+            // Bounded steps still charge the original queue visits.
+            let env_needed = budget != usize::MAX || !self.tables.marked(env.0);
+            let entry_needed = budget != usize::MAX || !self.functions.marked(entry.0);
+            if env_needed && entry_needed {
+                self.reserve_trace_work(work, 1)?;
+            }
+            work.pop();
+            self.threads.mark(id.0);
+            if env_needed {
+                work.push(Trace::Table(env, false));
+            }
+            if entry_needed {
+                work.push(Trace::Function(entry, false));
+            }
+            return Ok(true);
+        }
+        if budget == usize::MAX
+            && let Some(stack) = parked::Stack::capture(thread)
+        {
+            self.trace_parked_stack(id, stack, layouts, work)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_userdata_item(&mut self, id: UserdataId, forced: bool, work: &mut Work, direct_leaves: bool) {
+        if self.userdata.mark(id.0) || forced {
+            let u = &self.userdata[slot_index(id.0)];
+            if let Some(file) = u.file {
+                self.io.files.mark(file.get());
+            }
+            if !direct_leaves || !self.tables.marked(u.env.0) {
+                work.push(Trace::Table(u.env, false));
+            }
+            if let Some(mt) = u.metatable
+                && (!direct_leaves || !self.tables.marked(mt.0))
+            {
+                work.push(Trace::Table(mt, false));
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_parser_prototype_item(
+        &mut self,
+        id: ParserPrototypeId,
+        forced: bool,
+        work: &mut Work,
+        direct_leaves: bool,
+    ) {
+        if self.parser_prototypes.mark(id.0) || forced {
+            let p = &self.parser_prototypes[slot_index(id.0)];
+            if direct_leaves {
+                let strings = &mut self.strings.bytes;
+                strings.mark(p.source.0);
+                for id in p.constant_strings.iter().chain(&p.debug_strings) {
+                    strings.mark(id.0);
+                }
+                work.extend(
+                    p.children
+                        .iter()
+                        .map(|&child| Trace::ParserPrototype(child, false)),
+                );
+            } else {
+                work.extend(p.roots().filter_map(edge));
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_native_closure_item(&mut self, id: u64, forced: bool, work: &mut Work, direct_leaves: bool) {
+        if self.native_closures.mark(id) || forced {
+            let f = &self.native_closures[slot_index(id)];
+            if !direct_leaves || !self.tables.marked(f.env.0) {
+                work.push(Trace::Table(f.env, false));
+            }
+            if direct_leaves {
+                for &value in &f.captures {
+                    if let Value::String(id) = value {
+                        self.strings.bytes.mark(id.0);
+                    } else {
+                        work.extend(edge(value));
+                    }
+                }
+            } else {
+                work.extend(f.captures.iter().copied().filter_map(edge));
+            }
+        }
+    }
+
     fn trace_some(&mut self, work: &mut Work, budget: usize) -> Result<usize, Error> {
-        self.trace_some_with_refresh(work, budget, None)
+        let direct_leaves = budget == usize::MAX && self.registers.memory().uses_global_allocator();
+        self.trace_some_with_refresh(work, budget, None, direct_leaves)
     }
 
     fn trace_some_with_refresh(
@@ -1685,9 +1834,9 @@ impl Vm {
         work: &mut Work,
         budget: usize,
         mut refresh: Option<&mut ThreadRefresh>,
+        direct_leaves: bool,
     ) -> Result<usize, Error> {
         let mut visited = 0;
-        let direct_leaves = budget == usize::MAX && self.registers.memory().uses_global_allocator();
         // No mutator runs within this trace batch.
         let mut modes = TableModeCache::default();
         let mut layouts = parked::Layouts::default();
@@ -1738,48 +1887,10 @@ impl Vm {
             }
             if let Trace::Thread(id, _) | Trace::ThreadAgain(id) = item
                 && id != self.thread
-                && let Some(thread) = self.threads.get(id.0)
-                && Self::quiet_parked_thread(thread)
+                && self.trace_quiet_parked_thread(id, work, budget, &mut layouts)?
             {
-                if thread.status == threads::Status::Dead {
-                    // A completed stack with no attached roots only retains
-                    // its environment. Popping the thread frees that slot.
-                    let env = thread.globals;
-                    work.pop();
-                    self.threads.mark(id.0);
-                    if budget != usize::MAX || !self.tables.marked(env.0) {
-                        work.push(Trace::Table(env, false));
-                    }
-                    visited += 1;
-                    continue;
-                }
-                if let Some((env, entry)) = Self::dormant_thread_roots(thread) {
-                    // There are no frames or extra roots to size. In an
-                    // unbounded pass, skip edges that were already marked.
-                    // Bounded steps still charge the original queue visits.
-                    let env_needed = budget != usize::MAX || !self.tables.marked(env.0);
-                    let entry_needed = budget != usize::MAX || !self.functions.marked(entry.0);
-                    if env_needed && entry_needed {
-                        self.reserve_trace_work(work, 1)?;
-                    }
-                    work.pop();
-                    self.threads.mark(id.0);
-                    if env_needed {
-                        work.push(Trace::Table(env, false));
-                    }
-                    if entry_needed {
-                        work.push(Trace::Function(entry, false));
-                    }
-                    visited += 1;
-                    continue;
-                }
-                if budget == usize::MAX
-                    && let Some(stack) = parked::Stack::capture(thread)
-                {
-                    self.trace_parked_stack(id, stack, &mut layouts, work)?;
-                    visited += 1;
-                    continue;
-                }
+                visited += 1;
+                continue;
             }
             if let Trace::Table(id, _) = item
                 && (direct_leaves || budget - visited >= 2)
@@ -1806,7 +1917,7 @@ impl Vm {
                 self.tables[slot_index(id.0)].trace = TableTrace::Idle;
                 work.pop();
                 if let Some(mt) = metatable
-                    && (budget != usize::MAX || !self.tables.marked(mt.0))
+                    && (!direct_leaves || !self.tables.marked(mt.0))
                 {
                     work.push(Trace::Table(mt, false));
                 }
@@ -1844,39 +1955,10 @@ impl Vm {
                     }
                 }
                 Trace::Userdata(id, forced) => {
-                    if self.userdata.mark(id.0) || forced {
-                        let u = &self.userdata[slot_index(id.0)];
-                        if let Some(file) = u.file {
-                            self.io.files.mark(file.get());
-                        }
-                        if !direct_leaves || !self.tables.marked(u.env.0) {
-                            work.push(Trace::Table(u.env, false));
-                        }
-                        if let Some(mt) = u.metatable
-                            && (!direct_leaves || !self.tables.marked(mt.0))
-                        {
-                            work.push(Trace::Table(mt, false));
-                        }
-                    }
+                    self.trace_userdata_item(id, forced, work, direct_leaves);
                 }
                 Trace::ParserPrototype(id, forced) => {
-                    if self.parser_prototypes.mark(id.0) || forced {
-                        let p = &self.parser_prototypes[slot_index(id.0)];
-                        if direct_leaves {
-                            let strings = &mut self.strings.bytes;
-                            strings.mark(p.source.0);
-                            for id in p.constant_strings.iter().chain(&p.debug_strings) {
-                                strings.mark(id.0);
-                            }
-                            work.extend(
-                                p.children
-                                    .iter()
-                                    .map(|&child| Trace::ParserPrototype(child, false)),
-                            );
-                        } else {
-                            work.extend(p.roots().filter_map(edge));
-                        }
-                    }
+                    self.trace_parser_prototype_item(id, forced, work, direct_leaves);
                 }
                 Trace::Thread(id, forced) => {
                     if self.threads.mark(id.0) || forced {
@@ -1891,23 +1973,7 @@ impl Vm {
                 }
                 Trace::Native(id, forced) => {
                     if id >= strings::ITERATOR_FIRST {
-                        if self.native_closures.mark(id) || forced {
-                            let f = &self.native_closures[slot_index(id)];
-                            if !direct_leaves || !self.tables.marked(f.env.0) {
-                                work.push(Trace::Table(f.env, false));
-                            }
-                            if direct_leaves {
-                                for &value in &f.captures {
-                                    if let Value::String(id) = value {
-                                        self.strings.bytes.mark(id.0);
-                                    } else {
-                                        work.extend(edge(value));
-                                    }
-                                }
-                            } else {
-                                work.extend(f.captures.iter().copied().filter_map(edge));
-                            }
-                        }
+                        self.trace_native_closure_item(id, forced, work, direct_leaves);
                     } else if id < 256 {
                         let word = id as usize / 64;
                         let bit = 1u64 << (id % 64);
@@ -2078,17 +2144,7 @@ impl Vm {
         {
             work.push(Trace::Table(state, false));
         }
-        if weak_values {
-            work.extend(array.iter().copied().filter_map(|value| match value {
-                Value::String(id) => Some(Trace::String(id)),
-                _ => None,
-            }));
-        } else {
-            work.extend(array.iter().copied().filter_map(edge));
-        }
-        if direct_leaves && cursor == 0 && next.is_none() {
-            // Small tables can mark hash leaves immediately in a full pass.
-            // Multi-slice scans keep the regular, low-overhead edge loop.
+        if direct_leaves {
             let mut leaves = TableLeaves {
                 strings: &mut self.strings.bytes,
                 natives: &mut self.gc.natives,
@@ -2096,11 +2152,30 @@ impl Vm {
                 environments: &self.builtin_envs,
                 initial: self.initial_globals,
             };
+            if weak_values {
+                for &value in array {
+                    if let Value::String(id) = value {
+                        leaves.strings.mark(id.0);
+                    }
+                }
+            } else {
+                for &value in array {
+                    leaves.discover_strong(value, work);
+                }
+            }
             for entry in entries.iter().filter(|entry| entry.value != Value::Nil) {
                 leaves.discover_strong(entry.trace_key(weak_keys), work);
                 leaves.discover(entry.value, weak_values, work);
             }
         } else {
+            if weak_values {
+                work.extend(array.iter().copied().filter_map(|value| match value {
+                    Value::String(id) => Some(Trace::String(id)),
+                    _ => None,
+                }));
+            } else {
+                work.extend(array.iter().copied().filter_map(edge));
+            }
             for entry in entries.iter().filter(|entry| entry.value != Value::Nil) {
                 work.extend(edge(entry.trace_key(weak_keys)));
                 work.extend(table_edge(entry.value, weak_values));
@@ -2110,13 +2185,15 @@ impl Vm {
             self.tables[index].trace = TableTrace::Idle;
         }
     }
+    #[cfg(test)]
     fn begin_gc_cycle(&mut self) -> Result<(), Error> {
-        self.begin_gc_cycle_with_thread_payload(false).map(|_| ())
+        self.begin_gc_cycle_with_thread_payload(false, false).map(|_| ())
     }
 
     fn begin_gc_cycle_with_thread_payload(
         &mut self,
         measure_for_sweep: bool,
+        direct_roots: bool,
     ) -> Result<Option<usize>, Error> {
         let roots = self.seed_gc_root_count(self.gc.work.capacity());
         if let Err(error) = self.reserve_gc_work(roots.saturating_sub(self.gc.work.len())) {
@@ -2170,7 +2247,7 @@ impl Vm {
         self.gc.natives.fill(0);
         let mut work = std::mem::take(&mut self.gc.work);
         work.clear();
-        let direct = measure_for_sweep && self.registers.memory().uses_global_allocator();
+        let direct = direct_roots && self.registers.memory().uses_global_allocator();
         self.seed_gc_roots(&mut work, direct);
         self.gc.work = work;
         Ok(thread_payload)
@@ -2236,8 +2313,36 @@ impl Vm {
         }
         result
     }
+    #[cold]
+    #[inline(never)]
+    fn close_unmarked_thread_upvalues(&mut self) {
+        for thread in self.threads.unmarked_values() {
+            for &cell in &thread.open_upvalues {
+                if let Cell::Open(_, r) = self.upvalues[cell as usize] {
+                    self.upvalues[cell as usize] = Cell::Closed(thread.registers[r]);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_pending_finalizers(&mut self, work: &mut Work) -> Result<(), Error> {
+        self.reserve_trace_work(work, self.gc.finalizers.iter().len())?;
+        work.extend(
+            self.gc
+                .finalizers
+                .iter()
+                .copied()
+                .map(|id| Trace::Userdata(id, false)),
+        );
+        self.trace_graph(work)
+    }
+
     fn finish_gc_marking_work(&mut self, work: &mut Work, fresh_cycle: bool) -> Result<(), Error> {
-        self.transfer_closed_work(work)?;
+        if !self.gc.closed.is_empty() {
+            self.transfer_closed_work(work)?;
+        }
         let unchanged_roots = fresh_cycle
             && self.threads.live_len() == 1
             && self.threads[slot_index(self.thread.0)]
@@ -2248,39 +2353,41 @@ impl Vm {
             // The only thread and its open cells are reached in the fresh
             // trace. With no allocator or root callbacks between scans, the
             // only stack writes clear dead slots and cannot add roots.
-            self.trace_graph(work)?;
+            if !work.is_empty() {
+                self.trace_graph(work)?;
+            }
             // Preserve the logical call-limit shrink of a thread refresh.
             self.shrink_thread_calls(self.thread);
         } else {
             let mut refresh_threads = ThreadRefresh::new();
             if fresh_cycle {
-                self.trace_some_with_refresh(work, usize::MAX, Some(&mut refresh_threads))?;
-            } else {
+                let direct_leaves = self.registers.memory().uses_global_allocator();
+                self.trace_some_with_refresh(
+                    work,
+                    usize::MAX,
+                    Some(&mut refresh_threads),
+                    direct_leaves,
+                )?;
+            } else if !work.is_empty() {
                 self.trace_graph(work)?;
             }
             self.refresh_gc_roots(work, fresh_cycle, &mut refresh_threads)?;
         }
         // Pending callbacks preserve their graphs only after discovering newly
         // finalizable userdata, including graphs attached after a callback error.
-        self.separate_userdata(false);
-        self.reserve_trace_work(work, self.gc.finalizers.iter().len())?;
-        work.extend(
-            self.gc
-                .finalizers
-                .iter()
-                .copied()
-                .map(|id| Trace::Userdata(id, false)),
-        );
-        self.trace_graph(work)?;
-        let metatable_end = self.clear_weak_tables();
+        if self.userdata.live_len() != 0 {
+            self.separate_userdata(false);
+        }
+        if !self.gc.finalizers.is_empty() {
+            self.trace_pending_finalizers(work)?;
+        }
+        let metatable_end = if self.gc.metatable_table_end != 0 {
+            self.clear_weak_tables()
+        } else {
+            0
+        };
         if self.threads.has_unmarked() {
-            for thread in self.threads.unmarked_values() {
-                for &cell in &thread.open_upvalues {
-                    if let Cell::Open(_, r) = self.upvalues[cell as usize] {
-                        self.upvalues[cell as usize] = Cell::Closed(thread.registers[r]);
-                    }
-                }
-            }
+            self.close_unmarked_thread_upvalues();
         }
         // Existing unmarked tables cannot survive sweep. Attaching a
         // metatable to a new table extends the bound at the point of the write.
@@ -2292,6 +2399,7 @@ impl Vm {
         Ok(())
     }
 
+    #[inline(never)]
     fn refresh_gc_roots(
         &mut self,
         work: &mut Work,
@@ -2369,6 +2477,7 @@ impl Vm {
         self.seed_gc_roots(work, direct);
         self.trace_graph(work)
     }
+    #[inline(never)]
     fn clear_weak_tables(&mut self) -> u32 {
         let mut metatable_end = 0;
         // A string __mode survives weak cleanup. Clearing a non-string mode
@@ -2459,6 +2568,88 @@ impl Vm {
         self.sweep_gc_some_with_thread_payload(budget, None);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn sweep_cold_arena(
+        &mut self,
+        cursor: &mut usize,
+        budget: usize,
+        mut thread_payload: Option<&mut usize>,
+    ) -> u64 {
+        match self.gc.sweep_arena {
+            3 => {
+                if let Some(bytes) = thread_payload.as_deref_mut() {
+                    self.threads
+                        .sweep_with(cursor, budget, |threads, index| {
+                            *bytes -= Self::thread_payload_bytes(&threads[index]);
+                        })
+                } else {
+                    self.threads.sweep_some(cursor, budget)
+                }
+            }
+            4 => {
+                let bytes = &mut self.object_payload_bytes;
+                let buffers = &mut self.compile_spare.bindings;
+                self.native_closures
+                    .sweep_with(cursor, budget, |closures, index| {
+                        *bytes -= closures[index].heap_bytes();
+                        buffers.recycle_native(&mut closures[index].captures);
+                    })
+            }
+            5 => {
+                let bytes = &mut self.object_payload_bytes;
+                let memory = self.registers.memory();
+                let recycle = memory.allocator().is_none() && memory.budget_usage().is_none();
+                let mut spare = recycle.then_some(&mut self.compile_spare);
+                self.programs
+                    .sweep_with(cursor, budget, |programs, index| {
+                        *bytes -= program_bytes(&programs[index]);
+                        if let Some(spare) = &mut spare {
+                            spare.recycle_program(&mut programs[index]);
+                        }
+                    })
+            }
+            7 => {
+                let bytes = &mut self.object_payload_bytes;
+                let buffers = &mut self.compile_spare.bindings;
+                self.userdata
+                    .sweep_with(cursor, budget, |userdata, index| {
+                        *bytes -= userdata[index].bytes.storage_bytes();
+                        userdata[index].bytes.recycle(buffers);
+                    })
+            }
+            8 => self.io.files.sweep_some(cursor, budget),
+            9 => {
+                let bytes = &mut self.object_payload_bytes;
+                self.parser_prototypes
+                    .sweep_with(cursor, budget, |prototypes, index| {
+                        *bytes -= prototypes[index].heap_bytes();
+                    })
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sweep_patterns_and_builtin_envs(&mut self) {
+        if self.patterns.storage_bytes() != 0 {
+            self.patterns
+                .retain(|(id, _), _| self.strings.bytes.contains(id.0));
+        }
+        for (envs, marked) in self.builtin_envs.chunks_mut(64).zip(self.gc.natives) {
+            if marked == 0 {
+                envs.fill(None);
+                continue;
+            }
+            let mut clear = !marked & (u64::MAX >> (64 - envs.len()));
+            while clear != 0 {
+                envs[clear.trailing_zeros() as usize] = None;
+                clear &= clear - 1;
+            }
+        }
+    }
+
     fn sweep_gc_some_with_thread_payload(
         &mut self,
         mut budget: usize,
@@ -2466,6 +2657,11 @@ impl Vm {
     ) {
         while budget != 0 && self.gc.sweep_arena < 10 {
             let mut cursor = self.gc.sweep_cursor as usize;
+            if cursor == 0 {
+                self.gc.sweep_arena += 1;
+                self.gc.sweep_cursor = self.sweep_arena_len(self.gc.sweep_arena);
+                continue;
+            }
             let before = cursor;
             let count = match self.gc.sweep_arena {
                 0 => {
@@ -2485,38 +2681,6 @@ impl Vm {
                         })
                 }
                 2 => self.upvalues.sweep_some(&mut cursor, budget),
-                3 => {
-                    if let Some(bytes) = thread_payload.as_deref_mut() {
-                        self.threads
-                            .sweep_with(&mut cursor, budget, |threads, index| {
-                                *bytes -= Self::thread_payload_bytes(&threads[index]);
-                            })
-                    } else {
-                        self.threads.sweep_some(&mut cursor, budget)
-                    }
-                }
-                4 => {
-                    let bytes = &mut self.object_payload_bytes;
-                    let buffers = &mut self.compile_spare.bindings;
-                    self.native_closures
-                        .sweep_with(&mut cursor, budget, |closures, index| {
-                            *bytes -= closures[index].heap_bytes();
-                            buffers.recycle_native(&mut closures[index].captures);
-                        })
-                }
-                5 => {
-                    let bytes = &mut self.object_payload_bytes;
-                    let memory = self.registers.memory();
-                    let recycle = memory.allocator().is_none() && memory.budget_usage().is_none();
-                    let mut spare = recycle.then_some(&mut self.compile_spare);
-                    self.programs
-                        .sweep_with(&mut cursor, budget, |programs, index| {
-                            *bytes -= program_bytes(&programs[index]);
-                            if let Some(spare) = &mut spare {
-                                spare.recycle_program(&mut programs[index]);
-                            }
-                        })
-                }
                 6 => {
                     let later = self
                         .userdata
@@ -2527,24 +2691,7 @@ impl Vm {
                     let finishes_sweep = budget.saturating_sub(cursor) > later;
                     self.strings.sweep_some(&mut cursor, budget, finishes_sweep)
                 }
-                7 => {
-                    let bytes = &mut self.object_payload_bytes;
-                    let buffers = &mut self.compile_spare.bindings;
-                    self.userdata
-                        .sweep_with(&mut cursor, budget, |userdata, index| {
-                            *bytes -= userdata[index].bytes.storage_bytes();
-                            userdata[index].bytes.recycle(buffers);
-                        })
-                }
-                8 => self.io.files.sweep_some(&mut cursor, budget),
-                9 => {
-                    let bytes = &mut self.object_payload_bytes;
-                    self.parser_prototypes
-                        .sweep_with(&mut cursor, budget, |prototypes, index| {
-                            *bytes -= prototypes[index].heap_bytes();
-                        })
-                }
-                _ => unreachable!(),
+                _ => self.sweep_cold_arena(&mut cursor, budget, thread_payload.as_deref_mut()),
             };
             self.gc.reclaimed += count;
             budget -= before - cursor;
@@ -2560,18 +2707,8 @@ impl Vm {
         }
         self.strings.rebuild();
         self.capture_pool.sweep();
-        self.patterns
-            .retain(|(id, _), _| self.strings.bytes.contains(id.0));
-        for (envs, marked) in self.builtin_envs.chunks_mut(64).zip(self.gc.natives) {
-            if marked == 0 {
-                envs.fill(None);
-                continue;
-            }
-            let mut clear = !marked & (u64::MAX >> (64 - envs.len()));
-            while clear != 0 {
-                envs[clear.trailing_zeros() as usize] = None;
-                clear &= clear - 1;
-            }
+        if self.patterns.storage_bytes() != 0 || !self.builtin_envs.is_empty() {
+            self.sweep_patterns_and_builtin_envs();
         }
         self.gc.phase = Phase::Finalize;
         self.gc.collections += 1;
@@ -2579,21 +2716,29 @@ impl Vm {
         self.reset_gc_debt_with_thread_payload(thread_payload.copied());
     }
     fn advance_gc_some(&mut self, mut budget: usize) -> Result<bool, Error> {
-        if self.gc.phase == Phase::Pause {
-            self.begin_gc_cycle()?;
+        let direct_leaves = self.registers.memory().uses_global_allocator();
+        let started_in_pause = self.gc.phase == Phase::Pause;
+        if started_in_pause {
+            self.begin_gc_cycle_with_thread_payload(false, direct_leaves)?;
         }
         if self.gc.phase == Phase::Propagate {
             let mut work = std::mem::take(&mut self.gc.work);
             let result = self
                 .transfer_closed_work(&mut work)
-                .and_then(|()| self.trace_some(&mut work, budget));
+                .and_then(|()| self.trace_some_with_refresh(&mut work, budget, None, direct_leaves));
             self.gc.work = work;
             if result.is_err() {
                 self.defer_gc_until_allocation();
             }
             budget -= result?;
             if self.gc.work.is_empty() {
-                self.finish_gc_marking(false)?;
+                let unchanged_fresh = started_in_pause
+                    && direct_leaves
+                    && self.threads.live_len() == 1
+                    && self.threads[slot_index(self.thread.0)]
+                        .host_states
+                        .is_empty();
+                self.finish_gc_marking(unchanged_fresh)?;
             }
         }
         if self.gc.phase == Phase::Sweep {
@@ -2642,7 +2787,7 @@ impl Vm {
         self.finish_pending_sweep();
         // No mutator runs between the observations. Marking may clear stack
         // slots in place, and sweeping accounts for every freed thread.
-        let mut thread_payload = self.begin_gc_cycle_with_thread_payload(true)?;
+        let mut thread_payload = self.begin_gc_cycle_with_thread_payload(true, true)?;
         self.finish_gc_marking(true)?;
         self.sweep_gc_some_with_thread_payload(usize::MAX, thread_payload.as_mut());
         Ok(())

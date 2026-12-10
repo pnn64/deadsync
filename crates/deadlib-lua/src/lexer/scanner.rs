@@ -150,8 +150,32 @@ fn scan_token_delimiters<const N: usize>(bytes: &[u8], needles: [u8; N]) -> usiz
         .unwrap_or_else(|| prefix.len() + crate::pattern::scan_delimiters(rest, needles))
 }
 
+// 0 = ASCII non-word, 1 = ASCII identifier/digit/underscore, 2 = non-ASCII (>= 128).
+const WORD_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut index = 0;
+    while index < 256 {
+        let byte = index as u8;
+        table[index] = if byte >= 128 {
+            2
+        } else if byte.is_ascii_alphanumeric() || byte == b'_' {
+            1
+        } else {
+            0
+        };
+        index += 1;
+    }
+    table
+};
+
 fn word_boundary(byte: u8) -> bool {
     !(byte.is_ascii_alphanumeric() | (byte == b'_'))
+}
+
+#[cold]
+#[inline(never)]
+fn ascii_identifier_end_slow(bytes: &[u8]) -> usize {
+    ascii_identifier_end(bytes)
 }
 
 fn ascii_identifier_end(bytes: &[u8]) -> usize {
@@ -214,26 +238,45 @@ const TOKEN_START: [Kind; 256] = {
 
 #[inline]
 fn decimal_token(input: &[u8], start: usize, first: u8) -> Option<(f64, usize)> {
-    let tail = &input[start + 1..];
+    let next_pos = start + 1;
     let mut value = u64::from(first - b'0');
+    let Some(&b) = input.get(next_pos) else {
+        return Some((value as f64, next_pos));
+    };
+    let d = b.wrapping_sub(b'0');
+    if d > 9 {
+        if b == b'.' {
+            let (number, width) = decimal_fraction(&input[next_pos + 1..], value, 14)?;
+            return Some((number, next_pos + 1 + width));
+        }
+        return (b != 0 && WORD_CLASS[usize::from(b)] == 0).then_some((value as f64, next_pos));
+    }
+    value = value * 10 + u64::from(d);
+    decimal_token_tail(input, start + 2, value)
+}
+
+#[inline]
+fn decimal_token_tail(input: &[u8], start: usize, mut value: u64) -> Option<(f64, usize)> {
+    let tail = &input[start..];
     // Short integers are exact in f64. Leave other numeric forms and
     // ambiguous boundaries to the ordinary scanner.
-    for (offset, &byte) in tail.iter().take(15).enumerate() {
+    for (offset, &byte) in tail.iter().take(14).enumerate() {
         let digit = byte.wrapping_sub(b'0');
         if digit > 9 {
-            let end = start + 1 + offset;
+            let end = start + offset;
             if byte == b'.' {
-                let (number, width) = decimal_fraction(&input[end + 1..], value, 14 - offset)?;
+                let (number, width) = decimal_fraction(&input[end + 1..], value, 13 - offset)?;
                 return Some((number, end + 1 + width));
             }
-            return (byte != 0 && byte.is_ascii() && word_boundary(byte))
+            return (byte != 0 && WORD_CLASS[usize::from(byte)] == 0)
                 .then_some((value as f64, end));
         }
         value = value * 10 + u64::from(digit);
     }
-    (tail.len() < 15).then_some((value as f64, input.len()))
+    (tail.len() < 14).then_some((value as f64, input.len()))
 }
 
+#[inline(never)]
 fn decimal_fraction(tail: &[u8], mut value: u64, remaining_digits: usize) -> Option<(f64, usize)> {
     let mut divisor = 1u64;
     let mut width = 0;
@@ -274,6 +317,12 @@ fn locale_token_end(
 
 fn quoted_boundary(bytes: &[u8], quote: u8) -> usize {
     scan_token_delimiters(bytes, [quote, b'\\', b'\n', b'\r'])
+}
+
+#[cold]
+#[inline(never)]
+fn quoted_boundary_slow(bytes: &[u8], quote: u8) -> usize {
+    quoted_boundary(bytes, quote)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
