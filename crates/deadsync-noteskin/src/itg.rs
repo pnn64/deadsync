@@ -931,7 +931,7 @@ pub fn note_display_metrics(metrics: &IniData) -> NoteDisplayMetrics {
     out.hold_active_is_add_layer = read_bool("HoldActiveIsAddLayer", out.hold_active_is_add_layer);
     let mut animations = NOTE_METRIC_KEYS.map(|_| crate::NotePartAnimation::default());
     for (animation, keys) in animations.iter_mut().zip(NOTE_METRIC_KEYS) {
-        animation.length = read_float(keys.length, animation.length).abs().max(1e-6);
+        animation.length = read_float(keys.length, animation.length).abs();
         animation.vivid = read_bool(keys.vivid, animation.vivid);
     }
     out.update_part_animations(|part, _| {

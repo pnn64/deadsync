@@ -18,7 +18,7 @@ use deadsync_noteskin::{
     AnimationRate, ModelAutoRotKey, ModelDrawState, ModelEffectState, ModelMesh, ModelTweenCursor,
     ModelTweenSegment, NotePartAnimation, NotePartTextureTranslate, NoteskinSlot,
     SpriteAnimatedUvCache, SpriteAtlasUvCache, SpriteDefinition, SpriteFrameTiming, SpriteSlotPlan,
-    SpriteSourcePlan, generated_animation_sprite_slot_plan,
+    SpriteSourcePlan, all_frames_sprite_slot_plan, generated_animation_sprite_slot_plan,
     itg_all_frames_sprite_slot_plan_from_path, itg_animation_sprite_slot_plan_from_path,
     itg_frame_sprite_slot_plan_from_path, itg_sprite_slot_plan_from_path, model_draw_at,
     model_draw_at_cursor, model_glow_with_draw, model_vertex_for_sprite,
@@ -1534,12 +1534,35 @@ pub fn itg_apply_state_properties_from_commands(
     if commands
         .get(deadsync_noteskin::actor::ITG_ACTOR_UPDATE_COMMAND)
         .is_some_and(|update| update == deadsync_noteskin::actor::ITG_BEAT_RECEPTOR_UPDATE)
-        && let Some(frames) =
-            itg_slot_from_path_all_frames(Path::new(slot.texture_key()), None, true)
     {
-        slot.def.src = frames.def.src;
-        slot.source = frames.source;
-        slot.beat_receptor_start = Some(-8.0);
+        // LoadActor has already resolved the actual file. The slot's texture
+        // key may be asset-relative (installed skins), not a filesystem path.
+        // Rebuild the state table from the loaded sheet, including when the
+        // OnCommand above paused it on frame 2.
+        let (cols, rows) = assets::sprite_sheet_dims(slot.texture_key());
+        let tex_dims = match slot.source.as_ref() {
+            SpriteSource::Atlas { tex_dims, .. } | SpriteSource::Animated { tex_dims, .. } => {
+                *tex_dims
+            }
+        };
+        if cols.saturating_mul(rows) >= 3
+            && let Some(plan) = all_frames_sprite_slot_plan(
+                slot.texture_key().to_owned(),
+                tex_dims,
+                (cols as usize, rows as usize),
+                None,
+                true,
+                (
+                    slot.source_size[0].unsigned_abs(),
+                    slot.source_size[1].unsigned_abs(),
+                ),
+                slot.note_color_translate,
+            )
+        {
+            slot.def.src = plan.def.src;
+            slot.source = source_from_plan(plan.source, &plan.def);
+            slot.beat_receptor_start = Some(-8.0);
+        }
     }
 }
 
@@ -1980,6 +2003,51 @@ Materials: 1
             deadsync_noteskin::sprite_atlas_uv_scaled([1.0 / 192.0, 1.0 / 64.0], &slot.def, true,)
                 .map(f32::to_bits),
         );
+    }
+
+    #[test]
+    fn beat_receptor_rebuilds_paused_sheet_from_asset_key() {
+        // No real file at this relative key. An installed noteskin's texture
+        // was already resolved by LoadActor, so filesystem lookup is redundant.
+        for key in [
+            "noteskins/dance/test/Receptor 3x1.png",
+            "song/Receptor 3x1.png",
+        ] {
+            let mut slot = slot_from_plan(generated_animation_sprite_slot_plan(
+                key.to_owned(),
+                (192, 64),
+                [64, 64],
+                3,
+                AnimationRate::FramesPerSecond(30.0),
+                false,
+            ));
+            let commands = HashMap::from([
+                (
+                    "oncommand".to_owned(),
+                    "animate,false;setstate,2".to_owned(),
+                ),
+                (
+                    deadsync_noteskin::actor::ITG_ACTOR_UPDATE_COMMAND.to_owned(),
+                    deadsync_noteskin::actor::ITG_BEAT_RECEPTOR_UPDATE.to_owned(),
+                ),
+            ]);
+            itg_apply_state_properties_from_commands(&mut slot, &commands);
+            assert_eq!(slot.beat_receptor_start, Some(-8.0));
+            assert_eq!(slot.texture_key(), key);
+            assert_eq!(slot.def.src, [0, 0]);
+            for (beat, frame) in [
+                (-9.0, 2),
+                (-8.0, 0),
+                (-7.5, 1),
+                (0.0, 0),
+                (0.5, 1),
+                (0.9, 0),
+            ] {
+                assert_eq!(slot.frame_index(123.0, beat), frame);
+                let uv = slot.uv_for_frame_at(frame, 123.0);
+                assert!((uv[0] - frame as f32 / 3.0).abs() < 0.01, "{uv:?}");
+            }
+        }
     }
 
     #[test]

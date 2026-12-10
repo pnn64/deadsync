@@ -290,6 +290,7 @@ where
             // Native Player still updates its actor children, but skips note
             // judgments and hold/roll decay. Physical held state remains live.
             process_input_edges(self, trace_enabled, &mut phase_timings, song_clock);
+            self.sync_receptor_target_pressed();
             self.finalize_update_trace(delta_time, music_time_sec, frame_trace_started, phase_timings);
             return GameplayAction::None;
         }
@@ -2886,6 +2887,17 @@ where
         self.start_receptor_glow_press(col);
         let behavior = self.receptor_step_behavior_for_col(col, window);
         self.start_receptor_bop(col, behavior);
+        self.display.receptor_feedback.mark_target_step(col);
+    }
+
+    pub(crate) fn sync_receptor_target_pressed(&mut self) {
+        self.display.receptor_feedback.sync_target_pressed(
+            &self.display.noteskin_effects,
+            self.control.input_state.pressed_lane_mask(),
+            self.setup.num_cols,
+            self.setup.num_players,
+            self.setup.cols_per_player,
+        );
     }
 
     #[inline(always)]

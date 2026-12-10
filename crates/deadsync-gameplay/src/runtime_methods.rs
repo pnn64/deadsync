@@ -1620,6 +1620,7 @@ where
             &lane_counts,
             delta_time,
         );
+        self.sync_receptor_target_pressed();
         self.display.toggle_flash.tick(delta_time);
         for player in 0..self.setup.num_players {
             if self.profiles_runtime.profiles[player].combo_milestones_enabled() {

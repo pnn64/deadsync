@@ -424,6 +424,7 @@ fn receptor_feedback_preserves_press_release_and_window_animation_for_every_twee
         };
         let step = |duration: f32| ReceptorStepBehavior {
             duration,
+            delay: duration / 4.0,
             zoom_start: 0.375,
             zoom_end: 1.625,
             tween,
@@ -434,7 +435,8 @@ fn receptor_feedback_preserves_press_release_and_window_animation_for_every_twee
                 step(0.5),
                 step(0.75),
                 std::array::from_fn(|i| step((i + 1) as f32)),
-            ),
+            )
+            .with_press_lift(step(0.25), step(0.125)),
             ReceptorStepBehaviors::new(
                 step(1.5),
                 step(1.75),
@@ -472,6 +474,7 @@ fn receptor_feedback_preserves_press_release_and_window_animation_for_every_twee
                 let source = receptor.receptor_step_behavior_for_col(col, window);
                 let prepared = effects.receptor_step_behavior_for_col(0, col, window);
                 assert_eq!(prepared.duration, source.duration);
+                assert_eq!(prepared.delay, source.delay);
                 assert_eq!(prepared.interrupts, source.interrupts);
                 for fraction in [-0.25, 0.0, 0.25, 0.5, 1.0, 2.0] {
                     let remaining = source.duration * fraction;

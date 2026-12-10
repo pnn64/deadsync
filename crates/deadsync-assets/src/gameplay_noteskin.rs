@@ -182,6 +182,7 @@ const fn gameplay_receptor_step_behavior(
 ) -> GameplayReceptorStepBehavior {
     GameplayReceptorStepBehavior {
         duration: behavior.duration,
+        delay: behavior.delay,
         zoom_start: behavior.zoom_start,
         zoom_end: behavior.zoom_end,
         tween: gameplay_tween(behavior.tween),
