@@ -14,7 +14,7 @@
   {
     "button": "Up",
     "base_rotation": 180,
-    "spark_rotation": 180,
+    "spark_rotation": 0,
     "start_state": 8
   },
   {

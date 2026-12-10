@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "name": "horizontal shock sparks through rotated ActorFrames",
+  "name": "horizontal Starspark shock sparks through rotated ActorFrames",
   "samples": [
     0
   ],
@@ -117,7 +117,7 @@
               "rotation": [
                 0,
                 0,
-                180
+                0
               ],
               "zoom": [
                 1.2,

@@ -2063,12 +2063,75 @@ fn find_lua_if_close(content: &str, mut cursor: usize) -> Option<(Option<usize>,
 }
 
 fn eval_lua_condition(condition: &str, scope: &HashMap<String, String>) -> Option<bool> {
+    eval_lua_condition_inner(condition, scope, 0)
+}
+
+/// Find operators only outside string literals and nested expressions. In
+/// particular, a button comparison followed by "or button == ..." must not
+/// be consumed as one quoted comparison value.
+fn condition_operator(condition: &str, operator: &str, keyword: bool) -> Option<usize> {
+    let bytes = condition.as_bytes();
+    let mut cursor = 0;
+    let mut depth = 0usize;
+    let mut quote = 0;
+    while cursor < bytes.len() {
+        let byte = bytes[cursor];
+        if quote != 0 {
+            if byte == b'\\' {
+                cursor += 2;
+                continue;
+            }
+            if byte == quote {
+                quote = 0;
+            }
+        } else {
+            if depth == 0
+                && bytes[cursor..].starts_with(operator.as_bytes())
+                && (!keyword || token_boundary(bytes, cursor, operator.len()))
+            {
+                return Some(cursor);
+            }
+            match byte {
+                b'\'' | b'"' => quote = byte,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        cursor += 1;
+    }
+    None
+}
+
+fn eval_lua_condition_inner(
+    condition: &str,
+    scope: &HashMap<String, String>,
+    depth: usize,
+) -> Option<bool> {
+    if depth > 32 {
+        return None;
+    }
     let condition = condition.trim();
+    let eval = |term| eval_lua_condition_inner(term, scope, depth + 1);
+    if let Some(group) = condition.strip_prefix('(')
+        && condition_operator(group, ")", false) == Some(group.len().saturating_sub(1))
+    {
+        return eval(&group[..group.len() - 1]);
+    }
+    // Lua's and binds more tightly than or; both short-circuit. Keep unknown
+    // operands unknown rather than choosing an unsupported callback branch.
+    if let Some(pos) = condition_operator(condition, "or", true) {
+        return Some(eval(&condition[..pos])? || eval(&condition[pos + 2..])?);
+    }
+    if let Some(pos) = condition_operator(condition, "and", true) {
+        return Some(eval(&condition[..pos])? && eval(&condition[pos + 3..])?);
+    }
     if let Some(rest) = condition.strip_prefix("not ") {
-        return eval_lua_condition(rest, scope).map(|value| !value);
+        return eval(rest).map(|value| !value);
     }
     for (operator, equal) in [("==", true), ("~=", false)] {
-        if let Some((left, right)) = condition.split_once(operator) {
+        if let Some(pos) = condition_operator(condition, operator, false) {
+            let (left, right) = (&condition[..pos], &condition[pos + operator.len()..]);
             let value = |term: &str| {
                 if split_lua_call(term.trim()).is_some_and(|(name, mut args)| {
                     name == "ProductFamily" && args.next().is_none()
@@ -2318,6 +2381,71 @@ return Def.Sprite {
             assert_eq!(
                 decl.sprites[0].commands["initcommand"],
                 format!("zoom,1.2;setstate,{expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn starspark_spark_rotation_uses_combined_button_condition() {
+        let script = r#"
+local button = Var "Button"
+return Def.ActorFrame {
+    Def.Sprite {
+        Texture="spark 4x4.png";
+        InitCommand=function(self)
+            self:zoom(1.2):effectclock("timer"):SetAllStateDelays(0.05)
+            if button == "Left" or button == "Right" then
+                self:rotationz(90)
+            end
+        end;
+    },
+}
+"#;
+        for (button, rotation) in [
+            ("Left", true),
+            ("Down", false),
+            ("Up", false),
+            ("Right", true),
+        ] {
+            let decl =
+                parse_actor_for_button(script, &noteskin_itg::IniData::default(), Some(button));
+            let command = &decl.sprites[0].commands["initcommand"];
+            assert_eq!(
+                command.contains("rotationz,90"),
+                rotation,
+                "{button}: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn lua_condition_boolean_operators_respect_precedence_quotes_and_short_circuit() {
+        let scope = HashMap::from([
+            ("button".into(), "\"Left\"".into()),
+            ("label".into(), "\"a or b and c\"".into()),
+        ]);
+        for (condition, expected) in [
+            (
+                r#"button == "Left" or button == "Right" and false"#,
+                Some(true),
+            ),
+            (
+                r#"(button == "Left" or button == "Right") and false"#,
+                Some(false),
+            ),
+            (r#"button == "Left" or unsupported()"#, Some(true)),
+            (r#"button == "Right" and unsupported()"#, Some(false)),
+            (r#"button == "Right" or unsupported()"#, None),
+            (r#"label == "a or b and c""#, Some(true)),
+            (
+                r#"not (button == "Left" or button == "Right")"#,
+                Some(false),
+            ),
+        ] {
+            assert_eq!(
+                eval_lua_condition(condition, &scope),
+                expected,
+                "{condition}"
             );
         }
     }

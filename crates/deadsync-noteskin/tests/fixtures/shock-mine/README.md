@@ -3,8 +3,10 @@ third-party noteskin. Original images contain a plain core, sixteen horizontal
 electricity bars with changing colors, and a sixteen-frame hit explosion.
 
 The loader rotates the mine's ActorFrame for each dance button. A child's
-button-specific rotation keeps the electricity horizontal. Its state offsets
-and 0.05-second frame delays remain independent of NoteDisplay's beat seek.
+button-specific rotation keeps the electricity horizontal. The child uses
+Starspark DDR's combined Left-or-Right condition, while retaining the earlier
+Schneider-style per-button state offsets. Those offsets and 0.05-second frame
+delays remain independent of NoteDisplay's beat seek.
 The explosion wraps an implicit sprite sheet with metric Init/HitMine commands.
 
 The native inputs can be reproduced from the repository root:
