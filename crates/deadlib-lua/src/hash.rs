@@ -54,18 +54,9 @@ fn avalanche(mut h: u64) -> u64 {
     h ^ (h >> 31)
 }
 
-pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut h = (bytes.len() as u64).wrapping_mul(A) ^ B;
-    if bytes.len() <= 16 {
-        h ^= if bytes.len() >= 8 {
-            word(bytes).wrapping_mul(A)
-                ^ word(&bytes[bytes.len() - 8..])
-                    .rotate_left(27)
-                    .wrapping_mul(B)
-        } else {
-            tail(bytes).wrapping_mul(B)
-        };
-    } else if bytes.len() < 32 {
+#[inline(never)]
+fn hash_bytes_long(bytes: &[u8], mut h: u64) -> u64 {
+    if bytes.len() < 32 {
         // No full block precedes these two or three trailing words.
         h ^= const { mix_lanes(INITIAL_LANES) };
         h = mix_word(mix_word(h, word(bytes)), word(&bytes[8..]));
@@ -85,6 +76,22 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
         h = remainder_hash(h ^ mix_lanes(lanes), rest);
     }
     avalanche(h)
+}
+
+pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = (bytes.len() as u64).wrapping_mul(A) ^ B;
+    if bytes.len() <= 16 {
+        h ^= if bytes.len() >= 8 {
+            word(bytes).wrapping_mul(A)
+                ^ word(&bytes[bytes.len() - 8..])
+                    .rotate_left(27)
+                    .wrapping_mul(B)
+        } else {
+            tail(bytes).wrapping_mul(B)
+        };
+        return avalanche(h);
+    }
+    hash_bytes_long(bytes, h)
 }
 
 /// Hash long input in the same lane order across arbitrary part boundaries.

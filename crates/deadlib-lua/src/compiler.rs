@@ -180,6 +180,7 @@ impl Function {
         Ok(())
     }
     /// Restore the default state while keeping every buffer's capacity.
+    #[inline(never)]
     fn reset(&mut self) {
         self.code.clear();
         self.line_pairs.clear();
@@ -835,16 +836,66 @@ impl<'a, 'b> Compiler<'a, 'b> {
         prototypes: &mut crate::memory::AstBuffer<Prototype>,
         pool: &mut buffers::Pool,
         code_len: usize,
-    ) -> Result<(Option<PrototypeBody>, Box<[u8]>), Error> {
+    ) -> Result<
+        (
+            crate::memory::PackedCode,
+            DebugInfo,
+            crate::memory::PackedConstants,
+            RegisterMaps,
+            Box<[u8]>,
+        ),
+        Error,
+    > {
         if let Some(saved) = pool.take(code_len) {
-            let (slot, body, name) = saved.into_parts();
+            let (slot, mut body, name) = saved.into_parts();
             *prototypes = crate::memory::AstBuffer::from_vec(slot);
-            Ok((Some(body), name))
+            let instructions = std::mem::take(&mut body.instructions);
+            let debug = std::mem::take(&mut body.debug);
+            let constants = std::mem::take(&mut body.constant_pool);
+            let gc_maps = std::mem::take(&mut body.gc_maps);
+            Ok((instructions, debug, constants, gc_maps, name))
         } else {
             prototypes.clear();
             prototypes.try_reserve_exact(1)?;
-            Ok((None, Box::default()))
+            Ok((
+                crate::memory::PackedCode::default(),
+                DebugInfo::default(),
+                crate::memory::PackedConstants::default(),
+                RegisterMaps::default(),
+                Box::default(),
+            ))
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn patch_logical_tests(f: &mut Function) {
+        for &pc in &f.logical_tests {
+            let i = f.code[pc];
+            if i.c as usize > pc
+                && f.code.get(i.c as usize).is_some_and(|next| {
+                    matches!(next.op, Op::JumpFalse | Op::JumpTrue)
+                        && next.op != i.op
+                        && next.a == i.a
+                })
+            {
+                // Value-producing logical chains share the outer test.
+                // Statement predicates retain their own callback boundary.
+                f.code[pc].c += 1;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn finish_narrow_gc_maps(
+        f: &Function,
+        old_maps: RegisterMaps,
+    ) -> Result<RegisterMaps, Error> {
+        let old_narrow = match old_maps {
+            RegisterMaps::Narrow(maps) => Some(maps),
+            _ => None,
+        };
+        Ok(RegisterMaps::Narrow(copy_boxed(&f.gc_narrow, old_narrow)?))
     }
 
     #[cold]
@@ -889,19 +940,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
         if f.has_jump {
             boolean::thread_jumps(&mut f.code);
         }
-        for &pc in &f.logical_tests {
-            let i = f.code[pc];
-            if i.c as usize > pc
-                && f.code.get(i.c as usize).is_some_and(|next| {
-                    matches!(next.op, Op::JumpFalse | Op::JumpTrue)
-                        && next.op != i.op
-                        && next.a == i.a
-                })
-            {
-                // Value-producing logical chains share the outer test.
-                // Statement predicates retain their own callback boundary.
-                f.code[pc].c += 1;
-            }
+        if !f.logical_tests.is_empty() {
+            Self::patch_logical_tests(f);
         }
         for local in &mut f.debug_locals {
             if local.end == u32::MAX {
@@ -913,18 +953,20 @@ impl<'a, 'b> Compiler<'a, 'b> {
         } else {
             Self::finish_upvalues(&self.names, f)?
         };
-        let (mut old_body, name_storage) = if let Some(pool) = pool {
-            Self::take_pooled_body(&mut self.prototypes, pool, f.code.len())?
-        } else {
-            (None, Box::default())
-        };
+        let (mut instructions, mut debug, old_constants, old_gc_maps, name_storage) =
+            if let Some(pool) = pool {
+                Self::take_pooled_body(&mut self.prototypes, pool, f.code.len())?
+            } else {
+                (
+                    crate::memory::PackedCode::default(),
+                    DebugInfo::default(),
+                    crate::memory::PackedConstants::default(),
+                    RegisterMaps::default(),
+                    Box::default(),
+                )
+            };
         let id = self.prototypes.len() as u32;
         let instruction_count = f.code.len();
-        let mut instructions = old_body
-            .as_mut()
-            .map_or_else(crate::memory::PackedCode::default, |p| {
-                std::mem::take(&mut p.instructions)
-            });
         let mut previous: Option<Instruction> = None;
         let first_line = f.defined[0].clamp(1, u32::MAX - 255);
         let mut nearby_lines = [0u64; 4];
@@ -1019,9 +1061,6 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Self::finish_active_lines_slow::<REUSE>(&mut f.active_lines, first_line, nearby_lines, scratch)?;
             crate::memory::ActiveLines::Slice(&f.active_lines)
         };
-        let mut debug = old_body
-            .as_mut()
-            .map_or_else(DebugInfo::default, |p| std::mem::take(&mut p.debug));
         debug.stack = f.debug_stack;
         debug.storage.try_replace_with_lines_reusing_calls(
             &mut f.debug_upvalues,
@@ -1036,11 +1075,6 @@ impl<'a, 'b> Compiler<'a, 'b> {
             debug_assert_eq!(f.constants.bound_values().len(), f.constants.len());
             binder.commit_prototype(f.constants.bound_values())?;
         }
-        let old_constants = old_body
-            .as_mut()
-            .map_or_else(crate::memory::PackedConstants::default, |p| {
-                std::mem::take(&mut p.constant_pool)
-            });
         // The large entry function has no later siblings that can use its
         // constant workspace. Keep reusable buffers for small source loads.
         let constants = if NUMERIC_TABLE
@@ -1052,28 +1086,22 @@ impl<'a, 'b> Compiler<'a, 'b> {
         } else {
             f.constants.finish_reusing(old_constants)?
         };
+        let gc_maps = if f.gc_maps.is_empty() && f.gc_narrow.is_empty() {
+            RegisterMaps::Prefix {
+                start: f.gc_prefix_start,
+                len: f.gc_prefix_len,
+            }
+        } else if f.gc_maps.is_empty() {
+            Self::finish_narrow_gc_maps(f, old_gc_maps)?
+        } else {
+            Self::finish_wide_gc_maps(f, old_gc_maps)?
+        };
         Self::push_prototype(
             &mut self.prototypes,
             Prototype::new(
                 PrototypeBody {
                     instructions,
-                    gc_maps: if f.gc_maps.is_empty() && f.gc_narrow.is_empty() {
-                        RegisterMaps::Prefix {
-                            start: f.gc_prefix_start,
-                            len: f.gc_prefix_len,
-                        }
-                    } else if f.gc_maps.is_empty() {
-                        let old_maps = old_body
-                            .as_mut()
-                            .map(|body| std::mem::take(&mut body.gc_maps));
-                        let old_narrow = match old_maps {
-                            Some(RegisterMaps::Narrow(maps)) => Some(maps),
-                            _ => None,
-                        };
-                        RegisterMaps::Narrow(copy_boxed(&f.gc_narrow, old_narrow)?)
-                    } else {
-                        Self::finish_wide_gc_maps(f, old_body.as_mut())?
-                    },
+                    gc_maps,
                     constant_pool: constants,
                     registers: f.max.max(f.debug_stack).max(2),
                     params: f.params,
@@ -1226,12 +1254,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
     #[inline(never)]
     fn finish_wide_gc_maps(
         f: &Function,
-        old_body: Option<&mut PrototypeBody>,
+        old_maps: RegisterMaps,
     ) -> Result<RegisterMaps, Error> {
-        let old_maps = old_body.map(|body| std::mem::take(&mut body.gc_maps));
         if f.max <= 64 {
             let maps = match old_maps {
-                Some(RegisterMaps::Narrow(mut maps)) if maps.len() == f.gc_maps.len() => {
+                RegisterMaps::Narrow(mut maps) if maps.len() == f.gc_maps.len() => {
                     for (target, source) in maps.iter_mut().zip(&f.gc_maps) {
                         *target = source[0];
                     }
@@ -1246,7 +1273,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Ok(RegisterMaps::Narrow(maps))
         } else {
             let old_maps = match old_maps {
-                Some(RegisterMaps::Owned(maps)) => Some(maps),
+                RegisterMaps::Owned(maps) => Some(maps),
                 _ => None,
             };
             Ok(RegisterMaps::Owned(copy_boxed(&f.gc_maps, old_maps)?))
@@ -1357,7 +1384,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
     }
     fn close(&mut self, base: u16) -> Result<(), Error> {
         if base < self.function.max {
-            self.emit(Op::Close, base as u8, 0, 0)?;
+            self.emit_direct(Op::Close, base as u8, 0, 0)?;
         }
         Ok(())
     }
@@ -1797,6 +1824,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
             number
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn too_many_constants(&self) -> Error {
+        self.error(ErrorKind::Limit, "too many constants")
+    }
     #[inline(never)]
     fn constant(&mut self, mut k: Constant) -> Result<u32, Error> {
         if let Constant::Number(number) = &mut k {
@@ -1805,13 +1837,35 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.function
             .constants
             .intern_with_binder(k, self.binder.as_deref_mut())?
-            .ok_or_else(|| self.error(ErrorKind::Limit, "too many constants"))
+            .ok_or_else(|| self.too_many_constants())
     }
     fn string_constant<'c>(&mut self, spelling: impl Into<LexemeView<'c>>) -> Result<u32, Error> {
         self.function
             .constants
             .source_string_with_binder(spelling.into(), self.source, self.binder.as_deref_mut())?
-            .ok_or_else(|| self.error(ErrorKind::Limit, "too many constants"))
+            .ok_or_else(|| self.too_many_constants())
+    }
+    #[inline]
+    fn direct_string_constant<'c>(
+        &mut self,
+        spelling: impl Into<LexemeView<'c>>,
+    ) -> Result<u32, Error> {
+        let view = spelling.into();
+        debug_assert!(view.string_slot().is_none());
+        self.function
+            .constants
+            .string_with_binder(view.bytes(self.source), self.binder.as_deref_mut())?
+            .ok_or_else(|| self.too_many_constants())
+    }
+    #[inline]
+    fn load_direct_string<'c>(
+        &mut self,
+        dst: u8,
+        spelling: impl Into<LexemeView<'c>>,
+    ) -> Result<(), Error> {
+        let id = self.direct_string_constant(spelling)?;
+        self.emit_direct(Op::Load, dst, 0, id)?;
+        Ok(())
     }
     fn load_string<'c>(
         &mut self,
@@ -1819,7 +1873,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         spelling: impl Into<LexemeView<'c>>,
     ) -> Result<(), Error> {
         let id = self.string_constant(spelling)?;
-        self.emit(Op::Load, dst, 0, id)?;
+        self.emit_direct(Op::Load, dst, 0, id)?;
         Ok(())
     }
     fn load(&mut self, dst: u8, k: Constant) -> Result<(), Error> {
@@ -1828,7 +1882,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             && self.function.loops.is_empty()
             && self.function.debug_named[usize::from(dst) / 64] & (1u64 << (dst % 64)) == 0;
         let id = self.constant(k)?;
-        self.emit(Op::Load, dst, u16::from(initial_nil), id)?;
+        self.emit_direct(Op::Load, dst, u16::from(initial_nil), id)?;
         if initial_nil {
             self.debug_line(0)?;
         }

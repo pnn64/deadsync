@@ -50,7 +50,7 @@ impl Frontend<'_, '_, '_> {
                 Kind::Name => {
                     let name = self.name()?;
                     if self.take(Kind::Assign)? {
-                        let key = self.compiler.string_constant(&name)?;
+                        let key = self.compiler.direct_string_constant(&name)?;
                         (
                             Some(((RK + key) as u16, scratch)),
                             self.value_expression(scratch, 0, depth + 1)?,

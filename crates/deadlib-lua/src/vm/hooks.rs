@@ -68,6 +68,19 @@ pub(super) struct Hooks {
     last: Option<(u16, u32)>,
     skip: Option<(u16, u32)>,
 }
+impl Hooks {
+    #[inline]
+    pub(super) fn needs_trim(&self) -> bool {
+        self.running.is_some()
+            || self.enter.is_some()
+            || self.tail.is_some()
+            || self.skip.is_some()
+            || self.last.is_some()
+            || self.yield_owner.is_some()
+            || self.resumed_top.is_some()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) enum Callback {
     None,

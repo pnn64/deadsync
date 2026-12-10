@@ -571,6 +571,28 @@ pub(crate) struct Ast {
 }
 
 impl Ast {
+    pub(crate) const EMPTY: Self = Self {
+        exprs: crate::memory::AstBuffer::new(),
+        methods: crate::memory::AstBuffer::new(),
+        owned_expr_text: crate::memory::AstBuffer::new(),
+        folded_numbers: crate::memory::AstBuffer::new(),
+        stmts: crate::memory::AstBuffer::new(),
+        owned_stmt_text: false,
+        ids: crate::memory::AstBuffer::new(),
+        names: crate::memory::AstBuffer::new(),
+        fields: crate::memory::AstBuffer::new(),
+        overflow_fields: Vec::new(),
+        number_records: Vec::new(),
+        arms: crate::memory::AstBuffer::new(),
+        body: Span { start: 0, len: 0 },
+        end_line: 0,
+        entry_code_adjustment: 0,
+        constant_operands: crate::memory::AstBuffer::new(),
+        root_zero_sign: None,
+        functions: crate::memory::AstBuffer::new(),
+        root_stack: 0,
+    };
+
     #[inline]
     fn try_push_expr(&mut self, value: (Expr, SourceSpan)) -> Result<(), Error> {
         self.exprs.try_push(value)

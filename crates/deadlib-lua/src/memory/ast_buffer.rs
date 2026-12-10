@@ -26,12 +26,7 @@ unsafe impl<T: Sync> Sync for AstBuffer<T> {}
 
 impl<T> Default for AstBuffer<T> {
     fn default() -> Self {
-        assert_ne!(size_of::<T>(), 0);
-        Self {
-            pointer: NonNull::dangling(),
-            len: 0,
-            capacity: 0,
-        }
+        Self::new()
     }
 }
 impl<T: fmt::Debug> fmt::Debug for AstBuffer<T> {
@@ -42,6 +37,14 @@ impl<T: fmt::Debug> fmt::Debug for AstBuffer<T> {
 
 impl<T> AstBuffer<T> {
     const BORROWED: usize = 1 << (usize::BITS - 1);
+    pub(crate) const fn new() -> Self {
+        const { assert!(size_of::<T>() != 0) };
+        Self {
+            pointer: NonNull::dangling(),
+            len: 0,
+            capacity: 0,
+        }
+    }
     #[inline]
     fn borrowed(&self) -> bool {
         self.capacity & Self::BORROWED != 0
