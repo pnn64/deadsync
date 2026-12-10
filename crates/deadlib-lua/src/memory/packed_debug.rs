@@ -211,6 +211,7 @@ impl PackedDebug {
         )
     }
 
+    #[inline(never)]
     pub(crate) fn try_replace_with_lines_reusing_calls(
         &mut self,
         upvalues: &mut Vec<DebugName>,

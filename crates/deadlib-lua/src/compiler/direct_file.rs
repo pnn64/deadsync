@@ -38,6 +38,7 @@ type ParseResult<T> = Result<T, DirectError>;
 
 impl From<Error> for DirectError {
     #[cold]
+    #[inline(never)]
     fn from(error: Error) -> Self {
         if error.kind() == ErrorKind::Memory {
             debug_assert_eq!(error, Error::memory());
@@ -267,9 +268,13 @@ fn emit_admitted_file<'b>(
         );
         attach(&mut c.prototypes, &mut prototype_workspace);
     }
-    let emitted = match parser.emit_root() {
-        Ok(()) => true,
-        Err(DirectError::Memory) => return Err(Error::memory()),
+    let outcome: Result<Option<(u32, Box<[u8]>)>, Error> = match parser.emit_root() {
+        Ok(()) => match parser.publish(&mut spare.code) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(DirectError::Memory) => Err(Error::memory()),
+            Err(DirectError::Fallback) => Ok(None),
+        },
+        Err(DirectError::Memory) => Err(Error::memory()),
         Err(DirectError::Fallback) => {
             #[cfg(test)]
             eprintln!(
@@ -284,29 +289,43 @@ fn emit_admitted_file<'b>(
                         .min(48)]
                 )
             );
-            false
+            Ok(None)
         }
-    };
-    let entry = if emitted {
-        match parser.publish(&mut spare.code) {
-            Ok(entry) => Some(entry),
-            Err(DirectError::Memory) => return Err(Error::memory()),
-            Err(DirectError::Fallback) => None,
-        }
-    } else {
-        None
     };
     let mut compiler = parser.compiler;
-    if entry.is_none() && !compiler.parents.is_empty() {
+    if !matches!(outcome, Ok(Some(_))) {
+        recover_failed_compiler(&mut compiler);
+    }
+    detach_root_compiler(&mut compiler);
+    // Reuse the original sibling pool, rather than appending a new
+    // collection of child buffers on every complete file load.
+    let pushed = compiler.spare.try_push(compiler.function);
+    spare.functions = compiler.spare;
+    debug_assert!(compiler.parents.is_empty());
+    spare.parents = compiler.parents;
+    spare.names = compiler.names;
+    pushed?;
+    let Some((entry, name_storage)) = outcome? else {
+        return Ok(None);
+    };
+    finalize_direct_file_program(&mut compiler.prototypes, entry, name, name_storage)
+}
+
+#[cold]
+#[inline(never)]
+fn recover_failed_compiler(compiler: &mut Compiler<'_, '_>) {
+    if !compiler.parents.is_empty() {
         // A failed parse may still be in a child. The parked root is
         // the only function with borrowed storage, and is the one
         // returned as the next compiler's root after clearing it.
         compiler.function = compiler.parents.remove(0);
         compiler.parents.clear();
     }
-    if entry.is_none() {
-        compiler.function.reset();
-    }
+    compiler.function.reset();
+}
+
+#[inline(never)]
+fn detach_root_compiler(compiler: &mut Compiler<'_, '_>) {
     compiler.function.code.detach();
     compiler.function.constants.detach_workspace();
     compiler.function.locals.detach();
@@ -317,18 +336,17 @@ fn emit_admitted_file<'b>(
     compiler.function.debug_calls.detach();
     compiler.function.debug_locals.detach();
     compiler.names.detach();
-    // Reuse the original sibling pool, rather than appending a new
-    // collection of child buffers on every complete file load.
-    compiler.spare.try_push(compiler.function)?;
-    spare.functions = compiler.spare;
-    debug_assert!(compiler.parents.is_empty());
-    spare.parents = compiler.parents;
-    spare.names = compiler.names;
-    let Some((entry, name_storage)) = entry else {
-        return Ok(None);
-    };
+}
+
+#[inline(never)]
+fn finalize_direct_file_program(
+    prototypes: &mut crate::memory::AstBuffer<Prototype>,
+    entry: u32,
+    name: ChunkName<'_>,
+    name_storage: Box<[u8]>,
+) -> Result<Option<Program>, Error> {
     let program = Program::try_new_reusing_name(
-        compiler.prototypes.try_into_owned()?,
+        std::mem::take(prototypes).try_into_owned()?,
         entry,
         name,
         name_storage,
@@ -511,6 +529,7 @@ impl Frontend<'_, '_> {
         Ok(register)
     }
 
+    #[inline(never)]
     fn advance(&mut self) -> ParseResult<()> {
         self.previous_line = self.token.end_line;
         Ok(self
@@ -1115,6 +1134,7 @@ impl Frontend<'_, '_> {
 
     // A parenthesized value or the result of a call is a new prefix value.
     // Keep the call name unknown except for any subsequent named field.
+    #[inline(never)]
     fn file_suffix(&mut self, mut value: Value, dst: u8, depth: u8) -> ParseResult<Value> {
         let mut field = None;
         let mut unnamed_index = false;
@@ -1537,6 +1557,56 @@ impl Frontend<'_, '_> {
         Ok(left)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn concat_tail(
+        &mut self,
+        left: &mut Expression,
+        dst: u8,
+        right_power: u8,
+        depth: u8,
+        op_line: u32,
+    ) -> ParseResult<Option<(u8, u8, Op)>> {
+        // Both operands are copied into consecutive temporaries.
+        // This is not an RK arithmetic instruction: metamethods
+        // can observe every operand's evaluation order.
+        self.compiler.line = op_line;
+        self.write(*left, dst)?;
+        let saved = self.compiler.function.next;
+        let right = self.alloc()?;
+        let operator = self.expression_into(right, right_power, depth + 1, left)?;
+        let chain = left.concat && left.yes.is_empty() && left.no.is_empty();
+        self.compiler.line = self.previous_line;
+        self.write(*left, right)?;
+        let c = &mut self.compiler;
+        if chain
+            && let Some(tail) = c.function.code.last().copied()
+            && (tail.op == Op::ConcatRange
+                || (tail.op == Op::Concat && tail.c == u32::from(tail.b) + 1))
+            && tail.a == right
+            && tail.b == u16::from(dst) + 1
+        {
+            let pc = c.function.code.len() - 1;
+            c.function.code[pc].instruction = Instruction {
+                op: Op::ConcatRange,
+                a: dst,
+                b: u16::from(dst),
+                c: tail.c,
+            };
+            c.live_register(u16::from(dst));
+            let after = c.live_map()?;
+            c.function.set_after_map(pc, after)?;
+            c.function.set_code_line(pc, c.line)?;
+            c.debug_line(c.line)?;
+        } else {
+            c.emit_direct(Op::Concat, dst, u16::from(dst), u32::from(right))?;
+        }
+        c.reset(saved);
+        *left = Value::Register(dst).into();
+        left.concat = true;
+        Ok(operator)
+    }
+
     fn expression_tail_into(
         &mut self,
         left: &mut Expression,
@@ -1556,43 +1626,7 @@ impl Frontend<'_, '_> {
             }
             self.advance()?;
             if op == Op::Concat {
-                // Both operands are copied into consecutive temporaries.
-                // This is not an RK arithmetic instruction: metamethods
-                // can observe every operand's evaluation order.
-                self.compiler.line = op_line;
-                self.write(*left, dst)?;
-                let saved = self.compiler.function.next;
-                let right = self.alloc()?;
-                operator = self.expression_into(right, right_power, depth + 1, left)?;
-                let chain = left.concat && left.yes.is_empty() && left.no.is_empty();
-                self.compiler.line = self.previous_line;
-                self.write(*left, right)?;
-                let c = &mut self.compiler;
-                if chain
-                    && let Some(tail) = c.function.code.last().copied()
-                    && (tail.op == Op::ConcatRange
-                        || (tail.op == Op::Concat && tail.c == u32::from(tail.b) + 1))
-                    && tail.a == right
-                    && tail.b == u16::from(dst) + 1
-                {
-                    let pc = c.function.code.len() - 1;
-                    c.function.code[pc].instruction = Instruction {
-                        op: Op::ConcatRange,
-                        a: dst,
-                        b: u16::from(dst),
-                        c: tail.c,
-                    };
-                    c.live_register(u16::from(dst));
-                    let after = c.live_map()?;
-                    c.function.set_after_map(pc, after)?;
-                    c.function.set_code_line(pc, c.line)?;
-                    c.debug_line(c.line)?;
-                } else {
-                    c.emit_direct(Op::Concat, dst, u16::from(dst), u32::from(right))?;
-                }
-                c.reset(saved);
-                *left = Value::Register(dst).into();
-                left.concat = true;
+                operator = self.concat_tail(left, dst, right_power, depth, op_line)?;
                 continue;
             }
             if matches!(
@@ -1948,6 +1982,7 @@ impl Frontend<'_, '_> {
         Ok(self.compiler.bind(name.bytes(self.compiler.source), dst)?)
     }
 
+    #[inline(never)]
     fn global_function(&mut self, depth: u8) -> ParseResult<()> {
         let line = self.token.line;
         self.advance()?;
@@ -2091,6 +2126,7 @@ impl Frontend<'_, '_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn local_list(&mut self, first: Lexeme, depth: u8) -> ParseResult<()> {
         let mut names = [const { None }; MAX_LOCAL_NAMES];
         names[0] = Some(first);
@@ -2172,6 +2208,7 @@ impl Frontend<'_, '_> {
         Ok((key, field))
     }
 
+    #[inline(never)]
     fn indexed_assignment(&mut self, target: Value, depth: u8) -> ParseResult<()> {
         let saved = self.compiler.function.next;
         let (table, key, field) = self.index_target(target, depth)?;
@@ -2331,6 +2368,7 @@ impl Frontend<'_, '_> {
         )
     }
 
+    #[inline(never)]
     fn assign_targets(&mut self, first: Target, saved: u16, depth: u8) -> ParseResult<()> {
         let mut targets = [Target::Local(0); MAX_LOCAL_NAMES];
         targets[0] = first;
@@ -2579,6 +2617,7 @@ impl Frontend<'_, '_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn while_statement(&mut self, depth: u8) -> ParseResult<()> {
         self.advance()?;
         let head = self.compiler.function.code.len() as u32;
@@ -2618,6 +2657,7 @@ impl Frontend<'_, '_> {
         value
     }
 
+    #[inline(never)]
     fn numeric_for_statement(&mut self, depth: u8) -> ParseResult<()> {
         let line = self.token.line;
         self.advance()?;

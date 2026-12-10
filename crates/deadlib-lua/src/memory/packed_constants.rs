@@ -140,6 +140,14 @@ impl PackedConstants {
     fn clear(&mut self) {
         let count = std::mem::take(&mut self.count);
         self.string_bytes = 0;
+        if count != 0 {
+            self.drop_values(count);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_values(&mut self, count: usize) {
         // SAFETY: these initialized constants are exclusively owned here.
         unsafe {
             ptr::drop_in_place(ptr::slice_from_raw_parts_mut(

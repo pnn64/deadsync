@@ -224,6 +224,8 @@ fn ctype() -> Option<RwLockReadGuard<'static, CharacterRules>> {
     // A locale change can publish C before this reader acquires the lock.
     (!CTYPE_C.load(AtomicOrdering::Relaxed)).then_some(values)
 }
+#[cold]
+#[inline(never)]
 fn mask(byte: u8) -> u32 {
     ctype().map_or(0, |values| values.table[usize::from(byte)] >> 16)
 }

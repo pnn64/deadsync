@@ -1613,10 +1613,6 @@ impl Vm {
         wanted: u32,
         tail: bool,
     ) -> Result<Option<Option<usize>>, Error> {
-        use std::ffi::OsStr;
-        use std::os::fd::AsRawFd;
-        use std::os::unix::ffi::OsStrExt;
-
         let memory = self.registers.memory();
         if !memory.uses_global_allocator()
             || memory.budget_usage().is_some()
@@ -1652,36 +1648,12 @@ impl Vm {
         name_buf[0] = b'@';
         name_buf[1..1 + path.len()].copy_from_slice(path);
         let name = &name_buf[..1 + path.len()];
-        let Ok(file) = std::fs::File::open(OsStr::from_bytes(&name[1..])) else {
-            return Ok(None);
-        };
-        let Ok(meta) = file.metadata() else {
-            return Ok(None);
-        };
-        if !meta.is_file() || !(512..=16 * 1024).contains(&meta.len()) {
-            return Ok(None);
-        }
+        let cpath = &name_buf[1..2 + path.len()];
         let mut storage = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 1024 + 1];
-        let mut filled = 0usize;
-        let fd = file.as_raw_fd();
-        loop {
-            match io::read_uninit_fd(fd, &mut storage[filled..]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    filled += n;
-                    if filled > 16 * 1024 {
-                        return Ok(None);
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Ok(None),
-            }
-        }
-        drop(file);
-        if filled < 512 {
+        let Some(filled) = io::read_small_regular_file(cpath, 512, 16 * 1024, &mut storage) else {
             return Ok(None);
-        }
-        // SAFETY: `0..filled` bytes were initialized by `read_uninit_fd`.
+        };
+        // SAFETY: `0..filled` bytes were initialized by `read_small_regular_file`.
         let src = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), filled) };
         if matches!(src[0], b'#' | 27) || source_templates::Preamble::scan(src).is_some() {
             return Ok(None);

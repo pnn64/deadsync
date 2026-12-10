@@ -243,6 +243,7 @@ impl Constants {
         self.finish_reusing(PackedConstants::default())
     }
 
+    #[inline(never)]
     pub fn finish_reusing(&mut self, mut pool: PackedConstants) -> Result<PackedConstants, Error> {
         pool.try_replace(&mut self.values, &self.strings)?;
         self.clear();
