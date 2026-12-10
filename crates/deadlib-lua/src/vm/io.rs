@@ -34,6 +34,8 @@ pub(super) fn stderr_write(bytes: &[u8]) {
         let _ = stdio::write_all(2, bytes);
     }
 }
+#[cfg(unix)]
+pub(super) use stdio::read_uninit_fd;
 pub(super) use stream::LINE_BUFFER;
 use stream::Resource;
 pub(super) use stream::Stream;

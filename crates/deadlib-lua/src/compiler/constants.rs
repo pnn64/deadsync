@@ -351,17 +351,15 @@ impl Constants {
     pub fn intern(&mut self, value: Constant) -> Result<Option<u32>, Error> {
         self.intern_with_binder(value, None)
     }
-    pub fn intern_with_binder(
+    #[cold]
+    #[inline(never)]
+    fn intern_string_constant(
         &mut self,
         value: Constant,
         binder: Option<&mut (dyn ConstantBinder + '_)>,
     ) -> Result<Option<u32>, Error> {
-        let key = Key::from_constant(&value, &[]);
-        if matches!(key, Key::String(_)) {
-            self.enable_string_lookup();
-        }
-        let entry = match key {
-            Key::Number(value) => self.lookup(value)?,
+        self.enable_string_lookup();
+        let entry = match Key::from_constant(&value, &[]) {
             Key::String(bytes) => self.lookup(bytes)?,
             key => self.lookup(key)?,
         };
@@ -369,18 +367,44 @@ impl Constants {
             Entry::Present(id) => Ok(Some(id)),
             Entry::Vacant(slot, tag) => {
                 let bound = match binder {
-                    Some(binder) => Some(match &value {
-                        Constant::Nil => Value::Nil,
-                        Constant::Boolean(v) => Value::Boolean(*v),
-                        Constant::Number(v) => Value::Number(*v),
-                        Constant::String(_)
-                        | Constant::PooledString { .. }
-                        | Constant::SharedString(_) => binder.intern_string(
-                            value.string(&self.strings).expect("constant string"),
-                        )?,
-                    }),
+                    Some(binder) => Some(binder.intern_string(
+                        value.string(&self.strings).expect("constant string"),
+                    )?),
                     None => None,
                 };
+                let id = self.append(value, slot, tag)?;
+                if id.is_some()
+                    && let Some(bound) = bound
+                {
+                    self.bound.try_push(bound)?;
+                }
+                Ok(id)
+            }
+        }
+    }
+
+    pub fn intern_with_binder(
+        &mut self,
+        value: Constant,
+        binder: Option<&mut (dyn ConstantBinder + '_)>,
+    ) -> Result<Option<u32>, Error> {
+        let entry = match &value {
+            Constant::Number(number) => self.lookup(*number)?,
+            Constant::Nil => self.lookup(Key::Nil)?,
+            Constant::Boolean(flag) => self.lookup(Key::Boolean(*flag))?,
+            Constant::String(_) | Constant::PooledString { .. } | Constant::SharedString(_) => {
+                return self.intern_string_constant(value, binder);
+            }
+        };
+        match entry {
+            Entry::Present(id) => Ok(Some(id)),
+            Entry::Vacant(slot, tag) => {
+                let bound = binder.map(|_| match &value {
+                    Constant::Nil => Value::Nil,
+                    Constant::Boolean(v) => Value::Boolean(*v),
+                    Constant::Number(v) => Value::Number(*v),
+                    _ => unreachable!(),
+                });
                 let id = self.append(value, slot, tag)?;
                 if id.is_some()
                     && let Some(bound) = bound
@@ -428,6 +452,13 @@ impl Constants {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn append_owned_string(&mut self, bytes: &[u8], slot: usize, tag: u32) -> Result<Option<u32>, Error> {
+        let value = Constant::try_string(bytes)?;
+        self.append(value, slot, tag)
+    }
+
     fn append_string(&mut self, bytes: &[u8], slot: usize, tag: u32) -> Result<Option<u32>, Error> {
         if bytes.len() >= 4096
             && let Some(value) = self.shared_string(bytes)?
@@ -435,19 +466,21 @@ impl Constants {
             return self.append(value, slot, tag);
         }
         let start = self.strings.len();
-        let end = start
+        let Some(end) = start
             .checked_add(bytes.len())
-            .and_then(|end| u32::try_from(end).ok());
-        let value = if let Some(end) = end {
-            self.strings.try_extend_from_slice(bytes)?;
+            .and_then(|end| u32::try_from(end).ok())
+        else {
+            return self.append_owned_string(bytes, slot, tag);
+        };
+        self.strings.try_extend_from_slice(bytes)?;
+        self.append(
             Constant::PooledString {
                 start: start as u32,
                 end,
-            }
-        } else {
-            Constant::try_string(bytes)?
-        };
-        self.append(value, slot, tag)
+            },
+            slot,
+            tag,
+        )
     }
 
     #[cold]

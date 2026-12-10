@@ -1569,6 +1569,209 @@ impl Vm {
         result?;
         Ok((!bytes.is_empty()).then_some(bytes))
     }
+    #[cfg(unix)]
+    #[cold]
+    #[inline(never)]
+    fn compile_direct_file_fallback(
+        &mut self,
+        src: &[u8],
+        name: &[u8],
+        depth: usize,
+        parse_locale: u64,
+    ) -> Result<Option<FunctionId>, Error> {
+        let mut parser = crate::parser::Parser::try_new_in(&mut self.compile_spare.parser, depth)?;
+        match crate::compiler::compile_closed_statements(
+            &mut parser,
+            src,
+            ChunkName::Bytes(name),
+            &mut self.compile_spare.compiler,
+            parse_locale,
+        ) {
+            Ok(program) => {
+                self.compile_spare
+                    .parser
+                    .keep_ast(parser.take_reader_input());
+                parser.recycle(&mut self.compile_spare.parser);
+                self.load_fresh(&program).map(Some)
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Direct single-step fast path for regular local files called via
+    /// `dofile`/`loadfile` when unhooked, unbudgeted, and using the global
+    /// allocator. Bypasses `io::Stream`, `self.io.files`, `Loading`, and
+    /// `file_load_step`; falls back seamlessly on any error or edge case.
+    #[cfg(unix)]
+    #[inline(never)]
+    #[allow(unsafe_code)]
+    pub(super) fn try_direct_file_call(
+        &mut self,
+        id: u64,
+        call: usize,
+        count: usize,
+        wanted: u32,
+        tail: bool,
+    ) -> Result<Option<Option<usize>>, Error> {
+        use std::ffi::OsStr;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        let memory = self.registers.memory();
+        if !memory.uses_global_allocator()
+            || memory.budget_usage().is_some()
+            || crate::memory::compilation::active()
+        {
+            return Ok(None);
+        }
+        let owner = self.frames.len();
+        let depth = usize::from(self.native_calls_for(self.thread, owner));
+        if depth > 96 {
+            return Ok(None);
+        }
+        let next_barriers = self
+            .frames
+            .last()
+            .map_or(1, |f| f.barriers.saturating_add(1));
+        if id == DO_FILE {
+            let thread = &self.threads[slot_index(self.thread.0)];
+            if usize::from(next_barriers) + usize::from(thread.depth) >= 198
+                || thread.native_bias != 0
+            {
+                return Ok(None);
+            }
+        }
+        let Value::String(path_id) = self.registers[call + 1] else {
+            return Ok(None);
+        };
+        let path = io::c_bytes(&self.strings.bytes[slot_index(path_id.0)]);
+        if path.is_empty() || path.len() >= 127 {
+            return Ok(None);
+        }
+        let mut name_buf = [0u8; 128];
+        name_buf[0] = b'@';
+        name_buf[1..1 + path.len()].copy_from_slice(path);
+        let name = &name_buf[..1 + path.len()];
+        let Ok(file) = std::fs::File::open(OsStr::from_bytes(&name[1..])) else {
+            return Ok(None);
+        };
+        let Ok(meta) = file.metadata() else {
+            return Ok(None);
+        };
+        if !meta.is_file() || !(512..=16 * 1024).contains(&meta.len()) {
+            return Ok(None);
+        }
+        let mut storage = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 1024 + 1];
+        let mut filled = 0usize;
+        let fd = file.as_raw_fd();
+        loop {
+            match io::read_uninit_fd(fd, &mut storage[filled..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    filled += n;
+                    if filled > 16 * 1024 {
+                        return Ok(None);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Ok(None),
+            }
+        }
+        drop(file);
+        if filled < 512 {
+            return Ok(None);
+        }
+        // SAFETY: `0..filled` bytes were initialized by `read_uninit_fd`.
+        let src = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), filled) };
+        if matches!(src[0], b'#' | 27) || source_templates::Preamble::scan(src).is_some() {
+            return Ok(None);
+        }
+        let mut bound_storage = [const { std::mem::MaybeUninit::<Value>::uninit() }; 256];
+        let mut bound = crate::memory::AstBuffer::default();
+        struct BoundGuard<'a>(&'a mut crate::memory::AstBuffer<Value>);
+        impl Drop for BoundGuard<'_> {
+            fn drop(&mut self) {
+                self.0.clear();
+                self.0.detach();
+            }
+        }
+        let bound = BoundGuard(&mut bound);
+        // SAFETY: BoundGuard clears and detaches before bound_storage drops.
+        unsafe {
+            bound.0.attach(
+                std::ptr::NonNull::new(bound_storage.as_mut_ptr().cast()).unwrap(),
+                bound_storage.len(),
+            );
+        }
+        let parse_locale = crate::locale::revision();
+        let direct = {
+            let mut binder = VmConstantBinder {
+                strings: &mut self.strings,
+                cache: &mut self.compile_spare.constant_strings,
+                values: bound.0,
+            };
+            crate::compiler::compile_direct_file_bound(
+                src,
+                ChunkName::Bytes(name),
+                &mut self.compile_spare.compiler,
+                Some(&mut binder),
+            )
+        };
+        let function = match direct {
+            Ok(Some(program)) if parse_locale == crate::locale::revision() => {
+                let bound_fn = self.load_fresh_prebuilt(&program, bound.0);
+                drop(bound);
+                match bound_fn {
+                    Ok(function) => function,
+                    Err(_) => return Ok(None),
+                }
+            }
+            Ok(_) => {
+                drop(bound);
+                let Some(function) =
+                    self.compile_direct_file_fallback(src, name, depth, parse_locale)?
+                else {
+                    return Ok(None);
+                };
+                function
+            }
+            Err(_) => {
+                drop(bound);
+                return Ok(None);
+            }
+        };
+        if id == LOAD_FILE {
+            self.registers[call] = Value::Function(function);
+            return Ok(Some(Some(1)));
+        }
+        let base = self.registers.len();
+        let chunk_call = base + count;
+        let end = chunk_call + 1;
+        self.reserve_registers(end)?;
+        self.resize_registers(end);
+        self.registers.copy_within(call + 1..call + 1 + count, base);
+        self.registers[chunk_call] = Value::Function(function);
+        self.push_record(frame! {
+            function: FrameKind::Native(DO_FILE),
+            pc: 4,
+            base,
+            stack_start: base,
+            result: call,
+            wanted: if tail {
+                FRAME_OPEN
+            } else {
+                frame_wanted(wanted)
+            },
+            barriers: next_barriers,
+            vararg_start: base,
+            vararg_count: count as u32,
+            tail_calls: 0,
+            c_level_bias: 0,
+        });
+        self.push_frame(function, chunk_call, 0, OPEN)?;
+        Ok(Some(None))
+    }
+
     #[cfg(not(windows))]
     #[inline(never)]
     #[allow(unsafe_code)]

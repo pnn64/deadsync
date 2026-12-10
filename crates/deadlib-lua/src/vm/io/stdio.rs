@@ -71,6 +71,21 @@ mod unix {
         };
         result(count)
     }
+    pub(in crate::vm) fn read_uninit_fd(
+        fd: c_int,
+        bytes: &mut [std::mem::MaybeUninit<u8>],
+    ) -> io::Result<usize> {
+        // SAFETY: caller passes an open fd and exclusive writable storage live
+        // for this synchronous read, with length clamped to ssize_t.
+        let count = unsafe {
+            read_fd(
+                fd,
+                bytes.as_mut_ptr().cast(),
+                bytes.len().min(isize::MAX as usize),
+            )
+        };
+        result(count)
+    }
     pub(in crate::vm::io) fn write(kind: usize, bytes: &[u8]) -> io::Result<usize> {
         // SAFETY: kind is stdout/stderr; bytes stays live for the call. The
         // borrowed descriptor is not closed or retained beyond the operation.
@@ -93,6 +108,8 @@ mod unix {
 }
 #[cfg(unix)]
 pub(super) use unix::{is_terminal, read as read_raw, write as write_raw};
+#[cfg(unix)]
+pub(in crate::vm) use unix::read_uninit_fd;
 
 #[cfg(not(any(unix, windows)))]
 pub(super) fn is_terminal(_: usize) -> bool {

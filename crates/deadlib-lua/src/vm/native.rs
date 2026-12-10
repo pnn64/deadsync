@@ -130,6 +130,19 @@ impl Vm {
                 if let Some(actual) = actual {
                     return Ok(Some(actual));
                 }
+                #[cfg(unix)]
+                if matches!(id, DO_FILE | LOAD_FILE)
+                    && count >= 1
+                    && matches!(self.registers[call + 1], Value::String(_))
+                    && self.hooks.mask == 0
+                    && self.budget.is_none()
+                    && self.loads.is_empty()
+                    && self.scheduled_native(id) == 0
+                    && let Some(outcome) =
+                        self.try_direct_file_call(id, call, count, wanted, tail)?
+                {
+                    return Ok(outcome);
+                }
                 if matches!(
                     id,
                     PCALL
@@ -562,6 +575,10 @@ impl Vm {
             LOAD_READER => self.load_step(frame),
             strings::STR_DUMP => self.dump_step(frame),
             os::TIME => self.time_step(frame),
+            DO_FILE if frame.pc == 4 => {
+                let base = frame.base + frame.argc();
+                self.return_frame(frame, base, self.top - base)
+            }
             LOAD_FILE | DO_FILE => self.file_load_step(id, frame),
             CONT_FILE => self.file_load_step(LOAD_FILE, frame),
             id if package::contains(id) => self.package_step(id, frame),
