@@ -51,7 +51,7 @@ fn data(paths: Vec<PathBuf>) -> itg::NoteskinData {
 }
 fn compile_and_roundtrip(game: &str, data: &itg::NoteskinData) {
     let rust = compiler::compile_data(game, data, "same-input", "1.5x, Reverse").unwrap();
-    assert_eq!((rust.loader.version, rust.actors.version), (31, 31));
+    assert_eq!((rust.loader.version, rust.actors.version), (32, 32));
     let output = Fixture::new();
     let path = output.0.join("bundle.bin");
     compiled::save_compiled_bundle(&path, &rust).unwrap();
@@ -83,7 +83,7 @@ fn backend_cutover_invalidates_the_legacy_cache_without_deleting_it() {
         compiler::CompileOutcome::Built
     );
     let current = compiler::load_compiled(&cache, "dance", &data).unwrap();
-    assert_eq!((current.loader.version, current.actors.version), (31, 31));
+    assert_eq!((current.loader.version, current.actors.version), (32, 32));
     assert_ne!(current.source_hash, old_hash);
     assert_eq!(fs::read(&old_path).unwrap(), old_bytes);
     assert_eq!(
