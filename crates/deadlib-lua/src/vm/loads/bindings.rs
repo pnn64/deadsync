@@ -87,10 +87,7 @@ impl BindingPool {
         let [prototype] = &*program.prototypes else {
             return None;
         };
-        if !prototype.debug.upvalue_names().is_empty()
-            || memory.allocator().is_some()
-            || memory.budget_usage().is_some()
-        {
+        if !prototype.debug.upvalue_names().is_empty() || !memory.uses_global_allocator() {
             return None;
         }
         self.buffers

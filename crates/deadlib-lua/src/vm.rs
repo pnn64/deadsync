@@ -1786,6 +1786,7 @@ impl Vm {
         self.publish_loaded_program(program, memory, budget, constants, upvalue_names)
     }
 
+    #[inline(never)]
     fn bind_new_program(&mut self, program: &Program) -> Result<FunctionId, Error> {
         let memory = self.programs.memory().clone();
         let budget = memory.reserve_external(|| program.heap_bytes())?;
@@ -1825,6 +1826,7 @@ impl Vm {
         self.publish_loaded_program(program, memory, budget, constants, upvalue_names)
     }
 
+    #[inline(never)]
     fn publish_loaded_program(
         &mut self,
         program: &Program,

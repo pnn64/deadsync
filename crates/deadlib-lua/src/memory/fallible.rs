@@ -184,10 +184,23 @@ pub(crate) fn repeat<T: Copy>(value: T, count: usize) -> Result<Vec<T>, Error> {
     Ok(out)
 }
 pub(crate) fn boxed<T>(value: T) -> Result<Box<T>, Error> {
-    let slice = vec([value])?.try_into_boxed_slice()?;
-    // SAFETY: the slice owns exactly one initialized T, with the same layout as
-    // Box<T>, including aligned zero-size types. Ownership leaves the slice.
-    Ok(unsafe { Box::from_raw(Box::into_raw(slice).cast::<T>()) })
+    let layout = Layout::new::<T>();
+    if layout.size() == 0 {
+        return Ok(Box::new(value));
+    }
+    if super::compilation::active() {
+        super::compilation::charge(layout.size())?;
+    }
+    // SAFETY: `layout` is non-zero-sized and matches `Box<T>`.
+    let pointer = unsafe { alloc(layout) }.cast::<T>();
+    if pointer.is_null() {
+        return Err(Error::memory());
+    }
+    // SAFETY: `pointer` is freshly allocated and suitably aligned for `T`.
+    unsafe {
+        pointer.write(value);
+        Ok(Box::from_raw(pointer))
+    }
 }
 pub(crate) fn format(arguments: fmt::Arguments<'_>) -> Result<String, Error> {
     struct Writer(String);

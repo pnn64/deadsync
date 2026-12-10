@@ -42,6 +42,7 @@ type ParseResult<T> = Result<T, DirectError>;
 
 impl From<Error> for DirectError {
     #[cold]
+    #[inline(never)]
     fn from(error: Error) -> Self {
         if error.kind() == ErrorKind::Memory {
             debug_assert_eq!(error, Error::memory());

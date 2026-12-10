@@ -70,8 +70,11 @@ impl Prefix<'_> {
 }
 
 impl Preamble {
+    #[inline]
     pub(super) fn scan(source: &[u8]) -> Option<Self> {
-        if source.len() < MIN_SOURCE {
+        if source.len() < MIN_SOURCE
+            || (!matches!(source[0], b'l') && !crate::locale::ascii_space(source[0]))
+        {
             return None;
         }
         Self::scan_prefix(source)
@@ -82,6 +85,7 @@ impl Preamble {
         preamble.function.then_some(preamble)
     }
 
+    #[inline(never)]
     fn scan_prefix(source: &[u8]) -> Option<Self> {
         let mut prefix = Prefix {
             bytes: source,

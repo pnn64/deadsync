@@ -193,11 +193,18 @@ impl DirectScanner {
                 kind
             }
             Kind::Number => {
-                let Some((value, finish)) = decimal_token(input, start, c) else {
-                    return Ok(false);
-                };
-                payload = value.to_bits();
-                end = finish;
+                if input
+                    .get(end)
+                    .is_none_or(|&b| b != 0 && b != b'.' && WORD_CLASS[usize::from(b)] == 0)
+                {
+                    payload = f64::from(c - b'0').to_bits();
+                } else {
+                    let Some((value, finish)) = decimal_token(input, start, c) else {
+                        return Ok(false);
+                    };
+                    payload = value.to_bits();
+                    end = finish;
+                }
                 Kind::Number
             }
             Kind::Byte(_) => match c {
@@ -239,7 +246,7 @@ impl DirectScanner {
                 }
                 b'[' if FILE && !matches!(input.get(end), Some(b'[' | b'=')) => Kind::LBracket,
                 b'.' if FILE => match input.get(end).copied() {
-                    Some(byte) if crate::locale::is_digit(byte) => return Ok(false),
+                    Some(byte) if byte.is_ascii_digit() || byte >= 128 => return Ok(false),
                     Some(b'.' | 0) if matches!(input.get(end + 1), Some(b'.' | 0)) => {
                         end += 2;
                         Kind::Dots

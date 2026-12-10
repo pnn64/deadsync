@@ -876,6 +876,7 @@ impl Vm {
     }
 }
 impl Vm {
+    #[inline(never)]
     pub(super) fn native(&mut self, id: u64, base: usize, count: usize) -> Result<usize, Error> {
         let closure = self.builtin_closure(id);
         let id = if id >= strings::ITERATOR_FIRST {

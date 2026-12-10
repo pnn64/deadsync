@@ -85,6 +85,17 @@ pub(crate) struct Reservation {
     bytes: usize,
 }
 impl Reservation {
+    #[cold]
+    #[inline(never)]
+    fn drop_slow(&mut self) {
+        self.memory
+            .owner()
+            .expect("reserved domain")
+            .lock()
+            .usage
+            .bytes -= self.bytes;
+    }
+
     fn grow(&mut self, bytes: usize) -> Result<(), Error> {
         let owner = self.memory.owner().expect("bounded reservation");
         let mut state = owner.lock();
@@ -103,14 +114,10 @@ impl Reservation {
     }
 }
 impl Drop for Reservation {
+    #[inline]
     fn drop(&mut self) {
         if self.bytes != 0 {
-            self.memory
-                .owner()
-                .expect("reserved domain")
-                .lock()
-                .usage
-                .bytes -= self.bytes;
+            self.drop_slow();
         }
     }
 }
@@ -183,6 +190,7 @@ impl Memory {
         self.owner().is_none()
     }
 
+    #[inline]
     pub(crate) fn reserve_external(
         &self,
         bytes: impl FnOnce() -> usize,
@@ -190,6 +198,16 @@ impl Memory {
         let Some(owner) = self.owner() else {
             return Ok(Reservation::default());
         };
+        self.reserve_external_slow(owner, bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_external_slow(
+        &self,
+        owner: &Owner,
+        bytes: impl FnOnce() -> usize,
+    ) -> Result<Reservation, Error> {
         let mut state = owner.lock();
         let Some(limit) = state.limit else {
             return Ok(Reservation::default());
