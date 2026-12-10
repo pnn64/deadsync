@@ -222,7 +222,77 @@ impl Vm {
         }
         (count, registers.len().div_ceil(64))
     }
+    #[cold]
+    #[inline(never)]
+    fn reserve_gc_live(&mut self, words: usize) -> Result<(), Error> {
+        let before = self.gc.live.capacity();
+        if words > before {
+            let result = self.gc.live.try_reserve(words - self.gc.live.len());
+            self.gc_note_control((self.gc.live.capacity() - before) * size_of::<u64>());
+            result.map_err(|_| self.memory_failure())?;
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub(super) fn reserve_trace_item(
+        &mut self,
+        item: Trace,
+        work: &mut Work,
+        direct_leaves: bool,
+    ) -> Result<(), Error> {
+        let slack = work.capacity() - work.len();
+        match item {
+            // A slice queues at most two edges per slot, a continuation, a
+            // metatable, and host state. The current item frees one slot.
+            Trace::Table(_, _) | Trace::TableAgain(_) | Trace::TableSlice(_, _)
+                if slack >= TABLE_SLICE_WORK =>
+            {
+                return Ok(());
+            }
+            Trace::Function(id, _)
+                if slack
+                    >= self.functions[slot_index(id.0)]
+                        .upvalues
+                        .len()
+                        .saturating_add(2) =>
+            {
+                return Ok(());
+            }
+            Trace::Thread(id, _) | Trace::ThreadAgain(id)
+                if id == self.thread
+                    && self.hooks.hidden.is_empty()
+                    && self.substitutions.is_empty()
+                    && self.sorts.is_empty()
+                    && self.loads.is_empty()
+                    && self.threads[slot_index(id.0)].host_states.is_empty() =>
+            {
+                let needed = self
+                    .registers
+                    .len()
+                    .saturating_add(self.frames.len())
+                    .saturating_add(self.open_upvalues.len())
+                    .saturating_add(3);
+                if slack >= needed {
+                    let words = self.registers.len().div_ceil(64);
+                    if words > self.gc.live.capacity() {
+                        self.reserve_gc_live(words)?;
+                    }
+                    return Ok(());
+                }
+            }
+            Trace::Native(id, _) if id < strings::ITERATOR_FIRST => return Ok(()),
+            Trace::String(_) | Trace::Cell(_) | Trace::CellAgain(_) | Trace::File(_) => {
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.reserve_trace_item_slow(item, work, direct_leaves)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_trace_item_slow(
         &mut self,
         item: Trace,
         work: &mut Work,
@@ -230,13 +300,6 @@ impl Vm {
     ) -> Result<(), Error> {
         let mut words = 0;
         let count = match item {
-            // A slice queues at most two edges per slot, a continuation, a
-            // metatable, and host state. The current item frees one slot.
-            Trace::Table(_, _) | Trace::TableAgain(_) | Trace::TableSlice(_, _)
-                if work.capacity() - work.len() >= TABLE_SLICE_WORK =>
-            {
-                return Ok(());
-            }
             Trace::Table(id, _) | Trace::TableAgain(id) => {
                 self.table_trace_count(id.slot(), 0, true, direct_leaves, work)
             }

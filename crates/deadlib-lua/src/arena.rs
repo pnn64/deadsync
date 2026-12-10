@@ -567,6 +567,37 @@ impl<T> Arena<T> {
     pub fn sweep_some(&mut self, cursor: &mut usize, budget: usize) -> u64 {
         self.sweep_with(cursor, budget, |_, _| {})
     }
+    pub fn sweep_some_cold(&mut self, cursor: &mut usize, budget: usize) -> u64 {
+        self.sweep_with_cold(cursor, budget, |_, _| {})
+    }
+    pub fn sweep_with_cold(
+        &mut self,
+        cursor: &mut usize,
+        budget: usize,
+        before_remove: impl FnMut(&mut Self, usize),
+    ) -> u64 {
+        let end = cursor.saturating_sub(budget);
+        let upper = *cursor;
+        if self.live == 0 || end == upper {
+            *cursor = end;
+            return 0;
+        }
+        if end == 0 && upper == self.values.len() && !self.has_unmarked() {
+            *cursor = 0;
+            return 0;
+        }
+        self.sweep_with_cold_slow(cursor, budget, before_remove)
+    }
+    #[cold]
+    #[inline(never)]
+    fn sweep_with_cold_slow(
+        &mut self,
+        cursor: &mut usize,
+        budget: usize,
+        before_remove: impl FnMut(&mut Self, usize),
+    ) -> u64 {
+        self.sweep_with(cursor, budget, before_remove)
+    }
     pub fn sweep_with(
         &mut self,
         cursor: &mut usize,

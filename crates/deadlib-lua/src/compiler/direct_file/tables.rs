@@ -2,7 +2,7 @@
 use super::*;
 use crate::compiler::expressions::constructor_hint;
 
-impl Frontend<'_, '_> {
+impl Frontend<'_, '_, '_> {
     pub(super) fn table(&mut self, dst: u8, depth: u8) -> ParseResult<Value> {
         if depth >= MAX_DEPTH {
             return Err(DirectError::Fallback);

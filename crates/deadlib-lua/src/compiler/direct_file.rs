@@ -158,21 +158,136 @@ pub(crate) fn compile_direct_file_bound<'b>(
     {
         return Ok(None);
     }
-    emit_admitted_file(source, name, spare, scanner, token, binder)
+    if source.len() <= 4096 {
+        emit_admitted_medium(source, name, spare, scanner, token, binder)
+    } else {
+        emit_admitted_large(source, name, spare, scanner, token, binder)
+    }
+}
+
+struct RootScratch<'a> {
+    const_bound: &'a mut [std::mem::MaybeUninit<crate::Value>],
+    const_strings: &'a mut [std::mem::MaybeUninit<u8>],
+    const_slots: &'a mut [std::mem::MaybeUninit<u32>],
+    narrow_map: &'a mut [std::mem::MaybeUninit<u64>],
+    map_index: &'a mut [std::mem::MaybeUninit<u32>],
+    names: &'a mut [std::mem::MaybeUninit<u8>],
+    locals: &'a mut [std::mem::MaybeUninit<Local>],
+    loops: &'a mut [std::mem::MaybeUninit<(u16, boolean::List)>],
+    calls: &'a mut [std::mem::MaybeUninit<DebugCall>],
+    debug_locals: &'a mut [std::mem::MaybeUninit<DebugLocal>],
+    emission: &'a mut [std::mem::MaybeUninit<Emission>],
+    prototypes: &'a mut [std::mem::MaybeUninit<Prototype>],
+    child: Option<ChildScratch<'a>>,
 }
 
 // Admission must not reserve the large synchronous emitter stack frame.
-// Keep this boundary explicit even under LTO: a file rejected by the cheap
-// shape checks need not probe or initialize any emission scratch pages.
+// Two size-tiered wrappers keep chunks <= 4 KiB well inside L1d and avoid
+// probing unnecessary OS stack pages while sharing one hot emitter body.
+#[inline(never)]
+fn emit_admitted_medium<'b>(
+    source: &[u8],
+    name: ChunkName<'_>,
+    spare: &mut Spare,
+    scanner: DirectScanner,
+    token: DirectToken,
+    binder: Option<&mut (dyn ConstantBinder + 'b)>,
+) -> Result<Option<Program>, Error> {
+    let mut const_bound = [const { std::mem::MaybeUninit::<crate::Value>::uninit() }; 64];
+    let mut const_strings = [const { std::mem::MaybeUninit::<u8>::uninit() }; 640];
+    let mut const_slots = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];
+    let mut narrow_map = [const { std::mem::MaybeUninit::<u64>::uninit() }; 48];
+    let mut map_index = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];
+    let mut names = [const { std::mem::MaybeUninit::<u8>::uninit() }; 320];
+    let mut locals = [const { std::mem::MaybeUninit::<Local>::uninit() }; 48];
+    let mut loops = [const { std::mem::MaybeUninit::<(u16, boolean::List)>::uninit() }; 8];
+    let mut calls = [const { std::mem::MaybeUninit::<DebugCall>::uninit() }; 80];
+    let mut debug_locals = [const { std::mem::MaybeUninit::<DebugLocal>::uninit() }; 48];
+    let mut emission = [const { std::mem::MaybeUninit::<Emission>::uninit() }; 576];
+    let mut prototypes = [const { std::mem::MaybeUninit::<Prototype>::uninit() }; 10];
+    let mut child_storage = MediumChildWorkspace::default();
+    emit_admitted_with_scratch(
+        source,
+        name,
+        spare,
+        scanner,
+        token,
+        binder,
+        RootScratch {
+            const_bound: &mut const_bound,
+            const_strings: &mut const_strings,
+            const_slots: &mut const_slots,
+            narrow_map: &mut narrow_map,
+            map_index: &mut map_index,
+            names: &mut names,
+            locals: &mut locals,
+            loops: &mut loops,
+            calls: &mut calls,
+            debug_locals: &mut debug_locals,
+            emission: &mut emission,
+            prototypes: &mut prototypes,
+            child: Some(child_storage.as_scratch()),
+        },
+    )
+}
+
+#[inline(never)]
+fn emit_admitted_large<'b>(
+    source: &[u8],
+    name: ChunkName<'_>,
+    spare: &mut Spare,
+    scanner: DirectScanner,
+    token: DirectToken,
+    binder: Option<&mut (dyn ConstantBinder + 'b)>,
+) -> Result<Option<Program>, Error> {
+    let mut const_bound = [const { std::mem::MaybeUninit::<crate::Value>::uninit() }; 256];
+    let mut const_strings = [const { std::mem::MaybeUninit::<u8>::uninit() }; 1024];
+    let mut const_slots = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
+    let mut narrow_map = [const { std::mem::MaybeUninit::<u64>::uninit() }; 128];
+    let mut map_index = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
+    let mut names = [const { std::mem::MaybeUninit::<u8>::uninit() }; 1024];
+    let mut locals = [const { std::mem::MaybeUninit::<Local>::uninit() }; 48];
+    let mut loops = [const { std::mem::MaybeUninit::<(u16, boolean::List)>::uninit() }; 16];
+    let mut calls = [const { std::mem::MaybeUninit::<DebugCall>::uninit() }; 256];
+    let mut debug_locals = [const { std::mem::MaybeUninit::<DebugLocal>::uninit() }; 64];
+    let mut emission = [const { std::mem::MaybeUninit::<Emission>::uninit() }; 1536];
+    let mut prototypes = [const { std::mem::MaybeUninit::<Prototype>::uninit() }; 16];
+    let mut child_storage = LargeChildWorkspace::default();
+    emit_admitted_with_scratch(
+        source,
+        name,
+        spare,
+        scanner,
+        token,
+        binder,
+        RootScratch {
+            const_bound: &mut const_bound,
+            const_strings: &mut const_strings,
+            const_slots: &mut const_slots,
+            narrow_map: &mut narrow_map,
+            map_index: &mut map_index,
+            names: &mut names,
+            locals: &mut locals,
+            loops: &mut loops,
+            calls: &mut calls,
+            debug_locals: &mut debug_locals,
+            emission: &mut emission,
+            prototypes: &mut prototypes,
+            child: Some(child_storage.as_scratch()),
+        },
+    )
+}
+
 #[inline(never)]
 #[allow(unsafe_code)]
-fn emit_admitted_file<'b>(
+fn emit_admitted_with_scratch<'b>(
     source: &[u8],
     name: ChunkName<'_>,
     spare: &mut Spare,
     scanner: DirectScanner,
     token: DirectToken,
     mut binder: Option<&mut (dyn ConstantBinder + 'b)>,
+    scratch: RootScratch<'_>,
 ) -> Result<Option<Program>, Error> {
     let ast = Ast::default();
     let mut functions = std::mem::take(&mut spare.functions);
@@ -184,22 +299,7 @@ fn emit_admitted_file<'b>(
     function.constants.retain_source(source, name);
     let mut names = std::mem::take(&mut spare.names);
     names.clear();
-    // The attached arrays outlive Frontend, including unwinding and a
-    // root parked behind a nested function. Publication detaches the
-    // root before returning reusable compiler storage to Spare.
-    let mut constant_workspace = constants::Workspace::default();
-    let mut narrow_map_workspace = [const { std::mem::MaybeUninit::<u64>::uninit() }; 128];
-    let mut map_index_workspace = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
-    let mut name_workspace = [const { std::mem::MaybeUninit::<u8>::uninit() }; 1024];
-    let mut local_workspace = [const { std::mem::MaybeUninit::<Local>::uninit() }; 48];
-    let mut loop_workspace =
-        [const { std::mem::MaybeUninit::<(u16, boolean::List)>::uninit() }; 16];
-    let mut call_workspace = [const { std::mem::MaybeUninit::<DebugCall>::uninit() }; 256];
-    let mut local_debug_workspace = [const { std::mem::MaybeUninit::<DebugLocal>::uninit() }; 64];
-    let mut emission_workspace = [const { std::mem::MaybeUninit::<Emission>::uninit() }; 1536];
-    let emission_slots = if source.len() <= 4096 { 768 } else { 1536 };
-    let mut prototype_workspace = [const { std::mem::MaybeUninit::<Prototype>::uninit() }; 16];
-    let mut child_workspace = ChildWorkspace::default();
+    let mut child_scratch = scratch.child;
     let mut parser = Frontend {
         compiler: Compiler {
             ast: &ast,
@@ -231,11 +331,12 @@ fn emit_admitted_file<'b>(
         nil_run: None,
         has_table: false,
         global_names: [ShortGlobal::default(); 16],
-        child_workspace: Some(&mut child_workspace),
+        child_workspace: child_scratch.as_mut(),
     };
-    // SAFETY: the synchronous function keeps these arrays alive even
-    // if the parser falls back in a nested function. Only the root is
-    // attached to this scratch; finished children have owned storage.
+    // SAFETY: the synchronous caller owns every slice in `scratch` and keeps
+    // them live even if the parser falls back in a nested function. Only the
+    // root (and one active child) attaches to caller scratch; finished children
+    // publish owned storage and detach before returning.
     unsafe {
         fn attach<T>(
             buffer: &mut crate::memory::AstBuffer<T>,
@@ -252,21 +353,20 @@ fn emit_admitted_file<'b>(
             }
         }
         let c = &mut parser.compiler;
-        c.function
-            .constants
-            .attach_workspace(&mut constant_workspace);
-        attach(&mut c.function.gc_narrow, &mut narrow_map_workspace);
-        c.function.gc_index.attach_empty(&mut map_index_workspace);
-        attach(&mut c.names, &mut name_workspace);
-        attach(&mut c.function.locals, &mut local_workspace);
-        attach(&mut c.function.loops, &mut loop_workspace);
-        attach(&mut c.function.debug_calls, &mut call_workspace);
-        attach(&mut c.function.debug_locals, &mut local_debug_workspace);
-        attach(
-            &mut c.function.code,
-            &mut emission_workspace[..emission_slots],
+        c.function.constants.attach_direct_workspace(
+            scratch.const_bound,
+            scratch.const_strings,
+            scratch.const_slots,
         );
-        attach(&mut c.prototypes, &mut prototype_workspace);
+        attach(&mut c.function.gc_narrow, scratch.narrow_map);
+        c.function.gc_index.attach_empty(scratch.map_index);
+        attach(&mut c.names, scratch.names);
+        attach(&mut c.function.locals, scratch.locals);
+        attach(&mut c.function.loops, scratch.loops);
+        attach(&mut c.function.debug_calls, scratch.calls);
+        attach(&mut c.function.debug_locals, scratch.debug_locals);
+        attach(&mut c.function.code, scratch.emission);
+        attach(&mut c.prototypes, scratch.prototypes);
     }
     let outcome: Result<Option<(u32, Box<[u8]>)>, Error> = match parser.emit_root() {
         Ok(()) => match parser.publish(&mut spare.code) {
@@ -408,7 +508,7 @@ struct ShortGlobal {
     one_based: u32,
 }
 
-struct Frontend<'a, 'b> {
+struct Frontend<'a, 'b, 'c> {
     compiler: Compiler<'a, 'b>,
     scanner: DirectScanner,
     token: DirectToken,
@@ -422,14 +522,74 @@ struct Frontend<'a, 'b> {
     nil_run: Option<(usize, u8, u8)>,
     has_table: bool,
     global_names: [ShortGlobal; 16],
-    child_workspace: Option<&'a mut ChildWorkspace>,
+    child_workspace: Option<&'a mut ChildScratch<'c>>,
 }
 
 // The complete-file caller lends this workspace to one active child, then
 // detaches it after publication. Nested functions use their ordinary owned
 // buffers. The caller's arrays outlive every parked compiler function.
-struct ChildWorkspace {
-    constants: constants::Workspace,
+struct ChildScratch<'a> {
+    const_bound: &'a mut [std::mem::MaybeUninit<crate::Value>],
+    const_strings: &'a mut [std::mem::MaybeUninit<u8>],
+    const_slots: &'a mut [std::mem::MaybeUninit<u32>],
+    maps: &'a mut [std::mem::MaybeUninit<u64>],
+    index: &'a mut [std::mem::MaybeUninit<u32>],
+    locals: &'a mut [std::mem::MaybeUninit<Local>],
+    loops: &'a mut [std::mem::MaybeUninit<(u16, boolean::List)>],
+    calls: &'a mut [std::mem::MaybeUninit<DebugCall>],
+    debug_locals: &'a mut [std::mem::MaybeUninit<DebugLocal>],
+    code: &'a mut [std::mem::MaybeUninit<Emission>],
+}
+
+struct MediumChildWorkspace {
+    const_bound: [std::mem::MaybeUninit<crate::Value>; 16],
+    const_strings: [std::mem::MaybeUninit<u8>; 128],
+    const_slots: [std::mem::MaybeUninit<u32>; 32],
+    maps: [std::mem::MaybeUninit<u64>; 16],
+    index: [std::mem::MaybeUninit<u32>; 32],
+    locals: [std::mem::MaybeUninit<Local>; 20],
+    loops: [std::mem::MaybeUninit<(u16, boolean::List)>; 4],
+    calls: [std::mem::MaybeUninit<DebugCall>; 12],
+    debug_locals: [std::mem::MaybeUninit<DebugLocal>; 20],
+    code: [std::mem::MaybeUninit<Emission>; 64],
+}
+impl Default for MediumChildWorkspace {
+    fn default() -> Self {
+        Self {
+            const_bound: [const { std::mem::MaybeUninit::uninit() }; 16],
+            const_strings: [const { std::mem::MaybeUninit::uninit() }; 128],
+            const_slots: [const { std::mem::MaybeUninit::uninit() }; 32],
+            maps: [const { std::mem::MaybeUninit::uninit() }; 16],
+            index: [const { std::mem::MaybeUninit::uninit() }; 32],
+            locals: [const { std::mem::MaybeUninit::uninit() }; 20],
+            loops: [const { std::mem::MaybeUninit::uninit() }; 4],
+            calls: [const { std::mem::MaybeUninit::uninit() }; 12],
+            debug_locals: [const { std::mem::MaybeUninit::uninit() }; 20],
+            code: [const { std::mem::MaybeUninit::uninit() }; 64],
+        }
+    }
+}
+impl MediumChildWorkspace {
+    fn as_scratch(&mut self) -> ChildScratch<'_> {
+        ChildScratch {
+            const_bound: &mut self.const_bound,
+            const_strings: &mut self.const_strings,
+            const_slots: &mut self.const_slots,
+            maps: &mut self.maps,
+            index: &mut self.index,
+            locals: &mut self.locals,
+            loops: &mut self.loops,
+            calls: &mut self.calls,
+            debug_locals: &mut self.debug_locals,
+            code: &mut self.code,
+        }
+    }
+}
+
+struct LargeChildWorkspace {
+    const_bound: [std::mem::MaybeUninit<crate::Value>; 256],
+    const_strings: [std::mem::MaybeUninit<u8>; 1024],
+    const_slots: [std::mem::MaybeUninit<u32>; 256],
     maps: [std::mem::MaybeUninit<u64>; 32],
     index: [std::mem::MaybeUninit<u32>; 64],
     locals: [std::mem::MaybeUninit<Local>; 24],
@@ -438,10 +598,12 @@ struct ChildWorkspace {
     debug_locals: [std::mem::MaybeUninit<DebugLocal>; 32],
     code: [std::mem::MaybeUninit<Emission>; 192],
 }
-impl Default for ChildWorkspace {
+impl Default for LargeChildWorkspace {
     fn default() -> Self {
         Self {
-            constants: constants::Workspace::default(),
+            const_bound: [const { std::mem::MaybeUninit::uninit() }; 256],
+            const_strings: [const { std::mem::MaybeUninit::uninit() }; 1024],
+            const_slots: [const { std::mem::MaybeUninit::uninit() }; 256],
             maps: [const { std::mem::MaybeUninit::uninit() }; 32],
             index: [const { std::mem::MaybeUninit::uninit() }; 64],
             locals: [const { std::mem::MaybeUninit::uninit() }; 24],
@@ -452,7 +614,24 @@ impl Default for ChildWorkspace {
         }
     }
 }
-impl ChildWorkspace {
+impl LargeChildWorkspace {
+    fn as_scratch(&mut self) -> ChildScratch<'_> {
+        ChildScratch {
+            const_bound: &mut self.const_bound,
+            const_strings: &mut self.const_strings,
+            const_slots: &mut self.const_slots,
+            maps: &mut self.maps,
+            index: &mut self.index,
+            locals: &mut self.locals,
+            loops: &mut self.loops,
+            calls: &mut self.calls,
+            debug_locals: &mut self.debug_locals,
+            code: &mut self.code,
+        }
+    }
+}
+
+impl ChildScratch<'_> {
     /// The caller must keep this workspace live and unreleased until the
     /// function is reset/detached or dropped, including fallback/unwinding.
     #[allow(unsafe_code)]
@@ -473,14 +652,18 @@ impl ChildWorkspace {
         }
         // SAFETY: all buffers use disjoint arrays held by the caller.
         unsafe {
-            f.constants.attach_workspace(&mut self.constants);
-            attach(&mut f.gc_narrow, &mut self.maps);
-            f.gc_index.attach_empty(&mut self.index);
-            attach(&mut f.locals, &mut self.locals);
-            attach(&mut f.loops, &mut self.loops);
-            attach(&mut f.debug_calls, &mut self.calls);
-            attach(&mut f.debug_locals, &mut self.debug_locals);
-            attach(&mut f.code, &mut self.code);
+            f.constants.attach_direct_workspace(
+                self.const_bound,
+                self.const_strings,
+                self.const_slots,
+            );
+            attach(&mut f.gc_narrow, self.maps);
+            f.gc_index.attach_empty(self.index);
+            attach(&mut f.locals, self.locals);
+            attach(&mut f.loops, self.loops);
+            attach(&mut f.debug_calls, self.calls);
+            attach(&mut f.debug_locals, self.debug_locals);
+            attach(&mut f.code, self.code);
         }
     }
     fn detach(f: &mut Function) {
@@ -496,7 +679,7 @@ impl ChildWorkspace {
     }
 }
 
-impl Frontend<'_, '_> {
+impl Frontend<'_, '_, '_> {
     fn emit_root(&mut self) -> ParseResult<()> {
         self.block(0)?;
         let function = &self.compiler.function;
@@ -534,7 +717,7 @@ impl Frontend<'_, '_> {
         self.previous_line = self.token.end_line;
         Ok(self
             .scanner
-            .next_file(self.compiler.source, &mut self.token)?)
+            .next_file_inline(self.compiler.source, &mut self.token)?)
     }
 
     fn take(&mut self, kind: Kind) -> ParseResult<bool> {
@@ -2105,7 +2288,7 @@ impl Frontend<'_, '_> {
         self.compiler.emit_direct(Op::Return, 0, 0, 0)?;
         let child = self.compiler.finish()?;
         if workspace.is_some() {
-            ChildWorkspace::detach(&mut self.compiler.function);
+            ChildScratch::detach(&mut self.compiler.function);
             self.child_workspace = workspace;
         }
         let parent = self.compiler.parents.pop().expect("direct function parent");

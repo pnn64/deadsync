@@ -168,6 +168,30 @@ impl Constants {
         attach(&mut self.slots, &mut workspace.slots);
         attach(&mut self.source_ids, &mut workspace.source_ids);
     }
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn attach_direct_workspace(
+        &mut self,
+        bound: &mut [std::mem::MaybeUninit<Value>],
+        strings: &mut [std::mem::MaybeUninit<u8>],
+        slots: &mut [std::mem::MaybeUninit<u32>],
+    ) {
+        // SAFETY: closed direct compilation retains the exclusive slices until
+        // detach, including when its root function sits in the parent list.
+        // Direct compilation never populates `source_ids`.
+        fn attach<T>(buffer: &mut AstBuffer<T>, storage: &mut [std::mem::MaybeUninit<T>]) {
+            if buffer.capacity() == 0 {
+                unsafe {
+                    buffer.attach(
+                        std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
+                        storage.len(),
+                    );
+                }
+            }
+        }
+        attach(&mut self.bound, bound);
+        attach(&mut self.strings, strings);
+        attach(&mut self.slots, slots);
+    }
     pub(super) fn detach_workspace(&mut self) {
         debug_assert!(
             self.values.is_empty()
