@@ -61,14 +61,29 @@ impl LookupKey for Key<'_> {
         self.matches(value, strings)
     }
 }
-impl LookupKey for f64 {
+#[derive(Clone, Copy)]
+enum ScalarKey {
+    Nil,
+    Boolean(bool),
+    Number(f64),
+}
+impl LookupKey for ScalarKey {
     #[inline]
     fn lookup_hash(&self) -> Option<usize> {
-        number_hash(*self)
+        match *self {
+            Self::Nil => Some(mix_bits(0x9e3779b97f4a7c15)),
+            Self::Boolean(v) => Some(mix_bits(0xc2b2ae3d27d4eb4f ^ u64::from(v))),
+            Self::Number(v) => number_hash(v),
+        }
     }
     #[inline]
     fn matches_constant(&self, value: &Constant, _: &[u8]) -> bool {
-        matches!(value, Constant::Number(other) if *other == *self)
+        match (*self, value) {
+            (Self::Nil, Constant::Nil) => true,
+            (Self::Boolean(a), Constant::Boolean(b)) => a == *b,
+            (Self::Number(a), Constant::Number(b)) => a == *b,
+            _ => false,
+        }
     }
 }
 impl LookupKey for &[u8] {
@@ -156,10 +171,8 @@ impl Constants {
         fn attach<T>(buffer: &mut AstBuffer<T>, storage: &mut [std::mem::MaybeUninit<T>]) {
             if buffer.capacity() == 0 {
                 unsafe {
-                    buffer.attach(
-                        std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
-                        storage.len(),
-                    );
+                    let len = storage.len();
+                    buffer.attach(std::ptr::NonNull::from(storage).cast(), len);
                 }
             }
         }
@@ -181,10 +194,8 @@ impl Constants {
         fn attach<T>(buffer: &mut AstBuffer<T>, storage: &mut [std::mem::MaybeUninit<T>]) {
             if buffer.capacity() == 0 {
                 unsafe {
-                    buffer.attach(
-                        std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
-                        storage.len(),
-                    );
+                    let len = storage.len();
+                    buffer.attach(std::ptr::NonNull::from(storage).cast(), len);
                 }
             }
         }
@@ -413,27 +424,24 @@ impl Constants {
         value: Constant,
         binder: Option<&mut (dyn ConstantBinder + '_)>,
     ) -> Result<Option<u32>, Error> {
-        let entry = match &value {
-            Constant::Number(number) => self.lookup(*number)?,
-            Constant::Nil => self.lookup(Key::Nil)?,
-            Constant::Boolean(flag) => self.lookup(Key::Boolean(*flag))?,
+        let key = match value {
+            Constant::Number(number) => ScalarKey::Number(number),
+            Constant::Nil => ScalarKey::Nil,
+            Constant::Boolean(flag) => ScalarKey::Boolean(flag),
             Constant::String(_) | Constant::PooledString { .. } | Constant::SharedString(_) => {
                 return self.intern_string_constant(value, binder);
             }
         };
-        match entry {
+        match self.lookup(key)? {
             Entry::Present(id) => Ok(Some(id)),
             Entry::Vacant(slot, tag) => {
-                let bound = binder.map(|_| match &value {
-                    Constant::Nil => Value::Nil,
-                    Constant::Boolean(v) => Value::Boolean(*v),
-                    Constant::Number(v) => Value::Number(*v),
-                    _ => unreachable!(),
-                });
-                let id = self.append(value, slot, tag)?;
-                if id.is_some()
-                    && let Some(bound) = bound
-                {
+                let (constant, bound) = match key {
+                    ScalarKey::Nil => (Constant::Nil, Value::Nil),
+                    ScalarKey::Boolean(v) => (Constant::Boolean(v), Value::Boolean(v)),
+                    ScalarKey::Number(v) => (Constant::Number(v), Value::Number(v)),
+                };
+                let id = self.append(constant, slot, tag)?;
+                if id.is_some() && binder.is_some() {
                     self.bound.try_push(bound)?;
                 }
                 Ok(id)

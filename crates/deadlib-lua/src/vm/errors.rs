@@ -163,11 +163,29 @@ impl Vm {
             let method = kind == b"method";
             let argument = argument.saturating_sub(i64::from(method));
             let bad_self = method && argument == 0;
-            let mut bytes = if bad_self {
-                b"calling '".try_to_vec()?
+            let mut bytes = Vec::new();
+            if bad_self {
+                bytes.try_extend_from_slice(b"calling '")?;
             } else {
-                fallible::format(format_args!("bad argument #{argument} to '"))?.into_bytes()
-            };
+                bytes.try_extend_from_slice(b"bad argument #")?;
+                let mut digits = [0u8; 24];
+                let mut pos = digits.len();
+                let mut n = argument.unsigned_abs();
+                loop {
+                    pos -= 1;
+                    digits[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if argument < 0 {
+                    pos -= 1;
+                    digits[pos] = b'-';
+                }
+                bytes.try_extend_from_slice(&digits[pos..])?;
+                bytes.try_extend_from_slice(b" to '")?;
+            }
             bytes.try_extend_from_slice(name)?;
             bytes.try_extend_from_slice(if bad_self { b"' on bad self (" } else { b"' (" })?;
             bytes.try_extend_from_slice(detail)?;

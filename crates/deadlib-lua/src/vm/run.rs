@@ -2531,6 +2531,47 @@ impl Vm {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    fn exec_self_tail_unhooked(
+        &mut self,
+        caches: &mut RunCaches,
+        frame_index: usize,
+        function: FunctionId,
+        prototype: &Prototype,
+        base: usize,
+        a: usize,
+        count: usize,
+        pc: &mut usize,
+        ignored_numeric_while: &mut usize,
+        numeric_checkpoint_ready: &mut bool,
+    ) -> bool {
+        let body = &**prototype;
+        let mut frame = self.frames[frame_index];
+        if self.restart_fixed_tail(
+            frame_index,
+            &mut frame,
+            a + 1,
+            count,
+            base + usize::from(body.registers),
+        ) {
+            *pc = self.run_simple_tail_chain(
+                &mut frame,
+                prototype,
+                function,
+                caches
+                    .reduction_retry
+                    .as_ref()
+                    .filter(|retry| retry.frame == frame_index)
+                    .map(|retry| retry.pc),
+            );
+            *numeric_checkpoint_ready = false;
+            *ignored_numeric_while = usize::MAX;
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn exec_tail_call_unhooked(
         &mut self,
         caches: &mut RunCaches,
@@ -2570,29 +2611,20 @@ impl Vm {
             && !body.vararg
             && !body.compat_arg
             && (body.params != 1 || !matches!(code.len(), 19 | 20))
-        {
-            let mut frame = self.frames[frame_index];
-            if self.restart_fixed_tail(
+            && self.exec_self_tail_unhooked(
+                caches,
                 frame_index,
-                &mut frame,
-                a + 1,
+                function,
+                prototype,
+                base,
+                a,
                 count,
-                base + usize::from(body.registers),
-            ) {
-                *pc = self.run_simple_tail_chain(
-                    &mut frame,
-                    prototype,
-                    function,
-                    caches
-                        .reduction_retry
-                        .as_ref()
-                        .filter(|retry| retry.frame == frame_index)
-                        .map(|retry| retry.pc),
-                );
-                *numeric_checkpoint_ready = false;
-                *ignored_numeric_while = usize::MAX;
-                return Ok(StepAction::Continue);
-            }
+                pc,
+                ignored_numeric_while,
+                numeric_checkpoint_ready,
+            )
+        {
+            return Ok(StepAction::Continue);
         }
         let non_lua_callee = !matches!(self.registers[a], Value::Function(_));
         let actual = match self.start_lua_call(a, count, OPEN, true) {

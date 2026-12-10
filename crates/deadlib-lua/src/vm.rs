@@ -2207,6 +2207,20 @@ impl Vm {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn preserve_tail_hook_scratch(&mut self, arguments: std::ops::Range<usize>, scratch: usize) {
+        // A suspended host hook can observe the old scratch slots when popped.
+        self.registers.resize(scratch + arguments.len(), Value::Nil);
+        self.registers.copy_within(arguments, scratch);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rotate_tail_varargs(&mut self, start: usize, end: usize, extras: usize) {
+        self.registers[start..end].rotate_right(extras);
+    }
+
     fn tail_frame(&mut self, function: FunctionId, call: usize, count: usize) -> Result<(), Error> {
         let frame = *self.frames.last().expect("tail call has an active frame");
         let closure = &self.functions[slot_index(function.0)];
@@ -2223,19 +2237,19 @@ impl Vm {
         let scratch = self.registers.len().max(end);
         // Keep the same register capacity and collector accounting as frame setup.
         self.reserve_registers(scratch + count)?;
-        self.close_upvalues(frame.base);
+        if !self.open_upvalues.is_empty() {
+            self.close_upvalues(frame.base);
+        }
         let arguments = call + 1..call + 1 + count;
         if self.hooks.popped.is_empty() {
             self.registers.resize(scratch, Value::Nil);
         } else {
-            // A suspended host hook can observe the old scratch slots when popped.
-            self.registers.resize(scratch + count, Value::Nil);
-            self.registers.copy_within(arguments.clone(), scratch);
+            self.preserve_tail_hook_scratch(arguments.clone(), scratch);
         }
         let argument_end = frame.stack_start + count;
         self.registers.copy_within(arguments, frame.stack_start);
-        if extras != 0 {
-            self.registers[frame.stack_start..argument_end].rotate_right(extras);
+        if extras != 0 && params != 0 {
+            self.rotate_tail_varargs(frame.stack_start, argument_end, extras);
         }
         self.registers[argument_end..end].fill(Value::Nil);
         self.truncate_registers(end);

@@ -892,6 +892,51 @@ impl Vm {
         if !self.sort_fast_context() {
             return None;
         }
+        if id == PCALL {
+            return self.try_fast_pcall_inline(call, count);
+        }
+        self.try_fast_native_inner(id, call, count)
+    }
+
+    #[inline(always)]
+    fn try_fast_pcall_inline(&mut self, call: usize, count: usize) -> Option<usize> {
+        if count == 0
+            || !self.loads.is_empty()
+            || self.frame_gc_due()
+            || self.frames.len() + 2 >= usize::from(self.call_slots)
+            || self.threads[slot_index(self.thread.0)].native_bias != 0
+            || usize::from(self.frames.last().map_or(0, |f| f.barriers))
+                + usize::from(self.threads[slot_index(self.thread.0)].depth)
+                >= 196
+        {
+            return None;
+        }
+        let Value::Native(inner) = self.registers[call + 1] else {
+            return None;
+        };
+        let inner_call = call + 1;
+        let inner_count = count - 1;
+        if let Some(actual) = self.try_fast_native_inner(inner, inner_call, inner_count) {
+            self.registers[call] = Value::Boolean(true);
+            return Some(actual + 1);
+        }
+        // `pcall(select, bad_index, ...)` always fails from the PCALL native frame
+        // with no Lua chunk:line prefix and a fixed Lua 5.1 argument error string.
+        if inner == 7
+            && inner_count != 0
+            && let Value::Number(index) = self.registers[inner_call + 1]
+            && native::select_start(lua_integer(index) as i32, inner_count - 1).is_none()
+            && let Ok(message) = self.try_intern(b"bad argument #1 to '?' (index out of range)")
+        {
+            self.registers[call] = Value::Boolean(false);
+            self.registers[call + 1] = message;
+            return Some(2);
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn try_fast_native_inner(&mut self, id: u64, call: usize, count: usize) -> Option<usize> {
         match id {
             0 if count != 0 && self.registers[call + 1].is_truthy() => {
                 self.registers.copy_within(call + 1..call + 1 + count, call);
@@ -926,7 +971,8 @@ impl Vm {
                 Some(1)
             }
             6 if count >= 3
-                && let Value::Table(id) = self.registers[call + 1] =>
+                && let Value::Table(id) = self.registers[call + 1]
+                && matches!(self.registers[call + 2], Value::Number(_)) =>
             {
                 let key = self.registers[call + 2];
                 let value = self.registers[call + 3];
@@ -939,6 +985,26 @@ impl Vm {
                 }
                 self.registers[call] = Value::Table(id);
                 Some(1)
+            }
+            7 if count != 0 => {
+                let available = count - 1;
+                match self.registers[call + 1] {
+                    Value::String(id)
+                        if self
+                            .string_bytes(id)
+                            .is_some_and(|bytes| bytes.first() == Some(&b'#')) =>
+                    {
+                        self.registers[call] = Value::Number(available as f64);
+                        Some(1)
+                    }
+                    Value::Number(index) => {
+                        let start = native::select_start(lua_integer(index) as i32, available)?;
+                        self.registers
+                            .copy_within(call + 2 + start..call + 2 + available, call);
+                        Some(available - start)
+                    }
+                    _ => None,
+                }
             }
             GET_META | DEBUG_GET_META if count != 0 => {
                 self.registers[call] =
@@ -1357,31 +1423,6 @@ impl Vm {
         }
         self.gc.pending = false;
         true
-    }
-
-    #[inline(never)]
-    pub(super) fn try_fast_select(&mut self, call: usize, count: usize) -> Option<usize> {
-        if count == 0 || !self.sort_fast_context() {
-            return None;
-        }
-        let available = count - 1;
-        match self.registers[call + 1] {
-            Value::String(id)
-                if self
-                    .string_bytes(id)
-                    .is_some_and(|bytes| bytes.first() == Some(&b'#')) =>
-            {
-                self.registers[call] = Value::Number(available as f64);
-                Some(1)
-            }
-            Value::Number(index) => {
-                let start = native::select_start(lua_integer(index) as i32, available)?;
-                self.registers
-                    .copy_within(call + 2 + start..call + 2 + available, call);
-                Some(available - start)
-            }
-            _ => None,
-        }
     }
 
     #[inline(never)]

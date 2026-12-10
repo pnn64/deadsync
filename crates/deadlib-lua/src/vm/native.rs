@@ -98,6 +98,8 @@ impl Vm {
                 let actual = match id {
                     0
                     | 2..=5
+                    | 7
+                    | PCALL
                     | 55..=57
                     | GET_META
                     | DEBUG_GET_META
@@ -109,7 +111,6 @@ impl Vm {
                     6 if count >= 3 && matches!(self.registers[call + 2], Value::Number(_)) => {
                         self.try_fast_native(id, call, count)
                     }
-                    7 => self.try_fast_select(call, count),
                     32..=41 | 43 | 44 | 46..=51 | 53 | 54 => self.try_fast_math(id, call, count),
                     42 | 45 | 52 => self.try_fast_binary_math(id, call, count),
                     strings::STR_LEN | strings::STR_BYTE => self.try_fast_string(id, call, count),
@@ -306,12 +307,20 @@ impl Vm {
         let frame = self.frames[index];
         let kind = self.body_kind(index, frame.function());
         self.set_thread_native_bias(self.thread, frame.c_level_bias);
-        self.close_upvalues(frame.base);
-        self.discard_finalizers(index + 1);
+        if !self.open_upvalues.is_empty() {
+            self.close_upvalues(frame.base);
+        }
+        if self.hooks.finalizers != 0 {
+            self.discard_finalizers(index + 1);
+        }
         self.frames.truncate(index + 1);
         self.restore_calls();
-        self.trim_substitutions();
-        self.trim_sorts();
+        if !self.substitutions.is_empty() {
+            self.trim_substitutions();
+        }
+        if !self.sorts.is_empty() {
+            self.trim_sorts();
+        }
         let base = if matches!(kind, FrameKind::Native(LOAD_READER)) {
             frame.base + 3
         } else {
@@ -335,9 +344,15 @@ impl Vm {
         if matches!(frame.function(), FrameKind::Native(CONT_HOST_PCALL)) {
             self.frames[index].vararg_count = 0;
         }
-        self.trim_loads();
-        self.trim_tracebacks();
-        self.trim_hooks();
+        if !self.loads.is_empty() {
+            self.trim_loads();
+        }
+        if !self.tracebacks.is_empty() {
+            self.trim_tracebacks();
+        }
+        if self.hooks.needs_trim() {
+            self.trim_hooks();
+        }
         self.top = base + 2;
     }
     pub(super) fn catch_error(&mut self, original: &Error) -> Result<bool, Error> {

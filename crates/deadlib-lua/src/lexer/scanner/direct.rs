@@ -72,6 +72,7 @@ impl DirectScanner {
     /// Complete file chunks encounter longer identifiers, comments and
     /// strings than the tiny dynamic expression path. Keep that scanner
     /// specialization out of the dynamic loader's hot code.
+    #[cold]
     #[inline(never)]
     pub(crate) fn next_file(&mut self, input: &[u8], token: &mut DirectToken) -> Result<(), Error> {
         self.next_mode::<true>(input, token)
