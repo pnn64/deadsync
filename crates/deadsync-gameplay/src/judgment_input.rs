@@ -126,7 +126,7 @@ pub fn held_miss_judgment_expired_at(render_info: HeldMissRenderInfo, screen_tim
 }
 
 pub const MINE_EXPLOSION_DURATION: f32 = 0.6;
-pub const RECEPTOR_STEP_WINDOW_COUNT: usize = 7;
+pub const RECEPTOR_STEP_WINDOW_COUNT: usize = 9;
 pub const RECEPTOR_STEP_WINDOWS: [Option<&str>; RECEPTOR_STEP_WINDOW_COUNT] = [
     None,
     Some("W1"),
@@ -135,6 +135,8 @@ pub const RECEPTOR_STEP_WINDOWS: [Option<&str>; RECEPTOR_STEP_WINDOW_COUNT] = [
     Some("W4"),
     Some("W5"),
     Some("Miss"),
+    Some("Press"),
+    Some("Lift"),
 ];
 pub const TAP_EXPLOSION_WINDOW_COUNT: usize = 7;
 pub const TAP_EXPLOSION_WINDOWS: [&str; TAP_EXPLOSION_WINDOW_COUNT] =

@@ -1,10 +1,85 @@
-//! Reduced parser fixture with generated artwork, without installing its skin.
+//! Reduced parser fixture with generated artwork and isolated installed assets.
 #[path = "support/skin_fixture.rs"]
 mod skin_fixture;
 use deadsync_assets::{init_paths, noteskin, song_lua};
 use deadsync_config::dirs::AppDirs;
+use deadsync_noteskin::NoteskinSlot;
 use deadsync_song_lua::SongLuaCompileContext;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+fn copy_tree(source: &Path, target: &Path) {
+    std::fs::create_dir_all(target).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let destination = target.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &destination);
+        } else {
+            std::fs::copy(entry.path(), destination).unwrap();
+        }
+    }
+}
+
+fn assert_receptor_parity(skin: &noteskin::Noteskin) {
+    for (col, slot) in skin.receptor_off.iter().enumerate() {
+        assert_eq!(slot.beat_receptor_start, Some(-8.0));
+        assert_eq!(slot.frame_index(0.0, -9.0), 2);
+        for (beat, frame) in [(0.0, 0), (0.1, 1), (0.5, 1), (0.9, 0), (1.0, 0)] {
+            assert_eq!(slot.frame_index(123.0, beat), frame);
+        }
+        // Native Press occurs independently of the empty W1..W5 commands.
+        let press = skin.receptor_step_behavior_for_col(col, Some("Press"));
+        assert!(press.interrupts);
+        assert!((press.delay - 1.0 / 60.0).abs() < 1e-6);
+        assert!((press.duration - 5.0 / 60.0).abs() < 1e-6);
+        for (age, zoom) in [
+            (0.0, 0.9),
+            (1.0 / 60.0, 0.9),
+            (3.0 / 60.0, 0.95),
+            (5.0 / 60.0, 1.0),
+        ] {
+            assert!((press.sample_zoom(press.duration - age) - zoom).abs() < 1e-6);
+        }
+        assert_eq!(
+            skin.receptor_step_behavior_for_col(col, Some("W1"))
+                .duration,
+            0.0
+        );
+    }
+    for (is_roll, part) in [
+        (false, noteskin::NoteAnimPart::HoldHead),
+        (true, noteskin::NoteAnimPart::RollHead),
+    ] {
+        assert_eq!(skin.note_display_metrics.part_animation(part).length, 0.0);
+        let color_beat = match skin
+            .note_display_metrics
+            .part_texture_translate(part)
+            .note_color_type
+        {
+            noteskin::NoteColorType::Denominator => 0.5,
+            noteskin::NoteColorType::Progress => 0.25,
+            other => panic!("unexpected fixture color metric: {other:?}"),
+        };
+        let visuals = skin.hold_visuals_for_col(1, is_roll);
+        for slot in [visuals.head_inactive.as_ref(), visuals.head_active.as_ref()] {
+            let slot = slot.expect("separate hold/roll head");
+            let first = skin.part_uv_translation(part, 0.0, false);
+            let second = skin.part_uv_translation(part, color_beat, false);
+            let first_uv = slot.uv_for_note_at(0, 0.0, first);
+            let second_uv = slot.uv_for_note_at(0, 0.0, second);
+            // A zero animation duration must not suppress the authored note
+            // colors: the matrix translation still chooses the sheet cell.
+            assert!((second_uv[0] - first_uv[0] - 0.0625).abs() < 1e-6);
+            for (seconds, beat) in [(0.21, 0.25), (1.69, 2.765), (123.4, 345.5)] {
+                let phase = skin.part_uv_phase(part, seconds, beat, color_beat);
+                assert_eq!(phase, 0.0);
+                let frame = slot.frame_index_from_phase(phase);
+                assert_eq!(frame, 0);
+                assert_eq!(slot.uv_for_note_at(frame, seconds, second), second_uv);
+            }
+        }
+    }
+}
 
 #[test]
 fn rosewood_loads_skin_and_compiles_chart() {
@@ -26,9 +101,50 @@ fn rosewood_loads_skin_and_compiles_chart() {
         data_dir: temporary.path().join("data"),
         exe_dir: workspace.clone(),
         cache_dir: temporary.path().join("cache"),
-        portable: true,
+        portable: false,
     };
+    let installed_root = dirs.data_dir.join("assets/noteskins");
+    let installed_skin = format!("{local_skin}-installed");
+    copy_tree(
+        &song.join(&local_skin),
+        &installed_root.join("dance").join(&installed_skin),
+    );
+    // SCH-CLASSIC-NOTE (issue #895) uses denominator colors, while this
+    // related SCH-CLASSIC-RAINBOW fixture uses four progressive colors.
+    let installed_metrics = installed_root
+        .join("dance")
+        .join(&installed_skin)
+        .join("metrics.ini");
+    let metrics = std::fs::read_to_string(&installed_metrics).unwrap();
+    std::fs::write(
+        &installed_metrics,
+        metrics
+            .replace("HoldHeadNoteColorCount=4", "HoldHeadNoteColorCount=8")
+            .replace(
+                "HoldHeadNoteColorType=Progress",
+                "HoldHeadNoteColorType=Denominator",
+            ),
+    )
+    .unwrap();
+    for fallback in ["common/common", "dance/default"] {
+        copy_tree(
+            &workspace.join("assets/noteskins").join(fallback),
+            &installed_root.join(fallback),
+        );
+    }
     init_paths(dirs.asset_paths(Some(&workspace))).unwrap();
+    let style = noteskin::Style {
+        num_cols: 4,
+        num_players: 1,
+    };
+    let installed =
+        noteskin::load_itg_skin(&style, &installed_skin).expect("installed noteskin loads");
+    assert!(
+        installed.receptor_off[0]
+            .texture_key()
+            .starts_with("noteskins/dance/")
+    );
+    assert_receptor_parity(&installed);
     let skin = noteskin::load_song_skin(
         &noteskin::Style {
             num_cols: 4,
@@ -73,13 +189,7 @@ fn rosewood_loads_skin_and_compiles_chart() {
             assert_eq!(flash.state_at(0.151).diffuse, [0.0, 0.0, 0.0, 1.0]);
         }
     }
-    for slot in &skin.receptor_off {
-        assert_eq!(slot.beat_receptor_start, Some(-8.0));
-        assert_eq!(slot.frame_index(0.0, -9.0), 2);
-        for (beat, frame) in [(0.0, 0), (0.1, 1), (0.5, 1), (0.9, 0), (1.0, 0)] {
-            assert_eq!(slot.frame_index(0.0, beat), frame);
-        }
-    }
+    assert_receptor_parity(&skin);
     for (column, (frame, rotation)) in [(0, 90.0), (5, 0.0), (8, 180.0), (13, 90.0)]
         .into_iter()
         .enumerate()
@@ -130,10 +240,7 @@ fn rosewood_loads_skin_and_compiles_chart() {
         .expect("reduced intro fixture compiles");
     assert_eq!(
         compiled.startup.noteskins,
-        [
-            Some(local_skin.clone()),
-            Some(local_skin.clone())
-        ]
+        [Some(local_skin.clone()), Some(local_skin.clone())]
     );
     assert_eq!(compiled.startup.min_seconds_to_music, Some(6.01));
     assert!(compiled.startup.hide_in);

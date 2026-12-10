@@ -28,6 +28,13 @@ struct AnimationClock {
 impl AnimationClock {
     #[inline]
     fn sample(self, seconds: f32, beat: f32) -> f32 {
+        // NoteDisplay::SetActiveFrame with a zero length seeks NaN; Sprite
+        // rewinds to state zero and its state-advance comparison is false.
+        // Express the resulting frozen frame directly instead of inventing
+        // a microsecond-long animation.
+        if self.length == 0.0 {
+            return 0.0;
+        }
         let clock = if self.beat_based { beat } else { seconds };
         clock.rem_euclid(self.length) / self.length
     }
@@ -64,7 +71,11 @@ impl PreparedNoteAnimations {
             ..Self::default()
         };
         for (part, settings) in parts.into_iter().enumerate() {
-            let length = settings.length.max(1e-6);
+            let length = if settings.length == 0.0 {
+                0.0
+            } else {
+                settings.length.max(1e-6)
+            };
             let index = prepared.clocks[..prepared.clock_count]
                 .iter()
                 .position(|clock| clock.length == length && clock.beat_based == settings.beat_based)
@@ -72,7 +83,7 @@ impl PreparedNoteAnimations {
                     let index = prepared.clock_count;
                     prepared.clocks[index] = AnimationClock {
                         length,
-                        vivid_interval: 1.0 / length,
+                        vivid_interval: if length > 0.0 { 1.0 / length } else { 1.0 },
                         beat_based: settings.beat_based,
                         single_bucket_vivid: length <= 1.0,
                     };
@@ -125,7 +136,7 @@ impl PreparedNoteAnimations {
             base_phase,
             vivid_interval: clock.vivid_interval,
             single_bucket_vivid: clock.single_bucket_vivid,
-            vivid: self.vivid[part],
+            vivid: self.vivid[part] && clock.length > 0.0,
         }
     }
 }
@@ -182,6 +193,39 @@ fn wrap_vivid_phase(phase: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_length_hold_animation_stays_on_frame_zero() {
+        let mut parts = [NotePartAnimation::default(); NOTE_ANIM_PART_COUNT];
+        for part in [NoteAnimPart::HoldHead, NoteAnimPart::RollHead] {
+            parts[part as usize] = NotePartAnimation {
+                length: 0.0,
+                vivid: true,
+                beat_based: part == NoteAnimPart::HoldHead,
+            };
+        }
+        let prepared = PreparedNoteAnimations::new(parts);
+        for (seconds, beat) in [
+            (-1.234, -0.456),
+            (0.0, 0.0),
+            (1.967, 3.456),
+            (100.5, 225.25),
+        ] {
+            let phases = prepared.sample(seconds, beat);
+            for part in [NoteAnimPart::HoldHead, NoteAnimPart::RollHead] {
+                assert_eq!(prepared.part(part).length, 0.0);
+                let phase = phases[part as usize];
+                assert_eq!(phase.phase_for_note(0.125), 0.0);
+                assert_eq!(phase.preview_phase(0.875), 0.0);
+                assert_eq!(
+                    prepared
+                        .sample_part(part, seconds, beat)
+                        .phase_for_note(0.25),
+                    0.0
+                );
+            }
+        }
+    }
 
     #[test]
     fn parts_share_clocks_without_sharing_vivid_settings() {

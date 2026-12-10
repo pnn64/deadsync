@@ -707,6 +707,8 @@ pub struct GameplayReceptorFeedbackState {
     bop_behaviors: [GameplayReceptorStepBehavior; MAX_COLS],
     glow_active: LaneMask,
     bop_active: LaneMask,
+    target_pressed: LaneMask,
+    target_step_pressed: LaneMask,
 }
 
 const RECEPTOR_FEEDBACK_LANES: LaneMask = input_lane_mask(MAX_COLS);
@@ -725,6 +727,8 @@ impl Default for GameplayReceptorFeedbackState {
             bop_behaviors: [GameplayReceptorStepBehavior::identity(); MAX_COLS],
             glow_active: 0,
             bop_active: 0,
+            target_pressed: 0,
+            target_step_pressed: 0,
         }
     }
 }
@@ -776,6 +780,8 @@ impl GameplayReceptorFeedbackState {
         self.glow_lift_start_alpha.fill(0.0);
         self.glow_lift_start_zoom.fill(1.0);
         self.glow_active = 0;
+        self.target_pressed = 0;
+        self.target_step_pressed = 0;
     }
 
     #[inline(always)]
@@ -789,6 +795,8 @@ impl GameplayReceptorFeedbackState {
             .fill(GameplayReceptorStepBehavior::identity());
         self.glow_active = 0;
         self.bop_active = 0;
+        self.target_pressed = 0;
+        self.target_step_pressed = 0;
     }
 
     #[inline(always)]
@@ -815,6 +823,44 @@ impl GameplayReceptorFeedbackState {
             self.bop_timers[col] = behavior.duration.max(0.0);
             set_feedback_bit(&mut self.bop_active, col, self.bop_timers[col] > 0.0);
             self.enter_dense_mode();
+        }
+    }
+
+    #[inline(always)]
+    pub fn mark_target_step(&mut self, col: usize) {
+        if col < MAX_COLS {
+            self.target_step_pressed |= input_lane_bit(col);
+        }
+    }
+
+    /// ReceptorArrow::Step plays the judgment immediately and marks the lane
+    /// pressed for this draw. DrawPrimitives plays Press/Lift only on changes
+    /// of the combined physical and synthetic pressed state, after judgments.
+    pub fn sync_target_pressed(
+        &mut self,
+        effects: &GameplayNoteskinEffects,
+        physical_pressed: LaneMask,
+        num_cols: usize,
+        num_players: usize,
+        cols_per_player: usize,
+    ) {
+        let pressed =
+            (physical_pressed | self.target_step_pressed) & input_lane_mask(num_cols.min(MAX_COLS));
+        self.target_step_pressed = 0;
+        let mut changed = self.target_pressed ^ pressed;
+        self.target_pressed = pressed;
+        while changed != 0 {
+            let col = changed.trailing_zeros() as usize;
+            let player = player_index_for_column(num_players, cols_per_player, col);
+            let local_col = local_column_for_field(cols_per_player, col);
+            let event = if pressed & input_lane_bit(col) != 0 {
+                "Press"
+            } else {
+                "Lift"
+            };
+            let behavior = effects.receptor_step_behavior_for_col(player, local_col, Some(event));
+            self.start_bop(col, behavior);
+            changed &= changed - 1;
         }
     }
 
@@ -883,6 +929,8 @@ impl GameplayReceptorFeedbackState {
         self.bop_timers.fill(0.0);
         self.glow_active = 0;
         self.bop_active = 0;
+        self.target_pressed = 0;
+        self.target_step_pressed = 0;
     }
 
     #[inline]
@@ -1188,6 +1236,7 @@ fn tick_full_receptor_glow_columns(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GameplayReceptorStepBehavior {
     pub duration: f32,
+    pub delay: f32,
     pub zoom_start: f32,
     pub zoom_end: f32,
     pub tween: GameplayTween,
@@ -1199,6 +1248,7 @@ impl GameplayReceptorStepBehavior {
     pub const fn identity() -> Self {
         Self {
             duration: 0.0,
+            delay: 0.0,
             zoom_start: 1.0,
             zoom_end: 1.0,
             tween: GameplayTween::Linear,
@@ -1214,7 +1264,14 @@ impl GameplayReceptorStepBehavior {
             return self.zoom_end.max(0.0);
         }
         let elapsed = duration - timer_remaining.clamp(0.0, duration);
-        let progress = elapsed / duration;
+        let delay = self.delay.clamp(0.0, duration);
+        let progress = if elapsed < delay {
+            0.0
+        } else if duration - delay > f32::EPSILON {
+            (elapsed - delay) / (duration - delay)
+        } else {
+            1.0
+        };
         let eased = self.tween.ease(progress);
         (self.zoom_end - self.zoom_start)
             .mul_add(eased, self.zoom_start)
@@ -1226,6 +1283,7 @@ impl Default for GameplayReceptorStepBehavior {
     fn default() -> Self {
         Self {
             duration: 0.11,
+            delay: 0.0,
             zoom_start: 0.75,
             zoom_end: 1.0,
             tween: GameplayTween::Linear,
@@ -1240,7 +1298,9 @@ pub fn default_receptor_step_behavior_for_window(
     window: Option<&str>,
 ) -> GameplayReceptorStepBehavior {
     match window {
-        Some("W1" | "W2" | "W3" | "W4" | "W5" | "Miss") => GameplayReceptorStepBehavior::identity(),
+        Some("W1" | "W2" | "W3" | "W4" | "W5" | "Miss" | "Press" | "Lift") => {
+            GameplayReceptorStepBehavior::identity()
+        }
         _ => GameplayReceptorStepBehavior::default(),
     }
 }
@@ -1255,6 +1315,8 @@ pub fn receptor_step_window_index(window: Option<&str>) -> usize {
         Some("W4") => 4,
         Some("W5") => 5,
         Some("Miss") => 6,
+        Some("Press") => 7,
+        Some("Lift") => 8,
         _ => 0,
     }
 }

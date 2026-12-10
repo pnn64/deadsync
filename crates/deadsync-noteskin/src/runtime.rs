@@ -2180,8 +2180,21 @@ pub fn itg_receptor_column<T: Clone>(
     if let Some(init_command) = receptor_commands.and_then(|commands| commands.get("initcommand")) {
         apply_init(&mut off, init_command);
     }
-    let step_behaviors =
-        receptor::receptor_step_behaviors(metrics, receptor_commands, base_zoom(&off));
+    let zoom = base_zoom(&off);
+    let mut step_behaviors = receptor::receptor_step_behaviors(metrics, receptor_commands, zoom);
+    // Native ReceptorArrow sends Press/Lift to the actor tree itself, not
+    // exclusively to a glow layer. A lone receptor sprite can own its zoom
+    // tween (e.g. the Schneider skins). Keep it on the base actor's step clock.
+    if layers.len() == 1 {
+        let behavior = |key: &str| {
+            receptor::receptor_step_behavior_for_command(
+                receptor_commands.and_then(|commands| commands.get(key).cloned()),
+                zoom,
+            )
+        };
+        step_behaviors =
+            step_behaviors.with_press_lift(behavior("presscommand"), behavior("liftcommand"));
+    }
     let (off_reverse, glow_reverse) = receptor::itg_receptor_reverse_behaviors(&layer_commands);
     let (idle_glow_layer, idle_glow_reverse, idle_glow) =
         if let Some([_, idle, _]) = idle_glow_layer {
@@ -6370,6 +6383,7 @@ Meshes: 2
             receptor_step_behaviors: vec![ReceptorStepBehaviors::new(
                 ReceptorStepBehavior {
                     duration: 0.3,
+                    delay: 0.0,
                     zoom_start: 1.0,
                     zoom_end: 2.0,
                     tween: TweenType::Linear,

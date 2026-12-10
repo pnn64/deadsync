@@ -133,6 +133,8 @@ impl ReceptorIdleGlow {
 #[derive(Debug, Clone, Copy)]
 pub struct ReceptorStepBehavior {
     pub duration: f32,
+    /// A leading sleep before the zoom tween, included in duration.
+    pub delay: f32,
     pub zoom_start: f32,
     pub zoom_end: f32,
     pub tween: TweenType,
@@ -144,6 +146,7 @@ impl ReceptorStepBehavior {
     pub const fn identity() -> Self {
         Self {
             duration: 0.0,
+            delay: 0.0,
             zoom_start: 1.0,
             zoom_end: 1.0,
             tween: TweenType::Linear,
@@ -158,7 +161,14 @@ impl ReceptorStepBehavior {
             return self.zoom_end.max(0.0);
         }
         let elapsed = (duration - timer_remaining.clamp(0.0, duration)).clamp(0.0, duration);
-        let progress = elapsed / duration;
+        let delay = self.delay.clamp(0.0, duration);
+        let progress = if elapsed < delay {
+            0.0
+        } else if duration - delay > f32::EPSILON {
+            (elapsed - delay) / (duration - delay)
+        } else {
+            1.0
+        };
         let eased = self.tween.ease(progress);
         (self.zoom_end - self.zoom_start)
             .mul_add(eased, self.zoom_start)
@@ -170,6 +180,7 @@ impl Default for ReceptorStepBehavior {
     fn default() -> Self {
         Self {
             duration: 0.11,
+            delay: 0.0,
             zoom_start: 0.75,
             zoom_end: 1.0,
             tween: TweenType::Linear,
@@ -183,6 +194,8 @@ pub struct ReceptorStepBehaviors {
     none: ReceptorStepBehavior,
     miss: ReceptorStepBehavior,
     windows: [ReceptorStepBehavior; 5],
+    press: ReceptorStepBehavior,
+    lift: ReceptorStepBehavior,
 }
 
 impl ReceptorStepBehaviors {
@@ -196,7 +209,20 @@ impl ReceptorStepBehaviors {
             none,
             miss,
             windows,
+            press: ReceptorStepBehavior::identity(),
+            lift: ReceptorStepBehavior::identity(),
         }
+    }
+
+    #[must_use]
+    pub const fn with_press_lift(
+        mut self,
+        press: ReceptorStepBehavior,
+        lift: ReceptorStepBehavior,
+    ) -> Self {
+        self.press = press;
+        self.lift = lift;
+        self
     }
 
     #[must_use]
@@ -208,6 +234,8 @@ impl ReceptorStepBehaviors {
             Some("W4") => self.windows[3],
             Some("W5") => self.windows[4],
             Some("Miss") => self.miss,
+            Some("Press") => self.press,
+            Some("Lift") => self.lift,
             _ => self.none,
         }
     }
@@ -219,6 +247,8 @@ impl Default for ReceptorStepBehaviors {
             none: ReceptorStepBehavior::default(),
             miss: ReceptorStepBehavior::identity(),
             windows: [ReceptorStepBehavior::identity(); 5],
+            press: ReceptorStepBehavior::identity(),
+            lift: ReceptorStepBehavior::identity(),
         }
     }
 }
@@ -634,12 +664,25 @@ pub fn receptor_step_behavior_for_command(
         1.0
     };
 
+    // The native tween queue includes stationary segments created by sleep.
+    // Preserve the leading hold for a single zoom transition; use its actual
+    // duration (which may be zero for a jump at the end of a sleep).
+    // Keep the existing reduced behavior for more complex command sequences.
+    let (_, timeline, _) = crate::script::model_draw_program_from_scripts([None, Some(&command)]);
+    let mut transitions = timeline
+        .iter()
+        .filter(|segment| segment.from.zoom[0] != segment.to.zoom[0]);
+    let (delay, duration, tween) = match (transitions.next(), transitions.next()) {
+        (Some(segment), None) => (segment.start, segment.duration, segment.tween),
+        _ => (0.0, none.duration.max(0.0), none.tween),
+    };
     ReceptorStepBehavior {
-        duration: none.duration.max(0.0),
+        duration: delay + duration,
+        delay,
         zoom_start: (zoom_start / base_zoom).max(0.0),
         zoom_end: (zoom_end / base_zoom).max(0.0),
-        tween: if none.duration > f32::EPSILON {
-            none.tween
+        tween: if duration > f32::EPSILON {
+            tween
         } else {
             TweenType::Linear
         },
@@ -879,6 +922,33 @@ mod tests {
         assert!((behavior.zoom_start - 1.0).abs() <= f32::EPSILON);
         assert!((behavior.zoom_end - 2.0).abs() <= f32::EPSILON);
         assert!((behavior.sample_zoom(0.125) - 1.5).abs() <= f32::EPSILON);
+    }
+
+    #[test]
+    fn receptor_press_sleep_holds_the_zoom_before_recovery() {
+        let behavior = receptor_step_behavior_for_command(
+            Some("finishtweening;zoom,0.9;sleep,1/60;linear,4/60;zoom,1".into()),
+            1.0,
+        );
+        assert!(behavior.interrupts);
+        assert!((behavior.duration - 5.0 / 60.0).abs() < 1e-6);
+        assert!((behavior.delay - 1.0 / 60.0).abs() < 1e-6);
+        for (age, zoom) in [
+            (0.0, 0.9),
+            (0.5 / 60.0, 0.9),
+            (1.0 / 60.0, 0.9),
+            (3.0 / 60.0, 0.95),
+            (5.0 / 60.0, 1.0),
+        ] {
+            assert!((behavior.sample_zoom(behavior.duration - age) - zoom).abs() < 1e-6);
+        }
+        let jump = receptor_step_behavior_for_command(
+            Some("finishtweening;zoom,0.9;sleep,0.1;zoom,1".into()),
+            1.0,
+        );
+        assert!((jump.duration - 0.1).abs() < 1e-6);
+        assert!((jump.sample_zoom(0.05) - 0.9).abs() < 1e-6);
+        assert_eq!(jump.sample_zoom(0.0), 1.0);
     }
 
     #[test]

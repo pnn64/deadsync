@@ -95,8 +95,10 @@ fn complete_compiled_noteskin_bytes_match_baseline() {
     fs::write(directory.0.join("NoteSkin.lua"), LOADER).unwrap();
     let mut data = super::data();
     data.search_dirs = vec![directory.0.clone()];
-    let bundle = compile_data("dance", &data, "source", "Mirror").unwrap();
-    assert_eq!((bundle.loader.version, bundle.actors.version), (30, 30));
+    let mut bundle = compile_data("dance", &data, "source", "Mirror").unwrap();
+    assert_eq!((bundle.loader.version, bundle.actors.version), (31, 31));
+    bundle.loader.version = 30;
+    bundle.actors.version = 30;
     let bytes = bincode::encode_to_vec(&bundle, bincode::config::standard()).unwrap();
     assert_eq!(
         bytes,

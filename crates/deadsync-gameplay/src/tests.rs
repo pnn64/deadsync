@@ -10072,6 +10072,7 @@ mod tests {
             Some("W3"),
             GameplayReceptorStepBehavior {
                 duration: 0.4,
+                delay: 0.0,
                 zoom_start: 0.5,
                 zoom_end: 1.5,
                 tween: GameplayTween::Accelerate,
@@ -10104,6 +10105,7 @@ mod tests {
     fn receptor_behaviors_sample_zoom_and_glow() {
         let step = GameplayReceptorStepBehavior {
             duration: 1.0,
+            delay: 0.0,
             zoom_start: 0.5,
             zoom_end: 1.5,
             tween: GameplayTween::Linear,
@@ -10136,6 +10138,55 @@ mod tests {
         let (lift_alpha, lift_zoom) = glow.sample_lift(0.5, 1.0, 2.0);
         assert_near(lift_alpha, 0.5);
         assert_near(lift_zoom, 1.5);
+    }
+
+    #[test]
+    fn receptor_target_press_follows_native_step_then_press_edges() {
+        let mut state = GameplayReceptorFeedbackState::default();
+        let mut effects = GameplayNoteskinEffects::default();
+        let press = GameplayReceptorStepBehavior {
+            duration: 5.0 / 60.0,
+            delay: 1.0 / 60.0,
+            zoom_start: 0.9,
+            zoom_end: 1.0,
+            tween: GameplayTween::Linear,
+            interrupts: true,
+        };
+        effects.set_receptor_step_behavior(0, 0, Some("Press"), press);
+        let mut counts = [0; MAX_COLS];
+        counts[0] = 1;
+
+        // Step/judgment starts first, then the draw's rising edge dispatches
+        // Press on the same target, replacing that tween.
+        state.start_bop(0, GameplayReceptorStepBehavior::default());
+        state.mark_target_step(0);
+        state.sync_target_pressed(&effects, input_lane_bit(0), 4, 1, 4);
+        assert_near(state.bop_zoom(0), 0.9);
+        state.tick(&effects, 4, 1, 4, &counts, 1.0 / 60.0);
+        state.sync_target_pressed(&effects, input_lane_bit(0), 4, 1, 4);
+        assert_near(state.bop_zoom(0), 0.9);
+
+        // A second Step while the physical lane stays down must not restart
+        // the Press tween. An empty judgment command must not reset it.
+        state.start_bop(0, GameplayReceptorStepBehavior::identity());
+        state.mark_target_step(0);
+        state.tick(&effects, 4, 1, 4, &counts, 2.0 / 60.0);
+        state.sync_target_pressed(&effects, input_lane_bit(0), 4, 1, 4);
+        assert_near(state.bop_zoom(0), 0.95);
+
+        counts[0] = 0;
+        state.sync_target_pressed(&effects, 0, 4, 1, 4);
+        state.tick(&effects, 4, 1, 4, &counts, 2.0 / 60.0);
+        assert_near(state.bop_zoom(0), 1.0);
+
+        // Native Step also presses a receptor for one draw during autoplay.
+        state.mark_target_step(0);
+        state.sync_target_pressed(&effects, 0, 4, 1, 4);
+        assert_near(state.bop_zoom(0), 0.9);
+        state.sync_target_pressed(&effects, 0, 4, 1, 4);
+        state.tick(&effects, 4, 1, 4, &counts, 3.0 / 60.0);
+        assert_near(state.bop_zoom(0), 0.95);
+        assert_near(state.bop_zoom(1), 1.0);
     }
 
     #[test]
@@ -10510,6 +10561,7 @@ mod tests {
             0,
             GameplayReceptorStepBehavior {
                 duration: 0.5,
+                delay: 0.0,
                 zoom_start: 1.0,
                 zoom_end: 1.5,
                 tween: GameplayTween::Linear,

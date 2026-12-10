@@ -1016,9 +1016,19 @@ impl ReceptorPress {
     /// in `col`: the lane goes down (Press plus the W1 step command) and comes
     /// up after `RECEPTOR_PRESS_HOLD_SECONDS` (Lift).
     fn after_hit(skin: &Noteskin, col: usize, age: f32) -> Self {
-        let step = skin.receptor_step_behavior_for_col(col, Some("W1"));
-        let bop_zoom = if age < step.duration {
-            step.sample_zoom(step.duration - age)
+        let mut step = skin.receptor_step_behavior_for_col(col, Some("W1"));
+        let press = skin.receptor_step_behavior_for_col(col, Some("Press"));
+        if press.duration > f32::EPSILON || press.interrupts {
+            step = press;
+        }
+        let lift = skin.receptor_step_behavior_for_col(col, Some("Lift"));
+        let mut step_age = age;
+        if age >= RECEPTOR_PRESS_HOLD_SECONDS && (lift.duration > f32::EPSILON || lift.interrupts) {
+            step = lift;
+            step_age -= RECEPTOR_PRESS_HOLD_SECONDS;
+        }
+        let bop_zoom = if step_age < step.duration {
+            step.sample_zoom(step.duration - step_age)
         } else {
             1.0
         };
@@ -1749,6 +1759,7 @@ mod tests {
         let identity = ReceptorStepBehavior::identity();
         let w1 = ReceptorStepBehavior {
             duration: 0.11,
+            delay: 0.0,
             zoom_start: 0.75,
             zoom_end: 1.0,
             tween: TweenType::Linear,
@@ -1773,6 +1784,30 @@ mod tests {
             (settled - idle).abs() < 1e-3,
             "idle {idle}, settled {settled}"
         );
+    }
+
+    #[test]
+    fn receptor_preview_samples_single_layer_press_after_judgment() {
+        let mut skin = (*dance_skin("default")).clone();
+        let identity = ReceptorStepBehavior::identity();
+        let press = ReceptorStepBehavior {
+            duration: 5.0 / 60.0,
+            delay: 1.0 / 60.0,
+            zoom_start: 0.9,
+            zoom_end: 1.0,
+            tween: TweenType::Linear,
+            interrupts: true,
+        };
+        let step = ReceptorStepBehavior::default();
+        skin.receptor_step_behaviors = vec![
+            ReceptorStepBehaviors::new(step, identity, [step; 5])
+                .with_press_lift(press, identity);
+            4
+        ];
+        for (age, zoom) in [(0.0, 0.9), (1.0 / 60.0, 0.9), (3.0 / 60.0, 0.95), (5.0 / 60.0, 1.0)] {
+            let actual = ReceptorPress::after_hit(&skin, 0, age).bop_zoom;
+            assert!((actual - zoom).abs() < 1e-6, "{age}: {actual} != {zoom}");
+        }
     }
 
     #[test]
