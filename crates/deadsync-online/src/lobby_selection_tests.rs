@@ -50,6 +50,7 @@ fn snapshot(code: &str, song: Option<LobbySongInfo>) -> Snapshot {
                 })
                 .collect(),
             song_info: song,
+            sync_start: None,
         }),
         ..Snapshot::default()
     }

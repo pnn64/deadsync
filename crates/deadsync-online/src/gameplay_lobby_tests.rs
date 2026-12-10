@@ -165,6 +165,7 @@ fn joined_view(screen: &str, ready: bool) -> LobbyRuntimeView {
                     ex_score: None,
                 }],
                 song_info: None,
+                sync_start: None,
             }),
             ..Snapshot::default()
         }),
@@ -183,7 +184,7 @@ fn ready_updates(effects: &[GameplayLobbyAction]) -> Vec<[bool; 2]> {
             GameplayLobbyAction::UpdateMachineStats {
                 p1_ready, p2_ready, ..
             } => Some([*p1_ready, *p2_ready]),
-            GameplayLobbyAction::Disconnect => None,
+            GameplayLobbyAction::Disconnect | GameplayLobbyAction::SyncReady { .. } => None,
         })
         .collect()
 }
@@ -378,6 +379,7 @@ fn local_side_fallback_ignores_inactive_start_and_routes_p2_stats() {
     let mut effects = Vec::with_capacity(2);
     assert!(!prepare_update_at(&mut host, &mut effects, now));
     let [
+        GameplayLobbyAction::SyncReady { .. },
         GameplayLobbyAction::UpdateMachineStats {
             p1_ready,
             p2_ready,
@@ -386,7 +388,7 @@ fn local_side_fallback_ignores_inactive_start_and_routes_p2_stats() {
         },
     ] = effects.as_slice()
     else {
-        panic!("waiting must publish one machine state");
+        panic!("waiting must publish the preroll, then one machine state");
     };
     assert!(!p1_ready && *p2_ready);
     assert!(p1_stats.is_none());

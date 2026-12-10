@@ -365,6 +365,7 @@ fn practice_session_start_snaps_audio_but_keeps_the_requested_judgment_start() {
             },
             looping: false,
             rate: 1.0,
+            start_at_nanos: None,
         }]
     );
 

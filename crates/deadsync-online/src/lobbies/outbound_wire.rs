@@ -64,6 +64,18 @@ pub fn outbound_event_text(event: &str, data: &OrderedValue<'_>) -> String {
     out
 }
 
+#[must_use]
+pub fn clock_sync_text(seq: u32, t0: i64, synced: bool, rtt_us: i64) -> String {
+    format!(
+        r#"{{"event":"clockSync","data":{{"seq":{seq},"t0":{t0},"synced":{synced},"rttUs":{rtt_us}}}}}"#
+    )
+}
+
+#[must_use]
+pub fn sync_ready_text(preroll_us: i64) -> String {
+    format!(r#"{{"event":"syncReady","data":{{"prerollUs":{preroll_us}}}}}"#)
+}
+
 #[inline]
 #[must_use]
 pub fn search_lobby_text() -> String {

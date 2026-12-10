@@ -5037,6 +5037,7 @@ mod tests {
             cut,
             looping: false,
             rate: 1.25,
+            start_at_nanos: None,
         };
 
         assert_eq!(
@@ -5046,6 +5047,7 @@ mod tests {
                 cut,
                 looping: false,
                 rate: 1.25,
+                start_at_nanos: None,
             }
         );
         assert_eq!(

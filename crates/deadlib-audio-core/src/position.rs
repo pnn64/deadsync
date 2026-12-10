@@ -110,6 +110,49 @@ static PREV_CALLBACK_FRAMES: AtomicU64 = AtomicU64::new(0);
 static AUDIO_TIMING_DIAG_LAST_NANOS: AtomicU64 = AtomicU64::new(0);
 static AUDIO_TIMING_DIAG_LAST_GAP_NS: AtomicU64 = AtomicU64::new(0);
 
+// Scheduled start of the pending track, in host nanos; 0 means "immediately".
+static MUSIC_START_TARGET_NANOS: AtomicU64 = AtomicU64::new(0);
+// Where a scheduled track actually started; 0 means "not (yet) reported".
+static MUSIC_STARTED_NANOS: AtomicU64 = AtomicU64::new(0);
+static MUSIC_START_SKIPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Outcome of a scheduled start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MusicStartReport {
+    /// Host time at which the first frame of the track was played, or would
+    /// have been for a late start that skipped it.
+    pub start_nanos: u64,
+    pub skipped_frames: u64,
+}
+
+/// Holds the next track until `nanos`. Call after resetting the stream clock
+/// and before sending the play command.
+pub fn set_music_start_target(nanos: u64) {
+    MUSIC_START_TARGET_NANOS.store(nanos, Ordering::Release);
+}
+
+#[inline(always)]
+pub fn music_start_target() -> u64 {
+    MUSIC_START_TARGET_NANOS.load(Ordering::Acquire)
+}
+
+pub fn finish_scheduled_start(report: Option<MusicStartReport>) {
+    if let Some(report) = report {
+        MUSIC_START_SKIPPED_FRAMES.store(report.skipped_frames, Ordering::Relaxed);
+        MUSIC_STARTED_NANOS.store(report.start_nanos, Ordering::Release);
+    }
+    MUSIC_START_TARGET_NANOS.store(0, Ordering::Release);
+}
+
+#[must_use]
+pub fn music_start_report() -> Option<MusicStartReport> {
+    let start_nanos = MUSIC_STARTED_NANOS.load(Ordering::Acquire);
+    (start_nanos != 0).then(|| MusicStartReport {
+        start_nanos,
+        skipped_frames: MUSIC_START_SKIPPED_FRAMES.load(Ordering::Relaxed),
+    })
+}
+
 #[inline(always)]
 pub fn seed_music_stream_clock(cut_start_sec: f64, rate: f32) {
     MUSIC_CLOCK_CUT_START_BITS.store(cut_start_sec.to_bits(), Ordering::Relaxed);
@@ -145,6 +188,8 @@ pub fn reset_music_stream_clock_state() {
     MUSIC_TRACK_START_FRAME.store(total, Ordering::Release);
     MUSIC_TRACK_HAS_STARTED.store(false, Ordering::Release);
     MUSIC_TRACK_ACTIVE.store(false, Ordering::Release);
+    MUSIC_START_TARGET_NANOS.store(0, Ordering::Release);
+    MUSIC_STARTED_NANOS.store(0, Ordering::Release);
     clear_music_stream_clock_seed();
 }
 

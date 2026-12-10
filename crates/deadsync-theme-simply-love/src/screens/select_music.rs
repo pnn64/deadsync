@@ -18604,6 +18604,7 @@ mod tests {
             code: "ABCD".to_string(),
             players,
             song_info,
+            sync_start: None,
         }
     }
 

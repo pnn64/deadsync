@@ -3,7 +3,7 @@
 //! The host only exposes the game state and converts typed lobby actions to
 //! application effects. Readiness and stage timing never depend on those effects.
 
-use crate::lobbies::{self, GameplayLobbyWaitStatus, MachinePlayerStats};
+use crate::lobbies::{self, GameplayLobbyWaitStatus, MachinePlayerStats, SyncedStart};
 use deadsync_gameplay::{GameplayProfileData, GameplayRuntimeState};
 use deadsync_input::{InputEvent, MenuLrChord, VirtualAction};
 use deadsync_profile::{PlayerSide, player_side_index};
@@ -34,6 +34,10 @@ impl Default for LobbyRuntimeView {
 #[derive(Clone, Debug)]
 pub enum GameplayLobbyAction {
     Disconnect,
+    /// Report the stage's real-time lead-in for a synced start.
+    SyncReady {
+        preroll_us: i64,
+    },
     UpdateMachineStats {
         p1_ready: bool,
         p2_ready: bool,
@@ -83,6 +87,9 @@ pub struct GameplayLobbySession {
     joined_sides: [bool; 2],
     player_side: PlayerSide,
     music_started: bool,
+    sync_ready_sent: bool,
+    synced_start: Option<SyncedStart>,
+    start_logged: bool,
     ready: [bool; 2],
     disconnect_holds: [Option<Instant>; 2],
     hud_chords: [MenuLrChord; 2],
@@ -100,6 +107,9 @@ impl GameplayLobbySession {
             joined_sides,
             player_side,
             music_started: false,
+            sync_ready_sent: false,
+            synced_start: None,
+            start_logged: false,
             ready: [false; 2],
             disconnect_holds: [None; 2],
             hud_chords: [MenuLrChord::default(); 2],
@@ -124,6 +134,31 @@ impl GameplayLobbySession {
     #[inline]
     pub const fn music_started(&self) -> bool {
         self.music_started
+    }
+
+    /// The schedule used for this stage's music, if it started in sync.
+    #[inline]
+    pub const fn synced_start(&self) -> Option<SyncedStart> {
+        self.synced_start
+    }
+
+    /// Log, once, when a synced stage actually started. `start_nanos` is the
+    /// local device time of the music stream's first frame.
+    pub fn log_synced_start(&mut self, start_nanos: u64, skipped_frames: u64) {
+        let Some(plan) = self.synced_start else {
+            return;
+        };
+        if std::mem::replace(&mut self.start_logged, true) {
+            return;
+        }
+        let start_us = (start_nanos / 1000) as i64;
+        deadlib_log::info!(
+            "SYNC started id={} actual_server_us={} error_us={} skipped_frames={}",
+            plan.id,
+            plan.heard_server_us(start_us + plan.preroll_us, plan.clock_offset_us),
+            start_us - plan.target_local_us,
+            skipped_frames
+        );
     }
 
     pub fn ready_sides(&self) -> [bool; 2] {
@@ -283,9 +318,13 @@ impl GameplayLobbySession {
         game: &mut GameplayRuntimeState<P, O, C, D>,
     ) {
         self.music_started = false;
+        self.sync_ready_sent = false;
+        self.synced_start = None;
+        self.start_logged = false;
         self.set_all_local_players_ready(false);
         self.disconnect_holds = [None; 2];
         if lobbies::gameplay_lobby_wait_required(self.runtime_view.snapshot.joined_lobby.as_ref()) {
+            lobbies::set_gameplay_waiting(true);
             return;
         }
         self.set_all_local_players_ready(true);
@@ -398,6 +437,16 @@ fn prepare_update_with_elapsed<P: GameplayProfileData, O, C, D>(
             lobby.runtime_view.reconnect_status_text = None;
         }
 
+        // The server must have the preroll before it sees us ready. Send it
+        // again after a reconnect.
+        if !lobbies::can_update_machine_state(&lobby.runtime_view.snapshot) {
+            lobby.sync_ready_sent = false;
+        } else if !lobby.sync_ready_sent {
+            emit(GameplayLobbyAction::SyncReady {
+                preroll_us: stage_preroll_us(game),
+            });
+            lobby.sync_ready_sent = true;
+        }
         if let Some(action) = lobby.machine_state_action(game) {
             emit(action);
         }
@@ -407,14 +456,67 @@ fn prepare_update_with_elapsed<P: GameplayProfileData, O, C, D>(
 
         lobby.disconnect_holds = [None; 2];
         lobby.set_all_local_players_ready(true);
-        game.start_stage_music();
+        lobby.synced_start = lobby
+            .runtime_view
+            .snapshot
+            .joined_lobby
+            .as_ref()
+            .and_then(|joined| joined.sync_start)
+            .and_then(|start| {
+                lobbies::take_synced_start(
+                    start,
+                    game.global_offset_seconds(),
+                    stage_preroll_us(game),
+                )
+            });
+        if lobby.synced_start.is_none() {
+            deadlib_log::info!(
+                "SYNC unsynced start: {}",
+                if lobbies::clock_estimate().is_none() {
+                    "no clock estimate"
+                } else if lobby
+                    .runtime_view
+                    .snapshot
+                    .joined_lobby
+                    .as_ref()
+                    .is_none_or(|joined| joined.sync_start.is_none())
+                {
+                    "server sent no syncStart"
+                } else {
+                    "syncStart stale, too far ahead or already used"
+                }
+            );
+        }
+        if let Some(plan) = lobby.synced_start {
+            deadlib_log::info!(
+                "SYNC scheduled id={} song_zero_server_us={} target_local_us={} global_offset_ms={:.3} preroll_ms={:.3}",
+                plan.id,
+                plan.song_zero_server_us,
+                plan.target_local_us,
+                plan.global_offset_us as f64 / 1000.0,
+                plan.preroll_us as f64 / 1000.0
+            );
+        }
+        game.start_stage_music_at(
+            lobby
+                .synced_start
+                .and_then(|plan| u64::try_from(plan.target_local_us).ok())
+                .map(|us| us.saturating_mul(1000)),
+        );
         lobby.music_started = true;
+        lobbies::set_gameplay_waiting(false);
     }
 
     if let Some(action) = lobby.machine_state_action(game) {
         emit(action);
     }
     true
+}
+
+fn stage_preroll_us<P: GameplayProfileData, O, C, D>(
+    game: &GameplayRuntimeState<P, O, C, D>,
+) -> i64 {
+    (f64::from(game.stage_music_preroll_seconds()) * 1e6).round() as i64
 }
 
 /// Consume all input while waiting, applying Start edges only to active sides.

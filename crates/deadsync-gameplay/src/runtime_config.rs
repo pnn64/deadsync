@@ -969,6 +969,8 @@ pub enum GameplayAudioCommand {
         cut: GameplayMusicCut,
         looping: bool,
         rate: f32,
+        /// Host time at which the stream should start playing.
+        start_at_nanos: Option<u64>,
     },
     PlayPreloadedMineSfx { path: &'static str, player: u8, two_players: bool },
     PlayPreloadedAssistTick(&'static str),

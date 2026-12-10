@@ -1,4 +1,7 @@
-use crate::position::publish_callback_window_start_nanos_with_device_clock;
+use crate::position::{
+    MusicStartReport, finish_scheduled_start, music_start_target,
+    publish_callback_window_start_nanos_with_device_clock,
+};
 use crate::ring::{AudioRenderHandle, MusicBlock};
 use crate::{
     ActiveSfx, MAX_ACTIVE_SFX, MixControls, MusicMapSeg, QueuedSfx,
@@ -48,6 +51,23 @@ pub struct RenderState {
     /// Gain snap generation last observed; when it changes, the mixer snaps
     /// `music_gain_current` straight to the target instead of ramping.
     music_gain_snap_seen: u64,
+    /// Playback time and stream position of the current callback's first frame.
+    callback_anchor_nanos: u64,
+    callback_base_frames: u64,
+    anchor_seen: bool,
+    /// Scheduled start being waited for, the frames already dropped because it
+    /// is late, and the frames held while no playback time was ever available.
+    start_target: u64,
+    start_skipped: u64,
+    start_unanchored: u64,
+}
+
+/// What a callback chunk does while a scheduled start is pending.
+enum ScheduledStart {
+    /// Output silence and keep the music.
+    Hold,
+    /// Start the music this many frames into the chunk.
+    At(usize),
 }
 
 /// Number of device frames over which the music gain ramps when the target
@@ -187,6 +207,12 @@ impl RenderState {
             stale_blocks_left: capacity_blocks,
             music_gain_current: music_target_gain(),
             music_gain_snap_seen: music_gain_snap_generation(),
+            callback_anchor_nanos: 0,
+            callback_base_frames: 0,
+            anchor_seen: false,
+            start_target: 0,
+            start_skipped: 0,
+            start_unanchored: 0,
         }
     }
 
@@ -203,6 +229,9 @@ impl RenderState {
             let _ = self.recycle_active();
         }
         let total_before = music_total_frames();
+        self.callback_anchor_nanos = anchor_nanos;
+        self.callback_base_frames = total_before;
+        self.anchor_seen |= anchor_nanos != 0;
         let callback_gap_ns =
             note_timing_diag_callback_gap(anchor_nanos).unwrap_or_default();
         publish_callback_window_start_nanos_with_device_clock(
@@ -285,6 +314,63 @@ impl RenderState {
         }
     }
 
+    fn schedule_start(&mut self, target: u64, total_before: u64, frames: usize) -> ScheduledStart {
+        if target != self.start_target {
+            self.start_target = target;
+            self.start_skipped = 0;
+            self.start_unanchored = 0;
+        }
+        // The decoder has not taken the play command yet. Blocks loaded now
+        // would be recycled by the next callback.
+        if !music_track_active_relaxed() {
+            return ScheduledStart::Hold;
+        }
+        let rate = u64::from(self.transport.sample_rate_hz());
+        // Loading discards stale audio and lets the decoder prefill.
+        let ready = self.load_music_block();
+        if self.callback_anchor_nanos == 0 {
+            self.start_unanchored += frames as u64;
+            if self.anchor_seen || self.start_unanchored < rate || !ready {
+                return ScheduledStart::Hold;
+            }
+            finish_scheduled_start(None);
+            return ScheduledStart::At(0);
+        }
+        let offset = total_before.saturating_sub(self.callback_base_frames);
+        let chunk_nanos = self.callback_anchor_nanos + offset * 1_000_000_000 / rate;
+        let delta = i128::from(target) - i128::from(chunk_nanos);
+        let delta_frames = (delta * i128::from(rate) + 500_000_000).div_euclid(1_000_000_000);
+        if delta_frames >= frames as i128 {
+            return ScheduledStart::Hold;
+        }
+        let lead = delta_frames.max(0) as usize;
+        let late = u64::try_from(-delta_frames).unwrap_or(0);
+        let channels = self.device_channels.max(1);
+        while self.start_skipped < late && self.load_music_block() {
+            let Some(active) = self.active_music.as_ref() else {
+                break;
+            };
+            let available = (active.samples().len() - self.active_sample) / channels;
+            let drop = (late - self.start_skipped).min(available as u64);
+            let exhausted = drop == available as u64;
+            self.active_sample += drop as usize * channels;
+            self.start_skipped += drop;
+            if exhausted && !self.recycle_active() {
+                break;
+            }
+        }
+        if self.start_skipped < late || !self.load_music_block() {
+            return ScheduledStart::Hold;
+        }
+        let start_frames_nanos = (lead as u64) * 1_000_000_000 / rate;
+        let skipped_nanos = self.start_skipped * 1_000_000_000 / rate;
+        finish_scheduled_start(Some(MusicStartReport {
+            start_nanos: (chunk_nanos + start_frames_nanos).saturating_sub(skipped_nanos),
+            skipped_frames: self.start_skipped,
+        }));
+        ScheduledStart::At(lead)
+    }
+
     fn mix_music<const DIRECT_PCM: bool, const MUTED: bool>(
         &mut self,
         mix_f32: &mut [f32],
@@ -338,6 +424,31 @@ impl RenderState {
         }
         let mut track_frame_start = None;
         let mut frame = 0;
+        let target = music_start_target();
+        if target != 0 && !music_track_has_started() {
+            match self.schedule_start(target, total_before, frames) {
+                ScheduledStart::Hold => {
+                    if DIRECT_PCM {
+                        pcm.fill(0);
+                    } else {
+                        mix_f32.fill(0.0);
+                    }
+                    // Intentional silence is not an output underrun.
+                    return len;
+                }
+                ScheduledStart::At(lead) => {
+                    if DIRECT_PCM {
+                        pcm[..lead * channels].fill(0);
+                    } else {
+                        mix_f32[..lead * channels].fill(0.0);
+                    }
+                    mark_music_track_started(total_before + lead as u64);
+                    // The first played span starts at track frame zero.
+                    track_frame_start = Some(-(lead as i64));
+                    frame = lead;
+                }
+            }
+        }
         while frame < frames && self.load_music_block() {
             let Some(active) = self.active_music.as_ref() else {
                 break;
@@ -1172,6 +1283,78 @@ mod tests {
             }
         }
         reset_music_target_gain();
+    }
+
+    /// Renders 100 frames at host time 1s with a ramp queued and the start
+    /// scheduled `target_offset_frames` from the buffer's first frame.
+    fn render_scheduled(
+        target_offset_frames: i64,
+    ) -> (Vec<i16>, Option<(u64, crate::MusicMapSeg)>) {
+        reset_levels();
+        crate::position::reset_music_stream_clock_state();
+        let generation = music_map_generation();
+        let (mut stream, render_handle) = music_transport(SAMPLE_RATE, CHANNELS);
+        let input: Vec<i16> = (0..300 * CHANNELS)
+            .map(|i| (i / CHANNELS) as i16 + 1)
+            .collect();
+        push_all(&mut stream.writer, &input, generation, 0);
+        let mut render = test_render(render_handle);
+        let anchor = 1_000_000_000u64;
+        let offset_nanos = target_offset_frames * 1_000_000_000 / i64::from(SAMPLE_RATE);
+        crate::position::set_music_start_target(anchor.checked_add_signed(offset_nanos).unwrap());
+        activate_music_track();
+        let mut output = vec![i16::MAX; 100 * CHANNELS];
+        let report = render.render(
+            super::OutputBufferMut::I16(&mut output),
+            super::CallbackInfo {
+                anchor_nanos: anchor,
+            },
+            std::iter::empty::<QueuedSfx>(),
+        );
+        assert!(!report.output_underrun);
+        (output, stream.played_map.pop())
+    }
+
+    #[test]
+    fn scheduled_start_beyond_the_buffer_holds_the_music() {
+        let _guard = GlobalAudioGuard::acquire();
+        let (output, span) = render_scheduled(1000);
+        assert!(output.iter().all(|&sample| sample == 0));
+        assert!(span.is_none());
+        assert!(!crate::position::music_track_has_started());
+        assert_eq!(crate::position::music_start_report(), None);
+        crate::position::reset_music_stream_clock_state();
+    }
+
+    #[test]
+    fn scheduled_start_inside_the_buffer_pads_with_silence() {
+        let _guard = GlobalAudioGuard::acquire();
+        let before = crate::music_total_frames();
+        let (output, span) = render_scheduled(48);
+        assert!(output[..48 * CHANNELS].iter().all(|&sample| sample == 0));
+        assert_eq!(output[48 * CHANNELS], 1);
+        let (_, seg) = span.unwrap();
+        assert_eq!((seg.stream_frame_start, seg.frames), (0, 52));
+        assert_eq!(seg.music_start_sec, 0.0);
+        assert!(music_track_start_frame() >= before + 48);
+        let report = crate::position::music_start_report().unwrap();
+        assert_eq!(report.start_nanos, 1_001_000_000);
+        assert_eq!(report.skipped_frames, 0);
+        crate::position::reset_music_stream_clock_state();
+    }
+
+    #[test]
+    fn late_scheduled_start_drops_the_missed_frames() {
+        let _guard = GlobalAudioGuard::acquire();
+        let (output, span) = render_scheduled(-144);
+        assert_eq!(output[0], 145);
+        let (_, seg) = span.unwrap();
+        assert_eq!(seg.stream_frame_start, 0);
+        assert_eq!(seg.music_start_sec, 144.0 * SEC_PER_FRAME);
+        let report = crate::position::music_start_report().unwrap();
+        assert_eq!(report.start_nanos, 997_000_000);
+        assert_eq!(report.skipped_frames, 144);
+        crate::position::reset_music_stream_clock_state();
     }
 
     #[test]

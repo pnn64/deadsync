@@ -1,7 +1,7 @@
 //! Inbound lobby protocol: strict envelope validation, then ordered value decoding.
 use super::{
-    EVENT_CLIENT_DISCONNECTED, EVENT_LOBBY_LEFT, EVENT_LOBBY_SEARCHED, EVENT_LOBBY_STATE,
-    EVENT_RESPONSE_STATUS, LobbyJudgments,
+    ClockSyncReply, EVENT_CLIENT_DISCONNECTED, EVENT_CLOCK_SYNC, EVENT_LOBBY_LEFT,
+    EVENT_LOBBY_SEARCHED, EVENT_LOBBY_STATE, EVENT_RESPONSE_STATUS, LobbyJudgments,
 };
 use deadlib_serialize::{
     json::{self, OrderedValue, ValueDecode},
@@ -51,11 +51,18 @@ pub struct LobbyStatePlayerData {
     pub ex_score: Option<f32>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LobbySyncStart {
+    pub id: u64,
+    pub song_zero_at_us: i64,
+}
+
 #[derive(Debug, Default)]
 pub struct LobbyStateData {
     pub code: String,
     pub players: Vec<LobbyStatePlayerData>,
     pub song_info: Option<LobbySongInfo>,
+    pub sync_start: Option<LobbySyncStart>,
 }
 
 #[derive(Debug, Default)]
@@ -84,6 +91,7 @@ pub enum LobbyInboundEffect {
     LobbyLeft(LobbyLeftData),
     ClientDisconnected,
     ResponseStatus(ResponseStatusData),
+    ClockSync(ClockSyncReply),
 }
 
 pub fn parse_inbound_text(text: &str) -> Result<LobbyInboundEffect, LobbyInboundParseError> {
@@ -105,6 +113,9 @@ pub fn parse_inbound_text(text: &str) -> Result<LobbyInboundEffect, LobbyInbound
         EVENT_CLIENT_DISCONNECTED => Ok(LobbyInboundEffect::ClientDisconnected),
         EVENT_RESPONSE_STATUS => parse_inbound_data(&envelope.event, envelope.data)
             .map(LobbyInboundEffect::ResponseStatus),
+        EVENT_CLOCK_SYNC => {
+            parse_inbound_data(&envelope.event, envelope.data).map(LobbyInboundEffect::ClockSync)
+        }
         _ => Ok(LobbyInboundEffect::Ignore),
     }
 }
@@ -160,6 +171,19 @@ json_decode_value_struct!(impl<'a> LobbyStateData, "LobbyStateData", {
     code: default => "code",
     players: default => "players",
     song_info: default => "songInfo",
+    sync_start: default => "syncStart",
+});
+
+json_decode_value_struct!(impl<'a> LobbySyncStart, "LobbySyncStart", {
+    id: required => "id",
+    song_zero_at_us: required => "songZeroAtUs",
+});
+
+json_decode_value_struct!(impl<'a> ClockSyncReply, "ClockSyncReply", {
+    seq: required => "seq",
+    t0: required => "t0",
+    t1: required => "t1",
+    t2: required => "t2",
 });
 
 json_decode_value_struct!(impl<'a> LobbyLeftData, "LobbyLeftData", {
