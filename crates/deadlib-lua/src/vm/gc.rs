@@ -411,6 +411,22 @@ impl Strings {
         reclaimed
     }
 
+    #[cold]
+    #[inline(never)]
+    fn sweep_rebuild_batch(
+        &mut self,
+        cursor: &mut usize,
+        budget: usize,
+        finishes_sweep: bool,
+    ) -> u64 {
+        let reclaimed = self.bytes.sweep_some(cursor, budget);
+        if finishes_sweep {
+            self.buckets.truncate(self.rebuilt_bucket_count());
+        }
+        self.reindex();
+        reclaimed
+    }
+
     fn sweep_string_slots(
         &mut self,
         cursor: &mut usize,
@@ -426,12 +442,7 @@ impl Strings {
             // A single batch can rebuild from survivors without hashing each
             // dead string and its neighbors. Compact now only when sweep will
             // finish before the mutator can insert any more strings.
-            let reclaimed = self.bytes.sweep_some(cursor, budget);
-            if finishes_sweep {
-                self.buckets.truncate(self.rebuilt_bucket_count());
-            }
-            self.reindex();
-            return reclaimed;
+            return self.sweep_rebuild_batch(cursor, budget, finishes_sweep);
         }
         let index_mask = self.bucket_index_mask();
         let buckets = &mut self.buckets;
@@ -461,6 +472,12 @@ impl Strings {
             buckets[hole] = 0;
         })
     }
+    #[cold]
+    #[inline(never)]
+    fn shrink_buckets(&mut self, size: usize) {
+        self.buckets.truncate(size);
+        self.reindex();
+    }
     fn rebuild(&mut self) {
         self.sweep_packed();
         if self.buckets.is_empty() {
@@ -468,8 +485,7 @@ impl Strings {
         }
         let size = self.rebuilt_bucket_count();
         if size < self.buckets.len() {
-            self.buckets.truncate(size);
-            self.reindex();
+            self.shrink_buckets(size);
         }
     }
     fn rebuilt_bucket_count(&self) -> usize {
@@ -694,6 +710,8 @@ fn frames_roots(
         }
     }
 }
+#[cold]
+#[inline(never)]
 fn clear_popped_hook_slots(hooks: &mut hooks::Hooks, live: &[u64]) {
     for (i, value) in hooks.popped.iter_mut().enumerate() {
         let position = hooks.popped_start + i;
@@ -849,6 +867,28 @@ impl Vm {
                 .sum::<usize>()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn heap_stats_extra_control(&self) -> usize {
+        self.substitutions.capacity() * std::mem::size_of::<strings::Substitution>()
+            + jobs_bytes(&self.substitutions)
+            + self.sorts.capacity() * std::mem::size_of::<tables::Sort>()
+            + loads::storage_bytes(&self.loads)
+            + self.buffers.capacity() * std::mem::size_of::<Buffer<u8>>()
+            + self.buffers.iter().map(Buffer::capacity).sum::<usize>()
+            + self
+                .patterns
+                .values()
+                .map(crate::pattern::Pattern::heap_bytes)
+                .sum::<usize>()
+            + self.patterns.storage_bytes()
+    }
+
+    #[inline(never)]
+    fn sum_thread_payload_bytes(&self) -> usize {
+        self.threads.iter().map(Self::thread_payload_bytes).sum()
+    }
+
     fn heap_stats_with_thread_payload(&mut self, thread_payload: Option<usize>) -> HeapStats {
         let mut payload = self.strings.payload_bytes
             + self.strings.buckets.capacity() * 4
@@ -861,32 +901,28 @@ impl Vm {
         let mut control = self.registers.capacity() * std::mem::size_of::<Value>()
             + self.frames.capacity() * std::mem::size_of::<Frame>()
             + self.open_upvalues.capacity() * 4
-            + self.substitutions.capacity() * std::mem::size_of::<strings::Substitution>()
-            + jobs_bytes(&self.substitutions)
-            + self.sorts.capacity() * std::mem::size_of::<tables::Sort>();
-        control += loads::storage_bytes(&self.loads) + self.capture_pool.heap_bytes();
+            + self.capture_pool.heap_bytes();
+        if self.substitutions.capacity() != 0
+            || self.sorts.capacity() != 0
+            || self.loads.capacity() != 0
+            || self.buffers.capacity() != 0
+            || self.patterns.storage_bytes() != 0
+        {
+            control += self.heap_stats_extra_control();
+        }
         control += self.tracebacks.capacity() * std::mem::size_of::<traces::Traceback>();
         control += self.native_bodies.capacity() * std::mem::size_of::<host::Body>();
         control += self.api_calls.capacity() * std::mem::size_of::<host::ApiCall>();
         control += self.hooks.hidden.capacity() * std::mem::size_of::<Value>();
         control += self.hooks.popped.capacity() * std::mem::size_of::<Value>();
         control += self.builtin_envs.capacity() * size_of::<Option<TableId>>();
-        control += thread_payload
-            .unwrap_or_else(|| self.threads.iter().map(Self::thread_payload_bytes).sum());
-        control += self.buffers.capacity() * std::mem::size_of::<Buffer<u8>>()
-            + self.buffers.iter().map(Buffer::capacity).sum::<usize>()
-            + self.output.as_ref().map_or(0, Vec::capacity)
+        control += thread_payload.unwrap_or_else(|| self.sum_thread_payload_bytes());
+        control += self.output.as_ref().map_or(0, Vec::capacity)
             + self.pattern_work.heap_bytes()
             + self.array_reduction.storage_bytes()
             + self.gc.work.capacity() * Work::ITEM_BYTES
             + self.gc.live.capacity() * std::mem::size_of::<u64>()
-            + self.gc.closed.capacity() * Work::ITEM_BYTES
-            + self
-                .patterns
-                .values()
-                .map(crate::pattern::Pattern::heap_bytes)
-                .sum::<usize>()
-            + self.patterns.storage_bytes();
+            + self.gc.closed.capacity() * Work::ITEM_BYTES;
         control += self.gc.finalizers.capacity() * std::mem::size_of::<UserdataId>()
             + self.gc.candidates.capacity() * std::mem::size_of::<(u64, UserdataId)>()
             + self.static_strings.heap_bytes();
@@ -1578,17 +1614,15 @@ impl Vm {
         // physical top stay live. An API returned from a yield can lower that
         // top even past an open local; Lua then clears that slot as well.
         if use_bitmap {
-            if id == self.thread {
-                clear_unused_registers(&mut self.registers, &self.frames, live);
-                if !self.hooks.popped.is_empty() {
-                    clear_popped_hook_slots(&mut self.hooks, live);
-                }
+            let (registers, frames, hooks) = if id == self.thread {
+                (&mut self.registers, &self.frames, &mut self.hooks)
             } else {
                 let thread = &mut self.threads[slot_index(id.0)];
-                clear_unused_registers(&mut thread.registers, &thread.frames, live);
-                if !thread.hooks.popped.is_empty() {
-                    clear_popped_hook_slots(&mut thread.hooks, live);
-                }
+                (&mut thread.registers, &thread.frames, &mut thread.hooks)
+            };
+            clear_unused_registers(registers, frames, live);
+            if !hooks.popped.is_empty() {
+                clear_popped_hook_slots(hooks, live);
             }
         }
         self.shrink_thread_calls(id);
@@ -1824,6 +1858,20 @@ impl Vm {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn mark_program_debug_names(&mut self, slot: usize) {
+        let program = &self.programs[slot];
+        for names in &program.upvalue_names {
+            for id in names {
+                self.strings.bytes.mark(id.0);
+            }
+        }
+        for id in &program.debug_strings {
+            self.strings.bytes.mark(id.0);
+        }
+    }
+
     fn trace_some(&mut self, work: &mut Work, budget: usize) -> Result<usize, Error> {
         let direct_leaves = budget == usize::MAX && self.registers.memory().uses_global_allocator();
         self.trace_some_with_refresh(work, budget, None, direct_leaves)
@@ -1865,13 +1913,8 @@ impl Vm {
                                 self.strings.bytes.mark(id.0);
                             }
                         }
-                        for names in &program.upvalue_names {
-                            for id in names {
-                                self.strings.bytes.mark(id.0);
-                            }
-                        }
-                        for id in &program.debug_strings {
-                            self.strings.bytes.mark(id.0);
+                        if !program.upvalue_names.is_empty() || !program.debug_strings.is_empty() {
+                            self.mark_program_debug_names(slot);
                         }
                     }
                     true
@@ -1929,8 +1972,11 @@ impl Vm {
             visited += 1;
             match item {
                 Trace::String(_) => unreachable!("string was marked before reservation"),
-                Trace::Table(id, forced) => {
-                    if self.tables.mark(id.0) || forced {
+                Trace::Table(id, _) | Trace::TableAgain(id) => {
+                    let need = matches!(item, Trace::TableAgain(_))
+                        || self.tables.mark(id.0)
+                        || matches!(item, Trace::Table(_, true));
+                    if need {
                         self.trace_table(id, work, &mut modes, direct_leaves);
                     }
                 }
@@ -1960,10 +2006,15 @@ impl Vm {
                 Trace::ParserPrototype(id, forced) => {
                     self.trace_parser_prototype_item(id, forced, work, direct_leaves);
                 }
-                Trace::Thread(id, forced) => {
-                    if self.threads.mark(id.0) || forced {
+                Trace::Thread(id, _) | Trace::ThreadAgain(id) => {
+                    let again = matches!(item, Trace::ThreadAgain(_));
+                    if again
+                        || self.threads.mark(id.0)
+                        || matches!(item, Trace::Thread(_, true))
+                    {
                         self.trace_thread(id, work);
-                        if let Some(refresh) = refresh.as_deref_mut()
+                        if !again
+                            && let Some(refresh) = refresh.as_deref_mut()
                             && (id == self.thread
                                 || !Self::quiet_parked_thread(&self.threads[slot_index(id.0)]))
                         {
@@ -1986,32 +2037,23 @@ impl Vm {
                         }
                     }
                 }
-                Trace::ThreadAgain(id) => self.trace_thread(id, work),
-                Trace::TableAgain(id) => self.trace_table(id, work, &mut modes, direct_leaves),
                 Trace::TableSlice(id, cursor) => {
                     self.trace_table_slice(id, cursor, work, &mut modes, direct_leaves)
                 }
-                Trace::CellAgain(i) => {
-                    let value = self.cell_value(i);
-                    if direct_leaves && let Value::String(id) = value {
-                        self.strings.bytes.mark(id.0);
-                    } else {
-                        work.extend(edge(value));
-                    }
-                }
-                Trace::Program(i) => {
-                    if self.programs.mark_slot(i) {
-                        visited += self.trace_program_leaf_suffix(i, work, budget - visited);
-                    }
-                }
-                Trace::Cell(i) => {
-                    if self.upvalues.mark_slot(i) {
+                Trace::Cell(i) | Trace::CellAgain(i) => {
+                    let need = matches!(item, Trace::CellAgain(_)) || self.upvalues.mark_slot(i);
+                    if need {
                         let value = self.cell_value(i);
                         if direct_leaves && let Value::String(id) = value {
                             self.strings.bytes.mark(id.0);
                         } else {
                             work.extend(edge(value));
                         }
+                    }
+                }
+                Trace::Program(i) => {
+                    if self.programs.mark_slot(i) {
+                        visited += self.trace_program_leaf_suffix(i, work, budget - visited);
                     }
                 }
                 Trace::File(key) => {
@@ -2580,18 +2622,18 @@ impl Vm {
             3 => {
                 if let Some(bytes) = thread_payload.as_deref_mut() {
                     self.threads
-                        .sweep_with(cursor, budget, |threads, index| {
+                        .sweep_with_cold(cursor, budget, |threads, index| {
                             *bytes -= Self::thread_payload_bytes(&threads[index]);
                         })
                 } else {
-                    self.threads.sweep_some(cursor, budget)
+                    self.threads.sweep_some_cold(cursor, budget)
                 }
             }
             4 => {
                 let bytes = &mut self.object_payload_bytes;
                 let buffers = &mut self.compile_spare.bindings;
                 self.native_closures
-                    .sweep_with(cursor, budget, |closures, index| {
+                    .sweep_with_cold(cursor, budget, |closures, index| {
                         *bytes -= closures[index].heap_bytes();
                         buffers.recycle_native(&mut closures[index].captures);
                     })
@@ -2602,7 +2644,7 @@ impl Vm {
                 let recycle = memory.allocator().is_none() && memory.budget_usage().is_none();
                 let mut spare = recycle.then_some(&mut self.compile_spare);
                 self.programs
-                    .sweep_with(cursor, budget, |programs, index| {
+                    .sweep_with_cold(cursor, budget, |programs, index| {
                         *bytes -= program_bytes(&programs[index]);
                         if let Some(spare) = &mut spare {
                             spare.recycle_program(&mut programs[index]);
@@ -2613,16 +2655,16 @@ impl Vm {
                 let bytes = &mut self.object_payload_bytes;
                 let buffers = &mut self.compile_spare.bindings;
                 self.userdata
-                    .sweep_with(cursor, budget, |userdata, index| {
+                    .sweep_with_cold(cursor, budget, |userdata, index| {
                         *bytes -= userdata[index].bytes.storage_bytes();
                         userdata[index].bytes.recycle(buffers);
                     })
             }
-            8 => self.io.files.sweep_some(cursor, budget),
+            8 => self.io.files.sweep_some_cold(cursor, budget),
             9 => {
                 let bytes = &mut self.object_payload_bytes;
                 self.parser_prototypes
-                    .sweep_with(cursor, budget, |prototypes, index| {
+                    .sweep_with_cold(cursor, budget, |prototypes, index| {
                         *bytes -= prototypes[index].heap_bytes();
                     })
             }

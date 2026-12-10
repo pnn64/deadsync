@@ -788,6 +788,18 @@ enum LocalFileProgress {
     Complete(Option<usize>),
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct DirectFileRequest {
+    id: u64,
+    call: usize,
+    count: usize,
+    wanted: u32,
+    tail: bool,
+    depth: usize,
+    next_barriers: u16,
+}
+
 /// Owned scoped files may emit directly before creating any syntax arena.
 /// Native/reader jobs always have a ready parser; a deferred file has no
 /// published parser state or native roots and reports nesting zero.
@@ -1604,7 +1616,6 @@ impl Vm {
     /// `file_load_step`; falls back seamlessly on any error or edge case.
     #[cfg(unix)]
     #[inline(never)]
-    #[allow(unsafe_code)]
     pub(super) fn try_direct_file_call(
         &mut self,
         id: u64,
@@ -1649,16 +1660,78 @@ impl Vm {
         name_buf[1..1 + path.len()].copy_from_slice(path);
         let name = &name_buf[..1 + path.len()];
         let cpath = &name_buf[1..2 + path.len()];
-        let mut storage = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 1024 + 1];
-        let Some(filled) = io::read_small_regular_file(cpath, 512, 16 * 1024, &mut storage) else {
+        let Some((file, size)) = io::open_small_regular_file(cpath, 512, 16 * 1024) else {
             return Ok(None);
         };
-        // SAFETY: `0..filled` bytes were initialized by `read_small_regular_file`.
+        let req = DirectFileRequest {
+            id,
+            call,
+            count,
+            wanted,
+            tail,
+            depth,
+            next_barriers,
+        };
+        if size <= 4096 {
+            self.finish_direct_file_small(file, name, req)
+        } else {
+            self.finish_direct_file_large(file, name, req)
+        }
+    }
+
+    #[cfg(unix)]
+    #[inline(never)]
+    fn finish_direct_file_small(
+        &mut self,
+        file: io::OpenRegularFile,
+        name: &[u8],
+        req: DirectFileRequest,
+    ) -> Result<Option<Option<usize>>, Error> {
+        let mut storage = [std::mem::MaybeUninit::<u8>::uninit(); 4096 + 1];
+        let mut bound_storage = [const { std::mem::MaybeUninit::<Value>::uninit() }; 96];
+        self.finish_direct_file_from_fd(file, 4096, &mut storage, &mut bound_storage, name, req)
+    }
+
+    #[cfg(unix)]
+    #[inline(never)]
+    fn finish_direct_file_large(
+        &mut self,
+        file: io::OpenRegularFile,
+        name: &[u8],
+        req: DirectFileRequest,
+    ) -> Result<Option<Option<usize>>, Error> {
+        let mut storage = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 1024 + 1];
+        let mut bound_storage = [const { std::mem::MaybeUninit::<Value>::uninit() }; 256];
+        self.finish_direct_file_from_fd(
+            file,
+            16 * 1024,
+            &mut storage,
+            &mut bound_storage,
+            name,
+            req,
+        )
+    }
+
+    #[cfg(unix)]
+    #[inline(never)]
+    #[allow(unsafe_code)]
+    fn finish_direct_file_from_fd(
+        &mut self,
+        file: io::OpenRegularFile,
+        max: usize,
+        storage: &mut [std::mem::MaybeUninit<u8>],
+        bound_storage: &mut [std::mem::MaybeUninit<Value>],
+        name: &[u8],
+        req: DirectFileRequest,
+    ) -> Result<Option<Option<usize>>, Error> {
+        let Some(filled) = io::read_opened_regular_file(file, 512, max, storage) else {
+            return Ok(None);
+        };
+        // SAFETY: `0..filled` bytes were initialized by `read_opened_regular_file`.
         let src = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), filled) };
         if matches!(src[0], b'#' | 27) || source_templates::Preamble::scan(src).is_some() {
             return Ok(None);
         }
-        let mut bound_storage = [const { std::mem::MaybeUninit::<Value>::uninit() }; 256];
         let mut bound = crate::memory::AstBuffer::default();
         struct BoundGuard<'a>(&'a mut crate::memory::AstBuffer<Value>);
         impl Drop for BoundGuard<'_> {
@@ -1668,7 +1741,7 @@ impl Vm {
             }
         }
         let bound = BoundGuard(&mut bound);
-        // SAFETY: BoundGuard clears and detaches before bound_storage drops.
+        // SAFETY: BoundGuard clears and detaches before `bound_storage` drops.
         unsafe {
             bound.0.attach(
                 std::ptr::NonNull::new(bound_storage.as_mut_ptr().cast()).unwrap(),
@@ -1701,7 +1774,7 @@ impl Vm {
             Ok(_) => {
                 drop(bound);
                 let Some(function) =
-                    self.compile_direct_file_fallback(src, name, depth, parse_locale)?
+                    self.compile_direct_file_fallback(src, name, req.depth, parse_locale)?
                 else {
                     return Ok(None);
                 };
@@ -1712,31 +1785,32 @@ impl Vm {
                 return Ok(None);
             }
         };
-        if id == LOAD_FILE {
-            self.registers[call] = Value::Function(function);
+        if req.id == LOAD_FILE {
+            self.registers[req.call] = Value::Function(function);
             return Ok(Some(Some(1)));
         }
         let base = self.registers.len();
-        let chunk_call = base + count;
+        let chunk_call = base + req.count;
         let end = chunk_call + 1;
         self.reserve_registers(end)?;
         self.resize_registers(end);
-        self.registers.copy_within(call + 1..call + 1 + count, base);
+        self.registers
+            .copy_within(req.call + 1..req.call + 1 + req.count, base);
         self.registers[chunk_call] = Value::Function(function);
         self.push_record(frame! {
             function: FrameKind::Native(DO_FILE),
             pc: 4,
             base,
             stack_start: base,
-            result: call,
-            wanted: if tail {
+            result: req.call,
+            wanted: if req.tail {
                 FRAME_OPEN
             } else {
-                frame_wanted(wanted)
+                frame_wanted(req.wanted)
             },
-            barriers: next_barriers,
+            barriers: req.next_barriers,
             vararg_start: base,
-            vararg_count: count as u32,
+            vararg_count: req.count as u32,
             tail_calls: 0,
             c_level_bias: 0,
         });

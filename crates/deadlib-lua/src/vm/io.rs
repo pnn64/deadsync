@@ -35,7 +35,7 @@ pub(super) fn stderr_write(bytes: &[u8]) {
     }
 }
 #[cfg(unix)]
-pub(super) use stdio::read_small_regular_file;
+pub(super) use stdio::{OpenRegularFile, open_small_regular_file, read_opened_regular_file};
 pub(super) use stream::LINE_BUFFER;
 use stream::Resource;
 pub(super) use stream::Stream;
