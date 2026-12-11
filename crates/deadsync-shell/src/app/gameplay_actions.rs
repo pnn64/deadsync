@@ -45,6 +45,9 @@ impl App {
                 GameplayFrameEffect::Lobby(GameplayLobbyAction::Disconnect) => {
                     lobbies::runtime_disconnect();
                 }
+                GameplayFrameEffect::Lobby(GameplayLobbyAction::SyncReady { preroll_us }) => {
+                    lobbies::runtime_sync_ready_default(preroll_us);
+                }
                 GameplayFrameEffect::Lobby(GameplayLobbyAction::UpdateMachineStats {
                     p1_ready,
                     p2_ready,

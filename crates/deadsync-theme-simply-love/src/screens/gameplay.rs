@@ -1096,6 +1096,9 @@ impl GameplayLobbyHost for GameplayEffects<'_> {
     fn lobby_effect(action: GameplayLobbyAction) -> ThemeEffect {
         let request = match action {
             GameplayLobbyAction::Disconnect => crate::SimplyLoveLobbyRequest::Disconnect,
+            GameplayLobbyAction::SyncReady { preroll_us } => {
+                crate::SimplyLoveLobbyRequest::SyncReady { preroll_us }
+            }
             GameplayLobbyAction::UpdateMachineStats {
                 p1_ready,
                 p2_ready,
@@ -5404,6 +5407,7 @@ mod tests {
             code: "ABCD".to_string(),
             players,
             song_info: None,
+            sync_start: None,
         }
     }
 

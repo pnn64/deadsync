@@ -259,7 +259,8 @@ macro_rules! unsigned_decode {
         }
     )+};
 }
-unsigned_decode!(u32, usize);
+// `i64` is for timestamps, which are never negative.
+unsigned_decode!(u32, usize, u64, i64);
 
 impl ValueDecode for f32 {
     #[inline]

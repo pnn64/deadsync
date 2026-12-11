@@ -14,11 +14,17 @@ use tungstenite::{Message, WebSocket};
 
 use deadsync_profile::PlayerSide;
 
+mod clock_sync;
+pub use clock_sync::{
+    ClockEstimate, ClockSyncReply, SyncedStart, clock_estimate, host_time_us, plan_synced_start,
+    set_gameplay_waiting, take_synced_start,
+};
+use clock_sync::{ClockProber, WaitingReset, gameplay_waiting, publish_clock_estimate};
 mod inbound_wire;
 pub use inbound_wire::{
     InboundEnvelope, LobbyInboundEffect, LobbyInboundParseError, LobbyLeftData, LobbySearchedData,
-    LobbySongInfo, LobbyStateData, LobbyStatePlayerData, PublicLobbyData, ResponseStatusData,
-    parse_inbound_text,
+    LobbySongInfo, LobbyStateData, LobbyStatePlayerData, LobbySyncStart, PublicLobbyData,
+    ResponseStatusData, parse_inbound_text,
 };
 mod machine_wire;
 mod outbound_wire;
@@ -47,6 +53,11 @@ pub const EVENT_LOBBY_STATE: &str = "lobbyState";
 pub const EVENT_LOBBY_LEFT: &str = "lobbyLeft";
 pub const EVENT_CLIENT_DISCONNECTED: &str = "clientDisconnected";
 pub const EVENT_RESPONSE_STATUS: &str = "responseStatus";
+pub const EVENT_CLOCK_SYNC: &str = "clockSync";
+/// Replies are recognised by this exact prefix (the server writes `event`
+/// first); a differently formatted reply is ignored and the start is unsynced.
+const CLOCK_SYNC_PREFIX: &str = r#"{"event":"clockSync""#;
+const LOBBY_SOCKET_FAST_POLL_SLEEP: Duration = Duration::from_millis(1);
 pub const LOBBY_SOCKET_POLL_SLEEP: Duration = Duration::from_millis(16);
 pub const LOBBY_SOCKET_PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const LOBBY_DISCONNECT_HOLD_SECONDS: f32 = 5.0;
@@ -146,7 +157,10 @@ impl LobbySocketError {
 
 fn set_socket_nonblocking(socket: &mut LobbySocket) -> Result<(), std::io::Error> {
     match socket.socket.get_mut() {
-        MaybeTlsStream::Plain(stream) => stream.set_nonblocking(true),
+        MaybeTlsStream::Plain(stream) => {
+            stream.set_nodelay(true)?;
+            stream.set_nonblocking(true)
+        }
         _ => Ok(()),
     }
 }
@@ -186,6 +200,9 @@ pub enum LobbyCommand {
     },
     SelectSong {
         song_info: LobbySongInfo,
+    },
+    SyncReady {
+        preroll_us: i64,
     },
     Disconnect,
 }
@@ -234,6 +251,9 @@ pub fn lobby_command_action<M: LobbyMachineWire>(
         LobbyCommand::SelectSong { song_info } => {
             LobbyCommandAction::Send(select_song_text(song_info))
         }
+        LobbyCommand::SyncReady { preroll_us } => {
+            LobbyCommandAction::Send(outbound_wire::sync_ready_text(*preroll_us))
+        }
         LobbyCommand::Disconnect => LobbyCommandAction::Close,
     }
 }
@@ -269,9 +289,18 @@ pub fn run_lobby_socket_worker<M, T, C, L, S>(
 
     handle_connected();
 
+    publish_clock_estimate(None);
+    let _waiting_reset = WaitingReset;
+    let mut prober = ClockProber::new(host_time_us());
     let mut last_ping_at = Instant::now();
     loop {
         while let Ok(command) = rx.try_recv() {
+            if matches!(&command, LobbyCommand::Leave | LobbyCommand::Disconnect)
+                || matches!(&command, LobbyCommand::UpdateMachine { screen_name, .. }
+                    if screen_name != crate::gameplay_lobby::GAMEPLAY_SCREEN_NAME)
+            {
+                set_gameplay_waiting(false);
+            }
             if let Err(error) = handle_lobby_command(&mut socket, command, &mut local_machine_state)
                 && !is_transient_lobby_socket_error(&error)
             {
@@ -280,18 +309,31 @@ pub fn run_lobby_socket_worker<M, T, C, L, S>(
             }
         }
 
-        match read_lobby_text(&mut socket) {
-            Ok(Some(text)) => {
-                if let Err(error) = handle_text_message(text.as_str()) {
-                    handle_connection_loss(ConnectionState::Error(error));
+        loop {
+            match read_lobby_text(&mut socket) {
+                Ok(Some(text)) => {
+                    let received_at = host_time_us();
+                    if text.starts_with(CLOCK_SYNC_PREFIX) {
+                        handle_clock_reply(&mut prober, &text, received_at);
+                    } else if let Err(error) = handle_text_message(text.as_str()) {
+                        handle_connection_loss(ConnectionState::Error(error));
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    handle_connection_loss(connection_state_from_lobby_socket_error(&error));
                     return;
                 }
             }
-            Ok(None) => {}
-            Err(error) => {
-                handle_connection_loss(connection_state_from_lobby_socket_error(&error));
-                return;
-            }
+        }
+
+        if let Some(probe) = prober.poll(host_time_us())
+            && let Err(error) = send_lobby_text(&mut socket, probe)
+            && !is_transient_lobby_socket_error(&error)
+        {
+            handle_connection_loss(connection_state_from_lobby_socket_error(&error));
+            return;
         }
 
         if last_ping_at.elapsed() >= LOBBY_SOCKET_PING_INTERVAL {
@@ -311,7 +353,28 @@ pub fn run_lobby_socket_worker<M, T, C, L, S>(
             return;
         }
 
-        thread::sleep(LOBBY_SOCKET_POLL_SLEEP);
+        thread::sleep(if prober.awaiting_reply() || gameplay_waiting() {
+            LOBBY_SOCKET_FAST_POLL_SLEEP
+        } else {
+            LOBBY_SOCKET_POLL_SLEEP
+        });
+    }
+}
+
+fn handle_clock_reply(prober: &mut ClockProber, text: &str, received_at: i64) {
+    let Ok(LobbyInboundEffect::ClockSync(reply)) = parse_inbound_text(text) else {
+        return;
+    };
+    let burst_done = prober.on_reply(&reply, received_at);
+    let estimate = prober.estimate();
+    publish_clock_estimate(estimate);
+    if burst_done && let Some(estimate) = estimate {
+        deadlib_log::info!(
+            "SYNC clock offset_us={} rtt_us={} samples={}",
+            estimate.offset_us,
+            estimate.rtt_us,
+            estimate.samples
+        );
     }
 }
 
@@ -416,6 +479,7 @@ pub struct JoinedLobby {
     pub code: String,
     pub players: Vec<LobbyPlayer>,
     pub song_info: Option<LobbySongInfo>,
+    pub sync_start: Option<LobbySyncStart>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,6 +542,7 @@ pub fn joined_lobby_from_state(data: LobbyStateData) -> JoinedLobby {
             })
             .collect(),
         song_info: data.song_info,
+        sync_start: data.sync_start,
     }
 }
 
@@ -598,7 +663,7 @@ pub fn apply_lobby_inbound_effect(
     effect: LobbyInboundEffect,
 ) -> bool {
     match effect {
-        LobbyInboundEffect::Ignore => false,
+        LobbyInboundEffect::Ignore | LobbyInboundEffect::ClockSync(_) => false,
         LobbyInboundEffect::LobbySearched(data) => {
             snapshot.available_lobbies = public_lobbies_from_search(data);
             false
@@ -1181,6 +1246,13 @@ pub fn runtime_update_machine_state_sides_with_stats_default(
         p2_ready,
         p1_stats,
         p2_stats,
+    );
+}
+
+pub fn runtime_sync_ready_default(preroll_us: i64) {
+    let _ = runtime_send_command(
+        DEFAULT_RUNTIME_HOOKS,
+        LobbyCommand::SyncReady { preroll_us },
     );
 }
 
@@ -1863,6 +1935,7 @@ mod tests {
             code: "ROOM".to_string(),
             players: Vec::new(),
             song_info: None,
+            sync_start: None,
         });
         let (tx, rx) = std::sync::mpsc::channel();
         *RUNTIME_COMMAND_TX.lock().unwrap() = Some(tx);
@@ -2053,6 +2126,7 @@ mod tests {
                     ..LobbyStatePlayerData::default()
                 }],
                 song_info: None,
+                sync_start: None,
             }),
         );
         assert!(!clear_sig);
@@ -2086,6 +2160,7 @@ mod tests {
                 code: "ROOM".to_string(),
                 players: Vec::new(),
                 song_info: None,
+                sync_start: None,
             }),
             last_status: None,
         };
@@ -2120,6 +2195,7 @@ mod tests {
                 code: "ROOM".to_string(),
                 players: Vec::new(),
                 song_info: None,
+                sync_start: None,
             }),
             last_status: None,
         };
@@ -2155,6 +2231,7 @@ mod tests {
             code: "ROOM".to_string(),
             players: Vec::new(),
             song_info: None,
+            sync_start: None,
         };
         let mut snapshot = Snapshot {
             connection: ConnectionState::Connected,
@@ -2184,6 +2261,7 @@ mod tests {
                 code: "ABCD".to_string(),
                 players: Vec::new(),
                 song_info: None,
+                sync_start: None,
             }),
             last_status: None,
         };
@@ -2215,6 +2293,7 @@ mod tests {
                 code: "ABCD".to_string(),
                 players: Vec::new(),
                 song_info: None,
+                sync_start: None,
             }),
             last_status: Some(ResponseStatus {
                 event: EVENT_JOIN_LOBBY.to_string(),
@@ -2251,6 +2330,7 @@ mod tests {
                 code: "ABCD".to_string(),
                 players: vec![existing_player.clone()],
                 song_info: None,
+                sync_start: None,
             });
         }
 
@@ -2277,6 +2357,7 @@ mod tests {
                 code: "ABCD".to_string(),
                 players: vec![existing_player],
                 song_info: None,
+                sync_start: None,
             })
         );
 
@@ -2320,6 +2401,7 @@ mod tests {
                     ex_score: None,
                 }],
                 song_info: None,
+                sync_start: None,
             });
         }
 
@@ -2360,6 +2442,7 @@ mod tests {
                 code: "ABCD".to_string(),
                 players: Vec::new(),
                 song_info: None,
+                sync_start: None,
             }),
             ..Snapshot::default()
         };
@@ -2384,6 +2467,7 @@ mod tests {
                 code: "ROOM".to_string(),
                 players: Vec::new(),
                 song_info: None,
+                sync_start: None,
             }),
             ..Snapshot::default()
         };
@@ -2984,6 +3068,7 @@ mod tests {
                 },
                 LobbyStatePlayerData::default(),
             ],
+            sync_start: None,
             song_info: Some(LobbySongInfo {
                 song_path: "Songs/Pack/Song".to_string(),
                 title: Some("Song".to_string()),
@@ -3030,6 +3115,7 @@ mod tests {
             code: "ROOM".to_string(),
             players,
             song_info: None,
+            sync_start: None,
         }
     }
 

@@ -42,6 +42,7 @@ fn view(screens: &[&str], selected_song: bool) -> LobbyRuntimeView {
                     song_path: "Songs/Pack/Song".into(),
                     ..Default::default()
                 }),
+                sync_start: None,
             }),
             ..Snapshot::default()
         }),

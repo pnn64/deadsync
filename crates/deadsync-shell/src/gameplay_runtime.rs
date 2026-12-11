@@ -615,7 +615,8 @@ pub(crate) fn drain_audio(
                 cut,
                 looping,
                 rate,
-            } => audio.play_music(path, audio_cut(cut), looping, rate),
+                start_at_nanos,
+            } => audio.play_music_at(path, audio_cut(cut), looping, rate, start_at_nanos),
             GameplayAudioCommand::PlayPreloadedMineSfx { path, player, two_players } => {
                 if let Some(sound) = sounds.resolve(path) {
                     audio.play_mine_sfx(sound, player, two_players);
@@ -695,6 +696,12 @@ where
         &mut telemetry.heart_rate_generation,
     );
     let (stage, lobby) = state.stage_and_lobby();
+    if lobby.synced_start().is_some()
+        && lobby.music_started()
+        && let Some(report) = deadlib_audio_core::music_start_report()
+    {
+        lobby.log_synced_start(report.start_nanos, report.skipped_frames);
+    }
     if !lobby.prepare_update(&mut stage.gameplay, |action| {
         effects.push(GameplayFrameEffect::Lobby(action));
     }) {

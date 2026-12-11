@@ -235,6 +235,9 @@ pub enum LobbyRequest {
         p1_stats: Option<deadsync_online::lobbies::MachinePlayerStats>,
         p2_stats: Option<deadsync_online::lobbies::MachinePlayerStats>,
     },
+    SyncReady {
+        preroll_us: i64,
+    },
     Disconnect,
 }
 

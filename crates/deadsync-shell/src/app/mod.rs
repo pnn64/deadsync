@@ -6593,6 +6593,9 @@ impl App {
                                 p2_stats,
                             );
                         }
+                        LobbyRequest::SyncReady { preroll_us } => {
+                            deadsync_online::lobbies::runtime_sync_ready_default(preroll_us);
+                        }
                         LobbyRequest::Disconnect => {
                             deadsync_online::lobbies::runtime_disconnect();
                         }

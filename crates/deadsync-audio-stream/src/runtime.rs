@@ -234,6 +234,18 @@ impl AudioControl {
     }
 
     pub fn play_music(&self, path: PathBuf, cut: Cut, looping: bool, rate: f32) {
+        self.play_music_at(path, cut, looping, rate, None);
+    }
+
+    /// Like [`Self::play_music`], but holds the stream until a host time.
+    pub fn play_music_at(
+        &self,
+        path: PathBuf,
+        cut: Cut,
+        looping: bool,
+        rate: f32,
+        start_at_nanos: Option<u64>,
+    ) {
         play_music(
             self.engine.as_ref(),
             path,
@@ -241,6 +253,7 @@ impl AudioControl {
             looping,
             rate,
             self.music_gain_lookup,
+            start_at_nanos,
         );
     }
 
@@ -297,9 +310,13 @@ fn play_music(
     looping: bool,
     rate: f32,
     music_gain_lookup: Option<MusicGainLookup>,
+    start_at_nanos: Option<u64>,
 ) {
     let rate = normalized_music_rate(rate);
     let generation = reset_music_stream_clock();
+    if let Some(nanos) = start_at_nanos {
+        deadlib_audio_core::set_music_start_target(nanos);
+    }
     deadlib_audio_core::seed_music_stream_clock(cut.start_sec, rate);
 
     let track_id = deadlib_audio_core::next_music_track_id();

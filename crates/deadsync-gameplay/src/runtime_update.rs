@@ -3590,6 +3590,7 @@ where
             cut,
             looping: false,
             rate,
+            start_at_nanos: None,
         });
     }
 
@@ -3672,7 +3673,20 @@ where
         }
     }
 
+    /// The real-time lead-in between the music stream starting and song
+    /// position 0.
+    pub fn stage_music_preroll_seconds(&self) -> f32 {
+        self.clock
+            .audio_clock
+            .stream_lead_in_seconds(self.music_rate())
+    }
+
     pub fn start_stage_music(&mut self) {
+        self.start_stage_music_at(None);
+    }
+
+    /// Starts the music stream now, or at a host time in nanoseconds.
+    pub fn start_stage_music_at(&mut self, start_at_nanos: Option<u64>) {
         let lead_in = self.clock.audio_clock.positive_lead_in_seconds();
         let stream_lead_in = self
             .clock
@@ -3690,7 +3704,13 @@ where
             return;
         };
         let rate = normalized_song_rate(self.music_rate());
-        self.queue_play_music_command(music_path, stage_music_cut(lead_in), rate);
+        self.push_audio_command(GameplayAudioCommand::PlayMusic {
+            path: music_path,
+            cut: stage_music_cut(lead_in),
+            looping: false,
+            rate,
+            start_at_nanos,
+        });
     }
 
     pub fn seek_practice_display(&mut self, music_time: f32) {
