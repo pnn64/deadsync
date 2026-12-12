@@ -1926,7 +1926,7 @@ pub const DEFAULT_SCORE_INITIALS: &str = "----";
 /// without losing scores, settings, or online logins.
 #[must_use]
 pub fn generate_profile_guid() -> String {
-    uuid::Uuid::new_v4().to_string()
+    deadlib_uuid::Uuid::new_v4().into_string()
 }
 
 /// Append the canonical `Guid` line to in-progress `[userprofile]` content, so
@@ -1967,8 +1967,8 @@ pub fn is_valid_profile_guid(s: &str) -> bool {
 
 /// Fixed namespace UUID for deriving `DeadSync` profile GUIDs from `ITGmania`
 /// profile GUIDs. Chosen once and never changed so the mapping stays stable.
-const ITGMANIA_GUID_NAMESPACE: uuid::Uuid =
-    uuid::Uuid::from_u128(0x9d3f7c12_4b8e_5a96_b2d1_e7f4a06c83ddu128);
+const ITGMANIA_GUID_NAMESPACE: deadlib_uuid::Uuid =
+    deadlib_uuid::Uuid::from_u128(0x9d3f7c12_4b8e_5a96_b2d1_e7f4a06c83ddu128);
 
 /// Derives a stable `DeadSync` profile GUID from an `ITGmania` profile `Guid`
 /// (the 16-hex string stored in `Stats.xml` `GeneralData/Guid`).
@@ -1986,19 +1986,11 @@ pub fn profile_guid_from_itgmania_guid(itg_guid: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut folded = [0u8; 64];
-    let derived = if trimmed.len() <= folded.len() {
-        let name = &mut folded[..trimmed.len()];
-        name.copy_from_slice(trimmed.as_bytes());
-        name.make_ascii_lowercase();
-        uuid::Uuid::new_v5(&ITGMANIA_GUID_NAMESPACE, name)
-    } else {
-        uuid::Uuid::new_v5(
-            &ITGMANIA_GUID_NAMESPACE,
-            trimmed.to_ascii_lowercase().as_bytes(),
-        )
-    };
-    Some(derived.to_string())
+    let derived = deadlib_uuid::Uuid::new_v5_ascii_lowercase(
+        &ITGMANIA_GUID_NAMESPACE,
+        trimmed.as_bytes(),
+    );
+    Some(derived.into_string())
 }
 
 const FOLDER_NAME_MAX_LEN: usize = 48;
@@ -12478,6 +12470,7 @@ mod tests {
         let a = profile_guid_from_itgmania_guid("99f55b745304ebcf").expect("guid");
         let b = profile_guid_from_itgmania_guid("99f55b745304ebcf").expect("guid");
         assert_eq!(a, b);
+        assert_eq!(a, "f0b6ee3d-8535-5826-96eb-15fd8ab16ab0");
         // Case/whitespace-insensitive.
         let c = profile_guid_from_itgmania_guid("  99F55B745304EBCF  ").expect("guid");
         assert_eq!(a, c);
@@ -12487,6 +12480,15 @@ mod tests {
         // Different ITGmania GUIDs map to different DeadSync GUIDs.
         let other = profile_guid_from_itgmania_guid("0247fbc7e366cf9f").expect("guid");
         assert_ne!(a, other);
+        assert_eq!(other, "5fc9094f-c692-50cf-bd0f-25fb3db5d103");
+        // Unicode whitespace is trimmed, but only ASCII letters are folded.
+        assert_eq!(
+            profile_guid_from_itgmania_guid(
+                "\u{2003}\u{c5}\u{e4}\u{d6} \0AbC \u{df} \u{6771}\u{4eac}\t"
+            )
+            .as_deref(),
+            Some("27b2d92d-afbf-565b-abd6-8908f8cb7991")
+        );
     }
 
     #[test]
@@ -16044,8 +16046,10 @@ mod performance_profile_regressions {
                 let _ = fs::remove_dir_all(&self.root);
             }
         }
-        let root =
-            std::env::temp_dir().join(format!("deadsync-profile-perf-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!(
+            "deadsync-profile-perf-{}",
+            deadlib_uuid::Uuid::new_v4()
+        ));
         let restore = Restore {
             session: std::mem::take(&mut *runtime_lock_session()),
             profiles: std::mem::replace(

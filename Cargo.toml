@@ -83,6 +83,7 @@ members = [
     "crates/deadlib-render-backend-vulkan/wsi",
     "crates/deadlib-render",
     "crates/deadlib-serialize",
+    "crates/deadlib-uuid",
     "crates/deadlib-spsc",
     "crates/deadlib-text",
     "crates/deadsync-rules",

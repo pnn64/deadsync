@@ -890,6 +890,11 @@ catalog and the joined sides for the selected theme's profile picker. The game
 routes profile confirmation through the theme's available login and startup
 screens.
 
+`deadlib-uuid` generates random v4 IDs for new profiles and judgment palettes.
+`deadsync-profile` owns the fixed namespace and trimming rules for imported
+ITGmania GUIDs. It uses the library's ASCII-folded v5 path so reimports retain
+their identity. See the [UUID compatibility checks and benchmarks](performance/2026-12-12-native-uuid.md).
+
 The game resolves session startup and post-play routes from the optional screen
 roles supplied by each theme. Each mounted theme also declares a session-screen
 support mask, intersected with cabinet preferences without changing the saved
