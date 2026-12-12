@@ -3,9 +3,38 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-pub use uuid::Uuid;
+/// Bluetooth service and characteristic UUID in canonical network byte order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Uuid(u128);
 
-// Keep this selection in sync with the target dependencies in Cargo.toml.
+impl Uuid {
+    pub const fn from_u128(value: u128) -> Self {
+        Self(value)
+    }
+    pub const fn nil() -> Self {
+        Self(0)
+    }
+    pub const fn as_u128(self) -> u128 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Uuid {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.0;
+        write!(
+            out,
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            n >> 96,
+            (n >> 80) as u16,
+            (n >> 64) as u16,
+            (n >> 48) as u16,
+            n & 0xffff_ffff_ffff
+        )
+    }
+}
+
+// WinRT Bluetooth must never be linked into the Windows 7 build.
 #[cfg_attr(
     not(any(
         all(target_os = "windows", not(target_vendor = "win7")),

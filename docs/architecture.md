@@ -197,6 +197,10 @@ theme to describe an input or store a setting:
   drivers through their host callback.
 - `deadlib-ble` owns Bluetooth Low Energy discovery, connection setup,
   characteristic notifications, and the unsupported-platform backend.
+  It has no Cargo dependencies and calls WinRT, BlueZ over system D-Bus,
+  or CoreBluetooth directly. Windows 7 and FreeBSD keep Bluetooth disabled.
+  The [BLE comparison](performance/2026-12-12-native-ble.md) covers worker
+  performance, allocation growth and the private BlueZ integration test.
   `deadsync-heart-rate` supplies the service and characteristic UUIDs and
   decodes notifications into lock-free player readings. The shell supplies
   device IDs from the active profiles and controls when discovery runs.

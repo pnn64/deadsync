@@ -10110,12 +10110,23 @@ fn ble_transport_stays_separate_from_heart_rate_policy() {
     let ble = root.join("crates/deadlib-ble");
     let heart_rate = root.join("crates/deadsync-heart-rate");
     let manifest = read_source(ble.join("Cargo.toml")).expect("BLE manifest");
-    assert!(manifest.contains("btleplug"));
-    assert!(manifest.contains("not(target_vendor = \"win7\")"));
+    assert!(!manifest.contains("dependencies]"));
     assert!(!manifest.contains("deadsync-"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let package = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadlib-ble\""))
+        .expect("BLE package");
+    assert!(!package.contains("dependencies ="));
+    let facade = production_source(&ble.join("src/lib.rs"));
+    assert!(facade.contains("not(target_vendor = \"win7\")"));
+    assert!(facade.contains("unsupported.rs"));
 
     let backend = production_source(&ble.join("src/platform.rs"));
-    assert!(backend.contains("peripheral.id().to_string()"));
+    for native in ["windows", "linux", "macos"] {
+        assert!(backend.contains(&format!("platform/{native}.rs")));
+        assert!(ble.join(format!("src/platform/{native}.rs")).is_file());
+    }
     assert!(backend.contains("Event::Notification"));
     for token in ["PlayerReading", "parse_heart_rate_measurement", "HEART_RATE_SERVICE"] {
         assert!(!backend.contains(token), "BLE backend owns heart-rate policy {token}");
