@@ -310,7 +310,7 @@ pub fn encode_descriptor(
                         caps.range().data_index_max - caps.range().data_index_min + 1;
                 }
 
-                #[allow(clippy::blocks_in_if_conditions)]
+                #[allow(clippy::blocks_in_conditions)]
                 if next.is_some_and(|next| {
                     let next_caps = caps_list
                         .get(next.caps_index as usize)

@@ -25,13 +25,13 @@ pub mod panels;
 #[path = "lighting_performance.rs"]
 mod lighting_performance;
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[test]
 fn sdk_enumerates_through_the_shared_hid_adapter() {
-    use rustmaniax_sdk::{HidEnumerator, HidapiEnumerator};
+    use rustmaniax_sdk::{HidEnumerator, NativeEnumerator};
 
-    let api = hidapi::HidApi::new().expect("HID discovery");
-    let enumerator = HidapiEnumerator::from_shared(Arc::new(Mutex::new(api)));
+    let api = deadlib_hid::HidApi::new().expect("HID discovery");
+    let enumerator = NativeEnumerator::from_shared(Arc::new(Mutex::new(api)));
     let _ = enumerator.enumerate(SMX_USB_VENDOR_ID, SMX_USB_PRODUCT_ID);
 }
 
@@ -268,7 +268,7 @@ fn mock_spec_enabled(value: &str) -> bool {
 }
 
 /// Initialize the shared SMX manager. Call once at startup.
-/// Returns false if initialization failed (e.g., hidapi unavailable).
+/// Returns false if initialization failed (e.g., HID unavailable).
 pub fn init(config: InitConfig) -> bool {
     if let Some(spec) = mock_pads_env() {
         deadlib_log::info!("SMX: DEADSYNC_MOCK_PADS={spec}; native SMX disabled (no USB traffic)");

@@ -195,6 +195,13 @@ theme to describe an input or store a setting:
   device UUID generation, and the bounded UUID-to-slot table. Config reads and
   writes the pad-order INI keys, and the shell provides slot lookup to native
   drivers through their host callback.
+- `deadlib-hid` owns HID discovery, independent handles, reports and descriptors
+  for FSR, RE:Flex, lights and StepManiaX. It has no Cargo dependencies and
+  calls Windows HID, Linux hidraw, macOS IOHID or the FreeBSD base USB library.
+  The MIT-licensed StepManiaX SDK library lives in `deadsync-smx/sdk` so it can
+  use the same transport without a registry patch. The
+  [HID comparison](performance/2026-12-12-native-hid.md) covers discovery,
+  report handling and allocation growth.
 - `deadlib-ble` owns Bluetooth Low Energy discovery, connection setup,
   characteristic notifications, and the unsupported-platform backend.
   It has no Cargo dependencies and calls WinRT, BlueZ over system D-Bus,

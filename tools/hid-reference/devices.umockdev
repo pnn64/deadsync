@@ -1,0 +1,45 @@
+P: /devices/usb1/1-2
+E: SUBSYSTEM=usb
+E: DEVTYPE=usb_device
+A: manufacturer=Example
+A: product=RE:Flex
+A: bcdDevice=0123
+A: idVendor=0483
+A: idProduct=5750
+
+P: /devices/usb1/1-2/1-2:1.0
+E: SUBSYSTEM=usb
+E: DEVTYPE=usb_interface
+A: bInterfaceNumber=00
+
+P: /devices/usb1/1-2/1-2:1.0/0003:0483:5750.0001
+E: SUBSYSTEM=hid
+E: HID_ID=0003:00000483:00005750
+E: HID_NAME=Example RE:Flex
+E: HID_UNIQ=abcd1234
+H: report_descriptor=0600FF0901A1010902A100C0C005010905A101C0
+
+P: /devices/usb1/1-2/1-2:1.0/0003:0483:5750.0001/hidraw/hidraw0
+N: hidraw0
+E: SUBSYSTEM=hidraw
+E: DEVNAME=/dev/hidraw0
+E: MAJOR=240
+E: MINOR=0
+A: dev=240:0
+L: device=../..
+
+P: /devices/virtual/misc/uhid/0005:045E:028E.0002
+E: SUBSYSTEM=hid
+E: HID_ID=0005:0000045E:0000028E
+E: HID_NAME=Bluetooth Gamepad
+E: HID_UNIQ=
+H: report_descriptor=05010905A101C0
+
+P: /devices/virtual/misc/uhid/0005:045E:028E.0002/hidraw/hidraw1
+N: hidraw1
+E: SUBSYSTEM=hidraw
+E: DEVNAME=/dev/hidraw1
+E: MAJOR=240
+E: MINOR=1
+A: dev=240:1
+L: device=../..

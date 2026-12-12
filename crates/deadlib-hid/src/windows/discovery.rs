@@ -1,100 +1,13 @@
-use super::{BusType, HidApi, HidDevice, HidError, HidResult};
+use super::ffi::*;
+use super::{BusType, DeviceInfo, HidError, HidResult};
 use std::{
-    ffi::{CStr, CString, c_void},
+    ffi::{CString, c_void},
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
 };
-use windows_sys::Win32::{
-    Devices::{
-        DeviceAndDriverInstallation::{
-            CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_DevNode_PropertyW,
-            CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
-            CM_Get_Device_Interface_PropertyW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL,
-            CM_Locate_DevNodeW, CR_BUFFER_SMALL, CR_SUCCESS,
-        },
-        HumanInterfaceDevice::{
-            HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData,
-            HidD_GetAttributes, HidD_GetHidGuid, HidD_GetManufacturerString, HidD_GetPreparsedData,
-            HidD_GetProductString, HidD_GetSerialNumberString, HidP_GetCaps, PHIDP_PREPARSED_DATA,
-        },
-        Properties::{
-            DEVPKEY_Device_CompatibleIds, DEVPKEY_Device_HardwareIds, DEVPKEY_Device_InstanceId,
-            DEVPKEY_Device_Manufacturer, DEVPKEY_NAME, DEVPROP_TYPE_STRING,
-            DEVPROP_TYPE_STRING_LIST,
-        },
-    },
-    Foundation::{DEVPROPKEY, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
-    Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    },
-};
-use windows_sys::core::GUID;
-
-#[derive(Clone, Debug)]
-pub struct DeviceInfo {
-    path: CString,
-    vendor: u16,
-    product_id: u16,
-    release: u16,
-    manufacturer: Option<String>,
-    product: Option<String>,
-    serial: Option<String>,
-    usage_page: u16,
-    usage: u16,
-    interface: i32,
-    bus: BusType,
-}
 
 impl DeviceInfo {
-    pub fn path(&self) -> &CStr {
-        &self.path
-    }
-
-    pub fn vendor_id(&self) -> u16 {
-        self.vendor
-    }
-
-    pub fn product_id(&self) -> u16 {
-        self.product_id
-    }
-
-    pub fn release_number(&self) -> u16 {
-        self.release
-    }
-
-    pub fn manufacturer_string(&self) -> Option<&str> {
-        self.manufacturer.as_deref()
-    }
-
-    pub fn product_string(&self) -> Option<&str> {
-        self.product.as_deref()
-    }
-
-    pub fn serial_number(&self) -> Option<&str> {
-        self.serial.as_deref()
-    }
-
-    pub fn usage_page(&self) -> u16 {
-        self.usage_page
-    }
-
-    pub fn usage(&self) -> u16 {
-        self.usage
-    }
-
-    pub fn interface_number(&self) -> i32 {
-        self.interface
-    }
-
-    pub fn bus_type(&self) -> BusType {
-        self.bus
-    }
-
-    pub fn open_device(&self, api: &HidApi) -> HidResult<HidDevice> {
-        api.open_path(self.path())
-    }
-
     pub(super) fn from_handle(
         path: CString,
         path_wide: &[u16],
@@ -136,18 +49,23 @@ impl DeviceInfo {
             return;
         };
         for id in ids.split(|unit| *unit == 0) {
-            let id = String::from_utf16_lossy(id).to_ascii_uppercase();
-            self.bus = if id.starts_with("USB") {
+            let starts_with = |prefix: &[u8]| {
+                id.len() >= prefix.len()
+                    && id.iter().zip(prefix).all(|(&unit, ascii)| {
+                        unit <= 127 && (unit as u8).eq_ignore_ascii_case(ascii)
+                    })
+            };
+            self.bus = if starts_with(b"USB") {
                 self.read_usb_properties(parent);
                 BusType::Usb
-            } else if id.starts_with("BTHLEDEVICE") {
+            } else if starts_with(b"BTHLEDEVICE") {
                 self.read_bluetooth_le_properties(parent);
                 BusType::Bluetooth
-            } else if id.starts_with("BTHENUM") {
+            } else if starts_with(b"BTHENUM") {
                 BusType::Bluetooth
-            } else if id.starts_with("PNP0C50") {
+            } else if starts_with(b"PNP0C50") {
                 BusType::I2c
-            } else if id.starts_with("PNP0C51") {
+            } else if starts_with(b"PNP0C51") {
                 BusType::Spi
             } else {
                 continue;
@@ -171,7 +89,7 @@ impl DeviceInfo {
             return;
         };
         for id in ids.split(|unit| *unit == 0) {
-            let id = String::from_utf16_lossy(id);
+            let id = decode(id);
             if self.release == 0 {
                 self.release = hardware_id_value(&id, "REV_").unwrap_or(0);
             }
@@ -226,7 +144,7 @@ impl DeviceInfo {
     }
 }
 
-pub(super) fn enumerate() -> HidResult<Vec<DeviceInfo>> {
+pub(crate) fn enumerate(devices: &mut Vec<DeviceInfo>) -> HidResult<()> {
     let mut guid = GUID::default();
     // SAFETY: guid points to writable storage for the HID interface class GUID.
     unsafe { HidD_GetHidGuid(&mut guid) };
@@ -262,20 +180,24 @@ pub(super) fn enumerate() -> HidResult<Vec<DeviceInfo>> {
             _ => return Err(config_error(status)),
         }
     }
-    Ok(list
-        .split_inclusive(|unit| *unit == 0)
-        .take_while(|path| path.len() > 1 && path.last() == Some(&0))
-        .filter_map(|wide_path| {
-            let handle = open_handle(wide_path, 0).ok()?;
-            let raw_handle = handle.as_raw_handle();
-            let caps = PreparsedData::load(raw_handle)
-                .and_then(|data| data.caps())
-                .unwrap_or_default();
-            let path =
-                CString::new(String::from_utf16_lossy(&wide_path[..wide_path.len() - 1])).ok()?;
-            Some(DeviceInfo::from_handle(path, wide_path, raw_handle, &caps))
-        })
-        .collect())
+    devices.extend(
+        list.split_inclusive(|unit| *unit == 0)
+            .take_while(|path| path.len() > 1 && path.last() == Some(&0))
+            .filter_map(|wide_path| {
+                let handle = open_handle(wide_path, 0).ok()?;
+                let raw_handle = handle.as_raw_handle();
+                let caps = PreparsedData::load(raw_handle)
+                    .and_then(|data| data.caps())
+                    .unwrap_or_default();
+                let path = CString::new(decode_with_capacity(
+                    &wide_path[..wide_path.len() - 1],
+                    wide_path.len(),
+                ))
+                .ok()?;
+                Some(DeviceInfo::from_handle(path, wide_path, raw_handle, &caps))
+            }),
+    );
+    Ok(())
 }
 
 pub(super) fn open_device_handle(path: &[u16]) -> io::Result<OwnedHandle> {
@@ -363,8 +285,20 @@ fn read_string(
     })
 }
 
+// Reserve the full ASCII length for paths and hardware IDs. UTF-16
+// decoding still replaces malformed surrogate pairs with U+FFFD.
+fn decode(units: &[u16]) -> String {
+    decode_with_capacity(units, units.len())
+}
+fn decode_with_capacity(units: &[u16], capacity: usize) -> String {
+    let mut s = String::with_capacity(capacity);
+    s.extend(
+        char::decode_utf16(units.iter().copied()).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)),
+    );
+    s
+}
 fn wide_string(buffer: &[u16]) -> String {
-    String::from_utf16_lossy(buffer.split(|unit| *unit == 0).next().unwrap_or_default())
+    decode(buffer.split(|unit| *unit == 0).next().unwrap_or_default())
 }
 
 fn interface_parent(path: &[u16]) -> Option<u32> {
@@ -413,14 +347,29 @@ fn wide_property(
     expected: u32,
     mut get: impl FnMut(&mut u32, *mut u8, &mut u32) -> u32,
 ) -> Option<Vec<u16>> {
-    let mut len = 0;
+    // Most properties fit in one call. Keep the size-query fallback for long lists.
+    let mut local = [0u16; 256];
+    let mut len = size_of_val(&local) as u32;
     let mut kind = 0;
-    if get(&mut kind, null_mut(), &mut len) != CR_BUFFER_SMALL || kind != expected || len % 2 != 0 {
+    let status = get(&mut kind, local.as_mut_ptr().cast(), &mut len);
+    if status == CR_SUCCESS && kind == expected && len.is_multiple_of(2) {
+        let mut result = Vec::with_capacity(len as usize / 2 + 1);
+        result.extend_from_slice(local.get(..len as usize / 2)?);
+        return Some(result);
+    }
+    if status != CR_BUFFER_SMALL {
+        return None;
+    }
+    len = 0;
+    if get(&mut kind, null_mut(), &mut len) != CR_BUFFER_SMALL
+        || kind != expected
+        || !len.is_multiple_of(2)
+    {
         return None;
     }
     let mut buffer = vec![0u16; len as usize / 2];
     let status = get(&mut kind, buffer.as_mut_ptr().cast(), &mut len);
-    if status != CR_SUCCESS || kind != expected || len % 2 != 0 {
+    if status != CR_SUCCESS || kind != expected || !len.is_multiple_of(2) {
         return None;
     }
     buffer.truncate(len as usize / 2);
@@ -428,8 +377,11 @@ fn wide_property(
 }
 
 fn hardware_id_value(id: &str, property: &str) -> Option<u16> {
-    let normalized = id.to_ascii_uppercase();
-    let (_, suffix) = normalized.split_once(property)?;
+    let offset = id
+        .as_bytes()
+        .windows(property.len())
+        .position(|w| w.eq_ignore_ascii_case(property.as_bytes()))?;
+    let suffix = &id[offset + property.len()..];
     let hex = suffix.split(|ch: char| !ch.is_ascii_hexdigit()).next()?;
     u16::from_str_radix(hex, 16).ok()
 }

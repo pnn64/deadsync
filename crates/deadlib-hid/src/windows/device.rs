@@ -1,6 +1,7 @@
+use super::ffi::*;
 use super::{
-    HidResult, descriptor,
-    discovery::{DeviceInfo, PreparsedData, open_device_handle},
+    DeviceInfo, HidResult, descriptor,
+    discovery::{PreparsedData, open_device_handle},
 };
 use std::{
     cell::{Cell, RefCell, UnsafeCell},
@@ -8,18 +9,6 @@ use std::{
     fmt, io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::null,
-};
-use windows_sys::{
-    Win32::{
-        Devices::HumanInterfaceDevice::{HidD_SetFeature, HidD_SetNumInputBuffers},
-        Foundation::{ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
-        Storage::FileSystem::{ReadFile, WriteFile},
-        System::{
-            IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED},
-            Threading::{CreateEventW, INFINITE, ResetEvent, WaitForSingleObject},
-        },
-    },
-    core::BOOL,
 };
 
 const WRITE_TIMEOUT_MS: u32 = 1000;
@@ -46,7 +35,7 @@ impl fmt::Debug for HidDevice {
 }
 
 impl HidDevice {
-    pub(super) fn open(path: &CStr) -> HidResult<Self> {
+    pub(crate) fn open(path: &CStr) -> HidResult<Self> {
         let path_text = path
             .to_str()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -105,7 +94,9 @@ impl HidDevice {
         report_len(data)?;
         let mut state = self.write.borrow_mut();
         state.fill(data);
-        let ReportIo { buffer, operation } = &mut *state;
+        let ReportIo {
+            buffer, operation, ..
+        } = &mut *state;
         let handle = self.handle.as_raw_handle();
         let started = operation.start(|overlapped, bytes| {
             // SAFETY: the report is padded to the output length and remains live
@@ -238,7 +229,32 @@ fn copy_input_report(report: &[u8], count: usize, output: &mut [u8]) -> usize {
     // For unnumbered input reports, Windows inserts a zero report ID.
     let report = report.strip_prefix(&[0]).unwrap_or(report);
     let len = output.len().min(report.len());
-    output[..len].copy_from_slice(&report[..len]);
+    // Common full-speed USB payloads have a fixed-size copy even when the
+    // caller supplies a larger scratch buffer.
+    match len {
+        // On i686 the optimizer folds the fixed copies back into a dynamic
+        // memcpy call. Use unaligned SSE2 moves on targets that support it.
+        #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
+        64 | 65 => {
+            use std::arch::x86::{_mm_loadu_si128, _mm_storeu_si128};
+            // SAFETY: len is bounded by both slices. Four disjoint 16-byte
+            // accesses cover exactly bytes 0..64 regardless of alignment.
+            for i in [0, 16, 32, 48] {
+                unsafe {
+                    let block = _mm_loadu_si128(report.as_ptr().add(i).cast());
+                    _mm_storeu_si128(output.as_mut_ptr().add(i).cast(), block);
+                }
+            }
+            if len == 65 {
+                output[64] = report[64];
+            }
+        }
+        #[cfg(not(all(target_arch = "x86", target_feature = "sse2")))]
+        64 => output[..64].copy_from_slice(&report[..64]),
+        #[cfg(not(all(target_arch = "x86", target_feature = "sse2")))]
+        65 => output[..65].copy_from_slice(&report[..65]),
+        _ => output[..len].copy_from_slice(&report[..len]),
+    }
     len
 }
 
@@ -258,7 +274,15 @@ impl ReportIo {
     fn fill(&mut self, source: &[u8]) {
         let count = source.len().min(self.buffer.len());
         self.buffer[..count].copy_from_slice(&source[..count]);
-        self.buffer[count..].fill(0);
+        // Each output/feature buffer starts zeroed and only fill mutates it.
+        // On a shorter write, erase the part left over from the previous report.
+        let filled = usize::from(self.operation.filled);
+        if count < filled {
+            self.buffer[count..filled].fill(0);
+        }
+        // The size in HIDP_CAPS is a u16. Keep this length beside the pending
+        // flag to fit the existing operation layout on both 32 and 64 bit hosts.
+        self.operation.filled = count as u16;
     }
 
     // The caller must retain the handle and state until completion or cancellation.
@@ -279,6 +303,7 @@ struct Operation {
     event: OwnedHandle,
     overlapped: Box<UnsafeCell<OVERLAPPED>>,
     pending: bool,
+    filled: u16,
 }
 
 // SAFETY: both handles may be used on another thread. OVERLAPPED stays at a
@@ -298,6 +323,7 @@ impl Operation {
             event,
             overlapped: Box::new(UnsafeCell::new(OVERLAPPED::default())),
             pending: false,
+            filled: 0,
         })
     }
 
@@ -376,14 +402,6 @@ impl Operation {
 mod tests {
     use super::*;
     use std::{fs::OpenOptions, io::Write};
-    use windows_sys::Win32::{
-        Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE},
-        Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND},
-        System::Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
-        },
-    };
-
     struct PipeReader {
         handle: OwnedHandle,
         read: ReportIo,
@@ -442,6 +460,18 @@ mod tests {
         assert_eq!(unsafe { server.read.start_read(handle) }?, None);
         server.read.operation.cancel(handle);
         assert!(!server.read.operation.pending);
+        Ok(())
+    }
+
+    #[test]
+    fn shorter_reports_do_not_reuse_stale_tail_bytes() -> io::Result<()> {
+        let mut io = ReportIo::new(65)?;
+        for size in [65, 4, 4, 70, 0, 49, 32, 1, 65] {
+            io.fill(&[0x5a; 70][..size]);
+            let used = size.min(65);
+            assert_eq!(io.buffer[..used], [0x5a; 65][..used]);
+            assert!(io.buffer[used..].iter().all(|&b| b == 0));
+        }
         Ok(())
     }
 
