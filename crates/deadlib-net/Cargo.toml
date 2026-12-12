@@ -5,14 +5,15 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-websocket = { path = "../deadlib-websocket" }
 deadlib-text = { path = "../deadlib-text" }
 deadlib-serialize = { path = "../deadlib-serialize" }
-ureq = { version = "3.5.2", features = ["cookies", "rustls"] }
+ureq = { version = "3.6.0", features = ["cookies", "rustls"] }
 
 [dev-dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 # Differential tests retain ureq's preceding Serde JSON reader.
-ureq = { version = "3.5.2", features = ["json"] }
+ureq = { version = "3.6.0", features = ["json"] }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

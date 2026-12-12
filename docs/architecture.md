@@ -298,6 +298,12 @@ theme to describe an input or store a setting:
 - `deadsync-online` owns DeadSync's HTTP User-Agent and shared connection
   pools. `deadlib-net` builds clients with caller-supplied settings and
   handles HTTP errors, body size limits, and response decoding.
+- `deadlib-websocket` implements the client upgrade, frames, masking and
+  close handshake without Cargo dependencies. `deadlib-net` connects the
+  streams and shares the existing HTTPS provider for secure connections.
+  Lobbies, GrooveStats QR login and Twitch keep their worker timeouts and
+  cancellation policies in `deadsync-online`. See the
+  [WebSocket comparison](performance/2026-12-12-native-websocket.md).
 - The shell calls the profile gameplay adapter for local and ITL score work
   and supplies the resulting ITL score to GrooveStats on demand. The profile
   crate supplies the eligibility projection used for online and ITL results.

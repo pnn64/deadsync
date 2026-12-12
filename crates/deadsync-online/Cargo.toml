@@ -21,7 +21,6 @@ deadsync-version = { path = "../deadsync-version" }
 deadlib-os = { path = "../deadlib-os" }
 deadlib-log = { path = "../deadlib-log" }
 rand = "0.10.4"
-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 deadlib-archive = { path = "../deadlib-archive", features = ["zip"] }
 
 [dev-dependencies]

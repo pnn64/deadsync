@@ -1,3 +1,5 @@
+pub mod websocket;
+
 #[cfg(test)]
 use serde::de::DeserializeOwned;
 use std::error::Error;

@@ -2385,7 +2385,7 @@ const NET_RESPONSE_BODY_SCAN_DIRS: &[&str] = &[
     "tests",
 ];
 
-const GAME_TRANSPORT_CRATES: &[&str] = &["deadlib_net", "tungstenite", "ureq::"];
+const GAME_TRANSPORT_CRATES: &[&str] = &["deadlib_net", "deadlib_websocket", "tungstenite", "ureq::"];
 
 const NOTESKIN_CRATE_FORBIDDEN_TOKENS: &[&str] = &[
     "deadlib_platform",
@@ -10125,6 +10125,20 @@ fn hid_clients_share_the_dependency_free_native_transport() {
         let manifest = read_source(root.join("crates").join(client).join("Cargo.toml")).unwrap();
         assert!(manifest.contains("deadlib-hid"), "{client}");
     }
+}
+
+#[test]
+fn websocket_codec_has_no_dependencies() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!lock.contains("name = \"tungstenite\""));
+    let ws = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadlib-websocket\""))
+        .expect("native WebSocket package");
+    assert!(!ws.contains("dependencies ="));
+    let net = read_source(root.join("crates/deadlib-net/Cargo.toml")).unwrap();
+    assert!(net.contains("deadlib-websocket"));
 }
 
 #[test]
