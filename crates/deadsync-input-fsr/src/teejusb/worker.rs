@@ -1,10 +1,10 @@
 use super::Exchange;
 use super::config::{Config, DeviceConfig};
 use super::protocol::{MAX_THRESHOLD, Protocol, Session};
+use deadlib_serial::{Port, SerialPortInfo, SerialPortType};
 use deadsync_input::fsr::{
     BackendKind, ButtonLabel, ButtonView, PadDeviceId, PadView, SensorView, ValueCurve,
 };
-use serialport::{SerialPort, SerialPortInfo, SerialPortType};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ struct Candidate {
     name: String,
 }
 
-struct Device<T = Box<dyn SerialPort>> {
+struct Device<T = Port> {
     id: usize,
     candidate: Candidate,
     config_index: usize,
@@ -106,7 +106,7 @@ fn settings_index(config: &Config, candidate: &Candidate) -> Option<usize> {
 }
 
 fn candidates(config: &mut Config, active: bool) -> VecDeque<Candidate> {
-    let ports = serialport::available_ports().unwrap_or_else(|error| {
+    let ports = deadlib_serial::available_ports().unwrap_or_else(|error| {
         deadlib_log::debug!("Teejusb FSR serial enumeration: {error}");
         Vec::new()
     });
@@ -163,16 +163,9 @@ fn candidates(config: &mut Config, active: bool) -> VecDeque<Candidate> {
     result
 }
 
-fn open(
-    candidate: &Candidate,
-    settings: &DeviceConfig,
-) -> Result<Session<Box<dyn SerialPort>>, String> {
-    let port = serialport::new(&candidate.port, 115_200)
-        .timeout(Duration::from_millis(20))
-        .dtr_on_open(true) // native USB CDC implementations may require DTR
-        .open()
-        .map_err(|e| e.to_string())?;
-    let _ = port.clear(serialport::ClearBuffer::Input);
+fn open(candidate: &Candidate, settings: &DeviceConfig) -> Result<Session<Port>, String> {
+    let port = Port::open_115200(&candidate.port, 20).map_err(|e| e.to_string())?;
+    let _ = port.clear_input();
     Session::connect(port, settings.protocol).map_err(|e| e.to_string())
 }
 
@@ -697,7 +690,7 @@ mod tests {
     fn usb(port: &str, serial: Option<&str>) -> SerialPortInfo {
         SerialPortInfo {
             port_name: port.into(),
-            port_type: SerialPortType::UsbPort(serialport::UsbPortInfo {
+            port_type: SerialPortType::UsbPort(deadlib_serial::UsbPortInfo {
                 vid: 0x16c0,
                 pid: 0x0486,
                 serial_number: serial.map(str::to_owned),

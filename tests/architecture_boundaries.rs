@@ -10091,6 +10091,20 @@ fn audio_analysis_and_replaygain_persistence_have_separate_owners() {
 }
 
 #[test]
+fn teejusb_uses_dependency_free_native_serial_transport() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let serial = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadlib-serial\""))
+        .expect("deadlib-serial package");
+    assert!(!serial.contains("dependencies ="));
+    let fsr = read_source(root.join("crates/deadsync-input-fsr/Cargo.toml")).unwrap();
+    assert!(fsr.contains("deadlib-serial"));
+    assert!(!fsr.contains("serialport"));
+}
+
+#[test]
 fn ble_transport_stays_separate_from_heart_rate_policy() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ble = root.join("crates/deadlib-ble");

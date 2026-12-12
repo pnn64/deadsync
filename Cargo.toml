@@ -40,6 +40,7 @@ members = [
     "crates/deadlib-ble",
     "crates/deadlib-hid",
     "crates/deadlib-hid/hidapi-compat",
+    "crates/deadlib-serial",
     "crates/deadsync-heart-rate",
     "crates/deadsync-import",
     "crates/deadsync-input",
