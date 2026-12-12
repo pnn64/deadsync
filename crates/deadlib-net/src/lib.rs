@@ -8,11 +8,12 @@ use std::io::Read;
 use std::time::Duration;
 
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// What a pooled agent keeps open in all, at the least: ureq's own default.
+/// What a pooled agent keeps open in all, at the least: the historical default.
 const MIN_IDLE_CONNECTIONS: usize = 10;
 
 const MAX_LOG_CHARS: usize = 256;
-pub type HttpAgent = ureq::Agent;
+mod http;
+pub use http::{Error as HttpError, HttpAgent, Response};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AgentConfig {
@@ -84,9 +85,9 @@ pub fn request_error(message: String) -> NetworkError {
 }
 
 #[must_use]
-pub fn error_from_ureq(error: ureq::Error) -> NetworkError {
+pub fn error_from_http(error: HttpError) -> NetworkError {
     match error {
-        ureq::Error::StatusCode(status) => NetworkError::HttpStatus(status),
+        HttpError::StatusCode(status) => NetworkError::HttpStatus(status),
         other => request_error(other.to_string()),
     }
 }
@@ -101,37 +102,42 @@ fn ensure_success(status: u16) -> Result<(), NetworkError> {
 }
 
 #[cfg(test)]
-fn read_json_body<T>(response: ureq::http::Response<ureq::Body>) -> Result<T, NetworkError>
+fn read_json_body<T>(response: Response) -> Result<T, NetworkError>
 where
     T: DeserializeOwned,
 {
-    response
-        .into_body()
-        .read_json()
-        .map_err(|error| NetworkError::Decode(error.to_string()))
+    const LIMIT: u64 = 10 * 1024 * 1024;
+    let mut body = response.into_body();
+    if body.content_length().is_some_and(|n| n <= LIMIT / 3) {
+        let bytes = body
+            .read_to_vec()
+            .map_err(|e| NetworkError::Decode(e.to_string()))?;
+        serde_json::from_slice(&bytes)
+    } else {
+        serde_json::from_reader(body.limited(LIMIT))
+    }
+    .map_err(|e| NetworkError::Decode(format!("json: {e}")))
 }
 
 /// Read a typed native JSON response with the same 10 MiB body limit as
-/// ureq's JSON reader. Buffering allows the native slice decoder to avoid
+/// the previous JSON reader. Buffering allows the native slice decoder to avoid
 /// per-byte stream reads, including for chunked responses.
-pub fn read_native_json_body<T>(
-    response: ureq::http::Response<ureq::Body>,
-) -> Result<T, NetworkError>
+pub fn read_native_json_body<T>(response: Response) -> Result<T, NetworkError>
 where
     T: for<'de> deadlib_serialize::json::Decode<'de>,
 {
     const JSON_BODY_LIMIT: u64 = 10 * 1024 * 1024;
     let mut body = response.into_body();
-    // ureq's previous read_json buffered known bodies no larger than a
+    // The previous JSON reader buffered known bodies no larger than a
     // third of the limit, and wrapped stream read errors as JSON errors.
     let was_buffered = body
         .content_length()
         .is_some_and(|len| len <= JSON_BODY_LIMIT / 3);
-    let mut bytes = Vec::new();
-    let mut reader = body.with_config().limit(JSON_BODY_LIMIT).reader();
+    let mut bytes = Vec::with_capacity(body.content_length().unwrap_or(256).min(65536) as usize);
+    let mut reader = body.limited(JSON_BODY_LIMIT);
     if let Err(error) = reader.read_to_end(&mut bytes) {
         if was_buffered {
-            return Err(NetworkError::Decode(ureq::Error::from(error).to_string()));
+            return Err(NetworkError::Decode(HttpError::from(error).to_string()));
         }
         return Err(streamed_json_read_error::<T>(&bytes, error));
     }
@@ -166,14 +172,14 @@ where
 }
 
 #[must_use]
-pub fn read_text_body_or_empty(response: ureq::http::Response<ureq::Body>) -> String {
+pub fn read_text_body_or_empty(response: Response) -> String {
     response.into_body().read_to_string().unwrap_or_default()
 }
 
 /// Reads a UTF-8 response body without allowing an untrusted endpoint to grow
 /// memory beyond `max_bytes`.
 pub fn read_text_body_bounded(
-    response: ureq::http::Response<ureq::Body>,
+    response: Response,
     max_bytes: usize,
 ) -> Result<String, NetworkError> {
     let mut body = response.into_body();
@@ -191,7 +197,7 @@ pub fn read_text_body_bounded(
 /// Reads a binary response body without allowing an untrusted endpoint to grow
 /// memory beyond `max_bytes`.
 pub fn read_bytes_body_bounded(
-    response: ureq::http::Response<ureq::Body>,
+    response: Response,
     max_bytes: usize,
 ) -> Result<Box<[u8]>, NetworkError> {
     let mut body = response.into_body();
@@ -268,12 +274,11 @@ pub fn log_body_snippet(text: impl Into<String>) -> String {
 }
 
 #[must_use]
-pub fn build_agent(config: AgentConfig, user_agent: impl AsRef<str>) -> ureq::Agent {
-    ureq::Agent::config_builder()
+pub fn build_agent(config: AgentConfig, user_agent: impl AsRef<str>) -> HttpAgent {
+    HttpAgent::config_builder()
         .user_agent(user_agent)
         .timeout_global(Some(config.timeout))
         .build()
-        .into()
 }
 
 /// [`build_agent`], with connecting held to `connect` as well: for requests
@@ -284,13 +289,12 @@ pub fn build_agent_with_connect(
     config: AgentConfig,
     connect: Duration,
     user_agent: impl AsRef<str>,
-) -> ureq::Agent {
-    ureq::Agent::config_builder()
+) -> HttpAgent {
+    HttpAgent::config_builder()
         .user_agent(user_agent)
         .timeout_global(Some(config.timeout))
         .timeout_connect(Some(connect))
         .build()
-        .into()
 }
 
 /// [`build_agent`], keeping up to `per_host` connections to one site open
@@ -303,14 +307,13 @@ pub fn build_agent_with_pool(
     config: AgentConfig,
     per_host: usize,
     user_agent: impl AsRef<str>,
-) -> ureq::Agent {
-    ureq::Agent::config_builder()
+) -> HttpAgent {
+    HttpAgent::config_builder()
         .user_agent(user_agent)
         .timeout_global(Some(config.timeout))
         .max_idle_connections(per_host.max(MIN_IDLE_CONNECTIONS))
         .max_idle_connections_per_host(per_host)
         .build()
-        .into()
 }
 
 /// An agent for streaming downloads with bounded connection setup.
@@ -319,40 +322,35 @@ pub fn build_streaming_agent(
     connect: Duration,
     resolve: Duration,
     user_agent: impl AsRef<str>,
-) -> ureq::Agent {
-    ureq::Agent::config_builder()
+) -> HttpAgent {
+    HttpAgent::config_builder()
         .user_agent(user_agent)
         .timeout_connect(Some(connect))
         .timeout_resolve(Some(resolve))
         .build()
-        .into()
 }
 
-pub fn get_json_with<T>(agent: &ureq::Agent, url: &str) -> Result<T, NetworkError>
+pub fn get_json_with<T>(agent: &HttpAgent, url: &str) -> Result<T, NetworkError>
 where
     T: for<'de> deadlib_serialize::json::Decode<'de>,
 {
-    let response = agent.get(url).call().map_err(error_from_ureq)?;
+    let response = agent.get(url).call().map_err(error_from_http)?;
     ensure_success(response.status().as_u16())?;
     read_native_json_body(response)
 }
 
-pub fn post_json_with<B, T>(agent: &ureq::Agent, url: &str, body: &B) -> Result<T, NetworkError>
+pub fn post_json_with<B, T>(agent: &HttpAgent, url: &str, body: &B) -> Result<T, NetworkError>
 where
     B: deadlib_serialize::json::Encode + ?Sized,
     T: for<'de> deadlib_serialize::json::Decode<'de>,
 {
-    // ureq's preceding send_json emits pretty JSON.
+    // The old JSON sender emits pretty JSON.
     let bytes = deadlib_serialize::json::to_vec_pretty(body);
     post_json_bytes_with(agent, url, &bytes)
 }
 
 /// Post already-encoded native JSON without another allocation or copy.
-pub fn post_json_bytes_with<T>(
-    agent: &ureq::Agent,
-    url: &str,
-    body: &[u8],
-) -> Result<T, NetworkError>
+pub fn post_json_bytes_with<T>(agent: &HttpAgent, url: &str, body: &[u8]) -> Result<T, NetworkError>
 where
     T: for<'de> deadlib_serialize::json::Decode<'de>,
 {
@@ -360,7 +358,7 @@ where
         .post(url)
         .header("Content-Type", "application/json")
         .send(body)
-        .map_err(error_from_ureq)?;
+        .map_err(error_from_http)?;
     ensure_success(response.status().as_u16())?;
     read_native_json_body(response)
 }
@@ -371,13 +369,8 @@ mod tests {
 
     const USER_AGENT: &str = "Example/1.0";
 
-    fn assert_user_agent(agent: &ureq::Agent) {
-        match agent.config().user_agent() {
-            ureq::config::AutoHeaderValue::Provided(value) => {
-                assert_eq!(value.as_str(), USER_AGENT);
-            }
-            other => panic!("expected configured User-Agent, got {other:?}"),
-        }
+    fn assert_user_agent(agent: &HttpAgent) {
+        assert_eq!(agent.config().user_agent, USER_AGENT);
     }
 
     #[test]
@@ -386,7 +379,7 @@ mod tests {
         let stream =
             build_streaming_agent(Duration::from_secs(12), Duration::from_secs(8), USER_AGENT);
         assert_user_agent(&stream);
-        let timeouts = stream.config().timeouts();
+        let timeouts = stream.config().timeouts;
         assert_eq!(timeouts.global, None);
         assert_eq!(timeouts.connect, Some(Duration::from_secs(12)));
         assert_eq!(timeouts.resolve, Some(Duration::from_secs(8)));
@@ -398,22 +391,18 @@ mod tests {
             USER_AGENT,
         );
         assert_user_agent(&short);
-        let timeouts = short.config().timeouts();
+        let timeouts = short.config().timeouts;
         assert_eq!(timeouts.global, Some(Duration::from_secs(15)));
         assert_eq!(timeouts.connect, Some(Duration::from_secs(10)));
 
         let pooled = build_agent_with_pool(AgentConfig::default(), 8, USER_AGENT);
         assert_user_agent(&pooled);
-        assert_eq!(pooled.config().max_idle_connections_per_host(), 8);
-        assert_eq!(pooled.config().max_idle_connections(), MIN_IDLE_CONNECTIONS);
+        assert_eq!(pooled.config().max_idle_connections_per_host, 8);
+        assert_eq!(pooled.config().max_idle_connections, MIN_IDLE_CONNECTIONS);
         let wide = build_agent_with_pool(AgentConfig::default(), 16, USER_AGENT);
+        assert_eq!(wide.config().max_idle_connections, 16, "room for every one");
         assert_eq!(
-            wide.config().max_idle_connections(),
-            16,
-            "room for every one"
-        );
-        assert_eq!(
-            pooled.config().timeouts().global,
+            pooled.config().timeouts.global,
             Some(DEFAULT_REQUEST_TIMEOUT)
         );
     }
@@ -445,24 +434,16 @@ mod tests {
     }
 
     #[test]
-    fn error_from_ureq_preserves_http_status() {
+    fn error_from_http_preserves_http_status() {
         assert_eq!(
-            error_from_ureq(ureq::Error::StatusCode(404)),
+            error_from_http(HttpError::StatusCode(404)),
             NetworkError::HttpStatus(404)
         );
     }
 
     #[test]
     fn read_json_body_decodes_response() {
-        let response = ureq::http::Response::builder()
-            .status(200)
-            .header("content-type", "application/json")
-            .body(
-                ureq::Body::builder()
-                    .mime_type("application/json")
-                    .data(r#"{"message":"ok"}"#),
-            )
-            .expect("response");
+        let response = fixture_response(br#"{"message":"ok"}"#.to_vec(), false);
 
         #[derive(serde::Deserialize)]
         struct Payload {
@@ -485,17 +466,9 @@ mod tests {
         count: default => "count",
     });
 
-    fn fixture_response(bytes: Vec<u8>, streamed: bool) -> ureq::http::Response<ureq::Body> {
-        let body = if streamed {
-            ureq::Body::builder().reader(std::io::Cursor::new(bytes))
-        } else {
-            ureq::Body::builder().data(bytes)
-        };
-        ureq::http::Response::builder()
-            .status(200)
-            .header("content-type", "application/json")
-            .body(body)
-            .unwrap()
+    fn fixture_response(bytes: Vec<u8>, streamed: bool) -> Response {
+        let len = (!streamed).then_some(bytes.len() as u64);
+        Response::fixture(std::io::Cursor::new(bytes), len)
     }
 
     #[test]
@@ -574,12 +547,10 @@ mod tests {
         ] {
             for end in 0..=text.len() {
                 let response = || {
-                    ureq::http::Response::builder()
-                        .status(200)
-                        .body(ureq::Body::builder().reader(Broken(std::io::Cursor::new(
-                            text.as_bytes()[..end].to_vec(),
-                        ))))
-                        .unwrap()
+                    Response::fixture(
+                        Broken(std::io::Cursor::new(text.as_bytes()[..end].to_vec())),
+                        None,
+                    )
                 };
                 assert_eq!(
                     read_json_body::<NativeJsonFixture>(response()),
@@ -593,31 +564,21 @@ mod tests {
 
     #[test]
     fn read_text_body_or_empty_reads_response_text() {
-        let response = ureq::http::Response::builder()
-            .status(200)
-            .header("content-type", "text/plain")
-            .body(ureq::Body::builder().mime_type("text/plain").data("ok"))
-            .expect("response");
+        let response = fixture_response(b"ok".to_vec(), false);
 
         assert_eq!(read_text_body_or_empty(response), "ok");
     }
 
     #[test]
     fn bounded_text_body_accepts_the_limit() {
-        let response = ureq::http::Response::builder()
-            .status(200)
-            .body(ureq::Body::builder().data("four"))
-            .expect("response");
+        let response = fixture_response(b"four".to_vec(), false);
 
         assert_eq!(read_text_body_bounded(response, 4).unwrap(), "four");
     }
 
     #[test]
     fn bounded_text_body_rejects_one_byte_over_the_limit() {
-        let response = ureq::http::Response::builder()
-            .status(200)
-            .body(ureq::Body::builder().reader(std::io::Cursor::new(b"five!".to_vec())))
-            .expect("response");
+        let response = fixture_response(b"five!".to_vec(), true);
 
         assert!(matches!(
             read_text_body_bounded(response, 4),
@@ -627,10 +588,7 @@ mod tests {
 
     #[test]
     fn bounded_text_body_rejects_declared_oversize_without_reading() {
-        let response = ureq::http::Response::builder()
-            .status(200)
-            .body(ureq::Body::builder().data("known length"))
-            .expect("response");
+        let response = fixture_response(b"known length".to_vec(), false);
 
         assert!(matches!(
             read_text_body_bounded(response, 4),
@@ -640,19 +598,13 @@ mod tests {
 
     #[test]
     fn bounded_binary_body_accepts_the_limit_and_rejects_oversize() {
-        let response = ureq::http::Response::builder()
-            .status(200)
-            .body(ureq::Body::builder().data([1_u8, 2, 3, 4]))
-            .expect("response");
+        let response = fixture_response([1_u8, 2, 3, 4].to_vec(), false);
         assert_eq!(
             read_bytes_body_bounded(response, 4).unwrap().as_ref(),
             &[1, 2, 3, 4]
         );
 
-        let response = ureq::http::Response::builder()
-            .status(200)
-            .body(ureq::Body::builder().data([1_u8, 2, 3, 4, 5]))
-            .expect("response");
+        let response = fixture_response([1_u8, 2, 3, 4, 5].to_vec(), false);
         assert!(matches!(
             read_bytes_body_bounded(response, 4),
             Err(NetworkError::Decode(message)) if message.contains("exceeds 4 bytes")

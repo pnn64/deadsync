@@ -366,7 +366,7 @@ fn lookup(
     let response = agent
         .get(lookup_url(name))
         .call()
-        .map_err(|error| format!("{:?}", network::error_from_ureq(error)))?;
+        .map_err(|error| format!("{:?}", network::error_from_http(error)))?;
     let body = network::read_text_body_bounded(response, LOOKUP_MAX_BYTES)
         .map_err(|error| format!("{error:?}"))?;
     Ok(pick(smo_details::parse_page(body.as_str())?, pack_id))
@@ -393,7 +393,7 @@ fn fetch_view(view: View) -> Result<Vec<(u64, PackDetails)>, String> {
         let response = agent
             .get(view_url(view, page * VIEW_PAGE_LEN))
             .call()
-            .map_err(|error| format!("{:?}", network::error_from_ureq(error)))?;
+            .map_err(|error| format!("{:?}", network::error_from_http(error)))?;
         let body = network::read_text_body_bounded(response, VIEW_MAX_BYTES)
             .map_err(|error| format!("{error:?}"))?;
         let got = smo_details::parse_page(body.as_str())?;

@@ -12,7 +12,7 @@ deadlib-log = { path = "../deadlib-log" }
 rand = "0.10.4"
 deadlib-serialize = { path = "../deadlib-serialize" }
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
-ureq = { version = "3.5.2", features = ["rustls"] }
+deadlib-net = { path = "../deadlib-net" }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
 libc = "0.2.191"

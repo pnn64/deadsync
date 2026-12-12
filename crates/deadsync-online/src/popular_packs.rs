@@ -155,7 +155,7 @@ fn fetch_all() -> Result<Vec<PopularPack>, String> {
         let response = agent
             .get(url)
             .call()
-            .map_err(|error| format!("{:?}", network::error_from_ureq(error)))?;
+            .map_err(|error| format!("{:?}", network::error_from_http(error)))?;
         let body = network::read_text_body_bounded(response, MAX_BODY_BYTES)
             .map_err(|error| format!("{error:?}"))?;
         let parsed = parse_response(body.as_str())?;

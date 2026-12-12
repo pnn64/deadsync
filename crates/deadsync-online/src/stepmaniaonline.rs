@@ -579,7 +579,7 @@ fn fetch_catalog() -> Result<Vec<PackInfo>, StepManiaOnlineError> {
     let response = network::get_agent()
         .get(CATALOG_URL)
         .call()
-        .map_err(network::error_from_ureq)?;
+        .map_err(network::error_from_http)?;
     let text = network::read_text_body_bounded(response, MAX_CATALOG_BYTES)?;
     parse_catalog(text.as_str())
 }
@@ -1080,11 +1080,7 @@ fn get_from(
     from: u64,
     etag: Option<&str>,
 ) -> Result<Reply, network::NetworkError> {
-    let mut request = agent
-        .get(url)
-        .config()
-        .timeout_per_read(Some(stall))
-        .build();
+    let mut request = agent.get(url).timeout_per_read(Some(stall));
     if from > 0 {
         request = request
             .header("Range", format!("bytes={from}-"))
@@ -1095,7 +1091,7 @@ fn get_from(
             request = request.header("If-Range", etag);
         }
     }
-    let response = request.call().map_err(network::error_from_ureq)?;
+    let response = request.call().map_err(network::error_from_http)?;
     let header = |name: &str| {
         response
             .headers()

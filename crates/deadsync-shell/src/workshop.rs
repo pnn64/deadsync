@@ -161,14 +161,13 @@ fn install_from(target: &Path, asset: &ReleaseAsset, expected: &[u8; 32]) -> Res
     let archive = stage.0.join("source.zip");
     let mut last = Instant::now();
     let oversized = AtomicBool::new(false);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: deadlib_net::HttpAgent = deadlib_net::HttpAgent::config_builder()
         .user_agent(deadsync_updater::user_agent())
         .timeout_connect(Some(Duration::from_secs(15)))
         // This is a deadline for the entire 426 MiB body, not an idle-read timeout.
         // One hour accommodates roughly 1 Mbps connections; cancellation is polled per chunk.
         .timeout_recv_body(Some(Duration::from_secs(3600)))
-        .build()
-        .into();
+        .build();
     download::download_to_file(
         &agent,
         asset,

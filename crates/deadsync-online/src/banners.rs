@@ -390,7 +390,7 @@ fn run_worker(jobs: &Mutex<Receiver<Job>>, done: &SyncSender<FetchedBanner>) {
 }
 
 fn fetch(agent: &network::HttpAgent, url: &str) -> Result<Box<[u8]>, network::NetworkError> {
-    let response = agent.get(url).call().map_err(network::error_from_ureq)?;
+    let response = agent.get(url).call().map_err(network::error_from_http)?;
     network::read_bytes_body_bounded(response, MAX_BANNER_BYTES)
 }
 

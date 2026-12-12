@@ -335,7 +335,7 @@ fn fetch_page(start: usize, first: bool) -> FetchResult {
     let response = agent
         .get(url)
         .call()
-        .map_err(|error| format!("{:?}", network::error_from_ureq(error)))?;
+        .map_err(|error| format!("{:?}", network::error_from_http(error)))?;
     let body = network::read_text_body_bounded(response, MAX_BODY_BYTES)
         .map_err(|error| format!("{error:?}"))?;
 
@@ -388,7 +388,7 @@ fn fetch_doubles(agent: &network::HttpAgent) -> Result<DoublesPass, String> {
         let response = agent
             .get(url)
             .call()
-            .map_err(|error| format!("{:?}", network::error_from_ureq(error)))?;
+            .map_err(|error| format!("{:?}", network::error_from_http(error)))?;
         let body = network::read_text_body_bounded(response, MAX_BODY_BYTES)
             .map_err(|error| format!("{error:?}"))?;
         let rows = parse_page(body.as_str())?;

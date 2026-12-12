@@ -296,8 +296,11 @@ theme to describe an input or store a setting:
   duration probe using the same audio timeline as playback. `deadsync-simfile`
   owns the catalog, parsing, cache refresh, and sync analysis load policy.
 - `deadsync-online` owns DeadSync's HTTP User-Agent and shared connection
-  pools. `deadlib-net` builds clients with caller-supplied settings and
-  handles HTTP errors, body size limits, and response decoding.
+  pools. `deadlib-net` implements HTTP/1.1 framing, cookies, redirects,
+  connection reuse, deadlines and body size limits for the game, workshop
+  and updater. HTTPS and secure WebSockets share rustls and WebPKI roots.
+  `deadlib-compress` handles gzip decoding. See the
+  [HTTP comparison](performance/2026-12-12-native-http.md).
 - `deadlib-websocket` implements the client upgrade, frames, masking and
   close handshake without Cargo dependencies. `deadlib-net` connects the
   streams and shares the existing HTTPS provider for secure connections.

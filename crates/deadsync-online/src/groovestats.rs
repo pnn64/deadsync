@@ -533,7 +533,8 @@ pub fn fetch_player_leaderboards(
     max_entries: Option<usize>,
 ) -> Result<LeaderboardsApiResponse, OnlineRequestError> {
     let api_url = player_leaderboards_url(service);
-    let mut request = network::get_groovestats_agent()
+    let agent = network::get_groovestats_agent();
+    let mut request = agent
         .get(&api_url)
         .header("x-api-key-player-1", api_key)
         .query("chartHashP1", chart_hash);
@@ -544,7 +545,7 @@ pub fn fetch_player_leaderboards(
 
     let response = request
         .call()
-        .map_err(network::error_from_ureq)
+        .map_err(network::error_from_http)
         .map_err(OnlineRequestError::from)?;
     if response.status().as_u16() != 200 {
         return Err(OnlineRequestError::HttpStatus(response.status().as_u16()));
@@ -3053,7 +3054,8 @@ fn submit_score_request_to_url(
     query: &[(String, String)],
     body: &[u8],
 ) -> Result<GrooveStatsSubmitRequestSuccess, GrooveStatsSubmitRequestError> {
-    let mut request = network::get_groovestats_agent()
+    let agent = network::get_groovestats_agent();
+    let mut request = agent
         .post(url)
         .header("Content-Type", "application/json");
     for (name, value) in headers {

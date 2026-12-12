@@ -6,6 +6,9 @@ use crate::{
 };
 use std::io::{self, Read};
 
+mod stream;
+pub use stream::StreamReader;
+
 /// Decode the first gzip member, verifying its header, CRC and output size.
 /// Return the output and the number of input bytes consumed.
 pub fn decompress_prefix(input: &[u8], limit: usize) -> Result<(Vec<u8>, usize), Error> {
@@ -187,6 +190,10 @@ impl<'a> Reader<'a> {
             Ok(payload) => (&input[payload..], None),
             Err(error) => (&[][..], Some(header_error(error))),
         };
+        Self::from_parts(compressed, header_error)
+    }
+
+    fn from_parts(compressed: &'a [u8], header_error: Option<io::Error>) -> Self {
         Self {
             compressed,
             header_error,
@@ -219,6 +226,36 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn inflate<const SIZE: usize>(&mut self, input: &[u8], out: &mut [u8]) -> io::Result<usize> {
+        let len = out.len().min(SIZE);
+        if self.buffer.is_empty() {
+            self.buffer
+                .try_reserve_exact(HISTORY + SIZE)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            self.buffer.resize(HISTORY + SIZE, 0);
+        }
+        if len > self.buffer.len() - self.pos {
+            // Hash all produced bytes once, before the window is moved.
+            self.checksum.update(&self.buffer[self.checked..self.pos]);
+            self.buffer.copy_within(self.pos - HISTORY..self.pos, 0);
+            self.pos = HISTORY;
+            self.checked = HISTORY;
+        }
+        let start = self.pos;
+        let progress = self
+            .raw
+            .process(input, &mut self.buffer[..start + len], start)
+            .map_err(deflate_error)?;
+        self.input_pos += progress.consumed;
+        self.pos += progress.written;
+        self.status = progress.status;
+        if progress.written != 0 {
+            out[..progress.written].copy_from_slice(&self.buffer[start..self.pos]);
+            return Ok(progress.written);
+        }
+        Ok(0)
+    }
+
     fn finish_member(&mut self) -> io::Result<usize> {
         self.finished = true;
         self.checksum.update(&self.buffer[self.checked..self.pos]);
@@ -246,35 +283,9 @@ impl Read for Reader<'_> {
             StreamStatus::NeedInput => return Err(incomplete_deflate()),
             StreamStatus::NeedOutput => {}
         }
-        let len = out.len().min(CHUNK);
-        if self.buffer.is_empty() {
-            self.buffer
-                .try_reserve_exact(HISTORY + CHUNK)
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
-            self.buffer.resize(HISTORY + CHUNK, 0);
-        }
-        if len > self.buffer.len() - self.pos {
-            // Hash all produced bytes once, before the window is moved.
-            self.checksum.update(&self.buffer[self.checked..self.pos]);
-            self.buffer.copy_within(self.pos - HISTORY..self.pos, 0);
-            self.pos = HISTORY;
-            self.checked = HISTORY;
-        }
-        let start = self.pos;
-        let progress = self
-            .raw
-            .process(
-                &self.compressed[self.input_pos..],
-                &mut self.buffer[..start + len],
-                start,
-            )
-            .map_err(deflate_error)?;
-        self.input_pos += progress.consumed;
-        self.pos += progress.written;
-        self.status = progress.status;
-        if progress.written != 0 {
-            out[..progress.written].copy_from_slice(&self.buffer[start..self.pos]);
-            return Ok(progress.written);
+        let n = self.inflate::<CHUNK>(&self.compressed[self.input_pos..], out)?;
+        if n != 0 {
+            return Ok(n);
         }
         match self.status {
             StreamStatus::Done => self.finish_member(),

@@ -8,12 +8,13 @@ license = "GPL-3.0"
 deadlib-websocket = { path = "../deadlib-websocket" }
 deadlib-text = { path = "../deadlib-text" }
 deadlib-serialize = { path = "../deadlib-serialize" }
-ureq = { version = "3.6.0", features = ["cookies", "rustls"] }
+deadlib-compress = { path = "../deadlib-compress" }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "logging", "tls12", "aws-lc-rs"] }
+webpki-roots = { version = "1.0.12", default-features = false }
 
 [dev-dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
-# Differential tests retain ureq's preceding Serde JSON reader.
-ureq = { version = "3.6.0", features = ["json"] }
+serde_json = "1.0.154"
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

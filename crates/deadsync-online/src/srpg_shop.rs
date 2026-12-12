@@ -763,7 +763,7 @@ fn get_text(agent: &HttpAgent, url: &str) -> Result<String, SrpgShopError> {
         .get(url)
         .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
         .call()
-        .map_err(|error| network_error(network::error_from_ureq(error)))?;
+        .map_err(|error| network_error(network::error_from_http(error)))?;
     response
         .body_mut()
         .read_to_string()
@@ -790,7 +790,7 @@ fn post_form(
     }
     let mut response = request
         .send_form(params.iter().map(|(key, value)| (*key, value.as_str())))
-        .map_err(|error| network_error(network::error_from_ureq(error)))?;
+        .map_err(|error| network_error(network::error_from_http(error)))?;
     response
         .body_mut()
         .read_to_string()
@@ -806,18 +806,20 @@ fn get_form(
 ) -> Result<String, SrpgShopError> {
     let mut request = agent
         .get(url)
-        .query_pairs(params.iter().map(|(key, value)| (*key, value.as_str())))
         .header(
             "Accept",
             "application/json,text/javascript,text/html,*/*;q=0.8",
         )
         .header("Referer", referer);
+    for (name, value) in params {
+        request = request.query(name, value);
+    }
     if ajax {
         request = request.header("X-Requested-With", "XMLHttpRequest");
     }
     let mut response = request
         .call()
-        .map_err(|error| network_error(network::error_from_ureq(error)))?;
+        .map_err(|error| network_error(network::error_from_http(error)))?;
     response
         .body_mut()
         .read_to_string()

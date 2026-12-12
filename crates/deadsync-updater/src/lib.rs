@@ -115,33 +115,31 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-static CHECK_AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
-    ureq::Agent::config_builder()
+static CHECK_AGENT: std::sync::LazyLock<deadlib_net::HttpAgent> = std::sync::LazyLock::new(|| {
+    deadlib_net::HttpAgent::config_builder()
         .user_agent(user_agent())
         .timeout_global(Some(CHECK_TIMEOUT))
         .build()
-        .into()
 });
 
-static DOWNLOAD_AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
-    ureq::Agent::config_builder()
+static DOWNLOAD_AGENT: std::sync::LazyLock<deadlib_net::HttpAgent> = std::sync::LazyLock::new(|| {
+    deadlib_net::HttpAgent::config_builder()
         .user_agent(user_agent())
         .timeout_connect(Some(DOWNLOAD_CONNECT_TIMEOUT))
         .timeout_resolve(Some(DOWNLOAD_RESOLVE_TIMEOUT))
         .build()
-        .into()
 });
 
 /// Returns the shared agent used for the small update-check HTTP
 /// calls (release JSON, `ETag` polls, checksum sidecar).
-pub fn check_agent() -> ureq::Agent {
+pub fn check_agent() -> deadlib_net::HttpAgent {
     CHECK_AGENT.clone()
 }
 
 /// Returns the shared agent used for streaming archive downloads.
 /// No global timeout; relies on connect / resolve timeouts to fail
 /// fast on unreachable hosts.
-pub fn download_agent() -> ureq::Agent {
+pub fn download_agent() -> deadlib_net::HttpAgent {
     DOWNLOAD_AGENT.clone()
 }
 
@@ -442,12 +440,12 @@ pub const fn apply_supported_for_host() -> bool {
 /// Fetch the latest release from GitHub.
 ///
 /// Callers can pass the updater's shared check agent or supply a configured
-/// ureq agent for tests.
+/// HTTP agent for tests.
 ///
 /// Pass `etag = Some(prev)` to enable conditional requests; the server
 /// returns 304 when the release hasn't changed and we avoid re-parsing.
 pub fn fetch_latest_release(
-    agent: &ureq::Agent,
+    agent: &deadlib_net::HttpAgent,
     etag: Option<&str>,
 ) -> Result<FetchOutcome, UpdaterError> {
     let url = release_url();
@@ -510,7 +508,7 @@ pub fn fetch_latest_release(
 /// No conditional-request (`ETag`) support: the rollback list is fetched
 /// only on an explicit user action, so the small saving isn't worth the
 /// extra state.
-pub fn fetch_releases(agent: &ureq::Agent) -> Result<Vec<ReleaseInfo>, UpdaterError> {
+pub fn fetch_releases(agent: &deadlib_net::HttpAgent) -> Result<Vec<ReleaseInfo>, UpdaterError> {
     let url = releases_url();
     let request = agent
         .get(&url)

@@ -912,7 +912,7 @@ where
     let mut file =
         File::create(zip_path).map_err(|error| DownloadZipError::Io(error.to_string()))?;
     let mut body = response.into_body();
-    let mut reader = body.as_reader();
+    let reader = body.as_reader();
     let mut buf = [0u8; 64 * 1024];
     let mut downloaded = 0u64;
     loop {

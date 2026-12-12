@@ -210,7 +210,7 @@ fn fetch_text(agent: &network::HttpAgent, url: String, max_bytes: usize) -> Resu
     let response = agent
         .get(url)
         .call()
-        .map_err(|error| network::error_from_ureq(error).to_string())?;
+        .map_err(|error| network::error_from_http(error).to_string())?;
     network::read_text_body_bounded(response, max_bytes).map_err(|error| error.to_string())
 }
 
