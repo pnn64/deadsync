@@ -232,6 +232,10 @@ theme to describe an input or store a setting:
   The shell supplies StepManiaX lane input, translates judgments into panel
   effects, and resolves result grades to GIF suffixes. The SMX driver tracks
   lane events and drives panel animations.
+- `deadlib-platform::folder_dialog` converts Unix desktop portal URIs
+  directly to filesystem bytes on Linux and FreeBSD. Portal failures can
+  fall back to Zenity, while cancellation ends the request. See the
+  [folder URI comparison](performance/2026-12-12-native-folder-uri.md).
 - Config, profiles, and profile import share `deadlib-platform::ini`.
   Import opts into legacy INI files with empty property names.
   `deadsync-core::session_flow` defines the game, preferred play style, and

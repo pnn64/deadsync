@@ -26,7 +26,6 @@ windows-sys = { version = "0.101.0", features = [
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 dbus = "0.9.12"
-url = "2.5.8"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 xcb = { version = "1.7.1", features = ["dpms", "screensaver"] }
