@@ -8,7 +8,7 @@ use crate::{
     api::{DebugUtils, Device, Entry, Instance, Timeline},
     vk,
 };
-use deadlib_render_backend_vulkan_preview::interop::{self, ModernPresentation};
+use deadlib_vulkan_wsi::interop::{self, ModernPresentation};
 use deadlib_render_core::VulkanInstanceNames;
 use deadlib_window::{
     raw_window_handle::{HasDisplayHandle, HasWindowHandle},
@@ -91,9 +91,9 @@ pub(super) struct Context {
     _window: Arc<Window>,
 }
 
-fn modern_error(error: deadlib_render_backend_vulkan_preview::Error) -> Box<dyn Error> {
+fn modern_error(error: deadlib_vulkan_wsi::Error) -> Box<dyn Error> {
     match error {
-        deadlib_render_backend_vulkan_preview::Error::Vulkan { code, .. } => {
+        deadlib_vulkan_wsi::Error::Vulkan { code, .. } => {
             vk::Result::from_raw(code).into()
         }
         other => other.into(),

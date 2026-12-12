@@ -23,7 +23,7 @@ use deadlib_window::window::Window;
 use std::{error::Error, sync::Arc};
 
 #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-mod directx_preview;
+mod directx;
 #[cfg(target_os = "macos")]
 mod metal;
 mod opengl;
@@ -41,7 +41,7 @@ pub enum Texture {
     Vulkan(vulkan::Texture),
     OpenGL(opengl::Texture),
     #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-    DirectX(directx_preview::Texture),
+    DirectX(directx::Texture),
     #[cfg(target_os = "macos")]
     Metal(metal::Texture),
     Software(software::Texture),
@@ -75,7 +75,7 @@ enum BackendImpl {
     Vulkan(Box<vulkan::State>),
     OpenGL(Box<opengl::State>),
     #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-    DirectX(Box<directx_preview::State>),
+    DirectX(Box<directx::State>),
     #[cfg(target_os = "macos")]
     Metal(Box<metal::State>),
     Software(Box<software::State>),
@@ -491,7 +491,7 @@ pub fn create_backend_with_options(
             BackendImpl::OpenGL(Box::new(opengl::State::new(window, projection, options)?))
         }
         #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-        BackendType::DirectX => BackendImpl::DirectX(Box::new(directx_preview::State::new(
+        BackendType::DirectX => BackendImpl::DirectX(Box::new(directx::State::new(
             window, projection, options,
         )?)),
         #[cfg(target_os = "macos")]

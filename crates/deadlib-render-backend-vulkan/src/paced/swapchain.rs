@@ -432,12 +432,11 @@ impl Swapchain {
         let flags = ctx.modern_swapchain_flags()?;
         config.modern_present = !flags.is_empty();
         if config.modern_present {
-            config.requested_images =
-                deadlib_render_backend_vulkan_preview::interop::preview_image_count(
-                    config.minimum_images,
-                    config.maximum_images,
-                    config.requested_images,
-                );
+            config.requested_images = deadlib_vulkan_wsi::interop::modern_image_count(
+                config.minimum_images,
+                config.maximum_images,
+                config.requested_images,
+            );
         }
 
         let info = vk::SwapchainCreateInfoKHR::default()

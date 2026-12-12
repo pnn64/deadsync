@@ -1,5 +1,10 @@
 # Vulkan (Preview): first DeadSync integration
 
+> **Current renderer.** This report compares the two choices available in
+> v0.6.1641. The [Vulkan backend](../../crates/deadlib-render-backend-vulkan/)
+> now enables the former Preview path automatically on supported systems.
+> Use the v0.6.1641 tag to reproduce the original comparison.
+
 ## Scope
 
 The graphics options and `VideoRenderer` setting now accept `Vulkan (Preview)`.
