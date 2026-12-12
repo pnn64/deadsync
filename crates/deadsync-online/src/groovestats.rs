@@ -1184,15 +1184,14 @@ pub fn run_qr_login_session<F>(uuid: String, cancel: Arc<AtomicBool>, mut dispat
 where
     F: FnMut(GrooveStatsQrLoginEvent),
 {
-    use tungstenite::Message;
-    use tungstenite::stream::MaybeTlsStream;
+    use deadlib_net::websocket::{self, Message};
 
     if cancel.load(Ordering::Relaxed) {
         return;
     }
 
-    let mut socket = match tungstenite::connect(qr_login_ws_url()) {
-        Ok((sock, _resp)) => sock,
+    let mut socket = match websocket::connect(qr_login_ws_url()) {
+        Ok(sock) => sock,
         Err(err) => {
             dispatch(GrooveStatsQrLoginEvent::Failed {
                 reason: format!("{err}"),
@@ -1201,24 +1200,21 @@ where
         }
     };
 
-    // Plaintext ws://; the maybe-tls stream is the plain branch. Set a
-    // short read timeout so the loop can poll the cancel flag.
-    if let MaybeTlsStream::Plain(tcp) = socket.get_mut() {
+    // The plaintext QR socket wakes periodically to poll cancellation.
+    if socket.get_ref().is_plain() {
+        let tcp = socket.get_ref().tcp();
         let _ = tcp.set_read_timeout(Some(std::time::Duration::from_millis(
             GROOVESTATS_QR_LOGIN_WS_READ_TIMEOUT_MS,
         )));
     }
 
-    if socket
-        .send(Message::Text(qr_login_uuid_message(&uuid).into()))
-        .is_err()
-    {
+    if socket.send_text(&qr_login_uuid_message(&uuid)).is_err() {
         return;
     }
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = socket.close(None);
+            let _ = socket.close();
             return;
         }
         match socket.read() {
@@ -1227,7 +1223,7 @@ where
                     side,
                     api_key,
                     username,
-                } = classify_qr_login_ws_message(&text, &uuid)
+                } = classify_qr_login_ws_message(text, &uuid)
                 {
                     dispatch(GrooveStatsQrLoginEvent::Consumed {
                         side,
@@ -1237,17 +1233,17 @@ where
                 }
             }
             Ok(Message::Close(_)) => {
-                let _ = socket.close(None);
+                let _ = socket.close();
                 return;
             }
             Ok(_) => {}
-            Err(tungstenite::Error::Io(io))
+            Err(websocket::Error::Io(io))
                 if matches!(
                     io.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut,
                 ) => {}
             Err(_) => {
-                let _ = socket.close(None);
+                let _ = socket.close();
                 return;
             }
         }

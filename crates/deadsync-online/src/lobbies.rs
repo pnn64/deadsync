@@ -1,16 +1,14 @@
+use deadlib_net::websocket::{self, Message, Socket};
 use deadlib_serialize::json::OrderedValue;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::io::ErrorKind;
-use std::net::TcpStream;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
-use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message, WebSocket};
 
 use deadsync_profile::PlayerSide;
 
@@ -53,7 +51,7 @@ pub const LOBBY_DISCONNECT_HOLD_SECONDS: f32 = 5.0;
 const LOBBY_PROFILE_PREFIX: &str = "[DS] ";
 
 pub struct LobbySocket {
-    socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    socket: Socket,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,8 +73,8 @@ impl Display for LobbySocketError {
 impl Error for LobbySocketError {}
 
 pub fn connect_lobby_socket() -> Result<LobbySocket, LobbySocketError> {
-    let (socket, _) =
-        tungstenite::connect(LOBBY_SERVICE_URL).map_err(LobbySocketError::from_tungstenite)?;
+    let socket =
+        websocket::connect(LOBBY_SERVICE_URL).map_err(LobbySocketError::from_websocket)?;
     let mut socket = LobbySocket { socket };
     set_socket_nonblocking(&mut socket)
         .map_err(|error| LobbySocketError::Other(error.to_string()))?;
@@ -86,8 +84,8 @@ pub fn connect_lobby_socket() -> Result<LobbySocket, LobbySocketError> {
 pub fn send_lobby_text(socket: &mut LobbySocket, text: String) -> Result<(), LobbySocketError> {
     socket
         .socket
-        .send(Message::Text(text.into()))
-        .map_err(LobbySocketError::from_tungstenite)
+        .send_text(&text)
+        .map_err(LobbySocketError::from_websocket)
 }
 
 pub fn read_lobby_text(socket: &mut LobbySocket) -> Result<Option<String>, LobbySocketError> {
@@ -95,30 +93,30 @@ pub fn read_lobby_text(socket: &mut LobbySocket) -> Result<Option<String>, Lobby
         Ok(Message::Text(text)) => Ok(Some(text.to_string())),
         Ok(Message::Close(_)) => Err(LobbySocketError::Closed),
         Ok(_) => Ok(None),
-        Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => Ok(None),
-        Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+        Err(websocket::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => Ok(None),
+        Err(websocket::Error::ConnectionClosed | websocket::Error::AlreadyClosed) => {
             Err(LobbySocketError::Closed)
         }
-        Err(error) => Err(LobbySocketError::from_tungstenite(error)),
+        Err(error) => Err(LobbySocketError::from_websocket(error)),
     }
 }
 
 pub fn send_lobby_ping(socket: &mut LobbySocket) -> Result<(), LobbySocketError> {
     socket
         .socket
-        .send(Message::Ping(Vec::new().into()))
-        .map_err(LobbySocketError::from_tungstenite)
+        .ping()
+        .map_err(LobbySocketError::from_websocket)
 }
 
 pub fn flush_lobby_socket(socket: &mut LobbySocket) -> Result<(), LobbySocketError> {
     socket
         .socket
         .flush()
-        .map_err(LobbySocketError::from_tungstenite)
+        .map_err(LobbySocketError::from_websocket)
 }
 
 pub fn close_lobby_socket(socket: &mut LobbySocket) {
-    let _ = socket.socket.close(None);
+    let _ = socket.socket.close();
 }
 
 #[inline(always)]
@@ -128,26 +126,25 @@ pub const fn is_transient_lobby_socket_error(error: &LobbySocketError) -> bool {
 }
 
 impl LobbySocketError {
-    fn from_tungstenite(error: tungstenite::Error) -> Self {
+    fn from_websocket(error: websocket::Error) -> Self {
         match error {
-            tungstenite::Error::Io(error)
+            websocket::Error::Io(error)
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
             {
                 Self::Transient(error.to_string())
             }
-            tungstenite::Error::WriteBufferFull(_) => Self::Transient(error.to_string()),
-            tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => {
-                Self::Closed
-            }
+            websocket::Error::ConnectionClosed | websocket::Error::AlreadyClosed => Self::Closed,
             other => Self::Other(other.to_string()),
         }
     }
 }
 
 fn set_socket_nonblocking(socket: &mut LobbySocket) -> Result<(), std::io::Error> {
-    match socket.socket.get_mut() {
-        MaybeTlsStream::Plain(stream) => stream.set_nonblocking(true),
-        _ => Ok(()),
+    let stream = socket.socket.get_ref();
+    if stream.is_plain() {
+        stream.tcp().set_nonblocking(true)
+    } else {
+        Ok(())
     }
 }
 
@@ -2632,6 +2629,20 @@ mod tests {
             deadsync_profile::Profile::default(),
             deadsync_profile::Profile::default(),
         ];
+    }
+
+    #[test]
+    fn lobby_socket_error_preserves_retry_and_close_classification() {
+        for kind in [std::io::ErrorKind::Interrupted, std::io::ErrorKind::WouldBlock] {
+            let error = super::websocket::Error::Io(kind.into());
+            let mapped = super::LobbySocketError::from_websocket(error);
+            assert!(super::is_transient_lobby_socket_error(&mapped));
+        }
+        let closed = super::websocket::Error::ConnectionClosed;
+        assert_eq!(
+            super::LobbySocketError::from_websocket(closed),
+            super::LobbySocketError::Closed
+        );
     }
 
     #[test]

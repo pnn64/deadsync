@@ -2,6 +2,7 @@
 //!
 //! Behavior adapted from Martin Natano's 2022 Simply Love Twitch module.
 //! See twitch-LICENSE for the original copyright and permission notice.
+use deadlib_net::websocket::{self, Limits, Message, Socket};
 use deadsync_config::streaming::TwitchChannel;
 use std::collections::{HashMap, VecDeque};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -10,7 +11,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-use tungstenite::{Message, WebSocket, protocol::WebSocketConfig, stream::MaybeTlsStream};
 
 pub const MAX_MESSAGES: usize = 30;
 const MAX_IRC_BYTES: usize = 64 * 1024;
@@ -287,7 +287,7 @@ fn consume_line(history: &mut History, channel: &str, line: &str) -> Action {
     Action::None
 }
 
-fn connect(cancel: &AtomicBool) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
+fn connect(cancel: &AtomicBool) -> Result<Socket, String> {
     let addresses = ("irc-ws.chat.twitch.tv", 443)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?;
@@ -313,16 +313,12 @@ fn connect(cancel: &AtomicBool) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, 
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_IRC_BYTES))
-        .max_frame_size(Some(MAX_IRC_BYTES));
-    let (mut socket, _) = tungstenite::client_tls_with_config(ENDPOINT, stream, Some(config), None)
-        .map_err(|e| e.to_string())?;
-    let stream = match socket.get_mut() {
-        MaybeTlsStream::Rustls(stream) => &mut stream.sock,
-        MaybeTlsStream::Plain(stream) => stream,
-        _ => return Err("Unsupported Twitch TLS transport".into()),
+    let limits = Limits {
+        message: MAX_IRC_BYTES,
+        frame: MAX_IRC_BYTES,
     };
+    let socket = websocket::client(ENDPOINT, stream, limits).map_err(|e| e.to_string())?;
+    let stream = socket.get_ref().tcp();
     stream
         .set_read_timeout(Some(POLL_INTERVAL))
         .map_err(|e| e.to_string())?;
@@ -333,7 +329,7 @@ fn connect(cancel: &AtomicBool) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, 
 }
 
 fn session(
-    socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    socket: &mut Socket,
     channel: &str,
     cancel: &AtomicBool,
     history: &mut History,
@@ -348,9 +344,7 @@ fn session(
         format!("NICK {nick}\r\n"),
         format!("JOIN #{channel}\r\n"),
     ] {
-        socket
-            .send(Message::Text(command.into()))
-            .map_err(|e| e.to_string())?;
+        socket.send_text(&command).map_err(|e| e.to_string())?;
     }
     let mut pending = String::new();
     let mut joined = false;
@@ -365,7 +359,7 @@ fn session(
         }
         let message = match socket.read() {
             Ok(message) => message,
-            Err(tungstenite::Error::Io(e))
+            Err(websocket::Error::Io(e))
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
@@ -381,7 +375,7 @@ fn session(
                 if pending.len() + text.len() > MAX_IRC_BYTES {
                     return Err("Twitch message exceeded the size limit".into());
                 }
-                pending.push_str(&text);
+                pending.push_str(text);
                 let revision = history.revision;
                 let mut consumed = 0;
                 while let Some(end) = pending[consumed..].find("\r\n") {
@@ -389,9 +383,9 @@ fn session(
                     let action = consume_line(history, channel, &pending[consumed..end]);
                     consumed = end + 2;
                     match action {
-                        Action::Pong(reply) => socket
-                            .send(Message::Text(reply.into()))
-                            .map_err(|e| e.to_string())?,
+                        Action::Pong(reply) => {
+                            socket.send_text(&reply).map_err(|e| e.to_string())?
+                        }
                         Action::Joined if !joined => {
                             joined = true;
                             history.status("Welcome to the chat room!");
@@ -415,7 +409,7 @@ fn session(
             _ => {}
         }
     }
-    let _ = socket.close(None);
+    let _ = socket.close();
     Ok(())
 }
 
@@ -559,6 +553,62 @@ mod tests {
         );
     }
 
+    // A strict loopback peer exercises the actual HTTP upgrade and client masking.
+    struct ChatPeer(TcpStream);
+
+    impl ChatPeer {
+        fn accept(mut tcp: TcpStream) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            let headers = BufReader::new(&tcp)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(headers[0], "GET / HTTP/1.1");
+            let nonce = headers
+                .iter()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap();
+            let key = websocket::accept_key(nonce.as_bytes().try_into().unwrap());
+            write!(tcp,"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",std::str::from_utf8(&key).unwrap()).unwrap();
+            Self(tcp)
+        }
+
+        fn frame(&mut self) -> (u8, Vec<u8>) {
+            use std::io::Read;
+            let mut header = [0; 6];
+            self.0.read_exact(&mut header).unwrap();
+            assert_ne!(header[1] & 128, 0);
+            let len = usize::from(header[1] & 127);
+            assert!(len <= 125);
+            let mut bytes = vec![0; len];
+            self.0.read_exact(&mut bytes).unwrap();
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b ^= header[2 + i % 4];
+            }
+            (header[0], bytes)
+        }
+
+        fn text(&mut self) -> String {
+            let (op, bytes) = self.frame();
+            assert_eq!(op, 0x81);
+            String::from_utf8(bytes).unwrap()
+        }
+
+        fn send(&mut self, text: &str) {
+            use std::io::Write;
+            let len = u16::try_from(text.len()).unwrap();
+            if len < 126 {
+                self.0.write_all(&[0x81, len as u8]).unwrap();
+            } else {
+                self.0
+                    .write_all(&[0x81, 126, (len >> 8) as u8, len as u8])
+                    .unwrap();
+            }
+            self.0.write_all(text.as_bytes()).unwrap();
+        }
+    }
+
     #[test]
     fn twitch_transport_handles_split_lines_ping_and_ordered_moderation() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -568,46 +618,30 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
-            let mut socket = tungstenite::accept(stream).unwrap();
+            let mut peer = ChatPeer::accept(stream);
             assert_eq!(
-                socket.read().unwrap().into_text().unwrap(),
+                peer.text(),
                 "CAP REQ :twitch.tv/commands twitch.tv/tags\r\n"
             );
-            assert_eq!(
-                socket.read().unwrap().into_text().unwrap(),
-                "PASS SCHMOOPIIE\r\n"
-            );
-            let nick = socket.read().unwrap().into_text().unwrap();
+            assert_eq!(peer.text(), "PASS SCHMOOPIIE\r\n");
+            let nick = peer.text();
             assert!(nick.starts_with("NICK justinfan") && nick.ends_with("\r\n"));
-            assert_eq!(
-                socket.read().unwrap().into_text().unwrap(),
-                "JOIN #room\r\n"
-            );
-            socket
-                .send(Message::Text(
-                    format!(":tmi.twitch.tv ROOMSTATE #room\r\n{}\r", chat("a", "1")).into(),
-                ))
-                .unwrap();
-            socket
-                .send(Message::Text("\nPING :test\r\n".into()))
-                .unwrap();
-            assert_eq!(
-                socket.read().unwrap().into_text().unwrap(),
-                "PONG :test\r\n"
-            );
-            socket
-                .send(Message::Text(
-                    "@target-msg-id=a :tmi.twitch.tv CLEARMSG #room :hello\r\n".into(),
-                ))
-                .unwrap();
-            let _ = socket.read();
+            assert_eq!(peer.text(), "JOIN #room\r\n");
+            peer.send(&format!(
+                ":tmi.twitch.tv ROOMSTATE #room\r\n{}\r",
+                chat("a", "1")
+            ));
+            peer.send("\nPING :test\r\n");
+            assert_eq!(peer.text(), "PONG :test\r\n");
+            peer.send("@target-msg-id=a :tmi.twitch.tv CLEARMSG #room :hello\r\n");
+            assert_eq!(peer.frame(), (0x88, Vec::new()));
         });
         let stream = TcpStream::connect(address).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        let (mut socket, _) =
-            tungstenite::client(format!("ws://{address}"), MaybeTlsStream::Plain(stream)).unwrap();
+        let mut socket =
+            websocket::client(&format!("ws://{address}"), stream, Limits::default()).unwrap();
         let cancel = AtomicBool::new(false);
         let mut snapshots = Vec::new();
         session(&mut socket,"room",&cancel,&mut History::new(),&mut |snapshot| {

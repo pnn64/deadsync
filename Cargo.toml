@@ -50,6 +50,7 @@ members = [
     "crates/deadsync-assets",
     "crates/deadsync-lights",
     "crates/deadlib-net",
+    "crates/deadlib-websocket",
     "crates/deadsync-notefield",
     "crates/deadsync-noteskin",
     "crates/deadsync-online",
