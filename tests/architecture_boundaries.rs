@@ -5466,8 +5466,7 @@ fn updater_uses_native_release_cache_and_journal_serialization() {
     assert!(!manifest.lines().any(|line| line.split_once('=').is_some_and(
         |(key, _)| matches!(key.trim(), "serde" | "serde_json")
     )));
-    let network = manifest.lines().find(|line| line.starts_with("ureq =")).unwrap();
-    assert!(!network.contains("\"json\""));
+    assert!(manifest.contains("deadlib-net = { path = "));
     for file in rust_files(&owner.join("src")) {
         let source = read_source(file).unwrap();
         assert!(!source.contains("serde::") && !source.contains("serde_json::"));
@@ -12156,6 +12155,31 @@ fn net_takes_application_identity_from_its_callers() {
 }
 
 #[test]
+fn http_uses_only_workspace_code_and_the_existing_tls_stack() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    for package in ["ureq", "ureq-proto"] {
+        assert!(!lock.contains(&format!("name = \"{package}\"")));
+    }
+    let net = read_source(root.join("crates/deadlib-net/Cargo.toml")).unwrap();
+    let dependencies = net
+        .split("[dependencies]")
+        .nth(1)
+        .unwrap()
+        .split("\n[")
+        .next()
+        .unwrap();
+    for line in dependencies.lines() {
+        if let Some((name, spec)) = line.split_once('=') {
+            assert!(
+                spec.contains("path = ") || matches!(name.trim(), "rustls" | "webpki-roots"),
+                "{line}"
+            );
+        }
+    }
+}
+
+#[test]
 fn transport_error_mapping_stays_in_net_crate() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut failures = Vec::new();
@@ -12171,10 +12195,10 @@ fn transport_error_mapping_stays_in_net_crate() {
                 continue;
             }
             let text = read_source(&file).expect("source file should be readable");
-            let count = text.match_indices("ureq::Error::StatusCode").count();
+            let count = text.match_indices("HttpError::StatusCode").count();
             if count != 0 {
                 failures.push(format!(
-                    "{rel} maps ureq status errors directly {count} times"
+                    "{rel} maps HTTP status errors directly {count} times"
                 ));
             }
         }
@@ -12207,7 +12231,7 @@ fn response_body_decoding_stays_in_net_crate() {
                 + text.match_indices("into_body().read_to_string()").count();
             if count != 0 {
                 failures.push(format!(
-                    "{rel} decodes ureq response bodies directly {count} times"
+                    "{rel} decodes HTTP response bodies directly {count} times"
                 ));
             }
         }
@@ -12215,7 +12239,7 @@ fn response_body_decoding_stays_in_net_crate() {
 
     assert!(
         failures.is_empty(),
-        "ureq response body decoding should use deadlib_net helpers:\n{}",
+        "HTTP response body decoding should use deadlib_net helpers:\n{}",
         failures.join("\n")
     );
 }

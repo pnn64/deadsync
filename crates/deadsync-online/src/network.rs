@@ -2,7 +2,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 pub(crate) use deadlib_net::{
-    AgentConfig, HttpAgent, NetworkError, error_from_ureq, get_json_with, is_timeout_message,
+    AgentConfig, HttpAgent, NetworkError, error_from_http, get_json_with, is_timeout_message,
     log_body_snippet, post_json_bytes_with, read_bytes_body_bounded, read_native_json_body,
     read_text_body_bounded, read_text_body_or_empty,
 };
@@ -62,15 +62,15 @@ mod tests {
     #[test]
     fn shared_agents_keep_their_request_deadlines() {
         assert_eq!(
-            get_agent().config().timeouts().global,
+            get_agent().config().timeouts.global,
             Some(Duration::from_secs(10)),
         );
         assert_eq!(
-            get_groovestats_agent().config().timeouts().global,
+            get_groovestats_agent().config().timeouts.global,
             Some(Duration::from_secs(60)),
         );
         let streaming = get_streaming_agent();
-        let timeouts = streaming.config().timeouts();
+        let timeouts = streaming.config().timeouts;
         assert_eq!(timeouts.global, None);
         assert_eq!(timeouts.connect, Some(Duration::from_secs(15)));
         assert_eq!(timeouts.resolve, Some(Duration::from_secs(10)));

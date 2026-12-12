@@ -166,7 +166,7 @@ fn fetch_dedicated() -> Result<HashSet<String>, String> {
     let response = network::get_agent()
         .get(DEDICATED_URL)
         .call()
-        .map_err(|error| format!("{:?}", network::error_from_ureq(error)))?;
+        .map_err(|error| format!("{:?}", network::error_from_http(error)))?;
     let body = network::read_text_body_bounded(response, MAX_BODY_BYTES)
         .map_err(|error| format!("{error:?}"))?;
     let names = parse_dedicated(body.as_str());

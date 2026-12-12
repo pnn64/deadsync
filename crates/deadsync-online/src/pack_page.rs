@@ -413,7 +413,7 @@ fn fetch(agent: &network::HttpAgent, pack_id: u64) -> Result<PackPage, String> {
     let response = agent
         .get(url)
         .call()
-        .map_err(|error| format!("{:?}", network::error_from_ureq(error)))?;
+        .map_err(|error| format!("{:?}", network::error_from_http(error)))?;
     let body = network::read_text_body_bounded(response, MAX_BODY_BYTES)
         .map_err(|error| format!("{error:?}"))?;
     Ok(parse(body.as_str()))

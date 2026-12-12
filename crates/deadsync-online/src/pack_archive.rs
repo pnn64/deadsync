@@ -893,7 +893,7 @@ impl Transport for Http<'_> {
         }
         let response = request
             .call()
-            .map_err(|error| match network::error_from_ureq(error) {
+            .map_err(|error| match network::error_from_http(error) {
                 // A range that fit the file when the index was read and does
                 // not now: the file got shorter.
                 network::NetworkError::HttpStatus(416) => ArchiveError::Changed,

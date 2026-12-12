@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 /// # Errors
 /// Returns an error if no valid checksum is available or the two sources disagree.
 pub fn resolve_expected_digest(
-    agent: &ureq::Agent,
+    agent: &deadlib_net::HttpAgent,
     asset: &ReleaseAsset,
 ) -> Result<[u8; 32], UpdaterError> {
     let api_digest = match asset.digest.as_deref() {
@@ -311,7 +311,7 @@ pub fn checksum_sidecar_url(asset_url: &str) -> String {
 
 /// Download the `.sha256` sidecar for an asset.
 pub fn fetch_checksum_sidecar(
-    agent: &ureq::Agent,
+    agent: &deadlib_net::HttpAgent,
     asset_url: &str,
 ) -> Result<String, UpdaterError> {
     let url = checksum_sidecar_url(asset_url);
@@ -327,9 +327,7 @@ pub fn fetch_checksum_sidecar(
     }
     let bytes = response
         .into_body()
-        .with_config()
-        .limit(SIDECAR_MAX_BYTES)
-        .read_to_vec()
+        .read_limited(SIDECAR_MAX_BYTES)
         .map_err(|err| UpdaterError::Network(err.to_string()))?;
     String::from_utf8(bytes).map_err(|err| UpdaterError::ChecksumSidecarMalformed(err.to_string()))
 }
@@ -362,7 +360,7 @@ pub fn staging_path(dest: &Path) -> PathBuf {
 /// staging file.  Callers that don't need cancellation can pass
 /// `|| false`.
 pub fn download_to_file(
-    agent: &ureq::Agent,
+    agent: &deadlib_net::HttpAgent,
     asset: &ReleaseAsset,
     expected_sha256: &[u8; 32],
     dest: &Path,
@@ -428,7 +426,7 @@ pub fn download_to_file(
             })?;
             // Re-check cancellation after the rename: the user may
             // have pressed Back during the rename itself (or any of
-            // the post-stream ureq teardown).  Drop the freshly-named
+            // the post-stream HTTP teardown).  Drop the freshly-named
             // archive so a future attempt starts clean rather than
             // racing with a stale Ready-shaped artifact on disk.
             if should_cancel() {

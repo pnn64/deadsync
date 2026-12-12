@@ -245,7 +245,7 @@ pub fn fetch_player_leaderboards(
         .header("x-api-key-player-1", api_key)
         .query("chartHashP1", chart_hash)
         .call()
-        .map_err(network::error_from_ureq)
+        .map_err(network::error_from_http)
         .map_err(OnlineRequestError::from)?;
     if response.status().as_u16() != 200 {
         return Err(OnlineRequestError::HttpStatus(response.status().as_u16()));
@@ -676,7 +676,7 @@ impl ArrowCloudResultDialogRequest {
             let result = agent
                 .get(url.as_ref())
                 .call()
-                .map_err(network::error_from_ureq)
+                .map_err(network::error_from_http)
                 .and_then(|response| {
                     let status = response.status().as_u16();
                     if !(200..300).contains(&status) {
@@ -1263,7 +1263,7 @@ pub fn check_connection() -> Result<ConnectionStatus, NetworkError> {
     network::get_agent()
         .get(api_base_url())
         .call()
-        .map_err(network::error_from_ureq)?;
+        .map_err(network::error_from_http)?;
     Ok(ConnectionStatus::Connected)
 }
 
@@ -1359,7 +1359,8 @@ fn get_arrowcloud_json<T: for<'de> Decode<'de>>(
     api_key: Option<&str>,
     query: Option<(&str, &str)>,
 ) -> Result<Option<T>, OnlineRequestError> {
-    let mut request = network::get_agent().get(api_url);
+    let agent = network::get_agent();
+    let mut request = agent.get(api_url);
     if let Some((name, value)) = query {
         request = request.query(name, value);
     }
@@ -1368,11 +1369,9 @@ fn get_arrowcloud_json<T: for<'de> Decode<'de>>(
         request = request.header("Authorization", &bearer);
     }
     let response = request
-        .config()
         .http_status_as_error(false)
-        .build()
         .call()
-        .map_err(network::error_from_ureq)
+        .map_err(network::error_from_http)
         .map_err(OnlineRequestError::from)?;
     match response.status().as_u16() {
         200 => network::read_native_json_body(response)
@@ -1427,7 +1426,7 @@ pub fn retrieve_scores(
         .header("Content-Type", "application/json")
         .header("Authorization", &bearer)
         .send(encode_retrieve_request(&body))
-        .map_err(network::error_from_ureq)
+        .map_err(network::error_from_http)
         .map_err(OnlineRequestError::from)?;
     if response.status().as_u16() != 200 {
         return Err(OnlineRequestError::HttpStatus(response.status().as_u16()));

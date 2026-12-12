@@ -916,7 +916,7 @@ fn fetch_banner(url: &str) -> Result<Box<[u8]>, String> {
     let response = agent
         .get(url)
         .call()
-        .map_err(|error| network::error_from_ureq(error).to_string())?;
+        .map_err(|error| network::error_from_http(error).to_string())?;
     let jpeg = network::read_bytes_body_bounded(response, MAX_BANNER_BYTES)
         .map_err(|error| error.to_string())?;
     if !jpeg.starts_with(&[0xff, 0xd8, 0xff]) {

@@ -186,7 +186,7 @@ impl Wire for Net {
             .post(url)
             .header("Content-Type", content_type)
             .send(body)
-            .map_err(|error| network::error_from_ureq(error).to_string())?;
+            .map_err(|error| network::error_from_http(error).to_string())?;
         let status = response.status().as_u16();
         let body = network::read_bytes_body_bounded(response, MAX_ANSWER_BYTES)
             .map_err(|error| error.to_string())?;

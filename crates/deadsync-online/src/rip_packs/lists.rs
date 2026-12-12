@@ -451,7 +451,7 @@ fn get(name: &str, have: Option<&Meta>) -> Result<Reply, String> {
     }
     let response = request
         .call()
-        .map_err(|error| network::error_from_ureq(error).to_string())?;
+        .map_err(|error| network::error_from_http(error).to_string())?;
     let status = response.status().as_u16();
     if status == 304 {
         return Ok(Reply::NotModified);

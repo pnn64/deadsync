@@ -1,160 +1,58 @@
 //! WebSocket connections for the online workers. Reuse the HTTPS client's
 //! rustls provider and trust roots on an already connected TCP socket.
+pub use crate::http::transport::Stream;
+use crate::http::{transport::TLS, uri::Endpoint};
 pub use deadlib_websocket::{Error, Limits, Message, WebSocket, accept_key};
-use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
-use ureq::http::{StatusCode, Uri};
-use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs};
-use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, RustlsConnector, Transport,
-    TransportAdapter, time::Instant,
-};
 
 pub type Socket = WebSocket<Stream>;
 
-pub struct Stream(Inner);
-
-enum Inner {
-    Plain(TcpStream),
-    Tls {
-        tcp: Arc<TcpStream>,
-        stream: TransportAdapter,
-    },
+fn endpoint(url: &str) -> Result<Endpoint<'_>, Error> {
+    Endpoint::parse(url, true).map_err(|e| Error::Transport(e.to_string()))
 }
 
-impl Stream {
-    pub fn tcp(&self) -> &TcpStream {
-        match &self.0 {
-            Inner::Plain(tcp) => tcp,
-            Inner::Tls { tcp, .. } => tcp,
-        }
+fn upgrade(
+    tcp: TcpStream,
+    uri: &Endpoint<'_>,
+    host: &str,
+    limits: Limits,
+) -> Result<Socket, Error> {
+    let mut stream = Stream::Plain(tcp);
+    if uri.secure {
+        stream = stream.secure(uri.host, TLS.clone())?;
     }
-
-    pub fn is_plain(&self) -> bool {
-        matches!(self.0, Inner::Plain(_))
+    let path = uri.path;
+    if path.starts_with('?') {
+        return WebSocket::client(stream, host, &format!("/{path}"), limits);
     }
-}
-
-impl Read for Stream {
-    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        match &mut self.0 {
-            Inner::Plain(tcp) => tcp.read(data),
-            Inner::Tls { stream, .. } => stream.read(data),
-        }
-    }
-}
-
-impl Write for Stream {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        match &mut self.0 {
-            Inner::Plain(tcp) => tcp.write(data),
-            Inner::Tls { stream, .. } => stream.write(data),
-        }
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        match &mut self.0 {
-            Inner::Plain(tcp) => tcp.flush(),
-            Inner::Tls { stream, .. } => stream.flush(),
-        }
-    }
-}
-
-// Forward I/O without changing the worker's socket timeouts. In particular
-// Twitch switches from the handshake deadline to a 100 ms cancellation poll.
-#[derive(Debug)]
-struct Connected {
-    tcp: Arc<TcpStream>,
-    buffers: LazyBuffers,
-}
-
-impl Transport for Connected {
-    fn buffers(&mut self) -> &mut dyn Buffers {
-        &mut self.buffers
-    }
-    fn transmit_output(&mut self, amount: usize, _: NextTimeout) -> Result<(), ureq::Error> {
-        (&*self.tcp).write_all(&self.buffers.output()[..amount])?;
-        Ok(())
-    }
-    fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
-        let n = (&*self.tcp).read(self.buffers.input_append_buf())?;
-        self.buffers.input_appended(n);
-        Ok(n != 0)
-    }
-    fn is_open(&mut self) -> bool {
-        true
-    }
-}
-
-fn secure(tcp: Arc<TcpStream>, authority: &str) -> Result<TransportAdapter, Error> {
-    let uri = format!("https://{authority}/")
-        .parse::<Uri>()
-        .map_err(|e| Error::Transport(format!("HTTP format error: {e}")))?;
-    let addr = tcp.peer_addr()?;
-    let mut addrs = ResolvedSocketAddrs::from_fn(|_| addr);
-    addrs.push(addr);
-    let config = ureq::config::Config::default();
-    let resolver = DefaultResolver::default();
-    let details = ConnectionDetails {
-        uri: &uri,
-        addrs,
-        config: &config,
-        request_level: false,
-        resolver: &resolver,
-        now: Instant::now(),
-        timeout: NextTimeout::default(),
-        current_time: Arc::new(Instant::now),
-        run_connector: Arc::new(|_| {
-            Err(io::Error::other("WebSocket stream already connected").into())
-        }),
-        register_shutdown: Arc::new(|_| Ok(())),
-    };
-    let stream = Connected {
-        tcp,
-        buffers: LazyBuffers::new(16384, 16384),
-    };
-    let tls = RustlsConnector::default()
-        .connect(&details, Some(stream))
-        .map_err(ureq::Error::into_io)?
-        .filter(Transport::is_tls)
-        .ok_or_else(|| Error::Transport("Unsupported WebSocket TLS transport".into()))?;
-    Ok(TransportAdapter::new(tls.boxed(), details.current_time))
-}
-
-fn endpoint(url: &str) -> Result<Uri, Error> {
-    let uri = url
-        .parse::<Uri>()
-        .map_err(|e| Error::Transport(format!("HTTP format error: {e}")))?;
-    if !matches!(uri.scheme_str(), Some("ws" | "wss")) {
-        return Err(Error::Transport(
-            "URL error: URL scheme not supported".into(),
-        ));
-    }
-    if uri.host().is_none() {
-        return Err(Error::Transport(
-            "URL error: No host name in the URL".into(),
-        ));
-    }
-    Ok(uri)
-}
-
-fn upgrade(tcp: TcpStream, uri: &Uri, host: &str, limits: Limits) -> Result<Socket, Error> {
-    let inner = if uri.scheme_str() == Some("wss") {
-        let tcp = Arc::new(tcp);
-        let stream = secure(tcp.clone(), uri.authority().unwrap().as_str())?;
-        Inner::Tls { tcp, stream }
-    } else {
-        Inner::Plain(tcp)
-    };
-    let path = uri.path_and_query().map_or("/", |v| v.as_str());
-    WebSocket::client(Stream(inner), host, path, limits)
+    WebSocket::client(stream, host, path, limits)
 }
 
 fn describe(e: Error) -> Error {
-    if let Error::Http { status, .. } = e
-        && let Ok(code) = StatusCode::from_u16(status)
-    {
-        return Error::Transport(format!("HTTP error: {code}"));
+    if let Error::Http { status, .. } = e {
+        let reason = match status {
+            301 => "Moved Permanently",
+            302 => "Found",
+            303 => "See Other",
+            307 => "Temporary Redirect",
+            308 => "Permanent Redirect",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            408 => "Request Timeout",
+            410 => "Gone",
+            426 => "Upgrade Required",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            501 => "Not Implemented",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            _ => "<unknown status code>",
+        };
+        return Error::Transport(format!("HTTP error: {status} {reason}"));
     }
     e
 }
@@ -162,33 +60,27 @@ fn describe(e: Error) -> Error {
 /// Upgrade a worker-selected stream without repeating DNS or redirecting it.
 pub fn client(url: &str, tcp: TcpStream, limits: Limits) -> Result<Socket, Error> {
     let uri = endpoint(url)?;
-    upgrade(tcp, &uri, uri.authority().unwrap().as_str(), limits).map_err(describe)
+    upgrade(tcp, &uri, uri.authority, limits).map_err(describe)
 }
 
 /// Blocking connect with the same three-redirect allowance as the prior client.
 pub fn connect(url: &str) -> Result<Socket, Error> {
     let original = endpoint(url)?;
-    let host = original.authority().unwrap().as_str();
-    let mut uri = original.clone();
+    let host = original.authority;
+    let mut next = url.to_owned();
     for attempt in 0..=3 {
-        let port = uri
-            .port_u16()
-            .unwrap_or(if uri.scheme_str() == Some("wss") {
-                443
-            } else {
-                80
-            });
-        let ip = uri.host().unwrap().trim_matches(['[', ']']);
+        let uri = endpoint(&next)?;
+        let (ip, port) = (uri.host, uri.port);
         let mut addresses = (ip, port).to_socket_addrs()?;
         let tcp = addresses
             .find_map(|addr| TcpStream::connect(addr).ok())
-            .ok_or_else(|| Error::Transport(format!("URL error: Unable to connect to {uri}")))?;
+            .ok_or_else(|| Error::Transport(format!("URL error: Unable to connect to {next}")))?;
         tcp.set_nodelay(true)?;
         match upgrade(tcp, &uri, host, Limits::default()) {
             Err(Error::Http {
                 status: 300..=399,
                 location: Some(url),
-            }) if attempt < 3 => uri = endpoint(&url)?,
+            }) if attempt < 3 => next = url,
             result => return result.map_err(describe),
         }
     }
@@ -199,7 +91,7 @@ pub fn connect(url: &str) -> Result<Socket, Error> {
 mod tests {
     use super::*;
     use std::{
-        io::{BufRead, BufReader},
+        io::{BufRead, BufReader, Write},
         net::TcpListener,
         thread,
         time::Duration,

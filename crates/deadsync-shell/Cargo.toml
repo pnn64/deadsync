@@ -49,7 +49,7 @@ deadlib-log = { path = "../deadlib-log" }
 null-or-die = { package = "null-or-die-core", git = "https://github.com/pnn64/null-or-die", branch = "main" }
 rand = "0.10.4"
 deadlib-collection = { path = "../deadlib-collection" }
-ureq = { version = "3.5.2", features = ["rustls"] }
+deadlib-net = { path = "../deadlib-net" }
 deadlib-window = { path = "../deadlib-window" }
 deadlib-archive = { path = "../deadlib-archive", features = ["zip"] }
 
