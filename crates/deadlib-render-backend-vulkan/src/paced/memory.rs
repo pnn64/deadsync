@@ -2,7 +2,7 @@
 //! block, so bufferImageGranularity cannot force padding across their uses.
 //! Allocation/free occur only on resource creation and completion retirement.
 use super::context::Result;
-use ash::{Device, vk};
+use crate::{api::Device, vk};
 use std::ptr::NonNull;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +142,7 @@ impl Block {
             };
             info = info.push_next(&mut dedicated_info);
         }
-        let memory = unsafe { device.allocate_memory(&info, None)? };
+        let memory = unsafe { device.allocate_memory(&info)? };
         let mapped =
             if class == Class::Buffer && flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
                 match unsafe {
@@ -152,13 +152,13 @@ impl Block {
                     Ok(_) => {
                         unsafe {
                             device.unmap_memory(memory);
-                            device.free_memory(memory, None);
+                            device.free_memory(memory);
                         }
                         return Err("Vulkan returned a null mapped block".into());
                     }
                     Err(e) => {
                         unsafe {
-                            device.free_memory(memory, None);
+                            device.free_memory(memory);
                         }
                         return Err(e.into());
                     }
@@ -183,7 +183,7 @@ impl Block {
             if self.mapped != 0 {
                 device.unmap_memory(self.memory);
             }
-            device.free_memory(self.memory, None);
+            device.free_memory(self.memory);
         }
     }
 }

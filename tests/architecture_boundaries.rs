@@ -5665,6 +5665,22 @@ fn paced_vulkan_owns_its_vulkan_resources() {
     let backend = root.join("crates/deadlib-render-backend-vulkan");
     let manifest = read_source(backend.join("Cargo.toml")).unwrap();
     assert!(!manifest.lines().any(|line| line.trim_start().starts_with("wgpu =")));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!lock.contains("name = \"ash\""));
+    let package = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadlib-render-backend-vulkan\""))
+        .expect("game Vulkan package");
+    let dependencies = package.split_once("dependencies = [").unwrap().1;
+    for dependency in dependencies.split(']').next().unwrap().lines().map(str::trim) {
+        assert!(
+            dependency.is_empty() || dependency.starts_with("\"deadlib-"),
+            "external Vulkan dependency {dependency}"
+        );
+    }
+    let dispatch = read_source(backend.join("src/api.rs")).unwrap();
+    assert!(dispatch.contains("VulkanLoader::open()"));
+    assert!(dispatch.contains("DeviceFns::load("));
     let owner = read_source(backend.join("src/lib.rs")).unwrap();
     assert!(owner.contains("mod paced;"));
     assert!(owner.contains("pub use paced::{State, Texture, TextureLookup};"));
@@ -5687,7 +5703,7 @@ fn paced_vulkan_owns_its_vulkan_resources() {
     assert!(swapchain.contains("acquire_next_image(") && swapchain.contains("queue_present("));
     let pipelines = read_source(backend.join("src/paced/pipelines.rs")).unwrap();
     let scene = read_source(backend.join("src/paced/scene.rs")).unwrap();
-    assert!(pipelines.contains("include_bytes!") && pipelines.contains("create_graphics_pipelines("));
+    assert!(pipelines.contains("include_bytes!") && pipelines.contains("create_graphics_pipeline("));
     assert!(scene.contains("resolve_textured_meshes(") && scene.contains("cmd_draw_indexed("));
     let offscreen = read_source(backend.join("src/paced/offscreen.rs")).unwrap();
     let textures = read_source(backend.join("src/paced/textures.rs")).unwrap();

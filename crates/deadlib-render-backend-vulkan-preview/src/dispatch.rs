@@ -1,7 +1,14 @@
 use crate::{Error, Result, vk::*};
 use std::ffi::{CStr, c_char, c_void};
 
-pub(crate) struct Library(*mut c_void);
+/// Keeps the system loader and its function addresses live until drop.
+pub struct Library(*mut c_void);
+
+// SAFETY: LoadLibrary/dlopen handles are process-wide. The immutable handle
+// is used only for symbol lookup and closed once, by its final owner.
+// Vulkan device/queue synchronization remains the caller's responsibility.
+unsafe impl Send for Library {}
+unsafe impl Sync for Library {}
 
 #[cfg(windows)]
 mod os {
@@ -60,7 +67,7 @@ mod os {
 }
 
 impl Library {
-    pub(crate) fn open() -> Result<Self> {
+    pub fn open() -> Result<Self> {
         let handle = os::open();
         if handle.is_null() {
             Err(Error::Unavailable("Vulkan system loader"))
@@ -71,7 +78,9 @@ impl Library {
     pub(crate) fn symbol(&self, name: &CStr) -> *const c_void {
         os::symbol(self.0, name)
     }
-    pub(crate) fn get_instance_proc_addr(&self) -> Result<PFN_vkGetInstanceProcAddr> {
+    /// Only call the returned function and addresses it resolves while this
+    /// library and the corresponding Vulkan objects are alive.
+    pub fn get_instance_proc_addr(&self) -> Result<PFN_vkGetInstanceProcAddr> {
         unsafe {
             function(
                 self.symbol(c"vkGetInstanceProcAddr"),

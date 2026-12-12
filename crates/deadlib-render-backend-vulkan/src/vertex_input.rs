@@ -1,6 +1,6 @@
 //! Vertex input layouts used by the Vulkan pipelines. These are the shared
 //! C-layout upload records, not a second renderer.
-use ash::vk;
+use crate::vk;
 use deadlib_render_core::{
     MeshVertex, SpriteInstanceRaw as InstanceData,
     TexturedMeshInstanceRaw as TexturedMeshInstanceGpu, TexturedMeshVertex,

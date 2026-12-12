@@ -4,7 +4,12 @@
 #[path = "../src/native_surface.rs"]
 mod native_surface;
 
-use ash::{Entry, khr::surface, vk};
+#[path = "../src/api.rs"]
+#[allow(dead_code)]
+mod api;
+#[path = "../src/vk.rs"]
+mod vk;
+use api::Entry;
 use deadlib_window::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -20,7 +25,7 @@ fn probe(window: &Window) {
     let mut extensions = native_surface::InstanceExtensions::new(display).unwrap();
     let mut flags = vk::InstanceCreateFlags::empty();
     if cfg!(target_os = "macos") {
-        extensions.push(ash::khr::portability_enumeration::NAME);
+        extensions.push(c"VK_KHR_portability_enumeration");
         flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
     }
     let entry = unsafe { Entry::load() }.expect("Vulkan loader");
@@ -29,8 +34,8 @@ fn probe(window: &Window) {
         .application_info(&app)
         .enabled_extension_names(extensions.as_slice())
         .flags(flags);
-    let instance = unsafe { entry.create_instance(&info, None) }.unwrap();
-    let loader = surface::Instance::new(&entry, &instance);
+    let instance = unsafe { entry.create_instance(&info) }.unwrap();
+    let loader = &instance;
     let devices = unsafe { instance.enumerate_physical_devices() }.unwrap();
 
     for _ in 0..32 {
@@ -68,7 +73,7 @@ fn probe(window: &Window) {
         assert!(!formats.is_empty());
         assert!(modes.contains(&vk::PresentModeKHR::FIFO));
         assert!(caps.min_image_count > 0);
-        unsafe { loader.destroy_surface(created.handle, None) };
+        unsafe { loader.destroy_surface(created.handle) };
         drop(created);
     }
     // A mismatched display is rejected before any platform API call.
@@ -98,7 +103,7 @@ fn probe(window: &Window) {
         };
         assert_eq!(missing.err(), Some(vk::Result::ERROR_INITIALIZATION_FAILED));
     }
-    unsafe { instance.destroy_instance(None) };
+    unsafe { instance.destroy_instance() };
     println!("32 native Vulkan surfaces created, queried and destroyed; invalid handles rejected");
 }
 

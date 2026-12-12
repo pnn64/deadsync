@@ -201,7 +201,8 @@ queue can still change suddenly. Scanout-aware mode remains opt-in until
 it is validated against wider drivers/refresh rates and actual game traces.
 
 See [the calibrated timing results](../../docs/performance/2026-12-09-vulkan-deadline-preview-clock.md).
-## Next phases before the standalone renderer can replace the shared scene path
+
+## Standalone sprite experiments
 
 1. Keep chart and judgments tied to the calibrated audio clock; sample
    input as late as practical and project the scene to the predicted
@@ -219,10 +220,10 @@ See [the calibrated timing results](../../docs/performance/2026-12-09-vulkan-dea
    bound asset uploads and retire resources without gameplay-time idle
    waits. Compare every supported draw contract and a complete chart trace.
 
-Until those steps pass both correctness and tail-latency gates the independent
-raw-Vulkan scene renderer remains standalone. The selectable DeadSync preview
-uses the shared native scene renderer and the measured modern WSI policy, as
-described in [the integration report](../../docs/performance/2026-12-09-vulkan-preview-integration.md).
+The game already supports the full scene through its
+[native Vulkan bindings](../deadlib-render-backend-vulkan/README.md).
+The [integration report](../../docs/performance/2026-12-09-vulkan-preview-integration.md)
+documents the earlier presentation comparison.
 
 ## Developer verification
 

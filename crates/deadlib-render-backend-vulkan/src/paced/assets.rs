@@ -7,7 +7,7 @@ use super::{
     retire::Retirement,
     textures::{PixelData, TargetBinding, TextureBinding, Textures},
 };
-use ash::vk;
+use crate::vk;
 use deadlib_render_core::{FastU64Map, SamplerDesc, TextureHandle, upload::as_bytes};
 use std::sync::{
     Arc, Mutex,
@@ -176,7 +176,6 @@ impl Batch {
                 &vk::CommandPoolCreateInfo::default()
                     .queue_family_index(ctx.family)
                     .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                None,
             )?
         };
         let mut result = Self {
@@ -396,7 +395,7 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         unsafe {
-            self.ctx.device().destroy_command_pool(self.pool, None);
+            self.ctx.device().destroy_command_pool(self.pool);
         }
     }
 }

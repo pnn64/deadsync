@@ -19,30 +19,44 @@ def main():
     parser.add_argument("--cc", default="cl" if os.name == "nt" else "cc")
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--target")
+    parser.add_argument("--scene-xml", type=pathlib.Path,
+                        help="Check the typed game scene bindings using this SDK registry")
     args = parser.parse_args()
     source = pathlib.Path(__file__).resolve().parents[1] / "src" / "vk.rs"
-    code = source.read_text(encoding="utf-8")
-    structs = []
-    for name, fields in re.findall(r"pub\(crate\) (?:struct|union) (Vk\w+)\s*\{([^}]+)\}", code):
-        if name == "VkAllocationCallbacks":
-            continue
-        if name == "VkWin32SurfaceCreateInfoKHR" and os.name != "nt":
-            continue
-        if name in ("VkXlibSurfaceCreateInfoKHR", "VkWaylandSurfaceCreateInfoKHR") and os.name == "nt":
-            continue
-        structs.append((name, re.findall(r"pub\(crate\) (\w+):", fields)))
+    if args.scene_xml:
+        from generate_vk import registry, vulkan
+        types, _, _, _ = registry(args.scene_xml)
+        source = source.parents[2] / "deadlib-render-backend-vulkan/src/vk.rs"
+        generated = source.with_suffix("") / "generated.rs"
+        code = generated.read_text(encoding="utf-8")
+        structs = []
+        for name, body in re.findall(r"pub\(crate\) (?:struct|union) (\w+)(?:<'a>)?\s*\{([^}]+)\}", code):
+            c_fields = [m.findtext("name") for m in types["Vk"+name].findall("member") if vulkan(m)]
+            rs_fields = re.findall(r"pub (\w+):", body)
+            structs.append(("Vk" + name, name, list(zip(c_fields, rs_fields, strict=True))))
+    else:
+        code = source.read_text(encoding="utf-8")
+        structs = [(name, name, [(f.rstrip("_"), f) for f in re.findall(r"pub\(crate\) (\w+):", fields)])
+                   for name, fields in re.findall(r"pub\(crate\) (?:struct|union) (Vk\w+)\s*\{([^}]+)\}", code)
+                   if name != "VkAllocationCallbacks"]
+    assert structs
+    skip = ("VkWin32SurfaceCreateInfoKHR",) if os.name != "nt" else (
+        "VkXlibSurfaceCreateInfoKHR", "VkXcbSurfaceCreateInfoKHR", "VkWaylandSurfaceCreateInfoKHR")
+    structs = [row for row in structs if row[0] not in skip]
     c = ["#include <stdio.h>", "#include <stddef.h>",
          "#define VK_USE_PLATFORM_WIN32_KHR" if os.name == "nt" else
          "#define VK_USE_PLATFORM_XLIB_KHR\n#define VK_USE_PLATFORM_WAYLAND_KHR",
+         "#define VK_USE_PLATFORM_METAL_EXT\n#define VK_USE_PLATFORM_ANDROID_KHR" if args.scene_xml else "",
+         "#define VK_USE_PLATFORM_XCB_KHR" if args.scene_xml and os.name != "nt" else "",
          "#include <vulkan/vulkan.h>", "int main(void) {"]
     rust = ['#[path = "vk.rs"] mod vk;', "use vk::*;", "fn main() {"]
     count = 0
-    for name, fields in structs:
+    for name, rs, fields in structs:
         c.append(f'printf("{name} %zu %zu\\n", sizeof({name}), (size_t)_Alignof({name}));')
-        rust.append(f'println!("{name} {{}} {{}}", size_of::<{name}>(),align_of::<{name}>());')
-        for field in fields:
-            c.append(f'printf("{name}.{field} %zu\\n", offsetof({name}, {field.rstrip("_")}));')
-            rust.append(f'println!("{name}.{field} {{}}", core::mem::offset_of!({name},{field}));')
+        rust.append(f'println!("{name} {{}} {{}}", size_of::<{rs}>(),align_of::<{rs}>());')
+        for field, rust_field in fields:
+            c.append(f'printf("{name}.{field} %zu\\n", offsetof({name}, {field}));')
+            rust.append(f'println!("{name}.{field} {{}}", core::mem::offset_of!({rs},{rust_field}));')
             count += 1
     c.append("return 0;}")
     rust.append("}")
@@ -51,6 +65,9 @@ def main():
         (root / "probe.c").write_text("\n".join(c), encoding="utf-8")
         (root / "probe.rs").write_text("\n".join(rust), encoding="utf-8")
         shutil.copyfile(source, root / "vk.rs")
+        if args.scene_xml:
+            (root / "vk").mkdir()
+            shutil.copyfile(generated, root / "vk/generated.rs")
         inc = args.include.resolve()
         ext = ".exe" if os.name == "nt" else ""
         cc = ["cl", "/nologo", "/std:c11", f"/I{inc}", "probe.c", f"/Fe:c-probe{ext}"] if args.cc == "cl" else [

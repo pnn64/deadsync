@@ -7,7 +7,7 @@ use super::{
     retire::Retirement,
     textures::{TargetBinding, TextureBinding, Textures},
 };
-use ash::vk;
+use crate::vk;
 use deadlib_render_core::{DrawOp, RenderTargetFrame, TextureHandle, render_target_base_handle};
 use std::sync::Arc;
 
@@ -103,7 +103,6 @@ impl PassFamily {
                 &vk::RenderPassCreateInfo::default()
                     .attachments(&attachments[..1 + usize::from(depth)])
                     .subpasses(&[subpass]),
-                None,
             )?
         })
     }
@@ -114,10 +113,10 @@ impl Drop for PassFamily {
         self.pipelines[1].take();
         unsafe {
             if self.clear != vk::RenderPass::null() {
-                self.ctx.device().destroy_render_pass(self.clear, None);
+                self.ctx.device().destroy_render_pass(self.clear);
             }
             if self.preserve != vk::RenderPass::null() {
-                self.ctx.device().destroy_render_pass(self.preserve, None);
+                self.ctx.device().destroy_render_pass(self.preserve);
             }
         }
     }
@@ -182,7 +181,6 @@ impl Target {
                     .width(extent.width)
                     .height(extent.height)
                     .layers(1),
-                None,
             )?
         };
         Ok(Self {
@@ -339,9 +337,7 @@ impl Target {
 impl Drop for Target {
     fn drop(&mut self) {
         unsafe {
-            self.ctx
-                .device()
-                .destroy_framebuffer(self.framebuffer, None);
+            self.ctx.device().destroy_framebuffer(self.framebuffer);
         }
         // The pool is destroyed before the image views and memory by field order.
     }
@@ -525,10 +521,7 @@ fn target_retirement_waits_for_actual_gpu_completion() {
                 .value(1);
             unsafe {
                 match &self.ctx.completion {
-                    super::context::CompletionApi::TimelineCore => {
-                        self.ctx.device().signal_semaphore(&info)
-                    }
-                    super::context::CompletionApi::TimelineKhr(api) => api.signal_semaphore(&info),
+                    super::context::CompletionApi::Timeline(api) => api.signal_semaphore(&info),
                     super::context::CompletionApi::Fences => unreachable!(),
                 }
                 .unwrap();
@@ -541,8 +534,8 @@ fn target_retirement_waits_for_actual_gpu_completion() {
             self.release();
             unsafe {
                 let _ = self.ctx.wait_idle();
-                self.ctx.device().destroy_command_pool(self.pool, None);
-                self.ctx.device().destroy_semaphore(self.timeline, None);
+                self.ctx.device().destroy_command_pool(self.pool);
+                self.ctx.device().destroy_semaphore(self.timeline);
             }
         }
     }
@@ -551,17 +544,13 @@ fn target_retirement_waits_for_actual_gpu_completion() {
         vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
     let timeline = unsafe {
         device
-            .create_semaphore(
-                &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
-                None,
-            )
+            .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind))
             .unwrap()
     };
     let pool = unsafe {
         device
             .create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(ctx.family),
-                None,
             )
             .unwrap()
     };
@@ -614,10 +603,7 @@ fn target_retirement_waits_for_actual_gpu_completion() {
     }
     let completed = || unsafe {
         match &ctx.completion {
-            super::context::CompletionApi::TimelineCore => {
-                device.get_semaphore_counter_value(timeline)
-            }
-            super::context::CompletionApi::TimelineKhr(api) => {
+            super::context::CompletionApi::Timeline(api) => {
                 api.get_semaphore_counter_value(timeline)
             }
             super::context::CompletionApi::Fences => unreachable!(),
@@ -644,8 +630,7 @@ fn target_retirement_waits_for_actual_gpu_completion() {
         .values(&completion_value);
     unsafe {
         match &ctx.completion {
-            super::context::CompletionApi::TimelineCore => device.wait_semaphores(&info, u64::MAX),
-            super::context::CompletionApi::TimelineKhr(api) => api.wait_semaphores(&info, u64::MAX),
+            super::context::CompletionApi::Timeline(api) => api.wait_semaphores(&info, u64::MAX),
             super::context::CompletionApi::Fences => unreachable!(),
         }
         .unwrap();

@@ -2,7 +2,7 @@
 //! image ownership. This expands the Vulkan HAL's timeline/fence and relay
 //! behavior for the single render-thread, single-queue use case.
 use super::context::{CompletionApi, Context, Result};
-use ash::vk;
+use crate::vk;
 use std::{collections::VecDeque, sync::Arc};
 
 #[derive(Default)]
@@ -48,10 +48,7 @@ impl FencePool {
         if let Some(fence) = self.free.pop() {
             Ok(fence)
         } else {
-            Ok(unsafe {
-                ctx.device()
-                    .create_fence(&vk::FenceCreateInfo::default(), None)?
-            })
+            Ok(unsafe { ctx.device().create_fence(&vk::FenceCreateInfo::default())? })
         }
     }
 
@@ -110,7 +107,7 @@ impl QueueSync {
                 queue
                     .ctx
                     .device()
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default())?
             };
         }
         if queue.ctx.completion.has_timeline() {
@@ -118,7 +115,7 @@ impl QueueSync {
                 .semaphore_type(vk::SemaphoreType::TIMELINE)
                 .initial_value(0);
             let info = vk::SemaphoreCreateInfo::default().push_next(&mut type_info);
-            queue.timeline = unsafe { queue.ctx.device().create_semaphore(&info, None)? };
+            queue.timeline = unsafe { queue.ctx.device().create_semaphore(&info)? };
         }
         Ok(queue)
     }
@@ -238,10 +235,7 @@ impl QueueSync {
             .semaphores(&semaphores)
             .values(&values);
         let result = match &self.ctx.completion {
-            CompletionApi::TimelineCore => unsafe {
-                self.ctx.device().wait_semaphores(&info, timeout)
-            },
-            CompletionApi::TimelineKhr(api) => unsafe { api.wait_semaphores(&info, timeout) },
+            CompletionApi::Timeline(api) => unsafe { api.wait_semaphores(&info, timeout) },
             CompletionApi::Fences => return self.fences.wait(&self.ctx, value, timeout),
         };
         match result {
@@ -253,12 +247,7 @@ impl QueueSync {
 
     pub(super) fn poll_completed(&mut self) -> Result<u64> {
         let completed = match &self.ctx.completion {
-            CompletionApi::TimelineCore => Ok(unsafe {
-                self.ctx
-                    .device()
-                    .get_semaphore_counter_value(self.timeline)?
-            }),
-            CompletionApi::TimelineKhr(api) => {
+            CompletionApi::Timeline(api) => {
                 Ok(unsafe { api.get_semaphore_counter_value(self.timeline)? })
             }
             CompletionApi::Fences => self.fences.poll(&self.ctx),
@@ -279,17 +268,17 @@ impl Drop for QueueSync {
             let _ = device.device_wait_idle();
             for sem in self.relay {
                 if sem != vk::Semaphore::null() {
-                    device.destroy_semaphore(sem, None);
+                    device.destroy_semaphore(sem);
                 }
             }
             if self.timeline != vk::Semaphore::null() {
-                device.destroy_semaphore(self.timeline, None);
+                device.destroy_semaphore(self.timeline);
             }
             for (_, fence) in self.fences.active.drain(..) {
-                device.destroy_fence(fence, None);
+                device.destroy_fence(fence);
             }
             for fence in self.fences.free.drain(..) {
-                device.destroy_fence(fence, None);
+                device.destroy_fence(fence);
             }
         }
     }

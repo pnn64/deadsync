@@ -5,7 +5,6 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
-ash = "0.38.0"
 deadlib-platform = { path = "../deadlib-platform" }
 deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-render-backend-vulkan-preview = { path = "../deadlib-render-backend-vulkan-preview" }
@@ -13,11 +12,6 @@ deadlib-math = { path = "../deadlib-math" }
 deadlib-image = { path = "../deadlib-image" }
 deadlib-log = { path = "../deadlib-log" }
 deadlib-window = { path = "../deadlib-window" }
-
-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-objc2 = { version = "0.6.5", features = ["relax-sign-encoding"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "CALayer", "CAMetalLayer"] }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

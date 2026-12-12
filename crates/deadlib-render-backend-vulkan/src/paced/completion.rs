@@ -1,6 +1,6 @@
 //! Reference-compatible queue-completion telemetry. The old callback cell
 //! is unnecessary here because one render thread owns the native queue.
-use ash::vk;
+use crate::vk;
 use deadlib_render_core::{ClockDomainTrace, PresentModeTrace, PresentStats};
 use std::collections::VecDeque;
 

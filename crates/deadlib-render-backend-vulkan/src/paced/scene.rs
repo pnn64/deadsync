@@ -9,7 +9,7 @@ use super::{
     resources::Buffer,
     textures::{PixelData, TextureBinding, TextureUpdate, TextureUpload, Textures, UpdateStaging},
 };
-use ash::vk;
+use crate::vk;
 use deadlib_math::Mat4;
 use deadlib_render_core::{
     DenseSlotMap, DepthMode, DrawOp, DrawStorageStats, RenderFrame, RenderTargetFrame, SamplerDesc,
@@ -160,7 +160,6 @@ impl OffscreenSlot {
                 &vk::CommandPoolCreateInfo::default()
                     .queue_family_index(ctx.family)
                     .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                None,
             )?
         };
         let mut result = Self {
@@ -184,7 +183,7 @@ impl OffscreenSlot {
 impl Drop for OffscreenSlot {
     fn drop(&mut self) {
         unsafe {
-            self.ctx.device().destroy_command_pool(self.pool, None);
+            self.ctx.device().destroy_command_pool(self.pool);
         }
     }
 }
@@ -752,7 +751,7 @@ struct Bindings {
     index: bool,
 }
 impl Bindings {
-    fn pipeline(&mut self, d: &ash::Device, cmd: vk::CommandBuffer, pipeline: vk::Pipeline) {
+    fn pipeline(&mut self, d: &crate::api::Device, cmd: vk::CommandBuffer, pipeline: vk::Pipeline) {
         if self.pipeline != pipeline {
             unsafe {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
@@ -762,7 +761,7 @@ impl Bindings {
     }
     fn camera(
         &mut self,
-        d: &ash::Device,
+        d: &crate::api::Device,
         cmd: vk::CommandBuffer,
         layout: vk::PipelineLayout,
         cameras: &[Mat4],
@@ -785,7 +784,7 @@ impl Bindings {
     }
     fn texture(
         &mut self,
-        d: &ash::Device,
+        d: &crate::api::Device,
         cmd: vk::CommandBuffer,
         layout: vk::PipelineLayout,
         index: usize,
@@ -807,7 +806,7 @@ impl Bindings {
     }
     fn vertex(
         &mut self,
-        d: &ash::Device,
+        d: &crate::api::Device,
         cmd: vk::CommandBuffer,
         binding: usize,
         buffer: vk::Buffer,

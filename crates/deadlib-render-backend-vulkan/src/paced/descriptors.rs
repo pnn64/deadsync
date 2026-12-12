@@ -1,7 +1,7 @@
 //! Texture descriptor slabs. All sets have the same descriptor counts;
 //! retire individual groups only after their queue value completes.
 use super::context::{Context, Result};
-use ash::vk;
+use crate::vk;
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -35,7 +35,6 @@ impl Pool {
                     .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
                     .max_sets(SETS)
                     .pool_sizes(&sizes),
-                None,
             )?
         };
         Ok(Self {
@@ -97,7 +96,7 @@ impl Drop for Pool {
     fn drop(&mut self) {
         debug_assert_eq!(self.live.get(), 0);
         unsafe {
-            self.ctx.device().destroy_descriptor_pool(self.raw, None);
+            self.ctx.device().destroy_descriptor_pool(self.raw);
         }
     }
 }

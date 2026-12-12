@@ -103,13 +103,11 @@ BASE = {
 OPAQUE = {"VkAllocationCallbacks"}
 SPECIAL = {"PFN_vkVoidFunction", "PFN_vkDebugUtilsMessengerCallbackEXT"}
 
-def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument("xml", type=pathlib.Path)
-    parser.add_argument("--out",type=pathlib.Path,default=pathlib.Path(__file__).resolve().parents[1]/"src"/"vk.rs")
-    a=parser.parse_args()
-    root=ET.parse(a.xml).getroot()
-    def vulkan(e):return "vulkan" in e.get("api","vulkan").split(",")
+def vulkan(e):
+    return "vulkan" in e.get("api", "vulkan").split(",")
+
+def registry(xml):
+    root=ET.parse(xml).getroot()
     types={(e.get("name") or e.findtext("name")):e for e in root.findall("types/type") if vulkan(e)}
     cmds={e.findtext("proto/name"):e for e in root.findall("commands/command") if e.find("proto") is not None and vulkan(e)}
     for e in root.findall("commands/command"):
@@ -138,6 +136,14 @@ def main():
         if v == "(~0U)": return 0xffffffff
         if v == "(~0ULL)": return 0xffffffffffffffff
         return int(v.rstrip("uUlL"),0)
+    return types, cmds, enum, val
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("xml", type=pathlib.Path)
+    parser.add_argument("--out",type=pathlib.Path,default=pathlib.Path(__file__).resolve().parents[1]/"src"/"vk.rs")
+    a=parser.parse_args()
+    types, cmds, enum, val = registry(a.xml)
     used=set()
     arrays=set()
     stypes=set()
