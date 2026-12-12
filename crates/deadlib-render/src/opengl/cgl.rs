@@ -2,8 +2,9 @@
 //! abstraction is needed: rendering and AppKit window management share the
 //! event-loop thread.
 #![allow(deprecated)]
-use crate::{GlApi, Window};
 use deadlib_os::dylib::Library;
+use deadlib_window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use deadlib_window::window::Window;
 use objc2::{
     AllocAnyThread, MainThreadMarker,
     rc::{Retained, autoreleasepool},
@@ -13,10 +14,8 @@ use objc2_app_kit::{
     NSOpenGLPFAAllowOfflineRenderers, NSOpenGLPFAAlphaSize, NSOpenGLPFAColorSize,
     NSOpenGLPFADepthSize, NSOpenGLPFADoubleBuffer, NSOpenGLPFAMinimumPolicy,
     NSOpenGLPFAOpenGLProfile, NSOpenGLPFAStencilSize, NSOpenGLPixelFormat,
-    NSOpenGLProfileVersion3_2Core, NSOpenGLProfileVersion4_1Core, NSOpenGLProfileVersionLegacy,
-    NSView,
+    NSOpenGLProfileVersion4_1Core, NSView,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     error::Error,
     ffi::{CStr, c_void},
@@ -36,10 +35,10 @@ pub(super) struct Context {
 impl Context {
     pub(super) fn new(
         window: Arc<Window>,
-        _debug: bool,
+        options: crate::BackendOptions<'_>,
         _width: u32,
         _height: u32,
-    ) -> Result<(Self, GlApi), Box<dyn Error>> {
+    ) -> Result<Self, Box<dyn Error>> {
         let main = MainThreadMarker::new().ok_or_else(|| {
             io::Error::other("OpenGL drawable must be created on the AppKit event-loop thread")
         })?;
@@ -71,25 +70,16 @@ impl Context {
                 NSOpenGLProfileVersion4_1Core,
                 0,
             ];
-            let format = [
-                NSOpenGLProfileVersion4_1Core,
-                NSOpenGLProfileVersion3_2Core,
-                NSOpenGLProfileVersionLegacy,
-            ]
-            .into_iter()
-            .find_map(|profile| {
-                attributes[12] = profile;
-                // The array contains the terminating zero required by AppKit.
-                unsafe {
-                    NSOpenGLPixelFormat::initWithAttributes(
-                        NSOpenGLPixelFormat::alloc(),
-                        NonNull::from(&mut attributes[0]),
-                    )
-                }
-            })
+            // macOS only exposes desktop GL 3.3+ through the 4.1 core profile.
+            let format = unsafe {
+                NSOpenGLPixelFormat::initWithAttributes(
+                    NSOpenGLPixelFormat::alloc(),
+                    NonNull::from(&mut attributes[0]),
+                )
+            }
             .ok_or_else(|| io::Error::other("No suitable CGL pixel format"))?;
 
-            view.setWantsBestResolutionOpenGLSurface(true);
+            view.setWantsBestResolutionOpenGLSurface(options.high_dpi_enabled);
             // Keep a layer-backed view from being converted underneath its GL
             // drawable on Mojave and newer (the original backend's workaround).
             if unsafe { NSAppKitVersionNumber }.floor() > NSAppKitVersionNumber10_12 {
@@ -104,16 +94,13 @@ impl Context {
             context.update(main);
             context.makeCurrentContext();
             context.setView(Some(&view), main);
-            Ok((
-                Self {
-                    context,
-                    library,
-                    main,
-                    _view: view,
-                    _window: window,
-                },
-                GlApi::Desktop,
-            ))
+            Ok(Self {
+                context,
+                library,
+                main,
+                _view: view,
+                _window: window,
+            })
         })
     }
 

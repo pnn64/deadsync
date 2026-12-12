@@ -1,4 +1,4 @@
-//! Standalone Metal preview. Only the OS-provided Objective-C runtime and
+//! Standalone Metal renderer. Only the OS-provided Objective-C runtime and
 //! Metal/QuartzCore frameworks; no Cargo dependencies or build script.
 #[cfg(target_os = "macos")]
 pub mod appkit;
@@ -185,10 +185,10 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(x) => write!(f, "invalid Metal preview request: {x}"),
+            Self::Invalid(x) => write!(f, "invalid Metal renderer request: {x}"),
             Self::Unavailable(x) => write!(f, "Metal capability unavailable: {x}"),
             Self::Driver(x) => write!(f, "Metal driver: {x}"),
-            Self::Poisoned => f.write_str("Metal preview command stream failed"),
+            Self::Poisoned => f.write_str("Metal renderer command stream failed"),
         }
     }
 }

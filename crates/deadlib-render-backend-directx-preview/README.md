@@ -99,8 +99,8 @@ Only developers regenerating shaders need the SDK compiler:
 ```
 
 The optional A/B harness builds OUTSIDE the independent crate, under
-'target/directx-preview-ab'. It uses the unchanged native GL backend,
-the existing GL preview and this Direct3D path in the same executable,
+'target/directx-preview-ab'. It uses the integrated OpenGL backend,
+the standalone GL renderer and this Direct3D path in the same executable,
 with a shared window size, atlas, scene generator and absolute
 scheduler. The native GL producer record conversion runs outside the
 reported draw timing, just as in the earlier OpenGL preview experiment.

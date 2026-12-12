@@ -1,4 +1,4 @@
-//! Independent OpenGL preview — no third-party or workspace dependencies.
+//! Independent OpenGL renderer — no third-party or workspace dependencies.
 //! Compact atlas and ordered sprite/mesh/attachment graph paths; independent of DeadSync.
 pub mod cadence;
 #[cfg(windows)]
@@ -109,12 +109,12 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable(s) => write!(f, "OpenGL capability unavailable: {s}"),
-            Self::Invalid(s) => write!(f, "invalid OpenGL preview request: {s}"),
+            Self::Invalid(s) => write!(f, "invalid OpenGL renderer request: {s}"),
             Self::Gl { operation, code } => write!(f, "{operation} failed: GL status 0x{code:04x}"),
             Self::Shader(s) => write!(f, "OpenGL shader: {s}"),
             Self::Os(e) => write!(f, "OpenGL surface: {e}"),
             Self::Poisoned => {
-                f.write_str("OpenGL preview must be recreated after a failed submission")
+                f.write_str("OpenGL renderer must be recreated after a failed submission")
             }
         }
     }

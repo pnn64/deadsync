@@ -1,7 +1,6 @@
 //! Application-shaped Metal sprite/mesh + RGBA/YUV update A/B. Optional scratch
 //! tool; the preview library depends on neither the window nor DS crates.
 use deadlib_image::RgbaImage;
-use deadlib_render_backend_metal as native;
 use deadlib_render_backend_metal_preview::cadence::Cadence;
 use deadlib_render_core::*;
 use deadlib_window::{
@@ -52,12 +51,6 @@ fn counts() -> (u64, u64) {
         ALLOCS.load(Ordering::Relaxed),
         REALLOCS.load(Ordering::Relaxed),
     )
-}
-struct Textures([Option<native::Texture>; 3]);
-impl native::TextureLookup for Textures {
-    fn metal_texture(&self, h: TextureHandle) -> Option<&native::Texture> {
-        self.0.get(h.checked_sub(7)? as usize)?.as_ref()
-    }
 }
 fn sampler(i: usize) -> SamplerDesc {
     SamplerDesc {
@@ -328,7 +321,6 @@ impl<F: FnMut() -> bool> ApplicationHandler for Runner<F> {
         }
     }
 }
-#[cfg(feature = "facade")]
 mod facade_host;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -388,24 +380,6 @@ fn main() {
     } else {
         RgbaImage::from_raw(4, 4, fixture::rgba_pixels().to_vec()).unwrap()
     };
-    let mut base = if kind == "native" {
-        let mut s = native::init(
-            window.clone(),
-            projection,
-            false,
-            PresentModePolicy::Immediate,
-            false,
-        )
-        .unwrap();
-        let textures = Textures([
-            Some(native::create_texture(&mut s, &images[0], sampler(0)).unwrap()),
-            Some(native::create_yuv420_texture(&mut s, videos[0].upload(), sampler(1)).unwrap()),
-            Some(native::create_texture(&mut s, &fixed, sampler(2)).unwrap()),
-        ]);
-        Some((s, textures))
-    } else {
-        None
-    };
     #[cfg(feature = "scene")]
     let mut candidate = if kind == "preview" {
         Some(preview_host::Host::new(
@@ -421,12 +395,10 @@ fn main() {
     } else {
         None
     };
-    #[cfg(feature = "facade")]
-    let mut facade = if matches!(kind, "facade-native" | "facade-preview") {
+    let mut facade = if matches!(kind, "native" | "facade-native" | "facade-preview") {
         Some(facade_host::Host::new(
             window.clone(),
             projection,
-            kind,
             &images[0],
             videos[0].upload(),
             &fixed,
@@ -436,7 +408,6 @@ fn main() {
     };
     #[cfg(not(feature = "scene"))]
     assert_eq!(kind, "native");
-    #[cfg(feature = "facade")]
     if task == "lifecycle" {
         let host = facade.as_mut().expect("facade-preview lifecycle");
         let test = full_workload();
@@ -461,14 +432,12 @@ fn main() {
             if let Some(host) = candidate.as_ref() {
                 host.prepare_drawable();
             }
-            #[cfg(feature = "facade")]
             if let Some(host) = facade.as_ref() {
                 host.prepare_drawable();
             }
             Cadence::wait(target, Duration::from_micros(600));
         }
         let before = counts();
-        #[cfg(feature = "facade")]
         if let Some(host) = facade.as_mut() {
             let result = host.draw(
                 frame,
@@ -485,28 +454,7 @@ fn main() {
             }
             return result;
         }
-        let result = if let Some((s, textures)) = &mut base {
-            let start = Instant::now();
-            if update {
-                native::update_texture(s, textures.0[0].as_mut().unwrap(), &images[phase]).unwrap();
-                native::update_yuv420_texture(
-                    s,
-                    textures.0[1].as_mut().unwrap(),
-                    videos[phase].upload(),
-                )
-                .unwrap();
-            }
-            if capture {
-                native::request_screenshot(s);
-            }
-            let r = native::draw(s, frame, textures, false).unwrap();
-            (
-                r.present_stats.submitted_present_id != 0,
-                ns(start.elapsed()),
-                u64::from(r.acquire_us) * 1000,
-                capture.then(|| native::capture_frame(s).unwrap().into_raw()),
-            )
-        } else {
+        let result = {
             #[cfg(feature = "scene")]
             {
                 candidate.as_mut().unwrap().draw(
@@ -651,11 +599,6 @@ fn main() {
         report("draw_with_updates", draws);
         report("acquire", acquires);
         report("accepted_interval", intervals);
-    }
-    if let Some((mut s, textures)) = base {
-        native::wait_for_idle(&mut s);
-        drop(textures);
-        native::cleanup(&mut s);
     }
 }
 #[cfg(feature = "scene")]

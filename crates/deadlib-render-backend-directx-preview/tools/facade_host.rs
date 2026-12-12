@@ -15,7 +15,7 @@ impl Host {
         fixed: &RgbaImage,
     ) -> Self {
         let backend = if kind == "facade-preview" {
-            BackendType::preferred_directx_preview()
+            BackendType::preferred_directx()
         } else {
             BackendType::OpenGL
         };

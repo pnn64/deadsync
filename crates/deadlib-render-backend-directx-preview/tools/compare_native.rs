@@ -1,6 +1,5 @@
 //! Optional developer comparison. Not a dependency of the preview crate.
 use deadlib_render_backend_directx_preview as dx;
-use deadlib_render_backend_gl as native;
 use deadlib_render_backend_gl_preview as gl;
 use deadlib_render_core::*;
 use deadlib_window::{
@@ -21,12 +20,6 @@ use std::{
 };
 #[path = "workload.rs"]
 mod workload;
-struct Texture(native::Texture);
-impl native::TextureLookup for Texture {
-    fn opengl_texture(&self, handle: TextureHandle) -> Option<&native::Texture> {
-        (handle == 7).then_some(&self.0)
-    }
-}
 fn convert(s: &Sprite) -> SpriteInstanceRaw {
     SpriteInstanceRaw {
         center: [s.center[0], -s.center[1], 0., 1.],
@@ -108,31 +101,38 @@ fn main() {
         })],
     };
     enum Backend {
-        Native(Box<native::State>, Texture),
+        Native(
+            deadlib_render::Backend,
+            TextureHandleMap<deadlib_render::Texture>,
+        ),
         Gl(gl::Renderer),
         DirectX(dx::Renderer),
     }
     let mut state = match backend.as_str() {
         "native" => {
-            let state = native::init(
+            let mut state = deadlib_render::create_backend(
+                BackendType::OpenGL,
                 window.clone(),
                 ProjectionMatrix::IDENTITY,
                 sync,
+                PresentModePolicy::Immediate,
                 false,
                 false,
             )
             .unwrap();
-            let tex = native::create_texture(
-                &state,
-                &deadlib_image::RgbaImage::from_raw(64, 64, pixels.clone()).unwrap(),
-                SamplerDesc {
-                    filter: SamplerFilter::Nearest,
-                    wrap: SamplerWrap::Clamp,
-                    mipmaps: false,
-                },
-            )
-            .unwrap();
-            Backend::Native(Box::new(state), Texture(tex))
+            let tex = state
+                .create_texture(
+                    &deadlib_image::RgbaImage::from_raw(64, 64, pixels.clone()).unwrap(),
+                    SamplerDesc {
+                        filter: SamplerFilter::Nearest,
+                        wrap: SamplerWrap::Clamp,
+                        mipmaps: false,
+                    },
+                )
+                .unwrap();
+            let mut textures = TextureHandleMap::default();
+            textures.insert(7, tex);
+            Backend::Native(state, textures)
         }
         "gl" => {
             let upload = if flags.contains("subdata") {
@@ -255,10 +255,10 @@ fn main() {
                         *dst = convert(src);
                     }
                     if capture {
-                        native::request_screenshot(r);
+                        r.request_screenshot();
                     }
                     let start = Instant::now();
-                    let d = native::draw(r, &frame, tex, false).unwrap();
+                    let d = r.draw(&frame, tex, false).unwrap();
                     (
                         Sample {
                             accepted: !d.present_deferred,
@@ -269,7 +269,7 @@ fn main() {
                             present: u64::from(d.present_us) * 1000,
                             ..Default::default()
                         },
-                        capture.then(|| native::capture_frame(r).unwrap().into_raw()),
+                        capture.then(|| r.capture_frame().unwrap().into_raw()),
                     )
                 }
                 Backend::Gl(r) => {
@@ -371,7 +371,10 @@ fn main() {
     );
     metrics.report(elapsed);
     match &mut state {
-        Backend::Native(s, _) => native::cleanup(s),
+        Backend::Native(s, textures) => {
+            s.dispose_textures(textures);
+            s.cleanup();
+        }
         Backend::Gl(s) => s.wait_idle().unwrap(),
         Backend::DirectX(s) => {
             println!("DXGI counters {:?}", s.presentation_stats());

@@ -49,18 +49,12 @@ const fn runtime_backend_type(choice: RendererChoice) -> BackendType {
     match choice {
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         RendererChoice::Vulkan => BackendType::Vulkan,
-        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        RendererChoice::VulkanPreview => BackendType::VulkanPreview,
         #[cfg(target_os = "macos")]
         RendererChoice::Metal => BackendType::Metal,
-        #[cfg(target_os = "macos")]
-        RendererChoice::MetalPreview => BackendType::MetalPreview,
 
         RendererChoice::OpenGl => BackendType::OpenGL,
         #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-        RendererChoice::OpenGlPreview => BackendType::OpenGLPreview,
-        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-        RendererChoice::DirectXPreview => BackendType::DirectXPreview,
+        RendererChoice::DirectX => BackendType::DirectX,
 
         RendererChoice::Software => BackendType::Software,
     }
@@ -92,18 +86,12 @@ const fn theme_renderer_choice(backend: BackendType) -> RendererChoice {
     match backend {
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         BackendType::Vulkan => RendererChoice::Vulkan,
-        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        BackendType::VulkanPreview => RendererChoice::VulkanPreview,
         #[cfg(target_os = "macos")]
         BackendType::Metal => RendererChoice::Metal,
-        #[cfg(target_os = "macos")]
-        BackendType::MetalPreview => RendererChoice::MetalPreview,
 
         BackendType::OpenGL => RendererChoice::OpenGl,
         #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-        BackendType::OpenGLPreview => RendererChoice::OpenGlPreview,
-        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-        BackendType::DirectXPreview => RendererChoice::DirectXPreview,
+        BackendType::DirectX => RendererChoice::DirectX,
 
         BackendType::Software => RendererChoice::Software,
     }

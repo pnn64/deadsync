@@ -1,7 +1,6 @@
 //! Application-shaped GL sprite/mesh + RGBA/YUV update A/B. Optional scratch
 //! tool; the preview library depends on neither the window nor DS crates.
 use deadlib_image::RgbaImage;
-use deadlib_render_backend_gl as native;
 use deadlib_render_backend_gl_preview::cadence::Cadence;
 use deadlib_render_core::*;
 use deadlib_window::{
@@ -52,12 +51,6 @@ fn counts() -> (u64, u64) {
         ALLOCS.load(Ordering::Relaxed),
         REALLOCS.load(Ordering::Relaxed),
     )
-}
-struct Textures([Option<native::Texture>; 3]);
-impl native::TextureLookup for Textures {
-    fn opengl_texture(&self, h: TextureHandle) -> Option<&native::Texture> {
-        self.0.get(h.checked_sub(7)? as usize)?.as_ref()
-    }
 }
 fn sampler(i: usize) -> SamplerDesc {
     SamplerDesc {
@@ -326,15 +319,12 @@ fn main() {
     let videos = fixture::video_frames();
     let images = [rgba(&videos[0]), rgba(&videos[1])];
     let fixed = RgbaImage::from_raw(4, 4, fixture::rgba_pixels().to_vec()).unwrap();
-    let mut base = None;
     #[cfg(feature = "preview")]
     let mut candidate;
-    #[cfg(feature = "facade")]
-    let mut integrated = if kind.starts_with("facade-") {
+    let mut integrated = if kind == "native" || kind.starts_with("facade-") {
         Some(facade_host::Host::new(
             Arc::clone(&window),
             projection,
-            kind,
             &images[0],
             videos[0].upload(),
             &fixed,
@@ -342,21 +332,7 @@ fn main() {
     } else {
         None
     };
-    if kind.starts_with("facade-") {
-        #[cfg(feature = "preview")]
-        {
-            candidate = None;
-        }
-        #[cfg(not(feature = "facade"))]
-        panic!("build facade feature");
-    } else if kind == "native" {
-        let s = native::init(Arc::clone(&window), projection, false, false, false).unwrap();
-        let textures = Textures([
-            Some(native::create_texture(&s, &images[0], sampler(0)).unwrap()),
-            Some(native::create_yuv420_texture(&s, videos[0].upload(), sampler(1)).unwrap()),
-            Some(native::create_texture(&s, &fixed, sampler(2)).unwrap()),
-        ]);
-        base = Some((s, textures));
+    if kind == "native" || kind.starts_with("facade-") {
         #[cfg(feature = "preview")]
         {
             candidate = None;
@@ -389,7 +365,6 @@ fn main() {
                       deadline: Instant|
      -> (bool, u64, u64, Option<Vec<u8>>) {
         let before = counts();
-        #[cfg(feature = "facade")]
         let facade_result = integrated.as_mut().map(|host| {
             host.draw(
                 frame,
@@ -400,32 +375,8 @@ fn main() {
                 videos[phase].upload(),
             )
         });
-        #[cfg(not(feature = "facade"))]
-        let facade_result = None;
         let result = if let Some(result) = facade_result {
             result
-        } else if let Some((s, textures)) = &mut base {
-            if capture {
-                native::request_screenshot(s);
-            }
-            let start = Instant::now();
-            if update {
-                native::update_texture(s, textures.0[0].as_ref().unwrap(), &images[phase]).unwrap();
-                native::update_yuv420_texture(
-                    s,
-                    textures.0[1].as_mut().unwrap(),
-                    videos[phase].upload(),
-                )
-                .unwrap();
-            }
-            let result = native::draw(s, frame, textures, pressure).unwrap();
-            let elapsed = ns(start.elapsed());
-            (
-                true,
-                elapsed,
-                result.present_us as u64 * 1000,
-                capture.then(|| native::capture_frame(s).unwrap().into_raw()),
-            )
         } else {
             #[cfg(feature = "preview")]
             {
@@ -505,7 +456,6 @@ fn main() {
                 );
             }
         }
-        #[cfg(feature = "facade")]
         if kind == "facade-preview" && task == "pixels" {
             integrated.as_mut().unwrap().lifecycle(
                 &full_workload(),
@@ -587,17 +537,10 @@ fn main() {
         report("present", presents);
         report("accepted_interval", intervals);
     }
-    if let Some((mut s, textures)) = base {
-        for t in textures.0.iter().flatten() {
-            native::delete_texture(&s, t);
-        }
-        native::cleanup(&mut s);
-    }
 }
 #[cfg(feature = "preview")]
 #[path = "scene_host.rs"]
 mod preview_host;
 
-#[cfg(feature = "facade")]
 #[path = "facade_host.rs"]
 mod facade_host;

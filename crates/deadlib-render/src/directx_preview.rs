@@ -100,7 +100,7 @@ fn texture_ref(
         };
     }
     match textures.get(&handle) {
-        Some(FacadeTexture::DirectXPreview(t)) => t.id.into(),
+        Some(FacadeTexture::DirectX(t)) => t.id.into(),
         _ => scene::TextureRef::Missing,
     }
 }

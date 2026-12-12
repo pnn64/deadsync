@@ -9,7 +9,7 @@ location.mkdir(parents=True, exist_ok=True)
 crates = root / "crates"
 source = pathlib.Path(__file__).with_name("compare_scene.rs" if scene else "compare_native.rs").as_posix()
 deps = ["deadlib-render-backend-directx-preview", "deadlib-render-backend-gl-preview",
-        "deadlib-render-backend-gl", "deadlib-render-core", "deadlib-window", "deadlib-image"]
+        "deadlib-render", "deadlib-render-core", "deadlib-window", "deadlib-image"]
 if scene: deps.remove("deadlib-render-backend-gl-preview")
 manifest = f"""[workspace]
 [package]
@@ -21,7 +21,7 @@ name = "{name}"
 path = "{source}"
 [features]
 preview = []
-facade = ["preview", "dep:deadlib-render"]
+facade = ["preview"]
 [profile.release]
 opt-level = 3
 lto = true
@@ -31,7 +31,6 @@ debug = false
 panic = "abort"
 [dependencies]
 """ + "\n".join(f'{d} = {{ path = "{(crates/d).as_posix()}" }}' for d in deps) + "\n"
-manifest += f'deadlib-render = {{ path = "{(crates/"deadlib-render").as_posix()}", optional = true }}\n'
 (location / "Cargo.toml").write_text(manifest, encoding="utf-8")
 if not (location / "Cargo.lock").exists():
     shutil.copyfile(root / "Cargo.lock", location / "Cargo.lock")

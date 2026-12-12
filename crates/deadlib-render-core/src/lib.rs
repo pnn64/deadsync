@@ -807,27 +807,21 @@ pub enum BlendMode {
 pub enum BackendType {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan,
-    #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-    VulkanPreview,
     #[cfg(target_os = "macos")]
     Metal,
-    #[cfg(target_os = "macos")]
-    MetalPreview,
     OpenGL,
     #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-    OpenGLPreview,
-    #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-    DirectXPreview,
+    DirectX,
     Software,
 }
 
 impl BackendType {
-    /// Independent Direct3D 11 preview, available only on modern Windows.
+    /// Use Direct3D 11 on modern Windows and OpenGL elsewhere.
     #[must_use]
-    pub const fn preferred_directx_preview() -> Self {
+    pub const fn preferred_directx() -> Self {
         #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
         {
-            Self::DirectXPreview
+            Self::DirectX
         }
         #[cfg(not(all(target_os = "windows", not(target_vendor = "win7"))))]
         {
@@ -835,12 +829,12 @@ impl BackendType {
         }
     }
 
-    /// Independent experimental Metal path, with portable fallback.
+    /// Use Metal on macOS and OpenGL elsewhere.
     #[must_use]
-    pub const fn preferred_metal_preview() -> Self {
+    pub const fn preferred_metal() -> Self {
         #[cfg(target_os = "macos")]
         {
-            Self::MetalPreview
+            Self::Metal
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -861,32 +855,6 @@ impl BackendType {
             Self::OpenGL
         }
     }
-    /// Experimental Vulkan presentation path; portable fallback stays
-    /// consistent with the established Vulkan choice.
-    #[must_use]
-    pub const fn preferred_vulkan_preview() -> Self {
-        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        {
-            Self::VulkanPreview
-        }
-        #[cfg(any(target_pointer_width = "32", target_vendor = "win7"))]
-        {
-            Self::OpenGL
-        }
-    }
-    /// The independent WGL preview is opt-in on modern Windows. Other
-    /// platforms and the Windows 7 target keep the existing native GL path.
-    #[must_use]
-    pub const fn preferred_opengl_preview() -> Self {
-        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-        {
-            Self::OpenGLPreview
-        }
-        #[cfg(not(all(target_os = "windows", not(target_vendor = "win7"))))]
-        {
-            Self::OpenGL
-        }
-    }
 }
 
 impl core::fmt::Display for BackendType {
@@ -894,17 +862,11 @@ impl core::fmt::Display for BackendType {
         match self {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             Self::Vulkan => f.write_str("Vulkan"),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            Self::VulkanPreview => f.write_str("Vulkan (Preview)"),
             #[cfg(target_os = "macos")]
             Self::Metal => f.write_str("Metal"),
-            #[cfg(target_os = "macos")]
-            Self::MetalPreview => f.write_str("Metal (Preview)"),
             Self::OpenGL => f.write_str("OpenGL"),
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-            Self::OpenGLPreview => f.write_str("OpenGL (Preview)"),
-            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-            Self::DirectXPreview => f.write_str("DirectX"),
+            Self::DirectX => f.write_str("DirectX"),
             Self::Software => f.write_str("Software"),
         }
     }
@@ -915,13 +877,10 @@ impl core::str::FromStr for BackendType {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim() {
-            name if name.eq_ignore_ascii_case("vulkan (preview)")
-                || name.eq_ignore_ascii_case("vulkan-preview")
-                || name.eq_ignore_ascii_case("vulkan_preview") =>
-            {
-                Ok(Self::preferred_vulkan_preview())
-            }
             name if name.eq_ignore_ascii_case("vulkan")
+                || name.eq_ignore_ascii_case("vulkan (preview)")
+                || name.eq_ignore_ascii_case("vulkan-preview")
+                || name.eq_ignore_ascii_case("vulkan_preview")
                 || name.eq_ignore_ascii_case("vulkan (paced)")
                 || name.eq_ignore_ascii_case("vulkan-paced")
                 || name.eq_ignore_ascii_case("vulkan_paced")
@@ -932,14 +891,10 @@ impl core::str::FromStr for BackendType {
             {
                 Ok(Self::preferred_vulkan())
             }
-            name if name.eq_ignore_ascii_case("metal (preview)")
-                || name.eq_ignore_ascii_case("metal-preview")
-                || name.eq_ignore_ascii_case("metal_preview") =>
-            {
-                Ok(Self::preferred_metal_preview())
-            }
-            #[cfg(target_os = "macos")]
             name if name.eq_ignore_ascii_case("metal")
+                || name.eq_ignore_ascii_case("metal (preview)")
+                || name.eq_ignore_ascii_case("metal-preview")
+                || name.eq_ignore_ascii_case("metal_preview")
                 || name.eq_ignore_ascii_case("metal-native")
                 || name.eq_ignore_ascii_case("metal_native")
                 || name.eq_ignore_ascii_case("native-metal")
@@ -948,23 +903,20 @@ impl core::str::FromStr for BackendType {
                 || name.eq_ignore_ascii_case("wgpu-metal")
                 || name.eq_ignore_ascii_case("metal (wgpu)") =>
             {
-                Ok(Self::Metal)
-            }
-            name if name.eq_ignore_ascii_case("opengl (preview)")
-                || name.eq_ignore_ascii_case("opengl-preview")
-                || name.eq_ignore_ascii_case("opengl_preview") =>
-            {
-                Ok(Self::preferred_opengl_preview())
+                Ok(Self::preferred_metal())
             }
             name if name.eq_ignore_ascii_case("directx")
                 || name.eq_ignore_ascii_case("directx (preview)")
                 || name.eq_ignore_ascii_case("directx-preview")
                 || name.eq_ignore_ascii_case("directx_preview") =>
             {
-                Ok(Self::preferred_directx_preview())
+                Ok(Self::preferred_directx())
             }
             // OpenGL is the portable native fallback for removed DX12/GLES.
             name if name.eq_ignore_ascii_case("opengl")
+                || name.eq_ignore_ascii_case("opengl (preview)")
+                || name.eq_ignore_ascii_case("opengl-preview")
+                || name.eq_ignore_ascii_case("opengl_preview")
                 || name.eq_ignore_ascii_case("opengl-wgpu")
                 || name.eq_ignore_ascii_case("opengl_wgpu")
                 || name.eq_ignore_ascii_case("wgpu-opengl")
@@ -1131,7 +1083,7 @@ mod tests {
 
     #[test]
     fn directx_name_and_preview_aliases_round_trip() {
-        let preview = BackendType::preferred_directx_preview();
+        let preview = BackendType::preferred_directx();
         for name in [
             "DirectX",
             "DIRECTX",
@@ -1153,16 +1105,16 @@ mod tests {
     }
 
     #[test]
-    fn opengl_preview_is_explicit_opt_in() {
-        let preview = BackendType::preferred_opengl_preview();
-        for name in ["OpenGL (Preview)", "opengl-preview", "OPENGL_PREVIEW"] {
-            assert_eq!(name.parse(), Ok(preview));
+    fn opengl_aliases_use_one_renderer() {
+        for name in [
+            "OpenGL",
+            "OpenGL (Preview)",
+            "opengl-preview",
+            "OPENGL_PREVIEW",
+        ] {
+            assert_eq!(name.parse(), Ok(BackendType::OpenGL));
         }
-        assert_eq!("OpenGL".parse(), Ok(BackendType::OpenGL));
-        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-        assert_eq!(preview.to_string(), "OpenGL (Preview)");
-        #[cfg(not(all(target_os = "windows", not(target_vendor = "win7"))))]
-        assert_eq!(preview, BackendType::OpenGL);
+        assert_eq!(BackendType::OpenGL.to_string(), "OpenGL");
     }
 
     #[test]
@@ -1354,32 +1306,23 @@ mod tests {
     }
 
     #[test]
-    fn preview_renderer_is_explicit_and_round_trips() {
-        let preview = BackendType::preferred_vulkan_preview();
-        for name in ["Vulkan (Preview)", "vulkan-preview", "VULKAN_PREVIEW"] {
-            assert_eq!(name.parse(), Ok(preview), "{name}");
+    fn preview_aliases_resolve_to_the_standard_renderer() {
+        for (aliases, backend) in [
+            (
+                ["Vulkan (Preview)", "vulkan-preview", "VULKAN_PREVIEW"],
+                BackendType::preferred_vulkan(),
+            ),
+            (
+                ["Metal (Preview)", "metal-preview", "METAL_PREVIEW"],
+                BackendType::preferred_metal(),
+            ),
+        ] {
+            for name in aliases {
+                assert_eq!(name.parse(), Ok(backend), "{name}");
+            }
+            assert!(!backend.to_string().contains("Preview"));
+            assert_eq!(backend.to_string().parse(), Ok(backend));
         }
-        assert_eq!(preview.to_string().parse(), Ok(preview));
-        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        {
-            assert_ne!(preview, BackendType::preferred_vulkan());
-            assert_eq!(preview.to_string(), "Vulkan (Preview)");
-        }
-        #[cfg(any(target_pointer_width = "32", target_vendor = "win7"))]
-        assert_eq!(preview, BackendType::OpenGL);
-    }
-
-    #[test]
-    fn metal_preview_is_explicit_and_round_trips() {
-        let preview = BackendType::preferred_metal_preview();
-        for name in ["Metal (Preview)", "metal-preview", "METAL_PREVIEW"] {
-            assert_eq!(name.parse(), Ok(preview), "{name}");
-        }
-        assert_eq!(preview.to_string().parse(), Ok(preview));
-        #[cfg(target_os = "macos")]
-        assert_ne!(preview, BackendType::Metal);
-        #[cfg(not(target_os = "macos"))]
-        assert_eq!(preview, BackendType::OpenGL);
     }
 
     #[cfg(target_os = "macos")]
@@ -1391,7 +1334,6 @@ mod tests {
         assert_eq!("Metal (wgpu)".parse(), Ok(BackendType::Metal));
         assert_eq!("wgpu-metal".parse(), Ok(BackendType::Metal));
         assert_eq!(BackendType::Metal.to_string(), "Metal");
-        assert_eq!("metal-preview".parse(), Ok(BackendType::MetalPreview));
-        assert_eq!(BackendType::MetalPreview.to_string(), "Metal (Preview)");
+        assert_eq!("metal-preview".parse(), Ok(BackendType::Metal));
     }
 }

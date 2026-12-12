@@ -1,8 +1,7 @@
-# Metal deadline preview
+# Native Metal renderer
 
-Experimental, **zero Cargo dependencies** native Metal renderer for macOS.
-This is a separate crate; it is not yet a Deadsync backend selection, and it
-does not change the existing Metal backend.
+DeadSync uses this renderer on macOS when **Metal** is selected. The
+renderer crate has zero Cargo dependencies.
 
 ## Compact sprite path
 
@@ -55,8 +54,8 @@ The timer test accepts --timer-only, --std-sleep, --spin-us, --fps, --frames.
 
 ## Native A/B
 
-The optional tools build an independent test application with the actual
-existing Metal backend and preview, not a dependency of this crate.
+The optional tools compare the integrated backend (`native`) and the
+standalone renderer (`preview`). Both use the same Metal implementation.
 
     python3 crates/deadlib-render-backend-metal-preview/tools/compare_native.py baseline
     python3 crates/deadlib-render-backend-metal-preview/tools/compare_native.py
@@ -101,7 +100,7 @@ requests: it uses BGRA8, the full backing extent and fresh depth each pass.
 The preview keeps those native semantics. Unlike uninitialized private
 allocation contents, a new forward-referenced target has a defined clear
 color. Other invalid (including self-sampling) and deferred frames leave
-texture updates unapplied. The existing Deadsync renderer is still unchanged.
+texture updates unapplied.
 
 Actual scene A/B and GPU lifecycle tests, on macOS:
 
@@ -109,9 +108,9 @@ Actual scene A/B and GPU lifecycle tests, on macOS:
     python3 crates/deadlib-render-backend-metal-preview/tools/compare_native.py scene baseline
     python3 crates/deadlib-render-backend-metal-preview/tools/compare_native.py scene
     cd target/metal-preview-ab
-    ./scene-baseline native full-pixels 0 0 native-full
+    ./scene-baseline native full-pixels 0 0 standalone-full
     ./scene-candidate preview full-pixels 0 0 preview-full
-    python3 ../../crates/deadlib-render-backend-metal-preview/tools/compare_native.py compare native-full preview-full
+    python3 ../../crates/deadlib-render-backend-metal-preview/tools/compare_native.py compare standalone-full preview-full
     ./scene-baseline native full-bench 2400 240 -
     DEADLIB_METAL_SCENE_BUDGET_US=2800 ./scene-candidate preview full-bench 2400 240 -
 
@@ -170,9 +169,8 @@ DEADLIB_METAL_VSYNC=1. See the presentation performance report for
 the actual driver stalls, capped results and rejected strategies.
 ## Deadsync integration
 
-On macOS select **Metal (Preview)** in Graphics > Video Renderer (or
-`VideoRenderer=Metal (Preview)` in the INI). The existing Metal renderer
-and existing preferences remain available. The facade uses three stream
+On macOS select **Metal** in Graphics > Video Renderer or set
+`VideoRenderer=Metal` in the INI. The facade uses three stream
 slots, a three-drawable layer and demand acquisition. It requests a drawable
 before screen composition and gives GPU-slot/drawable waits a 2 ms budget
 after bridge preparation; when unavailable it defers that draw instead of
@@ -189,16 +187,16 @@ images. Initial asset admission flushes cold batches instead of synchronizing
 each texture individually. Screenshots use the same readable drawable policy
 as native Metal, not the standalone framebuffer-only benchmark configuration.
 
-The developer facade A/B uses the same producer fixtures and the public
-`deadlib-render::Backend` for both renderers:
+Compare the standalone scene renderer with the application facade using
+the same producer fixtures.
 
     python3 crates/deadlib-render-backend-metal-preview/tools/compare_native.py facade
     cd target/metal-preview-ab
     ./facade-candidate facade-preview lifecycle
-    ./facade-candidate facade-native full-pixels 0 0 native-full
+    ./facade-candidate preview full-pixels 0 0 standalone-full
     ./facade-candidate facade-preview full-pixels 0 0 preview-full
-    python3 ../../crates/deadlib-render-backend-metal-preview/tools/compare_native.py compare native-full preview-full
-    DEADLIB_METAL_SCENE_LEAD_US=250 ./facade-candidate facade-native full-bench 2400 240
+    python3 ../../crates/deadlib-render-backend-metal-preview/tools/compare_native.py compare standalone-full preview-full
+    DEADLIB_METAL_SCENE_LEAD_US=250 ./facade-candidate preview full-bench 2400 240
     DEADLIB_METAL_SCENE_LEAD_US=250 ./facade-candidate facade-preview full-bench 2400 240
 
 The facade host includes the engine bridge, asset update calls and real

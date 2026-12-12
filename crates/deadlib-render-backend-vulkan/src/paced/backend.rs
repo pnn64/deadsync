@@ -49,27 +49,6 @@ impl State {
         debug: bool,
         names: VulkanInstanceNames<'_>,
     ) -> Result<Self> {
-        Self::new_with_mode(window, projection, vsync, policy, debug, names, false)
-    }
-    pub fn new_preview(
-        window: Arc<Window>,
-        projection: ProjectionMatrix,
-        vsync: bool,
-        policy: PresentModePolicy,
-        debug: bool,
-        names: VulkanInstanceNames<'_>,
-    ) -> Result<Self> {
-        Self::new_with_mode(window, projection, vsync, policy, debug, names, true)
-    }
-    fn new_with_mode(
-        window: Arc<Window>,
-        projection: ProjectionMatrix,
-        vsync: bool,
-        policy: PresentModePolicy,
-        debug: bool,
-        names: VulkanInstanceNames<'_>,
-        preview: bool,
-    ) -> Result<Self> {
         let size = window.inner_size();
         let size = vk::Extent2D {
             width: size.width,
@@ -77,11 +56,7 @@ impl State {
         };
         let force_fences =
             cfg!(test) && std::env::var_os("DEADLIB_NATIVE_WSI_FORCE_FENCES").is_some();
-        let ctx = if preview {
-            Context::new_preview(window, force_fences, debug, names)?
-        } else {
-            Context::new_with_instance_names(window, force_fences, debug, names)?
-        };
+        let ctx = Context::new_with_instance_names(window, force_fences, debug, names)?;
         let mut renderer = NativeClear::new(ctx)?;
         renderer.configure_scene(
             vk::Extent2D {
@@ -94,11 +69,6 @@ impl State {
         )?;
         if !renderer.has_scene() {
             return Err("Vulkan requires a drawable at initialization".into());
-        }
-        if preview {
-            deadlib_log::info!("Vulkan (Preview) backend enabled");
-        } else {
-            deadlib_log::info!("Vulkan native backend enabled");
         }
         renderer.set_projection(projection);
         if size.width == 0 || size.height == 0 {

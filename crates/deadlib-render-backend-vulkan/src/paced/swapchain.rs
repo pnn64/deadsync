@@ -147,7 +147,7 @@ pub(super) struct Config {
     pub(super) minimum_images: u32,
     pub(super) maximum_images: u32,
     pub(super) acquire_fence: bool,
-    pub(super) modern_preview: bool,
+    pub(super) modern_present: bool,
 }
 
 fn mode_from_vk(mode: vk::PresentModeKHR) -> Option<Mode> {
@@ -330,7 +330,7 @@ fn choose_config(
         ),
         minimum_images: caps.min_image_count,
         maximum_images: caps.max_image_count,
-        modern_preview: false,
+        modern_present: false,
         acquire_fence: surface_policy::native_fifo_acquire_fence(
             cfg!(target_os = "windows"),
             chosen,
@@ -431,8 +431,8 @@ impl Swapchain {
         };
         let mut config = choose_config(caps, &pairs, &modes, size, vsync, policy)?;
         let flags = ctx.modern_swapchain_flags()?;
-        config.modern_preview = !flags.is_empty();
-        if config.modern_preview {
+        config.modern_present = !flags.is_empty();
+        if config.modern_present {
             config.requested_images =
                 deadlib_render_backend_vulkan_preview::interop::preview_image_count(
                     config.minimum_images,
@@ -478,7 +478,7 @@ impl Swapchain {
         // Overlap one CPU frame and one GPU frame without using every WSI
         // image as a GPU submission slot. Two slots avoid the long waits
         // seen with a single slot under dynamic texture/video workloads.
-        let slot_count = if config.modern_preview {
+        let slot_count = if config.modern_present {
             sc.images.len().min(2)
         } else {
             sc.images.len()
@@ -495,8 +495,8 @@ impl Swapchain {
         }
         for _ in &sc.images {
             sc.present.push(Vec::with_capacity(2));
-            // Preview allocates ordinary and split-submit semaphores up front.
-            if config.modern_preview {
+            // Allocate ordinary and split-submit semaphores up front.
+            if config.modern_present {
                 for _ in 0..2 {
                     let semaphore = unsafe {
                         sc.ctx
@@ -515,7 +515,7 @@ impl Swapchain {
             };
         }
         println!(
-            "native-wsi swapchain mode={:?} format={:?} extent={}x{} min={} max={} requested={} actual={} fifo_fence={} preview_requested={} preview_modern={} slots={}",
+            "native-wsi swapchain mode={:?} format={:?} extent={}x{} min={} max={} requested={} actual={} fifo_fence={} modern_present={} slots={}",
             config.mode,
             config.format,
             size.width,
@@ -525,8 +525,7 @@ impl Swapchain {
             config.requested_images,
             sc.images.len(),
             config.acquire_fence,
-            sc.ctx.preview_requested,
-            config.modern_preview,
+            config.modern_present,
             slot_count
         );
         Ok(Some(sc))
