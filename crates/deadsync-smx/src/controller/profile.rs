@@ -14,7 +14,6 @@ use std::time::Instant;
 /// A point where a background thread holds the shared state lock to do work.
 #[derive(Clone, Copy)]
 pub enum Site {
-    UsbPoll,
     MainUpdate,
     AnimInputs,
     AnimLights,
@@ -22,9 +21,8 @@ pub enum Site {
     ConnectSetup,
 }
 
-const SITE_COUNT: usize = 6;
+const SITE_COUNT: usize = 5;
 const SITE_NAMES: [&str; SITE_COUNT] = [
-    "usb_poll",
     "main_update",
     "anim_inputs",
     "anim_lights",
@@ -68,7 +66,6 @@ impl Bucket {
 }
 
 static BUCKETS: [Bucket; SITE_COUNT] = [
-    Bucket::new(),
     Bucket::new(),
     Bucket::new(),
     Bucket::new(),
@@ -132,6 +129,6 @@ pub fn maybe_report() {
         ));
     }
     if any {
-        log::warn!("{line}");
+        deadlib_log::warn!("{line}");
     }
 }

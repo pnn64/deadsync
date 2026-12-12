@@ -10120,10 +10120,28 @@ fn hid_clients_share_the_dependency_free_native_transport() {
         "deadsync-input-fsr",
         "deadsync-lights",
         "deadsync-reflex",
-        "deadsync-smx/sdk",
+        "deadsync-smx",
     ] {
         let manifest = read_source(root.join("crates").join(client).join("Cargo.toml")).unwrap();
         assert!(manifest.contains("deadlib-hid"), "{client}");
+    }
+}
+
+#[test]
+fn smx_controller_uses_only_workspace_dependencies() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!lock.contains("name = \"rustmaniax-sdk\""));
+    assert!(!root.join("crates/deadsync-smx/sdk/Cargo.toml").exists());
+    let smx = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadsync-smx\""))
+        .expect("deadsync-smx package");
+    for line in smx.lines().filter_map(|line| line.trim().strip_prefix('"')) {
+        assert!(
+            line.starts_with("deadlib-") || line.starts_with("deadsync-"),
+            "unexpected SMX dependency {line}"
+        );
     }
 }
 
@@ -10762,7 +10780,7 @@ fn smx_imports_do_not_use_engine_facade() {
 
     assert!(
         failures.is_empty(),
-        "StepManiaX SDK manager should be imported from deadsync_smx:\n{}",
+        "StepManiaX manager should be imported from deadsync_smx:\n{}",
         failures.join("\n")
     );
 }

@@ -3,10 +3,12 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
-use crate::error::SmxError;
-use crate::protocol::{
+use crate::controller::error::SmxError;
+use crate::controller::protocol::{
     self, COMMAND_TIMEOUT_SECONDS, HID_PACKET_SIZE, HID_REPORT_DATA, HID_REPORT_INPUT_STATE,
     SERIAL_SIZE,
 };
@@ -77,6 +79,7 @@ impl NativeEnumerator {
 
     /// Creates an enumerator sharing an existing `HidApi` instance.
     /// Use this when the host application (e.g., deadsync) already owns a `HidApi`.
+    #[cfg(test)]
     pub fn from_shared(api: std::sync::Arc<std::sync::Mutex<deadlib_hid::HidApi>>) -> Self {
         Self { api }
     }
@@ -140,7 +143,13 @@ fn parse_device_info(payload: &[u8]) -> SmxDeviceInfo {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 15)] as char);
+    }
+    out
 }
 
 // ─── Shared State (between PollHandle and CommandHandle) ─────────────────────
@@ -181,7 +190,7 @@ impl SharedState {
 // ─── Writer thread ───────────────────────────────────────────────────────────
 
 /// One command's pre-built HID packets, handed to the writer thread.
-type WriteJob = Vec<[u8; HID_PACKET_SIZE]>;
+type WriteJob = protocol::CommandPackets;
 
 /// USB writer thread body: performs the blocking HID writes for one command at
 /// a time, so no caller (in particular the manager main thread, which runs
@@ -202,7 +211,7 @@ fn writer_loop(
     write_done_notify: Option<Box<dyn Fn() + Send>>,
 ) {
     while let Ok(packets) = rx.recv() {
-        for packet in &packets {
+        for packet in packets.iter() {
             let failed = match device.write(packet) {
                 Ok(0) => true,
                 Ok(_) => false,
@@ -248,70 +257,77 @@ impl PollHandle {
             return false;
         }
 
-        let mut report6_local: Vec<u8> = Vec::new();
-        let mut buf = [0u8; HID_PACKET_SIZE];
-        let mut first = true;
-
-        loop {
-            // Block only on the first read; drain the rest non-blocking.
-            let result = if first {
-                first = false;
-                self.device.read_timeout(&mut buf, first_read_timeout_ms)
-            } else {
-                self.device.read(&mut buf)
-            };
-            let n = match result {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => {
-                    self.shared.had_read_error.store(true, Ordering::Relaxed);
-                    return false;
+        let mut buf = [0; HID_PACKET_SIZE];
+        let mut n = match self.device.read_timeout(&mut buf, first_read_timeout_ms) {
+            Ok(n) => n,
+            Err(_) => return self.read_failed(),
+        };
+        // Most wakes deliver only input. Avoid setting up the command buffer
+        // until a data report actually arrives.
+        while n != 0 {
+            if n >= 3 {
+                match buf[0] {
+                    HID_REPORT_INPUT_STATE => self.input_report(&buf),
+                    HID_REPORT_DATA => return self.drain_data(&mut buf, n),
+                    _ => {}
                 }
-            };
-
-            if n < 1 {
-                continue;
             }
+            n = match self.device.read(&mut buf) {
+                Ok(n) => n,
+                Err(_) => return self.read_failed(),
+            };
+        }
+        false
+    }
 
+    #[cold]
+    fn read_failed(&self) -> bool {
+        self.shared.had_read_error.store(true, Ordering::Relaxed);
+        false
+    }
+
+    #[inline]
+    fn input_report(&self, buf: &[u8; HID_PACKET_SIZE]) {
+        let state = u16::from_le_bytes([buf[1], buf[2]]);
+        if self.input_state() != state {
+            self.shared.input_state.store(state, Ordering::Relaxed);
+        } else if !self.shared.always_fire_input.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(cb) = &self.input_callback {
+            cb(state);
+        }
+    }
+
+    #[inline(never)]
+    fn drain_data(&self, buf: &mut [u8; HID_PACKET_SIZE], mut n: usize) -> bool {
+        let mut reports = Vec::new();
+        loop {
             match buf[0] {
-                HID_REPORT_INPUT_STATE => {
-                    if n < 3 {
-                        continue;
-                    }
-                    let new_state = u16::from_le_bytes([buf[1], buf[2]]);
-                    let old_state = self.shared.input_state.load(Ordering::Relaxed);
-                    let changed = old_state != new_state;
-                    if changed {
-                        self.shared.input_state.store(new_state, Ordering::Relaxed);
-                    }
-                    if (changed || self.shared.always_fire_input.load(Ordering::Relaxed))
-                        && let Some(cb) = self.input_callback.as_ref()
-                    {
-                        cb(new_state);
+                HID_REPORT_DATA if n >= 3 => {
+                    let len = 3 + usize::from(buf[2]);
+                    if n >= len {
+                        reports.extend_from_slice(&buf[..len]);
                     }
                 }
-                HID_REPORT_DATA => {
-                    if n < 3 {
-                        continue;
-                    }
-                    let payload_len = buf[2] as usize;
-                    let packet_len = 3 + payload_len;
-                    if n < packet_len {
-                        continue;
-                    }
-                    report6_local.extend_from_slice(&buf[..packet_len]);
-                }
+                HID_REPORT_INPUT_STATE if n >= 3 => self.input_report(buf),
                 _ => {}
             }
+            n = match self.device.read(buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => return self.read_failed(),
+            };
         }
-
-        if !report6_local.is_empty() {
-            let mut locked = self.shared.report6_buffer.lock().unwrap();
-            locked.extend_from_slice(&report6_local);
-            true
-        } else {
-            false
+        if reports.is_empty() {
+            return false;
         }
+        self.shared
+            .report6_buffer
+            .lock()
+            .unwrap()
+            .extend_from_slice(&reports);
+        true
     }
 
     /// Returns the current input state.
@@ -335,7 +351,7 @@ pub type CommandCallback = Box<dyn FnOnce(Vec<u8>) + Send>;
 /// A command pending transmission or awaiting response.
 struct PendingCommand {
     /// Pre-built HID packets (each 64 bytes) to send sequentially.
-    packets: Vec<[u8; HID_PACKET_SIZE]>,
+    packets: WriteJob,
     /// Callback invoked with the response (or empty vec on cancel/error).
     callback: Option<CommandCallback>,
     /// True if this is a device info request.
@@ -411,6 +427,7 @@ impl CommandHandle {
             .store(always, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     /// Returns true if the USB polling thread encountered a read error.
     pub fn has_read_error(&self) -> bool {
         self.shared.had_read_error.load(Ordering::Relaxed)
@@ -502,6 +519,7 @@ impl CommandHandle {
     /// Returns false on timeout. Mainly a test aid: `update()` returns before
     /// the packets are on the wire, so tests that assert on written data (or
     /// rely on a fake device's write-triggered responses) settle through this.
+    #[cfg(test)]
     pub fn wait_writes_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while self.shared.write_in_flight.load(Ordering::Acquire) {
@@ -539,7 +557,7 @@ impl CommandHandle {
             && let Some(sent_at) = cmd.sent_at
             && sent_at.elapsed().as_secs_f64() > COMMAND_TIMEOUT_SECONDS
         {
-            log::warn!("Command timed out, retrying");
+            deadlib_log::warn!("Command timed out, retrying");
             let mut cmd = self.current_command.take().unwrap();
             cmd.sent = false;
             cmd.sent_at = None;
@@ -592,7 +610,7 @@ impl CommandHandle {
                 self.device_info = parse_device_info(payload);
                 self.got_info = true;
 
-                log::info!(
+                deadlib_log::info!(
                     "Device info: fw={}, P{}, serial={}",
                     self.device_info.firmware_version,
                     if self.device_info.is_player2 { 2 } else { 1 },
@@ -601,7 +619,7 @@ impl CommandHandle {
 
                 let cmd = self.current_command.take().unwrap();
                 if let Some(cb) = cmd.callback {
-                    cb(payload.clone());
+                    cb(payload.to_vec());
                 }
             }
             protocol::ParsedPacket::Fragment { .. } => {
@@ -670,7 +688,7 @@ impl CommandHandle {
     fn request_device_info(&mut self, callback: Option<CommandCallback>) {
         let packet = protocol::build_device_info_request();
         self.pending_commands.push_back(PendingCommand {
-            packets: vec![packet],
+            packets: protocol::CommandPackets::One(packet),
             callback,
             is_device_info: true,
             is_lights: false,
@@ -766,11 +784,11 @@ fn settle(cmd: &mut CommandHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{
+    use crate::controller::protocol::{
         HID_REPORT_COMMAND, PACKET_FLAG_END_OF_COMMAND, PACKET_FLAG_HOST_CMD_FINISHED,
         PACKET_FLAG_START_OF_COMMAND, SERIAL_SIZE,
     };
-    use crate::test_helpers::FakeDevice;
+    use crate::controller::test_helpers::FakeDevice;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     // Read and write handles are two clones of one FakeDevice; the clones share
@@ -854,6 +872,25 @@ mod tests {
         cmd.set_always_fire_input(true);
         poll.poll(0);
         assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn input_and_command_reports_can_interleave_in_one_wake() {
+        let dev = FakeDevice::new();
+        dev.queue_input_state(1);
+        dev.queue_read(vec![HID_REPORT_DATA, 4, 2, 0]);
+        dev.queue_report6(PACKET_FLAG_START_OF_COMMAND, b"ab");
+        dev.queue_read(vec![HID_REPORT_INPUT_STATE, 0]);
+        dev.queue_input_state(0x100);
+        dev.queue_report6(PACKET_FLAG_END_OF_COMMAND, b"cd");
+        let (poll, cmd) = open_fake(dev);
+        assert!(poll.poll(0));
+        assert_eq!(cmd.input_state(), 0x100);
+        assert_eq!(
+            &*cmd.shared.report6_buffer.lock().unwrap(),
+            b"\x06\x04\x02ab\x06\x01\x02cd"
+        );
+        assert!(!poll.poll(0));
     }
 
     #[test]
@@ -1153,7 +1190,7 @@ mod tests {
 #[cfg(test)]
 mod auto_tests {
     use super::*;
-    use crate::test_helpers::FakeDevice;
+    use crate::controller::test_helpers::FakeDevice;
 
     #[test]
     fn auto_device_connects() {

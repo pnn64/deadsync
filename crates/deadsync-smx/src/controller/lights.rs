@@ -1,123 +1,57 @@
 #![allow(clippy::needless_range_loop)]
 
-use std::io::Cursor;
+use crate::controller::protocol::{LED_COLOR_SCALE, NUM_PANELS};
+use crate::gifs::{self, PadSize, PanelFrame, PixelView};
+use deadlib_image_io::GifFrames;
 
-use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder, RgbaImage};
-
-use crate::protocol::{LED_COLOR_SCALE, NUM_PANELS};
-
-/// Animation slot type.
+/// Animation slot on each pad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LightsType {
     Released = 0,
     Pressed = 1,
 }
 
-// ─── GIF Decoding ────────────────────────────────────────────────────────────
-
-struct DecodedFrame {
-    rgba: RgbaImage,
-    duration_secs: f32,
+struct Frame {
+    panels: Box<[PanelFrame; NUM_PANELS]>,
+    duration: f32,
 }
 
-fn decode_gif(data: &[u8]) -> Result<Vec<DecodedFrame>, &'static str> {
-    let decoder = GifDecoder::new(Cursor::new(data)).map_err(|_| "The GIF couldn't be read.")?;
+struct PanelAnimationData {
+    frames: Vec<Frame>,
+    loop_frame: usize,
+}
 
-    let frames: Vec<DecodedFrame> = decoder
-        .into_frames()
-        .filter_map(|f| f.ok())
-        .map(|frame| {
-            let (numer, denom) = frame.delay().numer_denom_ms();
-            let ms = numer as f32 / denom as f32;
-            let duration_secs = if ms <= 0.0 || (28.0..=42.0).contains(&ms) {
-                1.0 / 30.0
-            } else {
-                ms / 1000.0
-            };
-            DecodedFrame {
-                rgba: frame.into_buffer(),
-                duration_secs,
-            }
-        })
-        .collect();
-
+// Keep the controller's original marker rule. A marker on frame zero
+// leaves the slot available for the first later marker.
+fn decode_gif(data: &[u8], upload: bool) -> Result<PanelAnimationData, &'static str> {
+    let mut decoder = GifFrames::new(data).map_err(|_| "The GIF couldn't be read.")?;
+    let (w, h) = decoder.dimensions();
+    let mut frames = Vec::new();
+    let mut loop_frame = 0;
+    while let Ok(Some(frame)) = decoder.next_frame() {
+        let size = match gifs::full_pad_size(w, h) {
+            Some(PadSize::Leds25) => PadSize::Leds25,
+            _ if upload => return Err("Upload GIFs must be 23x24."),
+            Some(PadSize::Leds16) => PadSize::Leds16,
+            None => return Err("The GIF must be 14x15 or 23x24."),
+        };
+        if upload && frames.len() == 32 {
+            return Err("The animation has too many frames (max 32).");
+        }
+        let img = PixelView::new(frame.rgba, w);
+        if loop_frame == 0 && gifs::is_marked(img, 0, h - 1) {
+            loop_frame = frames.len();
+        }
+        let panels = Box::new(std::array::from_fn(|panel| {
+            gifs::sample_full_pad_panel(img, panel, size)
+        }));
+        let duration = gifs::frame_duration(frame.control.map_or(0, |c| c.delay));
+        frames.push(Frame { panels, duration });
+    }
     if frames.is_empty() {
         return Err("The GIF has no frames.");
     }
-    Ok(frames)
-}
-
-// ─── Panel Extraction ────────────────────────────────────────────────────────
-
-/// RGB data for a single panel's LEDs in one frame.
-#[derive(Clone)]
-struct PanelFrame {
-    rgb: Vec<u8>, // num_leds * 3
-    num_leds: usize,
-}
-
-/// Extract a panel's LED data from a decoded RGBA frame.
-fn extract_panel(frame: &RgbaImage, panel: usize) -> PanelFrame {
-    let col = panel % 3;
-    let row = panel / 3;
-    let w = frame.width() as usize;
-
-    if w == 14 {
-        // 14×15: each panel is 4×4 at (col*5, row*5).
-        let mut rgb = vec![0u8; 16 * 3];
-        let base_x = col * 5;
-        let base_y = row * 5;
-        let mut led = 0;
-        for dy in 0..4 {
-            for dx in 0..4 {
-                let px = frame.get_pixel((base_x + dx) as u32, (base_y + dy) as u32);
-                rgb[led * 3] = px[0];
-                rgb[led * 3 + 1] = px[1];
-                rgb[led * 3 + 2] = px[2];
-                led += 1;
-            }
-        }
-        PanelFrame { rgb, num_leds: 16 }
-    } else {
-        // 23×24: outer 4×4 at even coords, inner 3×3 at odd coords.
-        let mut rgb = vec![0u8; 25 * 3];
-        let base_x = col * 8;
-        let base_y = row * 8;
-        let mut led = 0;
-        // Outer 4×4.
-        for dy in 0..4 {
-            for dx in 0..4 {
-                let px = frame.get_pixel((base_x + dx * 2) as u32, (base_y + dy * 2) as u32);
-                rgb[led * 3] = px[0];
-                rgb[led * 3 + 1] = px[1];
-                rgb[led * 3 + 2] = px[2];
-                led += 1;
-            }
-        }
-        // Inner 3×3.
-        for dy in 0..3 {
-            for dx in 0..3 {
-                let px =
-                    frame.get_pixel((base_x + dx * 2 + 1) as u32, (base_y + dy * 2 + 1) as u32);
-                rgb[led * 3] = px[0];
-                rgb[led * 3 + 1] = px[1];
-                rgb[led * 3 + 2] = px[2];
-                led += 1;
-            }
-        }
-        PanelFrame { rgb, num_leds: 25 }
-    }
-}
-
-// ─── Animation Data ──────────────────────────────────────────────────────────
-
-/// Per-panel animation data loaded from a GIF.
-#[derive(Clone)]
-pub struct PanelAnimationData {
-    frames: [Vec<PanelFrame>; NUM_PANELS],
-    durations: Vec<f32>,
-    loop_frame: usize,
+    Ok(PanelAnimationData { frames, loop_frame })
 }
 
 /// Playback state for a single panel's animation.
@@ -168,38 +102,7 @@ impl AnimationState {
             return Err("Invalid pad index.");
         }
 
-        let frames = decode_gif(gif_data)?;
-        let w = frames[0].rgba.width();
-        let h = frames[0].rgba.height();
-
-        if !((w == 14 && h == 15) || (w == 23 && h == 24)) {
-            return Err("The GIF must be 14x15 or 23x24.");
-        }
-
-        let mut loop_frame = 0;
-        let mut panel_frames: [Vec<PanelFrame>; NUM_PANELS] = std::array::from_fn(|_| Vec::new());
-        let mut durations = Vec::with_capacity(frames.len());
-
-        for (f_idx, frame) in frames.iter().enumerate() {
-            // Check loop marker: bottom-left pixel is white-ish.
-            let marker_y = h - 1;
-            let marker_px = frame.rgba.get_pixel(0, marker_y);
-            if marker_px[3] == 255 && marker_px[0] >= 128 && loop_frame == 0 {
-                loop_frame = f_idx;
-            }
-
-            durations.push(frame.duration_secs);
-            for panel in 0..NUM_PANELS {
-                panel_frames[panel].push(extract_panel(&frame.rgba, panel));
-            }
-        }
-
-        let anim = PanelAnimationData {
-            frames: panel_frames,
-            durations,
-            loop_frame,
-        };
-
+        let anim = decode_gif(gif_data, false)?;
         let type_idx = lights_type as usize;
         self.animations[pad][type_idx] = Some(anim);
         // Reset playback for this slot.
@@ -212,11 +115,11 @@ impl AnimationState {
 
     /// Build a frame of light data for both pads (returns BYTES_PER_PAD_25 * 2 bytes).
     /// `input_states` is [pad0_state, pad1_state] bitmasks.
-    pub fn build_frame(&mut self, input_states: [u16; 2]) -> Vec<u8> {
+    pub fn build_frame(&mut self, input_states: [u16; 2]) -> [u8; NUM_PANELS * 25 * 3 * 2] {
         let dt = 1.0 / 30.0f32;
         let bytes_per_panel = 25 * 3;
         let bytes_per_pad = NUM_PANELS * bytes_per_panel;
-        let mut light_data = vec![0u8; bytes_per_pad * 2];
+        let mut light_data = [0u8; NUM_PANELS * 25 * 3 * 2];
 
         for pad in 0..2 {
             for panel in 0..NUM_PANELS {
@@ -227,9 +130,8 @@ impl AnimationState {
                 if let Some(ref anim) = self.animations[pad][LightsType::Released as usize] {
                     let ps = &mut self.playback[pad][LightsType::Released as usize][panel];
                     ps.playing = true;
-                    let pf = &anim.frames[panel][ps.current_frame];
-                    let copy_len = bytes_per_panel.min(pf.num_leds * 3);
-                    out[..copy_len].copy_from_slice(&pf.rgb[..copy_len]);
+                    let pf = &anim.frames[ps.current_frame].panels[panel];
+                    out.copy_from_slice(pf);
                 }
 
                 // Pressed animation overlay.
@@ -238,12 +140,12 @@ impl AnimationState {
                     let ps = &mut self.playback[pad][LightsType::Pressed as usize][panel];
                     if pressed {
                         ps.playing = true;
-                        let pf = &anim.frames[panel][ps.current_frame];
+                        let pf = &anim.frames[ps.current_frame].panels[panel];
                         // Overlay non-black pixels.
-                        for i in 0..pf.num_leds.min(25) {
-                            let r = pf.rgb[i * 3];
-                            let g = pf.rgb[i * 3 + 1];
-                            let b = pf.rgb[i * 3 + 2];
+                        for i in 0..25 {
+                            let r = pf[i * 3];
+                            let g = pf[i * 3 + 1];
+                            let b = pf[i * 3 + 2];
                             if r != 0 || g != 0 || b != 0 {
                                 out[i * 3] = r;
                                 out[i * 3 + 1] = g;
@@ -268,10 +170,10 @@ impl AnimationState {
                         continue;
                     }
                     ps.time_in_frame += dt;
-                    if ps.time_in_frame >= anim.durations[ps.current_frame] {
-                        ps.time_in_frame -= anim.durations[ps.current_frame];
+                    if ps.time_in_frame >= anim.frames[ps.current_frame].duration {
+                        ps.time_in_frame -= anim.frames[ps.current_frame].duration;
                         ps.current_frame += 1;
-                        if ps.current_frame >= anim.durations.len() {
+                        if ps.current_frame >= anim.frames.len() {
                             ps.current_frame = anim.loop_frame;
                         }
                     }
@@ -286,7 +188,7 @@ impl AnimationState {
 // ─── Firmware Upload Preparation ─────────────────────────────────────────────
 
 /// Apply the LED color scaling factor.
-pub fn scale_color(c: u8) -> u8 {
+pub const fn scale_color(c: u8) -> u8 {
     (c as f32 * LED_COLOR_SCALE) as u8
 }
 
@@ -297,7 +199,7 @@ pub struct UploadData {
 }
 
 /// A single command in the upload sequence.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum UploadCommand {
     /// Data packet to send to the device.
     Packet(Vec<u8>),
@@ -317,33 +219,7 @@ pub fn prepare_upload(
         return Err("Invalid pad index.");
     }
 
-    let frames = decode_gif(gif_data)?;
-    let w = frames[0].rgba.width();
-    let h = frames[0].rgba.height();
-
-    if w != 23 || h != 24 {
-        return Err("Upload GIFs must be 23x24.");
-    }
-    if frames.len() > 32 {
-        return Err("The animation has too many frames (max 32).");
-    }
-
-    // Extract per-panel frames and detect loop frame.
-    let mut loop_frame: u8 = 0;
-    let mut panel_frames: [Vec<PanelFrame>; NUM_PANELS] = std::array::from_fn(|_| Vec::new());
-    let mut durations = Vec::new();
-
-    for (f_idx, frame) in frames.iter().enumerate() {
-        let marker_px = frame.rgba.get_pixel(0, h - 1);
-        if marker_px[3] == 255 && marker_px[0] >= 128 && loop_frame == 0 {
-            loop_frame = f_idx as u8;
-        }
-        durations.push(frame.duration_secs);
-        for panel in 0..NUM_PANELS {
-            panel_frames[panel].push(extract_panel(&frame.rgba, panel));
-        }
-    }
-
+    let anim = decode_gif(gif_data, true)?;
     let first_graphic: usize = if lights_type == LightsType::Released {
         0
     } else {
@@ -351,39 +227,30 @@ pub fn prepare_upload(
     };
     let type_idx = lights_type as u8;
 
-    // Build palette and pack graphics for each panel.
-    let mut all_panel_data: Vec<PanelUploadData> = Vec::with_capacity(NUM_PANELS);
-    for panel in 0..NUM_PANELS {
-        let palette = build_palette(&panel_frames[panel])?;
-        let mut graphics = vec![[0u8; 13]; 32]; // 32 graphics slots
-        for (f, pf) in panel_frames[panel].iter().enumerate() {
-            graphics[f] = pack_graphic(pf, &palette);
-        }
-        all_panel_data.push(PanelUploadData { palette, graphics });
-    }
-
     // Build timing data.
     let mut timing_frames = [0xFFu8; 64];
     let mut timing_delays = [0u8; 64];
-    for (f, dur) in durations.iter().enumerate() {
+    for (f, frame) in anim.frames.iter().enumerate() {
         timing_frames[f] = (first_graphic + f) as u8;
-        timing_delays[f] = (dur * 30.0 + 0.5).clamp(1.0, 255.0) as u8;
+        timing_delays[f] = (frame.duration * 30.0 + 0.5).clamp(1.0, 255.0) as u8;
     }
 
     // Generate upload command sequence.
-    let mut commands: Vec<UploadCommand> = Vec::new();
+    // Three packets per panel, one delay per round, two passes, then timing.
+    let mut commands: Vec<UploadCommand> = Vec::with_capacity(2 * 3 * (NUM_PANELS + 1) + 1);
 
     // Per-panel upload packets (interleaved across panels with delays).
     let mut panel_packets: [Vec<Vec<u8>>; NUM_PANELS] = std::array::from_fn(|_| Vec::new());
     for panel in 0..NUM_PANELS {
-        let pd = &all_panel_data[panel];
-
-        // Graphics data.
+        let palette = build_palette(anim.frames.iter().map(|frame| &frame.panels[panel]))?;
+        let mut graphics = [[0; 13]; 32];
+        for (out, frame) in graphics.iter_mut().zip(&anim.frames) {
+            *out = pack_graphic(&frame.panels[panel], &palette);
+        }
         let graphics_offset = first_graphic * 13;
-        let graphics_bytes: Vec<u8> = pd.graphics.iter().flat_map(|g| g.iter().copied()).collect();
         create_upload_packets(
             &mut panel_packets[panel],
-            &graphics_bytes,
+            graphics.as_flattened(),
             graphics_offset as u16,
             panel as u8,
             type_idx,
@@ -392,7 +259,7 @@ pub fn prepare_upload(
         // Palette data (scale colors).
         let palette_offset = 64 * 13 + (type_idx as usize) * 45;
         let mut palette_bytes = [0u8; 45];
-        for (i, color) in pd.palette.iter().enumerate() {
+        for (i, color) in palette.iter().enumerate() {
             palette_bytes[i * 3] = (color[0] as f32 * LED_COLOR_SCALE) as u8;
             palette_bytes[i * 3 + 1] = (color[1] as f32 * LED_COLOR_SCALE) as u8;
             palette_bytes[i * 3 + 2] = (color[2] as f32 * LED_COLOR_SCALE) as u8;
@@ -426,51 +293,31 @@ pub fn prepare_upload(
     }
 
     // Send panel data twice for reliability.
-    let panel_data_len = commands.len();
-    let panel_commands: Vec<UploadCommand> = commands
-        .iter()
-        .map(|c| match c {
-            UploadCommand::Packet(p) => UploadCommand::Packet(p.clone()),
-            UploadCommand::Delay(d) => UploadCommand::Delay(*d),
-        })
-        .collect();
-    commands.extend(panel_commands.into_iter().take(panel_data_len));
-
-    // Master timing data.
-    let mut timing_data = Vec::with_capacity(129);
-    timing_data.push(loop_frame);
-    timing_data.extend_from_slice(&timing_frames);
-    timing_data.extend_from_slice(&timing_delays);
-
-    let mut master_packets = Vec::new();
-    create_upload_packets(&mut master_packets, &timing_data, 0, 0xFF, type_idx);
-    // Mark last packet as final.
-    if let Some(last) = master_packets.last_mut() {
-        last[3] = 1; // final_packet field
-    }
-    for pkt in master_packets {
-        commands.push(UploadCommand::Packet(pkt));
-    }
-
+    commands.extend_from_within(..);
+    let mut timing = [0; 129];
+    timing[0] = anim.loop_frame as u8;
+    timing[1..65].copy_from_slice(&timing_frames);
+    timing[65..].copy_from_slice(&timing_delays);
+    let mut master = Vec::with_capacity(136);
+    master.extend_from_slice(&[b'm', 0xff, type_idx, 1, 0, 0, 129]);
+    master.extend_from_slice(&timing);
+    commands.push(UploadCommand::Packet(master));
     Ok(UploadData { commands })
 }
 
 // ─── Upload Helpers ──────────────────────────────────────────────────────────
 
-struct PanelUploadData {
-    palette: [[u8; 3]; 15],
-    graphics: Vec<[u8; 13]>,
-}
-
-fn build_palette(frames: &[PanelFrame]) -> Result<[[u8; 3]; 15], &'static str> {
+fn build_palette<'a>(
+    frames: impl IntoIterator<Item = &'a PanelFrame>,
+) -> Result<[[u8; 3]; 15], &'static str> {
     let mut palette = [[0u8; 3]; 15];
     let mut count = 0;
 
     for frame in frames {
-        for i in 0..frame.num_leds {
-            let r = frame.rgb[i * 3];
-            let g = frame.rgb[i * 3 + 1];
-            let b = frame.rgb[i * 3 + 2];
+        for i in 0..25 {
+            let r = frame[i * 3];
+            let g = frame[i * 3 + 1];
+            let b = frame[i * 3 + 2];
             if r == 0 && g == 0 && b == 0 {
                 continue; // transparent
             }
@@ -504,12 +351,10 @@ fn find_in_palette(palette: &[[u8; 3]; 15], r: u8, g: u8, b: u8) -> u8 {
 fn pack_graphic(frame: &PanelFrame, palette: &[[u8; 3]; 15]) -> [u8; 13] {
     let mut out = [0u8; 13];
     for i in 0..25 {
-        let pal_idx = if i >= frame.num_leds {
-            15 // transparent
-        } else {
-            let r = frame.rgb[i * 3];
-            let g = frame.rgb[i * 3 + 1];
-            let b = frame.rgb[i * 3 + 2];
+        let pal_idx = {
+            let r = frame[i * 3];
+            let g = frame[i * 3 + 1];
+            let b = frame[i * 3 + 2];
             if r == 0 && g == 0 && b == 0 {
                 15
             } else {
@@ -558,43 +403,52 @@ fn create_upload_packets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deadlib_image::{Rgba, RgbaImage};
+
+    fn extract_panel(img: &RgbaImage, panel: usize) -> PanelFrame {
+        gifs::sample_full_pad_panel(
+            PixelView::new(img.as_raw(), img.width()),
+            panel,
+            gifs::full_pad_size(img.width(), img.height()).unwrap(),
+        )
+    }
 
     #[test]
     fn panel_extraction_14x15() {
         let mut img = RgbaImage::new(14, 15);
-        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
-        img.put_pixel(5, 5, image::Rgba([0, 255, 0, 255]));
+        img.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+        img.put_pixel(5, 5, Rgba([0, 255, 0, 255]));
 
         let pf0 = extract_panel(&img, 0);
-        assert_eq!(pf0.num_leds, 16);
-        assert_eq!(pf0.rgb[0], 255);
-        assert_eq!(pf0.rgb[1], 0);
-        assert_eq!(pf0.rgb[2], 0);
+        assert_eq!(pf0[48..], [0; 27]);
+        assert_eq!(pf0[0], 255);
+        assert_eq!(pf0[1], 0);
+        assert_eq!(pf0[2], 0);
 
         let pf4 = extract_panel(&img, 4);
-        assert_eq!(pf4.rgb[0], 0);
-        assert_eq!(pf4.rgb[1], 255);
-        assert_eq!(pf4.rgb[2], 0);
+        assert_eq!(pf4[0], 0);
+        assert_eq!(pf4[1], 255);
+        assert_eq!(pf4[2], 0);
     }
 
     #[test]
     fn panel_extraction_23x24() {
         let mut img = RgbaImage::new(23, 24);
         // Panel 0, outer grid LED 0 at (0,0).
-        img.put_pixel(0, 0, image::Rgba([128, 64, 32, 255]));
+        img.put_pixel(0, 0, Rgba([128, 64, 32, 255]));
         // Panel 0, inner grid LED 0 at (1,1).
-        img.put_pixel(1, 1, image::Rgba([10, 20, 30, 255]));
+        img.put_pixel(1, 1, Rgba([10, 20, 30, 255]));
 
         let pf = extract_panel(&img, 0);
-        assert_eq!(pf.num_leds, 25);
+        assert_eq!(pf.len(), 75);
         // Outer LED 0.
-        assert_eq!(pf.rgb[0], 128);
-        assert_eq!(pf.rgb[1], 64);
-        assert_eq!(pf.rgb[2], 32);
+        assert_eq!(pf[0], 128);
+        assert_eq!(pf[1], 64);
+        assert_eq!(pf[2], 32);
         // Inner LED 0 is at index 16 (after 4×4 outer).
-        assert_eq!(pf.rgb[16 * 3], 10);
-        assert_eq!(pf.rgb[16 * 3 + 1], 20);
-        assert_eq!(pf.rgb[16 * 3 + 2], 30);
+        assert_eq!(pf[16 * 3], 10);
+        assert_eq!(pf[16 * 3 + 1], 20);
+        assert_eq!(pf[16 * 3 + 2], 30);
     }
 
     #[test]
@@ -606,13 +460,13 @@ mod tests {
             p
         };
 
-        let mut rgb = vec![0u8; 25 * 3];
+        let mut rgb = [0u8; 25 * 3];
         rgb[0] = 255; // LED 0 R
         rgb[3] = 0;
         rgb[4] = 255;
         rgb[5] = 0; // LED 1 = green
 
-        let frame = PanelFrame { rgb, num_leds: 25 };
+        let frame = rgb;
         let packed = pack_graphic(&frame, &palette);
 
         // LED 0 → index 0 in high nibble, LED 1 → index 1 in low nibble.
@@ -725,13 +579,13 @@ mod tests {
     #[test]
     fn palette_max_15_colors() {
         // Create frames with 16 distinct non-black colors.
-        let mut rgb = vec![0u8; 25 * 3];
+        let mut rgb = [0u8; 25 * 3];
         for i in 0..16 {
             rgb[i * 3] = (i + 1) as u8; // distinct non-zero R values
             rgb[i * 3 + 1] = 0;
             rgb[i * 3 + 2] = 0;
         }
-        let frame = PanelFrame { rgb, num_leds: 25 };
+        let frame = rgb;
         let result = build_palette(&[frame]);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("too many colors"));
@@ -739,59 +593,27 @@ mod tests {
 
     // ─── Test GIF Generation Helper ─────────────────────────────────────────
 
-    fn create_test_gif(width: u32, height: u32) -> Vec<u8> {
-        use image::codecs::gif::GifEncoder;
-        use image::{Frame, Rgba, RgbaImage};
-        use std::io::Cursor;
-
-        let mut img = RgbaImage::new(width, height);
-        for y in 0..height {
-            for x in 0..width {
-                img.put_pixel(
-                    x,
-                    y,
-                    Rgba([((x * 10) % 256) as u8, ((y * 10) % 256) as u8, 0, 255]),
-                );
-            }
-        }
-
-        let mut buf = Cursor::new(Vec::new());
-        {
-            let mut encoder = GifEncoder::new(&mut buf);
-            let frame = Frame::new(img);
-            encoder.encode_frames(std::iter::once(frame)).unwrap();
-        }
-        buf.into_inner()
+    #[test]
+    fn missing_trailer_keeps_complete_frames_without_retrying_eof() {
+        let mut bytes = create_test_gif_simple(23, 24);
+        assert_eq!(bytes.pop(), Some(0x3b));
+        let mut state = AnimationState::new();
+        state.load(&bytes, 0, LightsType::Released).unwrap();
+        assert_eq!(state.animations[0][0].as_ref().unwrap().frames.len(), 1);
     }
 
-    /// Creates a GIF with very few colors (suitable for upload palette limit).
+    fn create_test_gif(width: u32, height: u32) -> Vec<u8> {
+        let colors = (0..=255).map(|i| [i, i / 2, 0]).collect();
+        let indices = (0..width * height).map(|i| i as u8).collect();
+        crate::gif_fixture::encode((width, height), [(colors, indices, 0)])
+    }
+
     fn create_test_gif_simple(width: u32, height: u32) -> Vec<u8> {
-        use image::codecs::gif::GifEncoder;
-        use image::{Frame, Rgba, RgbaImage};
-        use std::io::Cursor;
-
-        let mut img = RgbaImage::new(width, height);
-        // Use only 3 colors: red, green, black.
-        for y in 0..height {
-            for x in 0..width {
-                let color = if (x + y) % 3 == 0 {
-                    Rgba([255, 0, 0, 255])
-                } else if (x + y) % 3 == 1 {
-                    Rgba([0, 255, 0, 255])
-                } else {
-                    Rgba([0, 0, 0, 255])
-                };
-                img.put_pixel(x, y, color);
-            }
-        }
-
-        let mut buf = Cursor::new(Vec::new());
-        {
-            let mut encoder = GifEncoder::new(&mut buf);
-            let frame = Frame::new(img);
-            encoder.encode_frames(std::iter::once(frame)).unwrap();
-        }
-        buf.into_inner()
+        let colors = vec![[255, 0, 0], [0, 255, 0], [0; 3]];
+        let indices = (0..width * height)
+            .map(|i| ((i % width + i / width) % 3) as u8)
+            .collect();
+        crate::gif_fixture::encode((width, height), [(colors, indices, 0)])
     }
 
     #[test]

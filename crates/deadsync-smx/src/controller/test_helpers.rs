@@ -3,16 +3,16 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use crate::connection::{HidDevice, HidDeviceInfo, HidEnumerator};
-use crate::error::SmxError;
-use crate::protocol::{HID_REPORT_INPUT_STATE, PACKET_FLAG_DEVICE_INFO, SERIAL_SIZE};
+use crate::controller::connection::{HidDevice, HidDeviceInfo, HidEnumerator};
+use crate::controller::error::SmxError;
+use crate::controller::protocol::{HID_REPORT_INPUT_STATE, PACKET_FLAG_DEVICE_INFO, SERIAL_SIZE};
 
 // Re-exported for integration/replay tests that inspect raw HID writes.
-pub use crate::protocol::HID_REPORT_COMMAND;
-pub use crate::protocol::HID_REPORT_DATA;
-pub use crate::protocol::PACKET_FLAG_END_OF_COMMAND;
-pub use crate::protocol::PACKET_FLAG_HOST_CMD_FINISHED;
-pub use crate::protocol::PACKET_FLAG_START_OF_COMMAND;
+pub use crate::controller::protocol::HID_REPORT_COMMAND;
+pub use crate::controller::protocol::HID_REPORT_DATA;
+pub use crate::controller::protocol::PACKET_FLAG_END_OF_COMMAND;
+pub use crate::controller::protocol::PACKET_FLAG_HOST_CMD_FINISHED;
+pub use crate::controller::protocol::PACKET_FLAG_START_OF_COMMAND;
 
 /// Thread-safe fake HID device for testing.
 /// Supports auto-responding to commands (for full-stack manager tests).
@@ -93,11 +93,6 @@ impl FakeDevice {
         self.inner.lock().unwrap().writes.clone()
     }
 
-    /// Clear captured writes.
-    pub fn clear_writes(&self) {
-        self.inner.lock().unwrap().writes.clear();
-    }
-
     /// Set whether reads should fail.
     pub fn set_fail_reads(&self, fail: bool) {
         self.inner.lock().unwrap().fail_reads = fail;
@@ -106,11 +101,6 @@ impl FakeDevice {
     /// Set whether writes should fail.
     pub fn set_fail_writes(&self, fail: bool) {
         self.inner.lock().unwrap().fail_writes = fail;
-    }
-
-    /// Set the config response packets returned when the device receives a 'g' or 'G' command.
-    pub fn set_config_response(&self, packets: Vec<Vec<u8>>) {
-        self.inner.lock().unwrap().config_response = Some(packets);
     }
 
     /// Queue a Report 3 (input state) packet.
@@ -148,16 +138,6 @@ impl FakeDevice {
         pkt[2] = payload.len() as u8;
         pkt[3..].copy_from_slice(payload);
         self.queue_read(pkt);
-    }
-
-    /// Queue a complete single-packet command response (START|END|HOST_CMD_FINISHED).
-    pub fn queue_command_response(&self, payload: &[u8]) {
-        self.queue_report6(
-            PACKET_FLAG_START_OF_COMMAND
-                | PACKET_FLAG_END_OF_COMMAND
-                | PACKET_FLAG_HOST_CMD_FINISHED,
-            payload,
-        );
     }
 }
 
@@ -314,20 +294,6 @@ fn make_config_response_packets(firmware: u16) -> Vec<Vec<u8>> {
     vec![pkt]
 }
 
-// ─── Test Utility ────────────────────────────────────────────────────────────
-
-/// Polls a condition until true or timeout (default 2s).
-pub fn wait_for(cond: impl Fn() -> bool, timeout_ms: u64) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    while !cond() {
-        if std::time::Instant::now() > deadline {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    true
-}
-
 // ─── .smxhid Capture File Parsing ────────────────────────────────────────────
 
 /// A single record from a .smxhid capture file.
@@ -381,7 +347,7 @@ pub fn load_hid_capture(path: &std::path::Path) -> Vec<HidCaptureRecord> {
     records
 }
 
-/// Replay HID device that feeds captured traffic back through the SDK.
+/// Replay HID device that feeds captured traffic back through the controller.
 ///
 /// Reads are gated by writes: reads recorded between write N-1 and write N
 /// become available only after N writes have occurred. Reads before the first
@@ -500,11 +466,6 @@ impl ReplayEnumerator {
         }
         Self { devices }
     }
-
-    /// Create from pre-built device list (allows sharing devices with test code).
-    pub fn from_devices(devices: Vec<(String, ReplayDevice)>) -> Self {
-        Self { devices }
-    }
 }
 
 impl HidEnumerator for ReplayEnumerator {
@@ -526,4 +487,48 @@ impl HidEnumerator for ReplayEnumerator {
         }
         Err(SmxError::NotConnected)
     }
+}
+
+#[test]
+fn separate_handles_record_and_replay_one_ordered_stream() {
+    use super::recorder::RecordingEnumerator;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("smx-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let fake = FakeDevice::default();
+    let source = FakeEnumerator::new(vec![("pad".into(), fake.clone())]);
+    let command = [HID_REPORT_COMMAND, 5, 1, b'x'];
+    let mut buffer = [0; 64];
+    {
+        let recorder = RecordingEnumerator::new(Box::new(source), &dir, false);
+        let reader = recorder.open("pad").unwrap();
+        let writer = recorder.open("pad").unwrap();
+        assert_eq!(writer.write(&command).unwrap(), command.len());
+        fake.queue_input_state(0x101);
+        assert_eq!(reader.read_timeout(&mut buffer, 1).unwrap(), 3);
+    }
+    let file = dir.join("device_0.smxhid");
+    let records = load_hid_capture(&file);
+    let replay = ReplayEnumerator::from_capture_dir(&dir);
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].record_type, b'W');
+    assert_eq!(records[0].data, command);
+    assert_eq!(records[1].record_type, b'R');
+    assert_eq!(records[1].data, [HID_REPORT_INPUT_STATE, 1, 1]);
+    assert!(records[0].timestamp_us <= records[1].timestamp_us);
+    let (path, device) = &replay.devices[0];
+    let reader = replay.open(path).unwrap();
+    let writer = replay.open(path).unwrap();
+    assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+    writer.write(&command).unwrap();
+    assert_eq!(device.get_actual_writes(), device.get_expected_writes());
+    buffer.fill(0);
+    assert_eq!(reader.read(&mut buffer).unwrap(), 3);
+    assert_eq!(&buffer[..3], records[1].data);
+    assert_eq!(reader.read(&mut buffer).unwrap(), 0);
 }

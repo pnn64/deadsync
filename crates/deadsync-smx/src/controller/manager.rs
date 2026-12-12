@@ -3,9 +3,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::connection::{self, HidEnumerator, NativeEnumerator, PollHandle};
-use crate::device::{SmxDevice, SmxEvent, SmxInfo};
-use crate::protocol::{
+use crate::controller::connection::{self, HidEnumerator, NativeEnumerator, PollHandle};
+use crate::controller::device::{SmxDevice, SmxEvent, SmxInfo};
+use crate::controller::protocol::{
     BYTES_PER_PAD_16, BYTES_PER_PAD_25, ENUMERATION_INTERVAL_SECONDS, LEGACY_LIGHTS_PAYLOAD_SIZE,
     LIGHTS_FRAME_INTERVAL, LIGHTS_LEGACY_COMMAND_DELAY, NUM_PANELS, PANEL_TEST_REFRESH_SECONDS,
     PLATFORM_STRIP_LEDS, SERIAL_SIZE, SMX_USB_PRODUCT_ID, SMX_USB_PRODUCT_STRING,
@@ -73,7 +73,7 @@ struct ManagerShared {
     // Main-thread loop cadence (ms); atomic for lock-free access from threads.
     main_thread_sleep_ms: AtomicI32,
     // Animation state.
-    animation: Mutex<crate::lights::AnimationState>,
+    animation: Mutex<crate::controller::lights::AnimationState>,
     anim_running: AtomicBool,
     anim_pause_until: Mutex<Option<Instant>>,
 }
@@ -122,12 +122,12 @@ impl SmxManager {
     /// `.smxhid` files directly into that directory (overwriting previous captures).
     pub fn start(
         callback: impl Fn(SmxEvent) + Send + Sync + 'static,
-    ) -> Result<Self, crate::error::SmxError> {
+    ) -> Result<Self, crate::controller::error::SmxError> {
         let enumerator: Box<dyn HidEnumerator> = {
             let real = Box::new(NativeEnumerator::new()?);
             match std::env::var("SMX_CAPTURE_DIR") {
                 Ok(raw) => match capture_dir_from_value(&raw) {
-                    Some(dir) => Box::new(crate::recorder::RecordingEnumerator::new(
+                    Some(dir) => Box::new(crate::controller::recorder::RecordingEnumerator::new(
                         real,
                         std::path::Path::new(dir),
                         false,
@@ -175,7 +175,7 @@ impl SmxManager {
             poll_threads: Mutex::new([None, None]),
             enumerator: Mutex::new(enumerator),
             main_thread_sleep_ms: AtomicI32::new(50),
-            animation: Mutex::new(crate::lights::AnimationState::new()),
+            animation: Mutex::new(crate::controller::lights::AnimationState::new()),
             anim_running: AtomicBool::new(false),
             anim_pause_until: Mutex::new(None),
         });
@@ -212,7 +212,7 @@ impl SmxManager {
     }
 
     /// Gets the current config for a pad.
-    pub fn get_config(&self, pad: usize) -> Option<crate::config::SmxConfig> {
+    pub fn get_config(&self, pad: usize) -> Option<crate::controller::config::SmxConfig> {
         if pad > 1 {
             return None;
         }
@@ -221,7 +221,7 @@ impl SmxManager {
     }
 
     /// Sets config for a pad.
-    pub fn set_config(&self, pad: usize, config: crate::config::SmxConfig) {
+    pub fn set_config(&self, pad: usize, config: crate::controller::config::SmxConfig) {
         if pad > 1 {
             return;
         }
@@ -339,23 +339,21 @@ impl SmxManager {
             return;
         }
         let mut state = self.shared.state.lock().unwrap();
-        for pad in 0..2 {
-            if !state.devices[pad].is_connected() {
+        for (pad, device) in state.devices.iter_mut().enumerate() {
+            if !device.is_connected() {
                 continue;
             }
-            let Some(config) = state.devices[pad].get_config() else {
+            let Some(config) = device.get_config() else {
                 continue;
             };
             if config.master_version < 4 {
                 continue;
             }
             let offset = pad * PLATFORM_STRIP_LEDS * 3;
-            let mut cmd = Vec::with_capacity(3 + PLATFORM_STRIP_LEDS * 3);
-            cmd.push(b'L');
-            cmd.push(0); // strip index
-            cmd.push(PLATFORM_STRIP_LEDS as u8);
-            cmd.extend_from_slice(&light_data[offset..offset + PLATFORM_STRIP_LEDS * 3]);
-            let conn = state.devices[pad].connection_mut().unwrap();
+            let mut cmd = [0; 3 + PLATFORM_STRIP_LEDS * 3];
+            cmd[..3].copy_from_slice(&[b'L', 0, PLATFORM_STRIP_LEDS as u8]);
+            cmd[3..].copy_from_slice(&light_data[offset..offset + PLATFORM_STRIP_LEDS * 3]);
+            let conn = device.connection_mut().unwrap();
             conn.send_command(&cmd, None);
         }
     }
@@ -380,7 +378,10 @@ impl SmxManager {
         // Pause auto-animation when lights are set directly.
         if self.shared.anim_running.load(Ordering::Relaxed) {
             *self.shared.anim_pause_until.lock().unwrap() = Some(
-                Instant::now() + Duration::from_secs_f64(crate::protocol::ANIMATION_PAUSE_DURATION),
+                Instant::now()
+                    + Duration::from_secs_f64(
+                        crate::controller::protocol::ANIMATION_PAUSE_DURATION,
+                    ),
             );
         }
         let mut state = self.shared.state.lock().unwrap();
@@ -394,7 +395,7 @@ impl SmxManager {
         &self,
         gif_data: &[u8],
         pad: usize,
-        lights_type: crate::lights::LightsType,
+        lights_type: crate::controller::lights::LightsType,
     ) -> Result<(), &'static str> {
         let mut anim = self.shared.animation.lock().unwrap();
         anim.load(gif_data, pad, lights_type)
@@ -446,7 +447,7 @@ impl SmxManager {
         &self,
         pad: usize,
         cmd: &[u8],
-        callback: Option<crate::connection::CommandCallback>,
+        callback: Option<crate::controller::connection::CommandCallback>,
     ) {
         if pad > 1 {
             return;
@@ -458,7 +459,7 @@ impl SmxManager {
     }
 
     /// Sets sensor test mode for a pad.
-    pub fn set_test_mode(&self, pad: usize, mode: crate::device::SensorTestMode) {
+    pub fn set_test_mode(&self, pad: usize, mode: crate::controller::device::SensorTestMode) {
         if pad > 1 {
             return;
         }
@@ -467,7 +468,7 @@ impl SmxManager {
     }
 
     /// Gets sensor test data for a pad.
-    pub fn get_test_data(&self, pad: usize) -> Option<crate::device::SensorTestData> {
+    pub fn get_test_data(&self, pad: usize) -> Option<crate::controller::device::SensorTestData> {
         if pad > 1 {
             return None;
         }
@@ -509,7 +510,7 @@ impl Drop for SmxManager {
 /// the device and reaps this thread).
 fn pad_poll_loop(poll: PollHandle, stop: Arc<AtomicBool>, shared: Arc<ManagerShared>) {
     while !stop.load(Ordering::Relaxed) && !shared.shutdown.load(Ordering::Relaxed) {
-        let buffered_report6 = poll.poll(crate::protocol::POLL_READ_TIMEOUT_MS);
+        let buffered_report6 = poll.poll(crate::controller::protocol::POLL_READ_TIMEOUT_MS);
         // Input changes already fired via the inline callback; wake the main
         // thread only to process buffered Report 6 data or a read error promptly.
         if buffered_report6 || poll.has_read_error() {
@@ -541,7 +542,8 @@ fn animation_thread_loop(shared: Arc<ManagerShared>) {
         // Get input states and build frame.
         let (input_states, has_animation) = {
             let state = shared.state.lock().unwrap();
-            let _hold = crate::profile::hold(crate::profile::Site::AnimInputs);
+            let _hold =
+                crate::controller::profile::hold(crate::controller::profile::Site::AnimInputs);
             let inputs = [
                 state.devices[0].input_state(),
                 state.devices[1].input_state(),
@@ -563,7 +565,8 @@ fn animation_thread_loop(shared: Arc<ManagerShared>) {
         // Send lights (bypasses the pause logic by going directly to set_lights_inner).
         {
             let mut state = shared.state.lock().unwrap();
-            let _hold = crate::profile::hold(crate::profile::Site::AnimLights);
+            let _hold =
+                crate::controller::profile::hold(crate::controller::profile::Site::AnimLights);
             set_lights_inner(&mut state, &frame, [true; 2]);
         }
         shared.wake.notify_all();
@@ -578,13 +581,14 @@ fn animation_thread_loop(shared: Arc<ManagerShared>) {
 
 fn main_thread_loop(shared: Arc<ManagerShared>) {
     while !shared.shutdown.load(Ordering::Relaxed) {
-        crate::profile::maybe_report();
+        crate::controller::profile::maybe_report();
         // Attempt connections (releases state lock during enumeration).
         attempt_connections(&shared);
 
         let wait_ms = {
             let mut state = shared.state.lock().unwrap();
-            let _hold = crate::profile::hold(crate::profile::Site::MainUpdate);
+            let _hold =
+                crate::controller::profile::hold(crate::controller::profile::Site::MainUpdate);
 
             let was_connected = [
                 state.devices[0].is_connected(),
@@ -592,10 +596,10 @@ fn main_thread_loop(shared: Arc<ManagerShared>) {
             ];
 
             // Update devices.
-            for i in 0..2 {
-                if let Err(e) = state.devices[i].update() {
-                    log::error!("Device {i} error: {e}");
-                    state.devices[i].close();
+            for (i, device) in state.devices.iter_mut().enumerate() {
+                if let Err(e) = device.update() {
+                    deadlib_log::error!("Device {i} error: {e}");
+                    device.close();
                     // Reap this pad's poll thread. It set the read error and is
                     // already exiting, so the join returns promptly.
                     let thread = shared.poll_threads.lock().unwrap()[i].take();
@@ -666,8 +670,8 @@ fn main_thread_loop(shared: Arc<ManagerShared>) {
             // request is due so polling holds its target rate (a coarse fixed
             // poll interval would round the period up, e.g. a 33ms target served
             // on 20ms ticks lands at 40ms => ~25Hz instead of ~30Hz).
-            for pad in 0..2 {
-                if let Some(secs) = state.devices[pad].next_sensor_request_in_secs() {
+            for device in &state.devices {
+                if let Some(secs) = device.next_sensor_request_in_secs() {
                     let ms = (secs * 1000.0).ceil() as u64;
                     wait = wait.min(ms.max(1));
                 }
@@ -689,7 +693,8 @@ fn attempt_connections(shared: &Arc<ManagerShared>) {
     // Check if we should enumerate (rate limit + slot availability).
     {
         let state = shared.state.lock().unwrap();
-        let _hold = crate::profile::hold(crate::profile::Site::ConnectCheck);
+        let _hold =
+            crate::controller::profile::hold(crate::controller::profile::Site::ConnectCheck);
         let has_slot =
             state.devices[0].connection().is_none() || state.devices[1].connection().is_none();
         if !has_slot {
@@ -712,7 +717,7 @@ fn attempt_connections(shared: &Arc<ManagerShared>) {
 
     // Re-acquire state lock for connection setup.
     let mut state = shared.state.lock().unwrap();
-    let _hold = crate::profile::hold(crate::profile::Site::ConnectSetup);
+    let _hold = crate::controller::profile::hold(crate::controller::profile::Site::ConnectSetup);
     state.last_enumeration = Some(Instant::now());
 
     // Clear failed paths that are no longer in the enumeration (device was unplugged).
@@ -746,7 +751,7 @@ fn attempt_connections(shared: &Arc<ManagerShared>) {
             break;
         };
 
-        log::info!("Opening SMX device: {}", dev_info.path);
+        deadlib_log::info!("Opening SMX device: {}", dev_info.path);
         // Open the path twice: a dedicated read handle for the poll thread and a
         // dedicated write handle for the main thread, so a read never waits
         // behind a blocking write. (macOS needs the macos-shared-device feature
@@ -759,7 +764,7 @@ fn attempt_connections(shared: &Arc<ManagerShared>) {
             let read_device = match enumerator.open(&dev_info.path) {
                 Ok(d) => d,
                 Err(e) => {
-                    log::error!("Error opening device {} (read): {e}", dev_info.path);
+                    deadlib_log::error!("Error opening device {} (read): {e}", dev_info.path);
                     state.failed_paths.push(dev_info.path.clone());
                     continue;
                 }
@@ -772,7 +777,7 @@ fn attempt_connections(shared: &Arc<ManagerShared>) {
             let write_device = match enumerator.open(&dev_info.path) {
                 Ok(d) => d,
                 Err(e) => {
-                    log::warn!(
+                    deadlib_log::warn!(
                         "Write-handle open failed for {} (read handle dropped, will retry): {e}",
                         dev_info.path
                     );
@@ -837,7 +842,7 @@ fn attempt_connections(shared: &Arc<ManagerShared>) {
                 threads[slot_idx] = Some(PollThread { stop, handle });
             }
             Err(e) => {
-                log::error!("Error setting up connection: {e}");
+                deadlib_log::error!("Error setting up connection: {e}");
             }
         }
     }
@@ -975,6 +980,62 @@ fn update_panel_test_mode(state: &mut ManagerState) {
 
 // ─── Lights ──────────────────────────────────────────────────────────────────
 
+// Each enabled pad receives three commands. The first carries the
+// inner 9 LEDs (black for a 16-LED source), then two outer 8-LED rows.
+type LightCommands = ([[[u8; 256]; 2]; 3], [[usize; 2]; 3]);
+
+fn pack_lights(light_data: &[u8], pads: [bool; 2]) -> LightCommands {
+    let mut cmds = [[[0; 256]; 2]; 3];
+    let mut lens = [[0; 2]; 3];
+    let stride = light_data.len() / 2;
+    let per_panel = stride / NUM_PANELS;
+    let [inner, top, bottom] = &mut cmds;
+    for (pad, enabled) in pads.into_iter().enumerate() {
+        if !enabled {
+            continue;
+        }
+        let data = &light_data[pad * stride..(pad + 1) * stride];
+        for (p, pixels) in data.chunks_exact(per_panel).enumerate() {
+            let row = 1 + p * 24;
+            scale_into(&mut top[pad][row..row + 24], &pixels[..24]);
+            scale_into(&mut bottom[pad][row..row + 24], &pixels[24..48]);
+            if per_panel == 75 {
+                let base = 1 + p * 27;
+                scale_into(&mut inner[pad][base..base + 27], &pixels[48..]);
+            }
+        }
+        for (i, (cmd, id, n)) in [
+            (&mut inner[pad], b'4', 27),
+            (&mut top[pad], b'2', 24),
+            (&mut bottom[pad], b'3', 24),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cmd[0] = id;
+            cmd[1 + NUM_PANELS * n] = b'\n';
+            lens[i][pad] = 2 + NUM_PANELS * n;
+        }
+    }
+    (cmds, lens)
+}
+
+#[inline]
+fn scale_into(out: &mut [u8], input: &[u8]) {
+    const TABLE: [u8; 256] = {
+        let mut values = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            values[i] = super::lights::scale_color(i as u8);
+            i += 1;
+        }
+        values
+    };
+    for (dst, &src) in out.iter_mut().zip(input) {
+        *dst = TABLE[usize::from(src)]
+    }
+}
+
 #[allow(clippy::needless_range_loop)]
 /// Builds and queues the lights commands for the pads selected by `pads`.
 ///
@@ -987,76 +1048,10 @@ fn set_lights_inner(state: &mut ManagerState, light_data: &[u8], pads: [bool; 2]
         return;
     }
 
-    let bytes_per_pad = if light_data.len() == 2 * BYTES_PER_PAD_16 {
-        BYTES_PER_PAD_16
-    } else if light_data.len() == 2 * BYTES_PER_PAD_25 {
-        BYTES_PER_PAD_25
-    } else {
+    if light_data.len() != 2 * BYTES_PER_PAD_16 && light_data.len() != 2 * BYTES_PER_PAD_25 {
         return;
-    };
-
-    // Build 3 commands per pad into stack buffers.
-    // cmd '4' (inner 3x3): max 1 + 9*9*3 + 1 = 245 bytes
-    // cmd '2' (top half):  max 1 + 9*8*3 + 1 = 218 bytes
-    // cmd '3' (bottom half): same as '2'
-    let mut cmds = [[[0u8; 256]; 2]; 3];
-    let mut cmd_lens = [[0usize; 2]; 3];
-
-    for pad in 0..2 {
-        if !pads[pad] {
-            continue;
-        }
-        let pad_data = &light_data[pad * bytes_per_pad..(pad + 1) * bytes_per_pad];
-
-        let mut len4 = 0usize;
-        let mut len2 = 0usize;
-        let mut len3 = 0usize;
-
-        cmds[0][pad][len4] = b'4';
-        len4 += 1;
-        cmds[1][pad][len2] = b'2';
-        len2 += 1;
-        cmds[2][pad][len3] = b'3';
-        len3 += 1;
-
-        let mut input_idx = 0;
-        for _panel in 0..NUM_PANELS {
-            for byte_idx in 0..4 * 4 * 3 {
-                let color = crate::lights::scale_color(pad_data[input_idx]);
-                input_idx += 1;
-                if byte_idx < 4 * 2 * 3 {
-                    cmds[1][pad][len2] = color;
-                    len2 += 1;
-                } else {
-                    cmds[2][pad][len3] = color;
-                    len3 += 1;
-                }
-            }
-            if bytes_per_pad == BYTES_PER_PAD_25 {
-                for _ in 0..3 * 3 * 3 {
-                    cmds[0][pad][len4] = crate::lights::scale_color(pad_data[input_idx]);
-                    len4 += 1;
-                    input_idx += 1;
-                }
-            } else {
-                for _ in 0..3 * 3 * 3 {
-                    cmds[0][pad][len4] = 0;
-                    len4 += 1;
-                }
-            }
-        }
-
-        cmds[0][pad][len4] = b'\n';
-        len4 += 1;
-        cmds[1][pad][len2] = b'\n';
-        len2 += 1;
-        cmds[2][pad][len3] = b'\n';
-        len3 += 1;
-
-        cmd_lens[0][pad] = len4;
-        cmd_lens[1][pad] = len2;
-        cmd_lens[2][pad] = len3;
     }
+    let (cmds, cmd_lens) = pack_lights(light_data, pads);
 
     // Rate limiting: replace last 3 pending if full, otherwise append.
     let now = Instant::now();
@@ -1204,7 +1199,7 @@ fn generate_serial() -> [u8; SERIAL_SIZE] {
 #[cfg(test)]
 mod tests {
     use super::{capture_dir_from_value, override_should_swap};
-    use crate::device::SmxInfo;
+    use crate::controller::device::SmxInfo;
 
     #[test]
     fn capture_dir_trims_and_rejects_empty() {

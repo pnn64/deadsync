@@ -39,7 +39,6 @@ members = [
     "crates/deadsync-gameplay",
     "crates/deadlib-ble",
     "crates/deadlib-hid",
-    "crates/deadsync-smx/sdk",
     "crates/deadlib-serial",
     "crates/deadsync-heart-rate",
     "crates/deadsync-import",

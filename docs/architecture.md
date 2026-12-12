@@ -198,8 +198,10 @@ theme to describe an input or store a setting:
 - `deadlib-hid` owns HID discovery, independent handles, reports and descriptors
   for FSR, RE:Flex, lights and StepManiaX. It has no Cargo dependencies and
   calls Windows HID, Linux hidraw, macOS IOHID or the FreeBSD base USB library.
-  The MIT-licensed StepManiaX SDK library lives in `deadsync-smx/sdk` so it can
-  use the same transport without a registry patch. The
+  The internal controller in `deadsync-smx/src/controller` handles StepManiaX
+  input, sensor reports, pad configuration, lighting and capture. It uses
+  `deadlib-hid` and the same GIF decoder as the game. See the
+  [SMX comparison](performance/2026-12-12-native-smx.md) and the
   [HID comparison](performance/2026-12-12-native-hid.md) covers discovery,
   report handling and allocation growth.
 - `deadlib-ble` owns Bluetooth Low Energy discovery, connection setup,

@@ -1,10 +1,9 @@
 # StepManiaX (SMX) Pad Support
 
-DeadSync can talk to StepManiaX dance pads directly over USB (via the
-[`rustmaniax-sdk`](https://crates.io/crates/rustmaniax-sdk) crate), use them as
-gameplay input on every platform, and read/edit/store their sensor thresholds —
-either as a one-off tuning or as named **pad config profiles** that DeadSync
-re-applies automatically.
+DeadSync talks to StepManiaX dance pads over USB through `deadsync-smx`
+and `deadlib-hid`. You can use them for gameplay on every platform, adjust
+their sensor thresholds and save named **pad config profiles** that
+DeadSync reapplies automatically.
 
 This document covers the whole flow: enabling SMX, the two ways to configure a
 pad, the per-profile config system, how it's stored, the firmware/hardware
@@ -43,7 +42,7 @@ report.
 
 ## Why connect to the pads directly?
 
-Reading the pads through the SDK instead of as generic OS gamepad input buys two
+Reading the pads through the controller instead of as generic OS gamepad input buys two
 things you don't get otherwise:
 
 - **Readable input labels.** Each panel reports as a named SMX trigger (e.g.
@@ -67,7 +66,7 @@ things you don't get otherwise:
    (FSR/SMX pad config is gated behind this toggle; the SMX page and the FSR
    debug dump only appear when it's on.)
 3. Open **StepManiaX** and turn on **Use StepManiaX**.
-   - This change takes effect on the **next launch** — the SMX SDK and its event
+   - This change takes effect on the **next launch** — the SMX controller and its event
      listeners are wired once at startup (same as the gamepad-backend option).
 4. Restart DeadSync. Your pads now act as input, and **Configure Pads** (under
    Options → Input Options) shows their live sensor values.
@@ -83,7 +82,7 @@ FSRs** is on):
 | --- | --- | --- |
 | **Use StepManiaX** | No / Yes | Master switch for native SMX input. Applied on next launch. |
 | **DeadSync Manages Pad Config** | No / Yes | See [§3](#3-two-ways-to-configure-a-pad). When on, DeadSync writes a resolved config to each pad. |
-| **USB Polling** | 500–1000 µs (50 µs steps) | How often the SDK polls the pads over USB. Lower = more responsive, more CPU. Applied **live**. Default 1000 µs. |
+| **USB Polling** | 500–1000 µs (50 µs steps) | How often the controller polls the pads over USB. Lower = more responsive, more CPU. Applied **live**. Default 1000 µs. |
 | **Default Pad Config** | Low / Medium / High | Built-in sensitivity preset (matches the official SMX tool's presets). Used as the fallback when DeadSync manages config and nothing else resolves. |
 | **Pad Player** | Player 1 / Player 2 | Shown only when **one** pad is connected. Picks which player that lone pad is, overriding its jumper. See [§2a](#2a-which-pad-is-p1-vs-p2). |
 | **Assign Pads to Players** | (opens screen) | Shown only when **two** pads are connected. Press-a-panel flow to choose which physical pad is P1 vs P2. See [§2a](#2a-which-pad-is-p1-vs-p2). Its help text shows the current mapping live. |
@@ -98,14 +97,14 @@ assignment serials `SmxP1Serial` / `SmxP2Serial`).
 ## 2a. Which pad is P1 vs P2?
 
 By default each pad's **player side is decided by its hardware P1/P2 jumper**:
-the SDK orders the pads so the P1-jumpered pad is Player 1 and the P2-jumpered
+the controller orders the pads so the P1-jumpered pad is Player 1 and the P2-jumpered
 pad is Player 2. DeadSync keys both **input routing** and **pad-config profiles**
 off this slot order, so in the normal case there's nothing to do, and once two
 correctly-jumpered pads are seen the mapping is saved automatically.
 
 Two situations need a manual assignment:
 
-- **Both pads share a jumper** (e.g. both set to P1). The SDK can't tell them
+- **Both pads share a jumper** (e.g. both set to P1). The controller can't tell them
   apart, so the main Menu shows an amber *"both pads share a jumper, assign
   pads"* warning and the assignment screen auto-opens.
 - **Pads installed on the wrong sides** (jumpers are correct, but the pads are
@@ -116,7 +115,7 @@ want as **Player 1** (it lights **blue**), then the pad you want as **Player 2**
 (it lights **red**). The pressed pad's serial is pinned to that player slot, which
 overrides the jumper. **Swap P1/P2 Pads** does the same in one tap when both pads
 are connected. The assignment is stored by serial in `deadsync.ini`
-(`SmxP1Serial` / `SmxP2Serial`) and pushed to the SDK on launch, so it survives
+(`SmxP1Serial` / `SmxP2Serial`) and pushed to the controller on launch, so it survives
 reconnects and restarts.
 
 ### Single pad: which player?
@@ -316,7 +315,7 @@ DebounceMs=4
   target). **DefaultFor** is the set of pad serials this config is the default
   for; **GlobalDefault** is the fallback for pads without their own default.
 - The `Panel*` / `AutoCalibrationMaxTare` / `DebounceMs` keys are an opaque
-  threshold bag owned by the engine layer (see `engine::smx::PadConfigData`).
+  threshold bag owned by the engine layer (see `deadsync_smx::PadConfigData`).
 
 ---
 
@@ -342,11 +341,12 @@ rejected — the trace logs ([§9](#9-diagnostics--bug-reports)) say exactly why
 
 ## 8. Architecture (for contributors)
 
-Layered so the storage and UI never depend on the SDK or each other:
+Layered so the storage and UI never depend on the controller or each other:
 
 | Layer | Module | Responsibility |
 | --- | --- | --- |
-| Shared SDK manager | `engine::smx` | One process-wide `SmxManager`; routes pad/system events to listeners; encode/decode `PadConfigData`; presets; FSR-vs-load-cell detection. |
+| USB controller | `deadsync-smx/src/controller` | `SmxManager` handles HID input, configuration, lighting, animation and capture. |
+| Shared pad state | `deadsync-smx` | Routes events to listeners, converts `PadConfigData`, manages presets and detects the sensor type. |
 | Backend-agnostic pad model | `engine::input::fsr` (`smx.rs`, `fsrio.rs`) | Exposes every pad as a `PadView` (buttons/sensors/live values); applies threshold/sensor/recal/debounce edits to hardware. |
 | Config UI | `screens::pad_config` | The Configure Pads screen + Song Select overlay. Pure state machine over `PadView` + `InputEvent`; emits `PadCommand`s and `EditResult`s. |
 | Resolution controller | `app::pad_config_sync` + `App::apply_smx_managed_preset` | App-owned source of truth for which config is applied to each pad and the active marker; drains UI **intents**; the per-pad resolve signature. |
@@ -357,16 +357,16 @@ it queues `PadConfigIntent`s (`Override` / `Invalidate` / `RefreshList`) on the
 Song Select state that the app drains each frame. Markers, the resolve cache,
 and intents are all keyed by **pad slot (0/1)**, the one always-unambiguous key.
 
-Pad slot is the single source of truth for player side. The SDK orders the slots
+Pad slot is the single source of truth for player side. The controller orders the slots
 (slot 0 = P1, slot 1 = P2) from the jumper, or from the saved serial→player
 assignment when one is set (`SmxManager::set_player_assignment`, pushed at init
-and on change from `engine::smx`). Input routing and config→profile mapping both
+and on change from `deadsync_smx`). Input routing and config→profile mapping both
 key off the slot, so they never diverge even when two pads share a jumper. The
 assignment screen lives in `screens::smx_assign`; the App auto-saves a clean
 jumper-derived map and auto-prompts on an unresolved conflict
 (`App::reconcile_smx_assignment` / `maybe_autoprompt_smx_assign`).
 
-The `SmxManager` event callback fires while the SDK holds its internal lock, so
+The `SmxManager` event callback fires while the controller holds its internal lock, so
 the callback must never call back into the manager (it would deadlock the USB
 thread); identity (UUID/serial) is cached at connect and read from our own
 mutexes instead. See the comments in `engine/smx.rs`.
@@ -423,10 +423,10 @@ deadsync.exe
 The directory is **created automatically** if it doesn't exist — no need to
 create it manually.
 
-The SDK wraps the HID enumerator with a recorder that writes a **`.smxhid`**
+The controller wraps the HID enumerator with a recorder that writes a **`.smxhid`**
 file per opened device into that directory (overwriting previous captures),
 logging every read/write with timestamps. Reproduce the problem, quit, and send
-the `.smxhid` files — they can be replayed through the SDK to reproduce the
+the `.smxhid` files — they can be replayed through the controller test harness to reproduce the
 exact device behavior offline.
 
 > Leave `SMX_CAPTURE_DIR` unset for normal play; it's purely a debugging aid.

@@ -62,43 +62,61 @@ pub const POLL_READ_TIMEOUT_MS: i32 = 10;
 // Serial number size in bytes (raw binary, before hex encoding).
 pub const SERIAL_SIZE: usize = 16;
 
-/// Fragments a command payload into HID packets for transmission.
-///
-/// Each packet is 64 bytes: [report_id=0x05][flags][payload_len][payload...][zero padding].
-/// The first packet has START_OF_COMMAND set, the last has END_OF_COMMAND set.
-/// A single-packet command has both flags set.
-pub fn build_command_packets(cmd: &[u8]) -> Vec<[u8; HID_PACKET_SIZE]> {
-    if cmd.is_empty() {
-        // Empty command still needs one packet with both flags.
-        let mut packet = [0u8; HID_PACKET_SIZE];
-        packet[0] = HID_REPORT_COMMAND;
-        packet[1] = PACKET_FLAG_START_OF_COMMAND | PACKET_FLAG_END_OF_COMMAND;
-        packet[2] = 0;
-        return vec![packet];
-    }
+/// Retain packets for retry while the writer uses the same immutable data.
+/// Small sensor requests and device-info queries fit in one inline report.
+#[derive(Clone)]
+pub enum CommandPackets {
+    One([u8; HID_PACKET_SIZE]),
+    Many(std::sync::Arc<[[u8; HID_PACKET_SIZE]]>),
+}
 
-    let num_packets = cmd.len().div_ceil(HID_MAX_PAYLOAD_SIZE);
-    let mut packets = Vec::with_capacity(num_packets);
-
-    for (i, chunk) in cmd.chunks(HID_MAX_PAYLOAD_SIZE).enumerate() {
-        let mut packet = [0u8; HID_PACKET_SIZE];
-        packet[0] = HID_REPORT_COMMAND;
-
-        let mut flags = 0u8;
-        if i == 0 {
-            flags |= PACKET_FLAG_START_OF_COMMAND;
+impl std::ops::Deref for CommandPackets {
+    type Target = [[u8; HID_PACKET_SIZE]];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::One(p) => std::slice::from_ref(p),
+            Self::Many(p) => p,
         }
-        if i == num_packets - 1 {
-            flags |= PACKET_FLAG_END_OF_COMMAND;
-        }
-        packet[1] = flags;
-        packet[2] = chunk.len() as u8;
-        packet[3..3 + chunk.len()].copy_from_slice(chunk);
-
-        packets.push(packet);
     }
+}
 
-    packets
+#[inline]
+fn packet(flags: u8, chunk: &[u8]) -> [u8; HID_PACKET_SIZE] {
+    let mut packet = [0; HID_PACKET_SIZE];
+    packet[0] = HID_REPORT_COMMAND;
+    packet[1] = flags;
+    packet[2] = chunk.len() as u8;
+    packet[3..3 + chunk.len()].copy_from_slice(chunk);
+    packet
+}
+
+pub fn build_command_packets(cmd: &[u8]) -> CommandPackets {
+    if cmd.len() <= HID_MAX_PAYLOAD_SIZE {
+        return CommandPackets::One(packet(
+            PACKET_FLAG_START_OF_COMMAND | PACKET_FLAG_END_OF_COMMAND,
+            cmd,
+        ));
+    }
+    // Separate the tail even when it fills a whole packet. Only the tail
+    // needs zero padding. Fixed-size slices make the full reports cheap to copy.
+    let last = (cmd.len() - 1) / HID_MAX_PAYLOAD_SIZE;
+    let (body, tail) = cmd.split_at(last * HID_MAX_PAYLOAD_SIZE);
+    let (full, _) = body.as_chunks::<HID_MAX_PAYLOAD_SIZE>();
+    let first = packet(PACKET_FLAG_START_OF_COMMAND, &full[0]);
+    let end = packet(PACKET_FLAG_END_OF_COMMAND, tail);
+    // Outer LED rows use four reports, inner LEDs and configs use five.
+    // Keep an arbitrary-length path for custom and firmware commands.
+    use std::sync::Arc;
+    CommandPackets::Many(match &full[1..] {
+        [] => Arc::new([first, end]),
+        [a] => Arc::new([first, packet(0, a), end]),
+        [a, b] => Arc::new([first, packet(0, a), packet(0, b), end]),
+        [a, b, c] => Arc::new([first, packet(0, a), packet(0, b), packet(0, c), end]),
+        middle => std::iter::once(first)
+            .chain(middle.iter().map(|p| packet(0, p)))
+            .chain(std::iter::once(end))
+            .collect(),
+    })
 }
 
 /// Builds a device info request packet.
@@ -112,12 +130,12 @@ pub fn build_device_info_request() -> [u8; HID_PACKET_SIZE] {
 
 /// Result of parsing a single incoming Report 6 packet.
 #[derive(Debug)]
-pub enum ParsedPacket {
+pub enum ParsedPacket<'a> {
     /// Device info response (raw payload bytes).
-    DeviceInfo(Vec<u8>),
+    DeviceInfo(&'a [u8]),
     /// A fragment of a command response. Accumulate until `end_of_command` is true.
     Fragment {
-        payload: Vec<u8>,
+        payload: &'a [u8],
         start_of_command: bool,
         end_of_command: bool,
         host_cmd_finished: bool,
@@ -128,7 +146,7 @@ pub enum ParsedPacket {
 ///
 /// Expected format: [report_id=0x06][flags][payload_len][payload...]
 /// Returns None if the packet is too short or has wrong report ID.
-pub fn parse_report6(raw: &[u8]) -> Option<ParsedPacket> {
+pub fn parse_report6(raw: &[u8]) -> Option<ParsedPacket<'_>> {
     if raw.len() < 3 || raw[0] != HID_REPORT_DATA {
         return None;
     }
@@ -140,7 +158,7 @@ pub fn parse_report6(raw: &[u8]) -> Option<ParsedPacket> {
         return None;
     }
 
-    let payload = raw[3..3 + payload_len].to_vec();
+    let payload = &raw[3..3 + payload_len];
 
     if flags & PACKET_FLAG_DEVICE_INFO != 0 {
         Some(ParsedPacket::DeviceInfo(payload))
@@ -183,6 +201,15 @@ impl PacketReassembler {
                     self.current.clear();
                 }
 
+                // A full first fragment is normally followed by a configuration
+                // or sensor response. A one-byte size plus the command tag fits
+                // the entire configuration in at most 257 bytes.
+                if !end_of_command
+                    && self.current.is_empty()
+                    && payload.len() == HID_MAX_PAYLOAD_SIZE
+                {
+                    self.current.reserve_exact(2 + u8::MAX as usize);
+                }
                 self.current.extend_from_slice(payload);
 
                 if *end_of_command {
@@ -282,7 +309,7 @@ mod tests {
     fn reassemble_single_fragment() {
         let mut reassembler = PacketReassembler::new();
         let fragment = ParsedPacket::Fragment {
-            payload: vec![1, 2, 3],
+            payload: &[1, 2, 3],
             start_of_command: true,
             end_of_command: true,
             host_cmd_finished: false,
@@ -297,7 +324,7 @@ mod tests {
         let mut reassembler = PacketReassembler::new();
 
         reassembler.push(&ParsedPacket::Fragment {
-            payload: vec![1, 2],
+            payload: &[1, 2],
             start_of_command: true,
             end_of_command: false,
             host_cmd_finished: false,
@@ -305,7 +332,7 @@ mod tests {
         assert!(reassembler.take_completed().is_empty());
 
         reassembler.push(&ParsedPacket::Fragment {
-            payload: vec![3, 4],
+            payload: &[3, 4],
             start_of_command: false,
             end_of_command: true,
             host_cmd_finished: false,
@@ -320,7 +347,7 @@ mod tests {
 
         // Start a command but don't finish it.
         reassembler.push(&ParsedPacket::Fragment {
-            payload: vec![0xFF],
+            payload: &[0xFF],
             start_of_command: true,
             end_of_command: false,
             host_cmd_finished: false,
@@ -328,7 +355,7 @@ mod tests {
 
         // New start discards the partial.
         reassembler.push(&ParsedPacket::Fragment {
-            payload: vec![0xAA],
+            payload: &[0xAA],
             start_of_command: true,
             end_of_command: true,
             host_cmd_finished: false,
@@ -409,7 +436,7 @@ mod tests {
     fn reassembler_host_cmd_finished_returns_true() {
         let mut reassembler = PacketReassembler::new();
         let fragment = ParsedPacket::Fragment {
-            payload: vec![1],
+            payload: &[1],
             start_of_command: true,
             end_of_command: true,
             host_cmd_finished: true,
@@ -421,7 +448,7 @@ mod tests {
     #[test]
     fn reassembler_ignores_device_info() {
         let mut reassembler = PacketReassembler::new();
-        let result = reassembler.push(&ParsedPacket::DeviceInfo(vec![1, 2, 3]));
+        let result = reassembler.push(&ParsedPacket::DeviceInfo(&[1, 2, 3]));
         assert!(!result);
         assert!(reassembler.take_completed().is_empty());
     }

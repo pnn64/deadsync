@@ -1,11 +1,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use bytemuck::Zeroable;
-
-use crate::config::SmxConfig;
-use crate::connection::CommandHandle;
-use crate::protocol::{
+use crate::controller::config::SmxConfig;
+use crate::controller::connection::CommandHandle;
+use crate::controller::protocol::{
     CONFIG_WRITE_RATE_LIMIT_SECONDS, NUM_PANELS, SENSOR_TEST_REQUEST_INTERVAL_SECONDS,
     SENSOR_TEST_TIMEOUT_SECONDS,
 };
@@ -32,7 +30,7 @@ pub enum UpdateReason {
     SensorTestData,
 }
 
-/// Event emitted by the SDK with all relevant data attached.
+/// Event emitted by the controller with all relevant data attached.
 /// The callback receives this directly — no need to call back into the manager.
 #[derive(Clone, Debug)]
 pub enum SmxEvent {
@@ -92,8 +90,8 @@ impl SmxDevice {
             pad_index: Arc::new(std::sync::atomic::AtomicUsize::new(pad_index)),
             update_callback: None,
             connection: None,
-            config: SmxConfig::zeroed(),
-            wanted_config: SmxConfig::zeroed(),
+            config: SmxConfig::default(),
+            wanted_config: SmxConfig::default(),
             raw_old_config: Vec::new(),
             have_config: false,
             send_config: false,
@@ -123,14 +121,6 @@ impl SmxDevice {
 
     pub fn set_connection(&mut self, conn: CommandHandle) {
         self.connection = Some(conn);
-    }
-
-    pub fn take_connection(&mut self) -> Option<CommandHandle> {
-        self.connection.take()
-    }
-
-    pub fn has_connection(&self) -> bool {
-        self.connection.is_some()
     }
 
     pub fn connection(&self) -> Option<&CommandHandle> {
@@ -193,10 +183,6 @@ impl SmxDevice {
         self.sensor_test_mode = mode;
     }
 
-    pub fn is_sensor_test_active(&self) -> bool {
-        self.sensor_test_mode != SensorTestMode::Off
-    }
-
     /// Seconds until the next sensor-test request is due, for the main loop to
     /// time its wake precisely (so polling holds its target rate instead of being
     /// rounded up to a coarse poll interval). `None` when test mode is off.
@@ -256,7 +242,7 @@ impl SmxDevice {
     }
 
     /// Main update loop, called from the I/O thread.
-    pub fn update(&mut self) -> Result<(), crate::error::SmxError> {
+    pub fn update(&mut self) -> Result<(), crate::controller::error::SmxError> {
         let Some(conn) = &self.connection else {
             return Ok(());
         };
@@ -334,6 +320,19 @@ impl SmxDevice {
         }
     }
 
+    #[inline(never)]
+    fn load_legacy_config(&mut self, payload: &[u8]) {
+        self.raw_old_config.clear();
+        self.raw_old_config.extend_from_slice(payload);
+        if payload.len() >= size_of::<OldSmxConfig>() {
+            convert_to_new_config(payload, &mut self.config);
+        } else {
+            let mut padded = [0; size_of::<OldSmxConfig>()];
+            padded[..payload.len()].copy_from_slice(payload);
+            convert_to_new_config(&padded, &mut self.config);
+        }
+    }
+
     fn handle_config_packet(&mut self, buf: &[u8]) {
         if buf.len() < 2 {
             return;
@@ -346,19 +345,15 @@ impl SmxDevice {
 
         if buf[0] == b'g' {
             // Legacy config — convert to new format.
-            self.raw_old_config = payload.to_vec();
-            let mut padded = self.raw_old_config.clone();
-            padded.resize(size_of::<OldSmxConfig>(), 0);
-            convert_to_new_config(&padded, &mut self.config);
+            self.load_legacy_config(payload);
         } else {
-            // New config — copy directly.
-            let copy_len = size.min(size_of::<SmxConfig>());
-            let config_bytes: &mut [u8] = bytemuck::bytes_of_mut(&mut self.config);
-            config_bytes[..copy_len].copy_from_slice(&payload[..copy_len]);
+            self.config.update_from_wire(payload);
         }
 
         self.have_config = true;
-        self.call_update(UpdateReason::ConfigUpdated);
+        if self.update_callback.is_some() {
+            self.call_update(UpdateReason::ConfigUpdated);
+        }
     }
 
     fn send_config_if_needed(&mut self) {
@@ -380,7 +375,7 @@ impl SmxDevice {
         let fw = conn.device_info().firmware_version;
 
         let cmd_data = if fw >= 5 {
-            let config_bytes = bytemuck::bytes_of(&self.wanted_config);
+            let config_bytes = self.wanted_config.as_bytes();
             let mut data = Vec::with_capacity(2 + config_bytes.len());
             data.push(b'W');
             data.push(config_bytes.len() as u8);
@@ -538,9 +533,9 @@ fn parse_sensor_test_data(data: &[u16], firmware_version: u16) -> SensorTestData
         output.bad_sensor_input[panel][3] = (raw[0] >> 6) & 1 != 0;
 
         // Parse sensor values (i16 little-endian, bytes 1-8).
-        for s in 0..4 {
+        for (s, level) in output.sensor_level[panel].iter_mut().enumerate() {
             let offset = 1 + s * 2;
-            output.sensor_level[panel][s] = i16::from_le_bytes([raw[offset], raw[offset + 1]]);
+            *level = i16::from_le_bytes([raw[offset], raw[offset + 1]]);
         }
 
         // DIP switch and bad jumper flags (byte 9).
@@ -799,34 +794,65 @@ fn convert_to_old_config(new_config: &SmxConfig, old_data: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytemuck::Zeroable;
 
     #[test]
     fn sensor_test_signature_check() {
         // All zeros → sig2 should be 1 for valid data, so all-zero means invalid.
         let data = vec![0u16; 80];
         let result = parse_sensor_test_data(&data, 5);
+        assert!(!result.have_data_from_panel.contains(&true));
+    }
+
+    #[test]
+    fn interleaved_sensor_reports_preserve_signed_values_and_firmware_flags() {
+        let mut words = [0u16; 80];
         for panel in 0..NUM_PANELS {
-            assert!(!result.have_data_from_panel[panel]);
+            let mut raw = [0u8; 10];
+            raw[0] = 0b0100_1010;
+            raw[9] = 0b0110_0000 | panel as u8;
+            let levels = [i16::MIN, -(panel as i16), 1024, i16::MAX];
+            for (dst, level) in raw[1..9].chunks_exact_mut(2).zip(levels) {
+                dst.copy_from_slice(&level.to_le_bytes());
+            }
+            for (i, word) in words.iter_mut().enumerate() {
+                *word |= u16::from((raw[i / 8] >> (i % 8)) & 1) << panel;
+            }
+        }
+        let legacy = parse_sensor_test_data(&words, 4);
+        let fsr = parse_sensor_test_data(&words, 5);
+        for panel in 0..NUM_PANELS {
+            for report in [&legacy, &fsr] {
+                assert!(report.have_data_from_panel[panel]);
+                assert_eq!(
+                    report.sensor_level[panel],
+                    [i16::MIN, -(panel as i16), 1024, i16::MAX]
+                );
+                assert_eq!(report.dip_switch_per_panel[panel], panel as u8);
+                assert_eq!(report.bad_jumper[panel], [false, true, true, false]);
+            }
+            assert_eq!(legacy.bad_sensor_input[panel], [true, false, false, true]);
+            assert_eq!(fsr.bad_sensor_input[panel], [false; 4]);
         }
     }
 
     #[test]
     fn old_config_roundtrip() {
-        let mut config = SmxConfig::zeroed();
-        config.config_version = 3;
-        config.master_version = 4;
-        config.debounce_nodelay_ms = 100;
+        let mut config = SmxConfig {
+            config_version: 3,
+            master_version: 4,
+            debounce_nodelay_ms: 100,
+            debounce_delay_ms: 200,
+            ..SmxConfig::default()
+        };
         config.panel_settings[7].load_cell_low_threshold = 42;
         config.panel_settings[0].load_cell_high_threshold = 99;
-        config.debounce_delay_ms = 200;
 
         let mut old_data = Vec::new();
         convert_to_old_config(&config, &mut old_data);
 
         let mut padded = old_data;
         padded.resize(size_of::<OldSmxConfig>(), 0);
-        let mut result = SmxConfig::zeroed();
+        let mut result = SmxConfig::default();
         convert_to_new_config(&padded, &mut result);
 
         let debounce_nodelay = result.debounce_nodelay_ms;
@@ -852,7 +878,7 @@ mod tests {
         unsafe { std::ptr::addr_of_mut!((*old_ptr).panel_threshold_7_low).write_unaligned(77) };
         unsafe { std::ptr::addr_of_mut!((*old_ptr).panel_threshold_0_low).write_unaligned(99) }; // v2 field — should NOT be copied
 
-        let mut config = SmxConfig::zeroed();
+        let mut config = SmxConfig::default();
         convert_to_new_config(&old, &mut config);
 
         let debounce = config.debounce_nodelay_ms;
@@ -876,7 +902,7 @@ mod tests {
         unsafe { std::ptr::addr_of_mut!((*old_ptr).panel_threshold_7_low).write_unaligned(50) };
         unsafe { std::ptr::addr_of_mut!((*old_ptr).panel_threshold_0_low).write_unaligned(88) }; // v2 field
 
-        let mut config = SmxConfig::zeroed();
+        let mut config = SmxConfig::default();
         convert_to_new_config(&old, &mut config);
 
         let t7 = config.panel_settings[7].load_cell_low_threshold;
@@ -903,7 +929,7 @@ mod tests {
         unsafe { std::ptr::addr_of_mut!((*old_ptr).panel_threshold_8_low).write_unaligned(80) };
         unsafe { std::ptr::addr_of_mut!((*old_ptr).debounce_delay_ms).write_unaligned(999) }; // v3 field
 
-        let mut config = SmxConfig::zeroed();
+        let mut config = SmxConfig::default();
         convert_to_new_config(&old, &mut config);
 
         assert_eq!(config.panel_settings[0].load_cell_low_threshold, 10);
@@ -924,7 +950,7 @@ mod tests {
         unsafe { std::ptr::addr_of_mut!((*old_ptr).debounce_delay_ms).write_unaligned(250) };
         unsafe { std::ptr::addr_of_mut!((*old_ptr).panel_threshold_0_low).write_unaligned(11) };
 
-        let mut config = SmxConfig::zeroed();
+        let mut config = SmxConfig::default();
         convert_to_new_config(&old, &mut config);
 
         let dd = config.debounce_delay_ms;
@@ -945,7 +971,7 @@ mod tests {
         unsafe { std::ptr::addr_of_mut!((*old_ptr).step_color[0]).write_unaligned(100) };
         unsafe { std::ptr::addr_of_mut!((*old_ptr).step_color[26]).write_unaligned(200) };
 
-        let mut config = SmxConfig::zeroed();
+        let mut config = SmxConfig::default();
         convert_to_new_config(&old, &mut config);
 
         assert_eq!(config.enabled_sensors, [0x1F, 0x0A, 0x00, 0xFF, 0x55]);
@@ -955,7 +981,7 @@ mod tests {
 
     #[test]
     fn convert_to_old_extends_small_buffer() {
-        let config = SmxConfig::zeroed();
+        let config = SmxConfig::default();
         let mut old_data = vec![0u8; 10]; // too small
         convert_to_old_config(&config, &mut old_data);
         assert!(old_data.len() >= 128);
@@ -970,14 +996,14 @@ mod tests {
     #[test]
     fn set_config_does_nothing_when_not_connected() {
         let mut device = SmxDevice::new(0);
-        device.set_config(SmxConfig::zeroed()); // should not panic
+        device.set_config(SmxConfig::default()); // should not panic
         assert!(device.get_config().is_none());
     }
 
     #[test]
     fn get_config_returns_pending_after_set() {
-        let fake = crate::test_helpers::FakeDevice::new_auto(false, 5);
-        let (poll, cmd) = crate::connection::open_connection(
+        let fake = crate::controller::test_helpers::FakeDevice::new_auto(false, 5);
+        let (poll, cmd) = crate::controller::connection::open_connection(
             "/dev/test".to_string(),
             Box::new(fake.clone()),
             Box::new(fake),
@@ -1028,8 +1054,8 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use crate::connection;
-    use crate::test_helpers::FakeDevice;
+    use crate::controller::connection;
+    use crate::controller::test_helpers::FakeDevice;
 
     #[test]
     fn device_connects_with_auto_fake() {
