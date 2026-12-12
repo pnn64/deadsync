@@ -238,7 +238,7 @@ pub fn resolve_extra(setting: &StepStatsExtra) -> ResolvedStepStatsExtra {
             if catalog().is_empty() {
                 ResolvedStepStatsExtra::None
             } else {
-                let index = (rand::random::<u64>() as usize) % catalog().len();
+                let index = (deadlib_random::random_u64() as usize) % catalog().len();
                 ResolvedStepStatsExtra::Gif(&catalog()[index])
             }
         }

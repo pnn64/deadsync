@@ -2446,7 +2446,7 @@ fn choose_random_song(state: &State, action: WheelRandomAction) -> Option<Arc<So
     state
         .random_song_pool
         .as_ref()?
-        .pick(preferred, section, rand::random())
+        .pick(preferred, section, deadlib_random::random_u64())
         .cloned()
 }
 

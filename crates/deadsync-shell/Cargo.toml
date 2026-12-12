@@ -47,7 +47,7 @@ deadsync-version = { path = "../deadsync-version" }
 deadlib-image = { path = "../deadlib-image" }
 deadlib-log = { path = "../deadlib-log" }
 null-or-die = { package = "null-or-die-core", git = "https://github.com/pnn64/null-or-die", branch = "main" }
-rand = "0.10.4"
+deadlib-random = { path = "../deadlib-random" }
 deadlib-collection = { path = "../deadlib-collection" }
 deadlib-net = { path = "../deadlib-net" }
 deadlib-window = { path = "../deadlib-window" }

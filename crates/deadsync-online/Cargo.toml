@@ -20,7 +20,7 @@ deadsync-simfile = { path = "../deadsync-simfile" }
 deadsync-version = { path = "../deadsync-version" }
 deadlib-os = { path = "../deadlib-os" }
 deadlib-log = { path = "../deadlib-log" }
-rand = "0.10.4"
+deadlib-random = { path = "../deadlib-random" }
 deadlib-archive = { path = "../deadlib-archive", features = ["zip"] }
 
 [dev-dependencies]

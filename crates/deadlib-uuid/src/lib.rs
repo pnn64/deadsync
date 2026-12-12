@@ -1,7 +1,10 @@
 //! Random and name-based identifiers for profiles and judgment palettes.
 //! The wire form is always 36 lowercase ASCII bytes, including four dashes.
 
+// Share the OS bindings without linking the thread RNG into UUID-only builds.
+#[path = "../../deadlib-random/src/entropy.rs"]
 mod random;
+const FAILURE: &str = "could not retrieve random bytes for uuid";
 mod sha1;
 
 use std::fmt;
