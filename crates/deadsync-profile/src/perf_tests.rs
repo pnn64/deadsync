@@ -5,6 +5,25 @@ use super::*;
 #[allow(dead_code)]
 pub(super) mod allocations;
 
+#[test]
+fn profile_guid_allocates_only_the_returned_string() {
+    // Initialize the platform entropy source before measuring steady-state draws.
+    drop(generate_profile_guid());
+    let (fresh, counts) = allocations::measure(generate_profile_guid);
+    assert_eq!(fresh.len(), 36);
+    assert_eq!((counts.allocs, counts.reallocs), (1, 0));
+    assert_eq!((counts.allocated_bytes, counts.peak_bytes), (36, 36));
+
+    let long = "ABCd".repeat(256);
+    for input in ["99F55B745304EBCF", "  99f55b745304ebcf  ", &long] {
+        let (guid, counts) = allocations::measure(|| profile_guid_from_itgmania_guid(input));
+        assert_eq!(guid.unwrap().len(), 36);
+        assert_eq!((counts.allocs, counts.reallocs), (1, 0));
+        assert_eq!((counts.allocated_bytes, counts.peak_bytes), (36, 36));
+    }
+    allocations::assert_no_churn(|| assert!(profile_guid_from_itgmania_guid("  ").is_none()));
+}
+
 const GUID: &str = "00000000-0000-4000-8000-000000000001";
 const STYLES: [PlayStyle; 6] = [
     PlayStyle::Single,
@@ -100,7 +119,7 @@ impl RuntimeFixture {
         Self {
             root: std::env::temp_dir().join(format!(
                 "deadsync-profile-ownership-{}",
-                uuid::Uuid::new_v4()
+                deadlib_uuid::Uuid::new_v4()
             )),
             session: std::mem::take(&mut *runtime_lock_session()),
             profiles: std::mem::replace(

@@ -1,11 +1,11 @@
 use crate::ini::borrowed_ini_sections;
 use crate::runtime::palette_path;
 use deadlib_render_core::color::Color;
+use deadlib_uuid::Uuid;
 use deadsync_core::color::{JudgmentColorRole, JudgmentPalette, JudgmentPalettePreset};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
-use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct JudgmentPaletteDefinition {
@@ -194,7 +194,7 @@ impl JudgmentPaletteCatalog {
         let palette = self
             .palette(source_id)
             .map_or_else(|| self.resolve(None), |definition| definition.palette);
-        let id = Uuid::new_v4().to_string();
+        let id = Uuid::new_v4().into_string();
         self.palettes.push(JudgmentPaletteDefinition {
             id: id.clone(),
             name,
@@ -384,6 +384,9 @@ mod tests {
     fn catalog_round_trip_preserves_custom_colors_and_order() {
         let mut catalog = JudgmentPaletteCatalog::new(PRESET);
         let first = catalog.create_palette("Warm", PRESET.id).unwrap();
+        assert_eq!(first.len(), 36);
+        assert_eq!(first.as_bytes()[14], b'4');
+        assert!(matches!(first.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
         catalog
             .set_color(
                 &first,

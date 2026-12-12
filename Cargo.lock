@@ -1081,6 +1081,10 @@ name = "deadlib-text"
 version = "0.1.0"
 
 [[package]]
+name = "deadlib-uuid"
+version = "0.1.0"
+
+[[package]]
 name = "deadlib-video"
 version = "0.1.0"
 dependencies = [
@@ -1253,10 +1257,10 @@ dependencies = [
  "deadlib-log",
  "deadlib-platform",
  "deadlib-render-core",
+ "deadlib-uuid",
  "deadsync-core",
  "deadsync-input",
  "null-or-die-core",
- "uuid",
 ]
 
 [[package]]
@@ -1406,11 +1410,11 @@ dependencies = [
  "deadlib-log",
  "deadlib-os",
  "deadlib-platform",
+ "deadlib-uuid",
  "deadsync-chart",
  "deadsync-core",
  "deadsync-rules",
  "deadsync-score",
- "uuid",
 ]
 
 [[package]]
@@ -3513,12 +3517,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha1_smol"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
-
-[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4134,18 +4132,6 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
-
-[[package]]
-name = "uuid"
-version = "1.29.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
-dependencies = [
- "getrandom 0.4.4",
- "js-sys",
- "sha1_smol",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "version_check"

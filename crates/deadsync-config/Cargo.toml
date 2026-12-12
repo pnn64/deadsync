@@ -11,8 +11,8 @@ deadlib-audio-core = { path = "../deadlib-audio-core" }
 deadsync-core = { path = "../deadsync-core" }
 deadsync-input = { path = "../deadsync-input" }
 deadlib-log = { path = "../deadlib-log" }
+deadlib-uuid = { path = "../deadlib-uuid" }
 null-or-die = { package = "null-or-die-core", git = "https://github.com/pnn64/null-or-die", branch = "main" }
-uuid = { version = "1.29.0", features = ["v4"] }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

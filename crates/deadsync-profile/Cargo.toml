@@ -10,7 +10,7 @@ deadlib-collection = { path = "../deadlib-collection" }
 deadlib-os = { path = "../deadlib-os" }
 deadlib-platform = { path = "../deadlib-platform" }
 deadlib-log = { path = "../deadlib-log" }
-uuid = { version = "1.29.0", features = ["v4", "v5"] }
+deadlib-uuid = { path = "../deadlib-uuid" }
 deadsync-rules = { path = "../deadsync-rules" }
 deadsync-score = { path = "../deadsync-score" }
 deadsync-chart = { path = "../deadsync-chart" }

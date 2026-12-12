@@ -5643,6 +5643,22 @@ fn software_presentation_is_owned_by_the_native_backend() {
 }
 
 #[test]
+fn profiles_and_palettes_use_dependency_free_native_uuids() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let package = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadlib-uuid\""))
+        .expect("native UUID package");
+    assert!(!package.contains("dependencies ="));
+    for owner in ["deadsync-profile", "deadsync-config"] {
+        let manifest = read_source(root.join(format!("crates/{owner}/Cargo.toml"))).unwrap();
+        assert!(manifest.contains("deadlib-uuid"));
+        assert!(!manifest.lines().any(|line| line.starts_with("uuid =")));
+    }
+}
+
+#[test]
 fn sha256_is_owned_by_dependency_free_deadlib_hash() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let lock = read_source(root.join("Cargo.lock")).unwrap();
