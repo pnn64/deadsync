@@ -14,7 +14,7 @@ use objc2_app_kit::{
     NSOpenGLPFAAllowOfflineRenderers, NSOpenGLPFAAlphaSize, NSOpenGLPFAColorSize,
     NSOpenGLPFADepthSize, NSOpenGLPFADoubleBuffer, NSOpenGLPFAMinimumPolicy,
     NSOpenGLPFAOpenGLProfile, NSOpenGLPFAStencilSize, NSOpenGLPixelFormat,
-    NSOpenGLProfileVersion4_1Core, NSView,
+    NSOpenGLProfileVersion4_1Core, NSOpenGLProfileVersionLegacy, NSView,
 };
 use std::{
     error::Error,
@@ -70,14 +70,23 @@ impl Context {
                 NSOpenGLProfileVersion4_1Core,
                 0,
             ];
-            // macOS only exposes desktop GL 3.3+ through the 4.1 core profile.
-            let format = unsafe {
-                NSOpenGLPixelFormat::initWithAttributes(
-                    NSOpenGLPixelFormat::alloc(),
-                    NonNull::from(&mut attributes[0]),
-                )
-            }
-            .ok_or_else(|| io::Error::other("No suitable CGL pixel format"))?;
+            let context = [NSOpenGLProfileVersion4_1Core, NSOpenGLProfileVersionLegacy]
+                .into_iter()
+                .find_map(|profile| {
+                    attributes[12] = profile;
+                    let format = unsafe {
+                        NSOpenGLPixelFormat::initWithAttributes(
+                            NSOpenGLPixelFormat::alloc(),
+                            NonNull::from(&mut attributes[0]),
+                        )
+                    }?;
+                    NSOpenGLContext::initWithFormat_shareContext(
+                        NSOpenGLContext::alloc(),
+                        &format,
+                        None,
+                    )
+                })
+                .ok_or_else(|| io::Error::other("No suitable CGL context"))?;
 
             view.setWantsBestResolutionOpenGLSurface(options.high_dpi_enabled);
             // Keep a layer-backed view from being converted underneath its GL
@@ -85,12 +94,6 @@ impl Context {
             if unsafe { NSAppKitVersionNumber }.floor() > NSAppKitVersionNumber10_12 {
                 view.setWantsLayer(true);
             }
-            let context = NSOpenGLContext::initWithFormat_shareContext(
-                NSOpenGLContext::alloc(),
-                &format,
-                None,
-            )
-            .ok_or_else(|| io::Error::other("Could not create NSOpenGLContext"))?;
             context.update(main);
             context.makeCurrentContext();
             context.setView(Some(&view), main);

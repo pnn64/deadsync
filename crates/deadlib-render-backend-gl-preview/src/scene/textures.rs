@@ -247,7 +247,7 @@ impl TextureArena {
                 asset.destroy(g);
                 return Err(Error::Unavailable("OpenGL texture allocation"));
             }
-            for_planes(data, |i, w, h, format, internal, bytes| unsafe {
+            for_planes(g, data, |i, w, h, format, internal, bytes| unsafe {
                 (g.bind_texture)(gl::TEXTURE_2D, image.names[i]);
                 let filter = match sampler.filter {
                     Filter::Nearest => gl::NEAREST,
@@ -302,7 +302,7 @@ impl TextureArena {
             .choose(completed)
             .ok_or(Error::Invalid("all texture versions still in flight"))?;
         let names = asset.images[version].names;
-        for_planes(u.data, |i, w, h, format, _, bytes| unsafe {
+        for_planes(g, u.data, |i, w, h, format, _, bytes| unsafe {
             (g.bind_texture)(gl::TEXTURE_2D, names[i]);
             // Native additive sampling inherits the most recently applied
             // primary sampler. Keep that logical state when changing copies.
@@ -345,7 +345,7 @@ impl TextureArena {
         }
     }
 }
-fn for_planes(data: TextureData<'_>, mut f: impl FnMut(usize, u32, u32, u32, i32, &[u8])) {
+fn for_planes(g: &Gl, data: TextureData<'_>, mut f: impl FnMut(usize, u32, u32, u32, i32, &[u8])) {
     match data {
         TextureData::Rgba {
             width,
@@ -360,9 +360,15 @@ fn for_planes(data: TextureData<'_>, mut f: impl FnMut(usize, u32, u32, u32, i32
             v,
             ..
         } => {
-            f(0, width, height, gl::RED, gl::R8, y);
-            f(1, width / 2, height / 2, gl::RED, gl::R8, u);
-            f(2, width / 2, height / 2, gl::RED, gl::R8, v);
+            // Luminance textures expose the plane in .r on GL 2.1.
+            let (format, internal) = if g.profile == gl::Profile::Compatibility {
+                (gl::LUMINANCE, gl::LUMINANCE as i32)
+            } else {
+                (gl::RED, gl::R8)
+            };
+            f(0, width, height, format, internal, y);
+            f(1, width / 2, height / 2, format, internal, u);
+            f(2, width / 2, height / 2, format, internal, v);
         }
     }
 }

@@ -1,55 +1,74 @@
-//! Minimal desktop OpenGL ABI. Resolve once for the lifetime of the context;
+//! Minimal OpenGL and GLES ABI. Resolve once for the lifetime of the context;
 //! platform loaders own the function addresses. GL APIENTRY is system ABI.
 use crate::{Error, Result};
 use std::ffi::{CStr, c_char, c_void};
 pub(crate) type Sync = *mut c_void;
-macro_rules! dispatch {
-    ($( $field:ident : $name:literal ($($arg:ty),*) $(-> $ret:ty)?; )*) => {
-        pub(crate) struct Gl {
-            $(pub $field: unsafe extern "system" fn($($arg),*) $(-> $ret)?,)*
-            pub buffer_storage: Option<unsafe extern "system" fn(u32,isize,*const c_void,u32)>,
-            pub draw_arrays_base_instance: Option<unsafe extern "system" fn(u32,i32,i32,i32,u32)>,
-            pub draw_base_instance: Option<unsafe extern "system" fn(u32,i32,u32,*const c_void,i32,u32)>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Profile {
+    Desktop,
+    Es,
+    Compatibility,
+}
+
+impl Profile {
+    // GL_MAJOR_VERSION is itself an invalid query before desktop GL 3.0.
+    fn parse(version: &str) -> Result<(Self, u32)> {
+        let es = version.strip_prefix("OpenGL ES ");
+        let mut parts = es.unwrap_or(version).split(|c: char| !c.is_ascii_digit());
+        let mut next = || parts.next().and_then(|n| n.parse::<u32>().ok());
+        match (es.is_some(), next(), next()) {
+            (true, Some(major @ 3..), Some(_)) => Ok((Self::Es, major)),
+            (false, Some(major @ 4..), Some(_)) | (false, Some(major @ 3), Some(3..)) => {
+                Ok((Self::Desktop, major))
+            }
+            (false, Some(major @ 3), Some(_)) | (false, Some(major @ 2), Some(1..)) => {
+                Ok((Self::Compatibility, major))
+            }
+            _ => Err(Error::Unavailable("desktop OpenGL 2.1 or OpenGL ES 3.0")),
         }
-        impl Gl {
-            /// Every non-null address must have the declared OpenGL ABI.
-            pub(crate) unsafe fn load(mut resolve: impl FnMut(&CStr)->*const c_void) -> Result<Self> {
+    }
+}
+
+macro_rules! table {
+    ($table:ident { $(pub $extra:ident: $ty:ty,)* }
+        $( $field:ident : $name:literal ($($arg:ty),*) $(-> $ret:ty)?; )*) => {
+        pub(crate) struct $table {
+            $(pub $extra: $ty,)*
+            $(pub $field: unsafe extern "system" fn($($arg),*) $(-> $ret)?,)*
+        }
+        impl $table {
+            unsafe fn resolve(resolve: &mut impl FnMut(&CStr)->*const c_void, $( $extra: $ty, )*) -> Result<Self> {
                 Ok(Self {
+                    $($extra,)*
                     $($field: {
                         let p=resolve(CStr::from_bytes_with_nul(concat!($name,"\0").as_bytes()).unwrap());
                         if p.is_null(){return Err(Error::Unavailable($name));}
                         unsafe {std::mem::transmute::<*const c_void,unsafe extern "system" fn($($arg),*) $(-> $ret)?>(p)}
                     },)*
-                    buffer_storage: {
-                        let p=resolve(c"glBufferStorage");
-                        if p.is_null(){None}else{Some(unsafe {std::mem::transmute::<*const c_void,unsafe extern "system" fn(u32,isize,*const c_void,u32)>(p)})}
-                    },
-                    draw_arrays_base_instance: {
-                        let p=resolve(c"glDrawArraysInstancedBaseInstance");
-                        if p.is_null(){None}else{Some(unsafe{std::mem::transmute::<*const c_void,unsafe extern "system" fn(u32,i32,i32,i32,u32)>(p)})}
-                    },
-                    draw_base_instance: {
-                        let p=resolve(c"glDrawElementsInstancedBaseInstance");
-                        if p.is_null(){None}else{Some(unsafe{std::mem::transmute::<*const c_void,unsafe extern "system" fn(u32,i32,u32,*const c_void,i32,u32)>(p)})}
-                    },
                 })
             }
         }
     }
 }
-dispatch! {
-    get_string: "glGetString"(u32) -> *const c_char;
+table! { Modern {
+    pub buffer_storage: Option<unsafe extern "system" fn(u32,isize,*const c_void,u32)>,
+    pub draw_arrays_base_instance: Option<unsafe extern "system" fn(u32,i32,i32,i32,u32)>,
+    pub draw_base_instance: Option<unsafe extern "system" fn(u32,i32,u32,*const c_void,i32,u32)>,
+}
     get_string_i: "glGetStringi"(u32,u32) -> *const c_char;
-    get_integer: "glGetIntegerv"(u32,*mut i32);
-    get_error: "glGetError"() -> u32;
-    enable: "glEnable"(u32);
-    disable: "glDisable"(u32);
-    viewport: "glViewport"(i32,i32,i32,i32);
-    clear_color: "glClearColor"(f32,f32,f32,f32);
-    clear: "glClear"(u32);
-    depth_mask: "glDepthMask"(u8);
-    depth_func: "glDepthFunc"(u32);
-    front_face: "glFrontFace"(u32);
+    map_buffer_range: "glMapBufferRange"(u32,isize,isize,u32) -> *mut c_void;
+    unmap_buffer: "glUnmapBuffer"(u32) -> u8;
+    gen_vaos: "glGenVertexArrays"(i32,*mut u32);
+    delete_vaos: "glDeleteVertexArrays"(i32,*const u32);
+    bind_vao: "glBindVertexArray"(u32);
+    attrib_divisor: "glVertexAttribDivisor"(u32,u32);
+    draw_arrays_instanced: "glDrawArraysInstanced"(u32,i32,i32,i32);
+    draw_elements_instanced: "glDrawElementsInstanced"(u32,i32,u32,*const c_void,i32);
+    fence: "glFenceSync"(u32,u32) -> Sync;
+    client_wait: "glClientWaitSync"(Sync,u32,u64) -> u32;
+    delete_sync: "glDeleteSync"(Sync);
+}
+table! { Framebuffers { pub float_texture: bool, }
     gen_framebuffers: "glGenFramebuffers"(i32,*mut u32);
     delete_framebuffers: "glDeleteFramebuffers"(i32,*const u32);
     bind_framebuffer: "glBindFramebuffer"(u32,u32);
@@ -60,7 +79,33 @@ dispatch! {
     bind_renderbuffer: "glBindRenderbuffer"(u32,u32);
     renderbuffer_storage: "glRenderbufferStorage"(u32,u32,i32,i32);
     framebuffer_renderbuffer: "glFramebufferRenderbuffer"(u32,u32,u32,u32);
-
+}
+table! { Timers {}
+    get_query: "glGetQueryiv"(u32,u32,*mut i32);
+    gen_queries: "glGenQueries"(i32,*mut u32);
+    delete_queries: "glDeleteQueries"(i32,*const u32);
+    begin_query: "glBeginQuery"(u32,u32);
+    end_query: "glEndQuery"(u32);
+    query_available: "glGetQueryObjectuiv"(u32,u32,*mut u32);
+    query_result: "glGetQueryObjectui64v"(u32,u32,*mut u64);
+}
+table! { Gl {
+    pub profile: Profile,
+    pub modern: Option<Modern>,
+    pub fb: Option<Framebuffers>,
+    pub timers: Option<Timers>,
+}
+    get_string: "glGetString"(u32) -> *const c_char;
+    get_integer: "glGetIntegerv"(u32,*mut i32);
+    get_error: "glGetError"() -> u32;
+    enable: "glEnable"(u32);
+    disable: "glDisable"(u32);
+    viewport: "glViewport"(i32,i32,i32,i32);
+    clear_color: "glClearColor"(f32,f32,f32,f32);
+    clear: "glClear"(u32);
+    depth_mask: "glDepthMask"(u8);
+    depth_func: "glDepthFunc"(u32);
+    front_face: "glFrontFace"(u32);
     color_mask: "glColorMask"(u8,u8,u8,u8);
     blend_func_separate: "glBlendFuncSeparate"(u32,u32,u32,u32);
     blend_equation: "glBlendEquation"(u32);
@@ -94,31 +139,102 @@ dispatch! {
     bind_buffer: "glBindBuffer"(u32,u32);
     buffer_data: "glBufferData"(u32,isize,*const c_void,u32);
     buffer_subdata: "glBufferSubData"(u32,isize,isize,*const c_void);
-    map_buffer_range: "glMapBufferRange"(u32,isize,isize,u32) -> *mut c_void;
-    unmap_buffer: "glUnmapBuffer"(u32) -> u8;
-    gen_vaos: "glGenVertexArrays"(i32,*mut u32);
-    delete_vaos: "glDeleteVertexArrays"(i32,*const u32);
-    bind_vao: "glBindVertexArray"(u32);
     attrib_pointer: "glVertexAttribPointer"(u32,i32,u32,u8,i32,*const c_void);
+    disable_attrib: "glDisableVertexAttribArray"(u32);
     enable_attrib: "glEnableVertexAttribArray"(u32);
-    attrib_divisor: "glVertexAttribDivisor"(u32,u32);
     draw_arrays: "glDrawArrays"(u32,i32,i32);
-    draw_arrays_instanced: "glDrawArraysInstanced"(u32,i32,i32,i32);
-    draw_elements_instanced: "glDrawElementsInstanced"(u32,i32,u32,*const c_void,i32);
-    fence: "glFenceSync"(u32,u32) -> Sync;
-    client_wait: "glClientWaitSync"(Sync,u32,u64) -> u32;
-    delete_sync: "glDeleteSync"(Sync);
     finish: "glFinish"();
-    get_query: "glGetQueryiv"(u32,u32,*mut i32);
-    gen_queries: "glGenQueries"(i32,*mut u32);
-    delete_queries: "glDeleteQueries"(i32,*const u32);
-    begin_query: "glBeginQuery"(u32,u32);
-    end_query: "glEndQuery"(u32);
-    query_available: "glGetQueryObjectuiv"(u32,u32,*mut u32);
-    query_result: "glGetQueryObjectui64v"(u32,u32,*mut u64);
     read_buffer: "glReadBuffer"(u32);
     read_pixels: "glReadPixels"(i32,i32,i32,i32,u32,u32,*mut c_void);
+    bind_attrib: "glBindAttribLocation"(u32,u32,*const c_char);
 }
+
+impl Gl {
+    /// Every non-null address must have the declared OpenGL ABI.
+    pub(crate) unsafe fn load(mut resolve: impl FnMut(&CStr) -> *const c_void) -> Result<Self> {
+        let address = resolve(c"glGetString");
+        if address.is_null() {
+            return Err(Error::Unavailable("glGetString"));
+        }
+        let string = unsafe {
+            std::mem::transmute::<*const c_void, unsafe extern "system" fn(u32) -> *const c_char>(
+                address,
+            )
+        };
+        let get = |key| {
+            let p = unsafe { string(key) };
+            if p.is_null() {
+                ""
+            } else {
+                unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
+            }
+        };
+        let (profile, major) = Profile::parse(get(VERSION))?;
+        let modern = if profile == Profile::Compatibility {
+            None
+        } else {
+            macro_rules! optional {
+                ($name:expr, $ty:ty) => {{
+                    let p = resolve($name);
+                    if profile != Profile::Desktop || p.is_null() {
+                        None
+                    } else {
+                        Some(unsafe { std::mem::transmute::<*const c_void, $ty>(p) })
+                    }
+                }};
+            }
+            let storage = optional!(
+                c"glBufferStorage",
+                unsafe extern "system" fn(u32, isize, *const c_void, u32)
+            );
+            let arrays = optional!(
+                c"glDrawArraysInstancedBaseInstance",
+                unsafe extern "system" fn(u32, i32, i32, i32, u32)
+            );
+            let elements = optional!(
+                c"glDrawElementsInstancedBaseInstance",
+                unsafe extern "system" fn(u32, i32, u32, *const c_void, i32, u32)
+            );
+            Some(unsafe { Modern::resolve(&mut resolve, storage, arrays, elements)? })
+        };
+        let extensions = if major == 2 { get(EXTENSIONS) } else { "" };
+        let has = |name| extensions.split_ascii_whitespace().any(|e| e == name);
+        let fb = if major >= 3 || has("GL_ARB_framebuffer_object") {
+            Some(unsafe {
+                Framebuffers::resolve(&mut resolve, major >= 3 || has("GL_ARB_texture_float"))?
+            })
+        } else if has("GL_EXT_framebuffer_object") {
+            Some(unsafe {
+                Framebuffers::resolve(
+                    &mut |name| {
+                        let mut ext = name.to_bytes().to_vec();
+                        ext.extend_from_slice(b"EXT\0");
+                        resolve(CStr::from_bytes_with_nul(&ext).unwrap())
+                    },
+                    has("GL_ARB_texture_float"),
+                )?
+            })
+        } else {
+            None
+        };
+        let timers = if profile == Profile::Desktop {
+            Some(unsafe { Timers::resolve(&mut resolve)? })
+        } else {
+            None
+        };
+        unsafe { Self::resolve(&mut resolve, profile, modern, fb, timers) }
+    }
+    pub fn modern(&self) -> &Modern {
+        self.modern.as_ref().expect("instanced GL profile")
+    }
+    pub fn timers(&self) -> &Timers {
+        self.timers.as_ref().expect("enabled desktop timer queries")
+    }
+    pub fn fb(&self) -> &Framebuffers {
+        self.fb.as_ref().expect("validated offscreen target")
+    }
+}
+
 pub(crate) const VERSION: u32 = 0x1F02;
 pub(crate) const RENDERER: u32 = 0x1F01;
 pub(crate) const EXTENSIONS: u32 = 0x1F03;
@@ -184,6 +300,7 @@ pub(crate) const LINEAR: i32 = 0x2601;
 pub(crate) const REPEAT: i32 = 0x2901;
 pub(crate) const BASE_LEVEL: u32 = 0x813C;
 pub(crate) const MAX_LEVEL: u32 = 0x813D;
+pub(crate) const LUMINANCE: u32 = 0x1909;
 pub(crate) const R8: i32 = 0x8229;
 pub(crate) const RED: u32 = 0x1903;
 
@@ -201,3 +318,24 @@ pub(crate) const DEPTH_ATTACHMENT: u32 = 0x8D00;
 pub(crate) const DEPTH_COMPONENT16: u32 = 0x81A5;
 pub(crate) const FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 pub(crate) const RGBA16F: i32 = 0x881A;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn version_selects_the_scene_path() {
+        for (text, profile) in [
+            ("2.1.0 - Build 8.15.10.2555", Profile::Compatibility),
+            ("3.2 Mesa", Profile::Compatibility),
+            ("3.3 (Core Profile) Mesa", Profile::Desktop),
+            ("4.6.0 NVIDIA", Profile::Desktop),
+            ("OpenGL ES 3.0 Mesa", Profile::Es),
+            ("OpenGL ES 3.2 vendor", Profile::Es),
+        ] {
+            assert_eq!(Profile::parse(text).unwrap().0, profile);
+        }
+        for text in ["2.0", "OpenGL ES 2.0", "OpenGL ES-CM 1.1", "unknown"] {
+            assert!(Profile::parse(text).is_err());
+        }
+    }
+}

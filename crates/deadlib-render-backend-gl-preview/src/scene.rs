@@ -1,5 +1,6 @@
 //! Ordered sprite, triangle, textured model and offscreen composition renderer.
 //! The compact atlas renderer remains a separate specialized path.
+mod compat;
 mod targets;
 mod textures;
 #[cfg(windows)]
@@ -329,16 +330,19 @@ impl Store {
     };
     fn create(&mut self, g: &Gl, bytes: isize, mode: UploadMode) -> Result<()> {
         unsafe {
-            (g.gen_vaos)(1, &mut self.vao);
-            (g.bind_vao)(self.vao);
+            if let Some(api) = &g.modern {
+                (api.gen_vaos)(1, &mut self.vao);
+                (api.bind_vao)(self.vao);
+            }
             (g.gen_buffers)(1, &mut self.buffer);
             (g.bind_buffer)(gl::ARRAY_BUFFER, self.buffer);
-            if self.vao == 0 || self.buffer == 0 {
+            if (g.modern.is_some() && self.vao == 0) || self.buffer == 0 {
                 return Err(Error::Unavailable("scene vertex store"));
             }
             if mode == UploadMode::Persistent {
-                g.buffer_storage.unwrap()(gl::ARRAY_BUFFER, bytes, ptr::null(), MAP_FLAGS);
-                self.mapped = (g.map_buffer_range)(gl::ARRAY_BUFFER, 0, bytes, MAP_FLAGS).cast();
+                g.modern().buffer_storage.unwrap()(gl::ARRAY_BUFFER, bytes, ptr::null(), MAP_FLAGS);
+                self.mapped =
+                    (g.modern().map_buffer_range)(gl::ARRAY_BUFFER, 0, bytes, MAP_FLAGS).cast();
                 if self.mapped.is_null() {
                     return Err(Error::Unavailable("scene persistent mapping"));
                 }
@@ -377,7 +381,7 @@ impl Store {
                         gl::STREAM_DRAW,
                     ),
                     UploadMode::Mapped => {
-                        let mapped = (g.map_buffer_range)(
+                        let mapped = (g.modern().map_buffer_range)(
                             gl::ARRAY_BUFFER,
                             0,
                             bytes as isize,
@@ -387,7 +391,7 @@ impl Store {
                             return Err(Error::Unavailable("scene transient mapping"));
                         }
                         ptr::copy_nonoverlapping(src, mapped.cast(), bytes);
-                        if (g.unmap_buffer)(gl::ARRAY_BUFFER) == 0 {
+                        if (g.modern().unmap_buffer)(gl::ARRAY_BUFFER) == 0 {
                             return Err(Error::Unavailable("scene mapped data corrupted"));
                         }
                     }
@@ -400,12 +404,12 @@ impl Store {
     fn destroy(&mut self, g: &Gl) {
         unsafe {
             if self.vao != 0 {
-                (g.delete_vaos)(1, &self.vao);
+                (g.modern().delete_vaos)(1, &self.vao);
             }
             if self.buffer != 0 {
                 if !self.mapped.is_null() {
                     (g.bind_buffer)(gl::ARRAY_BUFFER, self.buffer);
-                    (g.unmap_buffer)(gl::ARRAY_BUFFER);
+                    (g.modern().unmap_buffer)(gl::ARRAY_BUFFER);
                 }
                 (g.delete_buffers)(1, &self.buffer);
             }
@@ -450,6 +454,14 @@ impl Slot {
         init_indices: bool,
     ) -> Result<()> {
         let slot = self;
+        if g.modern.is_none() {
+            if init_indices {
+                compat::upload_quad(g, indices);
+            }
+            slot.mesh.create(g, bytes[1], mode)?;
+            slot.textured.create(g, bytes[2], mode)?;
+            return gl_check(g, "compatibility vertex stores");
+        }
         slot.sprites.create(g, bytes[0], mode)?;
         unsafe {
             (g.bind_buffer)(gl::ELEMENT_ARRAY_BUFFER, indices);
@@ -524,6 +536,7 @@ pub struct SceneRenderer {
     textured_mvp: i32,
     sprite_uniforms: SpriteUniforms,
     mesh_mvp: i32,
+    compatibility: Option<compat::Uniforms>,
     indices: u32,
     slots: [Slot; 3],
     textures: TextureArena,
@@ -570,7 +583,7 @@ fn config_bytes(c: SceneConfig) -> Result<[isize; 4]> {
 }
 fn extension(g: &Gl, want: &CStr) -> bool {
     (0..gl_integer(g, gl::NUM_EXTENSIONS).max(0) as u32).any(|i| {
-        let p = unsafe { (g.get_string_i)(gl::EXTENSIONS, i) };
+        let p = unsafe { (g.modern().get_string_i)(gl::EXTENSIONS, i) };
         !p.is_null() && unsafe { CStr::from_ptr(p) } == want
     })
 }
@@ -588,7 +601,7 @@ fn sprite_attrs(g: &Gl, base: u32, enable: bool) {
         for i in 0..7 {
             if enable {
                 (g.enable_attrib)(i);
-                (g.attrib_divisor)(i, 1);
+                (g.modern().attrib_divisor)(i, 1);
             }
             let components = if i == 6 { 1 } else { 4 };
             (g.attrib_pointer)(
@@ -616,7 +629,7 @@ fn textured_instance_attrs(g: &Gl, base: u32, enable: bool) {
         for i in 5..16 {
             if enable {
                 (g.enable_attrib)(i);
-                (g.attrib_divisor)(i, 1);
+                (g.modern().attrib_divisor)(i, 1);
             }
             (g.attrib_pointer)(
                 i,
@@ -777,9 +790,15 @@ impl SceneRenderer {
         let bytes = config_bytes(cfg)?;
         let surface = unsafe { crate::wgl::Wgl::new(hwnd, cfg.vsync, options)? };
         let g = unsafe { Gl::load(|n| surface.resolve(n))? };
+        // WGL_EXT_swap_control is optional on older ICDs. A fixed swap
+        // interval should not prevent the compatibility renderer starting.
+        if g.profile != gl::Profile::Compatibility || options.adaptive || surface.has_swap_control()
+        {
+            surface.set_vsync(cfg.vsync)?;
+        }
         Self::init(g, Surface::Win32(surface), cfg, bytes)
     }
-    /// Use a fresh, private, current desktop GL 3.3+ context. The caller owns
+    /// Use a fresh, private, current desktop GL 2.1+ or GLES 3.0+ context. The caller owns
     /// the native surface and loader and must preserve all GL state until drop.
     /// # Safety
     /// Same fresh-context/callback requirements as `Renderer::new_current`.
@@ -797,12 +816,17 @@ impl SceneRenderer {
         Self::init(g, surface, cfg, bytes)
     }
     fn init(g: Gl, surface: Surface, cfg: SceneConfig, bytes: [isize; 4]) -> Result<Self> {
-        let major = gl_integer(&g, gl::MAJOR_VERSION);
-        let minor = gl_integer(&g, gl::MINOR_VERSION);
         let version = gl_string(&g, gl::VERSION)?;
-        if (major, minor) < (3, 3) || version.starts_with("OpenGL ES") {
-            return Err(Error::Unavailable("desktop OpenGL 3.3"));
-        }
+        let desktop = g.profile == gl::Profile::Desktop;
+        let compatibility = g.profile == gl::Profile::Compatibility;
+        let (major, minor) = if desktop {
+            (
+                gl_integer(&g, gl::MAJOR_VERSION),
+                gl_integer(&g, gl::MINOR_VERSION),
+            )
+        } else {
+            (0, 0)
+        };
         let device = gl_string(&g, gl::RENDERER)?;
         let mut limits = [0i32; 2];
         unsafe {
@@ -812,19 +836,27 @@ impl SceneRenderer {
         if cfg.width > limits[0] || cfg.height > limits[1] {
             return Err(Error::Invalid("scene viewport exceeds driver limit"));
         }
-        let storage = supports_storage(&g, major, minor);
-        let mode = select_mode(cfg.upload, storage)?;
-        let base_instance = if !cfg.force_legacy_base
+        let storage = desktop && supports_storage(&g, major, minor);
+        let mode = match (compatibility, cfg.upload) {
+            (true, UploadMode::Mapped) => return Err(Error::Unavailable("GL 3.0 mapped buffers")),
+            (true, UploadMode::Auto) => UploadMode::Orphan,
+            _ => select_mode(cfg.upload, storage)?,
+        };
+        let base_instance = if desktop
+            && !cfg.force_legacy_base
             && ((major, minor) >= (4, 2) || extension(&g, c"GL_ARB_base_instance"))
         {
-            g.draw_base_instance
+            g.modern().draw_base_instance
         } else {
             None
         };
         if cfg.gpu_timing {
+            if g.timers.is_none() {
+                return Err(Error::Unavailable("desktop GPU elapsed-time queries"));
+            }
             let mut bits = 0;
             unsafe {
-                (g.get_query)(gl::TIME_ELAPSED, gl::QUERY_COUNTER_BITS, &mut bits);
+                (g.timers().get_query)(gl::TIME_ELAPSED, gl::QUERY_COUNTER_BITS, &mut bits);
             }
             if bits == 0 {
                 return Err(Error::Unavailable("GPU elapsed-time queries"));
@@ -832,9 +864,13 @@ impl SceneRenderer {
         }
         let max = gl_integer(&g, gl::MAX_TEXTURE_SIZE).max(0) as u32;
         let textures = TextureArena::new(cfg.max_textures, max, cfg.texture_versions, cfg.slots);
-        let target_limit = max.min(gl_integer(&g, gl::MAX_RENDERBUFFER_SIZE).max(0) as u32);
+        let target_limit = if g.fb.is_some() {
+            max.min(gl_integer(&g, gl::MAX_RENDERBUFFER_SIZE).max(0) as u32)
+        } else {
+            0
+        };
         let arrays_base_instance = if base_instance.is_some() {
-            g.draw_arrays_base_instance
+            g.modern().draw_arrays_base_instance
         } else {
             None
         };
@@ -854,6 +890,7 @@ impl SceneRenderer {
             textured_mvp: 0,
             sprite_uniforms: SpriteUniforms::default(),
             mesh_mvp: 0,
+            compatibility: None,
             indices: 0,
             slots: [Slot::EMPTY; 3],
             textures,
@@ -870,21 +907,54 @@ impl SceneRenderer {
             _thread: PhantomData,
         };
         let g = &s.gl;
-        s.sprite_program = program_sources(
+        // Only the version directive and precision differ on ES. GLSL 1.20
+        // selects the uniform variants in the same shader sources.
+        let compile = |g: &Gl, vert: &str, frag: &str, attributes: &[&CStr]| {
+            let header = match g.profile {
+                gl::Profile::Desktop => return program_sources(g, vert, frag, &[]),
+                gl::Profile::Es => {
+                    "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;"
+                }
+                gl::Profile::Compatibility => "#version 120",
+            };
+            let source = |s: &str| s.replacen("#version 330 core", header, 1);
+            program_sources(
+                g,
+                &source(vert),
+                &source(frag),
+                if compatibility { attributes } else { &[] },
+            )
+        };
+        s.sprite_program = compile(
             g,
             include_str!("../shaders/scene_sprite.vert"),
             include_str!("../shaders/scene_sprite.frag"),
+            &[c"a_corner"],
         )?;
-        s.mesh_program = program_sources(
+        s.mesh_program = compile(
             g,
             include_str!("../shaders/scene_mesh.vert"),
             include_str!("../shaders/scene_mesh.frag"),
+            &[c"a_pos", c"a_color"],
         )?;
-        s.textured_program = program_sources(
+        s.textured_program = compile(
             g,
             include_str!("../shaders/scene_tmesh.vert"),
             include_str!("../shaders/scene_tmesh.frag"),
+            &[
+                c"a_pos",
+                c"a_uv",
+                c"a_color",
+                c"a_tex_matrix_scale",
+                c"a_normal",
+            ],
         )?;
+        if compatibility {
+            s.compatibility = Some(compat::Uniforms {
+                sprites: uniform(g, s.sprite_program, c"u_instance[0]")?,
+                models: uniform(g, s.textured_program, c"u_instance[0]")?,
+            });
+        }
         s.textured_mvp = uniform(g, s.textured_program, c"u_model_view_proj")?;
         unsafe {
             (g.use_program)(s.textured_program);
@@ -910,7 +980,9 @@ impl SceneRenderer {
             (g.disable)(gl::CULL_FACE);
             (g.disable)(gl::SCISSOR_TEST);
             (g.disable)(gl::STENCIL_TEST);
-            (g.disable)(gl::FRAMEBUFFER_SRGB);
+            if desktop {
+                (g.disable)(gl::FRAMEBUFFER_SRGB);
+            }
             (g.enable)(gl::BLEND);
             (g.pixel_store)(gl::UNPACK_ALIGNMENT, 1);
             (g.pixel_store)(gl::PACK_ALIGNMENT, 1);
@@ -922,12 +994,19 @@ impl SceneRenderer {
             slot.create_stores(g, s.indices, bytes, mode, i == 0)?;
             if cfg.gpu_timing {
                 unsafe {
-                    (g.gen_queries)(1, &mut slot.query);
+                    (g.timers().gen_queries)(1, &mut slot.query);
                 }
             }
             gl_check(g, "scene slot init")?;
         }
         Ok(s)
+    }
+    #[cfg(windows)]
+    pub fn has_swap_control(&self) -> bool {
+        match &self.surface {
+            Surface::Win32(surface) => surface.has_swap_control(),
+            Surface::Borrowed(_) => true,
+        }
     }
     pub fn version(&self) -> &str {
         &self.version
@@ -1189,6 +1268,9 @@ impl SceneRenderer {
         &self,
         passes: impl ExactSizeIterator<Item = OffscreenPass<'a>> + Clone,
     ) -> Result<()> {
+        if passes.len() != 0 && self.gl.fb.is_none() {
+            return Err(Error::Unavailable("OpenGL framebuffer objects"));
+        }
         if passes.len() > self.cfg.max_targets {
             return Err(Error::Invalid("AFT capacity"));
         }
@@ -1253,7 +1335,7 @@ impl SceneRenderer {
         let start = Instant::now();
         if !slot.fence.is_null() {
             match fence_ready(deadline, |flags, timeout| unsafe {
-                (g.client_wait)(slot.fence, flags, timeout)
+                (g.modern().client_wait)(slot.fence, flags, timeout)
             }) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1268,7 +1350,7 @@ impl SceneRenderer {
                 }
             }
             unsafe {
-                (g.delete_sync)(slot.fence);
+                (g.modern().delete_sync)(slot.fence);
             }
             slot.fence = ptr::null_mut();
             self.completed = self.completed.max(slot.serial);
@@ -1276,13 +1358,17 @@ impl SceneRenderer {
         let gpu = if slot.query_pending {
             let mut available = 0;
             unsafe {
-                (g.query_available)(slot.query, gl::QUERY_RESULT_AVAILABLE, &mut available);
+                (g.timers().query_available)(
+                    slot.query,
+                    gl::QUERY_RESULT_AVAILABLE,
+                    &mut available,
+                );
             }
             slot.query_pending = false;
             if available != 0 {
                 let mut ns = 0;
                 unsafe {
-                    (g.query_result)(slot.query, gl::QUERY_RESULT, &mut ns);
+                    (g.timers().query_result)(slot.query, gl::QUERY_RESULT, &mut ns);
                 }
                 Some(ns)
             } else {
@@ -1303,16 +1389,16 @@ impl SceneRenderer {
                 return Err(e);
             }
         }
-        if let Err(e) = slot
-            .sprites
-            .write(g, self.mode, frame.sprites)
-            .and_then(|_| slot.mesh.write(g, self.mode, frame.mesh))
-            .and_then(|_| slot.textured.write(g, self.mode, frame.textured_vertices))
-            .and_then(|_| {
+        let upload = || -> Result<()> {
+            if g.modern.is_some() {
+                slot.sprites.write(g, self.mode, frame.sprites)?;
                 slot.textured_instances
-                    .write(g, self.mode, frame.textured_instances)
-            })
-            .and_then(|_| targets::ensure(g, &mut self.targets, passes.clone()))
+                    .write(g, self.mode, frame.textured_instances)?;
+            }
+            slot.mesh.write(g, self.mode, frame.mesh)?;
+            slot.textured.write(g, self.mode, frame.textured_vertices)
+        };
+        if let Err(e) = upload().and_then(|_| targets::ensure(g, &mut self.targets, passes.clone()))
         {
             self.poisoned = true;
             return Err(e);
@@ -1321,10 +1407,15 @@ impl SceneRenderer {
         let start = Instant::now();
         if self.cfg.gpu_timing {
             unsafe {
-                (g.begin_query)(gl::TIME_ELAPSED, slot.query);
+                (g.timers().begin_query)(gl::TIME_ELAPSED, slot.query);
             }
         }
         let mut recorder = Recorder {
+            compatibility: self.compatibility.map(|uniforms| compat::Draws {
+                uniforms,
+                frame,
+                quad: self.indices,
+            }),
             g,
             slot,
             textures: &mut self.textures,
@@ -1349,7 +1440,7 @@ impl SceneRenderer {
         }
         unsafe {
             if target_count != 0 {
-                (g.bind_framebuffer)(gl::FRAMEBUFFER, 0);
+                (g.fb().bind_framebuffer)(gl::FRAMEBUFFER, 0);
                 (g.front_face)(gl::CCW);
                 (g.viewport)(0, 0, self.cfg.width as i32, self.cfg.height as i32);
             }
@@ -1372,14 +1463,20 @@ impl SceneRenderer {
         let vertices = recorder.vertices;
         unsafe {
             if self.cfg.gpu_timing {
-                (g.end_query)(gl::TIME_ELAPSED);
+                (g.timers().end_query)(gl::TIME_ELAPSED);
                 slot.query_pending = true;
             }
-            slot.fence = (g.fence)(gl::SYNC_GPU_COMMANDS_COMPLETE, 0);
         }
-        if slot.fence.is_null() {
-            self.poisoned = true;
-            return Err(Error::Unavailable("scene GPU fence"));
+        if let Some(api) = &g.modern {
+            slot.fence = unsafe { (api.fence)(gl::SYNC_GPU_COMMANDS_COMPLETE, 0) };
+            if slot.fence.is_null() {
+                self.poisoned = true;
+                return Err(Error::Unavailable("scene GPU fence"));
+            }
+        } else {
+            // GL 2.1 always uses driver-synchronized buffer and texture
+            // uploads. No unsynchronized writes or explicit fences are used.
+            self.completed = serial;
         }
         slot.serial = serial;
         let record_ns = nanos(start.elapsed());
@@ -1416,6 +1513,7 @@ impl SceneRenderer {
 // A single slot holds every pass's disjoint stream ranges. The GL command
 // stream orders attachment writes and subsequent reads without CPU finishes.
 struct Recorder<'a> {
+    compatibility: Option<compat::Draws<'a>>,
     g: &'a Gl,
     slot: &'a mut Slot,
     textures: &'a mut TextureArena,
@@ -1519,7 +1617,11 @@ impl Recorder<'_> {
                     if last_prog != Some(0) {
                         unsafe {
                             (g.use_program)(self.sprite_program);
-                            (g.bind_vao)(self.slot.sprites.vao);
+                            if let Some(draws) = &self.compatibility {
+                                compat::bind_vertices(g, draws.quad, false);
+                            } else {
+                                (g.modern().bind_vao)(self.slot.sprites.vao);
+                            }
                         }
                         last_prog = Some(0);
                     }
@@ -1547,7 +1649,9 @@ impl Recorder<'_> {
                         last_additive = None;
                     }
                     unsafe {
-                        if let Some(base) = self.base_instance {
+                        if let Some(draws) = &self.compatibility {
+                            draws.sprites(g, r);
+                        } else if let Some(base) = self.base_instance {
                             base(
                                 gl::TRIANGLES,
                                 6,
@@ -1562,7 +1666,7 @@ impl Recorder<'_> {
                                 sprite_attrs(g, r.first, false);
                                 self.slot.base = r.first;
                             }
-                            (g.draw_elements_instanced)(
+                            (g.modern().draw_elements_instanced)(
                                 gl::TRIANGLES,
                                 6,
                                 gl::UNSIGNED_SHORT,
@@ -1577,7 +1681,11 @@ impl Recorder<'_> {
                     if last_prog != Some(1) {
                         unsafe {
                             (g.use_program)(self.mesh_program);
-                            (g.bind_vao)(self.slot.mesh.vao);
+                            if self.compatibility.is_some() {
+                                compat::bind_vertices(g, self.slot.mesh.buffer, true);
+                            } else {
+                                (g.modern().bind_vao)(self.slot.mesh.vao);
+                            }
                         }
                         last_prog = Some(1);
                     }
@@ -1601,7 +1709,11 @@ impl Recorder<'_> {
                     if last_prog != Some(2) {
                         unsafe {
                             (g.use_program)(self.textured_program);
-                            (g.bind_vao)(self.slot.textured_instances.vao);
+                            if let Some(api) = &g.modern {
+                                (api.bind_vao)(self.slot.textured_instances.vao);
+                            } else {
+                                self.slot.textured_bound = 0;
+                            }
                         }
                         last_prog = Some(2);
                     }
@@ -1654,7 +1766,9 @@ impl Recorder<'_> {
                             textured_vertex_attrs(g);
                             self.slot.textured_bound = buffer;
                         }
-                        if let Some(base) = self.arrays_base_instance {
+                        if let Some(draws) = &self.compatibility {
+                            draws.models(g, r, first, count);
+                        } else if let Some(base) = self.arrays_base_instance {
                             base(
                                 gl::TRIANGLES,
                                 first as i32,
@@ -1671,7 +1785,7 @@ impl Recorder<'_> {
                                 textured_instance_attrs(g, r.first, false);
                                 self.slot.textured_base = r.first;
                             }
-                            (g.draw_arrays_instanced)(
+                            (g.modern().draw_arrays_instanced)(
                                 gl::TRIANGLES,
                                 first as i32,
                                 count as i32,
@@ -1715,13 +1829,15 @@ impl Drop for SceneRenderer {
         unsafe {
             (g.finish)();
             (g.use_program)(0);
-            (g.bind_vao)(0);
+            if let Some(api) = &g.modern {
+                (api.bind_vao)(0);
+            }
             for slot in &mut self.slots {
                 if !slot.fence.is_null() {
-                    (g.delete_sync)(slot.fence);
+                    (g.modern().delete_sync)(slot.fence);
                 }
                 if slot.query != 0 {
-                    (g.delete_queries)(1, &slot.query);
+                    (g.timers().delete_queries)(1, &slot.query);
                 }
                 slot.destroy_stores(g);
             }

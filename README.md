@@ -92,9 +92,11 @@ Choose a renderer under **Graphics > Video Renderer**. Each supported
 graphics API has one entry. Existing `VideoRenderer` values including
 `(Preview)` names still load and use the standard name on the next save.
 
-- **OpenGL** is the default. It requires desktop OpenGL 3.3 or newer on Windows (including
-  Windows 7) and Linux/BSD, or a 4.1 core context on macOS. Systems limited
-  to OpenGL 2.1 or OpenGL ES can select **Software**.
+- **OpenGL** is the default. The renderer automatically uses desktop OpenGL
+  3.3+ or the compatibility path on older desktop drivers down to 2.1.
+  Linux and BSD also support OpenGL ES 3.0+ through EGL. Offscreen effects
+  require framebuffer objects. For unsupported hardware, set
+  `VideoRenderer=Software` under `[Options]` in `deadsync.ini`.
 - **DirectX** uses Direct3D 11 on Windows builds other than Windows 7.
 - **Metal** is available on macOS.
 - **Vulkan** automatically uses modern presentation features when the driver

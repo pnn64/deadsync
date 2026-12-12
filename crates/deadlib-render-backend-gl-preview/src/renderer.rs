@@ -14,7 +14,7 @@ use std::{
 const MAX_SLOTS: usize = 3;
 const INDEXES: [u16; 6] = [0, 1, 2, 2, 3, 0];
 const MAP_FLAGS: u32 = gl::MAP_WRITE | gl::MAP_PERSISTENT | gl::MAP_COHERENT;
-/// Integrate with a caller-owned, already-current desktop OpenGL context.
+/// Integrate with a caller-owned, already-current OpenGL or GLES context.
 /// The caller's callbacks may use any native window API (EGL, GLX, CGL, WGL).
 #[derive(Clone, Copy)]
 pub struct BorrowedSurface {
@@ -145,10 +145,10 @@ pub(crate) fn gl_integer(gl: &Gl, name: u32) -> i32 {
     n
 }
 pub(crate) fn supports_storage(gl: &Gl, major: i32, minor: i32) -> bool {
-    gl.buffer_storage.is_some()
+    gl.modern().buffer_storage.is_some()
         && ((major, minor) >= (4, 4)
             || (0..gl_integer(gl, gl::NUM_EXTENSIONS).max(0) as u32).any(|i| {
-                let p = unsafe { (gl.get_string_i)(gl::EXTENSIONS, i) };
+                let p = unsafe { (gl.modern().get_string_i)(gl::EXTENSIONS, i) };
                 !p.is_null() && unsafe { CStr::from_ptr(p) } == c"GL_ARB_buffer_storage"
             }))
 }
@@ -189,7 +189,7 @@ fn shader(gl: &Gl, kind: u32, src: &str) -> Result<u32> {
         ))
     }
 }
-pub(crate) fn program_sources(gl: &Gl, vert: &str, frag: &str) -> Result<u32> {
+pub(crate) fn program_sources(gl: &Gl, vert: &str, frag: &str, attrs: &[&CStr]) -> Result<u32> {
     unsafe {
         let v = shader(gl, gl::VERTEX_SHADER, vert)?;
         let f = match shader(gl, gl::FRAGMENT_SHADER, frag) {
@@ -207,6 +207,9 @@ pub(crate) fn program_sources(gl: &Gl, vert: &str, frag: &str) -> Result<u32> {
         }
         (gl.attach_shader)(p, v);
         (gl.attach_shader)(p, f);
+        for (index, name) in attrs.iter().enumerate() {
+            (gl.bind_attrib)(p, index as u32, name.as_ptr());
+        }
         (gl.link_program)(p);
         (gl.delete_shader)(v);
         (gl.delete_shader)(f);
@@ -231,6 +234,7 @@ fn program(gl: &Gl) -> Result<u32> {
         gl,
         include_str!("../shaders/sprite.vert"),
         include_str!("../shaders/sprite.frag"),
+        &[],
     )
 }
 /// Poll first, then request at most the remaining deadline with a flush.
@@ -281,6 +285,7 @@ impl Renderer {
     ) -> Result<Self> {
         let bytes = validate(cfg, &atlas)?;
         let surface = unsafe { crate::wgl::Wgl::new(hwnd, cfg.vsync, options)? };
+        surface.set_vsync(cfg.vsync)?;
         let gl = unsafe { Gl::load(|name| surface.resolve(name))? };
         Self::init(gl, Surface::Win32(surface), cfg, atlas, bytes)
     }
@@ -308,17 +313,12 @@ impl Renderer {
         Self::init(gl, surface, cfg, atlas, bytes)
     }
     fn init(gl: Gl, surface: Surface, cfg: Config, atlas: Atlas<'_>, bytes: isize) -> Result<Self> {
-        let (major, minor) = (
-            gl_integer(&gl, gl::MAJOR_VERSION),
-            gl_integer(&gl, gl::MINOR_VERSION),
-        );
-        if (major, minor) < (3, 3) {
+        if gl.profile != gl::Profile::Desktop {
             return Err(Error::Unavailable("desktop OpenGL 3.3"));
         }
+        let major = gl_integer(&gl, gl::MAJOR_VERSION);
+        let minor = gl_integer(&gl, gl::MINOR_VERSION);
         let version = gl_string(&gl, gl::VERSION)?;
-        if version.starts_with("OpenGL ES") {
-            return Err(Error::Unavailable("desktop OpenGL 3.3"));
-        }
         let mut limits = [0i32; 2];
         unsafe { (gl.get_integer)(gl::MAX_VIEWPORT_DIMS, limits.as_mut_ptr()) };
         let max_extent = limits.map(|v| v.max(0) as u32);
@@ -332,7 +332,7 @@ impl Renderer {
         if cfg.gpu_timing {
             let mut bits = 0;
             unsafe {
-                (gl.get_query)(gl::TIME_ELAPSED, gl::QUERY_COUNTER_BITS, &mut bits);
+                (gl.timers().get_query)(gl::TIME_ELAPSED, gl::QUERY_COUNTER_BITS, &mut bits);
             }
             if bits == 0 {
                 return Err(Error::Unavailable("GPU elapsed-time queries"));
@@ -413,8 +413,8 @@ impl Renderer {
         };
         for (i, slot) in s.slots[..cfg.slots].iter_mut().enumerate() {
             unsafe {
-                (g.gen_vaos)(1, &mut slot.vao);
-                (g.bind_vao)(slot.vao);
+                (g.modern().gen_vaos)(1, &mut slot.vao);
+                (g.modern().bind_vao)(slot.vao);
                 (g.bind_buffer)(gl::ELEMENT_ARRAY_BUFFER, s.indices);
                 if i == 0 {
                     (g.buffer_data)(
@@ -427,9 +427,14 @@ impl Renderer {
                 (g.gen_buffers)(1, &mut slot.buffer);
                 (g.bind_buffer)(gl::ARRAY_BUFFER, slot.buffer);
                 if mode == UploadMode::Persistent {
-                    g.buffer_storage.unwrap()(gl::ARRAY_BUFFER, bytes, ptr::null(), MAP_FLAGS);
+                    g.modern().buffer_storage.unwrap()(
+                        gl::ARRAY_BUFFER,
+                        bytes,
+                        ptr::null(),
+                        MAP_FLAGS,
+                    );
                     slot.mapped =
-                        (g.map_buffer_range)(gl::ARRAY_BUFFER, 0, bytes, MAP_FLAGS).cast();
+                        (g.modern().map_buffer_range)(gl::ARRAY_BUFFER, 0, bytes, MAP_FLAGS).cast();
                     if slot.mapped.is_null() {
                         return Err(Error::Unavailable("persistent VBO mapping"));
                     }
@@ -452,10 +457,10 @@ impl Renderer {
                         size_of::<Sprite>() as i32,
                         (attr as usize * 16) as *const c_void,
                     );
-                    (g.attrib_divisor)(attr, 1);
+                    (g.modern().attrib_divisor)(attr, 1);
                 }
                 if cfg.gpu_timing {
-                    (g.gen_queries)(1, &mut slot.query);
+                    (g.timers().gen_queries)(1, &mut slot.query);
                 }
             }
             gl_check(g, "allocate sprite slot")?;
@@ -575,7 +580,7 @@ impl Renderer {
         // not modify the slot, submit commands or rotate the ring.
         if !slot.fence.is_null() {
             match fence_ready(deadline, |flags, timeout| unsafe {
-                (g.client_wait)(slot.fence, flags, timeout)
+                (g.modern().client_wait)(slot.fence, flags, timeout)
             }) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -589,16 +594,18 @@ impl Renderer {
                     return Err(e);
                 }
             }
-            unsafe { (g.delete_sync)(slot.fence) };
+            unsafe { (g.modern().delete_sync)(slot.fence) };
             slot.fence = ptr::null_mut();
         }
         let retired_gpu_ns = if slot.query_pending {
             let mut available = 0;
-            unsafe { (g.query_available)(slot.query, gl::QUERY_RESULT_AVAILABLE, &mut available) };
+            unsafe {
+                (g.timers().query_available)(slot.query, gl::QUERY_RESULT_AVAILABLE, &mut available)
+            };
             slot.query_pending = false;
             if available != 0 {
                 let mut ns = 0;
-                unsafe { (g.query_result)(slot.query, gl::QUERY_RESULT, &mut ns) };
+                unsafe { (g.timers().query_result)(slot.query, gl::QUERY_RESULT, &mut ns) };
                 Some(ns)
             } else {
                 None
@@ -627,7 +634,7 @@ impl Renderer {
                             gl::STREAM_DRAW,
                         ),
                         UploadMode::Mapped => {
-                            let mapped = (g.map_buffer_range)(
+                            let mapped = (g.modern().map_buffer_range)(
                                 gl::ARRAY_BUFFER,
                                 0,
                                 len as isize,
@@ -638,7 +645,7 @@ impl Renderer {
                                 return Err(Error::Unavailable("transient VBO mapping"));
                             }
                             ptr::copy_nonoverlapping(src, mapped.cast(), len);
-                            if (g.unmap_buffer)(gl::ARRAY_BUFFER) == 0 {
+                            if (g.modern().unmap_buffer)(gl::ARRAY_BUFFER) == 0 {
                                 self.poisoned = true;
                                 return Err(Error::Unavailable("mapped data corrupted"));
                             }
@@ -652,12 +659,12 @@ impl Renderer {
         let start = Instant::now();
         unsafe {
             if self.cfg.gpu_timing {
-                (g.begin_query)(gl::TIME_ELAPSED, slot.query);
+                (g.timers().begin_query)(gl::TIME_ELAPSED, slot.query);
             }
             (g.clear)(gl::COLOR_BUFFER_BIT);
             if len != 0 {
-                (g.bind_vao)(slot.vao);
-                (g.draw_elements_instanced)(
+                (g.modern().bind_vao)(slot.vao);
+                (g.modern().draw_elements_instanced)(
                     gl::TRIANGLES,
                     6,
                     gl::UNSIGNED_SHORT,
@@ -666,13 +673,13 @@ impl Renderer {
                 );
             }
             if self.cfg.gpu_timing {
-                (g.end_query)(gl::TIME_ELAPSED);
+                (g.timers().end_query)(gl::TIME_ELAPSED);
                 slot.query_pending = true;
             }
             // Fence immediately follows the last access to this upload store.
             // SwapBuffers flushes the current context; an explicit wait also
             // requests a flush if an implementation has not yet submitted it.
-            slot.fence = (g.fence)(gl::SYNC_GPU_COMMANDS_COMPLETE, 0);
+            slot.fence = (g.modern().fence)(gl::SYNC_GPU_COMMANDS_COMPLETE, 0);
         }
         if slot.fence.is_null() {
             self.poisoned = true;
@@ -734,21 +741,21 @@ impl Drop for Renderer {
             // Lifecycle only. The owning context remains alive until all objects are retired.
             (g.finish)();
             (g.use_program)(0);
-            (g.bind_vao)(0);
+            (g.modern().bind_vao)(0);
             for slot in &self.slots {
                 if !slot.fence.is_null() {
-                    (g.delete_sync)(slot.fence);
+                    (g.modern().delete_sync)(slot.fence);
                 }
                 if slot.query != 0 {
-                    (g.delete_queries)(1, &slot.query);
+                    (g.timers().delete_queries)(1, &slot.query);
                 }
                 if slot.vao != 0 {
-                    (g.delete_vaos)(1, &slot.vao);
+                    (g.modern().delete_vaos)(1, &slot.vao);
                 }
                 if slot.buffer != 0 {
                     if !slot.mapped.is_null() {
                         (g.bind_buffer)(gl::ARRAY_BUFFER, slot.buffer);
-                        (g.unmap_buffer)(gl::ARRAY_BUFFER);
+                        (g.modern().unmap_buffer)(gl::ARRAY_BUFFER);
                     }
                     (g.delete_buffers)(1, &slot.buffer);
                 }

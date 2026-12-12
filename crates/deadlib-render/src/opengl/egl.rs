@@ -1,4 +1,4 @@
-//! EGL desktop GL 3.3 core on X11 and Wayland.
+//! EGL desktop GL and GLES 3 on X11 and Wayland.
 //! Only the window-surface path is needed; driver entry points are resolved
 //! once, and the render thread owns the current API and context.
 #![allow(non_snake_case)]
@@ -20,6 +20,22 @@ const EXTENSIONS: i32 = 0x3055;
 const TRACK_REFERENCES: i32 = 0x3352;
 const BAD_ATTRIBUTE: i32 = 0x3004;
 const OPENGL: u32 = 0x30a2;
+const GLES: u32 = 0x30a0;
+
+#[derive(Clone, Copy)]
+enum Profile {
+    Core,
+    Es,
+    Compatibility,
+}
+impl Profile {
+    fn api(self) -> u32 {
+        match self {
+            Self::Es => GLES,
+            _ => OPENGL,
+        }
+    }
+}
 
 deadlib_os::library_api! {
     struct Egl {
@@ -260,13 +276,30 @@ impl Display {
         })
     }
 
-    fn config(&self, window: RawWindowHandle) -> io::Result<Handle> {
+    fn config(&self, window: RawWindowHandle, profile: Profile) -> io::Result<Handle> {
         let attrs = [
-            0x303f, 0x308e, // RGB buffer
-            0x3024, 8, 0x3023, 8, 0x3022, 8, // R/G/B
-            0x3021, 0, 0x3025, 24, 0x3026, 0, // alpha/depth/stencil
-            0x3033, 4, // window surface
-            0x3040, 8, // EGL_OPENGL_BIT
+            0x303f,
+            0x308e, // RGB buffer
+            0x3024,
+            8,
+            0x3023,
+            8,
+            0x3022,
+            8, // R/G/B
+            0x3021,
+            0,
+            0x3025,
+            24,
+            0x3026,
+            0, // alpha/depth/stencil
+            0x3033,
+            4, // window surface
+            0x3040,
+            if matches!(profile, Profile::Es) {
+                0x40
+            } else {
+                8
+            }, // ES3 / GL
             NONE,
         ];
         let visual = match window {
@@ -397,25 +430,34 @@ impl Display {
         window: &mut NativeWindow,
         raw: RawWindowHandle,
         debug: bool,
+        profile: Profile,
     ) -> io::Result<(Handle, Handle)> {
         let api = self.api;
-        let config = self.config(raw)?;
+        let config = self.config(raw, profile)?;
         let surface = self.surface(config, window)?;
         let result = (|| {
-            if unsafe { (api.eglBindAPI)(OPENGL) } == 0 {
+            if unsafe { (api.eglBindAPI)(profile.api()) } == 0 {
                 return Err(egl_error(api, "eglBindAPI"));
             }
-            let modern = self.version >= (1, 5)
-                || with_extensions(api, self.raw, |list| {
-                    has_extension(list, b"EGL_KHR_create_context")
-                });
             let mut attrs = [NONE; 9];
-            if modern {
-                // OpenGL 3.3 core profile. The scene renderer checks the actual driver version.
-                attrs[..6].copy_from_slice(&[0x3098, 3, 0x30fb, 3, 0x30fd, 1]);
-                if debug && self.version >= (1, 5) {
-                    attrs[6..8].copy_from_slice(&[0x31b0, 1]);
+            match profile {
+                Profile::Core => {
+                    if self.version < (1, 5)
+                        && !with_extensions(api, self.raw, |list| {
+                            has_extension(list, b"EGL_KHR_create_context")
+                        })
+                    {
+                        return Err(io::Error::other("EGL cannot request a core context"));
+                    }
+                    attrs[..6].copy_from_slice(&[0x3098, 3, 0x30fb, 3, 0x30fd, 1]);
+                    if debug && self.version >= (1, 5) {
+                        attrs[6..8].copy_from_slice(&[0x31b0, 1]);
+                    }
                 }
+                Profile::Es => attrs[..2].copy_from_slice(&[0x3098, 3]),
+                // An unversioned desktop request returns the driver's best
+                // backwards-compatible context, including on EGL 1.4.
+                Profile::Compatibility => {}
             }
             let context = unsafe {
                 (api.eglCreateContext)(self.raw, config, ptr::null_mut(), attrs.as_ptr())
@@ -505,6 +547,7 @@ impl NativeWindow {
 }
 
 pub(super) struct Context {
+    client_api: u32,
     surface: Handle,
     context: Handle,
     native: NativeWindow,
@@ -521,9 +564,20 @@ impl Context {
         let display = Display::open(window.display_handle()?.as_raw())?;
         let raw = window.window_handle()?.as_raw();
         let mut native = NativeWindow::new(raw, width, height)?;
-        let (surface, context) =
-            display.create_current(&mut native, raw, options.gfx_debug_enabled)?;
+        let mut create =
+            |profile| display.create_current(&mut native, raw, options.gfx_debug_enabled, profile);
+        // Prefer an instanced renderer before falling back to GL 2.1.
+        let ((surface, context), client_api) = match create(Profile::Core) {
+            Ok(pair) => (pair, OPENGL),
+            Err(core) => match create(Profile::Es) {
+                Ok(pair) => (pair, GLES),
+                Err(es) => (create(Profile::Compatibility).map_err(|compat| io::Error::other(
+                    format!("EGL context creation failed (core: {core}, GLES: {es}, compatibility: {compat})")
+                ))?, OPENGL),
+            }
+        };
         Ok(Self {
+            client_api,
             surface,
             context,
             native,
@@ -569,7 +623,7 @@ impl Drop for Context {
         let api = self.display.api;
         let display = self.display.raw;
         unsafe {
-            (api.eglBindAPI)(OPENGL);
+            (api.eglBindAPI)(self.client_api);
             if (api.eglGetCurrentContext)() == self.context {
                 (api.eglMakeCurrent)(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
             }

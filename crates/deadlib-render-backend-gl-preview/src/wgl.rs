@@ -316,7 +316,6 @@ impl Wgl {
                 return Err(Error::Unavailable("WGL_EXT_swap_control_tear"));
             }
         }
-        s.set_vsync(vsync)?;
         Ok(s)
     }
     unsafe fn read_extensions(&mut self) {
@@ -419,6 +418,9 @@ impl Wgl {
         } else {
             Err(Error::Os(std::io::Error::last_os_error()))
         }
+    }
+    pub(crate) fn has_swap_control(&self) -> bool {
+        self.interval.is_some()
     }
     pub(crate) fn set_vsync(&self, enabled: bool) -> Result<()> {
         let f = self
