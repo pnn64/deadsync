@@ -314,17 +314,11 @@ const fn video_renderer_labels() -> [Choice; RendererChoice::ALL.len()] {
         let key = match RendererChoice::ALL[i] {
             RendererChoice::OpenGl => "RendererOpenGL",
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-            RendererChoice::OpenGlPreview => "RendererOpenGLPreview",
-            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-            RendererChoice::DirectXPreview => "RendererDirectXPreview",
+            RendererChoice::DirectX => "RendererDirectX",
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             RendererChoice::Vulkan => "RendererVulkan",
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            RendererChoice::VulkanPreview => "RendererVulkanPreview",
             #[cfg(target_os = "macos")]
             RendererChoice::Metal => "RendererMetal",
-            #[cfg(target_os = "macos")]
-            RendererChoice::MetalPreview => "RendererMetalPreview",
 
             RendererChoice::Software => "RendererSoftware",
         };

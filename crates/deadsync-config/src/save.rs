@@ -909,19 +909,16 @@ mod tests {
             ("Vulkan", BackendType::preferred_vulkan()),
             ("Vulkan (paced)", BackendType::preferred_vulkan()),
             ("Vulkan (wgpu)", BackendType::preferred_vulkan()),
-            ("Vulkan (Preview)", BackendType::preferred_vulkan_preview()),
-            ("vulkan-preview", BackendType::preferred_vulkan_preview()),
-            ("OpenGL (Preview)", BackendType::preferred_opengl_preview()),
-            ("opengl-preview", BackendType::preferred_opengl_preview()),
-            (
-                "DirectX (Preview)",
-                BackendType::preferred_directx_preview(),
-            ),
-            ("directx-preview", BackendType::preferred_directx_preview()),
-            ("Metal (Preview)", BackendType::preferred_metal_preview()),
-            ("metal-preview", BackendType::preferred_metal_preview()),
+            ("Vulkan (Preview)", BackendType::preferred_vulkan()),
+            ("vulkan-preview", BackendType::preferred_vulkan()),
+            ("OpenGL (Preview)", BackendType::OpenGL),
+            ("opengl-preview", BackendType::OpenGL),
+            ("DirectX (Preview)", BackendType::preferred_directx()),
+            ("directx-preview", BackendType::preferred_directx()),
+            ("Metal (Preview)", BackendType::preferred_metal()),
+            ("metal-preview", BackendType::preferred_metal()),
             ("OpenGL (wgpu)", BackendType::OpenGL),
-            ("DirectX", BackendType::preferred_directx_preview()),
+            ("DirectX", BackendType::preferred_directx()),
             #[cfg(target_os = "macos")]
             ("Metal (wgpu)", BackendType::Metal),
         ] {
@@ -946,18 +943,12 @@ mod tests {
         for video_renderer in [
             BackendType::OpenGL,
             #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-            BackendType::OpenGLPreview,
-            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-            BackendType::DirectXPreview,
+            BackendType::DirectX,
             BackendType::Software,
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendType::Vulkan,
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendType::VulkanPreview,
             #[cfg(target_os = "macos")]
             BackendType::Metal,
-            #[cfg(target_os = "macos")]
-            BackendType::MetalPreview,
         ] {
             for max_fps in [0, 5, 144] {
                 let mut cfg = Config {

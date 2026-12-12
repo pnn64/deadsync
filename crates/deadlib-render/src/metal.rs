@@ -1,4 +1,4 @@
-//! AppKit adapter into the independent Metal preview. The window outlives
+//! AppKit adapter into the Metal renderer. The window outlives
 //! its layer and worker; bridge stream storage is reused at its high-water mark.
 //! The established native Metal implementation remains untouched.
 use crate::{BackendOptions, Texture as FacadeTexture};
@@ -100,7 +100,7 @@ fn texture_ref(
         };
     }
     match textures.get(&handle) {
-        Some(FacadeTexture::MetalPreview(t)) => t.id.into(),
+        Some(FacadeTexture::Metal(t)) => t.id.into(),
         _ => scene::TextureRef::Missing,
     }
 }
@@ -386,7 +386,7 @@ impl State {
         let renderer =
             unsafe { scene::SceneRenderer::new_view(raw.ns_view.as_ptr(), scale, config)? };
         info!(
-            "Metal (Preview): {} | slots=3 drawables=3 demand acquisition vsync={}",
+            "Metal: {} | slots=3 drawables=3 demand acquisition vsync={}",
             renderer.device(),
             options.vsync_enabled
         );
@@ -546,9 +546,9 @@ impl State {
         let (w, h, bytes) = self
             .renderer
             .take_capture()
-            .ok_or_else(|| std::io::Error::other("No captured Metal preview frame available"))?;
+            .ok_or_else(|| std::io::Error::other("No captured Metal frame available"))?;
         RgbaImage::from_raw(w, h, bytes)
-            .ok_or_else(|| std::io::Error::other("Metal preview screenshot dimensions").into())
+            .ok_or_else(|| std::io::Error::other("Metal screenshot dimensions").into())
     }
     pub(super) fn resize(&mut self, width: u32, height: u32) {
         let scale = self.window.scale_factor();
@@ -573,12 +573,12 @@ impl State {
     pub(super) fn set_vsync(&mut self, enabled: bool) {
         match self.renderer.set_vsync(enabled) {
             Ok(()) => self.vsync = enabled,
-            Err(e) => warn!("Failed to set Metal (Preview) VSync: {e}"),
+            Err(e) => warn!("Failed to set Metal VSync: {e}"),
         }
     }
     pub(super) fn wait_for_idle(&mut self) {
         if let Err(e) = self.renderer.wait_idle() {
-            warn!("Metal (Preview) idle: {e}");
+            warn!("Metal idle: {e}");
         }
     }
     pub(super) fn cleanup(&mut self) {
@@ -624,7 +624,7 @@ impl State {
     }
     pub(super) fn delete_texture(&mut self, texture: Texture) {
         if let Err(e) = self.renderer.delete_texture(texture.id) {
-            warn!("Metal (Preview) retire failed: {e}");
+            warn!("Metal retire failed: {e}");
         }
     }
 }

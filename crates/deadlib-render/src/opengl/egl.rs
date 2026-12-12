@@ -1,10 +1,12 @@
-//! EGL desktop GL 3.3 core / ES 3.0 fallback on X11 and Wayland.
+//! EGL desktop GL 3.3 core on X11 and Wayland.
 //! Only the window-surface path is needed; driver entry points are resolved
 //! once, and the render thread owns the current API and context.
 #![allow(non_snake_case)]
-use crate::{GlApi, Window};
 use deadlib_os::dylib::Library;
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use deadlib_window::raw_window_handle::{
+    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
+};
+use deadlib_window::window::Window;
 use std::{
     error::Error,
     ffi::{CStr, c_char, c_ulong, c_void},
@@ -18,7 +20,6 @@ const EXTENSIONS: i32 = 0x3055;
 const TRACK_REFERENCES: i32 = 0x3352;
 const BAD_ATTRIBUTE: i32 = 0x3004;
 const OPENGL: u32 = 0x30a2;
-const GLES: u32 = 0x30a0;
 
 deadlib_os::library_api! {
     struct Egl {
@@ -259,26 +260,13 @@ impl Display {
         })
     }
 
-    fn config(&self, window: RawWindowHandle, desktop: bool) -> io::Result<Handle> {
+    fn config(&self, window: RawWindowHandle) -> io::Result<Handle> {
         let attrs = [
-            0x303f,
-            0x308e, // RGB buffer
-            0x3024,
-            8,
-            0x3023,
-            8,
-            0x3022,
-            8, // R/G/B
-            0x3021,
-            0,
-            0x3025,
-            24,
-            0x3026,
-            0, // alpha/depth/stencil
-            0x3033,
-            4, // window surface
-            0x3040,
-            if desktop { 8 } else { 0x40 }, // GL / ES3
+            0x303f, 0x308e, // RGB buffer
+            0x3024, 8, 0x3023, 8, 0x3022, 8, // R/G/B
+            0x3021, 0, 0x3025, 24, 0x3026, 0, // alpha/depth/stencil
+            0x3033, 4, // window surface
+            0x3040, 8, // EGL_OPENGL_BIT
             NONE,
         ];
         let visual = match window {
@@ -408,15 +396,13 @@ impl Display {
         &self,
         window: &mut NativeWindow,
         raw: RawWindowHandle,
-        desktop: bool,
         debug: bool,
     ) -> io::Result<(Handle, Handle)> {
         let api = self.api;
-        let config = self.config(raw, desktop)?;
+        let config = self.config(raw)?;
         let surface = self.surface(config, window)?;
         let result = (|| {
-            let client_api = if desktop { OPENGL } else { GLES };
-            if unsafe { (api.eglBindAPI)(client_api) } == 0 {
+            if unsafe { (api.eglBindAPI)(OPENGL) } == 0 {
                 return Err(egl_error(api, "eglBindAPI"));
             }
             let modern = self.version >= (1, 5)
@@ -425,17 +411,11 @@ impl Display {
                 });
             let mut attrs = [NONE; 9];
             if modern {
-                attrs[..4].copy_from_slice(&[0x3098, 3, 0x30fb, if desktop { 3 } else { 0 }]);
-                let mut len = 4;
-                if desktop {
-                    attrs[len..len + 2].copy_from_slice(&[0x30fd, 1]); // core profile
-                    len += 2;
-                }
+                // OpenGL 3.3 core profile. The scene renderer checks the actual driver version.
+                attrs[..6].copy_from_slice(&[0x3098, 3, 0x30fb, 3, 0x30fd, 1]);
                 if debug && self.version >= (1, 5) {
-                    attrs[len..len + 2].copy_from_slice(&[0x31b0, 1]);
+                    attrs[6..8].copy_from_slice(&[0x31b0, 1]);
                 }
-            } else if self.version >= (1, 3) {
-                attrs[..2].copy_from_slice(&[0x3098, 3]);
             }
             let context = unsafe {
                 (api.eglCreateContext)(self.raw, config, ptr::null_mut(), attrs.as_ptr())
@@ -529,46 +509,27 @@ pub(super) struct Context {
     context: Handle,
     native: NativeWindow,
     display: Display,
-    api: u32,
     _window: Arc<Window>,
 }
 impl Context {
     pub(super) fn new(
         window: Arc<Window>,
-        debug: bool,
+        options: crate::BackendOptions<'_>,
         width: u32,
         height: u32,
-    ) -> Result<(Self, GlApi), Box<dyn Error>> {
+    ) -> Result<Self, Box<dyn Error>> {
         let display = Display::open(window.display_handle()?.as_raw())?;
         let raw = window.window_handle()?.as_raw();
         let mut native = NativeWindow::new(raw, width, height)?;
-        let (surface, context, api, client_api) = match display.create_current(
-            &mut native,
-            raw,
-            true,
-            debug,
-        ) {
-            Ok((surface, context)) => (surface, context, GlApi::Desktop, OPENGL),
-            Err(desktop) => {
-                deadlib_log::warn!(
-                    "Desktop OpenGL context creation failed over EGL: {desktop}. Retrying with OpenGL ES 3.0."
-                );
-                let (surface, context) = display.create_current(&mut native, raw, false, debug)
-                    .map_err(|gles| io::Error::other(format!("Failed to create an OpenGL ES 3.0 context after desktop OpenGL fallback. desktop={desktop}; gles={gles}")))?;
-                (surface, context, GlApi::Gles, GLES)
-            }
-        };
-        Ok((
-            Self {
-                surface,
-                context,
-                native,
-                display,
-                api: client_api,
-                _window: window,
-            },
-            api,
-        ))
+        let (surface, context) =
+            display.create_current(&mut native, raw, options.gfx_debug_enabled)?;
+        Ok(Self {
+            surface,
+            context,
+            native,
+            display,
+            _window: window,
+        })
     }
 
     pub(super) fn proc_address(&self, name: &CStr) -> *const c_void {
@@ -608,7 +569,7 @@ impl Drop for Context {
         let api = self.display.api;
         let display = self.display.raw;
         unsafe {
-            (api.eglBindAPI)(self.api);
+            (api.eglBindAPI)(OPENGL);
             if (api.eglGetCurrentContext)() == self.context {
                 (api.eglMakeCurrent)(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
             }

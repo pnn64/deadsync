@@ -1,15 +1,20 @@
-//! Windows-only adapter from engine render records into the dependency-free
-//! preview. It owns the HWND reference after the context and keeps all bridge
-//! scratch at its high-water mark. No changes to the native GL backend.
+//! Adapts the engine scene to the desktop OpenGL renderer.
+#[cfg(target_os = "macos")]
+#[path = "opengl/cgl.rs"]
+mod platform;
+#[cfg(all(unix, not(target_os = "macos")))]
+#[path = "opengl/egl.rs"]
+mod platform;
 use crate::{BackendOptions, Texture as FacadeTexture};
 use deadlib_image::RgbaImage;
 use deadlib_log::{info, warn};
-use deadlib_render_backend_gl_preview::{DeferredReason, FrameOutcome, WglOptions, scene};
+#[cfg(windows)]
+use deadlib_render_backend_gl_preview::WglOptions;
+use deadlib_render_backend_gl_preview::{DeferredReason, FrameOutcome, scene};
 use deadlib_render_core::*;
-use deadlib_window::{
-    raw_window_handle::{HasWindowHandle, RawWindowHandle},
-    window::Window,
-};
+#[cfg(windows)]
+use deadlib_window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use deadlib_window::window::Window;
 use std::{
     error::Error,
     sync::Arc,
@@ -98,7 +103,7 @@ fn texture_ref(
         };
     }
     match textures.get(&handle) {
-        Some(FacadeTexture::OpenGLPreview(t)) => t.id.into(),
+        Some(FacadeTexture::OpenGL(t)) => t.id.into(),
         _ => scene::TextureRef::Missing,
     }
 }
@@ -342,9 +347,12 @@ impl Scratch {
 }
 
 pub(super) struct State {
-    // Drop context before releasing its native HWND, even on init/switch error.
+    // The renderer must be dropped before its current context and window.
     renderer: scene::SceneRenderer,
+    #[cfg(windows)]
     _window: Arc<Window>,
+    #[cfg(unix)]
+    context: std::rc::Rc<platform::Context>,
     projection: scene::Matrix,
     scratch: Scratch,
     size: (u32, u32),
@@ -360,28 +368,60 @@ impl State {
         projection: ProjectionMatrix,
         options: BackendOptions<'_>,
     ) -> Result<Self> {
-        let raw = window.window_handle()?.as_raw();
-        let RawWindowHandle::Win32(raw) = raw else {
-            return Err(deadlib_render_backend_gl_preview::Error::Unavailable("Win32 HWND").into());
+        let size =
+            crate::render_size_for_window(&window, BackendType::OpenGL, options.high_dpi_enabled);
+        let config = scene::SceneConfig {
+            width: size.width,
+            height: size.height,
+            vsync: options.vsync_enabled,
+            ..Default::default()
         };
-        let size = window.inner_size();
-        // SAFETY: Win32 handle is obtained from the retained window, which is
-        // owned by the main render thread. No other GL context is used during
-        // this backend's lifetime; switching drops it before a new window.
-        let renderer = unsafe {
-            scene::SceneRenderer::new_win32(
-                raw.hwnd.get() as _,
-                scene::SceneConfig {
-                    width: size.width,
-                    height: size.height,
-                    vsync: options.vsync_enabled,
-                    ..Default::default()
+        #[cfg(windows)]
+        let renderer = {
+            let RawWindowHandle::Win32(raw) = window.window_handle()?.as_raw() else {
+                return Err(
+                    deadlib_render_backend_gl_preview::Error::Unavailable("Win32 HWND").into(),
+                );
+            };
+            // SAFETY: the retained HWND outlives the render thread's private WGL context.
+            unsafe {
+                scene::SceneRenderer::new_win32(raw.hwnd.get() as _, config, WglOptions::default())?
+            }
+        };
+        #[cfg(unix)]
+        let (renderer, context) = {
+            let context = std::rc::Rc::new(platform::Context::new(
+                window,
+                options,
+                size.width.max(1),
+                size.height.max(1),
+            )?);
+            // SAFETY: the Rc keeps the current context at a stable address. The
+            // renderer uses these callbacks only on this thread and drops first.
+            let surface = deadlib_render_backend_gl_preview::BorrowedSurface {
+                user: std::rc::Rc::as_ptr(&context).cast_mut().cast(),
+                swap: |ptr| {
+                    unsafe { &*ptr.cast::<platform::Context>() }
+                        .swap_buffers()
+                        .is_ok()
                 },
-                WglOptions::default(),
-            )?
+                set_vsync: |ptr, enabled| {
+                    unsafe { &*ptr.cast::<platform::Context>() }
+                        .set_swap_interval(enabled)
+                        .is_ok()
+                },
+            };
+            let renderer = unsafe {
+                scene::SceneRenderer::new_current(
+                    surface,
+                    |name| context.proc_address(name),
+                    config,
+                )?
+            };
+            (renderer, context)
         };
         info!(
-            "OpenGL (Preview): {} | {} | upload={:?} slots=2 base_instance={} vsync={} (bounded fence wait, no full-context pressure wait)",
+            "OpenGL: {} | {} | upload={:?} slots=2 base_instance={} vsync={} (bounded fence wait, no full-context pressure wait)",
             renderer.version(),
             renderer.device(),
             renderer.upload_mode(),
@@ -390,7 +430,10 @@ impl State {
         );
         Ok(Self {
             renderer,
+            #[cfg(windows)]
             _window: window,
+            #[cfg(unix)]
+            context,
             projection: projection.to_cols_array(),
             scratch: Scratch::new(),
             size: (size.width, size.height),
@@ -502,7 +545,7 @@ impl State {
                     self.deferred = self.deferred.saturating_add(1);
                     if self.deferred == 1 || self.deferred.is_multiple_of(1024) {
                         warn!(
-                            "OpenGL (Preview): GPU busy, deferred {} frames (cumulative)",
+                            "OpenGL: GPU busy, deferred {} frames (cumulative)",
                             self.deferred
                         );
                     }
@@ -516,16 +559,18 @@ impl State {
     }
     pub(super) fn capture_frame(&mut self) -> Result<RgbaImage> {
         let Some((w, h)) = self.capture_size.take() else {
-            return Err(std::io::Error::other("No captured OpenGL preview frame available").into());
+            return Err(std::io::Error::other("No captured OpenGL frame available").into());
         };
         let bytes = self
             .renderer
             .take_capture()
-            .ok_or_else(|| std::io::Error::other("No captured OpenGL preview pixels"))?;
+            .ok_or_else(|| std::io::Error::other("No captured OpenGL pixels"))?;
         RgbaImage::from_raw(w, h, bytes)
-            .ok_or_else(|| std::io::Error::other("OpenGL preview screenshot dimensions").into())
+            .ok_or_else(|| std::io::Error::other("OpenGL screenshot dimensions").into())
     }
     pub(super) fn resize(&mut self, width: u32, height: u32) {
+        #[cfg(unix)]
+        self.context.resize(width.max(1), height.max(1));
         match self.renderer.resize(width, height) {
             Ok(()) => {
                 self.size = (width, height);
@@ -540,12 +585,12 @@ impl State {
     pub(super) fn set_vsync(&mut self, enabled: bool) {
         match self.renderer.set_vsync(enabled) {
             Ok(()) => self.vsync = enabled,
-            Err(e) => warn!("Failed to set OpenGL (Preview) VSync: {e}"),
+            Err(e) => warn!("Failed to set OpenGL VSync: {e}"),
         }
     }
     pub(super) fn wait_for_idle(&mut self) {
         if let Err(e) = self.renderer.wait_idle() {
-            warn!("OpenGL (Preview) idle: {e}");
+            warn!("OpenGL idle: {e}");
         }
     }
     pub(super) fn cleanup(&mut self) {
@@ -593,7 +638,7 @@ impl State {
     }
     pub(super) fn delete_texture(&mut self, texture: Texture) {
         if let Err(e) = self.renderer.delete_texture(texture.id) {
-            warn!("OpenGL (Preview) retire failed: {e}");
+            warn!("OpenGL retire failed: {e}");
         }
     }
 }

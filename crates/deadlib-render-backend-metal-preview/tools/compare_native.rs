@@ -1,7 +1,6 @@
 //! A/B workload through the actual native Metal renderer. The optional
 //! preview implementation is built outside the dependency-free crate.
 use deadlib_image::RgbaImage;
-use deadlib_render_backend_metal as native;
 use deadlib_render_core::*;
 use deadlib_window::{
     application::ApplicationHandler,
@@ -82,12 +81,6 @@ fn atlas() -> RgbaImage {
             .collect(),
     )
     .unwrap()
-}
-struct Textures(native::Texture);
-impl native::TextureLookup for Textures {
-    fn metal_texture(&self, h: TextureHandle) -> Option<&native::Texture> {
-        (h == 7).then_some(&self.0)
-    }
 }
 fn sampler() -> SamplerDesc {
     SamplerDesc {
@@ -236,16 +229,20 @@ fn main() {
     let projection = ProjectionMatrix::from_translation([0.015, -0.02, 0.].into());
     let atlas = atlas();
     let mut base = if kind == "native" {
-        let mut s = native::init(
+        let mut s = deadlib_render::create_backend(
+            BackendType::Metal,
             window.clone(),
             projection,
             vsync,
             PresentModePolicy::Immediate,
             false,
+            true,
         )
         .unwrap();
-        let tex = native::create_texture(&mut s, &atlas, sampler()).unwrap();
-        Some((s, Textures(tex)))
+        let tex = s.create_texture(&atlas, sampler()).unwrap();
+        let mut textures = TextureHandleMap::default();
+        textures.insert(7, tex);
+        Some((s, textures))
     } else {
         None
     };
@@ -271,16 +268,17 @@ fn main() {
         let t = Instant::now();
         let r = if let Some((s, tex)) = &mut base {
             if capture {
-                native::request_screenshot(s);
+                s.request_screenshot();
             }
-            let r = native::draw(s, f, tex, pressure).unwrap();
+            s.prepare_drawable();
+            let r = s.draw(f, tex, pressure).unwrap();
             let d = ns(t.elapsed());
             (
                 r.present_stats.submitted_present_id != 0,
                 d,
                 u64::from(r.acquire_us) * 1000,
                 u64::from(r.gpu_wait_us) * 1000,
-                capture.then(|| native::capture_frame(s).unwrap().into_raw()),
+                capture.then(|| s.capture_frame().unwrap().into_raw()),
             )
         } else {
             #[cfg(feature = "preview")]
@@ -431,9 +429,9 @@ fn main() {
         stats("wait", waits);
         stats("accepted_interval", intervals);
     }
-    if let Some((mut s, tex)) = base {
-        native::wait_for_idle(&mut s);
-        drop(tex);
-        native::cleanup(&mut s);
+    if let Some((mut s, mut tex)) = base {
+        s.wait_for_idle();
+        s.dispose_textures(&mut tex);
+        s.cleanup();
     }
 }

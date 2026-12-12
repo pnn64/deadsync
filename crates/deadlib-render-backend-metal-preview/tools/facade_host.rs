@@ -9,18 +9,12 @@ impl Host {
     pub fn new(
         window: Arc<Window>,
         projection: ProjectionMatrix,
-        kind: &str,
         image: &RgbaImage,
         video: Yuv420Upload<'_>,
         fixed: &RgbaImage,
     ) -> Self {
-        let backend = if kind == "facade-preview" {
-            BackendType::preferred_metal_preview()
-        } else {
-            BackendType::Metal
-        };
         let mut backend = create_backend(
-            backend,
+            BackendType::Metal,
             window,
             projection,
             false,

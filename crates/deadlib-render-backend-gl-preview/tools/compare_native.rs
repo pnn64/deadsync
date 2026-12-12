@@ -1,5 +1,4 @@
 //! Optional developer comparison. Not a dependency of the preview crate.
-use deadlib_render_backend_gl as native;
 #[cfg(feature = "preview")]
 use deadlib_render_backend_gl_preview as preview;
 use deadlib_render_backend_gl_preview::{Sprite, cadence::Cadence};
@@ -17,12 +16,6 @@ use std::{
 };
 #[path = "workload.rs"]
 mod workload;
-struct Texture(native::Texture);
-impl native::TextureLookup for Texture {
-    fn opengl_texture(&self, handle: TextureHandle) -> Option<&native::Texture> {
-        (handle == 7).then_some(&self.0)
-    }
-}
 fn convert(s: &Sprite) -> SpriteInstanceRaw {
     SpriteInstanceRaw {
         center: [s.center[0], -s.center[1], 0., 1.],
@@ -119,25 +112,29 @@ fn main() {
     #[cfg(feature = "preview")]
     let mut candidate = None;
     if backend == "native" {
-        let state = native::init(
+        let mut state = deadlib_render::create_backend(
+            BackendType::OpenGL,
             Arc::clone(&window),
             ProjectionMatrix::IDENTITY,
             vsync,
+            PresentModePolicy::Immediate,
             false,
             false,
         )
         .unwrap();
-        let texture = native::create_texture(
-            &state,
-            &deadlib_image::RgbaImage::from_raw(64, 64, pixels.clone()).unwrap(),
-            SamplerDesc {
-                filter: SamplerFilter::Nearest,
-                wrap: SamplerWrap::Clamp,
-                mipmaps: false,
-            },
-        )
-        .unwrap();
-        baseline = Some((state, Texture(texture)));
+        let texture = state
+            .create_texture(
+                &deadlib_image::RgbaImage::from_raw(64, 64, pixels.clone()).unwrap(),
+                SamplerDesc {
+                    filter: SamplerFilter::Nearest,
+                    wrap: SamplerWrap::Clamp,
+                    mipmaps: false,
+                },
+            )
+            .unwrap();
+        let mut textures = TextureHandleMap::default();
+        textures.insert(7, texture);
+        baseline = Some((state, textures));
     } else {
         #[cfg(not(feature = "preview"))]
         {
@@ -196,14 +193,14 @@ fn main() {
                 *dst = convert(src);
             }
             if capture {
-                native::request_screenshot(state);
+                state.request_screenshot();
             }
             let start = Instant::now();
-            let r = native::draw(state, &frame, texture, pressure).unwrap();
+            let r = state.draw(&frame, texture, pressure).unwrap();
             let draw = ns(start.elapsed());
-            let image = capture.then(|| native::capture_frame(state).unwrap().into_raw());
+            let image = capture.then(|| state.capture_frame().unwrap().into_raw());
             (
-                true,
+                !r.present_deferred,
                 draw,
                 r.gpu_wait_us as u64 * 1000,
                 r.present_us as u64 * 1000,
@@ -301,8 +298,8 @@ fn main() {
     stats("wake lateness", &mut wakes);
     stats("wait", &mut waits);
     stats("present", &mut presents);
-    if let Some((mut state, texture)) = baseline {
-        native::delete_texture(&state, &texture.0);
-        native::cleanup(&mut state);
+    if let Some((mut state, mut textures)) = baseline {
+        state.dispose_textures(&mut textures);
+        state.cleanup();
     }
 }

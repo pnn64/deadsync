@@ -1,12 +1,10 @@
-# Native Vulkan deadline preview
+# Vulkan presentation and standalone sprite renderer
 
-An **experimental** 2D renderer and presentation-policy crate. DeadSync offers
-**Vulkan (Preview)** as an opt-in renderer using the modern presentation
-negotiation in `interop` with the complete scene renderer from
-`deadlib-render-backend-vulkan`. Standard Vulkan remains unchanged. Unsupported
-drivers use the established Vulkan presentation path. The independent raw-Vulkan
-renderer and its scanout-aware clock experiments remain standalone; they do not
-replace the game renderer or change gameplay/audio timing.
+DeadSync's **Vulkan** backend uses `interop` to negotiate modern presentation
+features automatically. The complete scene renderer in
+`deadlib-render-backend-vulkan` uses standard swapchain presentation on
+drivers without those features. The raw Vulkan sprite renderer and its
+scanout-aware clock experiments run only in the standalone tools.
 
 Zero Cargo dependencies. The library dynamically loads the system Vulkan
 loader and uses Vulkan 1.0 core plus the appropriate WSI and swapchain

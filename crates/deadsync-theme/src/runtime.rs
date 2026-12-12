@@ -134,18 +134,12 @@ pub enum RevealPathKind {
 pub enum RendererChoice {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan,
-    #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-    VulkanPreview,
     #[cfg(target_os = "macos")]
     Metal,
-    #[cfg(target_os = "macos")]
-    MetalPreview,
     #[default]
     OpenGl,
     #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-    OpenGlPreview,
-    #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-    DirectXPreview,
+    DirectX,
     Software,
 }
 
@@ -153,17 +147,11 @@ impl RendererChoice {
     pub const ALL: &'static [Self] = &[
         Self::OpenGl,
         #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-        Self::OpenGlPreview,
-        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-        Self::DirectXPreview,
+        Self::DirectX,
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         Self::Vulkan,
-        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        Self::VulkanPreview,
         #[cfg(target_os = "macos")]
         Self::Metal,
-        #[cfg(target_os = "macos")]
-        Self::MetalPreview,
         Self::Software,
     ];
 
@@ -307,40 +295,21 @@ mod tests {
             not(target_pointer_width = "32"),
             not(target_vendor = "win7")
         ))]
-        assert_eq!(
-            RendererChoice::ALL,
-            &[OpenGl, Vulkan, VulkanPreview, Software]
-        );
+        assert_eq!(RendererChoice::ALL, &[OpenGl, Vulkan, Software]);
         #[cfg(all(
             target_os = "windows",
             not(target_pointer_width = "32"),
             not(target_vendor = "win7")
         ))]
-        assert_eq!(
-            RendererChoice::ALL,
-            &[
-                OpenGl,
-                OpenGlPreview,
-                DirectXPreview,
-                Vulkan,
-                VulkanPreview,
-                Software
-            ]
-        );
+        assert_eq!(RendererChoice::ALL, &[OpenGl, DirectX, Vulkan, Software]);
         #[cfg(all(
             target_os = "windows",
             target_pointer_width = "32",
             not(target_vendor = "win7")
         ))]
-        assert_eq!(
-            RendererChoice::ALL,
-            &[OpenGl, OpenGlPreview, DirectXPreview, Software]
-        );
+        assert_eq!(RendererChoice::ALL, &[OpenGl, DirectX, Software]);
         #[cfg(all(target_os = "macos", not(target_pointer_width = "32")))]
-        assert_eq!(
-            RendererChoice::ALL,
-            &[OpenGl, Vulkan, VulkanPreview, Metal, MetalPreview, Software]
-        );
+        assert_eq!(RendererChoice::ALL, &[OpenGl, Vulkan, Metal, Software]);
         #[cfg(all(
             not(target_os = "macos"),
             not(all(target_os = "windows", not(target_vendor = "win7"))),

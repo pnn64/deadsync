@@ -1,22 +1,14 @@
-# Native OpenGL deadline preview
+# Native OpenGL renderer
 
-**Independent experimental renderer.** Choose **OpenGL (Preview)** in
-DeadSync's Graphics options on modern Windows (x64 or x86), or set
-`VideoRenderer=OpenGL (Preview)` in `deadsync.ini`. It requires desktop
-OpenGL 3.3+. The established native OpenGL backend, including its GL 2.1
-and OpenGL ES paths, remains available and unchanged. Other platforms and
-the Windows 7 target resolve that configuration name to ordinary OpenGL.
+Select **OpenGL** in Graphics options or set `VideoRenderer=OpenGL`.
+The renderer requires desktop OpenGL 3.3 or newer. It has zero Cargo
+dependencies and loads commands from the current context. The driver
+compiles the checked-in GLSL once at initialization.
 
-The preview crate has zero Cargo dependencies, no build script, runtime
-shader compiler dependency, window wrapper, or generated GL loader package.
-The driver compiles the checked-in GLSL once during initialization.
-It loads the small set of desktop GL 3.3 commands once through the current
-context. On Windows it owns a WGL context on a caller-provided HWND; the
-standalone example creates a raw Win32 window. Other desktop platforms can
-provide a fresh, exclusively owned, current GL context and native swap
-callbacks through `Renderer::new_current` or `scene::SceneRenderer::new_current`. The Windows path is tested on
-real hardware; Linux and macOS currently have compile-checked shared renderer
-code, not a native standalone window/context implementation.
+DeadSync uses WGL on Windows (including Windows 7), EGL on Linux/BSD
+and CGL on macOS. The standalone example creates a Win32 window. Other
+hosts can supply a current context and swap callbacks through
+`Renderer::new_current` or `scene::SceneRenderer::new_current`.
 
 ## Try it
 
@@ -130,6 +122,9 @@ monotonic host clock; the game would continue sampling its own device/audio
 clock and project the latest song scene into this renderer.
 
 ## Verification and A/B
+
+The tools use `native` for the integrated backend and `preview` for the
+standalone renderer. Both use the same OpenGL implementation.
 
 ```powershell
 cargo test --release --offline --locked -p deadlib-render-backend-gl-preview
@@ -245,8 +240,8 @@ for timing and remaining integration constraints.
 
 ## DeadSync integration (fifth pass)
 
-The `deadlib-render` facade has a Windows-only bridge, separate from native
-GL. It borrows checked engine-layout streams, caches retained models, and
+The `deadlib-render` facade connects the scene renderer to DeadSync.
+It borrows checked engine-layout streams, caches retained models, and
 reuses scratch storage for the ordered multi-pass graph. Existing RGBA/YUV
 asset uploads, texture replacement/retirement, surface resize, projection,
 VSync and screenshots go through the new renderer. It uses Single dynamic
@@ -265,21 +260,11 @@ Normal rendering does not allocate or grow.
 ```powershell
 python crates/deadlib-render-backend-gl-preview/tools/compare_native.py facade
 $exe = 'target/release/gl-preview-facade-ab.exe'
-& $exe facade-native aft-pixels 0 0 pressure target/gl-facade-native
+& $exe preview aft-pixels 0 0 pressure target/gl-standalone
 & $exe facade-preview aft-pixels 0 0 pressure target/gl-facade-preview
-& $exe facade-native full-bench 4800 240 no-pressure - single auto
+& $exe preview full-bench 4800 240 no-pressure - single auto
 & $exe facade-preview full-bench 4800 240 no-pressure - single auto
 ```
 
 See the [integration report](../../docs/performance/2026-12-09-opengl-preview-integration.md)
 for facade parity, workload measurements, and actual application smoke tests.
-
-## Remaining work before replacement
-
-1. Test long sessions, old GPUs and multiple refresh rates with real Lua songs;
-   measure complete gameplay intervals and deferred frames, not just FPS.
-2. Investigate real WSI timestamps, platform context factories for GLX/EGL/CGL,
-   and same-attachment feedback (undefined in native GL). No unsupported or
-   legacy production path is removed.
-3. Keep the current native OpenGL available until end-to-end behavior and
-   timing justify changing defaults.

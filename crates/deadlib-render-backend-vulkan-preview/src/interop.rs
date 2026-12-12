@@ -1,4 +1,4 @@
-//! Borrowed-device bridge for the first feature-complete DeadSync preview.
+//! Borrowed-device bridge for DeadSync Vulkan presentation.
 //! A caller can keep its existing scene/texture implementation and use the
 //! same modern presentation negotiation as the standalone raw-Vulkan path.
 //! This module owns no Vulkan objects and has no dependency on Ash or the game.

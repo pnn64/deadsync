@@ -3,7 +3,7 @@ name = "deadlib-render-backend-gl-preview"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0"
-description = "Experimental deadline-oriented native OpenGL scene renderer"
+description = "Native OpenGL scene renderer"
 
 [dependencies]
 

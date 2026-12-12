@@ -45,7 +45,7 @@ source = "compare_scene.rs" if is_scene else "compare_native.rs"
 location = root / "target" / "metal-preview-ab"
 location.mkdir(parents=True, exist_ok=True)
 deps = [
-    "deadlib-render-backend-metal",
+    "deadlib-render",
     "deadlib-render-core",
     "deadlib-image",
     "deadlib-window",
@@ -62,7 +62,7 @@ path = "{(tools / source).as_posix()}"
 [features]
 preview = ["dep:deadlib-render-backend-metal-preview"]
 scene = ["preview"]
-facade = ["scene", "dep:deadlib-render"]
+facade = ["scene"]
 [profile.release]
 opt-level = 3
 lto = true
@@ -75,7 +75,6 @@ panic = "abort"
 manifest += "\n".join(
     f'{d} = {{ path = "{(root / "crates" / d).as_posix()}" }}' for d in deps
 )
-manifest += f'\ndeadlib-render = {{ path = "{(root / "crates" / "deadlib-render").as_posix()}", optional = true }}\n'
 manifest += f'\ndeadlib-render-backend-metal-preview = {{ path = "{preview.as_posix()}", optional = true }}\n'
 (location / "Cargo.toml").write_text(manifest, encoding="utf-8")
 if not (location / "Cargo.lock").exists():

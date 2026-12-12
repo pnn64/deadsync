@@ -88,13 +88,18 @@ boundary, shared host clock, and standalone silence/reopen checks on each platfo
 
 ### Native renderers
 
-The game ships only native renderers. **Vulkan** is the native renderer
-developed to preserve the smooth presentation behavior of the former WGPU
-backend (previously named Vulkan (paced)). The original independent Vulkan
-implementation has been retired. OpenGL, Software and (on macOS) Metal
-remain available. Existing Vulkan, Vulkan (paced), and Vulkan (wgpu) saved
-choices resolve to the same backend; on Windows 7 and 32-bit builds they
-fall back to OpenGL. See [Vulkan consolidation](docs/performance/2026-12-09-single-vulkan-backend.md).
+Choose a renderer under **Graphics > Video Renderer**. Each supported
+graphics API has one entry. Existing `VideoRenderer` values including
+`(Preview)` names still load and use the standard name on the next save.
+
+- **OpenGL** is the default. It requires desktop OpenGL 3.3 or newer on Windows (including
+  Windows 7) and Linux/BSD, or a 4.1 core context on macOS. Systems limited
+  to OpenGL 2.1 or OpenGL ES can select **Software**.
+- **DirectX** uses Direct3D 11 on Windows builds other than Windows 7.
+- **Metal** is available on macOS.
+- **Vulkan** automatically uses modern presentation features when the driver
+  supports them. It keeps standard swapchain presentation available on older
+  drivers. On Windows 7 and 32-bit builds, saved Vulkan choices use OpenGL.
 
 ### macOS build dependencies (Homebrew)
 
@@ -108,12 +113,8 @@ brew install vulkan-loader molten-vk
 - **molten-vk** — the Vulkan-to-Metal driver that makes Vulkan actually run on Apple GPUs.
 - The **Xcode Command Line Tools** provide the compiler and linker.
 
-DeadSync also includes a direct native **Metal** renderer. Choose `Metal`
-under Graphics > Video Renderer to use it. The separate opt-in
-`Metal (Preview)` backend uses a bounded, independent drawable acquisition
-worker and persistent per-slot GPU streams; native Metal remains available.
-Both Metal renderers need only Apple's system Metal framework; the Homebrew
-Vulkan packages above remain necessary while the Vulkan backend is part of the default build.
+The **Metal** renderer uses Apple's system frameworks. The default macOS
+build also includes Vulkan, which needs the Homebrew packages above.
 
 You do **not** need the LunarG Vulkan SDK for a normal build/run on macOS — the
 Homebrew loader + MoltenVK are enough. Install the SDK only if you want the

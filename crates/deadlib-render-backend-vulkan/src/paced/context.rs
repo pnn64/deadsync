@@ -88,7 +88,6 @@ pub(super) struct Context {
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     memory: Mutex<Allocator>,
     pub(super) completion: CompletionApi,
-    pub(super) preview_requested: bool,
     modern_present: Option<ModernPresentation>,
     #[cfg(test)]
     pub(super) validation_enabled: bool,
@@ -124,23 +123,6 @@ impl Context {
         force_fences: bool,
         validation: bool,
         names: VulkanInstanceNames<'_>,
-    ) -> Result<Arc<Self>> {
-        Self::new_with_mode(window, force_fences, validation, names, false)
-    }
-    pub(super) fn new_preview(
-        window: Arc<Window>,
-        force_fences: bool,
-        validation: bool,
-        names: VulkanInstanceNames<'_>,
-    ) -> Result<Arc<Self>> {
-        Self::new_with_mode(window, force_fences, validation, names, true)
-    }
-    fn new_with_mode(
-        window: Arc<Window>,
-        force_fences: bool,
-        validation: bool,
-        names: VulkanInstanceNames<'_>,
-        preview_requested: bool,
     ) -> Result<Arc<Self>> {
         let entry = unsafe { Entry::load()? };
         let loader_version =
@@ -186,16 +168,15 @@ impl Context {
                 .into());
             }
         }
-        // Preview-only instance extension. Older validation layers do not
+        // Older validation layers do not
         // understand the rev-3 extension and continue validating legacy WSI.
-        let preview_probe = preview_requested
-            && instance_has(interop::SURFACE_CAPABILITIES_EXTENSION)
+        let probe_modern = instance_has(interop::SURFACE_CAPABILITIES_EXTENSION)
             && (!validation_enabled
                 || instance_layers.iter().any(|l| {
                     l.layer_name_as_c_str().is_ok_and(|n| n == layer)
                         && l.spec_version >= interop::MIN_VALIDATION_VERSION
                 }));
-        if preview_probe {
+        if probe_modern {
             extensions.push(interop::SURFACE_CAPABILITIES_EXTENSION.as_ptr());
         }
         // Match the reference's optional surface color-space exposure.
@@ -253,7 +234,6 @@ impl Context {
             memory_properties: vk::PhysicalDeviceMemoryProperties::default(),
             memory: Mutex::new(Allocator::default()),
             completion: CompletionApi::Fences,
-            preview_requested,
             modern_present: None,
             #[cfg(test)]
             validation_enabled,
@@ -297,7 +277,7 @@ impl Context {
         context.physical = physical;
         context.properties = props;
         context.memory_properties = selected.memory;
-        if preview_probe {
+        if probe_modern {
             let available = unsafe {
                 context
                     .instance
@@ -325,14 +305,10 @@ impl Context {
                 .map_err(modern_error)?;
             }
         }
-        if preview_requested {
-            if context.modern_present.is_some() {
-                deadlib_log::info!("Vulkan (Preview): modern presentation driver path enabled");
-            } else {
-                deadlib_log::warn!(
-                    "Vulkan (Preview): modern presentation unsupported; retaining native legacy WSI"
-                );
-            }
+        if context.modern_present.is_some() {
+            deadlib_log::info!("Vulkan: modern presentation enabled");
+        } else {
+            deadlib_log::info!("Vulkan: using standard swapchain presentation");
         }
         let enable_timeline = selected.completion != CompletionKind::Fences;
         let mut device_exts = [swapchain::NAME.as_ptr(); 6];
