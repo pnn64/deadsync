@@ -4,7 +4,7 @@ use super::{
     context::{Context, Result},
     memory::{Allocation, Request, Resource},
 };
-use ash::vk;
+use crate::vk;
 use std::{ptr::NonNull, sync::Arc};
 
 pub(super) struct Buffer {
@@ -51,7 +51,6 @@ impl Buffer {
                     .size(capacity as u64)
                     .usage(usage)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
             )?
         };
         let mut dedicated = vk::MemoryDedicatedRequirements::default();
@@ -135,7 +134,7 @@ impl Drop for Buffer {
     fn drop(&mut self) {
         if self.raw != vk::Buffer::null() {
             unsafe {
-                self.ctx.device().destroy_buffer(self.raw, None);
+                self.ctx.device().destroy_buffer(self.raw);
             }
         }
         if let Some(allocation) = self.allocation.take() {
@@ -187,7 +186,6 @@ impl Image {
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
             )?
         };
         let mut dedicated = vk::MemoryDedicatedRequirements::default();
@@ -224,7 +222,6 @@ impl Image {
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(format)
                     .subresource_range(range),
-                None,
             )?
         };
         Ok(resource)
@@ -266,10 +263,10 @@ impl Drop for Image {
         let device = self.ctx.device();
         unsafe {
             if self.view != vk::ImageView::null() {
-                device.destroy_image_view(self.view, None);
+                device.destroy_image_view(self.view);
             }
             if self.raw != vk::Image::null() {
-                device.destroy_image(self.raw, None);
+                device.destroy_image(self.raw);
             }
         }
         if let Some(allocation) = self.allocation.take() {

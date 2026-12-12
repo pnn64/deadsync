@@ -1,9 +1,9 @@
 //! Fixed native pipeline state for the paced renderer shaders. Shader
 //! compilation is offline; the game embeds the verified SPIR-V modules.
 use super::context::{Context, Result};
-use ash::vk;
+use crate::vk;
 use deadlib_render_core::{BlendMode, DepthMode};
-use std::{io::Cursor, sync::Arc};
+use std::sync::Arc;
 
 pub(super) const BLENDS: [BlendMode; 5] = [
     BlendMode::Alpha,
@@ -116,7 +116,6 @@ impl Pipelines {
         result.texture_layout = unsafe {
             device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
             )?
         };
         let layouts = [result.texture_layout; 2];
@@ -128,7 +127,6 @@ impl Pipelines {
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
                     .push_constant_ranges(&push),
-                None,
             )?
         };
         for kind in [Kind::Sprite, Kind::Yuv, Kind::Mesh, Kind::Textured] {
@@ -173,7 +171,8 @@ impl Pipelines {
         alpha: bool,
     ) -> Result<vk::Pipeline> {
         // The Vulkan shaders consume the shared C-layout upload records.
-        let (sprite_bindings, sprite_attrs) = crate::vertex_input::vertex_input_descriptions_textured_instanced();
+        let (sprite_bindings, sprite_attrs) =
+            crate::vertex_input::vertex_input_descriptions_textured_instanced();
         let (mesh_bindings, mesh_attrs) = crate::vertex_input::vertex_input_descriptions_mesh();
         let (tmesh_bindings, tmesh_attrs) = crate::vertex_input::textured_mesh_vertex_input();
         let (bindings, attrs): (&[_], &[_]) = match kind {
@@ -237,20 +236,7 @@ impl Pipelines {
             .layout(self.layout)
             .render_pass(pass);
         let device = self.ctx.device();
-        match unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }
-        {
-            Ok(pipelines) => Ok(pipelines[0]),
-            Err((pipelines, e)) => {
-                for p in pipelines {
-                    if p != vk::Pipeline::null() {
-                        unsafe {
-                            device.destroy_pipeline(p, None);
-                        }
-                    }
-                }
-                Err(e.into())
-            }
-        }
+        Ok(unsafe { device.create_graphics_pipeline(&info)? })
     }
 }
 impl Drop for Pipelines {
@@ -265,14 +251,14 @@ impl Drop for Pipelines {
                 .chain(self.textured.into_iter().flatten())
             {
                 if p != vk::Pipeline::null() {
-                    device.destroy_pipeline(p, None);
+                    device.destroy_pipeline(p);
                 }
             }
             if self.layout != vk::PipelineLayout::null() {
-                device.destroy_pipeline_layout(self.layout, None);
+                device.destroy_pipeline_layout(self.layout);
             }
             if self.texture_layout != vk::DescriptorSetLayout::null() {
-                device.destroy_descriptor_set_layout(self.texture_layout, None);
+                device.destroy_descriptor_set_layout(self.texture_layout);
             }
         }
     }
@@ -304,13 +290,14 @@ impl Shaders {
             fragment: vk::ShaderModule::null(),
         };
         let device = result.ctx.device();
-        let make = |bytes| -> Result<vk::ShaderModule> {
-            let words = ash::util::read_spv(&mut Cursor::new(bytes))?;
+        let make = |bytes: &[u8]| -> Result<vk::ShaderModule> {
+            let (chunks, extra) = bytes.as_chunks::<4>();
+            if !extra.is_empty() || chunks.first() != Some(&0x07230203u32.to_le_bytes()) {
+                return Err("invalid embedded SPIR-V module".into());
+            }
+            let words: Vec<_> = chunks.iter().copied().map(u32::from_le_bytes).collect();
             Ok(unsafe {
-                device.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&words),
-                    None,
-                )?
+                device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words))?
             })
         };
         result.vertex = make(vertex)?;
@@ -323,10 +310,10 @@ impl Drop for Shaders {
         let device = self.ctx.device();
         unsafe {
             if self.fragment != vk::ShaderModule::null() {
-                device.destroy_shader_module(self.fragment, None);
+                device.destroy_shader_module(self.fragment);
             }
             if self.vertex != vk::ShaderModule::null() {
-                device.destroy_shader_module(self.vertex, None);
+                device.destroy_shader_module(self.vertex);
             }
         }
     }

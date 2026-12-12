@@ -3,7 +3,7 @@ use super::{
     context::{Context, reset_validation_errors, validation_errors},
     textures::{PixelData, TextureUpdate, TextureUpload},
 };
-use ash::vk;
+use crate::vk;
 use deadlib_render_core::{BlendMode, PresentModePolicy, RenderFrame, SamplerDesc};
 use deadlib_window::{
     application::ApplicationHandler,

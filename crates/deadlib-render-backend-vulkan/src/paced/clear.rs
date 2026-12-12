@@ -11,7 +11,7 @@ use super::{
     swapchain::{AcquireOutcome, PresentOutcome, Swapchain},
     textures::{PixelData, TextureUpdate, TextureUpload},
 };
-use ash::vk;
+use crate::vk;
 use deadlib_image::RgbaImage;
 use deadlib_render_core::{
     DrawStorageStats, PresentModePolicy, PresentStats, ProjectionMatrix, RenderFrame, SamplerDesc,
@@ -53,7 +53,7 @@ impl Readback {
             .size(bytes as u64)
             .usage(vk::BufferUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        r.buffer = unsafe { device.create_buffer(&info, None)? };
+        r.buffer = unsafe { device.create_buffer(&info)? };
         let requirements = unsafe { device.get_buffer_memory_requirements(r.buffer) };
         let properties = unsafe {
             r.ctx
@@ -87,7 +87,7 @@ impl Readback {
         let allocation = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(selected.0 as u32);
-        r.memory = unsafe { device.allocate_memory(&allocation, None)? };
+        r.memory = unsafe { device.allocate_memory(&allocation)? };
         unsafe { device.bind_buffer_memory(r.buffer, r.memory, 0)? };
         Ok(r)
     }
@@ -161,10 +161,10 @@ impl Drop for Readback {
         unsafe {
             let device = self.ctx.device();
             if self.buffer != vk::Buffer::null() {
-                device.destroy_buffer(self.buffer, None);
+                device.destroy_buffer(self.buffer);
             }
             if self.memory != vk::DeviceMemory::null() {
-                device.free_memory(self.memory, None);
+                device.free_memory(self.memory);
             }
         }
     }
@@ -239,14 +239,14 @@ impl ClearResources {
         let info = vk::RenderPassCreateInfo::default()
             .attachments(&attachment[..1 + usize::from(r.depth.is_some())])
             .subpasses(&subpasses);
-        r.pass = unsafe { device.create_render_pass(&info, None)? };
+        r.pass = unsafe { device.create_render_pass(&info)? };
         for &image in &sc.images {
             let view_info = vk::ImageViewCreateInfo::default()
                 .image(image)
                 .view_type(vk::ImageViewType::TYPE_2D)
                 .format(cfg.format)
                 .subresource_range(color_range());
-            let view = unsafe { device.create_image_view(&view_info, None)? };
+            let view = unsafe { device.create_image_view(&view_info)? };
             r.views.push(view);
             let views = [
                 view,
@@ -261,13 +261,13 @@ impl ClearResources {
                 .height(cfg.extent.height)
                 .layers(1);
             r.framebuffers
-                .push(unsafe { device.create_framebuffer(&framebuffer, None)? });
+                .push(unsafe { device.create_framebuffer(&framebuffer)? });
         }
         for _ in 0..sc.slot_count() {
             let pool_info = vk::CommandPoolCreateInfo::default()
                 .queue_family_index(r.ctx.family)
                 .flags(vk::CommandPoolCreateFlags::TRANSIENT);
-            let pool = unsafe { device.create_command_pool(&pool_info, None)? };
+            let pool = unsafe { device.create_command_pool(&pool_info)? };
             // Record ownership before allocating buffers.
             r.commands.push(SlotCommands {
                 pool,
@@ -498,16 +498,16 @@ impl Drop for ClearResources {
             let device = self.ctx.device();
             let _ = device.device_wait_idle();
             for slot in self.commands.drain(..) {
-                device.destroy_command_pool(slot.pool, None);
+                device.destroy_command_pool(slot.pool);
             }
             for fb in self.framebuffers.drain(..) {
-                device.destroy_framebuffer(fb, None);
+                device.destroy_framebuffer(fb);
             }
             for view in self.views.drain(..) {
-                device.destroy_image_view(view, None);
+                device.destroy_image_view(view);
             }
             if self.pass != vk::RenderPass::null() {
-                device.destroy_render_pass(self.pass, None);
+                device.destroy_render_pass(self.pass);
             }
         }
     }

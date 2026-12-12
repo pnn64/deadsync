@@ -6,7 +6,7 @@ use super::{
     queue::QueueSync,
     resources::{Buffer, Image},
 };
-use ash::vk;
+use crate::vk;
 use deadlib_render_core::{
     DenseSlotMap, SamplerCache, SamplerDesc, SamplerFilter, SamplerWrap, TextureHandle,
     Yuv420Upload, texture_sampler_variants, upload::as_bytes,
@@ -83,7 +83,6 @@ impl UploadBatch {
                 &vk::CommandPoolCreateInfo::default()
                     .queue_family_index(ctx.family)
                     .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                None,
             )?
         };
         let mut result = Self {
@@ -193,7 +192,7 @@ impl Drop for UploadBatch {
             let _ = self.ctx.wait_idle();
         }
         unsafe {
-            self.ctx.device().destroy_command_pool(self.pool, None);
+            self.ctx.device().destroy_command_pool(self.pool);
         }
     }
 }
@@ -456,7 +455,6 @@ impl Textures {
                     .address_mode_v(address)
                     .address_mode_w(address)
                     .max_lod(32.0),
-                None,
             )?
         };
         self.samplers.insert(desc, sampler);
@@ -670,7 +668,7 @@ impl Drop for Textures {
         let device = self.ctx.device();
         unsafe {
             for &sampler in self.samplers.values() {
-                device.destroy_sampler(sampler, None);
+                device.destroy_sampler(sampler);
             }
         }
     }

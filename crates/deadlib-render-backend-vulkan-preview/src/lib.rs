@@ -1,5 +1,5 @@
-//! Experimental independent Vulkan renderer with bounded, pre-recorded
-//! frame work. No Cargo dependencies; only the system Vulkan loader.
+//! Vulkan loader and presentation negotiation shared with the full scene
+//! renderer, plus the standalone sprite renderer. No Cargo dependencies.
 #![deny(unsafe_op_in_unsafe_fn)]
 #[rustfmt::skip]
 mod vk;
@@ -13,6 +13,7 @@ mod renderer;
 mod resources;
 pub mod scanout;
 pub use context::SurfaceTarget;
+pub use dispatch::Library as VulkanLoader;
 pub use presentation::{FeedbackBackend, FeedbackStatus, PresentationFeedback, TimeDomain};
 pub use renderer::{
     Atlas, Config, DeferredReason, FrameOutcome, FrameReport, PresentMode, Renderer, Sprite,

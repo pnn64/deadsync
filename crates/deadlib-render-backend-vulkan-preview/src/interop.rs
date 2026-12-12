@@ -1,7 +1,7 @@
 //! Borrowed-device bridge for DeadSync Vulkan presentation.
 //! A caller can keep its existing scene/texture implementation and use the
 //! same modern presentation negotiation as the standalone raw-Vulkan path.
-//! This module owns no Vulkan objects and has no dependency on Ash or the game.
+//! This module owns no Vulkan objects and has no dependency on the game.
 use crate::{Result, check, dispatch, vk::*};
 use std::{
     ffi::{CStr, c_void},

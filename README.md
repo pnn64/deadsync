@@ -44,10 +44,10 @@ Your settings, profiles, and scores are stored outside the install folder (see
 
 ## Prerequisites
 
-Before building, ensure you have the following installed on your system:
-
-1.  **Rust**: Install via [rustup](https://rustup.rs/).
-2.  **Vulkan SDK**: Download and install the SDK for your operating system from the [LunarG website](https://www.lunarg.com/vulkan-sdk/).
+Install **Rust** via [rustup](https://www.rust-lang.org/tools/install).
+The Vulkan renderer loads the system driver at runtime. Checked-in bindings
+and precompiled shaders let you build without the Vulkan SDK. The SDK is
+useful for validation layers and [regenerating the Vulkan bindings](crates/deadlib-render-backend-vulkan/README.md).
 
 ### Windows build dependencies
 
@@ -111,7 +111,7 @@ xcode-select --install          # C/C++ toolchain and linker
 brew install vulkan-loader molten-vk
 ```
 
-- **vulkan-loader** — the `libvulkan` the engine links against and loads at runtime.
+- **vulkan-loader** — the `libvulkan` library loaded at runtime.
 - **molten-vk** — the Vulkan-to-Metal driver that makes Vulkan actually run on Apple GPUs.
 - The **Xcode Command Line Tools** provide the compiler and linker.
 

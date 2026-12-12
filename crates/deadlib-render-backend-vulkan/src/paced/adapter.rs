@@ -2,11 +2,7 @@
 //! reference's high-performance ordering and family-zero presentation rule;
 //! require only the features actually consumed by this native renderer.
 use super::{context::Result, swapchain::surface_contract};
-use ash::{
-    Instance,
-    khr::{self, surface, swapchain},
-    vk,
-};
+use crate::{api::Instance, vk};
 use std::ffi::CStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,14 +105,14 @@ fn reference_exposes_nvidia(
     };
     let version = properties.api_version.min(instance_version);
     if version < vk::API_VERSION_1_1
-        && (!has_extension(&extensions, khr::maintenance1::NAME)
-            || !has_extension(&extensions, khr::storage_buffer_storage_class::NAME))
+        && (!has_extension(&extensions, c"VK_KHR_maintenance1")
+            || !has_extension(&extensions, c"VK_KHR_storage_buffer_storage_class"))
     {
         return false;
     }
     if instance_version >= vk::API_VERSION_1_1
         && (version >= vk::API_VERSION_1_2
-            || has_extension(&extensions, khr::driver_properties::NAME))
+            || has_extension(&extensions, c"VK_KHR_driver_properties"))
     {
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut queried = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
@@ -251,7 +247,6 @@ fn require_formats(
 
 fn probe(
     instance: &Instance,
-    surface_api: &surface::Instance,
     surface: vk::SurfaceKHR,
     physical: vk::PhysicalDevice,
     properties: vk::PhysicalDeviceProperties,
@@ -273,16 +268,16 @@ fn probe(
     {
         return Err("queue family zero has no graphics queue".into());
     }
-    if !unsafe { surface_api.get_physical_device_surface_support(physical, 0, surface)? } {
+    if !unsafe { instance.get_physical_device_surface_support(physical, 0, surface)? } {
         return Err("queue family zero cannot present to this surface".into());
     }
     let extensions = unsafe { instance.enumerate_device_extension_properties(physical)? };
-    if !has_extension(&extensions, swapchain::NAME) {
+    if !has_extension(&extensions, c"VK_KHR_swapchain") {
         return Err("VK_KHR_swapchain unavailable".into());
     }
     let has_driver =
-        version >= vk::API_VERSION_1_2 || has_extension(&extensions, khr::driver_properties::NAME);
-    let has_pci = has_extension(&extensions, ash::ext::pci_bus_info::NAME);
+        version >= vk::API_VERSION_1_2 || has_extension(&extensions, c"VK_KHR_driver_properties");
+    let has_pci = has_extension(&extensions, c"VK_EXT_pci_bus_info");
     let mut driver = vk::PhysicalDeviceDriverProperties::default();
     let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
     if has_driver || has_pci {
@@ -313,10 +308,9 @@ fn probe(
                 .into(),
         );
     }
-    let caps = unsafe { surface_api.get_physical_device_surface_capabilities(physical, surface)? };
-    let formats = unsafe { surface_api.get_physical_device_surface_formats(physical, surface)? };
-    let modes =
-        unsafe { surface_api.get_physical_device_surface_present_modes(physical, surface)? };
+    let caps = unsafe { instance.get_physical_device_surface_capabilities(physical, surface)? };
+    let formats = unsafe { instance.get_physical_device_surface_formats(physical, surface)? };
+    let modes = unsafe { instance.get_physical_device_surface_present_modes(physical, surface)? };
     let (format, _, _) = surface_contract(caps, &formats, &modes)?;
     require_formats(format, caps.supported_usage_flags, |format| unsafe {
         instance.get_physical_device_format_properties(physical, format)
@@ -325,7 +319,7 @@ fn probe(
     if !memory_supported(&memory) {
         return Err("required device-local or host-visible memory unavailable".into());
     }
-    let timeline_ext = has_extension(&extensions, khr::timeline_semaphore::NAME);
+    let timeline_ext = has_extension(&extensions, c"VK_KHR_timeline_semaphore");
     let allowed = !force_fences && timeline_allowed(properties.vendor_id, driver.as_ref());
     let feature = if allowed && (version >= vk::API_VERSION_1_2 || timeline_ext) {
         let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
@@ -344,13 +338,12 @@ fn probe(
         driver,
         pci,
         completion: completion_kind(version, timeline_ext, feature, allowed),
-        portability_subset: has_extension(&extensions, khr::portability_subset::NAME),
+        portability_subset: has_extension(&extensions, c"VK_KHR_portability_subset"),
     })
 }
 
 pub(super) fn select(
     instance: &Instance,
-    surface_api: &surface::Instance,
     surface: vk::SurfaceKHR,
     instance_version: u32,
     force_fences: bool,
@@ -380,7 +373,6 @@ pub(super) fn select(
         }
         match probe(
             instance,
-            surface_api,
             surface,
             physical,
             properties,
