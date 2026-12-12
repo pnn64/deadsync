@@ -1,7 +1,7 @@
 //! `StepManiaX` pad GIF decoding and the preloaded animation registry.
 //!
-//! deadsync owns GIF decode for pad lighting (no SDK involvement): this module
-//! turns GIF bytes into per-panel LED frame sequences and preloads every GIF
+//! This module turns GIF bytes into per-panel LED frame sequences and
+//! preloads every GIF
 //! under `assets/smx-pad-lights/` (full-pad backgrounds) and
 //! `assets/smx-judge-lights/` (per-panel judgements) into an immutable
 //! registry, built once on first use. Each root holds pack directories
@@ -33,7 +33,7 @@
 //! useful for a pack that intentionally wants some events to show no gif at
 //! all instead of borrowing one from `common`.
 //!
-//! Formats (shared with the SDK and the stepmaniax-gif-maker tool):
+//! Formats (shared with the controller and the stepmaniax-gif-maker tool):
 //! - Full-pad: 23x24 (25-LED pads) or 14x15 (16-LED pads). Each panel is a
 //!   block in a 3x3 grid with 1px gaps; the extra bottom row carries the
 //!   markers.
@@ -50,7 +50,7 @@
 //!
 //! Frames are stored in the 25-LED layout (75 bytes) regardless of source
 //! size; 16-LED sources leave the inner-ring bytes black, matching how the
-//! SDK zero-fills the inner ring when downconverting in `set_lights`.
+//! controller zero-fills the inner ring when downconverting in `set_lights`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -277,7 +277,7 @@ impl PanelAnim {
 
 // GIF decoding
 
-fn frame_duration(delay: u16) -> f32 {
+pub(crate) fn frame_duration(delay: u16) -> f32 {
     let ms = f32::from(delay) * 10.0;
     if ms <= 0.0 || (28.0..=42.0).contains(&ms) {
         1.0 / 30.0
@@ -287,13 +287,13 @@ fn frame_duration(delay: u16) -> f32 {
 }
 
 #[derive(Clone, Copy)]
-struct PixelView<'a> {
+pub(crate) struct PixelView<'a> {
     pixels: &'a [[u8; 4]],
     width: usize,
 }
 
 impl<'a> PixelView<'a> {
-    fn new(rgba: &'a [u8], width: u32) -> Self {
+    pub(crate) fn new(rgba: &'a [u8], width: u32) -> Self {
         Self { pixels: rgba.as_chunks::<4>().0, width: width as usize }
     }
 
@@ -302,7 +302,7 @@ impl<'a> PixelView<'a> {
     }
 }
 
-fn is_marked(img: PixelView<'_>, x: u32, marker_y: u32) -> bool {
+pub(crate) fn is_marked(img: PixelView<'_>, x: u32, marker_y: u32) -> bool {
     let px = img.get_pixel(x, marker_y);
     px[3] == 255 && px[0] >= 128
 }
@@ -345,7 +345,7 @@ fn sample_block_16(img: PixelView<'_>, bx: u32, by: u32) -> PanelFrame {
 }
 
 /// Sample panel `p` (0..9, row-major 3x3) from a full-pad image.
-fn sample_full_pad_panel(img: PixelView<'_>, panel: usize, size: PadSize) -> PanelFrame {
+pub(crate) fn sample_full_pad_panel(img: PixelView<'_>, panel: usize, size: PadSize) -> PanelFrame {
     let col = (panel % 3) as u32;
     let row = (panel / 3) as u32;
     match size {
@@ -356,7 +356,7 @@ fn sample_full_pad_panel(img: PixelView<'_>, panel: usize, size: PadSize) -> Pan
     }
 }
 
-const fn full_pad_size(w: u32, h: u32) -> Option<PadSize> {
+pub(crate) const fn full_pad_size(w: u32, h: u32) -> Option<PadSize> {
     match (w, h) {
         (14, 15) => Some(PadSize::Leds16),
         (23, 24) => Some(PadSize::Leds25),
@@ -446,7 +446,7 @@ pub fn decode_panel(data: &[u8]) -> Result<(PanelAnim, PadSize), &'static str> {
     samples.shrink_to_fit();
     durations.shrink_to_fit();
     let loop_frame = loop_frame.unwrap_or(0);
-    // Ignore the first end marker if it precedes the start, as the SDK does.
+    // Ignore the first end marker if it precedes the start, as the controller does.
     let loop_end = loop_end
         .filter(|&end| end >= loop_frame)
         .unwrap_or(samples.len() - 1);
@@ -1241,8 +1241,7 @@ fn visit_pack(dir: &Path, pack: &str, visit: &mut impl FnMut(&str, &Path)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{Rgba, RgbaImage};
-    use std::io::Cursor;
+    use deadlib_image::{Rgba, RgbaImage};
 
     #[test]
     fn difficulty_gif_tag_uses_the_file_difficulty() {
@@ -1412,20 +1411,12 @@ mod tests {
 
     /// Encode solid-colour frames with explicit delays into GIF bytes.
     fn encode_gif(size: (u32, u32), frames: &[([u8; 3], u32)]) -> Vec<u8> {
-        use image::codecs::gif::GifEncoder;
-        use image::{Delay, Frame};
-
-        let mut buf = Cursor::new(Vec::new());
-        {
-            let mut enc = GifEncoder::new(&mut buf);
-            for &(rgb, delay_ms) in frames {
-                let img =
-                    RgbaImage::from_pixel(size.0, size.1, Rgba([rgb[0], rgb[1], rgb[2], 255]));
-                let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1));
-                enc.encode_frames(std::iter::once(frame)).unwrap();
-            }
-        }
-        buf.into_inner()
+        crate::gif_fixture::encode(
+            size,
+            frames
+                .iter()
+                .map(|&(rgb, ms)| (vec![rgb], vec![0; (size.0 * size.1) as usize], ms)),
+        )
     }
 
     #[test]
@@ -1467,22 +1458,16 @@ mod tests {
     /// Encode black 7x8 frames with white marker pixels written into the
     /// bottom row: `markers[f]` lists the marked x positions of frame `f`.
     fn encode_marked_panel_gif(markers: &[&[u32]]) -> Vec<u8> {
-        use image::codecs::gif::GifEncoder;
-        use image::{Delay, Frame};
-
-        let mut buf = Cursor::new(Vec::new());
-        {
-            let mut enc = GifEncoder::new(&mut buf);
-            for xs in markers {
-                let mut img = RgbaImage::from_pixel(7, 8, Rgba([0, 0, 0, 255]));
+        crate::gif_fixture::encode(
+            (7, 8),
+            markers.iter().map(|xs| {
+                let mut indices = vec![0; 56];
                 for &x in *xs {
-                    img.put_pixel(x, 7, Rgba([255, 255, 255, 255]));
+                    indices[49 + x as usize] = 1
                 }
-                let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(100, 1));
-                enc.encode_frames(std::iter::once(frame)).unwrap();
-            }
-        }
-        buf.into_inner()
+                (vec![[0; 3], [255; 3]], indices, 100)
+            }),
+        )
     }
 
     #[test]

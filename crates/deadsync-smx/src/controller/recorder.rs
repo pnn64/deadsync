@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::connection::{HidDevice, HidDeviceInfo, HidEnumerator};
-use crate::error::SmxError;
+use crate::controller::connection::{HidDevice, HidDeviceInfo, HidEnumerator};
+use crate::controller::error::SmxError;
 
 const HID_CAPTURE_MAGIC: &[u8; 7] = b"SMXHID\x01";
 
@@ -105,7 +105,7 @@ impl RecordingEnumerator {
             output_dir.to_path_buf()
         };
         let _ = fs::create_dir_all(&dir);
-        log::info!("Recording HID traffic to: {}", dir.display());
+        deadlib_log::info!("Recording HID traffic to: {}", dir.display());
 
         Self {
             inner,
@@ -131,7 +131,7 @@ impl RecordingEnumerator {
                 Some(sink)
             }
             Err(e) => {
-                log::error!("Failed to create capture file {}: {e}", file_path.display());
+                deadlib_log::error!("Failed to create capture file {}: {e}", file_path.display());
                 None
             }
         }

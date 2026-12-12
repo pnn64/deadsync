@@ -11,11 +11,11 @@ deadsync-core = { path = "../deadsync-core" }
 deadlib-platform = { path = "../deadlib-platform" }
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-log = { path = "../deadlib-log" }
-rustmaniax-sdk = { path = "sdk" }
+deadlib-hid = { path = "../deadlib-hid", features = ["macos-shared-device"] }
 
 [dev-dependencies]
-deadlib-hid = { path = "../deadlib-hid", features = ["macos-shared-device"] }
-image = { version = "0.25.10", default-features = false, features = ["gif"] }
+deadlib-image = { path = "../deadlib-image" }
+deadlib-image-gif = { path = "../deadlib-image/gif" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

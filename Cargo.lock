@@ -1558,12 +1558,12 @@ dependencies = [
  "deadlib-collection",
  "deadlib-hash",
  "deadlib-hid",
+ "deadlib-image",
+ "deadlib-image-gif",
  "deadlib-image-io",
  "deadlib-log",
  "deadlib-platform",
  "deadsync-core",
- "image",
- "rustmaniax-sdk",
 ]
 
 [[package]]
@@ -3382,17 +3382,6 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
-]
-
-[[package]]
-name = "rustmaniax-sdk"
-version = "2.1.1"
-dependencies = [
- "bitflags 2.13.2",
- "bytemuck",
- "deadlib-hid",
- "image",
- "log",
 ]
 
 [[package]]

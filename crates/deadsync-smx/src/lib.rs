@@ -1,4 +1,4 @@
-//! Shared `StepManiaX` SDK manager.
+//! Shared StepManiaX controller and pad lighting.
 //!
 //! Provides a process-wide `SmxManager` instance that both the input backend
 //! and the FSR monitor can use. Events are routed to registered listeners.
@@ -7,11 +7,18 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use rustmaniax_sdk::{
-    BYTES_PER_PAD_25, ConfigFlags, NUM_PANELS, PLATFORM_STRIP_LEDS, SMX_USB_PRODUCT_ID,
-    SMX_USB_VENDOR_ID, SmxEvent,
+mod controller;
+#[cfg(test)]
+mod gif_fixture;
+
+use crate::controller::{
+    BYTES_PER_PAD_25, NUM_PANELS, PLATFORM_STRIP_LEDS, SMX_USB_PRODUCT_ID, SMX_USB_VENDOR_ID,
 };
-pub use rustmaniax_sdk::{SensorTestData, SensorTestMode, SmxConfig, SmxInfo, SmxManager};
+pub use crate::controller::{
+    CommandCallback, HidDevice, HidDeviceInfo, HidEnumerator, LightsType, PackedSensorSettings,
+    PanelTestMode, SensorTestData, SensorTestMode, SmxConfig, SmxError, SmxEvent, SmxInfo,
+    SmxManager, UpdateReason, UploadCommand, UploadData, prepare_upload,
+};
 
 use deadlib_platform::input::{GpSystemEvent, PadCode, PadEvent, PadId, uuid_from_bytes};
 pub use deadsync_core::input::SmxPadPreset;
@@ -27,15 +34,15 @@ mod lighting_performance;
 
 #[cfg(test)]
 #[test]
-fn sdk_enumerates_through_the_shared_hid_adapter() {
-    use rustmaniax_sdk::{HidEnumerator, NativeEnumerator};
+fn controller_enumerates_through_native_hid() {
+    use crate::controller::{HidEnumerator, NativeEnumerator};
 
     let api = deadlib_hid::HidApi::new().expect("HID discovery");
     let enumerator = NativeEnumerator::from_shared(Arc::new(Mutex::new(api)));
     let _ = enumerator.enumerate(SMX_USB_VENDOR_ID, SMX_USB_PRODUCT_ID);
 }
 
-/// Number of panels per SMX pad (from the SDK's hardware-shape constants).
+/// Number of panels per SMX pad (from the controller's hardware-shape constants).
 pub const PANEL_COUNT: usize = NUM_PANELS;
 /// Center panel index (the non-playable middle panel in the 3x3 grid).
 pub const CENTER_PANEL: usize = 4;
@@ -212,24 +219,24 @@ struct SmxShared {
     prev_input: [AtomicU16; 2],
     /// Stable per-pad device UUID (derived from the serial), cached at connect.
     ///
-    /// The SMX event callback fires while the SDK holds its internal state lock,
+    /// The SMX event callback fires while the controller holds its internal state lock,
     /// so the callback must never call back into `manager` (e.g. `get_info`) —
     /// doing so re-locks the same mutex and deadlocks the USB polling thread.
     /// We cache the serial-derived UUID here at connect time and read it from
     /// the input/disconnect handlers instead. This is our own mutex, not the
-    /// SDK's, so locking it inside the callback is safe.
+    /// controller's, so locking it inside the callback is safe.
     uuid: [Mutex<[u8; 16]>; 2],
     /// Per-pad serial string, cached at connect, used for friendly trigger labels.
     serial: [Mutex<String>; 2],
-    /// Latest sensor test data per pad, pushed from the SDK's `SensorTestData`
+    /// Latest sensor test data per pad, pushed from the controller's `SensorTestData`
     /// event (~30Hz while test mode is active) and read by `get_test_data`.
     ///
     /// This decouples the per-frame reader (the gameplay FSR overlay) from the
-    /// SDK's global state mutex, which is contended by the USB/main/animation
+    /// controller's global state mutex, which is contended by the USB/main/animation
     /// threads. Reading that shared lock once per render frame was costing
     /// milliseconds with vsync off. This is our own mutex, held only for a tiny
     /// copy and contended only by the 30Hz writer, so the reader never waits on
-    /// SDK USB/light work. Safe to write from the callback for the same reason
+    /// controller USB/light work. Safe to write from the callback for the same reason
     /// the `uuid`/`serial` caches are (see above).
     sensor_data: [Mutex<Option<SensorTestData>>; 2],
     p1_assigned: AtomicBool,
@@ -248,7 +255,7 @@ pub struct InitConfig {
 
 /// Value of `DEADSYNC_MOCK_PADS` when it enables mock pads (see
 /// `deadsync_input_fsr::mock`). Mock pads replace native SMX entirely: while
-/// enabled, `init` refuses to start the SDK, so UI work can never touch real
+/// enabled, `init` refuses to start the controller, so UI work can never touch real
 /// hardware. Empty and common falsey values count as unset, so someone
 /// "disabling" with `DEADSYNC_MOCK_PADS=0` doesn't silently get mock pads.
 #[must_use]
@@ -302,7 +309,7 @@ pub fn init(config: InitConfig) -> bool {
     };
 
     let _ = SHARED.set(shared);
-    // Push any saved pad→player assignment so the SDK orders slots by serial as
+    // Push any saved pad→player assignment so the controller orders slots by serial as
     // pads connect (overriding the jumper). No-op when nothing is saved.
     if config.p1_serial.is_some() || config.p2_serial.is_some() {
         set_player_assignment(config.p1_serial, config.p2_serial);
@@ -389,11 +396,10 @@ impl SmxPadType {
 /// official tool: master version >= 4 with the FSR flag set.
 #[must_use]
 pub const fn is_fsr(config: &SmxConfig) -> bool {
-    config.master_version >= 4
-        && ConfigFlags::from_bits_truncate(config.flags).contains(ConfigFlags::FSR)
+    config.master_version >= 4 && config.is_fsr()
 }
 
-/// Whether a USB vendor/product pair is a `StepManiaX` stage, by the SDK's
+/// Whether a USB vendor/product pair is a `StepManiaX` stage, by the controller's
 /// `SMX_USB_VENDOR_ID` / `SMX_USB_PRODUCT_ID`.
 #[must_use]
 pub fn is_smx_usb_device(vendor: Option<u16>, product: Option<u16>) -> bool {
@@ -404,11 +410,11 @@ pub fn is_smx_usb_device(vendor: Option<u16>, product: Option<u16>) -> bool {
 /// `StepManiaX` input already owns it.
 ///
 /// The stage also enumerates as a generic HID game controller on every OS (that
-/// is how it works as a plug-and-play pad without the SDK). While `smx_input` is
-/// on, the SDK opens the pad directly and emits its own labelled events, so a
+/// is how it works as a plug-and-play pad without the controller). While `smx_input` is
+/// on, the controller opens the pad directly and emits its own labelled events, so a
 /// generic backend would otherwise deliver the same physical step a second time
 /// with a different label, e.g. "SMX P2 D" (native) versus "Pad 2 Btn 0x90008"
-/// (generic HID). Gated on `smx_input` (the same flag that starts the SDK), so
+/// (generic HID). Gated on `smx_input` (the same flag that starts the controller), so
 /// with native SMX off the pad still works as a plain gamepad.
 #[must_use]
 pub fn native_smx_owns_device(vendor: Option<u16>, product: Option<u16>, smx_input: bool) -> bool {
@@ -821,7 +827,7 @@ pub fn set_test_mode(pad: usize, mode: SensorTestMode) {
 }
 
 /// Get the latest sensor test data for a pad. Reads our local snapshot (fed by
-/// the SDK's `SensorTestData` event), so it never touches the SDK's global state
+/// the controller's `SensorTestData` event), so it never touches the controller's global state
 /// mutex. Returns `None` until the first sample arrives after test mode is on.
 /// # Panics
 ///
@@ -841,7 +847,7 @@ pub fn set_serial_numbers() {
 }
 
 /// Pin pad serials to player slots (`p1` → slot 0, `p2` → slot 1), overriding the
-/// hardware P1/P2 jumper. `None` for a side follows the jumper. Pushed to the SDK,
+/// hardware P1/P2 jumper. `None` for a side follows the jumper. Pushed to the controller,
 /// which re-orders the slots live.
 pub fn set_player_assignment(p1: Option<String>, p2: Option<String>) {
     if let Some(s) = SHARED.get() {
@@ -853,7 +859,7 @@ pub fn set_player_assignment(p1: Option<String>, p2: Option<String>) {
 
 /// The serial connected at each slot (index 0 = P1, 1 = P2), or `None` if that
 /// slot has no connected pad (or its serial isn't known yet). This reflects the
-/// SDK's *current* ordering, i.e. what is actually assigned right now.
+/// controller's *current* ordering, i.e. what is actually assigned right now.
 #[must_use]
 pub fn connected_serials() -> [Option<String>; 2] {
     std::array::from_fn(|slot| {
@@ -874,7 +880,7 @@ pub fn serial_prefix(serial: &str) -> String {
 }
 
 /// Pure: do two pads' jumpers conflict? Both connected and reporting the same
-/// P1/P2 jumper, so the SDK can't order them by jumper alone and the user must
+/// P1/P2 jumper, so the controller can't order them by jumper alone and the user must
 /// assign them manually.
 const fn jumpers_conflict(a: &SmxInfo, b: &SmxInfo) -> bool {
     a.connected && b.connected && a.is_player2 == b.is_player2
@@ -887,7 +893,7 @@ const fn conflict_unresolved(jumpers_conflict: bool, p1_assigned: bool, p2_assig
 }
 
 /// The jumper-derived P1/P2 serial pair to auto-save for a clean, unambiguous pad
-/// pair: both connected, both with real serials, and *distinct* jumpers. The SDK
+/// pair: both connected, both with real serials, and *distinct* jumpers. The controller
 /// orders slot 0 = P1-jumper and slot 1 = P2-jumper, so slot 0's serial is P1 and
 /// slot 1's is P2. Returns `None` when the pair is incomplete or ambiguous (same
 /// jumper), leaving it for manual assignment.
@@ -902,7 +908,7 @@ pub fn jumper_derived_pair(a: &SmxInfo, b: &SmxInfo) -> Option<(String, String)>
 }
 
 /// True when both pads are connected and report the *same* P1/P2 jumper, so the
-/// SDK can't order them by jumper alone and the user should assign them manually.
+/// controller can't order them by jumper alone and the user should assign them manually.
 #[must_use]
 pub fn same_jumper_conflict() -> bool {
     jumpers_conflict(&get_info(0), &get_info(1))
@@ -1185,7 +1191,7 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
             );
 
             // Assign a serial if the pad lacks one. This must NOT run in the
-            // callback (it locks the SDK state we are already holding), so defer
+            // callback (it locks the controller state we are already holding), so defer
             // it to a short-lived thread that acquires the lock once the USB
             // loop releases it. The in-flight guard collapses duplicate requests.
             if !info.has_serial_number
@@ -1241,7 +1247,7 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
             if pad >= shared.uuid.len() {
                 return;
             }
-            // The SDK only fires InputState when the pad's bitmask changes, but it
+            // The controller only fires InputState when the pad's bitmask changes, but it
             // reports the whole mask. Emit events only for panels that actually
             // flipped since the last dispatch.
             let prev = shared.prev_input[pad].swap(state, Ordering::Relaxed);
@@ -1280,7 +1286,7 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
         }
         SmxEvent::SensorTestData { pad, data } => {
             // Publish to the local snapshot so the per-frame reader stays off the
-            // SDK state mutex. Fired ~30Hz while sensor test mode is active.
+            // controller state mutex. Fired ~30Hz while sensor test mode is active.
             if let Some(slot) = shared.sensor_data.get(pad) {
                 *slot.lock().unwrap() = Some(data);
             }
@@ -1303,7 +1309,7 @@ const fn pad_device_id(pad: usize) -> PadId {
     PadId(pad as u32)
 }
 
-/// SMX panel index → 3x3-grid label, matching the SDK's panel naming.
+/// SMX panel index → 3x3-grid label, matching the controller's panel naming.
 const PANEL_NAMES: [&str; PANEL_COUNT] = ["UL", "U", "UR", "L", "C", "R", "DL", "D", "DR"];
 
 /// Friendly label for an SMX trigger, e.g. `SMX P1 R`.
@@ -1344,7 +1350,7 @@ mod tests {
         jumper_derived_pair, jumpers_conflict, mock_spec_enabled, platform_light_frame,
         player_light_frame, preset_thresholds,
     };
-    use rustmaniax_sdk::SmxInfo;
+    use crate::controller::SmxInfo;
 
     #[test]
     fn platform_colors_convert_screen_channels_for_each_pad() {
@@ -1470,7 +1476,7 @@ mod tests {
     #[test]
     fn is_smx_usb_device_requires_both_vid_and_pid() {
         use super::is_smx_usb_device;
-        use rustmaniax_sdk::{SMX_USB_PRODUCT_ID, SMX_USB_VENDOR_ID};
+        use crate::controller::{SMX_USB_PRODUCT_ID, SMX_USB_VENDOR_ID};
 
         let (vid, pid) = (SMX_USB_VENDOR_ID, SMX_USB_PRODUCT_ID);
         assert!(is_smx_usb_device(Some(vid), Some(pid)));
@@ -1484,7 +1490,7 @@ mod tests {
 
     #[test]
     fn native_smx_owns_device_only_when_smx_input_on() {
-        use rustmaniax_sdk::{SMX_USB_PRODUCT_ID, SMX_USB_VENDOR_ID};
+        use crate::controller::{SMX_USB_PRODUCT_ID, SMX_USB_VENDOR_ID};
 
         let (vid, pid) = (Some(SMX_USB_VENDOR_ID), Some(SMX_USB_PRODUCT_ID));
         // The pad is skipped only while native StepManiaX input is on; with it

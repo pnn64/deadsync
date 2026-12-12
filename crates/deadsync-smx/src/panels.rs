@@ -2,7 +2,7 @@
 //!
 //! Pure effect engine for the SMX 3x3 panels (`PanelFx`), the helper that maps a logical
 //! column to a pad/panel, and the 30Hz worker thread (`SmxPanelLights`) that owns the
-//! effect state and hands frames to the SDK. Building the RGB frame off the render thread
+//! effect state and hands frames to the controller. Building the RGB frame off the render thread
 //! keeps the colour math and timers out of the per-frame path. The gameplay-state diff
 //! and palette live in `gameplay_driver`.
 //!
@@ -25,18 +25,18 @@ use std::time::{Duration, Instant};
 
 use crate::gifs::{FullPadAnim, PanelAnim, PanelFrame};
 
-/// Pads addressed by the SMX SDK (slot 0 and slot 1).
+/// Pads addressed by the SMX controller (slot 0 and slot 1).
 pub const PADS: usize = 2;
 /// Panels per pad (3x3 grid).
 pub const PANELS: usize = 9;
-/// LEDs per panel in the 25-LED layout the SDK expects.
+/// LEDs per panel in the 25-LED layout the controller expects.
 pub const LEDS_PER_PANEL: usize = 25;
 /// Bytes for one pad: 9 panels * 25 LEDs * 3 (RGB).
 pub const BYTES_PER_PAD: usize = PANELS * LEDS_PER_PANEL * 3;
 /// Bytes for a full both-pads frame handed to `SmxManager::set_lights`.
 pub const FRAME_BYTES: usize = PADS * BYTES_PER_PAD;
 
-/// An RGB colour, raw 0..=255. The SDK applies its own brightness scale on send.
+/// An RGB colour, raw 0..=255. The controller applies its own brightness scale on send.
 pub type Rgb = [u8; 3];
 
 const BLACK: Rgb = [0, 0, 0];
@@ -568,7 +568,7 @@ fn compose_panel(out: &mut [u8], top: Option<&PanelFrame>, background: Option<&P
 
 // 30Hz worker thread
 
-/// One frame interval at ~30Hz. The SDK also throttles its sends to this rate and
+/// One frame interval at ~30Hz. The controller also throttles its sends to this rate and
 /// coalesces to the newest frame, so this only governs how often we rebuild a frame.
 const FRAME_INTERVAL: Duration = Duration::from_micros(33_333);
 
