@@ -15,7 +15,7 @@ deadlib-serialize = { path = "../deadlib-serialize" }
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
 deadlib-hid = { path = "../deadlib-hid" }
-serialport = { version = "4.10.1", default-features = false }
+deadlib-serial = { path = "../deadlib-serial" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

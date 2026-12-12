@@ -37,44 +37,26 @@ impl<'a> Decode<'a> for Protocol {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Response {
-    Values(Vec<i16>),
-    Thresholds(Vec<u16>),
-    Saved(Vec<u16>),
+// Parse into bounded scratch space. A partial, malformed or wrong-sized
+// reply must never overwrite the last readings published by the device.
+fn parse_line(bytes: &[u8], kind: u8, out: &mut [i16; MAX_SENSORS]) -> Option<usize> {
+    let mut fields = std::str::from_utf8(bytes).ok()?.split_ascii_whitespace();
+    if fields.next()?.as_bytes() != [kind] {
+        return None;
+    }
+    let mut count = 0;
+    for field in fields {
+        let n = field.parse::<i16>().ok()?;
+        // Unaveraged AVR values may be negative. Thresholds never are.
+        if kind != b'v' && !(0..=MAX_THRESHOLD as i16).contains(&n) {
+            return None;
+        }
+        *out.get_mut(count)? = n;
+        count += 1;
+    }
+    (count != 0).then_some(count)
 }
 
-pub fn parse_line(bytes: &[u8]) -> Option<Response> {
-    let line = std::str::from_utf8(bytes).ok()?;
-    let mut fields = line.split_ascii_whitespace();
-    let kind = fields.next()?;
-    if !matches!(kind, "v" | "t" | "s") {
-        return None;
-    }
-    let values = fields
-        .map(str::parse::<i16>)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    if values.is_empty() || values.len() > MAX_SENSORS {
-        return None;
-    }
-    if kind == "v" {
-        // Unaveraged AVR firmware can report negative readings after offsetting.
-        return Some(Response::Values(values));
-    }
-    if values.iter().any(|&n| !(0..=1023).contains(&n)) {
-        return None;
-    }
-    let values = values.into_iter().map(|n| n as u16).collect();
-    Some(if kind == "t" {
-        Response::Thresholds(values)
-    } else {
-        Response::Saved(values)
-    })
-}
-
-/// Retains partial lines across short reads. Oversized lines are discarded through
-/// their newline, never reinterpreted as a new response starting in the middle.
 #[derive(Default)]
 struct Lines {
     bytes: Vec<u8>,
@@ -82,22 +64,54 @@ struct Lines {
 }
 
 impl Lines {
-    fn push(&mut self, byte: u8) -> Option<Response> {
-        if byte == b'\n' {
-            let result = (!self.overflow).then(|| parse_line(&self.bytes)).flatten();
+    // Parse complete lines in the read buffer. Copy only fragments that
+    // straddle reads. After the first match still retain a trailing fragment.
+    #[inline]
+    fn consume(
+        &mut self,
+        mut bytes: &[u8],
+        kind: u8,
+        out: &mut [i16; MAX_SENSORS],
+    ) -> Option<usize> {
+        // A CDC driver can complete a read on the first byte. Avoid a
+        // delimiter scan and variable-length copy for that common fragment.
+        if let &[byte] = bytes
+            && byte != b'\n'
+        {
+            if !self.overflow {
+                if self.bytes.len() < MAX_LINE {
+                    self.bytes.push(byte);
+                } else {
+                    self.bytes.clear();
+                    self.overflow = true;
+                }
+            }
+            return None;
+        }
+        let mut matched = None;
+        while let Some(end) = bytes.iter().position(|&b| b == b'\n') {
+            let line = &bytes[..end];
+            if matched.is_none() && !self.overflow && self.bytes.len() + end <= MAX_LINE {
+                matched = if self.bytes.is_empty() {
+                    parse_line(line, kind, out)
+                } else {
+                    self.bytes.extend_from_slice(line);
+                    parse_line(&self.bytes, kind, out)
+                };
+            }
             self.bytes.clear();
             self.overflow = false;
-            return result;
+            bytes = &bytes[end + 1..];
         }
         if !self.overflow {
-            if self.bytes.len() == MAX_LINE {
+            if self.bytes.len() + bytes.len() <= MAX_LINE {
+                self.bytes.extend_from_slice(bytes);
+            } else {
                 self.bytes.clear();
                 self.overflow = true;
-            } else {
-                self.bytes.push(byte);
             }
         }
-        None
+        matched
     }
 }
 
@@ -162,10 +176,7 @@ impl<T: Read + Write> Session<T> {
                 result => break result?,
             }
         };
-        let Response::Thresholds(thresholds) = initial else {
-            unreachable!();
-        };
-        session.thresholds = thresholds;
+        session.thresholds = initial;
         session.poll_values()?;
         if protocol == Protocol::Auto {
             // This rewrites the CURRENT value, with four digits, and never saves.
@@ -174,13 +185,11 @@ impl<T: Read + Write> Session<T> {
             // the user explicitly chooses legacy. Never guess a write dialect.
             let probe = format!("0 {:04}\n", session.thresholds[0]);
             match session.request(probe.as_bytes(), b't') {
-                Ok(Response::Thresholds(actual)) if actual == session.thresholds => {
+                Ok(actual) if actual == session.thresholds => {
                     session.protocol = Protocol::Modern;
                 }
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                    let Response::Thresholds(actual) = session.request(b"t\n", b't')? else {
-                        unreachable!();
-                    };
+                    let actual = session.request(b"t\n", b't')?;
                     if actual != session.thresholds {
                         return Err(invalid("thresholds changed during protocol identification"));
                     }
@@ -195,7 +204,18 @@ impl<T: Read + Write> Session<T> {
         Ok(session)
     }
 
-    fn request(&mut self, command: &[u8], kind: u8) -> io::Result<Response> {
+    fn request(&mut self, command: &[u8], kind: u8) -> io::Result<Vec<u16>> {
+        let mut out = [0; MAX_SENSORS];
+        let count = self.exchange(command, kind, &mut out)?;
+        Ok(out[..count].iter().map(|&n| n as u16).collect())
+    }
+
+    fn exchange(
+        &mut self,
+        command: &[u8],
+        kind: u8,
+        out: &mut [i16; MAX_SENSORS],
+    ) -> io::Result<usize> {
         // Each request is a complete line. The MCU's readBytesUntil blocks its
         // gameplay loop if a caller writes a command without the newline.
         self.transport.write_all(command)?;
@@ -205,22 +225,8 @@ impl<T: Read + Write> Session<T> {
             match self.transport.read(&mut bytes) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(count) => {
-                    let mut matched = None;
-                    for &byte in &bytes[..count] {
-                        if let Some(response) = self.lines.push(byte) {
-                            let matches = matches!(
-                                (&response, kind),
-                                (Response::Values(_), b'v')
-                                    | (Response::Thresholds(_), b't')
-                                    | (Response::Saved(_), b's')
-                            );
-                            if matches && matched.is_none() {
-                                matched = Some(response);
-                            }
-                        }
-                    }
-                    if let Some(response) = matched {
-                        return Ok(response);
+                    if let Some(len) = self.lines.consume(&bytes[..count], kind, out) {
+                        return Ok(len);
                     }
                 }
                 Err(e)
@@ -239,13 +245,13 @@ impl<T: Read + Write> Session<T> {
     }
 
     pub fn poll_values(&mut self) -> io::Result<()> {
-        let Response::Values(values) = self.request(b"v\n", b'v')? else {
-            unreachable!();
-        };
-        if values.len() != self.thresholds.len() {
+        let mut out = [0; MAX_SENSORS];
+        let count = self.exchange(b"v\n", b'v', &mut out)?;
+        if count != self.thresholds.len() {
             return Err(invalid("sensor count changed; reconnect required"));
         }
-        self.values = values;
+        self.values.clear();
+        self.values.extend_from_slice(&out[..count]);
         Ok(())
     }
 
@@ -259,9 +265,7 @@ impl<T: Read + Write> Session<T> {
         }
         let mut expected = self.thresholds.clone();
         expected[index] = value;
-        let Response::Thresholds(actual) = self.request(command.as_bytes(), b't')? else {
-            unreachable!();
-        };
+        let actual = self.request(command.as_bytes(), b't')?;
         if actual.len() != expected.len() {
             return Err(invalid("sensor count changed during threshold write"));
         }
@@ -277,7 +281,7 @@ impl<T: Read + Write> Session<T> {
             return Ok(false);
         }
         match self.request(b"s\n", b's') {
-            Ok(Response::Saved(values)) if values == self.thresholds => {
+            Ok(values) if values == self.thresholds => {
                 self.save_supported = Some(true);
                 Ok(true)
             }
@@ -337,10 +341,9 @@ pub(crate) mod tests {
 
     #[test]
     fn signed_values_and_strict_thresholds() {
-        assert_eq!(
-            parse_line(b"v -300 0 1023\r"),
-            Some(Response::Values(vec![-300, 0, 1023]))
-        );
+        let mut out = [0; MAX_SENSORS];
+        assert_eq!(parse_line(b"v -300 0 1023\r", b'v', &mut out), Some(3));
+        assert_eq!(&out[..3], &[-300, 0, 1023]);
         for line in [
             b"t -1".as_slice(),
             b"t 1024",
@@ -349,27 +352,69 @@ pub(crate) mod tests {
             b"version 20",
             b"s 32768",
         ] {
-            assert_eq!(parse_line(line), None);
+            assert_eq!(parse_line(line, line[0], &mut out), None);
         }
         let line = format!("t {}", vec!["500"; MAX_SENSORS].join(" "));
-        assert!(parse_line(line.as_bytes()).is_some());
-        assert!(parse_line((line + " 500").as_bytes()).is_none());
+        assert!(parse_line(line.as_bytes(), b't', &mut out).is_some());
+        assert!(parse_line((line + " 500").as_bytes(), b't', &mut out).is_none());
     }
 
     #[test]
     fn overlong_line_does_not_become_a_valid_suffix() {
         let mut lines = Lines::default();
-        for byte in vec![b'x'; MAX_LINE + 1]
-            .into_iter()
-            .chain(b"t 100\n".iter().copied())
-        {
-            assert_eq!(lines.push(byte), None);
+        let mut out = [0; MAX_SENSORS];
+        assert_eq!(lines.consume(&[b'x'; MAX_LINE + 1], b't', &mut out), None);
+        assert_eq!(lines.consume(b"t 100\n", b't', &mut out), None);
+        assert_eq!(lines.consume(b"t 90\r\n", b't', &mut out), Some(1));
+        assert_eq!(out[0], 90);
+    }
+
+    #[test]
+    fn first_match_wins_and_next_fragment_survives() {
+        let mut lines = Lines::default();
+        let mut out = [0; MAX_SENSORS];
+        assert_eq!(
+            lines.consume(b"t 77\nv bad\nv 1 2\nv 3 4\nv -", b'v', &mut out),
+            Some(2)
+        );
+        assert_eq!(&out[..2], &[1, 2]);
+        assert_eq!(lines.consume(b"4 +9\r\n", b'v', &mut out), Some(2));
+        assert_eq!(&out[..2], &[-4, 9]);
+    }
+
+    #[test]
+    fn exact_limit_and_overflow_across_read_boundaries() {
+        let mut stream = vec![b'x'; MAX_LINE + 1];
+        stream.extend_from_slice(b"v 12\nv 1 \xff\nv 32768\nv -32768 32767");
+        stream.resize(stream.len() + MAX_LINE - b"v -32768 32767".len(), b' ');
+        stream.push(b'\n');
+        for chunk in 1..=256 {
+            let mut lines = Lines::default();
+            let mut out = [0; MAX_SENSORS];
+            let mut replies = 0;
+            for bytes in stream.chunks(chunk) {
+                if let Some(len) = lines.consume(bytes, b'v', &mut out) {
+                    assert_eq!(&out[..len], &[-32768, 32767], "chunk {chunk}");
+                    replies += 1;
+                }
+            }
+            assert_eq!(replies, 1, "chunk {chunk}");
         }
-        let result = b"t 90\r\n"
-            .iter()
-            .filter_map(|&b| lines.push(b))
-            .collect::<Vec<_>>();
-        assert_eq!(result, vec![Response::Thresholds(vec![90])]);
+    }
+
+    #[test]
+    fn failed_poll_preserves_last_good_readings() {
+        let script = Script::new(&[
+            ("t\n", "t 0 1\n"),
+            ("v\n", "v -1 20\n"),
+            ("v\n", "v 5 6 7\n"),
+        ]);
+        let mut session = Session::connect(script, Protocol::Modern).unwrap();
+        assert_eq!(
+            session.poll_values().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(session.values, [-1, 20]);
     }
 
     #[test]

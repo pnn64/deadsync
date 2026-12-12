@@ -126,6 +126,17 @@ a worker with bounded responses; a missing board does not block the render loop.
 Edits are checked against the complete returned threshold array before being
 recorded, and stale commands cannot target a newly connected device.
 
+The worker uses the dependency-free `deadlib-serial` crate. It opens the port
+exclusively at 115200 baud (8N1), requests DTR and clears stale input. Each
+transfer uses a 20 ms timeout. The worker checks for disconnects without
+consuming replies when the monitor is idle.
+
+Run `cargo test --locked -p deadlib-serial -p deadsync-input-fsr` for transport
+and protocol tests. Linux tests use a pseudo-terminal to exercise the kernel
+TTY driver without requiring a connected controller. See the
+[serial benchmarks](performance/2026-12-12-native-serial.md) for before and
+after measurements and reproduction commands.
+
 Automated coverage exercises modern/legacy commands, split and invalid replies,
 negative AVR readings, absent save support, failed acknowledgements, host restore,
 changed sensor counts, multi-board identities, large layouts, grouped edits, and
