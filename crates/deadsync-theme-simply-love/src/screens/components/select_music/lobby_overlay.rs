@@ -834,9 +834,9 @@ fn push_browse_overlay<const STAGE_NESTED: bool>(
             actors,
             center_x + LOBBY_LIST_X,
             row_y,
+            selected,
             LOBBY_ROW_W,
             LOBBY_ROW_H,
-            selected,
             select_color,
         );
         actors.push(act!(text:
@@ -898,9 +898,9 @@ fn push_browse_overlay<const STAGE_NESTED: bool>(
             actors,
             center_x + ACTION_PANEL_X,
             row_y,
+            selected,
             ACTION_BUTTON_W,
             ACTION_BUTTON_H,
-            selected,
             select_color,
         );
         actors.push(act!(text:
@@ -1036,9 +1036,9 @@ fn push_joined_overlay<const STAGE_NESTED: bool>(
             actors,
             center_x + ACTION_PANEL_X,
             row_y,
+            selected,
             ACTION_BUTTON_W,
             ACTION_BUTTON_H,
-            selected,
             select_color,
         );
         actors.push(act!(text:
@@ -1166,9 +1166,9 @@ fn push_password_prompt<const STAGE_NESTED: bool>(
         actors,
         center_x,
         center_y + PASSWORD_PROMPT_VALUE_Y,
+        false,
         PASSWORD_PROMPT_VALUE_W,
         PASSWORD_PROMPT_VALUE_H,
-        false,
         select_color,
     );
     actors.push(act!(text:
@@ -1245,17 +1245,17 @@ fn append_box_row<const STAGE_NESTED: bool>(
     actors: &mut Vec<Actor>,
     x: f32,
     y: f32,
+    selected: bool,
     width: f32,
     height: f32,
-    selected: bool,
     select_color: &[f32; 4],
 ) {
     if STAGE_NESTED {
         let mut staged = Vec::with_capacity(2);
-        push_box_row(&mut staged, x, y, width, height, selected, select_color);
+        push_box_row(&mut staged, x, y, selected, width, height, select_color);
         actors.extend(staged);
     } else {
-        push_box_row(actors, x, y, width, height, selected, select_color);
+        push_box_row(actors, x, y, selected, width, height, select_color);
     }
 }
 
@@ -1263,9 +1263,9 @@ fn push_box_row(
     actors: &mut Vec<Actor>,
     x: f32,
     y: f32,
+    selected: bool,
     width: f32,
     height: f32,
-    selected: bool,
     select_color: &[f32; 4],
 ) {
     let border = if selected {
