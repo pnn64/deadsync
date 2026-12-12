@@ -39,7 +39,7 @@ members = [
     "crates/deadsync-gameplay",
     "crates/deadlib-ble",
     "crates/deadlib-hid",
-    "crates/deadlib-hid/hidapi-compat",
+    "crates/deadsync-smx/sdk",
     "crates/deadlib-serial",
     "crates/deadsync-heart-rate",
     "crates/deadsync-import",
@@ -174,11 +174,6 @@ serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 tar = "0.4.46"
 tempfile = "3.27.0"
 zstd = "0.14.4"
-
-[patch.crates-io]
-# StepManiaX's SDK depends on hidapi directly. Route it through the same HID
-# transport as our other devices until the SDK can omit its built-in backend.
-hidapi = { path = "crates/deadlib-hid/hidapi-compat" }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1.12"

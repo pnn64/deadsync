@@ -103,8 +103,8 @@ The backend requires the upstream RE:Flex product identity, VID **0483**, PID
 16 little-endian 12-bit readings. Firmware with another descriptor, packet
 layout, or sensor ordering needs a separate compatibility check.
 
-Windows uses the built-in HID transport; Linux uses hidraw, macOS shared HID
-handles, and FreeBSD the existing HIDAPI dependency. OS device permissions still
+The built-in HID transport uses Windows HID, Linux hidraw, shared IOHID handles
+on macOS and the FreeBSD base USB library. OS device permissions still
 apply. On Linux, the user must have read/write access to this device's hidraw
 node. DS logs open/read/write failures; **Debug FSR Dump** includes RE:Flex raw
 readings, baselines, thresholds, and recent diagnostics.

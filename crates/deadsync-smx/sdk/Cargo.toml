@@ -1,0 +1,17 @@
+[package]
+name = "rustmaniax-sdk"
+version = "2.1.1"
+edition = "2024"
+description = "Rust SDK for StepManiaX dance pad controllers"
+license = "MIT"
+repository = "https://github.com/fchorney/rustmaniax-sdk"
+documentation = "https://docs.rs/rustmaniax-sdk"
+
+publish = false
+
+[dependencies]
+deadlib-hid = { path = "../../deadlib-hid", features = ["macos-shared-device"] }
+log = "0.4.29"
+bytemuck = { version = "1.25.0", features = ["derive"] }
+bitflags = "2.11.1"
+image = { version = "0.25.10", default-features = false, features = ["gif"] }

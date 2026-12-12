@@ -861,10 +861,6 @@ version = "0.1.0"
 [[package]]
 name = "deadlib-hid"
 version = "0.1.0"
-dependencies = [
- "hidapi 2.6.7 (git+https://github.com/ruabmbua/hidapi-rs?rev=8729463f8a96b6d4671b7ef114b5ead65ccd7469)",
- "windows-sys 0.101.0",
-]
 
 [[package]]
 name = "deadlib-image"
@@ -1561,11 +1557,11 @@ version = "0.1.0"
 dependencies = [
  "deadlib-collection",
  "deadlib-hash",
+ "deadlib-hid",
  "deadlib-image-io",
  "deadlib-log",
  "deadlib-platform",
  "deadsync-core",
- "hidapi 2.6.7",
  "image",
  "rustmaniax-sdk",
 ]
@@ -2070,25 +2066,6 @@ name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
-
-[[package]]
-name = "hidapi"
-version = "2.6.7"
-dependencies = [
- "deadlib-hid",
-]
-
-[[package]]
-name = "hidapi"
-version = "2.6.7"
-source = "git+https://github.com/ruabmbua/hidapi-rs?rev=8729463f8a96b6d4671b7ef114b5ead65ccd7469#8729463f8a96b6d4671b7ef114b5ead65ccd7469"
-dependencies = [
- "cc",
- "cfg-if",
- "libc",
- "pkg-config",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "hidparser"
@@ -3410,12 +3387,10 @@ dependencies = [
 [[package]]
 name = "rustmaniax-sdk"
 version = "2.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd9a39764dfdaf9155648cf9d4edbc401a6f2be24bfb3c63159a7cbe9e9d4be7"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
- "hidapi 2.6.7",
+ "deadlib-hid",
  "image",
  "log",
 ]

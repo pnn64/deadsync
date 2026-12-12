@@ -211,7 +211,7 @@ fn reconstruct_descriptor(
                                             .get(&(cur_coll_idx, report_idx, rt_idx))
                                             .map(|prev| prev.first_bit),
                                     )
-                                    .map_or(false, |(prev, cur)| prev > cur);
+                                    .is_some_and(|(prev, cur)| prev > cur);
                                 if swap {
                                     coll_child_order.insert(
                                         (collection_node_idx, (child_idx - 1)),

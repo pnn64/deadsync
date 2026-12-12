@@ -10,12 +10,11 @@ deadlib-collection = { path = "../deadlib-collection" }
 deadsync-core = { path = "../deadsync-core" }
 deadlib-platform = { path = "../deadlib-platform" }
 deadlib-image-io = { path = "../deadlib-image-io" }
-# Keep Cargo updates on the workspace's HID adapter for the SDK.
-hidapi = { version = "=2.6.7", default-features = false }
 deadlib-log = { path = "../deadlib-log" }
-rustmaniax-sdk = "2.1.1"
+rustmaniax-sdk = { path = "sdk" }
 
 [dev-dependencies]
+deadlib-hid = { path = "../deadlib-hid", features = ["macos-shared-device"] }
 image = { version = "0.25.10", default-features = false, features = ["gif"] }
 
 [lints.clippy]

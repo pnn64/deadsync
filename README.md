@@ -148,7 +148,7 @@ export RUSTFLAGS="-L native=$brew_prefix/lib -L native=$brew_prefix/opt/vulkan-l
 
 ### BSD build dependencies (FreeBSD)
 ```bash
-pkg install python3 pkgconf alsa-lib alsa-plugins vulkan-validation-layers hidapi dbus
+pkg install python3 pkgconf alsa-lib alsa-plugins vulkan-validation-layers dbus
 ```
 
 Native folder browsing on Linux and FreeBSD uses the desktop's XDG FileChooser
