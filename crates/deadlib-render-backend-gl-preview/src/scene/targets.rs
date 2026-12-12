@@ -21,6 +21,10 @@ pub(super) struct Target {
 }
 impl Target {
     fn new(g: &Gl, p: &OffscreenPass<'_>) -> Result<Self> {
+        Self::allocate(g, p, p.float_color && g.fb().float_texture)
+    }
+
+    fn allocate(g: &Gl, p: &OffscreenPass<'_>, float: bool) -> Result<Self> {
         let mut t = Self {
             handle: p.handle,
             width: p.width.max(1),
@@ -42,21 +46,17 @@ impl Target {
             (g.tex_image_2d)(
                 gl::TEXTURE_2D,
                 0,
-                if p.float_color {
-                    gl::RGBA16F
-                } else {
-                    gl::RGBA8
-                },
+                if float { gl::RGBA16F } else { gl::RGBA8 },
                 t.width as i32,
                 t.height as i32,
                 0,
                 gl::RGBA,
-                gl::UNSIGNED_BYTE,
+                if float { gl::FLOAT } else { gl::UNSIGNED_BYTE },
                 ptr::null(),
             );
-            (g.gen_framebuffers)(1, &mut t.framebuffer);
-            (g.bind_framebuffer)(gl::FRAMEBUFFER, t.framebuffer);
-            (g.framebuffer_texture)(
+            (g.fb().gen_framebuffers)(1, &mut t.framebuffer);
+            (g.fb().bind_framebuffer)(gl::FRAMEBUFFER, t.framebuffer);
+            (g.fb().framebuffer_texture)(
                 gl::FRAMEBUFFER,
                 gl::COLOR_ATTACHMENT0,
                 gl::TEXTURE_2D,
@@ -64,15 +64,15 @@ impl Target {
                 0,
             );
             if p.depth {
-                (g.gen_renderbuffers)(1, &mut t.depth);
-                (g.bind_renderbuffer)(gl::RENDERBUFFER, t.depth);
-                (g.renderbuffer_storage)(
+                (g.fb().gen_renderbuffers)(1, &mut t.depth);
+                (g.fb().bind_renderbuffer)(gl::RENDERBUFFER, t.depth);
+                (g.fb().renderbuffer_storage)(
                     gl::RENDERBUFFER,
                     gl::DEPTH_COMPONENT16,
                     t.width as i32,
                     t.height as i32,
                 );
-                (g.framebuffer_renderbuffer)(
+                (g.fb().framebuffer_renderbuffer)(
                     gl::FRAMEBUFFER,
                     gl::DEPTH_ATTACHMENT,
                     gl::RENDERBUFFER,
@@ -83,10 +83,17 @@ impl Target {
         let complete = t.texture != 0
             && t.framebuffer != 0
             && (!p.depth || t.depth != 0)
-            && unsafe { (g.framebuffer_status)(gl::FRAMEBUFFER) } == gl::FRAMEBUFFER_COMPLETE;
+            && unsafe { (g.fb().framebuffer_status)(gl::FRAMEBUFFER) } == gl::FRAMEBUFFER_COMPLETE;
         if !complete {
             t.destroy(g);
-            unsafe { (g.bind_framebuffer)(gl::FRAMEBUFFER, 0) };
+            unsafe { (g.fb().bind_framebuffer)(gl::FRAMEBUFFER, 0) };
+            gl_check(g, "allocate AFT")?;
+            // ES 3.0 and older desktop drivers may sample half-float textures
+            // without supporting them as color attachments. Keep the requested
+            // format in the cache key so the fallback is allocated only once.
+            if float && g.profile != gl::Profile::Desktop {
+                return Self::allocate(g, p, false);
+            }
             return Err(Error::Unavailable("AFT framebuffer incomplete"));
         }
         // A later-in-order attachment may be sampled before its first pass.
@@ -96,7 +103,7 @@ impl Target {
             (g.depth_mask)(1);
             (g.clear_color)(0., 0., 0., 0.);
             (g.clear)(gl::COLOR_BUFFER_BIT | if p.depth { gl::DEPTH_BUFFER_BIT } else { 0 });
-            (g.bind_framebuffer)(gl::FRAMEBUFFER, 0);
+            (g.fb().bind_framebuffer)(gl::FRAMEBUFFER, 0);
         }
         if let Err(e) = gl_check(g, "allocate AFT") {
             t.destroy(g);
@@ -113,7 +120,7 @@ impl Target {
     }
     pub(super) fn begin(&self, g: &Gl, p: &OffscreenPass<'_>) {
         unsafe {
-            (g.bind_framebuffer)(gl::FRAMEBUFFER, self.framebuffer);
+            (g.fb().bind_framebuffer)(gl::FRAMEBUFFER, self.framebuffer);
             (g.viewport)(
                 0,
                 0,
@@ -134,10 +141,10 @@ impl Target {
     }
     fn destroy(self, g: &Gl) {
         unsafe {
-            (g.delete_framebuffers)(1, &self.framebuffer);
+            (g.fb().delete_framebuffers)(1, &self.framebuffer);
             (g.delete_textures)(1, &self.texture);
             if self.depth != 0 {
-                (g.delete_renderbuffers)(1, &self.depth);
+                (g.fb().delete_renderbuffers)(1, &self.depth);
             }
         }
     }

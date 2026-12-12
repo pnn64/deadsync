@@ -1,14 +1,24 @@
 # Native OpenGL renderer
 
 Select **OpenGL** in Graphics options or set `VideoRenderer=OpenGL`.
-The renderer requires desktop OpenGL 3.3 or newer. It has zero Cargo
-dependencies and loads commands from the current context. The driver
-compiles the checked-in GLSL once at initialization.
+The scene renderer has zero Cargo dependencies. It loads commands from the
+current context and compiles the checked-in shaders once at initialization.
 
-DeadSync uses WGL on Windows (including Windows 7), EGL on Linux/BSD
-and CGL on macOS. The standalone example creates a Win32 window. Other
-hosts can supply a current context and swap callbacks through
-`Renderer::new_current` or `scene::SceneRenderer::new_current`.
+- Windows (including Windows 7) uses the WGL driver's compatibility context.
+  Desktop GL 3.3+ enables the instanced path automatically. Older drivers
+  without WGL swap control keep their default swap interval.
+- Linux and BSD use EGL on X11 or Wayland. EGL tries desktop GL 3.3 core,
+  then GLES 3.0, then a backwards-compatible desktop context.
+- macOS tries the 4.1 core profile and falls back to the legacy 2.1 profile.
+
+`scene::SceneRenderer::new_current` accepts desktop GL 2.1+ or GLES 3.0+.
+GLES uses instanced draws, fenced slots and GLSL ES 3.00. Desktop GL below
+3.3 uses GLSL 1.20, per-instance uniforms and driver-synchronized uploads.
+Offscreen passes on GL 2.1 require ARB or EXT framebuffer objects. Drivers
+without renderable half-float textures use RGBA8 for those targets.
+
+The standalone compact atlas example uses `Renderer` and still requires
+desktop GL 3.3+. Its Windows options are described below.
 
 ## Try it
 
@@ -95,7 +105,7 @@ by default.
 
 | Decision | Reason |
 | --- | --- |
-| Desktop GL 3.3 minimum, optional GL 4.4 / ARB buffer storage | Preserve a useful older-hardware path rather than require the latest GPU extensions. No change to existing DS compatibility. |
+| Optional GL 4.4 / ARB buffer storage | Use persistent mapping when available. |
 | Render-thread-owned context | No inter-thread GL locks, context switching, hidden work queue or lifetime ambiguity. The renderer is not Send/Sync. |
 | Immutable atlas, one program, one indexed batch | Maintain order for translucent sprites, eliminate per-object state changes and draw calls, and amortize shader and driver overhead. |
 | Compact 48-byte instance (vs 100-byte full native sprite contract) | Only upload the data needed for this deliberately narrow axis-aligned RGBA workload. Keep 4 indexed vertices per sprite and use vertex ID for static geometry. |
@@ -120,6 +130,27 @@ interval distribution and missed/deferred ticks, not just average FPS.
 An accepted swap is not a measured screen update. The demo uses the native
 monotonic host clock; the game would continue sampling its own device/audio
 clock and project the latest song scene into this renderer.
+
+## Checking compatibility on Linux
+
+Run the integrated scene fixtures from the repository root on Mesa with an
+X11 or Wayland display. The overrides apply only to these test processes.
+The `baseline` build omits the Windows-only standalone host.
+
+```bash
+python3 crates/deadlib-render-backend-gl-preview/tools/compare_native.py scene baseline
+exe=target/release/gl-preview-scene-ab
+for task in pixels full-pixels aft-pixels; do
+    out=target/gl-comparison/$task
+    LIBGL_ALWAYS_SOFTWARE=1 "$exe" facade-preview "$task" 0 0 pressure "$out/desktop"
+    LIBGL_ALWAYS_SOFTWARE=1 MESA_GL_VERSION_OVERRIDE=2.1 MESA_GLES_VERSION_OVERRIDE=3.0 \
+        "$exe" facade-preview "$task" 0 0 pressure "$out/es"
+    LIBGL_ALWAYS_SOFTWARE=1 MESA_GL_VERSION_OVERRIDE=2.1 MESA_GLSL_VERSION_OVERRIDE=120 \
+        MESA_GLES_VERSION_OVERRIDE=2.0 "$exe" facade-preview "$task" 0 0 pressure "$out/gl21"
+    diff -qr "$out/desktop" "$out/es"
+    diff -qr "$out/desktop" "$out/gl21"
+done
+```
 
 ## Verification and A/B
 
@@ -244,10 +275,10 @@ The `deadlib-render` facade connects the scene renderer to DeadSync.
 It borrows checked engine-layout streams, caches retained models, and
 reuses scratch storage for the ordered multi-pass graph. Existing RGBA/YUV
 asset uploads, texture replacement/retirement, surface resize, projection,
-VSync and screenshots go through the new renderer. It uses Single dynamic
-textures and two fenced slots. A client wait is budgeted to 2 ms; a busy slot
-can defer the frame without changing the game/audio clock. Pending screenshot
-requests survive deferral. Real frame traces include `present_deferred_frames`
+VSync and screenshots use the same scene renderer. On GL 3.3+ and GLES 3
+it uses Single dynamic textures and two fenced slots. A busy slot has a
+2 ms wait budget and can defer the frame without changing the game/audio
+clock. Pending screenshot requests survive deferral. Real frame traces include `present_deferred_frames`
 (and bit 5 of CSV `flags`). SwapBuffers and driver calls may still block;
 OpenGL has no portable true mailbox presentation, so the bounded-slot policy
 replaces the native full-context pressure wait in both unsynchronized modes.

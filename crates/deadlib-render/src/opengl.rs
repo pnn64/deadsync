@@ -1,4 +1,4 @@
-//! Adapts the engine scene to the desktop OpenGL renderer.
+//! Adapts the engine scene to the OpenGL and GLES scene renderer.
 #[cfg(target_os = "macos")]
 #[path = "opengl/cgl.rs"]
 mod platform;
@@ -420,8 +420,12 @@ impl State {
             };
             (renderer, context)
         };
+        #[cfg(windows)]
+        if !renderer.has_swap_control() {
+            warn!("OpenGL: WGL swap control unavailable, using the driver swap interval");
+        }
         info!(
-            "OpenGL: {} | {} | upload={:?} slots=2 base_instance={} vsync={} (bounded fence wait, no full-context pressure wait)",
+            "OpenGL: {} | {} | upload={:?} slots=2 base_instance={} vsync={}",
             renderer.version(),
             renderer.device(),
             renderer.upload_mode(),
