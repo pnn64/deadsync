@@ -35,7 +35,6 @@ use std::path::{Component, Path, PathBuf};
 
 pub use super::wire::{Journal, JournalState, Op};
 use deadlib_serialize::json;
-use rand::RngExt;
 
 use super::UpdaterError;
 
@@ -310,19 +309,12 @@ fn with_tmp_suffix(path: &Path) -> PathBuf {
 }
 
 /// Generates a fresh `TOKEN_HEX_LEN`-character lowercase-hex token
-/// from the OS RNG.  Each apply gets its own token so backup names
+/// from the OS-seeded thread RNG.  Each apply gets its own token so backup names
 /// from different attempts (or from a future attempt that runs while
 /// a previous attempt's backups still linger) cannot collide.
 #[must_use]
 pub fn generate_token() -> String {
-    let mut bytes = [0u8; TOKEN_HEX_LEN / 2];
-    rand::rng().fill(&mut bytes);
-    let mut s = String::with_capacity(TOKEN_HEX_LEN);
-    for b in &bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
+    deadlib_random::hex_lower()
 }
 
 fn is_token_valid(token: &str) -> bool {

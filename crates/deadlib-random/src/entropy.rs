@@ -1,9 +1,11 @@
 //! OS entropy sources for the desktop targets. The Windows 7 binary must
 //! have no ProcessPrng import. Linux supports older glibc and kernel versions.
 
+use super::FAILURE;
+
 #[cfg(all(windows, not(target_vendor = "win7")))]
 #[inline]
-pub(super) fn fill(bytes: &mut [u8; 16]) {
+pub(super) fn fill(bytes: &mut [u8]) {
     #[cfg_attr(
         target_arch = "x86",
         link(
@@ -27,21 +29,22 @@ pub(super) fn fill(bytes: &mut [u8; 16]) {
 
 #[cfg(all(windows, target_vendor = "win7"))]
 #[inline]
-pub(super) fn fill(bytes: &mut [u8; 16]) {
+pub(super) fn fill(bytes: &mut [u8]) {
     #[link(name = "advapi32")]
     unsafe extern "system" {
         #[link_name = "SystemFunction036"]
         fn RtlGenRandom(ptr: *mut u8, len: u32) -> u8;
     }
-    // SAFETY: length is fixed at 16, which fits ULONG.
-    if unsafe { RtlGenRandom(bytes.as_mut_ptr(), 16) } != 1 {
+    let len = u32::try_from(bytes.len()).unwrap();
+    // SAFETY: len is the checked writable buffer length.
+    if unsafe { RtlGenRandom(bytes.as_mut_ptr(), len) } != 1 {
         failed()
     }
 }
 
 #[cfg(target_vendor = "apple")]
 #[inline]
-pub(super) fn fill(bytes: &mut [u8; 16]) {
+pub(super) fn fill(bytes: &mut [u8]) {
     unsafe extern "C" {
         fn CCRandomGenerateBytes(ptr: *mut u8, len: usize) -> i32;
     }
@@ -54,7 +57,7 @@ pub(super) fn fill(bytes: &mut [u8; 16]) {
 #[cfg(any(windows, target_vendor = "apple"))]
 #[cold]
 fn failed() -> ! {
-    panic!("could not retrieve random bytes for uuid")
+    panic!("{FAILURE}")
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
@@ -98,7 +101,7 @@ fn source() -> Option<GetRandom> {
 
 #[cfg(target_os = "linux")]
 #[cold]
-fn fallback(bytes: &mut [u8; 16]) {
+fn fallback(bytes: &mut [u8]) {
     use std::{
         fs::File,
         io::{Error, ErrorKind, Read},
@@ -135,14 +138,12 @@ fn fallback(bytes: &mut [u8; 16]) {
         }
         File::open("/dev/urandom").expect("could not open /dev/urandom")
     });
-    device
-        .read_exact(bytes)
-        .expect("could not retrieve random bytes for uuid");
+    device.read_exact(bytes).expect(FAILURE);
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[inline]
-pub(super) fn fill(bytes: &mut [u8; 16]) {
+pub(super) fn fill(bytes: &mut [u8]) {
     #[cfg(target_os = "linux")]
     static SOURCE: std::sync::OnceLock<Option<GetRandom>> = std::sync::OnceLock::new();
     #[cfg(target_os = "linux")]
@@ -151,7 +152,7 @@ pub(super) fn fill(bytes: &mut [u8; 16]) {
     };
     #[cfg(target_os = "freebsd")]
     let read: GetRandom = getrandom;
-    let mut rest = bytes.as_mut_slice();
+    let mut rest = bytes;
     while !rest.is_empty() {
         // SAFETY: getrandom writes at most the remaining slice length.
         let n = unsafe { read(rest.as_mut_ptr(), rest.len(), 0) };
@@ -160,7 +161,7 @@ pub(super) fn fill(bytes: &mut [u8; 16]) {
         } else {
             let err = std::io::Error::last_os_error();
             if n == 0 || err.kind() != std::io::ErrorKind::Interrupted {
-                panic!("could not retrieve random bytes for uuid: {err}");
+                panic!("{FAILURE}: {err}");
             }
         }
     }
@@ -170,11 +171,11 @@ pub(super) fn fill(bytes: &mut [u8; 16]) {
     unix,
     not(any(target_os = "freebsd", target_os = "linux", target_vendor = "apple"))
 ))]
-pub(super) fn fill(bytes: &mut [u8; 16]) {
+pub(super) fn fill(bytes: &mut [u8]) {
     use std::io::Read;
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(bytes))
-        .expect("could not retrieve random bytes for uuid");
+        .expect(FAILURE);
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -41,7 +41,7 @@ deadlib-math = { path = "../deadlib-math" }
 deadlib-image = { path = "../deadlib-image" }
 deadlib-log = { path = "../deadlib-log" }
 deadlib-lua = { path = "../deadlib-lua", default-features = false }
-rand = "0.10.4"
+deadlib-random = { path = "../deadlib-random" }
 deadlib-collection = { path = "../deadlib-collection" }
 
 [dev-dependencies]

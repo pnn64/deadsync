@@ -285,15 +285,7 @@ pub const fn qr_login_ws_url() -> &'static str {
 /// `CRYPTMAN:GenerateRandomUUID():gsub("-",""):upper()`.
 #[must_use]
 pub fn generate_qr_login_uuid() -> String {
-    use rand::Rng;
-
-    let mut bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut bytes);
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        let _ = write!(out, "{b:02X}");
-    }
-    out
+    deadlib_random::hex_upper()
 }
 
 #[must_use]

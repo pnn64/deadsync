@@ -5658,6 +5658,27 @@ fn profiles_and_palettes_use_dependency_free_native_uuids() {
 }
 
 #[test]
+fn thread_randomness_is_owned_by_dependency_free_deadlib_random() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!lock.lines().any(|line| line == "name = \"rand\""));
+    let package = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadlib-random\""))
+        .expect("native random package");
+    assert!(!package.contains("dependencies ="));
+    for owner in [
+        "deadsync-online",
+        "deadsync-updater",
+        "deadsync-shell",
+        "deadsync-theme-simply-love",
+    ] {
+        let manifest = read_source(root.join(format!("crates/{owner}/Cargo.toml"))).unwrap();
+        assert!(manifest.contains("deadlib-random"));
+    }
+}
+
+#[test]
 fn sha256_is_owned_by_dependency_free_deadlib_hash() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let lock = read_source(root.join("Cargo.lock")).unwrap();

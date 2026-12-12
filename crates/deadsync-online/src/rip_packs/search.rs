@@ -57,7 +57,6 @@ use crate::smo_search::{self, CreditPack};
 use crate::smo_songs::{self, Failure, PackCache};
 use crate::stepmaniaonline::{self, PackInfo};
 use crate::network;
-use rand::seq::SliceRandom;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -233,7 +232,7 @@ fn search(job: &SearchJob) -> Result<Vec<(RipSong, HeldSong)>, String> {
         lists::ready(&job.cache_dir, LISTS_WAIT)
     };
     keep_to_eras(&mut pool, listed.dates.as_deref(), &eras, today);
-    pool.shuffle(&mut rand::rng());
+    deadlib_random::shuffle(&mut pool);
     if !options.authors.is_empty() {
         pool = own_first(pool);
     }
@@ -604,7 +603,7 @@ fn row_order(rows: &[SongRow], hint: Option<&HashSet<String>>) -> (Vec<usize>, u
     let mut order: Vec<usize> = (0..rows.len())
         .filter(|&at| rows[at].song_id.is_some())
         .collect();
-    order.shuffle(&mut rand::rng());
+    deadlib_random::shuffle(&mut order);
     hinted_first(order, rows, hint)
 }
 

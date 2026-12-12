@@ -335,13 +335,12 @@ fn session(
     history: &mut History,
     publish: &mut impl FnMut(Snapshot),
 ) -> Result<(), String> {
-    let nick = format!("justinfan{}", rand::random::<u32>());
     // Twitch treats each outgoing WebSocket message as one IRC command.
     // Incoming messages can still contain several CRLF-delimited commands.
     for command in [
         "CAP REQ :twitch.tv/commands twitch.tv/tags\r\n".to_owned(),
         "PASS SCHMOOPIIE\r\n".to_owned(),
-        format!("NICK {nick}\r\n"),
+        format!("NICK justinfan{}\r\n", deadlib_random::random_u32()),
         format!("JOIN #{channel}\r\n"),
     ] {
         socket.send_text(&command).map_err(|e| e.to_string())?;
@@ -445,7 +444,7 @@ pub fn run(channel: TwitchChannel, cancel: &AtomicBool, mut publish: impl FnMut(
             backoff = 1;
         }
         let until = Instant::now()
-            + Duration::from_millis(backoff * 1000 + u64::from(rand::random::<u16>() % 500));
+            + Duration::from_millis(backoff * 1000 + u64::from(deadlib_random::random_u16() % 500));
         while !cancel.load(Ordering::Relaxed) && Instant::now() < until {
             std::thread::sleep(POLL_INTERVAL);
         }

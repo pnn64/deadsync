@@ -317,8 +317,16 @@ impl Drop for Stage {
     }
 }
 
+fn temporary_name(prefix: &str) -> String {
+    use std::fmt::Write as _;
+    let mut name = String::with_capacity(prefix.len() + 16);
+    name.push_str(prefix);
+    write!(name, "{:016x}", deadlib_random::random_u64()).unwrap();
+    name
+}
+
 fn create_stage(root: &Path) -> Result<Stage, UpdaterError> {
-    let path = root.join(format!(".workshop-{:016x}", rand::random::<u64>()));
+    let path = root.join(temporary_name(".workshop-"));
     fs::create_dir(&path).map_err(io_error)?;
     Ok(Stage(path))
 }
@@ -342,7 +350,7 @@ fn validate_target(target: &Path) -> Result<(), UpdaterError> {
 
 fn commit_pack(pack: &Path, target: &Path) -> Result<(), UpdaterError> {
     // Keep the backup outside the staging guard: a failed rollback must retain it.
-    let backup = target.with_file_name(format!(".workshop-backup-{:016x}", rand::random::<u64>()));
+    let backup = target.with_file_name(temporary_name(".workshop-backup-"));
     let replacing = target.exists();
     if replacing {
         validate_target(target)?;
