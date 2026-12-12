@@ -7,7 +7,7 @@ license = "GPL-3.0"
 [dependencies]
 deadlib-platform = { path = "../deadlib-platform" }
 deadlib-render-core = { path = "../deadlib-render-core" }
-deadlib-render-backend-vulkan-preview = { path = "../deadlib-render-backend-vulkan-preview" }
+deadlib-vulkan-wsi = { path = "wsi" }
 deadlib-math = { path = "../deadlib-math" }
 deadlib-image = { path = "../deadlib-image" }
 deadlib-log = { path = "../deadlib-log" }

@@ -1,0 +1,19 @@
+[package]
+name = "deadlib-vulkan-wsi"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0"
+description = "Vulkan system loader and presentation support for DeadSync"
+
+[features]
+standalone = []
+
+[[example]]
+name = "rhythm_vulkan"
+required-features = ["standalone"]
+
+[dependencies]
+
+[lints.clippy]
+perf = { level = "warn", priority = -1 }
+inline_always = "allow"

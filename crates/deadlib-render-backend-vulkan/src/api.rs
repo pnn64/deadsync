@@ -1,7 +1,7 @@
 //! Scene dispatch over the same system loader as the standalone renderer.
 //! Function tables are resolved once per owner, never during a draw.
 use crate::vk::{self, *};
-use deadlib_render_backend_vulkan_preview::VulkanLoader;
+use deadlib_vulkan_wsi::VulkanLoader;
 use std::{
     ffi::{CStr, c_char, c_void},
     ptr,

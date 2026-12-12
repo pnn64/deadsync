@@ -9,8 +9,8 @@ use crate::{BackendOptions, Texture as FacadeTexture};
 use deadlib_image::RgbaImage;
 use deadlib_log::{info, warn};
 #[cfg(windows)]
-use deadlib_render_backend_gl_preview::WglOptions;
-use deadlib_render_backend_gl_preview::{DeferredReason, FrameOutcome, scene};
+use deadlib_render_backend_gl::WglOptions;
+use deadlib_render_backend_gl::{DeferredReason, FrameOutcome, scene};
 use deadlib_render_core::*;
 #[cfg(windows)]
 use deadlib_window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -287,7 +287,7 @@ impl Scratch {
             let converted = match *op {
                 DrawOp::Sprite(r) => scene::DrawOp::Sprite(scene::SpriteRun {
                     first: sb.checked_add(r.instance_start).ok_or(
-                        deadlib_render_backend_gl_preview::Error::Invalid("sprite offset"),
+                        deadlib_render_backend_gl::Error::Invalid("sprite offset"),
                     )?,
                     count: r.instance_count,
                     texture: texture_ref(textures, r.texture_handle),
@@ -296,7 +296,7 @@ impl Scratch {
                 }),
                 DrawOp::Mesh(r) => scene::DrawOp::Mesh(scene::MeshRun {
                     first: mb.checked_add(r.vertex_start).ok_or(
-                        deadlib_render_backend_gl_preview::Error::Invalid("mesh offset"),
+                        deadlib_render_backend_gl::Error::Invalid("mesh offset"),
                     )?,
                     count: r.vertex_count,
                     blend: blend(r.blend),
@@ -319,7 +319,7 @@ impl Scratch {
                     };
                     scene::DrawOp::Textured(scene::TexturedRun {
                         first: ib.checked_add(r.instance_start).ok_or(
-                            deadlib_render_backend_gl_preview::Error::Invalid(
+                            deadlib_render_backend_gl::Error::Invalid(
                                 "textured instance offset",
                             ),
                         )?,
@@ -359,7 +359,7 @@ pub(super) struct State {
     vsync: bool,
     requested: bool,
     capture_size: Option<(u32, u32)>,
-    configuration_error: Option<deadlib_render_backend_gl_preview::Error>,
+    configuration_error: Option<deadlib_render_backend_gl::Error>,
     deferred: u64,
 }
 impl State {
@@ -380,7 +380,7 @@ impl State {
         let renderer = {
             let RawWindowHandle::Win32(raw) = window.window_handle()?.as_raw() else {
                 return Err(
-                    deadlib_render_backend_gl_preview::Error::Unavailable("Win32 HWND").into(),
+                    deadlib_render_backend_gl::Error::Unavailable("Win32 HWND").into(),
                 );
             };
             // SAFETY: the retained HWND outlives the render thread's private WGL context.
@@ -398,7 +398,7 @@ impl State {
             )?);
             // SAFETY: the Rc keeps the current context at a stable address. The
             // renderer uses these callbacks only on this thread and drops first.
-            let surface = deadlib_render_backend_gl_preview::BorrowedSurface {
+            let surface = deadlib_render_backend_gl::BorrowedSurface {
                 user: std::rc::Rc::as_ptr(&context).cast_mut().cast(),
                 swap: |ptr| {
                     unsafe { &*ptr.cast::<platform::Context>() }

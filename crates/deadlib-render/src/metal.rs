@@ -4,7 +4,7 @@
 use crate::{BackendOptions, Texture as FacadeTexture};
 use deadlib_image::RgbaImage;
 use deadlib_log::{info, warn};
-use deadlib_render_backend_metal_preview::{AcquireMode, Config, FrameOutcome, scene};
+use deadlib_render_backend_metal::{AcquireMode, Config, FrameOutcome, scene};
 use deadlib_render_core::*;
 use deadlib_window::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
@@ -284,7 +284,7 @@ impl Scratch {
             let converted = match *op {
                 DrawOp::Sprite(r) => scene::DrawOp::Sprite(scene::SpriteRun {
                     first: sb.checked_add(r.instance_start).ok_or(
-                        deadlib_render_backend_metal_preview::Error::Invalid("sprite offset"),
+                        deadlib_render_backend_metal::Error::Invalid("sprite offset"),
                     )?,
                     count: r.instance_count,
                     texture: texture_ref(textures, r.texture_handle),
@@ -293,7 +293,7 @@ impl Scratch {
                 }),
                 DrawOp::Mesh(r) => scene::DrawOp::Mesh(scene::MeshRun {
                     first: mb.checked_add(r.vertex_start).ok_or(
-                        deadlib_render_backend_metal_preview::Error::Invalid("mesh offset"),
+                        deadlib_render_backend_metal::Error::Invalid("mesh offset"),
                     )?,
                     count: r.vertex_count,
                     blend: blend(r.blend),
@@ -316,7 +316,7 @@ impl Scratch {
                     };
                     scene::DrawOp::Textured(scene::TexturedRun {
                         first: ib.checked_add(r.instance_start).ok_or(
-                            deadlib_render_backend_metal_preview::Error::Invalid(
+                            deadlib_render_backend_metal::Error::Invalid(
                                 "textured instance offset",
                             ),
                         )?,
@@ -353,7 +353,7 @@ pub(super) struct State {
     size: (u32, u32),
     vsync: bool,
     requested: bool,
-    configuration_error: Option<deadlib_render_backend_metal_preview::Error>,
+    configuration_error: Option<deadlib_render_backend_metal::Error>,
 }
 impl State {
     pub(super) fn new(
@@ -364,7 +364,7 @@ impl State {
         let raw = window.window_handle()?.as_raw();
         let RawWindowHandle::AppKit(raw) = raw else {
             return Err(
-                deadlib_render_backend_metal_preview::Error::Unavailable("AppKit NSView").into(),
+                deadlib_render_backend_metal::Error::Unavailable("AppKit NSView").into(),
             );
         };
         let size = window.inner_size();

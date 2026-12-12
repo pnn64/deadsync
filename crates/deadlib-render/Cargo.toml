@@ -6,7 +6,7 @@ license = "GPL-3.0"
 
 [dependencies]
 deadlib-log = { path = "../deadlib-log" }
-deadlib-render-backend-gl-preview = { path = "../deadlib-render-backend-gl-preview" }
+deadlib-render-backend-gl = { path = "../deadlib-render-backend-gl" }
 deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-render-backend-software = { path = "../deadlib-render-backend-software" }
 deadlib-image = { path = "../deadlib-image" }
@@ -16,7 +16,7 @@ deadlib-window = { path = "../deadlib-window" }
 deadlib-render-backend-vulkan = { path = "../deadlib-render-backend-vulkan" }
 
 [target.'cfg(all(target_os = "windows", not(target_vendor = "win7")))'.dependencies]
-deadlib-render-backend-directx-preview = { path = "../deadlib-render-backend-directx-preview" }
+deadlib-render-backend-directx = { path = "../deadlib-render-backend-directx" }
 
 [target.'cfg(unix)'.dependencies]
 deadlib-os = { path = "../deadlib-os" }
@@ -24,7 +24,7 @@ deadlib-os = { path = "../deadlib-os" }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6.5", features = ["relax-sign-encoding"] }
 objc2-app-kit = "0.3.2"
-deadlib-render-backend-metal-preview = { path = "../deadlib-render-backend-metal-preview" }
+deadlib-render-backend-metal = { path = "../deadlib-render-backend-metal" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

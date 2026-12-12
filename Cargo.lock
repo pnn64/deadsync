@@ -1103,9 +1103,9 @@ dependencies = [
  "deadlib-image",
  "deadlib-log",
  "deadlib-os",
- "deadlib-render-backend-directx-preview",
- "deadlib-render-backend-gl-preview",
- "deadlib-render-backend-metal-preview",
+ "deadlib-render-backend-directx",
+ "deadlib-render-backend-gl",
+ "deadlib-render-backend-metal",
  "deadlib-render-backend-software",
  "deadlib-render-backend-vulkan",
  "deadlib-render-core",
@@ -1115,15 +1115,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "deadlib-render-backend-directx-preview"
+name = "deadlib-render-backend-directx"
 version = "0.1.0"
 
 [[package]]
-name = "deadlib-render-backend-gl-preview"
+name = "deadlib-render-backend-gl"
 version = "0.1.0"
 
 [[package]]
-name = "deadlib-render-backend-metal-preview"
+name = "deadlib-render-backend-metal"
 version = "0.1.0"
 
 [[package]]
@@ -1159,14 +1159,10 @@ dependencies = [
  "deadlib-log",
  "deadlib-math",
  "deadlib-platform",
- "deadlib-render-backend-vulkan-preview",
  "deadlib-render-core",
+ "deadlib-vulkan-wsi",
  "deadlib-window",
 ]
-
-[[package]]
-name = "deadlib-render-backend-vulkan-preview"
-version = "0.1.0"
 
 [[package]]
 name = "deadlib-render-core"
@@ -1222,6 +1218,10 @@ version = "0.1.0"
 
 [[package]]
 name = "deadlib-video-vp9"
+version = "0.1.0"
+
+[[package]]
+name = "deadlib-vulkan-wsi"
 version = "0.1.0"
 
 [[package]]
