@@ -1,9 +1,12 @@
+mod file_uri;
+
 use super::DialogError;
 use dbus::{
     arg::{PropMap, Variant, prop_cast},
     blocking::Connection,
     message::MatchRule,
 };
+use file_uri::path_from_uri;
 use std::{
     ffi::OsString,
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -120,19 +123,6 @@ fn parse_response(message: &dbus::Message) -> Result<Option<PathBuf>, DialogErro
     }
 }
 
-fn path_from_uri(uri: &str) -> Result<PathBuf, DialogError> {
-    let url = url::Url::parse(uri).map_err(DialogError::new)?;
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err(DialogError::new(
-            "Folder portal returned a URI with a query or fragment",
-        ));
-    }
-    let path = url
-        .to_file_path()
-        .map_err(|()| DialogError::new("Folder portal returned a non-local file URI"))?;
-    validate_path(path)
-}
-
 fn validate_path(path: PathBuf) -> Result<PathBuf, DialogError> {
     if !path.is_absolute() || path.as_os_str().as_bytes().contains(&0) {
         return Err(DialogError::new(
@@ -195,6 +185,80 @@ mod tests {
             path_from_uri("file://localhost/tmp/profile").unwrap(),
             PathBuf::from("/tmp/profile")
         );
+    }
+
+    #[test]
+    fn portal_keeps_the_exact_unix_path_bytes() {
+        for (uri, expected) in [
+            ("file:///", b"/".as_slice()),
+            ("file:///tmp/%F%23%FF%2f", b"/tmp/%F#\xff/"),
+            ("file:///tmp/one%2Ftwo/%2E%2e/end%252F", b"/tmp/end%2F"),
+            ("file:///tmp/%00/../ok", b"/tmp/ok"),
+            ("file:///a//b/./", b"/a//b/"),
+            ("file:////a///..", b"/a//"),
+            ("file:///%2fa", b"//a"),
+            ("file:///tmp/%3F%23+%20", b"/tmp/?#+ "),
+            (" \tFiLe://%6Cocalhos%74/a\tb\nc\r ", b"/abc"),
+            ("file://localho\u{fb06}/music", b"/music"),
+            ("file:\\tmp\\a\\..\\b", b"/tmp/b"),
+            ("file://C|/dir", b"/C:/dir"),
+            ("file:///C|/dir", b"/C|/dir"),
+            ("file:/a:\t../b", b"/a:/../b"),
+            ("file:relative", b"/relative"),
+            // Preserve the previous Unix conversion for hierarchical URIs.
+            ("https://localhost:443/tmp", b"/tmp"),
+            ("custom:/C|\\folder/..", b"/C|\\folder/"),
+        ] {
+            let path = path_from_uri(uri).unwrap();
+            assert_eq!(path.as_os_str().as_bytes(), expected, "{uri:?}");
+        }
+    }
+
+    #[test]
+    fn portal_retains_uri_diagnostics_before_fallback() {
+        for (uri, error) in [
+            ("relative/folder", "relative URL without a base"),
+            (
+                "file://remote/a",
+                "Folder portal returned a non-local file URI",
+            ),
+            (
+                "file://127.0.0.1/a",
+                "Folder portal returned a non-local file URI",
+            ),
+            (
+                "file://localhost./a",
+                "Folder portal returned a non-local file URI",
+            ),
+            (
+                "file://[::1]/a",
+                "Folder portal returned a non-local file URI",
+            ),
+            (
+                "file://remote/a?",
+                "Folder portal returned a URI with a query or fragment",
+            ),
+            (
+                "file:///tmp/#",
+                "Folder portal returned a URI with a query or fragment",
+            ),
+            (
+                "file:///tmp/%00",
+                "Folder dialog returned an invalid filesystem path",
+            ),
+            ("file://bad host/tmp", "invalid international domain name"),
+            ("file://%FF/a", "invalid international domain name"),
+            ("file://[bad]/a", "invalid IPv6 address"),
+            ("file://256.0.0.0/a", "invalid IPv4 address"),
+            ("http://localhost:65536/a", "invalid port number"),
+            ("http:///", "empty host"),
+        ] {
+            assert_eq!(
+                path_from_uri(uri).unwrap_err().to_string(),
+                error,
+                "{uri:?}"
+            );
+        }
     }
 
     #[test]
