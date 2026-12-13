@@ -5032,27 +5032,23 @@ fn concrete_theme_uses_the_input_key_contract_instead_of_winit() {
 }
 
 #[test]
-fn winit_is_private_to_the_window_backend() {
+fn window_backend_uses_native_desktop_apis() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");
-    let window = crates.join("deadlib-window");
-    let backend = window.join("src/backend");
-    let manifest = read_source(window.join("Cargo.toml")).unwrap();
-    let mut section = "";
-    for line in manifest.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            section = line;
-        } else if line.split_once('=').is_some_and(|(name, _)| name.trim() == "winit") {
-            assert_eq!(section, "[target.'cfg(not(windows))'.dependencies]");
-        }
-    }
+    let backend = crates.join("deadlib-window/src/backend");
     let selection = read_source(backend.join("mod.rs")).unwrap();
-    assert!(selection.contains("#[cfg(windows)]\nmod win32;"));
-    assert!(selection.contains("#[cfg(not(windows))]\nmod winit;"));
-    for file in rust_files(&backend.join("win32")) {
-        assert!(!read_source(&file).unwrap().contains("winit::"), "native Win32 backend depends on winit: {}", file.display());
+    assert!(selection.contains("mod win32;") && selection.contains("mod desktop;"));
+    for file in ["x11.c", "wayland.c", "appkit.m"] {
+        assert!(backend.join("desktop").join(file).is_file());
     }
+    let manifest = read_source(crates.join("deadlib-window/Cargo.toml")).unwrap();
+    for package in ["xcb", "smithay-client-toolkit", "objc2", "objc2-app-kit"] {
+        assert!(!manifest.lines().any(|line| {
+            line.split_once('=').is_some_and(|(name, _)| name.trim() == package)
+        }), "window system bindings must be direct: {package}");
+    }
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!lock.lines().any(|line| line == "name = \"winit\""));
     let mut failures = Vec::new();
     for entry in fs::read_dir(&crates).unwrap() {
         let path = entry.unwrap().path();
@@ -5060,20 +5056,20 @@ fn winit_is_private_to_the_window_backend() {
         if !manifest.is_file() {
             continue;
         }
-        if path != window && read_source(&manifest).unwrap().lines().any(|line| {
+        if read_source(&manifest).unwrap().lines().any(|line| {
             line.split_once('=').is_some_and(|(name, _)| name.trim() == "winit")
         }) {
             failures.push(rel_path(&root, &manifest));
         }
         for directory in ["src", "tests", "examples"] {
             for file in rust_files(&path.join(directory)) {
-                if !file.starts_with(&backend) && read_source(&file).unwrap().contains("winit::") {
+                if read_source(&file).unwrap().contains("winit::") {
                     failures.push(rel_path(&root, &file));
                 }
             }
         }
     }
-    assert!(failures.is_empty(), "winit escapes deadlib-window's private backend: {failures:?}");
+    assert!(failures.is_empty(), "winit dependency: {failures:?}");
 }
 
 #[test]

@@ -1,5 +1,5 @@
 #![cfg(all(
-    target_os = "windows",
+    any(target_os = "windows", target_os = "linux"),
     not(target_pointer_width = "32"),
     not(target_vendor = "win7")
 ))]

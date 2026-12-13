@@ -43,6 +43,8 @@ docker run --rm \
       libudev-dev \
       libgl1-mesa-dev \
       libx11-dev \
+      libx11-xcb1 \
+      libxcb1-dev \
       libxi-dev \
       libxcursor-dev \
       libxrandr-dev \

@@ -76,7 +76,7 @@ Windows backend requires Windows 10 or later.
 ### Linux build dependencies (Ubuntu/Debian)
 ```bash
 sudo apt update
-sudo apt install --no-install-recommends build-essential clang pkg-config libclang-dev libdbus-1-3 libudev-dev libvulkan-dev libgl1-mesa-dev
+sudo apt install --no-install-recommends build-essential clang pkg-config libclang-dev libdbus-1-3 libx11-dev libx11-xcb1 libxcb1-dev libxrandr-dev libwayland-dev libxkbcommon-dev libudev-dev libvulkan-dev libgl1-mesa-dev
 ```
 
 The selected audio backend needs its runtime library and, where applicable, a
@@ -148,7 +148,7 @@ export RUSTFLAGS="-L native=$brew_prefix/lib -L native=$brew_prefix/opt/vulkan-l
 
 ### BSD build dependencies (FreeBSD)
 ```bash
-pkg install python3 pkgconf alsa-lib alsa-plugins vulkan-validation-layers dbus
+pkg install python3 pkgconf alsa-lib alsa-plugins vulkan-validation-layers dbus libX11 libXrandr wayland libxkbcommon
 ```
 
 Native folder browsing on Linux and FreeBSD uses the desktop's XDG FileChooser
