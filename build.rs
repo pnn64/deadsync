@@ -1,6 +1,10 @@
 #[path = "build_support/copy_assets.rs"]
 mod asset_copy;
 
+#[cfg(windows)]
+#[path = "build_support/windows_resource.rs"]
+mod windows_resource;
+
 use std::{
     error::Error,
     fs,
@@ -14,7 +18,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     configure_windows_stack();
     emit_build_info();
 
-    embed_windows_icon()?;
+    #[cfg(windows)]
+    windows_resource::embed()?;
 
     let target_dir = compute_target_dir()?;
     asset_copy::copy_assets(Path::new("assets"), &target_dir)?;
@@ -43,24 +48,6 @@ fn configure_windows_stack() {
     for target in ["bins", "tests"] {
         println!("cargo:rustc-link-arg-{target}={argument}");
     }
-}
-
-#[cfg(windows)]
-fn embed_windows_icon() -> Result<(), Box<dyn Error>> {
-    const WINDOWS_ICON_PATH: &str = "assets/graphics/icon/icon.ico";
-    println!("cargo:rerun-if-changed={WINDOWS_ICON_PATH}");
-    if fs::metadata(WINDOWS_ICON_PATH).is_err() {
-        return Err(format!("missing Windows icon file: {WINDOWS_ICON_PATH}").into());
-    }
-    let mut res = winres::WindowsResource::new();
-    res.set_icon(WINDOWS_ICON_PATH);
-    res.compile()?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn embed_windows_icon() -> Result<(), Box<dyn Error>> {
-    Ok(())
 }
 
 fn compute_target_dir() -> Result<PathBuf, Box<dyn Error>> {

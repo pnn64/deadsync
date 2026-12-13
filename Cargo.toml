@@ -180,9 +180,6 @@ tar = "0.4.46"
 tempfile = "3.27.0"
 zstd = "0.14.4"
 
-[target.'cfg(windows)'.build-dependencies]
-winres = "0.1.12"
-
 [profile.release]
 opt-level = 3
 overflow-checks = false
