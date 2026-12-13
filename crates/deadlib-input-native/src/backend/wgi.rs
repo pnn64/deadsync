@@ -6,11 +6,28 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use windows::Foundation::EventHandler;
-use windows::Gaming::Input::{
-    GameControllerSwitchPosition, Gamepad as WgiGamepad, GamepadButtons, RawGameController,
-};
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+#[path = "wgi/native/mod.rs"]
+mod native;
+use native::{RawGameController, WgiGamepad};
+
+// Windows.Gaming.Input.GamepadButtons is a 32-bit mask. Preserve the WGI
+// values independently of our own stable PadCode assignments.
+mod button {
+    pub const MENU: u32 = 1;
+    pub const VIEW: u32 = 2;
+    pub const A: u32 = 4;
+    pub const B: u32 = 8;
+    pub const X: u32 = 16;
+    pub const Y: u32 = 32;
+    pub const DPAD_UP: u32 = 64;
+    pub const DPAD_DOWN: u32 = 128;
+    pub const DPAD_LEFT: u32 = 256;
+    pub const DPAD_RIGHT: u32 = 512;
+    pub const LEFT_SHOULDER: u32 = 1024;
+    pub const RIGHT_SHOULDER: u32 = 2048;
+    pub const LEFT_THUMBSTICK: u32 = 4096;
+    pub const RIGHT_THUMBSTICK: u32 = 8192;
+}
 
 // NOTE: WGI (Windows.Gaming.Input) does not provide per-input events; it only exposes
 // added/removed events and a read-based state snapshot API. This backend therefore polls
@@ -56,17 +73,17 @@ const WGI_TIMESTAMP_KIND_SWITCH_READINGS: u8 = 3;
 const WGI_OFFSET_RELEARN_MARGIN_NS: i64 = 4_000_000;
 const WGI_OFFSET_RELEARN_READINGS: u8 = 8;
 
-const BTN_MAP: [(GamepadButtons, u32); 10] = [
-    (GamepadButtons::Menu, CODE_BTN_MENU),
-    (GamepadButtons::View, CODE_BTN_VIEW),
-    (GamepadButtons::LeftThumbstick, CODE_BTN_LS),
-    (GamepadButtons::RightThumbstick, CODE_BTN_RS),
-    (GamepadButtons::LeftShoulder, CODE_BTN_LB),
-    (GamepadButtons::RightShoulder, CODE_BTN_RB),
-    (GamepadButtons::A, CODE_BTN_A),
-    (GamepadButtons::B, CODE_BTN_B),
-    (GamepadButtons::X, CODE_BTN_X),
-    (GamepadButtons::Y, CODE_BTN_Y),
+const BTN_MAP: [(u32, u32); 10] = [
+    (button::MENU, CODE_BTN_MENU),
+    (button::VIEW, CODE_BTN_VIEW),
+    (button::LEFT_THUMBSTICK, CODE_BTN_LS),
+    (button::RIGHT_THUMBSTICK, CODE_BTN_RS),
+    (button::LEFT_SHOULDER, CODE_BTN_LB),
+    (button::RIGHT_SHOULDER, CODE_BTN_RB),
+    (button::A, CODE_BTN_A),
+    (button::B, CODE_BTN_B),
+    (button::X, CODE_BTN_X),
+    (button::Y, CODE_BTN_Y),
 ];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -324,17 +341,17 @@ impl ReadingClock {
 }
 
 #[inline(always)]
-fn pressed(btns: GamepadButtons, m: GamepadButtons) -> bool {
-    (btns & m) != GamepadButtons::None
+fn pressed(btns: u32, m: u32) -> bool {
+    (btns & m) != 0
 }
 
 #[inline(always)]
-fn gamepad_dirs(buttons: GamepadButtons, axes: [i16; 6]) -> [bool; 4] {
+fn gamepad_dirs(buttons: u32, axes: [i16; 6]) -> [bool; 4] {
     let dpad = [
-        pressed(buttons, GamepadButtons::DPadUp),
-        pressed(buttons, GamepadButtons::DPadDown),
-        pressed(buttons, GamepadButtons::DPadLeft),
-        pressed(buttons, GamepadButtons::DPadRight),
+        pressed(buttons, button::DPAD_UP),
+        pressed(buttons, button::DPAD_DOWN),
+        pressed(buttons, button::DPAD_LEFT),
+        pressed(buttons, button::DPAD_RIGHT),
     ];
     let stick = [
         axes[3] >= STICK_DIGITAL_THRESH,
@@ -351,19 +368,15 @@ fn gamepad_dirs(buttons: GamepadButtons, axes: [i16; 6]) -> [bool; 4] {
 }
 
 #[inline(always)]
-fn gamepad_button_edges(
-    previous: GamepadButtons,
-    current: GamepadButtons,
-    mut emit: impl FnMut(u32, bool),
-) {
+fn gamepad_button_edges(previous: u32, current: u32, mut emit: impl FnMut(u32, bool)) {
     // Only menu/view, face, shoulder and thumbstick bits have raw button codes.
     // D-pad edges are emitted separately by emit_dir_edges.
-    let changed = previous.0 ^ current.0;
+    let changed = previous ^ current;
     if changed & 0x3c3f == 0 {
         return;
     }
     for (mask, code) in BTN_MAP {
-        if changed & mask.0 == 0 {
+        if changed & mask == 0 {
             continue;
         }
         emit(code, pressed(current, mask));
@@ -378,6 +391,7 @@ fn scale_axis(v: f64) -> i16 {
     (v * 32767.0) as i16
 }
 
+#[cfg(any(test, not(target_feature = "sse2")))]
 #[inline(always)]
 fn scale_trigger(v: f64) -> i16 {
     let v = if v.is_finite() { v } else { 0.0 };
@@ -386,9 +400,61 @@ fn scale_trigger(v: f64) -> i16 {
 }
 
 #[inline(always)]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+fn scale_six<const TRIGGERS: bool>(values: [f64; 6]) -> [i16; 6] {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is a target feature. Three unaligned pairs span exactly
+    // six doubles. Mask non-finite inputs before clamping, then truncate in
+    // pairs. Clamping before multiplication gives the same saturated i16.
+    unsafe {
+        let scale = |offset, low| {
+            let v = _mm_loadu_pd(values.as_ptr().add(offset));
+            let abs = _mm_andnot_pd(_mm_set1_pd(-0.0), v);
+            let finite = _mm_and_pd(v, _mm_cmple_pd(abs, _mm_set1_pd(f64::MAX)));
+            let limited = _mm_min_pd(_mm_max_pd(finite, _mm_set1_pd(low)), _mm_set1_pd(1.0));
+            _mm_cvttpd_epi32(_mm_mul_pd(limited, _mm_set1_pd(32767.0)))
+        };
+        let first = _mm_unpacklo_epi64(scale(0, if TRIGGERS { 0.0 } else { -1.0 }), scale(2, -1.0));
+        let packed = _mm_packs_epi32(first, scale(4, -1.0));
+        let lanes: [i16; 8] = std::mem::transmute(packed);
+        [lanes[0], lanes[1], lanes[2], lanes[3], lanes[4], lanes[5]]
+    }
+}
+
+#[inline(always)]
+#[cfg(not(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+)))]
+fn scale_six<const TRIGGERS: bool>([lt, rt, lx, ly, rx, ry]: [f64; 6]) -> [i16; 6] {
+    [
+        if TRIGGERS {
+            scale_trigger(lt)
+        } else {
+            scale_axis(lt)
+        },
+        if TRIGGERS {
+            scale_trigger(rt)
+        } else {
+            scale_axis(rt)
+        },
+        scale_axis(lx),
+        scale_axis(ly),
+        scale_axis(rx),
+        scale_axis(ry),
+    ]
+}
+
+#[inline(always)]
 fn gamepad_reading_changed(
-    buttons_prev: GamepadButtons,
-    buttons_now: GamepadButtons,
+    buttons_prev: u32,
+    buttons_now: u32,
     axes_prev: [i16; 6],
     axes_now: [i16; 6],
 ) -> bool {
@@ -404,34 +470,68 @@ fn raw_reading_changed(
     dir_prev: [bool; 4],
     dir_now: [bool; 4],
 ) -> bool {
-    buttons_now != buttons_prev
-        || dir_now != dir_prev
-        || axes_now
+    if buttons_now != buttons_prev || dir_now != dir_prev {
+        return true;
+    }
+    // The device buffers have the same fixed length. Compare six axes at
+    // once using exactly the gamepad conversion, with signed axes throughout.
+    let (blocks, tail) = axes_now.as_chunks::<6>();
+    let (prev_blocks, prev_tail) = axes_prev.as_chunks::<6>();
+    blocks
+        .iter()
+        .zip(prev_blocks)
+        .any(|(&now, &prev)| scale_six::<false>(now) != prev)
+        || tail
             .iter()
-            .zip(axes_prev)
+            .zip(prev_tail)
             .any(|(&axis, &previous)| scale_axis(axis) != previous)
 }
 
 #[inline(always)]
-const fn dir_xy_from_switch(pos: GameControllerSwitchPosition) -> (i32, i32) {
-    match pos {
-        GameControllerSwitchPosition::Up => (0, 1),
-        GameControllerSwitchPosition::Down => (0, -1),
-        GameControllerSwitchPosition::Right => (1, 0),
-        GameControllerSwitchPosition::Left => (-1, 0),
-        GameControllerSwitchPosition::UpLeft => (-1, 1),
-        GameControllerSwitchPosition::UpRight => (1, 1),
-        GameControllerSwitchPosition::DownLeft => (-1, -1),
-        GameControllerSwitchPosition::DownRight => (1, -1),
-        _ => (0, 0),
+fn switch_dirs(switches: &[i32]) -> [bool; 4] {
+    // WGI positions run clockwise from up (1). Simultaneous switches
+    // contribute independently, even when they point in opposite directions.
+    const UP: u8 = 1;
+    const DOWN: u8 = 2;
+    const LEFT: u8 = 4;
+    const RIGHT: u8 = 8;
+    const POSITIONS: [u8; 9] = [
+        0,
+        UP,
+        UP | RIGHT,
+        RIGHT,
+        DOWN | RIGHT,
+        DOWN,
+        DOWN | LEFT,
+        LEFT,
+        UP | LEFT,
+    ];
+    let mut mask = 0;
+    for &pos in switches {
+        mask |= POSITIONS.get(pos as usize).copied().unwrap_or(0);
     }
+    [
+        mask & UP != 0,
+        mask & DOWN != 0,
+        mask & LEFT != 0,
+        mask & RIGHT != 0,
+    ]
 }
 
-#[inline(always)]
 fn uuid_from_non_roamable_id(c: &RawGameController) -> Option<[u8; 16]> {
-    let id = c.NonRoamableId().ok()?;
-    let s = id.to_string_lossy();
-    Some(uuid_from_bytes(s.as_bytes()))
+    c.identity(|wide| {
+        // HID paths normally fit entirely in ASCII. Keep the original lossy
+        // UTF-16 conversion for longer IDs, surrogate pairs and invalid units.
+        if wide.len() <= 256 && wide.iter().all(|&x| x <= 127) {
+            let mut bytes = [0u8; 256];
+            for (dst, &unit) in bytes.iter_mut().zip(wide) {
+                *dst = unit as u8;
+            }
+            uuid_from_bytes(&bytes[..wide.len()])
+        } else {
+            uuid_from_bytes(String::from_utf16_lossy(wide).as_bytes())
+        }
+    })
 }
 
 enum Msg {
@@ -456,7 +556,7 @@ fn drain_msgs(rx: &mpsc::Receiver<Msg>, ctx: &mut Ctx) {
 
 struct GamepadState {
     pad: WgiGamepad,
-    buttons_prev: GamepadButtons,
+    buttons_prev: u32,
     axes_prev: [i16; 6],
     dir: [bool; 4],
     clock: ReadingClock,
@@ -466,7 +566,7 @@ struct RawState {
     // Current/previous buffers are sized together at creation and never resized.
     buttons_prev: Vec<bool>,
     buttons_now: Vec<bool>,
-    switches: Vec<GameControllerSwitchPosition>,
+    switches: Vec<i32>,
     axes: Vec<f64>,
     axes_prev: Vec<i16>,
     dir: [bool; 4],
@@ -519,8 +619,8 @@ fn add_controller(ctx: &mut Ctx, controller: RawGameController) {
         return;
     }
 
-    let vendor_id = controller.HardwareVendorId().ok();
-    let product_id = controller.HardwareProductId().ok();
+    let vendor_id = controller.vendor();
+    let product_id = controller.product();
     if ctx.host.device_claimed(vendor_id, product_id) {
         deadlib_log::debug!(
             "WGI: ignoring pad (vid={vendor_id:04x?} pid={product_id:04x?}); claimed by another input provider"
@@ -538,27 +638,18 @@ fn add_controller(ctx: &mut Ctx, controller: RawGameController) {
     };
 
     let name = controller
-        .DisplayName()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_else(|_| "WGI".to_string());
+        .display_name()
+        .unwrap_or_else(|| "WGI".to_string());
 
-    let kind = if let Ok(pad) = WgiGamepad::FromGameController(&controller) {
-        let (last_time, buttons_prev, axes_prev, want) =
-            if let Ok(reading) = pad.GetCurrentReading() {
-                let buttons_prev = reading.Buttons;
-                let axes_prev = [
-                    scale_trigger(reading.LeftTrigger),
-                    scale_trigger(reading.RightTrigger),
-                    scale_axis(reading.LeftThumbstickX),
-                    scale_axis(reading.LeftThumbstickY),
-                    scale_axis(reading.RightThumbstickX),
-                    scale_axis(reading.RightThumbstickY),
-                ];
-                let want = gamepad_dirs(buttons_prev, axes_prev);
-                (reading.Timestamp, buttons_prev, axes_prev, want)
-            } else {
-                (0, GamepadButtons::None, [0i16; 6], [false; 4])
-            };
+    let kind = if let Some(pad) = controller.gamepad() {
+        let (last_time, buttons_prev, axes_prev, want) = if let Some(reading) = pad.reading() {
+            let buttons_prev = reading.buttons;
+            let axes_prev = scale_six::<true>(reading.axes);
+            let want = gamepad_dirs(buttons_prev, axes_prev);
+            (reading.timestamp, buttons_prev, axes_prev, want)
+        } else {
+            (0, 0, [0i16; 6], [false; 4])
+        };
         let mut clock = ReadingClock::default();
         clock.seed(last_time, ctx.host.now_nanos());
         Kind::Gamepad(GamepadState {
@@ -569,29 +660,20 @@ fn add_controller(ctx: &mut Ctx, controller: RawGameController) {
             clock,
         })
     } else {
-        let axis_count = controller.AxisCount().ok().unwrap_or(0) as usize;
-        let button_count = controller.ButtonCount().ok().unwrap_or(0) as usize;
-        let switch_count = controller.SwitchCount().ok().unwrap_or(0) as usize;
+        let (axis_count, button_count, switch_count) = controller.counts();
 
         let mut buttons_prev = vec![false; button_count];
         let buttons_now = vec![false; button_count];
-        let mut switches = vec![GameControllerSwitchPosition::default(); switch_count];
+        let mut switches = vec![0; switch_count];
         let mut axes = vec![0.0; axis_count];
         let last_time = controller
-            .GetCurrentReading(&mut buttons_prev, &mut switches, &mut axes)
+            .reading(&mut buttons_prev, &mut switches, &mut axes)
             .unwrap_or(0);
         let mut axes_prev = vec![0i16; axis_count];
         for i in 0..axis_count {
             axes_prev[i] = scale_axis(axes[i]);
         }
-        let mut want = [false; 4];
-        for s in &switches {
-            let (x, y) = dir_xy_from_switch(*s);
-            want[0] |= y > 0;
-            want[1] |= y < 0;
-            want[2] |= x < 0;
-            want[3] |= x > 0;
-        }
+        let want = switch_dirs(&switches);
         let mut clock = ReadingClock::default();
         clock.seed(last_time, ctx.host.now_nanos());
         Kind::Raw(RawState {
@@ -657,39 +739,33 @@ fn pump_gamepad<F>(
 ) where
     F: FnMut(PadEvent),
 {
-    let Ok(reading) = st.pad.GetCurrentReading() else {
+    let Some(reading) = st.pad.reading() else {
         return;
     };
 
     let old_lt = st.axes_prev[0];
     let old_rt = st.axes_prev[1];
 
-    let lt = scale_trigger(reading.LeftTrigger);
-    let rt = scale_trigger(reading.RightTrigger);
-    let lx = scale_axis(reading.LeftThumbstickX);
-    let ly = scale_axis(reading.LeftThumbstickY);
-    let rx = scale_axis(reading.RightThumbstickX);
-    let ry = scale_axis(reading.RightThumbstickY);
-
-    let axis_values = [lt, rt, lx, ly, rx, ry];
-    if !gamepad_reading_changed(st.buttons_prev, reading.Buttons, st.axes_prev, axis_values) {
+    let axis_values = scale_six::<true>(reading.axes);
+    let [lt, rt, ..] = axis_values;
+    if !gamepad_reading_changed(st.buttons_prev, reading.buttons, st.axes_prev, axis_values) {
         // Frozen WGI readings cannot improve clock calibration. If only the
         // hardware timestamp advanced, retain that sample without constructing
         // the `Instant` needed solely by emitted events.
-        st.clock.observe_if_advanced(reading.Timestamp, host);
+        st.clock.observe_if_advanced(reading.timestamp, host);
         return;
     }
 
     // Directions are derived entirely from the buttons and scaled axes above.
-    let want = gamepad_dirs(reading.Buttons, axis_values);
+    let want = gamepad_dirs(reading.buttons, axis_values);
     let (polled_at, poll_host_nanos) = host.sample_time();
     let (timestamp, host_nanos) =
         st.clock
-            .sample_time(reading.Timestamp, polled_at, poll_host_nanos, host);
+            .sample_time(reading.timestamp, polled_at, poll_host_nanos, host);
 
     emit_dir_edges(emit_pad, id, &mut st.dir, timestamp, host_nanos, want);
 
-    gamepad_button_edges(st.buttons_prev, reading.Buttons, |code_u32, new_pressed| {
+    gamepad_button_edges(st.buttons_prev, reading.buttons, |code_u32, new_pressed| {
         (emit_pad)(PadEvent::RawButton {
             id,
             timestamp,
@@ -700,7 +776,7 @@ fn pump_gamepad<F>(
             pressed: new_pressed,
         });
     });
-    st.buttons_prev = reading.Buttons;
+    st.buttons_prev = reading.buttons;
 
     let axis_codes = [
         CODE_AXIS_LT,
@@ -765,20 +841,11 @@ fn pump_raw<F>(
 ) where
     F: FnMut(PadEvent),
 {
-    let Ok(time) =
-        controller.GetCurrentReading(&mut st.buttons_now, &mut st.switches, &mut st.axes)
-    else {
+    let Some(time) = controller.reading(&mut st.buttons_now, &mut st.switches, &mut st.axes) else {
         return;
     };
 
-    let mut want = [false; 4];
-    for s in &st.switches {
-        let (x, y) = dir_xy_from_switch(*s);
-        want[0] |= y > 0;
-        want[1] |= y < 0;
-        want[2] |= x < 0;
-        want[3] |= x > 0;
-    }
+    let want = switch_dirs(&st.switches);
     if !raw_reading_changed(
         &st.buttons_prev,
         &st.buttons_now,
@@ -836,33 +903,26 @@ fn pump_raw<F>(
 }
 
 fn enumerate_existing(ctx: &mut Ctx) {
-    let Ok(list) = RawGameController::RawGameControllers() else {
+    let Some(list) = native::controllers() else {
         return;
     };
-    let Ok(count) = list.Size() else {
+    let Some(count) = list.size() else {
         return;
     };
     // Avoid RawGameControllers.into_iter(); it has a history of crashing under Steam.
     for i in 0..count {
-        if let Ok(c) = list.GetAt(i) {
+        if let Some(c) = list.get(i) {
             add_controller(ctx, c);
         }
     }
 }
 
-#[inline(always)]
-fn register_hotplug_handler<T>(
-    label: &str,
-    register: impl FnOnce() -> windows::core::Result<T>,
-) -> Option<T> {
-    match register() {
-        Ok(token) => Some(token),
-        Err(err) => {
-            deadlib_log::warn!(
-                "WGI {label} handler registration failed ({err}); controller hotplug events disabled"
-            );
-            None
-        }
+fn register_hotplug_handler(handler: &native::Handler, added: bool) {
+    if let Err(err) = native::subscribe(added, handler) {
+        let label = if added { "add" } else { "remove" };
+        deadlib_log::warn!(
+            "WGI {label} handler registration failed ({err}); controller hotplug events disabled"
+        );
     }
 }
 
@@ -872,34 +932,12 @@ pub fn run(
     host: BackendHost,
 ) {
     let _thread_policy = host.boost_input_thread();
-    // SAFETY: this thread initializes WinRT exactly once for multithreaded use
-    // before touching WGI APIs. Duplicate initialization is tolerated by
-    // `RoInitialize`, and shutdown is process-wide for this usage.
-    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-
+    native::initialize();
     let (tx, rx) = mpsc::channel::<Msg>();
-
-    let added_tx = tx.clone();
-    let added_handler = EventHandler::<RawGameController>::new(move |_, c| {
-        if let Some(c) = c.as_ref() {
-            let _ = added_tx.send(Msg::Added(c.clone()));
-        }
-        Ok(())
-    });
-    let _added_token = register_hotplug_handler("add", || {
-        RawGameController::RawGameControllerAdded(&added_handler)
-    });
-
-    let removed_tx = tx;
-    let removed_handler = EventHandler::<RawGameController>::new(move |_, c| {
-        if let Some(c) = c.as_ref() {
-            let _ = removed_tx.send(Msg::Removed(c.clone()));
-        }
-        Ok(())
-    });
-    let _removed_token = register_hotplug_handler("remove", || {
-        RawGameController::RawGameControllerRemoved(&removed_handler)
-    });
+    // Keep the delegates alive even if either subscription fails.
+    let [added, removed] = native::Handler::pair(tx);
+    register_hotplug_handler(&added, true);
+    register_hotplug_handler(&removed, false);
 
     // WGI can surface already-connected controllers slightly after startup due to WinRT's
     // async device discovery. Treat very-early adds/removes as "initial" to avoid hotplug
@@ -1362,30 +1400,10 @@ mod reading_clock_tests {
     fn reading_change_gate_covers_every_emitted_state_class() {
         let axes = [0; 6];
         let dirs = [false; 4];
-        assert!(!gamepad_reading_changed(
-            GamepadButtons::None,
-            GamepadButtons::None,
-            axes,
-            axes,
-        ));
-        assert!(gamepad_reading_changed(
-            GamepadButtons::None,
-            GamepadButtons::A,
-            axes,
-            axes,
-        ));
-        assert!(gamepad_reading_changed(
-            GamepadButtons::None,
-            GamepadButtons::None,
-            axes,
-            [0, 0, 1, 0, 0, 0],
-        ));
-        assert!(gamepad_reading_changed(
-            GamepadButtons::None,
-            GamepadButtons::DPadUp,
-            axes,
-            axes,
-        ));
+        assert!(!gamepad_reading_changed(0, 0, axes, axes));
+        assert!(gamepad_reading_changed(0, button::A, axes, axes));
+        assert!(gamepad_reading_changed(0, 0, axes, [0, 0, 1, 0, 0, 0]));
+        assert!(gamepad_reading_changed(0, button::DPAD_UP, axes, axes));
 
         assert!(!raw_reading_changed(
             &[false, true],
@@ -1424,14 +1442,11 @@ mod reading_clock_tests {
     #[test]
     fn changed_button_gate_preserves_order_and_edges() {
         let cases = [
-            (GamepadButtons::None, GamepadButtons::None),
-            (GamepadButtons::None, GamepadButtons::A),
-            (GamepadButtons::A, GamepadButtons::None),
-            (
-                GamepadButtons::A | GamepadButtons::Menu,
-                GamepadButtons::B | GamepadButtons::View,
-            ),
-            (GamepadButtons::None, GamepadButtons::DPadUp),
+            (0, 0),
+            (0, button::A),
+            (button::A, 0),
+            (button::A | button::MENU, button::B | button::VIEW),
+            (0, button::DPAD_UP),
         ];
 
         for (previous, current) in cases {

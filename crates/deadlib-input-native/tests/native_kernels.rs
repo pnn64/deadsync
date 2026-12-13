@@ -53,22 +53,18 @@ mod wgi {
             // each edge and with unmapped/d-pad bits mixed into the snapshots.
             for changed in 0u32..1024 {
                 let mask = BTN_MAP.iter().enumerate().fold(0, |bits, (i, (m, _))| {
-                    bits | if changed & (1 << i) != 0 { m.0 } else { 0 }
+                    bits | if changed & (1 << i) != 0 { *m } else { 0 }
                 });
                 for previous in [0, u32::MAX, 0x55555555, 0xaaaaaaaa] {
                     let current = previous ^ mask ^ 0xffffc3c0;
                     let mut expected = Vec::new();
                     for (m, code) in BTN_MAP {
-                        if (previous ^ current) & m.0 != 0 {
-                            expected.push((code, current & m.0 != 0));
+                        if (previous ^ current) & m != 0 {
+                            expected.push((code, current & m != 0));
                         }
                     }
                     let mut actual = Vec::new();
-                    gamepad_button_edges(
-                        GamepadButtons(previous),
-                        GamepadButtons(current),
-                        |c, p| actual.push((c, p)),
-                    );
+                    gamepad_button_edges(previous, current, |c, p| actual.push((c, p)));
                     assert_eq!(actual, expected);
                 }
             }
@@ -78,6 +74,15 @@ mod wgi {
         #[test]
         fn axis_scaling_matches_floating_clamp_at_quantization_boundaries() {
             let check = |value: f64| {
+                let axis = scale_axis(value);
+                let trigger = scale_trigger(value);
+                assert_eq!(
+                    scale_six::<true>([value; 6]),
+                    [trigger, trigger, axis, axis, axis, axis],
+                    "bits={:016x}",
+                    value.to_bits()
+                );
+                assert_eq!(scale_six::<false>([value; 6]), [scale_axis(value); 6]);
                 let finite = if value.is_finite() { value } else { 0.0 };
                 assert_eq!(
                     scale_axis(value),
