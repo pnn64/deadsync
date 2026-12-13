@@ -44,6 +44,10 @@ pub struct SeekOptions {
     /// its page as required by Appendix A.2. Seekable readers can establish
     /// this origin before returning PCM. Later granules must still agree.
     pub allow_initial_page_offset: bool,
+    /// For streams with an endpoint patched to this many seconds, bound
+    /// that exact timestamp to the final packet's overlap during indexing.
+    /// Other timestamps keep normal Vorbis validation.
+    pub clamp_eos_seconds: Option<u32>,
     pub eos_behavior: EosBehavior,
     pub residue2_layout: Residue2Layout,
     pub floor0_behavior: Floor0Behavior,
@@ -82,6 +86,7 @@ impl Default for SeekOptions {
             allow_zero_span_granules: false,
             allow_missing_completed_granules: false,
             allow_initial_page_offset: false,
+            clamp_eos_seconds: None,
             eos_behavior: EosBehavior::Vorbis,
             residue2_layout: Residue2Layout::Interleaved,
             floor0_behavior: Floor0Behavior::Vorbis,
@@ -100,6 +105,25 @@ impl Default for SeekOptions {
     }
 }
 impl SeekOptions {
+    fn patched_eos_seconds(&self) -> Option<u32> {
+        self.clamp_eos_seconds.filter(|_| {
+            self.eos_behavior == EosBehavior::Vorbis
+                && self.seek_behavior == SeekBehavior::Retained
+                && !self.trim_to_final_granule
+        })
+    }
+
+    fn matches_patched_eos(&self, granule: u64, rate: u32) -> bool {
+        self.patched_eos_seconds()
+            .is_some_and(|seconds| granule == u64::from(seconds) * u64::from(rate))
+    }
+
+    fn index_validation(self) -> container::ValidationOptions {
+        let mut validation = self.validation();
+        validation.allow_decreasing_eos_granule |= self.patched_eos_seconds().is_some();
+        validation
+    }
+
     fn decoder_limits(self) -> Limits {
         let mut limits = self.limits;
         limits.max_setup_memory = limits.max_setup_memory.min(self.max_stream_memory);
@@ -334,7 +358,7 @@ impl VorbisIndex {
             container::IndexOptions {
                 container_limits: options.container_limits,
                 max_pages: options.max_index_pages,
-                validation: options.validation(),
+                validation: options.index_validation(),
             },
             |event| match event {
                 container::IndexEvent::Packet { page, packet } => builder.packet(page, packet),
@@ -590,10 +614,20 @@ impl IndexBuilder {
                         state.timing.origin = Some((end - raw_end) as i128);
                     }
                 }
+                // A patched timestamp must not crop every packet on its
+                // page. Accumulate all overlaps before applying padding.
+                let defer_eos = header.is_eos()
+                    && options.matches_patched_eos(
+                        header.granule_position,
+                        stream.info.identification.sample_rate,
+                    );
+                if defer_eos {
+                    header.granule_position = UNKNOWN_GRANULE_POSITION;
+                }
                 state.timing.advance(
                     state.timing.raw_end,
                     frames,
-                    packet.info.granule_position.is_some() && !defer_clock,
+                    packet.info.granule_position.is_some() && !defer_clock && !defer_eos,
                     header,
                     ends_packet,
                 )?;
@@ -624,7 +658,7 @@ impl IndexBuilder {
         Ok(())
     }
     fn page(&mut self, page: Page<'_>, offset: u64) -> Result<(), Error> {
-        let header = page.header();
+        let mut header = page.header();
         let Some(active) = self
             .active
             .iter()
@@ -635,6 +669,16 @@ impl IndexBuilder {
         let state = &mut self.active[active];
         let stream = &mut self.streams[state.stream];
         let completed = page.completed_packets();
+        if header.is_eos()
+            && completed != 0
+            && state.last_audio.is_some()
+            && self.options.matches_patched_eos(
+                header.granule_position,
+                stream.info.identification.sample_rate,
+            )
+        {
+            state.timing.clamp_eos(&mut header)?;
+        }
         let header = state.timing.completed_page_header(header, completed)?;
         if state.modes.is_empty() {
             if header.granule_position != 0 && header.granule_position != UNKNOWN_GRANULE_POSITION {
@@ -860,7 +904,7 @@ impl<R: Read + Seek> OggSeekReader<R> {
         };
         let id = stream.info.id;
         let limits = index.options.container_limits;
-        let validation = index.options.validation();
+        let validation = index.options.index_validation();
         let decoder = match setup
             .map(|setup| packet_decoder(setup, index.options))
             .transpose()
@@ -1115,9 +1159,10 @@ impl<R: Read + Seek> OggSeekReader<R> {
             } else {
                 stream.origin + decoder.position() as i128
             };
-            let actual = if page.header().is_eos()
-                && page.header().granule_position == UNKNOWN_GRANULE_POSITION
-            {
+            // read_page verified the original header against the index.
+            // Validate synthesis against its resolved endpoint, including
+            // inferred and clamped final granules.
+            let actual = if page.header().is_eos() {
                 stream.end.end_granule as i128
             } else {
                 granule(page.header().granule_position)? as i128

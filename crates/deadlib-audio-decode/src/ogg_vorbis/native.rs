@@ -67,6 +67,9 @@ fn seek_options(allow_missing_completed_granules: bool) -> SeekOptions {
     SeekOptions {
         allow_missing_completed_granules,
         allow_initial_page_offset: true,
+        // R21-patched ITG packs overwrite the final Ogg timestamp with 1:45.
+        // Validate that timestamp against the actual final packet overlap.
+        clamp_eos_seconds: Some(105),
         allow_zero_span_granules: true,
         allow_empty_codebooks: true,
         codebook_behavior: CodebookBehavior::Libvorbis,

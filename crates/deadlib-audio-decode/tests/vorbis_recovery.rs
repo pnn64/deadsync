@@ -926,6 +926,65 @@ fn playback_window(
 }
 
 #[test]
+fn r21_endpoint_only_trims_the_final_overlap() {
+    use deadlib_audio_decode_vorbis::{SeekOptions, VorbisIndex};
+    use std::io::Cursor;
+
+    // Keep the same packets, changing the sample rate to put 1:45 before,
+    // inside or after the last overlap. Exercise the large-file probe too.
+    let mut pages = closed_prefix(CREDITS, 1024 * 1024);
+    let original = TempOgg::new(&pages.concat());
+    let clean = decode(original.path());
+    let end = clean.hint;
+    let last_start = clean.packet_ends[clean.packet_ends.len() - 2];
+    let valid_rate = (end / 105) as u32;
+    for (rate, expected) in [
+        (8_000, last_start),
+        (valid_rate, u64::from(valid_rate) * 105),
+        (44_100, end),
+    ] {
+        let marker = u64::from(rate) * 105;
+        let first = Page::parse(&pages[0]).unwrap().0;
+        let mut identification = first.body().to_vec();
+        identification[12..16].copy_from_slice(&rate.to_le_bytes());
+        pages[0] = encode_page(first.header(), first.lacing(), &identification).unwrap();
+        edit_header(pages.last_mut().unwrap(), |h| h.granule_position = marker);
+        let bytes = pages.concat();
+        let strict = VorbisIndex::read(&mut Cursor::new(&bytes), SeekOptions::default());
+        assert_eq!(strict.is_ok(), rate == valid_rate);
+        let fixture = TempOgg::new(&bytes);
+        let mut actual = decode(fixture.path());
+        assert_duration(&actual, expected);
+        let channels = clean.channels;
+        let pcm = &clean.pcm[..expected as usize * channels];
+        assert_pcm(&actual.pcm, pcm, "R21 sequential decode");
+        if marker < last_start {
+            assert!(
+                snap_start_forward_to_packet(fixture.path(), 106.0)
+                    .unwrap()
+                    .is_some()
+            );
+            for start in [marker - 512, marker + 512, expected - 512] {
+                actual.reader.seek_frame(start).unwrap();
+                let (window, spans) = playback_window(&mut actual.reader, channels, 1024);
+                assert_eq!(spans[0].0, start);
+                let from = start as usize * channels;
+                let to = (from + 1024 * channels).min(pcm.len());
+                assert_pcm(&window, &pcm[from..to], "R21 playback");
+            }
+
+            // A different backwards granule is still an error.
+            edit_header(pages.last_mut().unwrap(), |h| h.granule_position -= 1);
+            let options = SeekOptions {
+                clamp_eos_seconds: Some(105),
+                ..SeekOptions::default()
+            };
+            assert!(VorbisIndex::read(&mut Cursor::new(pages.concat()), options).is_err());
+        }
+    }
+}
+
+#[test]
 fn playback_packets_recover_source_time_after_a_healthy_prefix() {
     for (asset, _, lost) in SEEK_FIXTURES {
         let pages = asset_pages(asset);
