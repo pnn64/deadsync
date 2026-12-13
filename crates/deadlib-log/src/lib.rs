@@ -1,6 +1,5 @@
 //! Dependency-free log record filters, formatting, scoped file context and
-//! synchronized sinks, and a process-wide logging facade. External logging
-//! ecosystems can adapt their borrowed records at the platform boundary.
+//! synchronized sinks, and a process-wide logging facade.
 #![forbid(unsafe_code)]
 
 mod ansi;
@@ -9,7 +8,6 @@ mod facade;
 pub use facade::{
     __TargetCache, __cached_target_enabled, __emit, __target_enabled, Log, SetLoggerError,
     level_enabled, logger, max_level, set_logger, set_logger_with_static_policy, set_max_level,
-    set_max_level_hook,
 };
 mod timestamp;
 

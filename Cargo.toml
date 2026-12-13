@@ -71,6 +71,7 @@ members = [
     "crates/deadlib-os",
     "crates/deadlib-platform",
     "crates/deadlib-log",
+    "crates/deadlib-log/compat",
     "crates/deadlib-window",
     "crates/deadlib-present",
     "crates/deadsync-profile",
@@ -107,10 +108,13 @@ members = [
     "crates/deadlib-video-vp9",
     "tools/audio-backend-probe",
 ]
-# Shader generation, JSON/calendar reference checks and Unicode table regeneration are
-# opt-in developer tools with isolated dependency graphs.
-exclude = ["tools/vulkan-shaders", "tools/json-reference", "tools/unicode-tablegen", "tools/calendar-reference"]
+# Keep generators and differential tests in isolated dependency graphs.
+exclude = ["tools/vulkan-shaders", "tools/json-reference", "tools/unicode-tablegen", "tools/calendar-reference", "tools/log-reference"]
 resolver = "3"
+
+# Keep Rustls diagnostics on the same native facade as the application.
+[patch.crates-io.log]
+path = "crates/deadlib-log/compat"
 
 # Single source of truth for the application version. The root `deadsync`
 # binary and the `deadsync-version` crate both inherit this via

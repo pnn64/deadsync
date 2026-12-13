@@ -1,0 +1,25 @@
+[package]
+name = "log-reference"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Independent registry references, outside the application's Cargo patch.
+[workspace]
+
+[dependencies]
+deadlib-log = { path = "../../crates/deadlib-log" }
+compat = { package = "log", path = "../../crates/deadlib-log/compat" }
+log = "=0.4.35"
+
+[dev-dependencies]
+env_logger = "=0.11.12"
+
+[features]
+allocations = []
+control = []
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"

@@ -9,10 +9,9 @@ deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-collection = { path = "../deadlib-collection" }
 deadlib-os = { path = "../deadlib-os" }
 deadlib-log = { path = "../deadlib-log" }
-log = "0.4.35"
 
 [dev-dependencies]
-env_logger = "=0.11.12"
+log-compat = { package = "log", path = "../deadlib-log/compat" }
 jiff = { version = "=1.1.0", default-features = false, features = ["std"] }
 
 [lints.clippy]
