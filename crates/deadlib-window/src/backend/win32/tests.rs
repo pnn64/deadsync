@@ -6,10 +6,7 @@ use crate::{
 };
 use deadlib_platform::input::KeyCode;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::{
-    Foundation::HWND,
-    UI::{Input::KeyboardAndMouse::VK_F13, WindowsAndMessaging::*},
-};
+use crate::win32::*;
 
 #[test]
 fn hidden_window_and_ordered_worker_events() {
@@ -33,7 +30,7 @@ fn hidden_window_and_ordered_worker_events() {
             };
             // SAFETY: null selects the executable that registered the window class.
             let module = unsafe {
-                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null())
+                GetModuleHandleW(std::ptr::null())
             };
             assert_eq!(handle.hinstance.unwrap().get(), module as isize);
             assert!(window.display_handle().is_ok());
@@ -243,7 +240,6 @@ fn borderless_monitor_bounds_and_windowed_restore() {
 
 #[test]
 fn minimize_and_restore_preserve_client_size() {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
     struct App;
     impl ApplicationHandler for App {
         fn resumed(&mut self, loop_: &ActiveEventLoop) {

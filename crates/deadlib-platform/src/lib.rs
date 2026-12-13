@@ -19,6 +19,9 @@ pub mod power;
 pub mod runtime_dir;
 pub mod uptime;
 #[cfg(windows)]
+#[doc(hidden)]
+pub mod win32;
+#[cfg(windows)]
 pub mod windows_rt;
 #[cfg(windows)]
 mod windows_shell_path;

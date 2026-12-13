@@ -4,10 +4,7 @@
 use super::event_loop::Event;
 use deadlib_platform::input::KeyCode;
 use std::mem;
-use windows_sys::Win32::{
-    Foundation::*,
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
-};
+use crate::win32::*;
 
 #[derive(Default)]
 pub(super) struct Keyboard {

@@ -29,18 +29,7 @@ pub fn init(show: bool) {
 #[cfg(windows)]
 mod imp {
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-        FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING,
-    };
-    use windows_sys::Win32::System::Console::{
-        ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, GetConsoleWindow, GetStdHandle,
-        STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
-    };
-    use windows_sys::{core::PCWSTR, w};
+    use crate::{win32::*, win32_wide};
 
     pub fn init(show: bool) {
         // A console-subsystem build (e.g. debug) already owns a console that the
@@ -80,9 +69,9 @@ mod imp {
         // stdout and stderr each get their own `CONOUT$` handle: registering one
         // shared handle in two slots means closing either (e.g. by FFI/C runtime
         // code) would dangle the other.
-        bind_console_handle(STD_OUTPUT_HANDLE, w!("CONOUT$"));
-        bind_console_handle(STD_ERROR_HANDLE, w!("CONOUT$"));
-        bind_console_handle(STD_INPUT_HANDLE, w!("CONIN$"));
+        bind_console_handle(STD_OUTPUT_HANDLE, win32_wide!("CONOUT$"));
+        bind_console_handle(STD_ERROR_HANDLE, win32_wide!("CONOUT$"));
+        bind_console_handle(STD_INPUT_HANDLE, win32_wide!("CONIN$"));
     }
 
     /// (Re)point a single std handle at the console device, opening a dedicated

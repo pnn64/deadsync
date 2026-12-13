@@ -12,8 +12,8 @@ impl Cycles {
     fn read(&self) -> u64 {
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
-            fn GetCurrentThread() -> isize;
+            fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
         }
         let mut count = 0;
         assert_ne!(

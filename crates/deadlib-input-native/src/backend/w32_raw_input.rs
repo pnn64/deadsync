@@ -11,28 +11,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::time::Instant;
 
-use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    HIDP_CAPS, HIDP_STATUS_SUCCESS, HIDP_STATUS_USAGE_NOT_FOUND, HIDP_VALUE_CAPS, HidP_GetCaps,
-    HidP_GetSpecificValueCaps, HidP_GetUsageValue, HidP_GetUsages, HidP_GetValueCaps, HidP_Input,
-    HidP_MaxUsageListLength,
-};
-use windows_sys::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_NUMLOCK, VK_SHIFT,
-};
-use windows_sys::Win32::UI::Input::{
-    GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, HRAWINPUT, RAWINPUTDEVICE,
-    RAWINPUTDEVICELIST, RAWINPUTHEADER, RAWKEYBOARD, RID_DEVICE_INFO, RID_DEVICE_INFO_HID,
-    RID_INPUT, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_NOLEGACY, RIDI_DEVICEINFO, RIDI_DEVICENAME,
-    RIDI_PREPARSEDDATA, RIM_TYPEHID, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, HWND_MESSAGE, MSG, PostQuitMessage, RI_KEY_E0, RI_KEY_E1, RegisterClassExW,
-    SetWindowLongPtrW, TranslateMessage, WM_CREATE, WM_DESTROY, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
-    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
-};
+#[path = "w32_raw_input/ffi.rs"]
+mod ffi;
+use ffi::*;
 
 const USAGE_PAGE_GENERIC: u16 = 0x01;
 const USAGE_JOYSTICK: u16 = 0x04;
@@ -348,11 +329,6 @@ fn wide_to_string(mut v: Vec<u16>) -> String {
 /// topology-derived. Returns `None` on any failure or an empty/whitespace
 /// serial.
 fn read_device_serial(device_path: &str) -> Option<String> {
-    use windows_sys::Win32::Devices::HumanInterfaceDevice::HidD_GetSerialNumberString;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
 
     let mut wide: Vec<u16> = device_path.encode_utf16().collect();
     wide.push(0);

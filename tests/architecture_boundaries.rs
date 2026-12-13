@@ -5244,7 +5244,7 @@ fn simfile_cache_has_no_legacy_serde_dependency() {
 }
 
 #[test]
-fn first_party_runtime_manifests_have_no_serde_dependencies() {
+fn first_party_runtime_manifests_have_no_serde_or_windows_bindings() {
     fn check_manifest(path: &Path) {
         let manifest = read_source(path).unwrap();
         let mut runtime = false;
@@ -5256,11 +5256,14 @@ fn first_party_runtime_manifests_have_no_serde_dependencies() {
                             || section.ends_with(".build-dependencies")));
             } else if runtime && let Some((key, value)) = line.split_once('=') {
                 let key = key.trim();
-                let forbidden = ["serde", "serde_json", "serde_core", "serde_derive"];
+                let forbidden = [
+                    "serde", "serde_json", "serde_core", "serde_derive",
+                    "windows", "windows-sys", "windows-link",
+                ];
                 assert!(
                     !forbidden.contains(&key)
                         && !forbidden.iter().any(|name| value.contains(&format!("package = \"{name}\""))),
-                    "{} has a runtime Serde dependency: {line}",
+                    "{} has a forbidden runtime dependency: {line}",
                     path.display(),
                 );
             }

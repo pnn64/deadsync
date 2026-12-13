@@ -11,12 +11,6 @@ deadlib-log = { path = "../deadlib-log" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101.0", features = [
-    "Win32_Devices_Communication",
-    "Win32_Foundation",
-] }
-
 [target.'cfg(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
 deadlib-hid = { path = "../deadlib-hid" }
 

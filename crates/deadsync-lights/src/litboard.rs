@@ -214,13 +214,13 @@ fn configure_serial(file: &File) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+mod win32;
+
+#[cfg(windows)]
 fn configure_serial(file: &File) -> io::Result<()> {
     use std::mem::size_of;
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Devices::Communication::{
-        COMMTIMEOUTS, DCB, GetCommState, NOPARITY, ONESTOPBIT, SetCommState, SetCommTimeouts,
-    };
-    use windows_sys::Win32::Foundation::HANDLE;
+    use win32::*;
 
     let handle = file.as_raw_handle() as HANDLE;
     let mut dcb = DCB::default();

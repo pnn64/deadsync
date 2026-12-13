@@ -8,13 +8,12 @@ pub use deadlib_os::dirs::{AppIdentity, NativeDirs, native_dirs};
 
 #[cfg(all(windows, test))]
 fn known_folder(
-    id: &windows_sys::core::GUID,
+    id: &crate::win32::GUID,
     allocator: &crate::windows_shell_path::ComTaskAllocator,
 ) -> Option<PathBuf> {
     use crate::windows_shell_path::ShellPath;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::S_OK;
-    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    use crate::win32::{SHGetKnownFolderPath, S_OK};
 
     let mut path = null_mut();
     // SAFETY: the ID and out pointer are valid. A null token selects the
@@ -78,7 +77,7 @@ mod tests {
     #[test]
     fn windows_native_roots_preserve_app_data_layout() {
         use crate::windows_shell_path::ComTaskAllocator;
-        use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
+        use crate::win32::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
 
         let allocator = ComTaskAllocator::new().expect("the COM task allocator is available");
         let local =

@@ -1,9 +1,6 @@
 //! Tell the Windows shell which windows really occupy the entire monitor.
 use std::{cell::RefCell, ffi::c_void, ptr};
-use windows_sys::{
-    Win32::{Foundation::HWND, System::Com::*},
-    core::{BOOL, GUID, HRESULT},
-};
+use crate::win32::*;
 
 const CLSID_TASKBAR: GUID = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
 const IID_TASKBAR2: GUID = GUID::from_u128(0x602d4995_b13a_429b_a66e_1935e44f4317);

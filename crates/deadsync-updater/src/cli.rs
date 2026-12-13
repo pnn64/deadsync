@@ -336,11 +336,11 @@ fn wait_for_parent_exit(parent_pid: Option<u32>) -> bool {
 }
 
 #[cfg(windows)]
+mod win32;
+
+#[cfg(windows)]
 fn wait_for_process_exit(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-    };
+    use win32::*;
 
     const PARENT_EXIT_TIMEOUT_MS: u32 = 30_000;
 

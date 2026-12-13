@@ -382,21 +382,7 @@ mod platform {
         io, mem,
         ptr::{null, null_mut},
     };
-    use windows_sys::Win32::Devices::Display::{
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
-        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
-        QueryDisplayConfig,
-    };
-    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LPARAM, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{
-        CDS_FULLSCREEN, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE, DISP_CHANGE_SUCCESSFUL,
-        DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
-        EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC,
-        HMONITOR, MONITORINFO, MONITORINFOEXW,
-    };
-    use windows_sys::core::BOOL;
+    use crate::win32::*;
 
     pub(super) struct ScreenMode {
         device: [u16; 32],
@@ -451,8 +437,7 @@ mod platform {
             // restoration. Do not reconstruct it from the backend's reduced mode list.
             self.fullscreen = current_mode(&self.device)?;
             let mode = &self.fullscreen;
-            // SAFETY: For a display DEVMODEW the second union contains dmDisplayFlags.
-            let flags = unsafe { mode.Anonymous2.dmDisplayFlags };
+            let flags = mode.dmDisplayFlags;
             deadlib_log::info!(
                 "Fullscreen: using EXCLUSIVE {}x{} @ {} Hz, display_flags=0x{:x} (requested {}x{} @ {} mHz)",
                 mode.dmPelsWidth,
@@ -559,9 +544,6 @@ mod platform {
     #[cfg(test)]
     mod mode_tests {
         use super::*;
-        use windows_sys::Win32::Graphics::Gdi::{
-            DISP_CHANGE_BADMODE, DM_DISPLAYFLAGS, DM_INTERLACED,
-        };
 
         #[test]
         fn default_leaves_refresh_and_scan_choice_to_driver() {
@@ -605,7 +587,7 @@ mod platform {
         fn rejected_resolution_recovers_exact_interlaced_desktop() {
             let mut desktop = mode_request(640, 480, 30_000);
             desktop.dmFields |= DM_DISPLAYFLAGS;
-            desktop.Anonymous2.dmDisplayFlags = DM_INTERLACED;
+            desktop.dmDisplayFlags = DM_INTERLACED;
             let mut calls = 0;
             let result = try_modes(mode_request(1920, 1080, 60_000), desktop, |mode| {
                 calls += 1;
@@ -615,8 +597,7 @@ mod platform {
                     assert_eq!((mode.dmPelsWidth, mode.dmPelsHeight), (640, 480));
                     assert_eq!(mode.dmDisplayFrequency, 30);
                     assert_ne!(mode.dmFields & DM_DISPLAYFLAGS, 0);
-                    // SAFETY: This test initialized the display-flags union member above.
-                    assert_eq!(unsafe { mode.Anonymous2.dmDisplayFlags }, DM_INTERLACED);
+                    assert_eq!(mode.dmDisplayFlags, DM_INTERLACED);
                     DISP_CHANGE_SUCCESSFUL
                 }
             });
@@ -750,8 +731,8 @@ mod platform {
         // SAFETY: `display_device` is initialized with its required `cb` size and
         // passed by mutable reference for the duration of the Win32 call only.
         unsafe {
-            let mut display_device = windows_sys::Win32::Graphics::Gdi::DISPLAY_DEVICEW {
-                cb: mem::size_of::<windows_sys::Win32::Graphics::Gdi::DISPLAY_DEVICEW>() as u32,
+            let mut display_device = DISPLAY_DEVICEW {
+                cb: mem::size_of::<DISPLAY_DEVICEW>() as u32,
                 ..Default::default()
             };
             if EnumDisplayDevicesW(
@@ -804,9 +785,7 @@ mod platform {
             }
         }
 
-        // SAFETY: `EnumDisplaySettingsW` initialized `dev_mode`, so reading the
-        // active union arm containing `dmPosition` is valid here.
-        let pos = unsafe { dev_mode.Anonymous1.Anonymous2.dmPosition };
+        let pos = dev_mode.dmPosition;
         let width = dev_mode.dmPelsWidth;
         let height = dev_mode.dmPelsHeight;
 
