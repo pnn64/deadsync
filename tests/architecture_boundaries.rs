@@ -12231,7 +12231,7 @@ fn net_takes_application_identity_from_its_callers() {
 fn http_uses_only_workspace_code_and_the_existing_tls_stack() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let lock = read_source(root.join("Cargo.lock")).unwrap();
-    for package in ["ureq", "ureq-proto"] {
+    for package in ["ureq", "ureq-proto", "webpki-roots"] {
         assert!(!lock.contains(&format!("name = \"{package}\"")));
     }
     let net = read_source(root.join("crates/deadlib-net/Cargo.toml")).unwrap();
@@ -12245,7 +12245,7 @@ fn http_uses_only_workspace_code_and_the_existing_tls_stack() {
     for line in dependencies.lines() {
         if let Some((name, spec)) = line.split_once('=') {
             assert!(
-                spec.contains("path = ") || matches!(name.trim(), "rustls" | "webpki-roots"),
+                spec.contains("path = ") || name.trim() == "rustls",
                 "{line}"
             );
         }

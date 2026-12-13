@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "roots-reference"
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+[[bin]]
+name = "roots-reference"
+path = "main.rs"
+
+[dependencies]
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "logging", "tls12", "aws-lc-rs"] }
+webpki-roots = { version = "=1.0.12", default-features = false }
+
+[patch.crates-io.log]
+path = "../../crates/deadlib-log/compat"
+
+[features]
+allocations = []
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
