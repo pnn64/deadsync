@@ -5054,13 +5054,20 @@ fn window_backend_uses_native_desktop_apis() {
         assert!(backend.join("desktop").join(file).is_file());
     }
     let manifest = read_source(crates.join("deadlib-window/Cargo.toml")).unwrap();
-    for package in ["xcb", "smithay-client-toolkit", "objc2", "objc2-app-kit"] {
+    for package in [
+        "xcb",
+        "smithay-client-toolkit",
+        "objc2",
+        "objc2-app-kit",
+        "raw-window-handle",
+    ] {
         assert!(!manifest.lines().any(|line| {
             line.split_once('=').is_some_and(|(name, _)| name.trim() == package)
         }), "window system bindings must be direct: {package}");
     }
     let lock = read_source(root.join("Cargo.lock")).unwrap();
     assert!(!lock.lines().any(|line| line == "name = \"winit\""));
+    assert!(!lock.lines().any(|line| line == "name = \"raw-window-handle\""));
     let mut failures = Vec::new();
     for entry in fs::read_dir(&crates).unwrap() {
         let path = entry.unwrap().path();

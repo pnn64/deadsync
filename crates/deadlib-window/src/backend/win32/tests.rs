@@ -1,10 +1,10 @@
 use super::*;
+use crate::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 use crate::{
     dpi::{PhysicalPosition, PhysicalSize},
     event::{ApplicationHandler, ControlFlow, WindowEvent},
 };
 use deadlib_platform::input::KeyCode;
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -28,10 +28,14 @@ fn hidden_window_and_ordered_worker_events() {
                 )
                 .unwrap();
             assert_eq!(window.inner_size(), PhysicalSize::new(128, 96));
-            assert!(matches!(
-                window.window_handle().unwrap().as_raw(),
-                RawWindowHandle::Win32(_)
-            ));
+            let RawWindowHandle::Win32(handle) = window.window_handle().unwrap().as_raw() else {
+                panic!("expected Win32 window");
+            };
+            // SAFETY: null selects the executable that registered the window class.
+            let module = unsafe {
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null())
+            };
+            assert_eq!(handle.hinstance.unwrap().get(), module as isize);
             assert!(window.display_handle().is_ok());
             assert!(window.current_monitor().is_some());
             assert!(window.scale_factor() >= 1.0);

@@ -7,7 +7,6 @@ license = "GPL-3.0"
 [dependencies]
 deadlib-platform = { path = "../deadlib-platform" }
 deadlib-log = { path = "../deadlib-log" }
-raw-window-handle = { version = "0.6.2", features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = [
