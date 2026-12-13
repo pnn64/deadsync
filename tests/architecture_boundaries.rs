@@ -10194,6 +10194,16 @@ fn teejusb_uses_dependency_free_native_serial_transport() {
 }
 
 #[test]
+fn desktop_bus_clients_use_the_system_library_directly() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    for package in ["dbus", "libdbus-sys"] {
+        let name = format!("name = \"{package}\"");
+        assert!(!lock.lines().any(|line| line == name));
+    }
+}
+
+#[test]
 fn ble_transport_stays_separate_from_heart_rate_policy() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ble = root.join("crates/deadlib-ble");

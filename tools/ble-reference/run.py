@@ -24,6 +24,9 @@ def prepare(name, old):
         for path in ["Cargo.toml", "src/lib.rs", "src/platform.rs", "src/unsupported.rs"]:
             (folder / path).write_text(original((crate / path).as_posix()), encoding="utf-8")
     else:
+        bindings = OUT / "deadlib-os/src/dbus.rs"
+        bindings.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(ROOT / "crates/deadlib-os/src/dbus.rs", bindings)
         shutil.copytree(ROOT / crate / "src", folder / "src", dirs_exist_ok=True)
         shutil.copyfile(ROOT / crate / "Cargo.toml", folder / "Cargo.toml")
     manifest = folder / "Cargo.toml"

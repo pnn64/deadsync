@@ -76,7 +76,7 @@ Windows backend requires Windows 10 or later.
 ### Linux build dependencies (Ubuntu/Debian)
 ```bash
 sudo apt update
-sudo apt install --no-install-recommends build-essential clang pkg-config libclang-dev libdbus-1-dev libudev-dev libvulkan-dev libgl1-mesa-dev
+sudo apt install --no-install-recommends build-essential clang pkg-config libclang-dev libdbus-1-3 libudev-dev libvulkan-dev libgl1-mesa-dev
 ```
 
 The selected audio backend needs its runtime library and, where applicable, a
@@ -152,9 +152,10 @@ pkg install python3 pkgconf alsa-lib alsa-plugins vulkan-validation-layers dbus
 ```
 
 Native folder browsing on Linux and FreeBSD uses the desktop's XDG FileChooser
-portal, with `zenity` as a fallback when the portal is unavailable. FreeBSD
-installations also need the `dbus` runtime package. To smoke-test selection and
-cancellation independently of profile importing, run
+portal, with `zenity` as a fallback when the portal is unavailable. The folder
+picker links directly to the system D-Bus library (`libdbus-1-3` on Debian,
+`dbus` on FreeBSD). Linux Bluetooth uses the same library. To smoke-test
+selection and cancellation independently of profile importing, run
 `cargo run -p deadlib-window --example pick_folder` on a desktop session.
 
 ### Editing Vulkan shaders
