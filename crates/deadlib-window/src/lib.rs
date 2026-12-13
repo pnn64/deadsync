@@ -2,12 +2,13 @@
 //!
 //! Native input capture and timekeeping live in deadlib-platform. The window
 //! backend is private, and framebuffer owners borrow valid OS handles through
-//! the standard raw-window-handle contract.
+//! the native handle types in this crate.
 
 mod backend;
 pub mod display;
 pub mod dpi;
 pub mod event;
+pub mod raw_window_handle;
 pub mod window_focus;
 
 pub mod application {
@@ -32,5 +33,3 @@ pub mod monitor {
 pub mod window {
     pub use crate::backend::{BadIcon, Fullscreen, Icon, Window, WindowAttributes, WindowId};
 }
-
-pub use raw_window_handle;

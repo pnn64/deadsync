@@ -1,5 +1,5 @@
 use super::*;
-use raw_window_handle::{
+use crate::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
 use std::ptr::NonNull;
@@ -451,7 +451,7 @@ fn address(value: NonZeroUsize) -> NonNull<c_void> {
 impl HasWindowHandle for Window {
     #[inline]
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        use raw_window_handle::*;
+        use crate::raw_window_handle::*;
         let h = &self.1;
         #[cfg(target_os = "macos")]
         let raw = {
@@ -474,7 +474,7 @@ impl HasWindowHandle for Window {
 impl HasDisplayHandle for Window {
     #[inline]
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        use raw_window_handle::*;
+        use crate::raw_window_handle::*;
         #[cfg(target_os = "macos")]
         let raw = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
         #[cfg(not(target_os = "macos"))]

@@ -9,7 +9,9 @@ Windows uses the existing Win32 backend. On Linux and FreeBSD the desktop
 backend selects Wayland when a Wayland display or socket is configured and
 X11 otherwise. macOS uses AppKit and Core Graphics. The event loop owns
 dispatch, worker wakeups and redraw coalescing. Renderers keep the window
-and its connection alive through the existing raw-window-handle interface.
+and its connection alive while using borrowed handles from
+`deadlib_window::raw_window_handle`. This module owns its Rust types.
+Code that explicitly requires the upstream crate's traits needs an adapter.
 
 Linux and FreeBSD builds need a C compiler and Xlib, XCB, RandR, Wayland
 client and xkbcommon headers. Only the active desktop libraries are loaded

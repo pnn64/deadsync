@@ -1,7 +1,7 @@
 use super::event_loop::{DESTROY_WINDOW, Event, Shared};
 use super::{MonitorHandle, NotSupportedError, OsError, VideoModeHandle, dpi, keyboard, monitor};
 use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
-use raw_window_handle::{
+use crate::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
     RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
 };
@@ -11,7 +11,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering},
     },
 };
 use windows_sys::Win32::{
@@ -22,6 +22,9 @@ use windows_sys::Win32::{
 };
 
 const CLASS: *const u16 = windows_sys::w!("DeadlibWindow");
+// Every window uses the executable module registered for CLASS. Cache the
+// existing lookup once per registration, without growing each Window.
+static INSTANCE: AtomicIsize = AtomicIsize::new(0);
 const ACTIVE: u8 = 1;
 const FOCUSED: u8 = 2;
 const FULL_FOCUS: u8 = ACTIVE | FOCUSED;
@@ -455,7 +458,7 @@ impl Window {
                 height,
                 ptr::null_mut(),
                 ptr::null_mut(),
-                GetModuleHandleW(ptr::null()),
+                INSTANCE.load(Ordering::Relaxed) as _,
                 Arc::as_ptr(&state).cast(),
             )
         };
@@ -628,15 +631,17 @@ impl Drop for Window {
 }
 
 impl HasWindowHandle for Window {
+    #[inline]
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let mut handle =
             Win32WindowHandle::new(NonZeroIsize::new(self.hwnd).ok_or(HandleError::Unavailable)?);
-        handle.hinstance = NonZeroIsize::new(unsafe { GetModuleHandleW(ptr::null()) } as isize);
+        handle.hinstance = NonZeroIsize::new(INSTANCE.load(Ordering::Relaxed));
         Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
     }
 }
 
 impl HasDisplayHandle for Window {
+    #[inline]
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         Ok(unsafe {
             DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
@@ -663,6 +668,8 @@ pub(super) fn register_class() -> Result<(), OsError> {
         if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             Err(OsError::last())
         } else {
+            // No other data is published with this process-wide value.
+            INSTANCE.store(class.hInstance as isize, Ordering::Relaxed);
             Ok(())
         }
     }
