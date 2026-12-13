@@ -10,9 +10,6 @@ deadlib-platform = { path = "../deadlib-platform" }
 deadlib-log = { path = "../deadlib-log" }
 deadlib-collection = { path = "../deadlib-collection" }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 

@@ -26,6 +26,8 @@ pub mod iohid;
 mod iohid_filter;
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 mod poll_registration;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod unix_abi;
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 mod unix_time;
 #[cfg(windows)]

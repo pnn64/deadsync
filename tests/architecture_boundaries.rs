@@ -5244,7 +5244,7 @@ fn simfile_cache_has_no_legacy_serde_dependency() {
 }
 
 #[test]
-fn first_party_runtime_manifests_have_no_serde_or_windows_bindings() {
+fn first_party_runtime_manifests_have_no_serde_or_platform_binding_crates() {
     fn check_manifest(path: &Path) {
         let manifest = read_source(path).unwrap();
         let mut runtime = false;
@@ -5258,7 +5258,7 @@ fn first_party_runtime_manifests_have_no_serde_or_windows_bindings() {
                 let key = key.trim();
                 let forbidden = [
                     "serde", "serde_json", "serde_core", "serde_derive",
-                    "windows", "windows-sys", "windows-link",
+                    "windows", "windows-sys", "windows-link", "libc",
                 ];
                 assert!(
                     !forbidden.contains(&key)

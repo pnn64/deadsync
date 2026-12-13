@@ -806,7 +806,7 @@ fn run_apply(info: ReleaseInfo, archive_path: PathBuf, expected_sha256: [u8; 32]
                     // process termination here, not GUI/audio destructor
                     // shutdown from a worker thread, which has hung on
                     // FreeBSD in practice.
-                    unsafe { libc::_exit(0) };
+                    unsafe { crate::unix::_exit(0) };
                 }
             }
             Err(err) => {

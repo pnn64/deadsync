@@ -33,6 +33,8 @@ pub mod cli;
 pub mod download;
 pub mod ffmpeg;
 pub mod state;
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+mod unix;
 
 mod wire;
 pub use wire::{ReleaseAsset, ReleaseInfo, parse_release_json, parse_releases_json};

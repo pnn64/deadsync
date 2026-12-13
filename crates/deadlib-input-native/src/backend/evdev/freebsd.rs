@@ -3,6 +3,7 @@ use super::{
     PadOrderBackend, ReceiptTime, emit_hat_axis_edges, uuid_from_bytes,
 };
 use crate::backend::poll_registration;
+use crate::backend::unix_abi as sys;
 use deadlib_platform::input::{KeyCode, RawKeyboardEvent};
 use deadlib_log::{debug, warn};
 use std::collections::HashMap;
@@ -222,40 +223,40 @@ impl CapabilityBits {
 }
 
 /// `_IOC(inout, 'E', num, len)` for an evdev request.
-const fn ioc(inout: u32, num: u32, len: usize) -> libc::c_ulong {
-    (inout | (((len as u32) & IOCPARM_MASK) << 16) | ((b'E' as u32) << 8) | num) as libc::c_ulong
+const fn ioc(inout: u32, num: u32, len: usize) -> sys::Request {
+    (inout | (((len as u32) & IOCPARM_MASK) << 16) | ((b'E' as u32) << 8) | num) as sys::Request
 }
 
-const EVIOCGID: libc::c_ulong = ioc(IOC_OUT, 0x02, size_of::<InputId>());
-const EVIOCSCLOCKID: libc::c_ulong = ioc(IOC_IN, 0xa0, size_of::<libc::c_int>());
+const EVIOCGID: sys::Request = ioc(IOC_OUT, 0x02, size_of::<InputId>());
+const EVIOCSCLOCKID: sys::Request = ioc(IOC_IN, 0xa0, size_of::<std::ffi::c_int>());
 
 #[inline(always)]
-const fn eviocgname(len: usize) -> libc::c_ulong {
+const fn eviocgname(len: usize) -> sys::Request {
     ioc(IOC_OUT, 0x06, len)
 }
 
 #[inline(always)]
-const fn eviocgphys(len: usize) -> libc::c_ulong {
+const fn eviocgphys(len: usize) -> sys::Request {
     ioc(IOC_OUT, 0x07, len)
 }
 
 #[inline(always)]
-const fn eviocguniq(len: usize) -> libc::c_ulong {
+const fn eviocguniq(len: usize) -> sys::Request {
     ioc(IOC_OUT, 0x08, len)
 }
 
 #[inline(always)]
-const fn eviocgbit(ev: u8, len: usize) -> libc::c_ulong {
+const fn eviocgbit(ev: u8, len: usize) -> sys::Request {
     ioc(IOC_OUT, 0x20 + ev as u32, len)
 }
 
 /// Stamps the device's events with `CLOCK_MONOTONIC`, the host clock, in
 /// place of the default `CLOCK_REALTIME`.
 fn configure_evdev_clock(file: &std::fs::File) {
-    let mut clock_id: libc::c_int = libc::CLOCK_MONOTONIC;
+    let mut clock_id = deadlib_platform::host_time::CLOCK_ID;
     // SAFETY: `file` is a live evdev descriptor and `EVIOCSCLOCKID` reads one
     // `int` from the pointer.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSCLOCKID, &mut clock_id) };
+    let rc = unsafe { sys::ioctl(file.as_raw_fd(), EVIOCSCLOCKID, &mut clock_id) };
     if rc < 0 {
         debug!(
             "freebsd evdev could not switch fd {} to CLOCK_MONOTONIC timestamps",
@@ -286,21 +287,21 @@ fn is_event_path(path: &str) -> bool {
 #[inline(always)]
 fn is_permission_error(err: &std::io::Error) -> bool {
     err.raw_os_error()
-        .is_some_and(|code| code == libc::EACCES || code == libc::EPERM)
+        .is_some_and(|code| code == sys::EACCES || code == sys::EPERM)
 }
 
 #[inline(always)]
-fn ioctl_read_buffer(fd: i32, request: libc::c_ulong, buf: &mut [u8]) -> bool {
+fn ioctl_read_buffer(fd: i32, request: sys::Request, buf: &mut [u8]) -> bool {
     // SAFETY: `fd` is a live device descriptor, `request` is an evdev read ioctl,
     // and `buf` provides writable storage for the kernel to fill.
-    unsafe { libc::ioctl(fd, request, buf.as_mut_ptr()) >= 0 }
+    unsafe { sys::ioctl(fd, request, buf.as_mut_ptr()) >= 0 }
 }
 
 fn raw_dev_name(file: &std::fs::File) -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: `file` is an open evdev device, and `buf` is writable stack storage
     // for the kernel to fill with the NUL-terminated device name.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), eviocgname(buf.len()), buf.as_mut_ptr()) };
+    let rc = unsafe { sys::ioctl(file.as_raw_fd(), eviocgname(buf.len()), buf.as_mut_ptr()) };
     if rc < 0 {
         return None;
     }
@@ -310,12 +311,12 @@ fn raw_dev_name(file: &std::fs::File) -> Option<String> {
 
 /// Reads a NUL-terminated evdev string property (e.g. uniq or phys), returning
 /// `None` on ioctl failure or when the value is empty/whitespace.
-fn raw_dev_string(file: &std::fs::File, request: libc::c_ulong) -> Option<String> {
+fn raw_dev_string(file: &std::fs::File, request: sys::Request) -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: `file` is an open evdev device, `request` is an evdev string-read
     // ioctl, and `buf` is writable stack storage for the kernel to fill with a
     // NUL-terminated string.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), request, buf.as_mut_ptr()) };
+    let rc = unsafe { sys::ioctl(file.as_raw_fd(), request, buf.as_mut_ptr()) };
     if rc < 0 {
         return None;
     }
@@ -355,7 +356,7 @@ fn raw_dev_info(file: &std::fs::File) -> (Option<u16>, Option<u16>) {
     let mut info = InputId::default();
     // SAFETY: `file` is an open evdev device, and `info` is writable stack
     // storage for the kernel to fill.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGID, &mut info) };
+    let rc = unsafe { sys::ioctl(file.as_raw_fd(), EVIOCGID, &mut info) };
     if rc < 0 {
         return (None, None);
     }

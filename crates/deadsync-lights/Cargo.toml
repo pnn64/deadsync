@@ -8,9 +8,6 @@ license = "GPL-3.0"
 deadsync-core = { path = "../deadsync-core" }
 deadlib-log = { path = "../deadlib-log" }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
-
 [target.'cfg(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
 deadlib-hid = { path = "../deadlib-hid" }
 
