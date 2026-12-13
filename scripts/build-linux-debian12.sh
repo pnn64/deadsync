@@ -39,7 +39,7 @@ docker run --rm \
       build-essential \
       pkg-config \
       libclang-dev \
-      libdbus-1-dev \
+      libdbus-1-3 \
       libudev-dev \
       libgl1-mesa-dev \
       libx11-dev \

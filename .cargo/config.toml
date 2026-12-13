@@ -26,3 +26,7 @@ DYLD_FALLBACK_LIBRARY_PATH = "/opt/homebrew/lib:/opt/homebrew/opt/vulkan-loader/
 # Keep the Lua VM and Rust math on the same runtime as the reference engine.
 [target.'cfg(all(target_os = "windows", target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# The FreeBSD dbus package installs its library under LOCALBASE.
+[target.'cfg(target_os = "freebsd")']
+rustflags = ["-L", "native=/usr/local/lib"]

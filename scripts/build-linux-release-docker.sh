@@ -49,7 +49,7 @@ apt-get install --no-install-recommends -y \
   build-essential \
   pkg-config \
   libclang-dev \
-  libdbus-1-dev \
+  libdbus-1-3 \
   libx11-dev \
   libx11-xcb-dev \
   libxi-dev \
@@ -96,7 +96,7 @@ apt-get install --no-install-recommends -y \
   libclang-dev \
   gcc-aarch64-linux-gnu \
   libc6-dev-arm64-cross \
-  libdbus-1-dev:arm64 \
+  libdbus-1-3:arm64 \
   libx11-dev:arm64 \
   libx11-xcb-dev:arm64 \
   libxi-dev:arm64 \
