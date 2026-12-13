@@ -10339,6 +10339,8 @@ fn physical_input_types_and_native_backends_stay_below_game_interpretation() {
     }
     let manifest = read_source(native.join("Cargo.toml")).expect("native manifest");
     assert!(!manifest.contains("deadsync-"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!lock.contains("name = \"windows\""));
     assert!(manifest.contains("deadlib-platform"));
     let config = read_source(root.join("crates/deadsync-config/src/pad_order.rs"))
         .expect("pad-order persistence should be readable");
