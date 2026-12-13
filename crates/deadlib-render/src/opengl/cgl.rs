@@ -1,21 +1,9 @@
 //! NSOpenGL's native drawable and context. No general-purpose GL surface
 //! abstraction is needed: rendering and AppKit window management share the
 //! event-loop thread.
-#![allow(deprecated)]
 use deadlib_os::dylib::Library;
 use deadlib_window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use deadlib_window::window::Window;
-use objc2::{
-    AllocAnyThread, MainThreadMarker,
-    rc::{Retained, autoreleasepool},
-};
-use objc2_app_kit::{
-    NSAppKitVersionNumber, NSAppKitVersionNumber10_12, NSOpenGLCPSwapInterval, NSOpenGLContext,
-    NSOpenGLPFAAllowOfflineRenderers, NSOpenGLPFAAlphaSize, NSOpenGLPFAColorSize,
-    NSOpenGLPFADepthSize, NSOpenGLPFADoubleBuffer, NSOpenGLPFAMinimumPolicy,
-    NSOpenGLPFAOpenGLProfile, NSOpenGLPFAStencilSize, NSOpenGLPixelFormat,
-    NSOpenGLProfileVersion4_1Core, NSOpenGLProfileVersionLegacy, NSView,
-};
 use std::{
     error::Error,
     ffi::{CStr, c_void},
@@ -24,11 +12,24 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+unsafe extern "C" {
+    fn pthread_main_np() -> i32;
+    fn deadlib_cgl_create(
+        view: *mut c_void,
+        high_dpi: bool,
+        owned_view: *mut *mut c_void,
+    ) -> *mut c_void;
+    fn deadlib_cgl_swap(context: *mut c_void);
+    fn deadlib_cgl_interval(context: *mut c_void, interval: i32);
+    fn deadlib_cgl_update(context: *mut c_void);
+    fn deadlib_cgl_destroy(context: *mut c_void, view: *mut c_void);
+}
+
 pub(super) struct Context {
-    context: Retained<NSOpenGLContext>,
+    // Owned NSOpenGLContext and NSView. NonNull keeps both on the creating thread.
+    context: NonNull<c_void>,
     library: &'static Library,
-    main: MainThreadMarker,
-    _view: Retained<NSView>,
+    view: *mut c_void,
     _window: Arc<Window>,
 }
 
@@ -39,9 +40,13 @@ impl Context {
         _width: u32,
         _height: u32,
     ) -> Result<Self, Box<dyn Error>> {
-        let main = MainThreadMarker::new().ok_or_else(|| {
-            io::Error::other("OpenGL drawable must be created on the AppKit event-loop thread")
-        })?;
+        // SAFETY: pthread_main_np has no preconditions.
+        if unsafe { pthread_main_np() } != 1 {
+            return Err(io::Error::other(
+                "OpenGL drawable must be created on the AppKit event-loop thread",
+            )
+            .into());
+        }
         static OPENGL: OnceLock<Result<Library, String>> = OnceLock::new();
         let library = OPENGL
             .get_or_init(|| Library::open(&["/System/Library/Frameworks/OpenGL.framework/OpenGL"]))
@@ -50,60 +55,19 @@ impl Context {
         let RawWindowHandle::AppKit(handle) = window.window_handle()?.as_raw() else {
             return Err(io::Error::other("CGL requires an AppKit view").into());
         };
-        let view = unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }
-            .ok_or_else(|| io::Error::other("Missing AppKit view"))?;
-
-        autoreleasepool(|_| {
-            let mut attributes = [
-                NSOpenGLPFAMinimumPolicy,
-                NSOpenGLPFAAllowOfflineRenderers,
-                NSOpenGLPFAColorSize,
-                24,
-                NSOpenGLPFAAlphaSize,
-                0,
-                NSOpenGLPFADepthSize,
-                24,
-                NSOpenGLPFAStencilSize,
-                0,
-                NSOpenGLPFADoubleBuffer,
-                NSOpenGLPFAOpenGLProfile,
-                NSOpenGLProfileVersion4_1Core,
-                0,
-            ];
-            let context = [NSOpenGLProfileVersion4_1Core, NSOpenGLProfileVersionLegacy]
-                .into_iter()
-                .find_map(|profile| {
-                    attributes[12] = profile;
-                    let format = unsafe {
-                        NSOpenGLPixelFormat::initWithAttributes(
-                            NSOpenGLPixelFormat::alloc(),
-                            NonNull::from(&mut attributes[0]),
-                        )
-                    }?;
-                    NSOpenGLContext::initWithFormat_shareContext(
-                        NSOpenGLContext::alloc(),
-                        &format,
-                        None,
-                    )
-                })
-                .ok_or_else(|| io::Error::other("No suitable CGL context"))?;
-
-            view.setWantsBestResolutionOpenGLSurface(options.high_dpi_enabled);
-            // Keep a layer-backed view from being converted underneath its GL
-            // drawable on Mojave and newer (the original backend's workaround).
-            if unsafe { NSAppKitVersionNumber }.floor() > NSAppKitVersionNumber10_12 {
-                view.setWantsLayer(true);
-            }
-            context.update(main);
-            context.makeCurrentContext();
-            context.setView(Some(&view), main);
-            Ok(Self {
-                context,
-                library,
-                main,
-                _view: view,
-                _window: window,
-            })
+        let mut view = std::ptr::null_mut();
+        // SAFETY: the window owns a live NSView on the main thread. On success
+        // the bridge transfers one retain each for the view and context.
+        let context = unsafe {
+            deadlib_cgl_create(handle.ns_view.as_ptr(), options.high_dpi_enabled, &mut view)
+        };
+        let context =
+            NonNull::new(context).ok_or_else(|| io::Error::other("No suitable CGL context"))?;
+        Ok(Self {
+            context,
+            library,
+            view,
+            _window: window,
         })
     }
 
@@ -115,32 +79,26 @@ impl Context {
 
     #[inline]
     pub(super) fn swap_buffers(&self) -> io::Result<()> {
-        autoreleasepool(|_| self.context.flushBuffer());
+        // SAFETY: self owns a live context on its AppKit thread.
+        unsafe { deadlib_cgl_swap(self.context.as_ptr()) };
         Ok(())
     }
 
     pub(super) fn set_swap_interval(&self, enabled: bool) -> io::Result<()> {
-        let interval = i32::from(enabled);
-        // AppKit copies this scalar immediately, including on older SDKs.
-        autoreleasepool(|_| unsafe {
-            let _: () = objc2::msg_send![&*self.context, setValues: &interval as *const i32,
-                forParameter: NSOpenGLCPSwapInterval];
-        });
+        // SAFETY: AppKit copies the interval during the call.
+        unsafe { deadlib_cgl_interval(self.context.as_ptr(), i32::from(enabled)) };
         Ok(())
     }
 
     pub(super) fn resize(&self, _width: u32, _height: u32) {
-        self.context.update(self.main);
+        // SAFETY: both the context and its drawable are live.
+        unsafe { deadlib_cgl_update(self.context.as_ptr()) };
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
-        autoreleasepool(|_| {
-            if NSOpenGLContext::currentContext().as_deref() == Some(&*self.context) {
-                NSOpenGLContext::clearCurrentContext();
-            }
-            self.context.clearDrawable();
-        });
+        // SAFETY: consumes both retains once, before the window is released.
+        unsafe { deadlib_cgl_destroy(self.context.as_ptr(), self.view) };
     }
 }

@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+pub mod app_icon;
 pub mod atomic_write;
 pub mod coalesced_write;
 pub mod console;
