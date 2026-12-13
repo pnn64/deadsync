@@ -330,28 +330,16 @@ fn load_window_icon() -> Option<Icon> {
 
 #[cfg(target_os = "macos")]
 fn set_macos_app_icon() {
-    use objc2::{AnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSString;
-
     const MACOS_APP_ICON_PATHS: [&str; 2] = [
         "assets/graphics/icon/icon.icns",
         "assets/graphics/icon/icon-512.png",
     ];
 
-    let mtm = MainThreadMarker::new().expect("AppKit icon setup requires the main thread");
-    let app = NSApplication::sharedApplication(mtm);
-    for path in MACOS_APP_ICON_PATHS {
-        let resolved = deadsync_assets::resolve_asset_path(path);
-        let ns_path = NSString::from_str(&resolved.to_string_lossy());
-        if let Some(icon_image) = NSImage::initWithContentsOfFile(NSImage::alloc(), &ns_path) {
-            // SAFETY: both objects are valid AppKit objects on the required main thread.
-            unsafe {
-                app.setApplicationIconImage(Some(&icon_image));
-            }
-            return;
-        }
-    }
+    deadlib_platform::app_icon::set_from_files(
+        MACOS_APP_ICON_PATHS
+            .into_iter()
+            .map(deadsync_assets::resolve_asset_path),
+    );
 }
 
 #[cfg(not(target_os = "macos"))]

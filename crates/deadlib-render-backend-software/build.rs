@@ -1,9 +1,20 @@
 //! Build the Unix framebuffer bindings with the target's system headers.
 use std::{env, path::PathBuf, process::Command};
 
+#[path = "../../build_support/appkit.rs"]
+mod appkit;
+
 fn main() {
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    if os == "macos" || env::var_os("CARGO_CFG_UNIX").is_none() {
+    if os == "macos" {
+        appkit::compile(
+            "deadlib_layer",
+            "src/surface/macos.m",
+            &["AppKit", "Foundation", "CoreGraphics", "QuartzCore"],
+        );
+        return;
+    }
+    if env::var_os("CARGO_CFG_UNIX").is_none() {
         return;
     }
     let target = env::var("TARGET").unwrap();

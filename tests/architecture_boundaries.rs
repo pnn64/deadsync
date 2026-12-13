@@ -5068,6 +5068,13 @@ fn window_backend_uses_native_desktop_apis() {
     let lock = read_source(root.join("Cargo.lock")).unwrap();
     assert!(!lock.lines().any(|line| line == "name = \"winit\""));
     assert!(!lock.lines().any(|line| line == "name = \"raw-window-handle\""));
+    for name in lock.lines().filter_map(|line| line.strip_prefix("name = \"")) {
+        let name = name.trim_end_matches('"');
+        assert!(
+            !matches!(name, "dispatch2" | "block2" | "objc2") && !name.starts_with("objc2-"),
+            "use direct macOS system bindings instead of {name}"
+        );
+    }
     let mut failures = Vec::new();
     for entry in fs::read_dir(&crates).unwrap() {
         let path = entry.unwrap().path();
@@ -5841,7 +5848,8 @@ fn opengl_scene_uses_native_contexts_on_all_desktops() {
             "wglCreateContext",
         ),
         ("deadlib-render/src/opengl/egl.rs", "eglCreateContext"),
-        ("deadlib-render/src/opengl/cgl.rs", "NSOpenGLContext"),
+        ("deadlib-render/src/opengl/cgl.rs", "deadlib_cgl_create"),
+        ("deadlib-render/src/opengl/cgl.m", "NSOpenGLContext"),
     ] {
         let source = read_source(root.join("crates").join(file)).unwrap();
         assert!(source.contains(native_call), "{file}");

@@ -1,0 +1,18 @@
+[workspace]
+[package]
+name = "appkit-reference"
+version = "0.0.0"
+edition = "2024"
+[lib]
+path = "reference.rs"
+crate-type = ["staticlib"]
+[dependencies]
+objc2 = { version = "=0.6.5", features = ["relax-sign-encoding"] }
+objc2-app-kit = "=0.3.2"
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "CALayer", "CATransaction"] }
+dispatch2 = "=0.3.1"
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
+codegen-units = 1
