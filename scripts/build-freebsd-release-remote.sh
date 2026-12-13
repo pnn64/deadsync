@@ -81,16 +81,16 @@ command -v git >/dev/null"
 
 echo "Checking FreeBSD build dependencies"
 ssh_run '
-if ! pkg-config --exists "dbus-1 >= 1.6" 2>/dev/null; then
-  echo "Installing dbus and pkgconf on the FreeBSD builder"
+if ! pkg-config --exists "dbus-1 >= 1.6" x11 x11-xcb xcb xrandr wayland-client xkbcommon 2>/dev/null; then
+  echo "Installing D-Bus, desktop headers and pkgconf on the FreeBSD builder"
   if [ "$(id -u)" -eq 0 ]; then
-    /usr/sbin/pkg install -y dbus pkgconf
-  elif ! command -v sudo >/dev/null 2>&1 || ! sudo -n /usr/sbin/pkg install -y dbus pkgconf; then
-    echo "Run pkg install dbus pkgconf as root on the FreeBSD builder, or allow the SSH user to run this install with passwordless sudo." >&2
+    /usr/sbin/pkg install -y dbus pkgconf libX11 libXrandr wayland libxkbcommon
+  elif ! command -v sudo >/dev/null 2>&1 || ! sudo -n /usr/sbin/pkg install -y dbus pkgconf libX11 libXrandr wayland libxkbcommon; then
+    echo "Run pkg install dbus pkgconf libX11 libXrandr wayland libxkbcommon as root on the FreeBSD builder, or allow the SSH user to run this install with passwordless sudo." >&2
     exit 1
   fi
 fi
-pkg-config --print-errors --modversion "dbus-1 >= 1.6"
+pkg-config --print-errors --modversion "dbus-1 >= 1.6" x11 x11-xcb xcb xrandr wayland-client xkbcommon
 '
 
 echo "Checking for Rust stable updates on the FreeBSD builder"
