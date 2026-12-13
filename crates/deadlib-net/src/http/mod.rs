@@ -1,6 +1,7 @@
 //! Blocking HTTP/1.1 for game services, the workshop and updater.
 mod body;
 mod cookie;
+mod roots;
 #[cfg(test)]
 mod tests;
 pub(crate) mod transport;

@@ -8,12 +8,9 @@ use std::{
 };
 
 pub(crate) static TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
-    let store = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
     Arc::new(
         ClientConfig::builder()
-            .with_root_certificates(store)
+            .with_root_certificates(super::roots::store())
             .with_no_client_auth(),
     )
 });

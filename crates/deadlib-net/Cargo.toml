@@ -10,7 +10,6 @@ deadlib-text = { path = "../deadlib-text" }
 deadlib-serialize = { path = "../deadlib-serialize" }
 deadlib-compress = { path = "../deadlib-compress" }
 rustls = { version = "0.23.48", default-features = false, features = ["std", "logging", "tls12", "aws-lc-rs"] }
-webpki-roots = { version = "1.0.12", default-features = false }
 
 [dev-dependencies]
 deadlib-log = { path = "../deadlib-log" }
