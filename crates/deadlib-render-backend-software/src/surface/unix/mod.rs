@@ -7,16 +7,21 @@ use std::{
     fs::File,
     io,
     num::NonZeroU32,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    os::fd::{AsRawFd, FromRawFd},
+    ptr::NonNull,
+    sync::Arc,
 };
 
 mod wayland;
 mod x11;
 
 pub(crate) struct Surface(PlatformSurface);
+
+// SAFETY: all native operations and dispatch of the private Wayland queue
+// require exclusive access. XCB and libwayland allow moving this ownership
+// between threads. The retained Window is itself Send + Sync.
+unsafe impl Send for Surface {}
+unsafe impl Sync for Surface {}
 
 enum PlatformSurface {
     X11(x11::Surface),
@@ -62,44 +67,52 @@ impl Surface {
     }
 }
 
-/// Anonymous shared backing, usable by both MIT-SHM and wl_shm. The named
-/// fallback is unlinked immediately and creates files exclusively.
-fn shared_file() -> io::Result<File> {
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    {
-        use rustix::fs::{MemfdFlags, SealFlags};
-        if let Ok(fd) = rustix::fs::memfd_create(
-            c"deadsync-framebuffer",
-            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-        ) {
-            rustix::fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::SEAL)?;
-            return Ok(File::from(fd));
-        }
+// The probe and integration tests also compile this module directly.
+#[link(name = "deadlib_framebuffer", kind = "static")]
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
+#[cfg_attr(target_os = "linux", link(name = "rt"))]
+unsafe extern "C" {
+    fn fb_shared_file() -> i32;
+    fn fb_map(fd: i32, bytes: usize) -> *mut u32;
+    fn fb_unmap(ptr: *mut u32, bytes: usize);
+}
+
+// A file stays private until its mapping is shared with the display server.
+fn shared_file(bytes: usize) -> io::Result<File> {
+    let fd = unsafe { fb_shared_file() };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
-    use rustix::shm::{Mode, OFlags};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    for _ in 0..16 {
-        let name = format!(
-            "/deadsync-fb-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        match rustix::shm::open(
-            &name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
-            Mode::RUSR | Mode::WUSR,
-        ) {
-            Ok(fd) => {
-                rustix::shm::unlink(&name)?;
-                return Ok(File::from(fd));
-            }
-            Err(rustix::io::Errno::EXIST) => continue,
-            Err(error) => return Err(error.into()),
-        }
+    // SAFETY: fb_shared_file transfers a new, owned descriptor to us.
+    let file = unsafe { File::from_raw_fd(fd) };
+    file.set_len(bytes as u64)?;
+    Ok(file)
+}
+
+struct Mapping {
+    ptr: NonNull<u32>,
+    bytes: usize,
+}
+impl Mapping {
+    fn new(file: &File, bytes: usize) -> io::Result<Self> {
+        // SAFETY: the backing file has already been extended to bytes.
+        let ptr = NonNull::new(unsafe { fb_map(file.as_raw_fd(), bytes) })
+            .ok_or_else(io::Error::last_os_error)?;
+        Ok(Self { ptr, bytes })
     }
-    Err(io::Error::other(
-        "unable to allocate shared software framebuffer",
-    ))
+    /// The caller must wait for the display server to finish reading this mapping.
+    #[inline]
+    unsafe fn pixels(&mut self, len: usize) -> &mut [u32] {
+        assert!(len <= self.bytes / size_of::<u32>());
+        // SAFETY: page-aligned shared mappings contain initialized pixels.
+        // The exclusive borrow prevents resizing or unmapping during a draw.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
+    }
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { fb_unmap(self.ptr.as_ptr(), self.bytes) }
+    }
 }
 
 fn byte_count(width: u32, height: u32) -> Result<usize> {
@@ -111,4 +124,31 @@ fn pool_size(bytes: usize) -> Result<usize> {
         .checked_next_power_of_two()
         .filter(|&n| n <= isize::MAX as usize)
         .ok_or_else(|| invalid_size().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn checked_capacity_rounds_up_without_overflow() {
+        assert_eq!(pool_size(4096).unwrap(), 4096);
+        assert_eq!(pool_size(4097).unwrap(), 8192);
+        assert!(pool_size(isize::MAX as usize).is_err());
+        assert!(byte_count(u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn shared_pixels_survive_descriptor_transfer() {
+        let file = shared_file(4096).unwrap();
+        let mut mapping = Mapping::new(&file, 4096).unwrap();
+        // SAFETY: this test is the only user of the file and mapping.
+        unsafe { mapping.pixels(1024)[1023] = 0x00123456 };
+        let mut bytes = [0; 4];
+        file.read_exact_at(&mut bytes, 4092).unwrap();
+        assert_eq!(u32::from_ne_bytes(bytes), 0x00123456);
+        drop(file);
+        assert_eq!(unsafe { mapping.pixels(1024)[1023] }, 0x00123456);
+    }
 }
