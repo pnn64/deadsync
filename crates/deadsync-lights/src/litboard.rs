@@ -178,6 +178,9 @@ fn pack_printable(b0: bool, b1: bool, b2: bool, b3: bool, b4: bool, b5: bool) ->
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+mod tty;
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn configure_serial(file: &File) -> io::Result<()> {
     use std::mem::zeroed;
     use std::os::fd::AsRawFd;
@@ -185,29 +188,29 @@ fn configure_serial(file: &File) -> io::Result<()> {
     let fd = file.as_raw_fd();
     // SAFETY: `termios` is an all-plain-data C struct; zeroed is the standard
     // initialization pattern before `tcgetattr` fills it for a valid fd.
-    let mut termios: libc::termios = unsafe { zeroed() };
+    let mut termios: tty::Termios = unsafe { zeroed() };
     // SAFETY: `fd` comes from a live `File` and `termios` points to valid memory.
-    if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
+    if unsafe { tty::tcgetattr(fd, &mut termios) } != 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `termios` was initialized by `tcgetattr`.
-    unsafe { libc::cfmakeraw(&mut termios) };
-    // SAFETY: `termios` is valid and B115200 is a supported libc speed constant.
-    if unsafe { libc::cfsetispeed(&mut termios, libc::B115200) } != 0 {
+    unsafe { tty::cfmakeraw(&mut termios) };
+    // SAFETY: `termios` is valid and B115200 is a supported terminal speed.
+    if unsafe { tty::cfsetispeed(&mut termios, tty::B115200) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `termios` is valid and B115200 is a supported libc speed constant.
-    if unsafe { libc::cfsetospeed(&mut termios, libc::B115200) } != 0 {
+    // SAFETY: `termios` is valid and B115200 is a supported terminal speed.
+    if unsafe { tty::cfsetospeed(&mut termios, tty::B115200) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    termios.c_cflag |= libc::CLOCAL | libc::CREAD;
-    termios.c_cflag &= !libc::PARENB;
-    termios.c_cflag &= !libc::CSTOPB;
-    termios.c_cflag &= !libc::CSIZE;
-    termios.c_cflag |= libc::CS8;
+    termios.c_cflag |= tty::CLOCAL | tty::CREAD;
+    termios.c_cflag &= !tty::PARENB;
+    termios.c_cflag &= !tty::CSTOPB;
+    termios.c_cflag &= !tty::CSIZE;
+    termios.c_cflag |= tty::CS8;
     // SAFETY: `fd` comes from a live `File` and `termios` contains a valid
     // terminal configuration.
-    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) } != 0 {
+    if unsafe { tty::tcsetattr(fd, tty::TCSANOW, &termios) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

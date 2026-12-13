@@ -5,6 +5,7 @@ use super::hid_controller::{
 use super::hid_report_cache::{HidReportRoute, required_report_buffer_len};
 use super::poll_registration;
 use super::{BackendHost, GpSystemEvent, PadBackend, PadOrderBackend, uuid_from_bytes};
+use crate::backend::unix_abi as sys;
 use deadlib_log::{debug, warn};
 use deadlib_platform::input::{PadEvent, PadId};
 use std::collections::HashMap;
@@ -57,28 +58,28 @@ unsafe extern "C" {
     fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
 }
 
-const fn ioc(dir: u32, type_: u32, nr: u32, size: u32) -> libc::c_ulong {
+const fn ioc(dir: u32, type_: u32, nr: u32, size: u32) -> sys::Request {
     ((dir << IOC_DIRSHIFT)
         | (type_ << IOC_TYPESHIFT)
         | (nr << IOC_NRSHIFT)
-        | (size << IOC_SIZESHIFT)) as libc::c_ulong
+        | (size << IOC_SIZESHIFT)) as sys::Request
 }
 
-const fn ior(type_: u8, nr: u8, size: usize) -> libc::c_ulong {
+const fn ior(type_: u8, nr: u8, size: usize) -> sys::Request {
     ioc(IOC_READ, type_ as u32, nr as u32, size as u32)
 }
 
-const HIDIOCGRDESCSIZE: libc::c_ulong = ior(b'H', 0x01, std::mem::size_of::<libc::c_int>());
-const HIDIOCGRDESC: libc::c_ulong = ior(b'H', 0x02, std::mem::size_of::<HidrawReportDescriptor>());
-const HIDIOCGRAWINFO: libc::c_ulong = ior(b'H', 0x03, std::mem::size_of::<HidrawDevInfo>());
+const HIDIOCGRDESCSIZE: sys::Request = ior(b'H', 0x01, std::mem::size_of::<std::ffi::c_int>());
+const HIDIOCGRDESC: sys::Request = ior(b'H', 0x02, std::mem::size_of::<HidrawReportDescriptor>());
+const HIDIOCGRAWINFO: sys::Request = ior(b'H', 0x03, std::mem::size_of::<HidrawDevInfo>());
 
 #[inline(always)]
-const fn hidiocgrawname(len: usize) -> libc::c_ulong {
+const fn hidiocgrawname(len: usize) -> sys::Request {
     ior(b'H', 0x04, len)
 }
 
 #[inline(always)]
-const fn hidiocgrawuniq(len: usize) -> libc::c_ulong {
+const fn hidiocgrawuniq(len: usize) -> sys::Request {
     ior(b'H', 0x08, len)
 }
 
@@ -112,7 +113,7 @@ fn raw_device_name(file: &std::fs::File) -> Option<String> {
     // SAFETY: `file` is an open hidraw device, and `buf` is writable stack
     // storage for the kernel to fill with the NUL-terminated device name.
     let rc = unsafe {
-        libc::ioctl(
+        sys::ioctl(
             file.as_raw_fd(),
             hidiocgrawname(buf.len()),
             buf.as_mut_ptr(),
@@ -132,7 +133,7 @@ fn raw_device_uniq(file: &std::fs::File) -> Option<String> {
     // SAFETY: `file` is an open hidraw device, and `buf` is writable stack
     // storage for the kernel to fill with the NUL-terminated serial string.
     let rc = unsafe {
-        libc::ioctl(
+        sys::ioctl(
             file.as_raw_fd(),
             hidiocgrawuniq(buf.len()),
             buf.as_mut_ptr(),
@@ -178,7 +179,7 @@ fn raw_device_info(file: &std::fs::File) -> (Option<u16>, Option<u16>) {
     let mut info = HidrawDevInfo::default();
     // SAFETY: `file` is an open hidraw device, and `info` is writable stack
     // storage for the kernel to fill.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), HIDIOCGRAWINFO, &mut info) };
+    let rc = unsafe { sys::ioctl(file.as_raw_fd(), HIDIOCGRAWINFO, &mut info) };
     if rc < 0 {
         return (None, None);
     }
@@ -186,10 +187,10 @@ fn raw_device_info(file: &std::fs::File) -> (Option<u16>, Option<u16>) {
 }
 
 fn raw_report_descriptor(file: &std::fs::File) -> Result<Vec<u8>, String> {
-    let mut size: libc::c_int = 0;
+    let mut size: std::ffi::c_int = 0;
     // SAFETY: `file` is an open hidraw device, and `size` is writable stack
     // storage for the kernel to fill with the descriptor length.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), HIDIOCGRDESCSIZE, &mut size) };
+    let rc = unsafe { sys::ioctl(file.as_raw_fd(), HIDIOCGRDESCSIZE, &mut size) };
     if rc < 0 {
         return Err("HIDIOCGRDESCSIZE failed".to_owned());
     }
@@ -203,7 +204,7 @@ fn raw_report_descriptor(file: &std::fs::File) -> Result<Vec<u8>, String> {
     };
     // SAFETY: `desc` is fully initialized and writable, and `file` is an open
     // hidraw device that understands `HIDIOCGRDESC`.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), HIDIOCGRDESC, &mut desc) };
+    let rc = unsafe { sys::ioctl(file.as_raw_fd(), HIDIOCGRDESC, &mut desc) };
     if rc < 0 {
         return Err("HIDIOCGRDESC failed".to_owned());
     }

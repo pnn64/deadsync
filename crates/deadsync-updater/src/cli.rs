@@ -390,13 +390,13 @@ fn wait_for_process_exit(_pid: u32) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn process_exists(pid: u32) -> bool {
-    let pid = pid as libc::pid_t;
+    let pid = pid as std::ffi::c_int;
     // SAFETY: kill(pid, 0) does not send a signal; it only asks the
     // kernel whether the process exists and is permission-checkable.
-    if unsafe { libc::kill(pid, 0) } == 0 {
+    if unsafe { crate::unix::kill(pid, 0) } == 0 {
         return true;
     }
-    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    std::io::Error::last_os_error().raw_os_error() != Some(crate::unix::ESRCH)
 }
 
 /// Outcome of [`apply_archive_and_relaunch`].

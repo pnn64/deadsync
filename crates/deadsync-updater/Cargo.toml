@@ -14,9 +14,6 @@ deadlib-serialize = { path = "../deadlib-serialize" }
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-net = { path = "../deadlib-net" }
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
-libc = "0.2.191"
-
 [dev-dependencies]
 zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tar = { version = "0.4.46", default-features = false }

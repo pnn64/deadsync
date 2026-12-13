@@ -4,6 +4,7 @@ use super::{
 };
 use crate::backend::axis_fix::{AxisRange, DirectionState};
 use crate::backend::poll_registration;
+use crate::backend::unix_abi as sys;
 use deadlib_platform::input::{KeyCode, RawKeyboardEvent};
 use deadlib_log::{debug, warn};
 use std::collections::HashMap;
@@ -56,7 +57,7 @@ const ACTION_ADD: &[u8] = b"add\0";
 const ACTION_REMOVE: &[u8] = b"remove\0";
 const ID_INPUT_KEYBOARD: &[u8] = b"ID_INPUT_KEYBOARD\0";
 const INOTIFY_MASK: u32 =
-    libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB | libc::IN_MOVED_TO | libc::IN_MOVED_FROM;
+    sys::IN_CREATE | sys::IN_DELETE | sys::IN_ATTRIB | sys::IN_MOVED_TO | sys::IN_MOVED_FROM;
 const IOC_NRBITS: u32 = 8;
 const IOC_TYPEBITS: u32 = 8;
 const IOC_SIZEBITS: u32 = 14;
@@ -225,27 +226,27 @@ struct UdevState {
     monitor: UdevMonitor,
 }
 
-const fn iow(type_: u8, nr: u8, size: usize) -> libc::c_ulong {
+const fn iow(type_: u8, nr: u8, size: usize) -> sys::Request {
     ((IOC_WRITE << IOC_DIRSHIFT)
         | ((type_ as u32) << IOC_TYPESHIFT)
         | ((nr as u32) << IOC_NRSHIFT)
-        | ((size as u32) << IOC_SIZESHIFT)) as libc::c_ulong
+        | ((size as u32) << IOC_SIZESHIFT)) as sys::Request
 }
 
-const EVIOCSCLOCKID: libc::c_ulong = iow(b'E', 0xa0, size_of::<libc::c_int>());
+const EVIOCSCLOCKID: sys::Request = iow(b'E', 0xa0, size_of::<std::ffi::c_int>());
 
-const fn eviocgabs(axis: u16) -> libc::c_ulong {
+const fn eviocgabs(axis: u16) -> sys::Request {
     ((IOC_READ << IOC_DIRSHIFT)
         | ((b'E' as u32) << IOC_TYPESHIFT)
         | ((0x40 + axis as u32) << IOC_NRSHIFT)
-        | ((size_of::<InputAbsInfo>() as u32) << IOC_SIZESHIFT)) as libc::c_ulong
+        | ((size_of::<InputAbsInfo>() as u32) << IOC_SIZESHIFT)) as sys::Request
 }
 
 fn axis_range(file: &std::fs::File, axis: u16) -> Option<AxisRange> {
     let mut info = MaybeUninit::<InputAbsInfo>::uninit();
     // SAFETY: EVIOCGABS writes one input_absinfo into the correctly sized output
     // buffer. A failed ioctl leaves it unread and disables this axis workaround.
-    if unsafe { libc::ioctl(file.as_raw_fd(), eviocgabs(axis), info.as_mut_ptr()) } < 0 {
+    if unsafe { sys::ioctl(file.as_raw_fd(), eviocgabs(axis), info.as_mut_ptr()) } < 0 {
         return None;
     }
     // SAFETY: The successful EVIOCGABS initialized the complete output struct.
@@ -421,7 +422,7 @@ impl InotifyWatch {
     fn new() -> Option<Self> {
         // SAFETY: `inotify_init1` takes only flag bits and returns a new owned fd
         // or a negative errno result.
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        let fd = unsafe { sys::inotify_init1(sys::IN_NONBLOCK | sys::IN_CLOEXEC) };
         if fd < 0 {
             warn!(
                 "linux evdev could not create inotify fallback for /dev/input: {}",
@@ -431,7 +432,7 @@ impl InotifyWatch {
         }
         // SAFETY: `fd` is a live inotify descriptor owned by this constructor, and
         // `INPUT_PATH` is a static NUL-terminated byte string.
-        let wd = unsafe { libc::inotify_add_watch(fd, INPUT_PATH.as_ptr().cast(), INOTIFY_MASK) };
+        let wd = unsafe { sys::inotify_add_watch(fd, INPUT_PATH.as_ptr().cast(), INOTIFY_MASK) };
         if wd < 0 {
             warn!(
                 "linux evdev could not watch /dev/input for hotplug fallback: {}",
@@ -440,7 +441,7 @@ impl InotifyWatch {
             // SAFETY: `fd` is still uniquely owned on this error path and must be
             // closed before returning.
             unsafe {
-                libc::close(fd);
+                sys::close(fd);
             }
             return None;
         }
@@ -469,8 +470,7 @@ impl InotifyWatch {
                 return;
             }
             let err = std::io::Error::last_os_error();
-            let raw = err.raw_os_error();
-            if raw == Some(libc::EAGAIN) || raw == Some(libc::EWOULDBLOCK) {
+            if err.raw_os_error() == Some(sys::EAGAIN) {
                 return;
             }
             warn!("linux evdev inotify fallback read failed: {err}");
@@ -484,8 +484,8 @@ impl Drop for InotifyWatch {
         // SAFETY: `wd` belongs to `fd`, and both are owned by this watcher. We
         // remove the watch and close the descriptor exactly once on drop.
         unsafe {
-            libc::inotify_rm_watch(self.fd, self.wd);
-            libc::close(self.fd);
+            sys::inotify_rm_watch(self.fd, self.wd);
+            sys::close(self.fd);
         }
     }
 }
@@ -753,10 +753,10 @@ fn cstr_matches(ptr: *const c_char, expected: &[u8]) -> bool {
 
 #[inline(always)]
 fn configure_evdev_clock(file: &std::fs::File) {
-    let mut clock_id: libc::c_int = libc::CLOCK_MONOTONIC;
+    let mut clock_id = deadlib_platform::host_time::CLOCK_ID;
     // SAFETY: `file` is a live evdev descriptor, `EVIOCSCLOCKID` expects a
     // writable `int*`, and `CLOCK_MONOTONIC` is valid on Linux.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSCLOCKID, &mut clock_id) };
+    let rc = unsafe { sys::ioctl(file.as_raw_fd(), EVIOCSCLOCKID, &mut clock_id) };
     if rc < 0 {
         debug!(
             "linux evdev could not switch '{}' to CLOCK_MONOTONIC timestamps",
@@ -1586,8 +1586,8 @@ mod tests {
     #[test]
     fn absent_axis_ioctl_does_not_invent_a_range() {
         assert_eq!(size_of::<InputAbsInfo>(), 24);
-        assert_eq!(eviocgabs(ABS_X), 0x8018_4540);
-        assert_eq!(eviocgabs(ABS_Y), 0x8018_4541);
+        assert_eq!(eviocgabs(ABS_X) as u32, 0x8018_4540);
+        assert_eq!(eviocgabs(ABS_Y) as u32, 0x8018_4541);
         let file = std::fs::File::open("/dev/null").unwrap();
         assert!(axis_range(&file, ABS_X).is_none());
         assert!(axis_range(&file, ABS_Y).is_none());

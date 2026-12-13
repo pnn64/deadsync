@@ -617,7 +617,6 @@ dependencies = [
  "deadlib-hash",
  "deadlib-log",
  "deadlib-platform",
- "libc",
 ]
 
 [[package]]
@@ -1008,7 +1007,6 @@ dependencies = [
  "deadlib-hid",
  "deadlib-log",
  "deadsync-core",
- "libc",
 ]
 
 [[package]]
@@ -1388,7 +1386,6 @@ dependencies = [
  "deadlib-serialize",
  "deadsync-version",
  "flate2",
- "libc",
  "tar",
  "zip",
 ]
