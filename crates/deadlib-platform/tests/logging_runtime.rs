@@ -1,4 +1,5 @@
 use deadlib_platform::logging;
+use log_compat as log;
 use std::{fs, path::PathBuf, process::Command, time::SystemTime};
 
 const CHILD_DIR: &str = "DEADLIB_LOG_RUNTIME_TEST_DIR";

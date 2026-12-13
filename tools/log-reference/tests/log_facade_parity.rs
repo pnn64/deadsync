@@ -7,8 +7,7 @@ use std::{
     },
 };
 
-// Exact legacy facade is retained in this integration crate as the external
-// interoperability dependency and independent differential reference.
+// Separate facade instances let us compare the registry macros to the local exports.
 type Event = (usize, String, String);
 struct Capture {
     events: Mutex<Vec<Event>>,
@@ -81,13 +80,13 @@ fn external_level(level: LevelFilter) {
 #[test]
 fn native_facade_matches_external_calls_and_concurrent_level_updates() {
     assert_eq!(deadlib_log::max_level(), LevelFilter::Off);
-    assert!(!deadlib_log::log_enabled!(Level::Error));
+    assert!(!compat::log_enabled!(Level::Error));
     deadlib_log::set_max_level(LevelFilter::Trace);
-    assert!(!deadlib_log::log_enabled!(Level::Error));
+    assert!(!compat::log_enabled!(Level::Error));
     // The original log macro evaluates args after the global gate, even if
     // no logger is registered. Native preserves that exact evaluation.
     let mut before_install = 0;
-    deadlib_log::info!("{}", {
+    compat::info!("{}", {
         before_install += 1;
         before_install
     });
@@ -96,9 +95,8 @@ fn native_facade_matches_external_calls_and_concurrent_level_updates() {
     deadlib_log::set_logger(&NATIVE).unwrap();
     log::set_logger(&EXTERNAL).unwrap();
     assert!(deadlib_log::set_logger(&NATIVE).is_err());
-    deadlib_log::set_max_level_hook(external_level).unwrap();
+    external_level(LevelFilter::Trace);
     assert_eq!(log::max_level(), log::LevelFilter::Trace);
-    assert!(deadlib_log::set_max_level_hook(external_level).is_err());
 
     let levels = [
         (Level::Error, log::Level::Error),
@@ -116,6 +114,7 @@ fn native_facade_matches_external_calls_and_concurrent_level_updates() {
         LevelFilter::Trace,
     ] {
         deadlib_log::set_max_level(max);
+        external_level(max);
         assert_eq!(deadlib_log::max_level(), max);
         assert_eq!(log::max_level() as usize, max as usize);
         for (native, old) in levels {
@@ -129,7 +128,7 @@ fn native_facade_matches_external_calls_and_concurrent_level_updates() {
             ] {
                 assert_eq!(
                     log::log_enabled!(target: target, old),
-                    deadlib_log::log_enabled!(target: target, native),
+                    compat::log_enabled!(target: target, native),
                 );
                 let order = RefCell::new(Vec::new());
                 let arg = || {
@@ -150,7 +149,7 @@ fn native_facade_matches_external_calls_and_concurrent_level_updates() {
                     order.borrow_mut().push("level");
                     native
                 };
-                deadlib_log::log!(target: get_target(), get_native(), "value {}", arg());
+                compat::log!(target: get_target(), get_native(), "value {}", arg());
                 assert_eq!(order.take(), expected);
                 assert_eq!(NATIVE.take(), EXTERNAL.take());
             }
@@ -163,15 +162,16 @@ fn native_facade_matches_external_calls_and_concurrent_level_updates() {
         log::info!("{text}");
         log::debug!("{text}");
         log::trace!("{text}");
-        deadlib_log::error!("{text}");
-        deadlib_log::warn!("{text}");
-        deadlib_log::info!("{text}");
-        deadlib_log::debug!("{text}");
-        deadlib_log::trace!("{text}");
+        compat::error!("{text}");
+        compat::warn!("{text}");
+        compat::info!("{text}");
+        compat::debug!("{text}");
+        compat::trace!("{text}");
         assert_eq!(NATIVE.take(), EXTERNAL.take());
     }
     deadlib_log::set_max_level(LevelFilter::Trace);
-    let native_query = || deadlib_log::log_enabled!(target: "ordinary", Level::Warn);
+    external_level(LevelFilter::Trace);
+    let native_query = || compat::log_enabled!(target: "ordinary", Level::Warn);
     let external_query = || log::log_enabled!(target: "ordinary", log::Level::Warn);
     for active in [true, false, true] {
         NATIVE.active.store(active, Ordering::Relaxed);
@@ -181,6 +181,7 @@ fn native_facade_matches_external_calls_and_concurrent_level_updates() {
     }
 
     deadlib_log::set_max_level(LevelFilter::Off);
+    external_level(LevelFilter::Off);
     deadlib_log::logger().log(Record::new(Level::Info, "startup", format_args!("report")));
     log::logger().log(
         &log::Record::builder()
@@ -211,5 +212,14 @@ fn native_facade_matches_external_calls_and_concurrent_level_updates() {
             });
         }
     });
-    assert_eq!(log::max_level() as usize, deadlib_log::max_level() as usize);
+    let final_level = deadlib_log::max_level();
+    assert!(matches!(
+        final_level,
+        LevelFilter::Info | LevelFilter::Warn | LevelFilter::Trace | LevelFilter::Off
+    ));
+    assert_eq!(compat::max_level(), final_level);
+    assert_eq!(
+        compat::log_enabled!(Level::Debug),
+        final_level.allows(Level::Debug)
+    );
 }

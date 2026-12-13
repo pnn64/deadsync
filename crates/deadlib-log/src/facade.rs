@@ -5,7 +5,7 @@ use crate::{Level, LevelFilter, Record};
 use std::{
     fmt,
     sync::{
-        Mutex, OnceLock,
+        OnceLock,
         atomic::{AtomicU8, AtomicUsize, Ordering},
     },
 };
@@ -25,10 +25,6 @@ struct Registration {
 }
 static LOGGER: OnceLock<Registration> = OnceLock::new();
 static MAX_LEVEL: AtomicUsize = AtomicUsize::new(LevelFilter::Off as usize);
-// Level changes happen at startup or a configuration change, never on the
-// record path. Serialize the optional ecosystem bridge with native updates.
-static LEVEL_UPDATE: Mutex<()> = Mutex::new(());
-static LEVEL_HOOK: OnceLock<fn(LevelFilter)> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SetLoggerError;
@@ -97,23 +93,10 @@ pub fn logger() -> &'static dyn Log {
     LOGGER.get().map_or(&NOOP, |entry| entry.logger)
 }
 
-/// Update the native ceiling and the optional third-party logging bridge.
+/// All producers, including Rustls, read this same atomic ceiling.
+#[inline]
 pub fn set_max_level(level: LevelFilter) {
-    let _guard = LEVEL_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     MAX_LEVEL.store(level as usize, Ordering::Relaxed);
-    if let Some(hook) = LEVEL_HOOK.get() {
-        hook(level);
-    }
-}
-
-/// Install a one-time hook for an ecosystem logging adapter. Synchronizes
-/// it immediately with the current ceiling and serializes future changes.
-/// The callback must not reenter either level-setting function.
-pub fn set_max_level_hook(hook: fn(LevelFilter)) -> Result<(), SetLoggerError> {
-    let _guard = LEVEL_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
-    LEVEL_HOOK.set(hook).map_err(|_| SetLoggerError)?;
-    hook(max_level());
-    Ok(())
 }
 
 #[inline]

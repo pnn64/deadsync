@@ -18,7 +18,7 @@ lua-trace = ["native", "serde_json/preserve_order"]
 lua-observation = ["native", "dep:deadlib-collection", "serde_json/preserve_order"]
 device-schemas = ["native", "dep:deadlib-platform"]
 updater-schemas = ["native", "dep:deadsync-version"]
-score-schemas = ["native", "dep:hashbrown", "dep:log", "dep:deadlib-collection", "dep:deadlib-hash"]
+score-schemas = ["native", "dep:hashbrown", "dep:deadlib-log", "dep:deadlib-collection", "dep:deadlib-hash"]
 
 [dependencies]
 deadlib-serialize = { path = "../../crates/deadlib-serialize", optional = true }
@@ -28,7 +28,7 @@ deadlib-hash = { path = "../../crates/deadlib-hash", features = ["std"], optiona
 deadlib-platform = { path = "../../crates/deadlib-platform", optional = true }
 deadsync-version = { path = "../../crates/deadsync-version", optional = true }
 hashbrown = { version = "=0.17.2", features = ["serde"], optional = true }
-log = { version = "0.4.35", optional = true }
+deadlib-log = { path = "../../crates/deadlib-log", optional = true }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 
 [dev-dependencies]

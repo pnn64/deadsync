@@ -18,75 +18,12 @@ static LOG_FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 static LOG_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 pub use deadlib_log::with_file_context;
-use deadlib_log::{Directive, Filter, Level, LevelFilter, Logger, Record, RecordFilter};
+use deadlib_log::{Level, LevelFilter, Logger, Record};
 
-const LOG_FILTER: Filter = Filter::new(
-    LevelFilter::Trace,
-    &[
-        // Suppress protocol dumps at every level, even when Trace is enabled.
-        // They may contain sensitive request headers.
-        Directive::new("ureq_proto::util", LevelFilter::Off),
-        // Keep window-loop internals quiet.
-        Directive::new("calloop", LevelFilter::Warn),
-        // Prefix matches also cover ureq_proto (except the override above).
-        Directive::new("ureq", LevelFilter::Debug),
-    ],
-);
+mod filter;
+use filter::{PlatformFilter, platform_target_enabled};
 
-#[inline]
-fn native_level(level: log::Level) -> Level {
-    match level {
-        log::Level::Error => Level::Error,
-        log::Level::Warn => Level::Warn,
-        log::Level::Info => Level::Info,
-        log::Level::Debug => Level::Debug,
-        log::Level::Trace => Level::Trace,
-    }
-}
-
-// Keep the ecosystem facade only as an adapter for external record producers.
-// Native producers dispatch straight to the same Logger, sharing its filter,
-// thread-local context, output and synchronous flush policy.
-#[inline]
-fn platform_target_enabled(level: Level, target: &str) -> bool {
-    LOG_FILTER.enabled(level, target)
-}
-
-struct PlatformFilter;
-impl RecordFilter for PlatformFilter {
-    #[inline]
-    fn enabled(&self, level: Level, target: &str) -> bool {
-        platform_target_enabled(level, target)
-    }
-}
-
-struct PlatformLogger<W>(Logger<W, PlatformFilter>);
-impl<W: Write + Send> log::Log for PlatformLogger<W> {
-    #[inline]
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        self.0
-            .enabled(native_level(metadata.level()), metadata.target())
-    }
-
-    #[inline]
-    fn log(&self, record: &log::Record<'_>) {
-        self.0.log(Record::new(
-            native_level(record.level()),
-            record.target(),
-            *record.args(),
-        ));
-    }
-
-    fn flush(&self) {
-        self.0.flush();
-    }
-}
-
-fn native_logger<W: Write + Send>(writer: W) -> PlatformLogger<W> {
-    PlatformLogger(Logger::new(PlatformFilter, writer))
-}
-
-static LOGGER: OnceLock<PlatformLogger<TeeWriter>> = OnceLock::new();
+static LOGGER: OnceLock<Logger<TeeWriter, PlatformFilter>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy)]
 pub struct StartupBuildInfo {
@@ -441,28 +378,12 @@ pub fn write_report_block(title: &str, lines: &[String]) {
     }
 }
 
-fn forward_max_level(level: LevelFilter) {
-    let external = match level {
-        LevelFilter::Off => log::LevelFilter::Off,
-        LevelFilter::Error => log::LevelFilter::Error,
-        LevelFilter::Warn => log::LevelFilter::Warn,
-        LevelFilter::Info => log::LevelFilter::Info,
-        LevelFilter::Debug => log::LevelFilter::Debug,
-        LevelFilter::Trace => log::LevelFilter::Trace,
-    };
-    log::set_max_level(external);
-}
-
 pub fn init(file_logging_enabled: bool, log_file_path: PathBuf) {
     FILE_LOGGING_ENABLED.store(file_logging_enabled, Ordering::Relaxed);
     let path = LOG_FILE_PATH.get_or_init(|| log_file_path);
     reset_log_file(path);
-    let logger = LOGGER.get_or_init(|| native_logger(TeeWriter::new()));
-    if deadlib_log::set_logger_with_static_policy(&logger.0, platform_target_enabled).is_ok() {
-        if log::set_logger(logger).is_ok() {
-            deadlib_log::set_max_level_hook(forward_max_level)
-                .expect("only the platform installs the ecosystem logging bridge");
-        }
+    let logger = LOGGER.get_or_init(|| Logger::new(PlatformFilter, TeeWriter::new()));
+    if deadlib_log::set_logger_with_static_policy(logger, platform_target_enabled).is_ok() {
         deadlib_log::set_max_level(LevelFilter::Trace);
     }
 }
@@ -476,7 +397,6 @@ pub fn set_file_logging_enabled(enabled: bool) {
 mod tests {
     use super::*;
 
-    use log::Log as _;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -503,164 +423,10 @@ mod tests {
         }
     }
 
-    fn reference_logger(writer: Capture, path: Option<PathBuf>) -> env_logger::Logger {
-        let mut builder = env_logger::builder();
-        builder
-            .format(move |buf, record| {
-                let mut format = env_logger::fmt::ConfigurableFormat::default();
-                match &path {
-                    Some(path) => {
-                        format.suffix("").format(buf, record)?;
-                        writeln!(buf, " [file: {}]", path.display())
-                    }
-                    None => format.format(buf, record),
-                }
-            })
-            .filter_level(log::LevelFilter::Trace)
-            .filter_module("calloop", log::LevelFilter::Warn)
-            .filter_module("ureq_proto::util", log::LevelFilter::Off)
-            .filter_module("ureq_proto", log::LevelFilter::Debug)
-            .filter_module("ureq", log::LevelFilter::Debug)
-            .target(env_logger::Target::Pipe(Box::new(writer)));
-        builder.build()
-    }
-
-    const LEVELS: [log::Level; 5] = [
-        log::Level::Error,
-        log::Level::Warn,
-        log::Level::Info,
-        log::Level::Debug,
-        log::Level::Trace,
-    ];
-
     fn body(bytes: &[u8]) -> &[u8] {
         let space = bytes.iter().position(|&b| b == b' ').unwrap();
         assert_eq!(bytes[0], b'[');
         &bytes[space..]
-    }
-
-    #[test]
-    fn native_filters_match_longest_prefix_rules_at_every_level() {
-        let native = native_logger(Capture::default());
-        let reference = reference_logger(Capture::default(), None);
-        for target in [
-            "",
-            "startup",
-            "deadlib_audio",
-            "calloop",
-            "calloopish",
-            "ureq",
-            "ureq_proto",
-            "ureq_proto::util",
-            "ureq_proto::util::record",
-            "ureq_proto::utility",
-            "ureq_proto::other",
-            "Ureq_proto::util",
-            "unrelated",
-            "?",
-        ] {
-            for level in LEVELS {
-                let meta = log::Metadata::builder().target(target).level(level).build();
-                assert_eq!(
-                    native.enabled(&meta),
-                    reference.enabled(&meta),
-                    "{target} {level}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn native_format_and_sink_match_reference_with_context_and_controls() {
-        let fixtures = [
-            "",
-            "literal message",
-            "line 1\nline 2",
-            "trailing\n",
-            "\n\n",
-            "CRLF\r\nend",
-            "tab\tform feed\x0c",
-            "Se\u{f1}orita / \u{65e5}\u{672c}\u{8a9e} / \u{1f600}",
-            "\x1b[32mgreen\x1b[0m and plain",
-            "non-printing \0\x07\x0b\x7f controls",
-            "color \x1b[1;34mblue\x1b[m\nnext",
-            "plain unicode \u{80}\u{9b}\u{feff}",
-        ];
-        for path in [None, Some(PathBuf::from("Songs/Se\u{f1}orita/track.ogg"))] {
-            let original = Capture::default();
-            let current = Capture::default();
-            let reference = reference_logger(original.clone(), path.clone());
-            let native = native_logger(current.clone());
-            let emit = |logger: &dyn log::Log, target, level, text: &str| {
-                logger.log(
-                    &log::Record::builder()
-                        .target(target)
-                        .level(level)
-                        .args(format_args!("{text}"))
-                        .build(),
-                );
-            };
-            for target in ["", "startup", "deadlib_audio_decode"] {
-                for level in LEVELS {
-                    for text in fixtures {
-                        emit(&reference, target, level, text);
-                        if let Some(path) = &path {
-                            with_file_context(path, || emit(&native, target, level, text));
-                        } else {
-                            emit(&native, target, level, text);
-                        }
-                    }
-                }
-            }
-            // A deterministic mixture of ordinary text, whitespace,
-            // Unicode, colors, and nonprinting characters.
-            let tokens = [
-                "plain",
-                "\n",
-                "\r\n",
-                "\t",
-                "\u{03c0}",
-                "\u{1f600}",
-                "\x1b[31mred\x1b[0m",
-                "\x1b[34mblue\x1b[m",
-                "\0",
-                "\x07",
-                "\x7f",
-            ];
-            let mut rng = 0x1234_5678u32;
-            for _ in 0..128 {
-                let mut text = String::new();
-                for _ in 0..12 {
-                    rng ^= rng << 13;
-                    rng ^= rng >> 17;
-                    rng ^= rng << 5;
-                    text.push_str(tokens[(rng as usize) % tokens.len()]);
-                }
-                emit(&reference, "startup", log::Level::Info, &text);
-                if let Some(path) = &path {
-                    with_file_context(path, || emit(&native, "startup", log::Level::Info, &text));
-                } else {
-                    emit(&native, "startup", log::Level::Info, &text);
-                }
-            }
-            // Explicit flush is a no-op: each emitted record was flushed.
-            reference.flush();
-            native.flush();
-            let old = original.take();
-            let new = current.take();
-            assert_eq!(old.writes.len(), new.writes.len());
-            assert_eq!(old.flushes, new.flushes);
-            assert_eq!(new.flushes, new.writes.len());
-            for (a, b) in old.writes.iter().zip(&new.writes) {
-                assert_eq!(
-                    body(a),
-                    body(b),
-                    "reference={:?}, native={:?}",
-                    String::from_utf8_lossy(a),
-                    String::from_utf8_lossy(b)
-                );
-            }
-        }
     }
 
     #[test]
@@ -720,16 +486,9 @@ mod tests {
     #[test]
     fn native_context_is_thread_local_and_restored_after_unwind() {
         let capture = Capture::default();
-        let logger = native_logger(capture.clone());
-        let emit = |text: &str| {
-            logger.log(
-                &log::Record::builder()
-                    .level(log::Level::Warn)
-                    .target("fixture")
-                    .args(format_args!("{text}"))
-                    .build(),
-            )
-        };
+        let logger = Logger::new(PlatformFilter, capture.clone());
+        let emit =
+            |text: &str| logger.log(Record::new(Level::Warn, "fixture", format_args!("{text}")));
         with_file_context(Path::new("outer.ogg"), || {
             emit("outer before");
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -759,13 +518,11 @@ mod tests {
                     let path = PathBuf::from(format!("worker-{worker}.ogg"));
                     with_file_context(&path, || {
                         for index in 0..100 {
-                            logger.log(
-                                &log::Record::builder()
-                                    .level(log::Level::Info)
-                                    .target("fixture")
-                                    .args(format_args!("{worker}:{index}"))
-                                    .build(),
-                            );
+                            logger.log(Record::new(
+                                Level::Info,
+                                "fixture",
+                                format_args!("{worker}:{index}"),
+                            ));
                         }
                     });
                 });
@@ -794,29 +551,22 @@ mod tests {
 
     #[test]
     fn nested_display_logging_uses_independent_formatter_storage() {
-        struct Nested<'a>(&'a dyn log::Log);
+        struct Nested<'a>(&'a dyn deadlib_log::Log);
         impl std::fmt::Display for Nested<'_> {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                self.0.log(
-                    &log::Record::builder()
-                        .level(log::Level::Info)
-                        .target("inner")
-                        .args(format_args!("nested"))
-                        .build(),
-                );
+                self.0
+                    .log(Record::new(Level::Info, "inner", format_args!("nested")));
                 f.write_str("outer")
             }
         }
         let capture = Capture::default();
-        let logger = native_logger(capture.clone());
+        let logger = Logger::new(PlatformFilter, capture.clone());
         with_file_context(Path::new("context"), || {
-            logger.log(
-                &log::Record::builder()
-                    .level(log::Level::Warn)
-                    .target("outer")
-                    .args(format_args!("{}", Nested(&logger)))
-                    .build(),
-            );
+            logger.log(Record::new(
+                Level::Warn,
+                "outer",
+                format_args!("{}", Nested(&logger)),
+            ));
         });
         let output = capture.take();
         assert_eq!(output.writes.len(), 2);

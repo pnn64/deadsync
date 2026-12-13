@@ -10,12 +10,17 @@ Dependency-free, synchronous log backend for DeadSync and other local crates.
 - Generic synchronized Write sinks: format outside the lock, write and
   flush each complete record under it.
 
-The compatibility implementation of the existing log facade lives in
-deadlib-platform. This keeps third-party records, application-wide
-severity controls, startup reporting, log rotation, and the stderr/file
-tee intact while the backend itself has no dependencies. The facade is
-not replaced in this migration.
+DeadSync configures the level, target filters, log rotation and stderr/file
+output in `deadlib-platform`. The workspace patch at `compat/` re-exports
+this facade's macros for Rustls and the reference codecs. It owns no
+logger, level, buffer or sink. Its package name matches the Cargo dependency
+requested by those crates. It implements only the surface they use.
 
-Reference comparisons against env_logger and its timestamp formatter are
-development-only tests in deadlib-platform. The terminal state table is
-adapted from anstyle-parse under MIT (see LICENSE-anstyle-MIT).
+Run `cargo test --locked --manifest-path tools/log-reference/Cargo.toml`
+from the repository root to compare against the original registry `log`
+and `env_logger` in an isolated workspace. The timestamp reference and
+runtime output tests run with `cargo test -p deadlib-platform`. The Rustls
+integration test runs with `cargo test -p deadlib-net --test tls_logging`.
+
+The terminal state table is adapted from anstyle-parse under MIT
+(see LICENSE-anstyle-MIT).

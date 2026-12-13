@@ -77,15 +77,19 @@ pub fn compare(label: &str, n: usize, mut old: impl FnMut(), mut new: impl FnMut
         for _ in 0..3 {
             f();
         }
-        let n = n.min(1000);
-        COUNT.set(Some(Totals::default()));
-        for _ in 0..n {
-            black_box(&mut *f)();
-        }
-        let t = COUNT.replace(None).unwrap();
-        println!(
-            "{label},{name},{n},{},{},{},{},{},{}",
-            t.calls, t.bytes, t.reallocs, t.growth, t.live, t.peak
-        );
+        measure(label, name, n.min(1000), f);
     }
+}
+
+/// Measure without warming up, e.g. for the first use of thread-local buffers.
+pub fn measure(label: &str, name: &str, n: usize, f: &mut dyn FnMut()) {
+    COUNT.set(Some(Totals::default()));
+    for _ in 0..n {
+        black_box(&mut *f)();
+    }
+    let t = COUNT.replace(None).unwrap();
+    println!(
+        "{label},{name},{n},{},{},{},{},{},{}",
+        t.calls, t.bytes, t.reallocs, t.growth, t.live, t.peak
+    );
 }

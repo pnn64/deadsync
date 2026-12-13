@@ -1,0 +1,14 @@
+[package]
+name = "log"
+version = "0.4.35"
+edition = "2024"
+license = "GPL-3.0"
+publish = false
+description = "DeadSync macro exports for Rustls and test codecs"
+
+[features]
+# Jiff forwards std to its optional logging dependency during resolution.
+std = []
+
+[dependencies]
+deadlib-log = { path = ".." }
