@@ -98,6 +98,11 @@ scan infers the positive timestamp from that page's complete overlap count
 before emitting PCM; later granules and EOS padding remain validated. By
 default the Appendix A.2 framing requirement remains strict, as it does in the
 incremental streaming decoder.
+DeadSync sets `SeekOptions::clamp_eos_seconds` to 105 for R21-patched songs.
+An exact match on the final timestamp triggers a full packet index. The index
+limits padding to the last overlap, preserving valid trims and keeping duration,
+preview and playback on the same timeline. The default is disabled.
+
 The index can be built
 separately and passed to `with_index`; `into_parts` preserves it for reuse with
 the exact same immutable source. Audio floor/residue errors are still detected

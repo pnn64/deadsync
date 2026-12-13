@@ -279,6 +279,21 @@ impl Timing {
             .ok_or(Error::LimitExceeded("stream frame count"))?;
         Ok(Some(crop))
     }
+    // The index deferred cropping this page. Like libvorbis, trim at most
+    // the final overlap, even if the declared end precedes earlier pages.
+    pub(crate) fn clamp_eos(&mut self, page: &mut PageHeader) -> Result<(), Error> {
+        let end = u64::try_from(self.origin.unwrap_or(0) + self.raw_end as i128)
+            .map_err(|_| Error::Invalid("inferred EOS granule out of range"))?;
+        let padding = end
+            .saturating_sub(page.granule_position)
+            .min(self.last_span);
+        self.frames = self
+            .frames
+            .checked_sub(padding)
+            .ok_or(Error::Invalid("negative retained PCM interval"))?;
+        page.granule_position = end - padding;
+        Ok(())
+    }
     pub(crate) fn check_page(&mut self, page: PageHeader) -> Result<(), Error> {
         let page = self.resolve_eos_page(page);
         self.check_known_page(page)?;

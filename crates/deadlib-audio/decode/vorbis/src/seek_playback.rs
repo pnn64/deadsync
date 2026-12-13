@@ -355,10 +355,13 @@ pub(super) fn probe_boundaries<R: Read + Seek>(
         return Ok(None);
     }
     let end_granule = granule(header.granule_position)?;
-    if end_granule < origin.max(0) as u64 {
+    let mut stream = builder.streams.pop().unwrap();
+    // A patched endpoint needs the packet spans from the full index.
+    if end_granule < origin.max(0) as u64
+        || options.matches_patched_eos(end_granule, stream.info.identification.sample_rate)
+    {
         return Ok(None);
     }
-    let mut stream = builder.streams.pop().unwrap();
     let start_granule = origin.max(0) as u64;
     let frames = end_granule - start_granule;
     stream.origin = origin;
@@ -399,6 +402,8 @@ pub(super) fn probe_recovered<R: Read + Seek>(
         return Err(Error::Invalid("unsupported recovered Vorbis timing policy"));
     }
     options.packet_preroll = false;
+    // Never infer patched endpoints across a transport gap.
+    options.clamp_eos_seconds = None;
     reader.rewind().map_err(container::Error::from)?;
     let mut builder = IndexBuilder::new(options, retain_setup);
     let mut demux = Some(container::Demuxer::with_validation(
