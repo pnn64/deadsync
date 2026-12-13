@@ -6,20 +6,7 @@ use std::{
     path::PathBuf,
     ptr::{null, null_mut},
 };
-use windows_sys::{
-    Win32::{
-        Foundation::{ERROR_CANCELLED, HWND},
-        System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-            CoCreateInstance, CoInitializeEx, CoUninitialize,
-        },
-        UI::Shell::{
-            FILEOPENDIALOGOPTIONS, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
-            FileOpenDialog, SIGDN, SIGDN_FILESYSPATH,
-        },
-    },
-    core::{GUID, HRESULT, PCWSTR, PWSTR},
-};
+use crate::win32::*;
 
 const IID_IFILE_OPEN_DIALOG: GUID = GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
 const CANCELLED: HRESULT = (0x8007_0000 | ERROR_CANCELLED) as HRESULT;
@@ -172,7 +159,7 @@ pub(super) fn pick_folder(title: &str) -> Result<Option<PathBuf>, DialogError> {
 mod tests {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::{Win32::UI::Shell::SHCreateItemFromParsingName, w};
+    use crate::{win32::SHCreateItemFromParsingName, win32_wide};
 
     #[test]
     fn native_com_vtables_work_without_showing_a_dialog() {
@@ -197,7 +184,7 @@ mod tests {
             check_hresult((vtable.set_options)(dialog.0, expected)).unwrap();
             check_hresult((vtable.get_options)(dialog.0, &mut options)).unwrap();
             assert_eq!(options, expected);
-            check_hresult((vtable.set_title)(dialog.0, w!("Choose folder"))).unwrap();
+            check_hresult((vtable.set_title)(dialog.0, win32_wide!("Choose folder"))).unwrap();
             // Before a selection has been confirmed, GetResult must fail.
             let mut raw = null_mut();
             let hr = (vtable.get_result)(dialog.0, &mut raw);

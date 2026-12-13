@@ -14,14 +14,9 @@ use std::{
         atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering},
     },
 };
-use windows_sys::Win32::{
-    Foundation::*,
-    Graphics::{Dwm::*, Gdi::*},
-    System::{LibraryLoader::*, Threading::*},
-    UI::WindowsAndMessaging::*,
-};
+use crate::win32::*;
 
-const CLASS: *const u16 = windows_sys::w!("DeadlibWindow");
+const CLASS: *const u16 = deadlib_platform::win32_wide!("DeadlibWindow");
 // Every window uses the executable module registered for CLASS. Cache the
 // existing lookup once per registration, without growing each Window.
 static INSTANCE: AtomicIsize = AtomicIsize::new(0);
@@ -921,7 +916,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_ENTERSIZEMOVE => state.modal.store(true, Ordering::Relaxed),
         WM_EXITSIZEMOVE => state.modal.store(false, Ordering::Relaxed),
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4;
             if !(msg == WM_SYSKEYDOWN && wp == VK_F4 as usize) {
                 let next = keyboard::next_message(hwnd);
                 let event = state.keyboard.lock().unwrap().key(msg, wp, lp, next);

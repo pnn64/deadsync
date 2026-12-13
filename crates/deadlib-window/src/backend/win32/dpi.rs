@@ -1,10 +1,7 @@
 //! Optional DPI APIs are resolved at runtime to retain Windows 7 startup.
 use crate::dpi::{PhysicalSize, Size};
 use std::{mem, ptr, sync::OnceLock};
-use windows_sys::Win32::{
-    Foundation::*, Graphics::Gdi::*, System::LibraryLoader::*, UI::WindowsAndMessaging::*,
-};
-use windows_sys::core::{BOOL, HRESULT};
+use crate::win32::*;
 
 type WindowDpi = unsafe extern "system" fn(HWND) -> u32;
 type MonitorDpi = unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> HRESULT;
@@ -23,9 +20,9 @@ struct Api {
 fn api() -> &'static Api {
     static API: OnceLock<Api> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let user32 = GetModuleHandleW(windows_sys::w!("user32.dll"));
+        let user32 = GetModuleHandleW(deadlib_platform::win32_wide!("user32.dll"));
         // Keep shcore loaded for the lifetime of these optional function pointers.
-        let shcore = LoadLibraryW(windows_sys::w!("shcore.dll"));
+        let shcore = LoadLibraryW(deadlib_platform::win32_wide!("shcore.dll"));
         macro_rules! load {
             ($module:expr, $name:literal, $ty:ty) => {{
                 if $module.is_null() {

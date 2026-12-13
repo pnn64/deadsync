@@ -1,7 +1,6 @@
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use std::{cmp::Reverse, mem, ptr};
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*};
-use windows_sys::core::BOOL;
+use crate::win32::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MonitorHandle(isize);

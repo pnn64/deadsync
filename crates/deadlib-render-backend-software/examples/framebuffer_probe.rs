@@ -103,7 +103,16 @@ fn verify_pixels(
     size: PhysicalSize<u32>,
     frame: u32,
 ) -> bool {
-    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, dc: *mut c_void) -> i32;
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn GetPixel(dc: *mut c_void, x: i32, y: i32) -> u32;
+    }
     let RawWindowHandle::Win32(handle) = window.window_handle().unwrap().as_raw() else {
         unreachable!()
     };

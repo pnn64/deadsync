@@ -13,7 +13,8 @@ use std::{
     slice,
     sync::Arc,
 };
-use windows_sys::Win32::{Foundation::HWND, Graphics::Gdi::*};
+mod ffi;
+use ffi::*;
 
 pub(crate) struct Surface {
     hwnd: HWND,

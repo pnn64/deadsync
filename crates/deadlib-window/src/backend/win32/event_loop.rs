@@ -20,11 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use windows_sys::Win32::{
-    Foundation::*,
-    System::{LibraryLoader::*, Threading::*},
-    UI::WindowsAndMessaging::*,
-};
+use crate::win32::*;
 
 pub(super) const USER_WAKE: u32 = WM_APP + 1;
 pub(super) const DESTROY_WINDOW: u32 = WM_APP + 2;
@@ -497,7 +493,7 @@ impl<A: ApplicationHandler<T>, T: 'static> Runner<'_, A, T> {
 }
 
 fn create_hidden(shared: &Arc<Shared>) -> Result<HWND, EventLoopError> {
-    const CLASS: *const u16 = windows_sys::w!("DeadlibWindowEventTarget");
+    const CLASS: *const u16 = deadlib_platform::win32_wide!("DeadlibWindowEventTarget");
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
         let wc = WNDCLASSW {

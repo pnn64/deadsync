@@ -3,14 +3,7 @@ pub use deadlib_os::host_time::{
 };
 use deadlib_log::{debug, warn};
 use std::{ffi::c_void, io};
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-use windows_sys::Win32::System::Threading::{
-    self, AVRT_PRIORITY, AVRT_PRIORITY_CRITICAL, AVRT_PRIORITY_HIGH, AVRT_PRIORITY_NORMAL,
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
-    THREAD_PRIORITY_HIGHEST,
-};
-use windows_sys::{core::PCWSTR, w};
+use crate::{win32::*, win32_wide};
 
 #[derive(Clone, Copy)]
 pub enum ThreadRole {
@@ -35,7 +28,7 @@ impl ThreadRole {
             Self::Main => ThreadProfile {
                 label: "main",
                 task_name: "Games",
-                mmcss_task: w!("Games"),
+                mmcss_task: win32_wide!("Games"),
                 mmcss_priority: AVRT_PRIORITY_HIGH,
                 fallback_priority: THREAD_PRIORITY_HIGHEST,
                 fallback_label: "THREAD_PRIORITY_HIGHEST",
@@ -43,7 +36,7 @@ impl ThreadRole {
             Self::AudioRender => ThreadProfile {
                 label: "audio_render",
                 task_name: "Pro Audio",
-                mmcss_task: w!("Pro Audio"),
+                mmcss_task: win32_wide!("Pro Audio"),
                 mmcss_priority: AVRT_PRIORITY_CRITICAL,
                 fallback_priority: THREAD_PRIORITY_HIGHEST,
                 fallback_label: "THREAD_PRIORITY_HIGHEST",
@@ -51,7 +44,7 @@ impl ThreadRole {
             Self::AudioDecode => ThreadProfile {
                 label: "audio_decode",
                 task_name: "Audio",
-                mmcss_task: w!("Audio"),
+                mmcss_task: win32_wide!("Audio"),
                 mmcss_priority: AVRT_PRIORITY_NORMAL,
                 fallback_priority: THREAD_PRIORITY_ABOVE_NORMAL,
                 fallback_label: "THREAD_PRIORITY_ABOVE_NORMAL",
@@ -59,7 +52,7 @@ impl ThreadRole {
             Self::Input => ThreadProfile {
                 label: "input",
                 task_name: "Games",
-                mmcss_task: w!("Games"),
+                mmcss_task: win32_wide!("Games"),
                 mmcss_priority: AVRT_PRIORITY_HIGH,
                 fallback_priority: THREAD_PRIORITY_HIGHEST,
                 fallback_label: "THREAD_PRIORITY_HIGHEST",
@@ -86,7 +79,7 @@ impl Drop for ThreadPolicyGuard {
         // `AvSetMmThreadCharacteristicsW` call in `boost_current_thread`, so it is
         // a live MMCSS handle owned by this guard and can be reverted exactly once.
         unsafe {
-            if Threading::AvRevertMmThreadCharacteristics(handle) == 0 {
+            if AvRevertMmThreadCharacteristics(handle) == 0 {
                 let e = io::Error::last_os_error();
                 warn!("Failed to leave MMCSS thread class: {e}");
             }
@@ -126,7 +119,7 @@ pub fn restore_thread_policy_token(token: usize) {
     // consumes that handle exactly once when the input crate's guard drops.
     unsafe {
         let handle = token as *mut c_void;
-        if Threading::AvRevertMmThreadCharacteristics(handle) == 0 {
+        if AvRevertMmThreadCharacteristics(handle) == 0 {
             let e = io::Error::last_os_error();
             warn!("Failed to leave MMCSS thread class: {e}");
         }
@@ -183,14 +176,14 @@ pub fn boost_current_thread(role: ThreadRole) -> ThreadPolicyGuard {
     // SAFETY: `profile.mmcss_task` is a static wide string and `task_index`
     // points to a live local that Win32 fills before returning.
     let mmcss =
-        unsafe { Threading::AvSetMmThreadCharacteristicsW(profile.mmcss_task, &mut task_index) };
+        unsafe { AvSetMmThreadCharacteristicsW(profile.mmcss_task, &mut task_index) };
     if !mmcss.is_null() {
         let handle = mmcss;
         // SAFETY: `handle` was returned by
         // `AvSetMmThreadCharacteristicsW` above and remains valid until this
         // thread leaves the MMCSS class or the guard drops.
         unsafe {
-            if Threading::AvSetMmThreadPriority(handle, profile.mmcss_priority) == 0 {
+            if AvSetMmThreadPriority(handle, profile.mmcss_priority) == 0 {
                 let e = io::Error::last_os_error();
                 warn!(
                     "Failed to set MMCSS priority for {} (task '{}'): {e}",

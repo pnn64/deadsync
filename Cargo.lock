@@ -618,7 +618,6 @@ dependencies = [
  "deadlib-log",
  "deadlib-platform",
  "libc",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -662,7 +661,6 @@ dependencies = [
  "env_logger",
  "jiff",
  "log",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -719,7 +717,6 @@ dependencies = [
  "deadlib-math",
  "deadlib-render-core",
  "deadlib-window",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -813,7 +810,6 @@ version = "0.1.0"
 dependencies = [
  "deadlib-log",
  "deadlib-platform",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1013,7 +1009,6 @@ dependencies = [
  "deadlib-log",
  "deadsync-core",
  "libc",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1395,7 +1390,6 @@ dependencies = [
  "flate2",
  "libc",
  "tar",
- "windows-sys 0.101.0",
  "zip",
 ]
 
