@@ -1,127 +1,91 @@
-use deadlib_log::{debug, info, warn};
-use std::env::var_os;
-use xcb::{Extension, dpms, screensaver};
+//! Hold a dedicated X11 connection until the application releases the display.
+mod connection;
 
-const SCREENSAVER_SUSPEND: u32 = 1;
-const SCREENSAVER_RESUME: u32 = 0;
+use connection::Connection;
+use deadlib_log::{debug, info, warn};
 
 pub struct IdleInhibitor {
-    _x11: X11IdleInhibitor,
+    conn: Connection,
+    // Only undo requests that succeeded. DPMS may have started disabled.
+    restore_dpms: Option<(u8, bool)>,
+    resume_saver: Option<u8>,
 }
 
 impl IdleInhibitor {
     pub fn acquire() -> Option<Self> {
-        if var_os("DISPLAY").is_none() {
+        if !connection::display_set() {
             debug!("No X11 DISPLAY set; idle display inhibition unavailable");
             return None;
         }
-        X11IdleInhibitor::acquire().map(|x11| Self { _x11: x11 })
-    }
-}
-
-struct X11IdleInhibitor {
-    conn: xcb::Connection,
-    restore_dpms_enabled: Option<bool>,
-    screensaver_suspended: bool,
-}
-
-impl X11IdleInhibitor {
-    fn acquire() -> Option<Self> {
-        let (conn, _) = match xcb::Connection::connect_with_extensions(
-            None,
-            &[],
-            &[Extension::Dpms, Extension::ScreenSaver],
-        ) {
-            Ok(conn) => conn,
+        let (conn, dpms, saver) = match Connection::open() {
+            Ok(result) => result,
             Err(err) => {
                 warn!("Failed to open X11 display for idle inhibition: {err}");
                 return None;
             }
         };
-
-        let has_dpms = conn.active_extensions().any(|ext| ext == Extension::Dpms);
-        let has_screensaver = conn
-            .active_extensions()
-            .any(|ext| ext == Extension::ScreenSaver);
-        if !has_dpms && !has_screensaver {
+        if dpms.is_none() && saver.is_none() {
             debug!("X11 idle inhibition unavailable: DPMS and MIT-SCREEN-SAVER are missing");
             return None;
         }
 
-        let restore_dpms_enabled = if has_dpms {
-            disable_dpms(&conn)
-        } else {
-            debug!("X11 DPMS extension missing; display power management was not disabled");
-            None
+        let restore_dpms = match dpms {
+            Some(opcode) => disable_dpms(&conn, opcode).map(|enabled| (opcode, enabled)),
+            None => {
+                debug!("X11 DPMS extension missing; display power management was not disabled");
+                None
+            }
         };
-
-        let screensaver_suspended = has_screensaver && suspend_screensaver(&conn);
-        if restore_dpms_enabled.is_none() && !screensaver_suspended {
+        let resume_saver = saver.filter(|&opcode| match conn.suspend(opcode, true) {
+            Ok(()) => true,
+            Err(err) => {
+                warn!("Failed to suspend X11 screensaver: {err}");
+                false
+            }
+        });
+        if restore_dpms.is_none() && resume_saver.is_none() {
             debug!("X11 idle inhibition unavailable: no inhibit request succeeded");
             return None;
         }
-
         info!(
             "X11 idle inhibition active: dpms={} screensaver={}",
-            restore_dpms_enabled.is_some(),
-            screensaver_suspended
+            restore_dpms.is_some(),
+            resume_saver.is_some()
         );
         Some(Self {
             conn,
-            restore_dpms_enabled,
-            screensaver_suspended,
+            restore_dpms,
+            resume_saver,
         })
     }
 }
 
-impl Drop for X11IdleInhibitor {
+impl Drop for IdleInhibitor {
     fn drop(&mut self) {
-        if self.screensaver_suspended
-            && let Err(err) = self.conn.send_and_check_request(&screensaver::Suspend {
-                suspend: SCREENSAVER_RESUME,
-            })
+        if let Some(opcode) = self.resume_saver
+            && let Err(err) = self.conn.suspend(opcode, false)
         {
             warn!("Failed to resume X11 screensaver: {err}");
         }
-
-        let Some(enabled) = self.restore_dpms_enabled else {
-            return;
-        };
-        let result = if enabled {
-            self.conn.send_and_check_request(&dpms::Enable {})
-        } else {
-            self.conn.send_and_check_request(&dpms::Disable {})
-        };
-        if let Err(err) = result {
+        if let Some((opcode, enabled)) = self.restore_dpms
+            && let Err(err) = self.conn.set_dpms(opcode, enabled)
+        {
             warn!("Failed to restore X11 DPMS state: {err}");
         }
     }
 }
 
-fn disable_dpms(conn: &xcb::Connection) -> Option<bool> {
-    let info = match conn.wait_for_reply(conn.send_request(&dpms::Info {})) {
-        Ok(info) => info,
+fn disable_dpms(conn: &Connection, opcode: u8) -> Option<bool> {
+    let enabled = match conn.dpms_enabled(opcode) {
+        Ok(enabled) => enabled,
         Err(err) => {
             warn!("Failed to read X11 DPMS state: {err}");
             return None;
         }
     };
-    let was_enabled = info.state();
-    if let Err(err) = conn.send_and_check_request(&dpms::Disable {}) {
+    if let Err(err) = conn.set_dpms(opcode, false) {
         warn!("Failed to disable X11 DPMS: {err}");
         return None;
     }
-    Some(was_enabled)
-}
-
-fn suspend_screensaver(conn: &xcb::Connection) -> bool {
-    match conn.send_and_check_request(&screensaver::Suspend {
-        suspend: SCREENSAVER_SUSPEND,
-    }) {
-        Ok(()) => true,
-        Err(err) => {
-            warn!("Failed to suspend X11 screensaver: {err}");
-            false
-        }
-    }
+    Some(enabled)
 }

@@ -5032,6 +5032,18 @@ fn concrete_theme_uses_the_input_key_contract_instead_of_winit() {
 }
 
 #[test]
+fn x11_idle_inhibition_uses_system_bindings() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let platform = root.join("crates/deadlib-platform");
+    let manifest = read_source(platform.join("Cargo.toml")).unwrap();
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!manifest.lines().any(|line| {
+        line.split_once('=').is_some_and(|(key, _)| key.trim() == "xcb")
+    }));
+    assert!(!lock.lines().any(|line| line == "name = \"xcb\""));
+}
+
+#[test]
 fn window_backend_uses_native_desktop_apis() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates = root.join("crates");
