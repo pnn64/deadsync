@@ -64,32 +64,26 @@ const fn menu_items(state: &State) -> &'static [MainMenuItem] {
     )
 }
 
-// --- CONSTANTS UPDATED FOR NEW ANIMATION-DRIVEN LAYOUT ---
-//const MENU_BELOW_LOGO: f32 = 25.0;
-//const MENU_ROW_SPACING: f32 = 23.0;
-
 const MENU_BELOW_LOGO: f32 = 29.0;
 const MENU_ROW_SPACING: f32 = 28.0;
-
-/// Height of the bottom screen bar (screen_bar.rs BAR_H), plus a little air.
-/// The menu rows must finish above this or the last one is drawn under the
-/// footer -- which is exactly what happened when Find Content made a fourth.
-const MENU_FOOTER_RESERVE: f32 = 32.0 + 14.0;
-
-/// Row pitch that keeps every row inside the band between the logo and the
-/// footer. Returns the design spacing whenever it fits, so the three-row menu
-/// this theme shipped with is pixel-identical.
-fn menu_row_spacing(rows: usize, base_y: f32) -> f32 {
-    if rows <= 1 {
-        return MENU_ROW_SPACING;
-    }
-    let bottom = screen_height() - MENU_FOOTER_RESERVE;
-    let available = (bottom - base_y).max(0.0);
-    (available / (rows - 1) as f32).min(MENU_ROW_SPACING)
-}
-const MENU_BASE_PX: f32 = 32.0;
+const MENU_EDGE_MARGIN: f32 = 14.0;
+const MENU_FOOTER_RESERVE: f32 = 32.0 + MENU_EDGE_MARGIN;
 const MENU_FOCUS_ZOOM: f32 = 0.5;
 const MENU_UNFOCUSED_ZOOM: f32 = 0.4;
+
+fn menu_row_layout(rows: usize, logo_bottom: f32) -> (f32, f32) {
+    // The optional Shutdown row needs the full band between logo and footer
+    // to keep a 20px pitch with Unprofessional at its native title zoom.
+    let margin = if rows > OPTION_COUNT {
+        MENU_EDGE_MARGIN
+    } else {
+        MENU_BELOW_LOGO
+    };
+    let base_y = logo_bottom + margin;
+    let available = (screen_height() - MENU_FOOTER_RESERVE - base_y).max(0.0);
+    let gaps = rows.saturating_sub(1).max(1) as f32;
+    (base_y, (available / gaps).min(MENU_ROW_SPACING))
+}
 
 const INFO_PX: f32 = 15.0;
 const INFO_GAP: f32 = 5.0;
@@ -875,8 +869,7 @@ pub fn push_actors(
     ));
 
     // 3) menu list
-    let base_y = lp.top_margin + lp.target_h + MENU_BELOW_LOGO;
-    let row_spacing = menu_row_spacing(option_count(state), base_y);
+    let (base_y, row_spacing) = menu_row_layout(option_count(state), lp.top_margin + lp.target_h);
     let (selected, normal) = if visual_policy.srpg10_tint {
         (
             color::srpg10_rgba(state.active_color_index),
@@ -909,10 +902,12 @@ pub fn push_actors(
         row_color[3] *= row_alpha;
         let glow_alpha = row_anim.glow_alpha * row_alpha;
         let center_y = (index as f32).mul_add(row_spacing, base_y);
+        // Arrow Cloud's ScreenTitleMenu scroll.lua zooms the bitmap directly.
+        // Unprofessional's 100px line box includes substantial blank space.
         actors.push(act!(text:
             align(0.5, 0.5):
             xy(menu_center_x, center_y):
-            zoomtoheight(MENU_BASE_PX * zoom):
+            zoom(zoom):
             diffuse(row_color[0], row_color[1], row_color[2], row_color[3]):
             glow(1.0, 1.0, 1.0, glow_alpha):
             shadowlength(MENU_TEXT_SHADOW):
@@ -1309,6 +1304,33 @@ mod tests {
         );
         reset_for_entry(&mut state);
         approx(hat(&state, policy, None).unwrap().0[1], start[1]);
+    }
+
+    #[test]
+    fn title_rows_use_arrow_cloud_zoom_for_every_machine_font() {
+        let state = init();
+        for machine_font in deadsync_config::theme::MACHINE_FONT_VARIANTS {
+            let policy = crate::views::SimplyLoveVisualPolicyView {
+                machine_font,
+                ..Default::default()
+            };
+            let mut actors = Vec::new();
+            push_actors(&mut actors, &state, None, 1.0, None, None, policy);
+            let chrome = state.chrome_text.borrow();
+            for (index, label) in chrome.options[..OPTION_COUNT].iter().enumerate() {
+                let zoom = if index == 0 { 0.5 } else { 0.4 };
+                assert!(
+                    actors.iter().any(|actor| matches!(
+                        actor,
+                        Actor::Text { content, font, scale, fit_height: None, .. }
+                            if content.as_str() == label.as_ref()
+                                && *font == machine_font_key(machine_font, FontRole::Bold)
+                                && *scale == [zoom; 2]
+                    )),
+                    "{machine_font:?} {label} should use zoom {zoom}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1839,16 +1861,24 @@ mod tests {
         deadlib_present::space::set_current_metrics(deadlib_present::space::Metrics::centered(
             854.0, 480.0,
         ));
-        let base_y = 102.0 + 238.0 + MENU_BELOW_LOGO;
+        let logo = LogoParams::default();
+        let logo_bottom = logo.top_margin + logo.target_h;
         let footer_top = 480.0 - MENU_FOOTER_RESERVE;
 
         // three rows: the spacing this theme was designed with, untouched
-        approx(menu_row_spacing(3, base_y), MENU_ROW_SPACING);
+        approx(menu_row_layout(3, logo_bottom).1, MENU_ROW_SPACING);
 
         // four and five: tightened only as far as needed, and every row lands
         // above the footer
         for rows in 1..=(MAX_OPTION_COUNT + 1) {
-            let spacing = menu_row_spacing(rows, base_y);
+            let (base_y, spacing) = menu_row_layout(rows, logo_bottom);
+            assert!(base_y >= logo_bottom + MENU_EDGE_MARGIN);
+            if rows <= OPTION_COUNT {
+                approx(base_y, logo_bottom + MENU_BELOW_LOGO);
+            }
+            if rows <= MAX_OPTION_COUNT {
+                assert!(spacing >= 20.0, "{rows} rows: pitch {spacing} is too small");
+            }
             assert!(
                 spacing <= MENU_ROW_SPACING,
                 "{rows} rows: spacing {spacing} exceeds the design pitch"
