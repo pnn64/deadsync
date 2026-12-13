@@ -1,14 +1,12 @@
 use super::devd::{DevdEvent, DevdWatch};
-use super::hid_report_cache::{
-    HidReportCache, HidReportRoute, HidReportTime, required_report_buffer_len,
+use super::hid_controller::{
+    ReportSpec, parse_reports, process_known_report, process_matching_report,
 };
+use super::hid_report_cache::{HidReportRoute, required_report_buffer_len};
 use super::poll_registration;
-use super::{
-    BackendHost, GpSystemEvent, PadBackend, PadOrderBackend, emit_dir_edges, uuid_from_bytes,
-};
-use deadlib_platform::input::{PadCode, PadDir, PadEvent, PadId};
-use hidparser::{Report, ReportField, VariableField, parse_report_descriptor};
+use super::{BackendHost, GpSystemEvent, PadBackend, PadOrderBackend, uuid_from_bytes};
 use deadlib_log::{debug, warn};
+use deadlib_platform::input::{PadEvent, PadId};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
@@ -28,28 +26,6 @@ const IOC_TYPESHIFT: u32 = IOC_NRSHIFT + IOC_NRBITS;
 const IOC_SIZESHIFT: u32 = IOC_TYPESHIFT + IOC_TYPEBITS;
 const IOC_DIRSHIFT: u32 = IOC_SIZESHIFT + IOC_SIZEBITS;
 const IOC_READ: u32 = 2;
-
-const USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
-const USAGE_PAGE_BUTTON: u16 = 0x09;
-
-const USAGE_JOYSTICK: u16 = 0x04;
-const USAGE_GAMEPAD: u16 = 0x05;
-const USAGE_MULTIAXIS: u16 = 0x08;
-
-const USAGE_X: u16 = 0x30;
-const USAGE_Y: u16 = 0x31;
-const USAGE_Z: u16 = 0x32;
-const USAGE_RX: u16 = 0x33;
-const USAGE_RY: u16 = 0x34;
-const USAGE_RZ: u16 = 0x35;
-const USAGE_SLIDER: u16 = 0x36;
-const USAGE_DIAL: u16 = 0x37;
-const USAGE_WHEEL: u16 = 0x38;
-const USAGE_HAT: u16 = 0x39;
-const USAGE_DPAD_UP: u16 = 0x90;
-const USAGE_DPAD_DOWN: u16 = 0x91;
-const USAGE_DPAD_RIGHT: u16 = 0x92;
-const USAGE_DPAD_LEFT: u16 = 0x93;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -129,183 +105,6 @@ struct PendingDev {
     max_report_len: usize,
     reports: Vec<ReportSpec>,
     report_route: HidReportRoute,
-}
-
-struct ReportSpec {
-    report_id: Option<u8>,
-    payload_bytes: usize,
-    fields: Vec<FieldSpec>,
-    cache: HidReportCache,
-}
-
-enum FieldSpec {
-    Button(ButtonField),
-    Axis(AxisField),
-    Hat(HatField),
-    Dpad(DpadField),
-}
-
-struct ButtonField {
-    code: PadCode,
-    field: VariableField,
-    last_value: Option<i64>,
-}
-
-struct AxisField {
-    code: PadCode,
-    field: VariableField,
-    last_value: Option<i64>,
-}
-
-struct HatField {
-    code: PadCode,
-    field: VariableField,
-    last_value: Option<i64>,
-    dir: [bool; 4],
-}
-
-struct DpadField {
-    code: PadCode,
-    dir: PadDir,
-    field: VariableField,
-    last_pressed: Option<bool>,
-}
-
-#[inline(always)]
-fn is_controller_collection(field: &VariableField) -> bool {
-    field.member_of.iter().any(|collection| {
-        collection.usage.page() == USAGE_PAGE_GENERIC_DESKTOP
-            && matches!(
-                collection.usage.id(),
-                USAGE_JOYSTICK | USAGE_GAMEPAD | USAGE_MULTIAXIS
-            )
-    })
-}
-
-#[inline(always)]
-fn is_axis_usage(usage_id: u16) -> bool {
-    matches!(
-        usage_id,
-        USAGE_X
-            | USAGE_Y
-            | USAGE_Z
-            | USAGE_RX
-            | USAGE_RY
-            | USAGE_RZ
-            | USAGE_SLIDER
-            | USAGE_DIAL
-            | USAGE_WHEEL
-    )
-}
-
-#[inline(always)]
-fn button_pressed(field: &VariableField, value: i64) -> bool {
-    let min = i64::from(i32::from(field.logical_minimum));
-    let max = i64::from(i32::from(field.logical_maximum));
-    if min == 0 && max == 1 {
-        value != 0
-    } else {
-        value > min
-    }
-}
-
-#[inline(always)]
-fn hat_dirs(field: &VariableField, raw_value: i64) -> [bool; 4] {
-    let min = i32::from(field.logical_minimum);
-    let max = i32::from(field.logical_maximum);
-    let span = max.saturating_sub(min).saturating_add(1);
-    let idx = (raw_value as i32).saturating_sub(min);
-    if span == 4 {
-        return [idx == 0, idx == 2, idx == 3, idx == 1];
-    }
-    [
-        matches!(idx, 0 | 1 | 7),
-        matches!(idx, 3..=5),
-        matches!(idx, 5..=7),
-        matches!(idx, 1..=3),
-    ]
-}
-
-fn build_field_spec(field: &VariableField) -> Option<FieldSpec> {
-    if field.attributes.constant {
-        return None;
-    }
-    let code = PadCode(u32::from(field.usage));
-    let usage_page = field.usage.page();
-    let usage_id = field.usage.id();
-    if usage_page == USAGE_PAGE_GENERIC_DESKTOP && usage_id == USAGE_HAT {
-        return Some(FieldSpec::Hat(HatField {
-            code,
-            field: field.clone(),
-            last_value: None,
-            dir: [false; 4],
-        }));
-    }
-    if usage_page == USAGE_PAGE_GENERIC_DESKTOP {
-        let dir = match usage_id {
-            USAGE_DPAD_UP => Some(PadDir::Up),
-            USAGE_DPAD_DOWN => Some(PadDir::Down),
-            USAGE_DPAD_LEFT => Some(PadDir::Left),
-            USAGE_DPAD_RIGHT => Some(PadDir::Right),
-            _ => None,
-        };
-        if let Some(dir) = dir {
-            return Some(FieldSpec::Dpad(DpadField {
-                code,
-                dir,
-                field: field.clone(),
-                last_pressed: None,
-            }));
-        }
-    }
-    if usage_page == USAGE_PAGE_BUTTON || matches!(field.field_range(), Some(1)) {
-        return Some(FieldSpec::Button(ButtonField {
-            code,
-            field: field.clone(),
-            last_value: None,
-        }));
-    }
-    if usage_page != USAGE_PAGE_GENERIC_DESKTOP || is_axis_usage(usage_id) {
-        return Some(FieldSpec::Axis(AxisField {
-            code,
-            field: field.clone(),
-            last_value: None,
-        }));
-    }
-    Some(FieldSpec::Axis(AxisField {
-        code,
-        field: field.clone(),
-        last_value: None,
-    }))
-}
-
-fn build_report_spec(report: &Report) -> Option<ReportSpec> {
-    let controller_report = report.fields.iter().any(|field| match field {
-        ReportField::Variable(field) => is_controller_collection(field),
-        _ => false,
-    });
-    if !controller_report {
-        return None;
-    }
-    let mut fields = Vec::new();
-    for field in &report.fields {
-        let ReportField::Variable(field) = field else {
-            continue;
-        };
-        if let Some(spec) = build_field_spec(field) {
-            fields.push(spec);
-        }
-    }
-    if fields.is_empty() {
-        return None;
-    }
-    let payload_bytes = report.size_in_bits.div_ceil(8);
-    Some(ReportSpec {
-        report_id: report.report_id.map(|id| u32::from(id) as u8),
-        payload_bytes,
-        fields,
-        cache: HidReportCache::new(payload_bytes),
-    })
 }
 
 fn raw_device_name(file: &std::fs::File) -> Option<String> {
@@ -479,19 +278,13 @@ fn probe_dev(path: &str) -> Option<PendingDev> {
             return None;
         }
     };
-    let parsed = match parse_report_descriptor(&desc) {
-        Ok(parsed) => parsed,
+    let reports = match parse_reports(&desc) {
+        Ok(reports) => reports,
         Err(err) => {
             debug!("freebsd hidraw '{path}' descriptor parse failed: {err:?}");
             return None;
         }
     };
-    let mut reports = Vec::new();
-    for report in &parsed.input_reports {
-        if let Some(spec) = build_report_spec(report) {
-            reports.push(spec);
-        }
-    }
     if reports.is_empty() {
         debug!("freebsd hidraw '{path}' has no controller-class input reports");
         return None;
@@ -582,166 +375,6 @@ fn remove_dev_by_path(path: &str, devs: &mut Vec<Dev>, emit_sys: &mut impl FnMut
             initial: false,
         });
     }
-}
-
-#[inline(always)]
-fn report_payload<'a>(report: &ReportSpec, buf: &'a [u8], len: usize) -> Option<&'a [u8]> {
-    match report.report_id {
-        Some(report_id) => {
-            if len < report.payload_bytes + 1 || buf.first().copied()? != report_id {
-                return None;
-            }
-            Some(&buf[1..1 + report.payload_bytes])
-        }
-        None => (len >= report.payload_bytes).then_some(&buf[..report.payload_bytes]),
-    }
-}
-
-#[inline(always)]
-fn known_report_payload<'a>(report: &ReportSpec, buf: &'a [u8], len: usize) -> Option<&'a [u8]> {
-    let offset = usize::from(report.report_id.is_some());
-    (len >= report.payload_bytes + offset).then_some(&buf[offset..offset + report.payload_bytes])
-}
-
-fn process_report(
-    id: PadId,
-    uuid: [u8; 16],
-    payload: &[u8],
-    host: BackendHost,
-    emit_pad: &mut impl FnMut(PadEvent),
-    fields: &mut [FieldSpec],
-) {
-    let mut event_time = HidReportTime::new();
-    for field in fields {
-        match field {
-            FieldSpec::Button(field) => {
-                let Some(value) = field.field.field_value(payload) else {
-                    continue;
-                };
-                if field.last_value == Some(value) {
-                    continue;
-                }
-                field.last_value = Some(value);
-                let pressed = button_pressed(&field.field, value);
-                let (timestamp, host_nanos) = event_time.sample(host);
-                emit_pad(PadEvent::RawButton {
-                    id,
-                    timestamp,
-                    host_nanos,
-                    code: field.code,
-                    uuid,
-                    value: value as f32,
-                    pressed,
-                });
-            }
-            FieldSpec::Axis(field) => {
-                let Some(value) = field.field.field_value(payload) else {
-                    continue;
-                };
-                if field.last_value == Some(value) {
-                    continue;
-                }
-                field.last_value = Some(value);
-                let (timestamp, host_nanos) = event_time.sample(host);
-                emit_pad(PadEvent::RawAxis {
-                    id,
-                    timestamp,
-                    host_nanos,
-                    code: field.code,
-                    uuid,
-                    value: value as f32,
-                });
-            }
-            FieldSpec::Hat(field) => {
-                let Some(value) = field.field.field_value(payload) else {
-                    continue;
-                };
-                if field.last_value == Some(value) {
-                    continue;
-                }
-                field.last_value = Some(value);
-                let (timestamp, host_nanos) = event_time.sample(host);
-                emit_pad(PadEvent::RawAxis {
-                    id,
-                    timestamp,
-                    host_nanos,
-                    code: field.code,
-                    uuid,
-                    value: value as f32,
-                });
-                let want = hat_dirs(&field.field, value);
-                emit_dir_edges(emit_pad, id, &mut field.dir, timestamp, host_nanos, want);
-            }
-            FieldSpec::Dpad(field) => {
-                let Some(value) = field.field.field_value(payload) else {
-                    continue;
-                };
-                let pressed = button_pressed(&field.field, value);
-                if field.last_pressed == Some(pressed) {
-                    continue;
-                }
-                field.last_pressed = Some(pressed);
-                let (timestamp, host_nanos) = event_time.sample(host);
-                emit_pad(PadEvent::RawButton {
-                    id,
-                    timestamp,
-                    host_nanos,
-                    code: field.code,
-                    uuid,
-                    value: if pressed { 1.0 } else { 0.0 },
-                    pressed,
-                });
-                emit_pad(PadEvent::Dir {
-                    id,
-                    timestamp,
-                    host_nanos,
-                    dir: field.dir,
-                    pressed,
-                });
-            }
-        }
-    }
-}
-
-fn accept_report_payload(
-    event: (PadId, [u8; 16], BackendHost),
-    payload: &[u8],
-    emit_pad: &mut impl FnMut(PadEvent),
-    report: &mut ReportSpec,
-) {
-    let (id, uuid, host) = event;
-    if !report.cache.is_duplicate(payload) {
-        process_report(id, uuid, payload, host, emit_pad, &mut report.fields);
-        report.cache.remember(payload);
-    }
-}
-
-fn process_matching_report(
-    event: (PadId, [u8; 16], BackendHost),
-    message: (&[u8], usize),
-    emit_pad: &mut impl FnMut(PadEvent),
-    report: &mut ReportSpec,
-) -> bool {
-    let (buf, len) = message;
-    let Some(payload) = report_payload(report, buf, len) else {
-        return false;
-    };
-    accept_report_payload(event, payload, emit_pad, report);
-    true
-}
-
-fn process_known_report(
-    event: (PadId, [u8; 16], BackendHost),
-    message: (&[u8], usize),
-    emit_pad: &mut impl FnMut(PadEvent),
-    report: &mut ReportSpec,
-) -> bool {
-    let (buf, len) = message;
-    let Some(payload) = known_report_payload(report, buf, len) else {
-        return false;
-    };
-    accept_report_payload(event, payload, emit_pad, report);
-    true
 }
 
 pub fn run(

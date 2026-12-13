@@ -10158,6 +10158,7 @@ fn hid_clients_share_the_dependency_free_native_transport() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let lock = read_source(root.join("Cargo.lock")).unwrap();
     assert!(!lock.contains("name = \"hidapi\""));
+    assert!(!lock.contains("name = \"hidparser\""));
     let hid = lock
         .split("[[package]]")
         .find(|package| package.contains("name = \"deadlib-hid\""))
