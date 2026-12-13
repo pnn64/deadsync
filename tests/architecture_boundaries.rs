@@ -5628,7 +5628,19 @@ fn software_presentation_is_owned_by_the_native_backend() {
     let manifest = read_source(backend.join("Cargo.toml")).unwrap();
     let lock = read_source(root.join("Cargo.lock")).unwrap();
     let renderer = read_source(backend.join("src/lib.rs")).unwrap();
-    assert!(!manifest.contains("softbuffer ="));
+    for dependency in [
+        "softbuffer",
+        "as-raw-xcb-connection",
+        "memmap2",
+        "rustix",
+        "tiny-xlib",
+        "wayland-client",
+        "wayland-backend",
+        "wayland-sys",
+        "x11rb",
+    ] {
+        assert!(!manifest.contains(&format!("{dependency} =")), "{dependency}");
+    }
     assert!(!lock.contains("name = \"softbuffer\""));
     assert!(!renderer.contains("softbuffer::"));
     assert!(renderer.contains("surface: surface::Surface"));

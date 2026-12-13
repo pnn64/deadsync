@@ -1,31 +1,29 @@
 //! Two reusable wl_shm buffers. Wait for the compositor's release event
 //! before writing or resizing a buffer; present with full-buffer damage.
 
-use super::{Result, byte_count, invalid_size, pool_size, shared_file};
+use super::{Mapping, Result, byte_count, invalid_size, pool_size, shared_file};
 use deadlib_window::{
     raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle},
     window::Window,
 };
-use memmap2::MmapMut;
-use std::{
-    fs::File,
-    io,
-    num::NonZeroU32,
-    os::fd::AsFd,
-    slice,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
-use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
-    backend::{Backend, ObjectId},
-    globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool, wl_surface},
-};
+use std::{ffi::c_void, fs::File, io, num::NonZeroU32, os::fd::AsRawFd, ptr::NonNull, sync::Arc};
 
-struct Events;
+unsafe extern "C" {
+    fn fb_wl_new(display: *mut c_void, surface: *mut c_void) -> *mut c_void;
+    fn fb_wl_wait(native: *mut c_void, index: u32) -> bool;
+    fn fb_wl_resize(
+        native: *mut c_void,
+        index: u32,
+        fd: i32,
+        capacity: i32,
+        width: i32,
+        height: i32,
+        stride: i32,
+    ) -> bool;
+    fn fb_wl_present(native: *mut c_void, index: u32, width: i32, height: i32);
+    fn fb_wl_clear(native: *mut c_void);
+    fn fb_wl_destroy(native: *mut c_void);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Size {
@@ -54,14 +52,10 @@ impl Size {
 }
 
 pub(super) struct Surface {
-    buffers: Option<(Buffer, Buffer)>,
-    surface: wl_surface::WlSurface,
-    shm: wl_shm::WlShm,
-    queue: EventQueue<Events>,
-    qh: QueueHandle<Events>,
+    native: NonNull<c_void>,
+    buffers: Option<[Buffer; 2]>,
+    back: usize,
     size: Option<Size>,
-    _conn: Connection,
-    // Must outlive the foreign surface and display proxies.
     _window: Arc<Window>,
 }
 
@@ -73,186 +67,106 @@ impl Surface {
         let RawWindowHandle::Wayland(handle) = window.window_handle()?.as_raw() else {
             return Err(io::Error::other("Wayland window handle required").into());
         };
-        // SAFETY: the owner is retained for all borrowed Wayland proxies.
-        let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
-        let conn = Connection::from_backend(backend);
-        let (globals, queue) = registry_queue_init::<Events>(&conn)?;
-        let qh = queue.handle();
-        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
-        let id = unsafe {
-            ObjectId::from_ptr(
-                wl_surface::WlSurface::interface(),
-                handle.surface.as_ptr().cast(),
-            )
-        }?;
-        let surface = wl_surface::WlSurface::from_id(&conn, id)?;
+        // SAFETY: the retained Window outlives the borrowed surface and display.
+        let native =
+            NonNull::new(unsafe { fb_wl_new(display.display.as_ptr(), handle.surface.as_ptr()) })
+                .ok_or_else(io::Error::last_os_error)?;
         Ok(Self {
+            native,
             buffers: None,
-            surface,
-            shm,
-            queue,
-            qh,
+            back: 1,
             size: None,
-            _conn: conn,
             _window: window,
         })
     }
-
     pub(super) fn resize(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<()> {
         self.size = Some(Size::new(width, height)?);
         Ok(())
     }
-
     pub(super) fn buffer_mut(&mut self) -> Result<&mut [u32]> {
         let size = self.size.expect("resize software surface before drawing");
-        let (_, back) = match &mut self.buffers {
-            Some(pair) => pair,
-            slot => slot.insert((
-                Buffer::new(&self.shm, size, &self.qh)?,
-                Buffer::new(&self.shm, size, &self.qh)?,
-            )),
+        let native = self.native;
+        let buffers = match &mut self.buffers {
+            Some(buffers) => buffers,
+            slot => {
+                let mut buffers = [Buffer::new(size)?, Buffer::new(size)?];
+                for (i, b) in buffers.iter_mut().enumerate() {
+                    if let Err(error) = b.configure(native, i, size) {
+                        // Roll back both pools before their backing files drop.
+                        unsafe { fb_wl_clear(native.as_ptr()) }
+                        return Err(error);
+                    }
+                }
+                slot.insert(buffers)
+            }
         };
-        while !back.released.load(Ordering::Acquire) {
-            self.queue.blocking_dispatch(&mut Events)?;
+        let back = &mut buffers[self.back];
+        // SAFETY: the index toggles between the two native slots. Only
+        // this thread dispatches releases for these buffers.
+        if !unsafe { fb_wl_wait(native.as_ptr(), self.back as u32) } {
+            return Err(io::Error::last_os_error().into());
         }
-        back.resize(size, &self.qh)?;
-        // SAFETY: the compositor released the buffer, so it cannot access
-        // the pixels again before the next attach. mmap is page aligned.
-        Ok(unsafe { slice::from_raw_parts_mut(back.mapping.as_mut_ptr().cast(), size.pixels) })
+        if back.size != size {
+            back.configure(native, self.back, size)?;
+        }
+        // SAFETY: the compositor released this buffer before any mutation.
+        Ok(unsafe { back.mapping.pixels(size.pixels) })
     }
-
     pub(super) fn present(&mut self) -> Result<()> {
-        let _ = self.queue.dispatch_pending(&mut Events);
-        let (front, back) = self.buffers.as_mut().expect("draw before presenting");
-        std::mem::swap(front, back);
-        front.released.store(false, Ordering::Release);
-        self.surface.attach(Some(&front.buffer), 0, 0);
-        if self.surface.version() >= 4 {
-            self.surface
-                .damage_buffer(0, 0, front.size.width, front.size.height);
-        } else {
-            self.surface.damage(0, 0, i32::MAX, i32::MAX);
+        let size = self.buffers.as_ref().expect("draw before presenting")[self.back].size;
+        unsafe {
+            fb_wl_present(
+                self.native.as_ptr(),
+                self.back as u32,
+                size.width,
+                size.height,
+            )
         }
-        self.surface.commit();
-        // A temporarily full socket is flushed by the next event-loop pass.
-        // Do not turn the nonblocking flush into a failed frame.
-        let _ = self.queue.flush();
+        self.back ^= 1;
         Ok(())
     }
 }
-
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // Destroy the proxies and their queue before unmapping either slot.
+        unsafe { fb_wl_destroy(self.native.as_ptr()) }
+    }
+}
 struct Buffer {
     file: File,
-    mapping: MmapMut,
-    pool: wl_shm_pool::WlShmPool,
-    buffer: wl_buffer::WlBuffer,
+    mapping: Mapping,
     size: Size,
-    released: Arc<AtomicBool>,
 }
-
 impl Buffer {
-    fn new(shm: &wl_shm::WlShm, size: Size, qh: &QueueHandle<Events>) -> Result<Self> {
-        let file = shared_file()?;
-        file.set_len(size.capacity as u64)?;
-        let mapping = unsafe { MmapMut::map_mut(&file)? };
-        let pool = shm.create_pool(file.as_fd(), size.capacity, qh, ());
-        let released = Arc::new(AtomicBool::new(true));
-        let buffer = pool.create_buffer(
-            0,
-            size.width,
-            size.height,
-            size.stride,
-            wl_shm::Format::Xrgb8888,
-            qh,
-            released.clone(),
-        );
+    fn new(size: Size) -> Result<Self> {
+        let file = shared_file(size.capacity as usize)?;
+        let mapping = Mapping::new(&file, size.capacity as usize)?;
         Ok(Self {
             file,
             mapping,
-            pool,
-            buffer,
             size,
-            released,
         })
     }
-
-    fn resize(&mut self, size: Size, qh: &QueueHandle<Events>) -> Result<()> {
-        if self.size == size {
-            return Ok(());
-        }
-        debug_assert!(self.released.load(Ordering::Acquire));
-        if size.capacity as usize > self.mapping.len() {
+    fn configure(&mut self, native: NonNull<c_void>, index: usize, size: Size) -> Result<()> {
+        if size.capacity as usize > self.mapping.bytes {
             self.file.set_len(size.capacity as u64)?;
-            let mapping = unsafe { MmapMut::map_mut(&self.file)? };
-            self.pool.resize(size.capacity);
-            self.mapping = mapping;
+            self.mapping = Mapping::new(&self.file, size.capacity as usize)?;
         }
-        self.buffer.destroy();
-        self.buffer = self.pool.create_buffer(
-            0,
-            size.width,
-            size.height,
-            size.stride,
-            wl_shm::Format::Xrgb8888,
-            qh,
-            self.released.clone(),
-        );
+        // The compositor takes its own fd reference when the pool is created.
+        if !unsafe {
+            fb_wl_resize(
+                native.as_ptr(),
+                index as u32,
+                self.file.as_raw_fd(),
+                size.capacity,
+                size.width,
+                size.height,
+                size.stride,
+            )
+        } {
+            return Err(io::Error::other("Wayland framebuffer allocation failed").into());
+        }
         self.size = size;
         Ok(())
-    }
-}
-
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        self.buffer.destroy();
-        self.pool.destroy();
-    }
-}
-
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Events {
-    fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<wl_shm::WlShm, ()> for Events {
-    fn event(
-        _: &mut Self,
-        _: &wl_shm::WlShm,
-        _: wl_shm::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<wl_shm_pool::WlShmPool, ()> for Events {
-    fn event(
-        _: &mut Self,
-        _: &wl_shm_pool::WlShmPool,
-        _: wl_shm_pool::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for Events {
-    fn event(
-        _: &mut Self,
-        _: &wl_buffer::WlBuffer,
-        event: wl_buffer::Event,
-        released: &Arc<AtomicBool>,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_buffer::Event::Release = event {
-            released.store(true, Ordering::Release);
-        }
     }
 }

@@ -3,6 +3,7 @@
 //! presented pixels by reading the native window back.
 //!
 //! Run on a desktop: cargo run -p deadlib-render-backend-software --example framebuffer_probe
+
 #[path = "../src/surface/mod.rs"]
 mod surface;
 
@@ -136,10 +137,34 @@ fn verify_pixels(
     size: PhysicalSize<u32>,
     frame: u32,
 ) -> bool {
-    use x11rb::{
-        protocol::xproto::{ConnectionExt, ImageFormat},
-        xcb_ffi::XCBConnection,
-    };
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Cookie {
+        sequence: u32,
+    }
+    #[link(name = "xcb")]
+    unsafe extern "C" {
+        fn xcb_connect(name: *const i8, screen: *mut i32) -> *mut c_void;
+        fn xcb_disconnect(conn: *mut c_void);
+        fn xcb_get_image(
+            conn: *mut c_void,
+            format: u8,
+            window: u32,
+            x: i16,
+            y: i16,
+            width: u16,
+            height: u16,
+            mask: u32,
+        ) -> Cookie;
+        fn xcb_get_image_reply(
+            conn: *mut c_void,
+            cookie: Cookie,
+            error: *mut *mut c_void,
+        ) -> *mut c_void;
+        fn xcb_get_image_data_length(reply: *const c_void) -> i32;
+        fn xcb_get_image_data(reply: *const c_void) -> *const u8;
+        fn free(p: *mut c_void);
+    }
     let xid = match window.window_handle().unwrap().as_raw() {
         RawWindowHandle::Xlib(handle) => handle.window as u32,
         RawWindowHandle::Xcb(handle) => handle.window.get(),
@@ -147,30 +172,35 @@ fn verify_pixels(
     };
     // Ensure the X server has consumed the MIT-SHM request before readback.
     let _ = surface.buffer_mut().unwrap();
-    let conn = XCBConnection::connect(None).unwrap().0;
-    let image = conn
-        .get_image(
-            ImageFormat::Z_PIXMAP,
+    // A round trip flushes the borrowed connection for non-SHM images too.
+    assert_eq!(window.inner_size(), size);
+    // SAFETY: this test owns a separate readback connection and the reply.
+    // Copy the pixels before releasing either, then check every RGB word.
+    let bytes = unsafe {
+        let conn = xcb_connect(std::ptr::null(), std::ptr::null_mut());
+        assert!(!conn.is_null());
+        let cookie = xcb_get_image(
+            conn,
+            2,
             xid,
             0,
             0,
             size.width as u16,
             size.height as u16,
             u32::MAX,
-        )
-        .unwrap()
-        .reply()
-        .unwrap();
-    assert_eq!(
-        image.data.len(),
-        size.width as usize * size.height as usize * 4
-    );
-    for (y, row) in image.data.chunks_exact(size.width as usize * 4).enumerate() {
-        for (x, pixel) in row.chunks_exact(4).enumerate() {
-            assert_eq!(
-                u32::from_ne_bytes(pixel.try_into().unwrap()) & 0xffffff,
-                pattern(x, y, frame)
-            );
+        );
+        let image = xcb_get_image_reply(conn, cookie, std::ptr::null_mut());
+        assert!(!image.is_null());
+        let len = xcb_get_image_data_length(image) as usize;
+        assert_eq!(len, size.width as usize * size.height as usize * 4);
+        let bytes = std::slice::from_raw_parts(xcb_get_image_data(image), len).to_vec();
+        free(image);
+        xcb_disconnect(conn);
+        bytes
+    };
+    for (y, row) in bytes.chunks_exact(size.width as usize * 4).enumerate() {
+        for (x, &pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(u32::from_ne_bytes(pixel) & 0xffffff, pattern(x, y, frame));
         }
     }
     true
