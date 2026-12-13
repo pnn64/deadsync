@@ -100,7 +100,22 @@ impl HidReportCache {
 
     #[inline(always)]
     pub(super) fn is_duplicate(&self, report: &[u8]) -> bool {
-        self.valid && self.bytes.as_ref() == report
+        let n = report.len();
+        if !self.valid || self.bytes.len() != n {
+            return false;
+        }
+        let cached = self.bytes.as_ref();
+        // Compare short reports with fixed-size loads. Overlap is harmless
+        // and keeps the last load inside an odd-sized controller payload.
+        match n {
+            1 => cached[0] == report[0],
+            2..=3 => cached[..2] == report[..2] && cached[n - 2..] == report[n - 2..],
+            4..=7 => cached[..4] == report[..4] && cached[n - 4..] == report[n - 4..],
+            8..=16 => cached[..8] == report[..8] && cached[n - 8..] == report[n - 8..],
+            17..=32 => cached[..16] == report[..16] && cached[n - 16..] == report[n - 16..],
+            33..=64 => cached[..32] == report[..32] && cached[n - 32..] == report[n - 32..],
+            _ => cached == report,
+        }
     }
 
     #[inline(always)]
@@ -149,6 +164,23 @@ mod tests {
         cache.remember(&[1, 2, 4]);
         assert!(cache.is_duplicate(&[1, 2, 4]));
         assert!(!cache.is_duplicate(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn duplicate_check_covers_every_byte_and_length() {
+        for len in 0..=128 {
+            let mut cache = HidReportCache::new(len);
+            let mut data = vec![0x81; len];
+            cache.remember(&data);
+            assert!(cache.is_duplicate(&data));
+            for i in 0..len {
+                data[i] ^= 1;
+                assert!(!cache.is_duplicate(&data));
+                data[i] ^= 1;
+            }
+            data.push(0x81);
+            assert!(!cache.is_duplicate(&data));
+        }
     }
 
     #[test]
