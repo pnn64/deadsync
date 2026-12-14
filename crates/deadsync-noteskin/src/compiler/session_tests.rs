@@ -11,13 +11,41 @@ fn data() -> noteskin_itg::NoteskinData {
 
 fn installed() -> Session {
     let mut session = Session::new().unwrap();
-    session.install("dance", &data(), "Mirror").unwrap();
+    session.install("dance", &data(), "Mirror".into()).unwrap();
     session
 }
 
 fn run(session: &mut Session, source: &str) -> LuaValue {
     let function = session.compile(source, "=noteskin regression").unwrap();
     session.call(function, &[]).unwrap()
+}
+
+#[test]
+fn preferred_options_follow_the_loading_side_and_explicit_player_queries() {
+    let mut session = Session::new().unwrap();
+    session
+        .install(
+            "dance",
+            &data(),
+            PlayerContext {
+                is_p2: true,
+                preferred: ["1.5x", "2x, Reverse, Split"],
+            },
+        )
+        .unwrap();
+    run(
+        &mut session,
+        r#"
+        assert(Var "Player" == PLAYER_2 and PLAYER_2 == "PlayerNumber_P2")
+        local Reverse = string.find(GAMESTATE:GetPlayerState(Var "Player"):GetPlayerOptionsString("ModsLevel_Preferred"), "Reverse")
+        assert(Reverse == 5)
+        assert(GAMESTATE:GetPlayerState(PLAYER_1):GetPlayerOptionsString("ModsLevel_Preferred") == "1.5x")
+        assert(GAMESTATE:GetPlayerState(PLAYER_2) ~= GAMESTATE:GetPlayerState(PLAYER_1))
+        assert(GAMESTATE:GetPlayerState(0) == GAMESTATE:GetPlayerState("P1"))
+        assert(GAMESTATE:GetPlayerState(1) == GAMESTATE:GetPlayerState("p2"))
+        assert(GAMESTATE:GetPlayerState(0) ~= GAMESTATE:GetPlayerState(1))
+    "#,
+    );
 }
 
 #[test]
@@ -215,7 +243,7 @@ fn complete_compiled_callback_fixture_bytes_match_the_frozen_baseline() {
     )
     .unwrap();
     let mut new = compile_data("dance", &data, "source", "Mirror").unwrap();
-    assert_eq!((new.loader.version, new.actors.version), (32, 32));
+    assert_eq!((new.loader.version, new.actors.version), (33, 33));
     // The callback wire fixture predates the receiver-name parser fix.
     new.loader.version = 30;
     new.actors.version = 30;

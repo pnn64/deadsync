@@ -808,6 +808,32 @@ fn collect_actor_aliases(
     }
 }
 
+/// Actor files are parsed into native commands. Resolve their player-option
+/// guards before collecting sprites, so only the selected branch is retained.
+pub(crate) fn resolve_player_guards(
+    content: &str,
+    mut evaluate: impl FnMut(&str) -> Option<bool>,
+) -> Option<String> {
+    if !content.contains("GetPlayerOptionsString") {
+        return None;
+    }
+    let content = strip_lua_comments(content);
+    let mut scope = HashMap::new();
+    for line in content.lines().map(str::trim) {
+        if line.starts_with("return ") || line.contains("Def.") {
+            break;
+        }
+        if let Some((name, value)) = parse_local_assignment(line)
+            && value.starts_with("string.find")
+            && value.contains("GetPlayerOptionsString")
+            && let Some(found) = evaluate(value)
+        {
+            scope.insert(name.to_ascii_lowercase(), found.to_string());
+        }
+    }
+    (!scope.is_empty()).then(|| resolve_lua_conditionals(&content, &scope))
+}
+
 fn parse_local_assignment(line: &str) -> Option<(&str, &str)> {
     let rest = line.strip_prefix("local ")?;
     let (lhs, rhs) = rest.split_once('=')?;

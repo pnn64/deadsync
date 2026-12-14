@@ -51,12 +51,103 @@ fn data(paths: Vec<PathBuf>) -> itg::NoteskinData {
 }
 fn compile_and_roundtrip(game: &str, data: &itg::NoteskinData) {
     let rust = compiler::compile_data(game, data, "same-input", "1.5x, Reverse").unwrap();
-    assert_eq!((rust.loader.version, rust.actors.version), (32, 32));
+    assert_eq!((rust.loader.version, rust.actors.version), (33, 33));
     let output = Fixture::new();
     let path = output.0.join("bundle.bin");
     compiled::save_compiled_bundle(&path, &rust).unwrap();
     let restored = compiled::load_compiled_bundle(&path).unwrap();
     equal_bundles(&rust, &restored);
+}
+
+#[test]
+fn actor_file_selects_the_preferred_scroll_branch_before_parsing_sprites() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "NoteSkin.lua",
+        "return {Load=function() return Def.Actor{} end}",
+    );
+    fixture.write(
+        "Down Tap Note.lua",
+        r#"
+        local Reverse = string.find(GAMESTATE:GetPlayerState(Var "Player"):GetPlayerOptionsString("ModsLevel_Preferred"), "Reverse");
+        if Reverse then
+            return Def.Sprite{Texture="downscroll.png"}
+        else
+            return Def.Sprite{Texture="upscroll.png"}
+        end
+        "#,
+    );
+    let mut data = data(vec![fixture.0.clone()]);
+    data.name = "scroll-actor".into();
+    assert!(compiler::uses_player("dance", &data).unwrap());
+    for (options, expected) in [
+        ("2x, Reverse, Split", "downscroll.png"),
+        ("2x, Split", "upscroll.png"),
+    ] {
+        let bundle = compiler::compile_data("dance", &data, "", options).unwrap();
+        let sprites = &bundle.actors.files[0].decl.sprites;
+        assert_eq!(sprites.len(), 1);
+        assert!(sprites[0].texture_expr.contains(expected));
+    }
+}
+
+#[test]
+fn actor_commands_branch_on_the_preferred_scroll_guard() {
+    // Reduced from IIDX-Tony's receptor: one sprite whose command bodies
+    // close over the guard instead of selecting a different sprite.
+    let fixture = Fixture::new();
+    fixture.write(
+        "NoteSkin.lua",
+        "return {Load=function() return Def.Actor{} end}",
+    );
+    fixture.write(
+        "Down Receptor.lua",
+        r#"
+        local Reverse = string.find(GAMESTATE:GetPlayerState(Var "Player"):GetPlayerOptionsString("ModsLevel_Preferred"), "Reverse");
+        return Def.ActorFrame {
+            Def.Sprite {
+                Texture="_Down Receptor Go 4x1";
+                InitCommand=function(self)
+                    self:effectclock('beat')
+                    if not Reverse then
+                        self:addrotationz(180)
+                    end
+                end,
+                NoneCommand=function(self)
+                    if Reverse then
+                        self:addy(10)
+                        self:linear(0.1)
+                        self:addy(-10)
+                    else
+                        self:addy(-10)
+                        self:linear(0.1)
+                        self:addy(10)
+                    end
+                end,
+            };
+        };
+        "#,
+    );
+    let mut data = data(vec![fixture.0.clone()]);
+    data.name = "scroll-commands".into();
+    for (options, init, none) in [
+        (
+            "2x, Reverse",
+            "effectclock,'beat'",
+            "addy,10;linear,0.1;addy,-10",
+        ),
+        (
+            "2x, Split",
+            "effectclock,'beat';addrotationz,180",
+            "addy,-10;linear,0.1;addy,10",
+        ),
+    ] {
+        let bundle = compiler::compile_data("dance", &data, "", options).unwrap();
+        let sprites = &bundle.actors.files[0].decl.sprites;
+        assert_eq!(sprites.len(), 1, "{options}");
+        assert_eq!(sprites[0].commands["initcommand"], init, "{options}");
+        assert_eq!(sprites[0].commands["nonecommand"], none, "{options}");
+    }
 }
 
 #[test]
@@ -83,7 +174,7 @@ fn backend_cutover_invalidates_the_legacy_cache_without_deleting_it() {
         compiler::CompileOutcome::Built
     );
     let current = compiler::load_compiled(&cache, "dance", &data).unwrap();
-    assert_eq!((current.loader.version, current.actors.version), (32, 32));
+    assert_eq!((current.loader.version, current.actors.version), (33, 33));
     assert_ne!(current.source_hash, old_hash);
     assert_eq!(fs::read(&old_path).unwrap(), old_bytes);
     assert_eq!(

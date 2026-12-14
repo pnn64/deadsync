@@ -1,9 +1,12 @@
 //! Reduced parser fixture with generated artwork and isolated installed assets.
 #[path = "support/skin_fixture.rs"]
 mod skin_fixture;
+use deadsync_assets::gameplay_noteskin::gameplay_noteskin_assets;
 use deadsync_assets::{init_paths, noteskin, song_lua};
 use deadsync_config::dirs::AppDirs;
+use deadsync_gameplay::{GameplayInputPlayStyle, GameplayInputPlayerSide, GameplaySession};
 use deadsync_noteskin::NoteskinSlot;
+use deadsync_profile::{NoteSkin, Profile, ScrollOption};
 use deadsync_song_lua::SongLuaCompileContext;
 use std::path::{Path, PathBuf};
 
@@ -109,6 +112,26 @@ fn rosewood_loads_skin_and_compiles_chart() {
         &song.join(&local_skin),
         &installed_root.join("dance").join(&installed_skin),
     );
+    let solo_part = installed_root.join("dance/solo-part");
+    std::fs::create_dir_all(&solo_part).unwrap();
+    std::fs::write(
+        solo_part.join("metrics.ini"),
+        format!("[Global]\nFallbackNoteSkin={installed_skin}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        solo_part.join("NoteSkin.lua"),
+        r#"
+        local skin = ...
+        local load = skin.Load
+        skin.Load = function()
+            assert(Var "Player" == "PlayerNumber_P2")
+            return load()
+        end
+        return skin
+        "#,
+    )
+    .unwrap();
     // SCH-CLASSIC-NOTE (issue #895) uses denominator colors, while this
     // related SCH-CLASSIC-RAINBOW fixture uses four progressive colors.
     let installed_metrics = installed_root
@@ -138,13 +161,77 @@ fn rosewood_loads_skin_and_compiles_chart() {
         num_players: 1,
     };
     let installed =
-        noteskin::load_itg_skin(&style, &installed_skin).expect("installed noteskin loads");
+        noteskin::load_itg_skin_cached(&style, &installed_skin).expect("installed noteskin loads");
     assert!(
         installed.receptor_off[0]
             .texture_key()
             .starts_with("noteskins/dance/")
     );
     assert_receptor_parity(&installed);
+    // Keep the neutral preview alive while two players share its source.
+    // Repeat with the sides swapped to catch stale per-player selections.
+    let session = GameplaySession {
+        play_style: GameplayInputPlayStyle::Versus,
+        joined_sides: [true, true],
+        ..Default::default()
+    };
+    for reversed in [1, 0] {
+        let mut profiles = [Profile::default(), Profile::default()];
+        for profile in &mut profiles {
+            profile.noteskin = NoteSkin::new(&installed_skin);
+        }
+        profiles[reversed].set_scroll_option(ScrollOption::Reverse.union(ScrollOption::Split));
+        let assets = gameplay_noteskin_assets(
+            &session,
+            &profiles.each_ref().map(|profile| profile.scroll_speed),
+            &profiles,
+            &song,
+            &[None, None],
+            0.0,
+        );
+        for (player, skin) in assets.noteskin.iter().enumerate() {
+            let body = skin.as_ref().unwrap().hold_columns[1]
+                .body_active
+                .as_ref()
+                .unwrap();
+            let direction = if player == reversed { "Up" } else { "Down" };
+            assert!(
+                body.texture_key()
+                    .contains(&format!("{direction} Hold Body Active")),
+                "P{} expected {direction}, got {}",
+                player + 1,
+                body.texture_key()
+            );
+        }
+    }
+    // Solo P2 uses runtime slot zero. Its independently selected hold part
+    // inherits the loader from the installed skin.
+    let session = GameplaySession {
+        player_side: GameplayInputPlayerSide::P2,
+        joined_sides: [false, true],
+        ..Default::default()
+    };
+    let mut profiles = [Profile::default(), Profile::default()];
+    profiles[0].noteskin = NoteSkin::new("default");
+    profiles[0].hold_active_noteskin = Some(NoteSkin::new("solo-part"));
+    profiles[0].set_scroll_option(ScrollOption::Reverse);
+    let solo = gameplay_noteskin_assets(
+        &session,
+        &profiles.each_ref().map(|profile| profile.scroll_speed),
+        &profiles,
+        &song,
+        &[None, None],
+        0.0,
+    );
+    let body = solo.noteskin[0].as_ref().unwrap().hold_columns[1]
+        .body_active
+        .as_ref()
+        .unwrap();
+    assert!(
+        body.texture_key().contains("Up Hold Body Active"),
+        "{}",
+        body.texture_key()
+    );
     let skin = noteskin::load_song_skin(
         &noteskin::Style {
             num_cols: 4,

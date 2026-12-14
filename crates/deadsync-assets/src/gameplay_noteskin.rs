@@ -1,5 +1,6 @@
 //! Game-owned noteskin selection, component composition, and feedback timing.
 
+use crate::gameplay_presentation::field::preferred_mods_text_from;
 use crate::noteskin::{self, Noteskin, SpriteSlot};
 use deadlib_present::actors::{ActorResourceArena, SpriteSource};
 use deadlib_present::texture::TextureContext;
@@ -9,8 +10,10 @@ use deadsync_gameplay::{
     GameplayReceptorStepBehavior, GameplayTween, MINE_EXPLOSION_DURATION, RECEPTOR_STEP_WINDOWS,
     TAP_EXPLOSION_WINDOWS,
 };
+use deadsync_noteskin::compiler::PlayerContext;
 use deadsync_noteskin::{ReceptorGlowBehavior, ReceptorStepBehavior, Style, TweenType};
 use deadsync_profile as profile_data;
+use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_song_lua::gameplay_session::StageNoteskins;
 use std::path::Path;
 use std::sync::Arc;
@@ -92,8 +95,8 @@ fn noteskin_effects_from_assets(
     let mut effects = GameplayNoteskinEffects::default();
     let cols = cols_per_player.min(deadsync_core::input::MAX_COLS);
     for (player, profile) in runtime_profiles.iter().take(num_players).enumerate() {
-        let [_, mine_ns, receptor_ns, tap_ns] = assets
-            .selected_components_for_player(player, profile.tap_explosion_noteskin_hidden());
+        let [_, mine_ns, receptor_ns, tap_ns] =
+            assets.selected_components_for_player(player, profile.tap_explosion_noteskin_hidden());
         if let Some(ns) = receptor_ns {
             effects.set_receptor_glow_behavior(
                 player,
@@ -193,22 +196,39 @@ const fn gameplay_receptor_step_behavior(
 /// Resolve chart overrides and player components once on the song-load worker.
 /// Cached skins stay immutable; per-play receptor timing uses copy-on-write.
 pub fn gameplay_noteskin_assets(
-    cols_per_player: usize,
-    num_players: usize,
+    session: &deadsync_gameplay::GameplaySession,
+    scroll_speed: &[ScrollSpeedSetting; MAX_PLAYERS],
     runtime_profiles: &[profile_data::Profile; MAX_PLAYERS],
     song_dir: &Path,
     song_skins: &[Option<String>; MAX_PLAYERS],
     first_beat: f32,
 ) -> GameplayNoteskinAssets {
+    let num_players = session.play_style.player_count();
+    let side =
+        |player| deadsync_gameplay::gameplay_player_side_index(session.runtime_player_side(player));
+    let mut preferred = [String::new(), String::new()];
+    for (player, profile) in runtime_profiles.iter().take(num_players).enumerate() {
+        let index = side(player);
+        // The HUD keeps multi-word mods together with non-breaking spaces.
+        // Lua searches the original space-separated names.
+        preferred[index] =
+            preferred_mods_text_from(profile, scroll_speed[index]).replace('\u{00a0}', " ");
+    }
+    let context = |player| PlayerContext {
+        is_p2: side(player) == 1,
+        preferred: preferred.each_ref().map(String::as_str),
+    };
     gameplay_noteskin_assets_with_loaders(
-        cols_per_player,
+        session.play_style.cols_per_player(),
         num_players,
         runtime_profiles,
         song_dir,
         song_skins,
         first_beat,
-        noteskin::load_itg_skin_cached,
-        noteskin::load_song_skin,
+        |style, skin, player| noteskin::load_itg_skin_for_player(style, skin, context(player)),
+        |style, dir, skin, player| {
+            noteskin::load_song_skin_for_player(style, dir, skin, context(player))
+        },
     )
 }
 
@@ -219,8 +239,8 @@ fn gameplay_noteskin_assets_with_loaders(
     song_dir: &Path,
     song_skins: &[Option<String>; MAX_PLAYERS],
     first_beat: f32,
-    mut load_itg: impl FnMut(&Style, &str) -> Result<Arc<Noteskin>, String>,
-    mut load_song: impl FnMut(&Style, &Path, &str, &str) -> Result<Arc<Noteskin>, String>,
+    mut load_itg: impl FnMut(&Style, &str, usize) -> Result<Arc<Noteskin>, String>,
+    mut load_song: impl FnMut(&Style, &Path, &str, usize) -> Result<Arc<Noteskin>, String>,
 ) -> GameplayNoteskinAssets {
     use deadsync_noteskin::runtime::SkinPart;
     let style = Style {
@@ -234,12 +254,7 @@ fn gameplay_noteskin_assets_with_loaders(
             return None;
         }
         if let Some(skin) = &song_skins[player] {
-            match load_song(
-                &style,
-                song_dir,
-                skin,
-                &runtime_profiles[player].scroll_option.to_string(),
-            ) {
+            match load_song(&style, song_dir, skin, player) {
                 Ok(skin) => return Some(skin),
                 Err(error) => deadlib_log::warn!(
                     "Cannot load chart noteskin '{skin}': {error}; keeping the player's skin"
@@ -250,10 +265,12 @@ fn gameplay_noteskin_assets_with_loaders(
         let mut options = profile.current_player_options();
         profile_data::migrate_noteskin_parts(&mut options);
         let skin = options.noteskin.as_str();
-        let mut result = load_itg(&style, skin)
+        let mut result = load_itg(&style, skin, player)
             .or_else(|error| {
-                deadlib_log::warn!("Cannot load noteskin '{skin}': {error}; using the bundled default");
-                load_itg(&style, profile_data::NoteSkin::DEFAULT_NAME)
+                deadlib_log::warn!(
+                    "Cannot load noteskin '{skin}': {error}; using the bundled default"
+                );
+                load_itg(&style, profile_data::NoteSkin::DEFAULT_NAME, player)
             })
             .ok()?;
         for (part, selection) in [
@@ -272,7 +289,7 @@ fn gameplay_noteskin_assets_with_loaders(
             if selection.is_none_choice() {
                 continue;
             }
-            match load_itg(&style, selection.as_str()) {
+            match load_itg(&style, selection.as_str(), player) {
                 Ok(source) => Arc::make_mut(&mut result).apply_part(&source, part),
                 Err(error) => deadlib_log::warn!(
                     "Cannot load {part:?} from '{selection}': {error}; using the base component"

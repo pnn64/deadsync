@@ -325,7 +325,7 @@ fn preferred_mods_text_key(
 }
 
 #[inline(always)]
-fn preferred_mods_text_from(
+pub(crate) fn preferred_mods_text_from(
     profile: &profile_data::Profile,
     scroll_speed: ScrollSpeedSetting,
 ) -> Arc<str> {
