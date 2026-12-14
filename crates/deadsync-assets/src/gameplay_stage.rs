@@ -358,8 +358,8 @@ pub fn prepare_gameplay_stage(
         None
     });
     let noteskin_assets = gameplay_noteskin_assets(
-        cols_per_player,
-        num_players,
+        &session,
+        &scroll_speed,
         &runtime_profiles,
         song.simfile_path.parent().unwrap_or_else(|| Path::new(".")),
         &startup.noteskins,

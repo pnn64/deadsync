@@ -760,10 +760,61 @@ pub fn receptor_reverse_state(script: &str) -> ReceptorReverseState {
     out
 }
 
+/// Native Init places a press light once at load. Its alpha, zoom and blend
+/// already seed `ReceptorGlowBehavior`, so keep only the 2D placement. Tweens
+/// are dropped: Init has finished long before the first press.
+#[must_use]
+pub fn receptor_glow_placement_command(init: &str) -> Option<String> {
+    let init = normalized_script_command(init);
+    let mut out = String::new();
+    for raw_token in init.split(';') {
+        let token = raw_token.trim();
+        if split_script_token(token).is_some_and(|token| {
+            matches!(
+                token.command(),
+                ScriptCommand::X
+                    | ScriptCommand::Y
+                    | ScriptCommand::AddX
+                    | ScriptCommand::AddY
+                    | ScriptCommand::RotationZ
+                    | ScriptCommand::AddRotationZ
+                    | ScriptCommand::VertAlign
+                    | ScriptCommand::VAlign
+            )
+        }) {
+            if !out.is_empty() {
+                out.push(';');
+            }
+            out.push_str(token);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn glow_placement_keeps_position_rotation_and_alignment_only() {
+        assert_eq!(
+            receptor_glow_placement_command(
+                "valign,1;diffusealpha,0;zoom,0.8;blend,'BlendMode_Add';addrotationz,180"
+            )
+            .as_deref(),
+            Some("valign,1;addrotationz,180")
+        );
+        assert_eq!(
+            receptor_glow_placement_command("function(self) self:y(-4):linear(0.1):addy(2) end")
+                .as_deref(),
+            Some("y,-4;addy,2")
+        );
+        assert_eq!(
+            receptor_glow_placement_command("diffusealpha,0;zoom,1"),
+            None
+        );
+    }
 
     #[test]
     fn beat_fade_glow_matches_pump_receptor_update() {

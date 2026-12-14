@@ -31,6 +31,7 @@ mod zmod;
 
 pub use prewarm::prewarm_text;
 pub use text::preferred_mods_text;
+pub(crate) use text::preferred_mods_text_from;
 use text::{
     cached_int_i32, error_bar_text_label, offset_ms_text, zmod_measure_counter_text,
     zmod_run_timer_fmt,

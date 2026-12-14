@@ -2195,6 +2195,15 @@ pub fn itg_receptor_column<T: Clone>(
         step_behaviors =
             step_behaviors.with_press_lift(behavior("presscommand"), behavior("liftcommand"));
     }
+    let mut glow = visuals.glow;
+    if let Some(glow) = glow.as_mut()
+        && let Some(placement) = layer_commands
+            .get(1)
+            .and_then(|commands| commands.get("initcommand"))
+            .and_then(|init| receptor::receptor_glow_placement_command(init))
+    {
+        apply_init(glow, &placement);
+    }
     let (off_reverse, glow_reverse) = receptor::itg_receptor_reverse_behaviors(&layer_commands);
     let (idle_glow_layer, idle_glow_reverse, idle_glow) =
         if let Some([_, idle, _]) = idle_glow_layer {
@@ -2218,7 +2227,7 @@ pub fn itg_receptor_column<T: Clone>(
         };
     Some(ItgReceptorColumn {
         off,
-        glow: visuals.glow,
+        glow,
         idle_glow_layer,
         overlays: {
             let (off, glow, idle) = receptor_layer_indices(layers);

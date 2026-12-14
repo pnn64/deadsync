@@ -8987,8 +8987,8 @@ return Def.ActorFrame{}
                                 &session,
                             );
                         let noteskin_assets = gameplay_noteskin_assets(
-                            session.play_style.cols_per_player(),
-                            session.play_style.player_count(),
+                            &session,
+                            &scroll_speed,
                             &runtime_profiles,
                             song.simfile_path.parent().expect("song directory"),
                             &[None, None],

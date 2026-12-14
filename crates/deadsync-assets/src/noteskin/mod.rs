@@ -11,6 +11,7 @@ use self::texture::{
 };
 #[cfg(test)]
 use self::texture::{itg_apply_state_properties_from_script, itg_register_texture_dims_for_path};
+use deadsync_noteskin::compiler::PlayerContext;
 use deadsync_noteskin::pack::{self, InstalledPack, Selection};
 use deadsync_noteskin::runtime::SkinParts;
 pub use deadsync_noteskin::{
@@ -87,6 +88,7 @@ pub fn clear_itg_runtime_caches() {
         cache.clear();
     }
     noteskin_itg::clear_data_cache();
+    noteskin_compiler::clear_source_cache();
     noteskin_itg::clear_lookup_caches();
     texture::clear_source_caches();
     *NOTESKIN_ROOTS
@@ -253,10 +255,19 @@ pub fn load_song_skin(
     skin: &str,
     player_options: &str,
 ) -> Result<Arc<Noteskin>, String> {
+    load_song_skin_for_player(style, song_dir, skin, player_options.into())
+}
+
+pub(crate) fn load_song_skin_for_player(
+    style: &Style,
+    song_dir: &Path,
+    skin: &str,
+    player: PlayerContext<'_>,
+) -> Result<Arc<Noteskin>, String> {
     let game = style.game_name();
     let roots = noteskin_roots();
     if is_pack_skin(skin) {
-        return load_itg_skin_cached(style, skin);
+        return load_itg_skin_for_player(style, skin, player);
     }
     let data = match noteskin_itg::load_noteskin_data_cached_from_roots(&roots, game, skin) {
         Some(data) => data,
@@ -266,9 +277,43 @@ pub fn load_song_skin(
     };
     // A loader can select different assets from the player's options. Keep
     // that compiled selection per play even when the source skin is installed.
-    let bundle = noteskin_compiler::compile_data(game, &data, "", player_options)?;
-    load_itg_sprite_noteskin_parts_compiled(&data, style, &bundle.loader, &bundle.actors, None)
+    load_player_skin(style, &data, player)
+}
+
+fn load_player_skin(
+    style: &Style,
+    data: &noteskin_itg::NoteskinData,
+    player: PlayerContext<'_>,
+) -> Result<Arc<Noteskin>, String> {
+    let bundle = noteskin_compiler::compile_data_for_player(style.game_name(), data, "", player)?;
+    load_itg_sprite_noteskin_parts_compiled(data, style, &bundle.loader, &bundle.actors, None)
         .map(Arc::new)
+}
+
+/// Keep player-dependent results local to this play. Ordinary skins still
+/// share the full runtime with previews, other parts and other players.
+pub(crate) fn load_itg_skin_for_player(
+    style: &Style,
+    skin: &str,
+    player: PlayerContext<'_>,
+) -> Result<Arc<Noteskin>, String> {
+    let cache = ITG_SKIN_CACHE.get_or_init(noteskin_itg::ItgSkinRuntimeCache::default);
+    if let Some(pack) = pack_catalog().iter().find(|pack| pack.skin(skin).is_some()) {
+        let selection = Selection::parse(skin).map_err(|e| e.to_string())?;
+        let (mut data, key) = resolve_pack_skin(pack, &selection, style)?;
+        if noteskin_compiler::uses_player(style.game_name(), &data)? {
+            data.name = key;
+            return load_player_skin(style, &data, player);
+        }
+        return cache.get_or_load(style, &key, || load_resolved_pack(data, &key, style, None));
+    }
+    load_from_roots(style, skin, |root, game, name| {
+        let data = noteskin_itg::load_noteskin_data_cached(root, game, name)?;
+        if noteskin_compiler::uses_player(game, &data)? {
+            return load_player_skin(style, &data, player);
+        }
+        cache.get_or_load(style, skin, || load_itg(root, game, name, style))
+    })
 }
 
 fn load_itg_skin_parts(
@@ -280,21 +325,28 @@ fn load_itg_skin_parts(
         let selection = Selection::parse(skin).map_err(|e| e.to_string())?;
         return load_pack_skin_parts(pack, &selection, style, parts);
     }
-    let roots = noteskin_roots();
-    let game = style.game_name();
-    let loaded = noteskin_itg::load_itg_skin_from_roots(&roots, game, skin, |root, game, skin| {
+    load_from_roots(style, skin, |root, game, skin| {
         load_itg_parts(root, game, skin, style, parts)
     })
-    .or_else(|requested_error| {
-        if game == "pump" {
-            noteskin_itg::load_itg_default_from_roots(&roots, game, |root, game, skin| {
-                load_itg_parts(root, game, skin, style, parts)
-            })
-            .map_err(|_| requested_error)
-        } else {
-            Err(requested_error)
-        }
-    })?;
+}
+
+fn load_from_roots<T>(
+    style: &Style,
+    skin: &str,
+    mut load: impl FnMut(&Path, &str, &str) -> Result<T, String>,
+) -> Result<T, String> {
+    let roots = noteskin_roots();
+    let game = style.game_name();
+    let loaded = noteskin_itg::load_itg_skin_from_roots(&roots, game, skin, &mut load).or_else(
+        |requested_error| {
+            if game == "pump" {
+                noteskin_itg::load_itg_default_from_roots(&roots, game, load)
+                    .map_err(|_| requested_error)
+            } else {
+                Err(requested_error)
+            }
+        },
+    )?;
     if loaded.used_default_fallback {
         warn!(
             "ITG noteskin '{skin}' unavailable; using {game}/{} fallback",
@@ -318,6 +370,15 @@ fn load_pack_skin_parts(
     style: &Style,
     parts: Option<SkinParts>,
 ) -> Result<Noteskin, String> {
+    let (data, runtime_name) = resolve_pack_skin(pack, selection, style)?;
+    load_resolved_pack(data, &runtime_name, style, parts)
+}
+
+fn resolve_pack_skin(
+    pack: &InstalledPack,
+    selection: &Selection,
+    style: &Style,
+) -> Result<(noteskin_itg::NoteskinData, String), String> {
     if style.game_name() != "dance" {
         return Err("this noteskin pack only supports dance".into());
     }
@@ -325,9 +386,18 @@ fn load_pack_skin_parts(
         .resolve(selection, &noteskin_roots())
         .map_err(|e| e.to_string())?;
     let runtime_name = std::mem::replace(&mut data.name, pack.compiler_key(selection));
+    Ok((data, runtime_name))
+}
+
+fn load_resolved_pack(
+    mut data: noteskin_itg::NoteskinData,
+    runtime_name: &str,
+    style: &Style,
+    parts: Option<SkinParts>,
+) -> Result<Noteskin, String> {
     let bundle =
         noteskin_compiler::load_or_compile(&crate::paths().noteskin_cache, "dance", &data)?;
-    data.name = runtime_name;
+    runtime_name.clone_into(&mut data.name);
     load_itg_sprite_noteskin_parts_compiled(&data, style, &bundle.loader, &bundle.actors, parts)
 }
 
@@ -3309,6 +3379,66 @@ Bones: 0
         assert!((behavior.duration - 0.11).abs() <= 1e-6);
         assert!((behavior.sample_zoom(behavior.duration) - 0.75).abs() <= 1e-6);
         assert!((behavior.sample_zoom(0.0) - 1.0).abs() <= 1e-6);
+
+        clear_itg_runtime_caches();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reverse_guarded_receptor_follows_the_loading_sides_preferred_mods() {
+        init_asset_paths();
+        clear_itg_runtime_caches();
+        let style = Style {
+            num_cols: 4,
+            num_players: 1,
+        };
+        let (neutral, root) = load_fixture_itg_skin(
+            &style,
+            "reverse-guard",
+            &[
+                "Down Tap Note.png",
+                "_staticbg_inner.png",
+                "a.png",
+                "_Down Receptor Go 4x1.png",
+            ],
+        );
+        let data = noteskin_itg::load_noteskin_data(&root, "dance", "reverse-guard").unwrap();
+        assert!(super::noteskin_compiler::uses_player("dance", &data).unwrap());
+        // Only P2 prefers Reverse. Each side must see its own mods string.
+        let preferred = ["1.5x, Split", "2x, Reverse"];
+        let player = |is_p2| {
+            super::load_player_skin(&style, &data, super::PlayerContext { is_p2, preferred })
+                .unwrap()
+        };
+        for (label, skin, reverse) in [
+            ("neutral", Arc::new(neutral), false),
+            ("P1", player(false), false),
+            ("P2", player(true), true),
+        ] {
+            // Without Reverse, IIDX turns the whole receptor so its lane
+            // background and key beam extend down from the top receptors.
+            let turn = if reverse { 0.0 } else { 180.0 };
+            for col in 0..4 {
+                let target = &skin.receptor_off[col];
+                let beam = skin.receptor_glow[col].as_ref().unwrap();
+                let lane = &skin.receptor_overlays[col][0].slot;
+                assert!(target.texture_key().contains("Receptor Go"));
+                assert!(beam.texture_key().ends_with("/a.png"));
+                assert!(lane.texture_key().contains("_staticbg_inner"));
+                for (name, slot, valign) in [
+                    ("target", target, 0.5),
+                    ("beam", beam, 1.0),
+                    ("lane", lane, 1.0),
+                ] {
+                    let draw = slot.model_draw_at(0.0, 0.0);
+                    assert_eq!(draw.rot[2], turn, "{label} {name} col {col}");
+                    assert_eq!(draw.vert_align, valign, "{label} {name} col {col}");
+                }
+                // Press/Lift own the beam's alpha; Init's diffusealpha(0)
+                // must not also hide the placed sprite.
+                assert_eq!(beam.model_draw_at(0.0, 0.0).tint[3], 1.0);
+            }
+        }
 
         clear_itg_runtime_caches();
         let _ = fs::remove_dir_all(root);

@@ -6,10 +6,10 @@ use crate::{
     compiled::{CompiledActorFile, CompiledLoaderEntry, CompiledNoteskinBundle},
     itg as noteskin_itg,
 };
-use deadlib_hash::Xxh64;
-use deadlib_lua::{Error, HostCall, HostFunction, Root, Value as LuaValue, Vm};
-use deadlib_log::{info, warn};
 use deadlib_collection::SmallVec;
+use deadlib_hash::Xxh64;
+use deadlib_log::{info, warn};
+use deadlib_lua::{Error, HostCall, HostFunction, Root, Value as LuaValue, Vm};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
@@ -19,8 +19,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::{LazyLock, Mutex};
 
-const COMPILER_VERSION: u32 = 32;
-static COMPILED_HASH_CACHE: LazyLock<Mutex<HashMap<String, String>>> =
+const COMPILER_VERSION: u32 = 33;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceHash {
+    hash: String,
+    uses_player: bool,
+}
+
+static COMPILED_HASH_CACHE: LazyLock<Mutex<HashMap<String, SourceHash>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 const PUMP_BUTTONS: [&str; 5] = ["DownLeft", "UpLeft", "Center", "UpRight", "DownRight"];
 const DANCE_BUTTONS: [&str; 4] = ["Left", "Down", "Up", "Right"];
@@ -97,21 +104,23 @@ pub fn ensure_compiled(
     game: &str,
     data: &noteskin_itg::NoteskinData,
 ) -> Result<CompileOutcome, String> {
-    if let Some(path) = cached_bundle_path(cache_dir, game, &data.name)
-        && noteskin_compiled::load_compiled_bundle(&path).is_some()
-    {
-        return Ok(CompileOutcome::Reused);
-    }
-    let source_hash = source_hash(game, data)?;
-    remember_source_hash(game, &data.name, &source_hash);
+    prepare_bundle(cache_dir, game, data).map(|(outcome, _)| outcome)
+}
+
+fn prepare_bundle(
+    cache_dir: &Path,
+    game: &str,
+    data: &noteskin_itg::NoteskinData,
+) -> Result<(CompileOutcome, CompiledNoteskinBundle), String> {
+    let source_hash = cached_source_hash(game, data)?.hash;
     let path = compiled_bundle_path(cache_dir, game, &data.name, &source_hash);
-    if noteskin_compiled::load_compiled_bundle(&path).is_some() {
-        return Ok(CompileOutcome::Reused);
+    if let Some(bundle) = noteskin_compiled::load_compiled_bundle(&path) {
+        return Ok((CompileOutcome::Reused, bundle));
     }
     info!("compiling noteskin cache for '{game}/{}'", data.name);
     let bundle = compile_data(game, data, &source_hash, "")?;
     noteskin_compiled::save_compiled_bundle(&path, &bundle)?;
-    Ok(CompileOutcome::Built)
+    Ok((CompileOutcome::Built, bundle))
 }
 
 #[must_use]
@@ -129,21 +138,14 @@ pub fn load_or_compile(
     game: &str,
     data: &noteskin_itg::NoteskinData,
 ) -> Result<CompiledNoteskinBundle, String> {
-    if let Some(bundle) = load_compiled(cache_dir, game, data) {
-        return Ok(bundle);
-    }
-    ensure_compiled(cache_dir, game, data).map_err(|err| {
-        format!(
-            "failed to compile noteskin cache for '{game}/{}': {err}",
-            data.name
-        )
-    })?;
-    load_compiled(cache_dir, game, data).ok_or_else(|| {
-        format!(
-            "compiled noteskin cache missing for '{game}/{}' after successful compilation",
-            data.name
-        )
-    })
+    prepare_bundle(cache_dir, game, data)
+        .map(|(_, bundle)| bundle)
+        .map_err(|err| {
+            format!(
+                "failed to compile noteskin cache for '{game}/{}': {err}",
+                data.name
+            )
+        })
 }
 
 pub fn compile_all_itg_caches_with_progress<F>(
@@ -208,7 +210,7 @@ fn cached_bundle_path(cache_dir: &Path, game: &str, skin: &str) -> Option<PathBu
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key)
-        .cloned()?;
+        .map(|source| source.hash.clone())?;
     Some(compiled_bundle_path(cache_dir, game, skin, &hash))
 }
 
@@ -216,12 +218,34 @@ fn compiled_bundle_path(cache_dir: &Path, game: &str, skin: &str, source_hash: &
     noteskin_compiled::compiled_bundle_path(cache_dir, game, skin, source_hash)
 }
 
-fn remember_source_hash(game: &str, skin: &str, source_hash: &str) {
-    let key = compiled_hash_cache_key(game, skin);
+fn cached_source_hash(game: &str, data: &noteskin_itg::NoteskinData) -> Result<SourceHash, String> {
+    let key = compiled_hash_cache_key(game, &data.name);
+    if let Some(source) = COMPILED_HASH_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(source.clone());
+    }
+    let source = source_hash(game, data)?;
     COMPILED_HASH_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, source_hash.to_string());
+        .insert(key, source.clone());
+    Ok(source)
+}
+
+/// A player-dependent loader must run with the stage's options, even if a
+/// preview or the startup compiler has already populated the neutral cache.
+pub fn uses_player(game: &str, data: &noteskin_itg::NoteskinData) -> Result<bool, String> {
+    Ok(cached_source_hash(game, data)?.uses_player)
+}
+
+pub fn clear_source_cache() {
+    COMPILED_HASH_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 fn compiled_hash_cache_key(game: &str, skin: &str) -> String {
@@ -235,7 +259,7 @@ fn compiled_hash_cache_key(game: &str, skin: &str) -> String {
     key
 }
 
-fn source_hash(game: &str, data: &noteskin_itg::NoteskinData) -> Result<String, String> {
+fn source_hash(game: &str, data: &noteskin_itg::NoteskinData) -> Result<SourceHash, String> {
     let sources = labeled_source_paths(data, source_paths(data));
     let mut hasher = Xxh64::default();
     hasher.write_u32(noteskin_compiled::CACHE_SCHEMA_VERSION);
@@ -243,6 +267,7 @@ fn source_hash(game: &str, data: &noteskin_itg::NoteskinData) -> Result<String, 
     hasher.write(game.as_bytes());
     hasher.write(data.name.as_bytes());
     let mut bytes = Vec::new();
+    let mut uses_player = false;
     for (label, path) in sources {
         hasher.write(label.as_bytes());
         bytes.clear();
@@ -250,8 +275,24 @@ fn source_hash(game: &str, data: &noteskin_itg::NoteskinData) -> Result<String, 
             .and_then(|mut file| file.read_to_end(&mut bytes))
             .map_err(|err| format!("failed to read '{}' for hashing: {err}", path.display()))?;
         hasher.write(&bytes);
+        // Check the whole fallback chain during the existing source read.
+        // Covers Var "Player", GetPlayerState and GetPlayerOptionsString.
+        if !uses_player
+            && label.ends_with(".lua")
+            && let Ok(lua) = std::str::from_utf8(&bytes)
+            && lua.contains("Player")
+        {
+            // Ordinary actor callbacks (e.g. the Pump beat receptor) can
+            // reference a player without changing the compiled selection.
+            uses_player = lua.contains("GetPlayerOptionsString")
+                || ((label.ends_with("/noteskin.lua") || uses_actor_var(lua, "Color"))
+                    && (lua.contains("GetPlayerState") || uses_actor_var(lua, "Player")));
+        }
     }
-    Ok(format!("{:016x}", hasher.finish()))
+    Ok(SourceHash {
+        hash: format!("{:016x}", hasher.finish()),
+        uses_player,
+    })
 }
 
 fn labeled_source_paths(
@@ -347,14 +388,9 @@ fn noteskin_paths(data: &noteskin_itg::NoteskinData) -> Vec<PathBuf> {
     out
 }
 
-fn compile_actor_files_with(
+fn compile_actor_files(
     data: &noteskin_itg::NoteskinData,
-    mut color_paths: impl FnMut(
-        &str,
-        Option<&str>,
-        crate::Quantization,
-        &mut noteskin_actor::ItgLuaActorDecl,
-    ) -> Result<(), String>,
+    session: &mut Session,
 ) -> Result<Vec<CompiledActorFile>, String> {
     let mut out = Vec::new();
     for dir in &data.search_dirs {
@@ -376,6 +412,23 @@ fn compile_actor_files_with(
             let Some(key) = noteskin_compiled::actor_manifest_key_for_dir(dir, &path) else {
                 continue;
             };
+            let content = noteskin_actor::resolve_player_guards(&content, |expr| {
+                if !uses_actor_var(expr, "Player") {
+                    return None;
+                }
+                session
+                    .scoped(|session| {
+                        let query =
+                            session.compile(&format!("return ({expr})"), "=(noteskin options)")?;
+                        Ok(session.call(query, &[])?.is_truthy())
+                    })
+                    .ok()
+            })
+            .unwrap_or(content);
+            let mut color_paths =
+                |button: Option<&str>, color, decl: &mut noteskin_actor::ItgLuaActorDecl| {
+                    session.scoped(|session| session.color_paths(&content, button, color, decl))
+                };
             let uses_button = uses_actor_var(&content, "Button");
             let uses_color = uses_actor_var(&content, "Color");
             let buttons: Vec<_> = if uses_button {
@@ -394,7 +447,7 @@ fn compile_actor_files_with(
                 if uses_color {
                     for color in crate::Quantization::ALL {
                         let mut variant = decl.clone();
-                        color_paths(&content, button, color, &mut variant).map_err(|err| {
+                        color_paths(button, color, &mut variant).map_err(|err| {
                             format!(
                                 "failed to compile '{}' ({}, {}): {err}",
                                 path.display(),
@@ -420,7 +473,7 @@ fn compile_actor_files_with(
             if uses_button {
                 let mut decl = noteskin_actor::parse_actor_decl(&content, &data.metrics);
                 if uses_color {
-                    color_paths(&content, None, crate::Quantization::Q4th, &mut decl)
+                    color_paths(None, crate::Quantization::Q4th, &mut decl)
                         .map_err(|err| format!("failed to compile '{}': {err}", path.display()))?;
                 }
                 out.push(CompiledActorFile { key, decl });
@@ -1069,6 +1122,22 @@ mod resource_perf;
 
 type CompileResult<T> = std::result::Result<T, String>;
 
+/// Preferred modifier strings are indexed by physical side, even for solo P2.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlayerContext<'a> {
+    pub is_p2: bool,
+    pub preferred: [&'a str; 2],
+}
+
+impl<'a> From<&'a str> for PlayerContext<'a> {
+    fn from(options: &'a str) -> Self {
+        Self {
+            is_p2: false,
+            preferred: [options, ""],
+        }
+    }
+}
+
 /// Compile an isolated skin without consulting or populating the session cache.
 /// An empty source hash is suitable for a song-lifetime, in-memory bundle.
 pub fn compile_data(
@@ -1077,8 +1146,17 @@ pub fn compile_data(
     source_hash: &str,
     player_options: &str,
 ) -> CompileResult<CompiledNoteskinBundle> {
+    compile_data_for_player(game, data, source_hash, player_options.into())
+}
+
+pub fn compile_data_for_player(
+    game: &str,
+    data: &noteskin_itg::NoteskinData,
+    source_hash: &str,
+    player: PlayerContext<'_>,
+) -> CompileResult<CompiledNoteskinBundle> {
     let mut session = Session::new()?;
-    session.install(game, data, player_options)?;
+    session.install(game, data, player)?;
     let mut current = LuaValue::Nil;
     let mut colors = false;
     let scripts = noteskin_paths(data);
@@ -1103,9 +1181,7 @@ pub fn compile_data(
         table(current)?;
     }
     let entries = session.entries(current, game, data, colors)?;
-    let files = compile_actor_files_with(data, |content, button, color, decl| {
-        session.scoped(|session| session.color_paths(content, button, color, decl))
-    })?;
+    let files = compile_actor_files(data, &mut session)?;
     Ok(CompiledNoteskinBundle {
         version: noteskin_compiled::CACHE_SCHEMA_VERSION,
         game: game.into(),
@@ -1291,7 +1367,7 @@ impl Session {
         &mut self,
         game: &str,
         data: &noteskin_itg::NoteskinData,
-        options: &str,
+        context: PlayerContext<'_>,
     ) -> CompileResult<()> {
         let globals = self.globals;
         // Match the safe standard-library subset previously opened by Lua::new.
@@ -1315,20 +1391,35 @@ impl Session {
         self.vm
             .raw_table_set(table(loaders)?, LuaValue::Number(4.0), LuaValue::Nil)
             .map_err(error)?;
-        let player = self.table()?;
-        let options = self.string(options)?;
-        self.bind(
-            player,
-            "GetPlayerOptionsString",
-            Binding::Constant,
-            &[options],
-        )?;
+        let numbers = [
+            self.string("PlayerNumber_P1")?,
+            self.string("PlayerNumber_P2")?,
+        ];
+        self.put(globals, "PLAYER_1", numbers[0])?;
+        self.put(globals, "PLAYER_2", numbers[1])?;
+        let mut players = [LuaValue::Nil; 2];
+        for (player, options) in players.iter_mut().zip(context.preferred) {
+            *player = self.table()?;
+            let options = self.string(options)?;
+            self.bind(
+                *player,
+                "GetPlayerOptionsString",
+                Binding::Constant,
+                &[options],
+            )?;
+        }
+        let side = usize::from(context.is_p2);
         let current_game = self.table()?;
         let game = self.string(&game.trim().to_ascii_lowercase())?;
         self.bind(current_game, "GetName", Binding::Constant, &[game])?;
         let state = self.table()?;
         self.bind(state, "GetCurrentGame", Binding::Constant, &[current_game])?;
-        self.bind(state, "GetPlayerState", Binding::Constant, &[player])?;
+        self.bind(
+            state,
+            "GetPlayerState",
+            Binding::PlayerState,
+            &[players[0], players[1], players[side]],
+        )?;
         self.put(globals, "GAMESTATE", state)?;
         let theme = self.table()?;
         let empty = self.string("")?;
@@ -1369,7 +1460,7 @@ impl Session {
         self.bind(actor_mt, "__concat", Binding::Identity, &[])?;
         let make_actor = self.callback(make_actor, &[actor_mt, self.setmetatable])?;
         let load_actor = self.bind(globals, "LoadActor", Binding::LoadActor, &[make_actor])?;
-        self.bind(globals, "Var", Binding::Var, &[globals])?;
+        self.bind(globals, "Var", Binding::Var, &[globals, numbers[side]])?;
         self.bind(globals, "cmd", Binding::Constant, &[LuaValue::Nil])?;
         let noteskin = self.table()?;
         let data = Arc::new(data.clone());
@@ -1649,6 +1740,7 @@ mod session_tests;
 #[derive(Clone)]
 enum Binding {
     Constant,
+    PlayerState,
     Identity,
     Actor,
     Sprite,
@@ -1765,6 +1857,21 @@ fn dispatch(call: &mut HostCall<'_>) -> HostResult {
     let first = argument(call, 0);
     match binding {
         Binding::Constant => call.push(call.captures()[0]),
+        Binding::PlayerState => {
+            // ITGmania's LuaXType also accepts zero-based indices and short
+            // names. Preserve the loading side for callers omitting the ID.
+            let side = match argument(call, 1) {
+                LuaValue::Number(0.0) => 0,
+                LuaValue::Number(1.0) => 1,
+                LuaValue::String(id) => match call.string_bytes(id) {
+                    Some(b"PlayerNumber_P1" | b"P1" | b"p1") => 0,
+                    Some(b"PlayerNumber_P2" | b"P2" | b"p2") => 1,
+                    _ => 2,
+                },
+                _ => 2,
+            };
+            call.push(call.captures()[side])
+        }
         Binding::Identity => {
             host_table(call, first)?;
             call.push(first)
@@ -1832,7 +1939,7 @@ fn dispatch(call: &mut HostCall<'_>) -> HostResult {
                     let value = field(call, globals, "__itg_sprite_only").unwrap_or(LuaValue::Nil);
                     LuaValue::Boolean(!matches!(value, LuaValue::Nil | LuaValue::Boolean(false)))
                 }
-                "Player" => LuaValue::Number(0.),
+                "Player" => call.captures()[1],
                 _ => LuaValue::Nil,
             };
             call.push(value)

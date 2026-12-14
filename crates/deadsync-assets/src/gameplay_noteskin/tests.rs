@@ -69,7 +69,6 @@ fn chart_override_precedes_profile_parts_and_retimes_only_the_play_copy() {
     let mut profiles = profiles();
     profiles[0].noteskin = profile_data::NoteSkin::new("unused-base");
     profiles[0].arrow_noteskin = Some(profile_data::NoteSkin::new("unused-arrows"));
-    let expected_options = profiles[0].scroll_option.to_string();
     let mut source = skin(3.0);
     source.receptor_off = vec![slot(-4.0), noteskin::test_model_slot(), slot(2.0)];
     let source = Arc::new(source);
@@ -80,12 +79,12 @@ fn chart_override_precedes_profile_parts_and_retimes_only_the_play_copy() {
         Path::new("songs/chart-a"),
         &[Some("chart-owned".to_owned()), Some("inactive".to_owned())],
         20.0,
-        |_, skin| panic!("a successful chart override must skip profile skin {skin}"),
-        |style, song_dir, skin, options| {
+        |_, skin, _| panic!("a successful chart override must skip profile skin {skin}"),
+        |style, song_dir, skin, player| {
             assert_eq!((style.num_cols, style.num_players), (4, 1));
             assert_eq!(song_dir, Path::new("songs/chart-a"));
             assert_eq!(skin, "chart-owned");
-            assert_eq!(options, expected_options);
+            assert_eq!(player, 0);
             Ok(source.clone())
         },
     );
@@ -134,7 +133,8 @@ fn failed_chart_and_profile_skins_keep_fallback_order_and_skip_missing_parts() {
             Path::new("songs/chart-b"),
             &[Some("missing-chart".to_owned()), None],
             0.0,
-            |style, skin| {
+            |style, skin, player| {
+                assert_eq!(player, 0);
                 assert_eq!((style.num_cols, style.num_players), (8, 1));
                 calls.borrow_mut().push(format!("skin:{skin}"));
                 if skin == profile_data::NoteSkin::DEFAULT_NAME && fallback_available {
@@ -195,7 +195,8 @@ fn legacy_component_migration_respects_explicit_choices_and_base_geometry() {
         Path::new("."),
         &[None, None],
         0.0,
-        |_, skin| {
+        |_, skin, player| {
+            assert_eq!(player, 0);
             calls.push(skin.to_owned());
             Ok(if skin == "workshop" {
                 base.clone()
@@ -267,7 +268,8 @@ fn active_player_limits_do_not_load_or_copy_inactive_skins() {
             Path::new("."),
             &[None, None],
             0.0,
-            |style, skin| {
+            |style, skin, player| {
+                assert_eq!(player, calls.len());
                 assert_eq!((style.num_cols, style.num_players), (5, 1));
                 calls.push(skin.to_owned());
                 Ok(if skin == "p1" {
