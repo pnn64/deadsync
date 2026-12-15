@@ -3105,6 +3105,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn stored_and_mixed_blocks_preserve_output_limits_and_prefixes() {
         use huffman_fixtures::{Codes, Wire};

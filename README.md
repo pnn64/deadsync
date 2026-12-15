@@ -210,13 +210,27 @@ The official Lua 5.1 suite and its runner in `crates/deadlib-lua/benches/` are
 retained for repeatable interpreter benchmarks. Comparator runtimes and timing
 reports remain temporary output.
 
+## Reference tests and benchmarks
+
+The main workspace resolves local crates and the pinned Git revisions of
+`rssp` and `null-or-die`. Its lockfile has no crates.io packages.
+Use `cargo test` for the main suite. Comparisons, fixtures and examples
+that require external crates run in the [reference workspace](tools/reference-tests/README.md).
+From the repository root, prefix the usual Cargo arguments with
+`python tools/reference-tests/run.py` in place of `cargo` (Python 3.11+).
+
+```sh
+python tools/reference-tests/run.py test -p deadlib-net
+python tools/reference-tests/run.py run --release -p deadlib-collection --example compare
+```
+
 ## Full song Lua tests
 
 Run a full song Lua fixture with live progress and a final comparison tally:
 
 ```powershell
-cargo test --test full_song_lua Accendio
-cargo test --test full_song_lua -- --list
+python tools/reference-tests/run.py test --test full_song_lua Accendio
+python tools/reference-tests/run.py test --test full_song_lua -- --list
 ```
 
 Fixtures are consolidated under `tests/fixtures/full_song_lua` and compressed at

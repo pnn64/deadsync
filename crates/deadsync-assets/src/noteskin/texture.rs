@@ -1838,6 +1838,7 @@ fn build_mine_gradient_slot(colors: &[[f32; 4]]) -> SpriteSlot {
 mod contract_tests {
     use super::*;
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn model_material_loads_independent_secondary_animation() {
         crate::init_asset_paths();

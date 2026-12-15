@@ -610,6 +610,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn embedded_judgment_atlases_match_the_gameplay_frame_grids() {
         for flag in deadsync_config::theme::ThemeFlag::CHOICES {

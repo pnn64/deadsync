@@ -143,6 +143,7 @@ pub fn asset_manifest()
 
 pub mod screens;
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 #[path = "../../../tests/support/workshop_fixture.rs"]
 mod workshop_fixture;
@@ -168,6 +169,7 @@ mod tests {
             dirs.ensure_dirs_exist();
             let mut assets = dirs.asset_paths(None);
             let packs = dirs.data_dir.join("fixture-packs");
+            #[cfg(feature = "reference-tests")]
             crate::workshop_fixture::build_preview_workshop(&packs.join("workshop"), &dirs.exe_dir);
             assets.noteskin_pack_roots = vec![packs];
             deadsync_assets::init_paths(assets).expect("initialize fixture assets");

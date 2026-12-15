@@ -25,7 +25,7 @@ The MIT notice for the adapted portions of ebur128 is in
 ## Verification
 
 ```sh
-cargo test --release --locked -p deadlib-audio-loudness -p deadlib-audio-analysis -p deadsync-audio-replaygain
+python tools/reference-tests/run.py test --release --locked -p deadlib-audio-loudness -p deadlib-audio-analysis -p deadsync-audio-replaygain
 cargo tree --locked -p deadlib-audio-loudness -e normal
 cargo tree --locked -p deadsync-audio-replaygain -e normal
 ```
@@ -43,7 +43,7 @@ and compare the resulting playback gain bits.
 ## Paired performance benchmark
 
 ```sh
-cargo run --release --locked -p deadlib-audio-loudness --example compare -- 7 12
+python tools/reference-tests/run.py run --release --locked -p deadlib-audio-loudness --example compare -- 7 12
 ```
 
 The same generated PCM input and packet sizes feed both analyzers.

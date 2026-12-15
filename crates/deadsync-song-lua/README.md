@@ -70,6 +70,6 @@ application. `test-support` exposes fixture controls and observations. Native
 ITGmania snapshots provide independent regression expectations.
 
 ```sh
-cargo test --locked -p deadsync-song-lua --test production_routing
-cargo test --locked -p deadsync-song-lua --tests --features test-support --no-fail-fast -- --test-threads=1
+python tools/reference-tests/run.py test --locked -p deadsync-song-lua --test production_routing
+python tools/reference-tests/run.py test --locked -p deadsync-song-lua --tests --features test-support --no-fail-fast -- --test-threads=1
 ```

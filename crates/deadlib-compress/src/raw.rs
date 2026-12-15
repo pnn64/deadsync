@@ -139,6 +139,7 @@ impl<R: Read> Read for Reader<'_, R> {
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "deadlib-audio-decode-vorbis"
 version = "0.1.0"
 edition = "2024"
@@ -10,9 +11,68 @@ repository = "https://github.com/pnn64/deadsync"
 [dependencies]
 deadlib-audio-decode-ogg = { path = "../ogg", version = "0.1.0" }
 
-[dev-dependencies]
-ogg = "0.9.2"
-symphonia = { version = "=0.6.1", default-features = false, features = ["ogg", "vorbis"] }
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
+
+[[test]]
+name = "allocations"
+
+[[test]]
+name = "book_limit_streams"
+
+[[test]]
+name = "book_limits"
+
+[[test]]
+name = "codebook_float_packets"
+
+[[test]]
+name = "codebook_floats"
+
+[[test]]
+name = "configuration_parity"
+
+[[test]]
+name = "eos_clamping"
+
+[[test]]
+name = "floor_one_guards"
+
+[[test]]
+name = "floor_zero_parameters"
+
+[[test]]
+name = "legacy"
+
+[[test]]
+name = "libvorbis"
+
+[[test]]
+name = "lifecycle"
+
+[[test]]
+name = "nil_eos"
+
+[[test]]
+name = "preview"
+
+[[test]]
+name = "primitives"
+
+[[test]]
+name = "recovery"
+
+[[test]]
+name = "reference_seeking"
+
+[[test]]
+name = "residue_geometry"
+
+[[test]]
+name = "residue_tails"
+
+[[test]]
+name = "seek_eos"
+
+[[test]]
+name = "upstream"

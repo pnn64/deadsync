@@ -17,10 +17,11 @@ deadlib-serialize = { path = "../deadlib-serialize" }
 deadlib-hid = { path = "../deadlib-hid" }
 deadlib-serial = { path = "../deadlib-serial" }
 
-[dev-dependencies]
-tempfile = "3.27.0"
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

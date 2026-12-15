@@ -3137,15 +3137,20 @@ pub(crate) fn folders_needing_tags(index: &PackIndex, title: &str, artist: &str)
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[cfg(feature = "reference-tests")]
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(feature = "reference-tests")]
     use zip::write::SimpleFileOptions;
+    #[cfg(feature = "reference-tests")]
     use zip::{CompressionMethod, ZipWriter};
 
     const MAX: u64 = 64 * 1024 * 1024;
     const ETAG: &str = "\"pack-v1\"";
     const BOUNDARY: &str = "3d6b6a416f9b5";
+    #[cfg(feature = "reference-tests")]
     static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
+    #[cfg(feature = "reference-tests")]
     fn temp_dir(label: &str) -> PathBuf {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -3185,6 +3190,7 @@ mod tests {
         !crc
     }
 
+    #[cfg(feature = "reference-tests")]
     enum Item<'a> {
         Dir(&'a str),
         Stored(&'a str, &'a [u8]),
@@ -3192,10 +3198,12 @@ mod tests {
         Symlink(&'a str, &'a str),
     }
 
+    #[cfg(feature = "reference-tests")]
     fn build_zip(items: &[Item<'_>]) -> Vec<u8> {
         build_zip_with(items, |_| {})
     }
 
+    #[cfg(feature = "reference-tests")]
     fn build_zip_with(
         items: &[Item<'_>],
         finish: impl FnOnce(&mut ZipWriter<Cursor<Vec<u8>>>),
@@ -3414,25 +3422,30 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     /// A body that must never be read: the whole pack, sent where a range was
     /// asked for.
     struct Untouchable;
 
+    #[cfg(feature = "reference-tests")]
     impl Read for Untouchable {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             panic!("a body that should have been dropped unread was read");
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     /// Replies handed out in order, whatever was asked.
     struct Scripted(Vec<RangeReply>);
 
+    #[cfg(feature = "reference-tests")]
     impl Transport for Scripted {
         fn get(&mut self, _: &str, _: Option<&str>) -> Result<RangeReply, ArchiveError> {
             Ok(self.0.remove(0))
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     fn whole_file_reply(len: u64) -> RangeReply {
         RangeReply {
             status: 200,
@@ -3476,10 +3489,12 @@ mod tests {
         bytes[start as usize..end as usize].to_vec()
     }
 
+    #[cfg(feature = "reference-tests")]
     fn accept_all() -> impl FnMut(u64, u64) -> bool {
         |_, _| true
     }
 
+    #[cfg(feature = "reference-tests")]
     const SM_TEXT: &[u8] = b"#TITLE:Alpha;\n#ARTIST:Somebody;\n#MUSIC:alpha.ogg;\n#NOTES:\n";
 
     #[test]
@@ -3492,6 +3507,7 @@ mod tests {
         assert_eq!(tail_request_len(u32::MAX), 2 * 1024 * 1024);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn index_lists_entries_and_song_folders_in_directory_order() {
         let ogg = noise(5_000, 1);
@@ -3573,6 +3589,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     /// A pack whose first song sits well before the tail, and that song's
     /// chart.
     fn front_loaded() -> (Vec<u8>, Vec<u8>) {
@@ -3586,6 +3603,7 @@ mod tests {
         (bytes, chart)
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn entries_decode_from_exactly_their_own_bytes() {
         let (bytes, chart) = front_loaded();
@@ -3657,6 +3675,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     /// Forty folders of thirty files with long names: a central directory
     /// longer than the smallest first request.
     fn long_directory_pack() -> Vec<u8> {
@@ -3675,6 +3694,7 @@ mod tests {
         build_zip(&items)
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_central_directory_longer_than_the_tail_costs_one_more_request() {
         let bytes = long_directory_pack();
@@ -3704,6 +3724,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn zip64_records_are_read_the_way_the_crate_reads_them() {
         // The writer's zip64: an end record and its locator.
@@ -3747,6 +3768,7 @@ mod tests {
         assert_eq!(read_entry(&index, &[], 1, MAX).expect("audio"), audio);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_repeated_name_keeps_its_first_place_and_its_last_record() {
         let bytes = hand_zip(
@@ -3768,6 +3790,7 @@ mod tests {
         assert_eq!(index.folders[0].entries, vec![0, 1]);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn utf8_names_match_the_site_even_without_the_utf8_flag() {
         let bytes = hand_zip(
@@ -3897,6 +3920,7 @@ mod tests {
         assert!(server.requests.is_empty());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_changed_pack_or_an_ignored_range_is_reported_not_read() {
         let bytes = noise(300_000, 8);
@@ -4013,6 +4037,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         ));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn wave_aliases_are_indexed_and_fetched() {
         let wave = include_bytes!("../../../assets/sounds/tear.wav");
@@ -4059,6 +4084,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         fs::remove_dir_all(dir).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn one_entry_streams_to_a_file() {
         let (bytes, chart) = front_loaded();
@@ -4160,6 +4186,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         fs::remove_dir_all(dir).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     /// A pack whose banner is its own, at its root, which some of its songs'
     /// simfiles name one folder up. The banner is first and a filler follows
     /// it, so it lies outside the tail and has to be fetched.
@@ -4229,6 +4256,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_song_borrows_the_image_its_simfile_names_in_its_pack() {
         let mut server = FakeServer::new(borrowing_pack());
@@ -4279,6 +4307,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         assert_eq!(borrowed_banner(&index, folder("Borrows"), ""), None);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_borrowed_banner_is_fetched_into_the_staged_song() {
         let mut server = FakeServer::new(borrowing_pack());
@@ -4343,6 +4372,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "reference-tests")]
     fn song_pack() -> (Vec<u8>, Vec<u8>) {
         let chart = b"#TITLE:Song;\n#MUSIC:song.ogg;\n".repeat(100);
         let bytes = build_zip(&[
@@ -4361,6 +4391,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         (bytes, chart)
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_song_folder_is_staged_whole() {
         let (bytes, chart) = song_pack();
@@ -4522,6 +4553,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         fs::remove_dir_all(dir).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     /// Stage the first folder of a pack made of `items`, checking a failure
     /// leaves nothing behind. On success, the name written, the staging
     /// folder, and the fixture root to clean up.
@@ -4552,6 +4584,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     fn unsafe_message(items: &[Item<'_>]) -> String {
         match stage_first(items) {
             Err(ArchiveError::Unsafe(message)) => message,
@@ -4560,6 +4593,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn unsafe_song_folders_are_refused() {
         unsafe_message(&[Item::Stored("Pack/Song/../escape.sm", b"x")]);
@@ -4584,6 +4618,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         ));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn folder_names_are_written_as_windows_would_keep_them() {
         let (written, staging, dir) =
@@ -4831,16 +4866,19 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     /// A day as `YYYYMMDD`, the way the index keeps it.
     fn ymd(year: u32, month: u32, day: u32) -> u32 {
         year * 10_000 + month * 100 + day
     }
 
+    #[cfg(feature = "reference-tests")]
     /// A DOS date, as a zip record carries it.
     fn dos(year: u16, month: u16, day: u16) -> u16 {
         ((year - 1980) << 9) | (month << 5) | day
     }
 
+    #[cfg(feature = "reference-tests")]
     /// Stored entries, each dated `YYYYMMDD`; a path ending in `/` is a
     /// directory.
     fn dated_zip(items: &[(&str, &[u8], u32)]) -> Vec<u8> {
@@ -4868,6 +4906,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         zip.finish().expect("finish zip").into_inner()
     }
 
+    #[cfg(feature = "reference-tests")]
     /// Each central-directory record's DOS date rewritten, in order: dates
     /// no writer will make, such as none at all or a thirteenth month.
     fn redate(bytes: &mut [u8], dates: &[u16]) {
@@ -4910,6 +4949,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn dos_dates_are_read_from_the_directory_and_carried() {
         let mut bytes = dated_zip(&[
@@ -4979,8 +5019,10 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         assert_eq!(pack_ini_entry(&index), None);
     }
 
+    #[cfg(feature = "reference-tests")]
     const PACK_INI: &[u8] = b"[Group]\nVersion=1\nSyncOffset=ITG\n";
 
+    #[cfg(feature = "reference-tests")]
     /// A pack whose song keeps resync backups -- a big one between its chart
     /// and its audio, a small one after -- with its `Pack.ini` far in front,
     /// and enough after the song that none of it is in the tail.
@@ -4997,6 +5039,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         ])
     }
 
+    #[cfg(feature = "reference-tests")]
     fn entry_named(index: &PackIndex, name: &str) -> usize {
         index
             .entries
@@ -5005,6 +5048,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
             .expect("entry")
     }
 
+    #[cfg(feature = "reference-tests")]
     fn folder_named(index: &PackIndex, name: &str) -> usize {
         index
             .folders
@@ -5013,6 +5057,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
             .expect("folder")
     }
 
+    #[cfg(feature = "reference-tests")]
     fn staged_names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .expect("staged folder")
@@ -5028,6 +5073,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         names
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn resync_backups_are_neither_fetched_nor_staged() {
         let mut server = FakeServer::new(resync_pack());
@@ -5101,6 +5147,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         fs::remove_dir_all(dir).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn an_entry_outside_the_folder_rides_along_in_the_same_request() {
         let bytes = resync_pack();
@@ -5192,6 +5239,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         fs::remove_dir_all(dir).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     fn assert_same_index(back: &PackIndex, index: &PackIndex) {
         assert_eq!(back.pack_id, index.pack_id);
         assert_eq!(back.total, index.total);
@@ -5202,6 +5250,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         assert_eq!(back.folders, index.folders);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_kept_index_reads_back_as_the_same_index() {
         let (bytes, _) = song_pack();
@@ -5231,6 +5280,7 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
         assert_same_index(&back, &index);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_kept_index_that_does_not_read_back_exactly_is_refused() {
         let (bytes, _) = song_pack();

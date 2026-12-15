@@ -1,13 +1,16 @@
 [package]
+autoexamples = false
+autotests = false
 name = "deadlib-audio-loudness"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0"
 description = "Streaming EBU R 128 integrated loudness and true peak for PCM16"
 
-[dev-dependencies]
-ebur128 = "=0.1.11"
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

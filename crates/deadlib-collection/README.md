@@ -29,10 +29,10 @@ The implementation uses `core` and `alloc`; the old crates are retained only as 
 ## Verification
 
 ```powershell
-cargo test -p deadlib-collection --locked
-cargo +nightly miri test -p deadlib-collection --test parity --locked
-cargo test -p deadlib-collection --test hash_map --locked
-cargo run --release -p deadlib-collection --example compare --locked
+python tools/reference-tests/run.py test -p deadlib-collection --locked
+python tools/reference-tests/run.py +nightly miri test -p deadlib-collection --test parity --locked
+python tools/reference-tests/run.py test -p deadlib-collection --test hash_map --locked
+python tools/reference-tests/run.py run --release -p deadlib-collection --example compare --locked
 ```
 
 The comparison emits per-operation nanoseconds and checksums for 15 alternating baseline/candidate pairs per workload. Run it on a quiet host, compare paired medians and variation, and check real application workloads before drawing performance conclusions.

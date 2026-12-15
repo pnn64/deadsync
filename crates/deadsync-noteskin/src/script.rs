@@ -1818,6 +1818,7 @@ pub(crate) fn model_draw_program_from_scripts(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn screen_global_transforms_match_native_actor_assertions() {
         // These expected states are also asserted through ITGmania's native
@@ -2199,6 +2200,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn rainbow_colors_match_native_actor_samples() {
         use crate::draw::{ModelTweenCursor, model_draw_at, model_draw_at_cursor};

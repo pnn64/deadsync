@@ -490,6 +490,7 @@ mod tests {
         zlib::{Compression, compress},
     };
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn adam7_window_keeps_history_across_passes_with_wider_rows() {
         use std::io::Write;

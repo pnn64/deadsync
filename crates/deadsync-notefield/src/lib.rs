@@ -3309,6 +3309,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn bounce_tornado_match_native_positions() {
         // Original ArrowEffects C++ bodies, compiled independently of the

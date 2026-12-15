@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "deadlib-image-gif"
 version = "0.1.0"
 edition = "2024"
@@ -10,10 +11,14 @@ repository = "https://github.com/pnn64/deadsync"
 [dependencies]
 deadlib-image = { path = "..", version = "0.1.0" }
 
-[dev-dependencies]
-gif = "0.14.2"
-gif-dispose = "6.0.0"
-weezl = "0.2.1"
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
+
+[[test]]
+name = "animation"
+
+[[test]]
+name = "giflib"
+
+[[test]]
+name = "malformed"

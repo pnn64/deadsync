@@ -1479,6 +1479,7 @@ mod tests {
         assert_eq!(ymd(day_number(today)), today);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn chart_keys_match_previous_normalization() {
         use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};

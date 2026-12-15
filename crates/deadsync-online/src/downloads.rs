@@ -1176,6 +1176,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn unlock_cache_file_preserves_newtype_format_and_round_trips() {
         let root = temp_root("cache-format");

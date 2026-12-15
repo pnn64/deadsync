@@ -37,6 +37,7 @@ mod tls {
     mod x509;
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 use serde::de::DeserializeOwned;
 use std::error::Error;
@@ -138,6 +139,7 @@ fn ensure_success(status: u16) -> Result<(), NetworkError> {
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 fn read_json_body<T>(response: Response) -> Result<T, NetworkError>
 where
@@ -478,6 +480,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn read_json_body_decodes_response() {
         let response = fixture_response(br#"{"message":"ok"}"#.to_vec(), false);
@@ -491,6 +494,7 @@ mod tests {
         assert_eq!(payload.message, "ok");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
     struct NativeJsonFixture {
         message: String,
@@ -498,6 +502,7 @@ mod tests {
         count: Option<u64>,
     }
 
+    #[cfg(feature = "reference-tests")]
     deadlib_serialize::json_decode_struct!(impl<'de> NativeJsonFixture, "NativeJsonFixture", {
         message: required => "message",
         count: default => "count",
@@ -508,6 +513,7 @@ mod tests {
         Response::fixture(std::io::Cursor::new(bytes), len)
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn native_json_body_matches_buffered_and_streamed_reference() {
         let mut cases: Vec<Vec<u8>> = [
@@ -546,6 +552,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn native_json_body_retains_response_limit_and_read_errors() {
         const LIMIT: usize = 10 * 1024 * 1024;

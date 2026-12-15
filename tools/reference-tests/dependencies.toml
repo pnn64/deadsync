@@ -1,0 +1,135 @@
+# Development crates for the isolated comparison workspace.
+
+[deadsync]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "gif"] }
+memmap2 = "0.9.12"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+tar = "0.4.46"
+tempfile = "3.27.0"
+zstd = "0.14.4"
+
+[deadlib-audio-decode]
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "ogg", "vorbis"] }
+
+[deadlib-audio-decode-flac]
+symphonia = { version = "=0.6.1", default-features = false, features = ["flac", "ogg"] }
+
+[deadlib-audio-decode-ogg]
+ogg = "0.9.2"
+
+[deadlib-audio-decode-mp3]
+symphonia = { version = "=0.6.1", default-features = false, features = ["mp3"] }
+
+[deadlib-audio-decode-vorbis]
+ogg = "0.9.2"
+symphonia = { version = "=0.6.1", default-features = false, features = ["ogg", "vorbis"] }
+
+[deadlib-audio-decode-wav]
+hound = "=3.5.1"
+
+[deadlib-audio-resample]
+rubato = { version = "=5.1.0", default-features = false, features = ["bench_asyncro"] }
+
+[deadlib-platform]
+jiff = { version = "=1.1.0", default-features = false, features = ["std"] }
+
+[deadlib-collection]
+arrayvec = "=0.7.9"
+bitflags = "=2.13.2"
+hashbrown = "=0.17.2"
+smallvec = { version = "=1.16.6", features = ["union", "const_generics"] }
+
+[deadsync-assets]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+
+[deadlib-assets]
+gif = "0.14.2"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde_json = "1.0.154"
+
+[deadlib-image-gif]
+gif = "0.14.2"
+gif-dispose = "6.0.0"
+weezl = "0.2.1"
+
+[deadlib-image-png]
+flate2 = "1.1.11"
+png = "0.18.1"
+
+[deadlib-compress]
+flate2 = "1.1.11"
+
+[deadlib-render-core]
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+
+[deadsync-notefield]
+# Notefield image fixtures are PNGs.
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde_json = "1.0.154"
+
+[deadsync-noteskin]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde_json = "1.0.154"
+
+[deadsync-simfile]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+memchr = "=2.8.3"
+strsim = "0.11.1"
+unicode-normalization = "=0.1.26"
+
+[deadsync-song-lua]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+tempfile = "3.27.0"
+zstd = "0.14.4"
+
+[deadlib-audio-analysis]
+ebur128 = "=0.1.11"
+
+[deadlib-audio-loudness]
+ebur128 = "=0.1.11"
+
+[deadsync-shell]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+tar = "0.4.46"
+tempfile = "3.27.0"
+zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zstd = "0.14.4"
+
+[deadlib-net]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[deadsync-import]
+flate2 = { version = "1.1.11", features = ["zlib-rs"] }
+
+[deadsync-input-fsr]
+tempfile = "3.27.0"
+
+[deadsync-reflex]
+tempfile = "3.27.0"
+
+[deadsync-online]
+serde_json = "1.0.154"
+unicode-normalization = "=0.1.26"
+zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[deadsync-theme-simply-love]
+askama = "0.16.1"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+qrcodegen = "1.8.0"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+tempfile = "3.27.0"
+
+[deadsync-updater]
+flate2 = { version = "1.1.11", features = ["zlib-rs"] }
+tar = { version = "0.4.46", default-features = false }
+zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[deadsync-theme-stepmania-395]
+image = { version = "0.25.10", default-features = false, features = ["png"] }

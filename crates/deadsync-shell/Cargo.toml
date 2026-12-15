@@ -1,4 +1,5 @@
 [package]
+autoexamples = false
 name = "deadsync-shell"
 version = "0.1.0"
 edition = "2024"
@@ -54,15 +55,8 @@ deadlib-window = { path = "../deadlib-window" }
 deadlib-archive = { path = "../deadlib-archive", features = ["zip"] }
 
 [dev-dependencies]
-zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
 deadsync-theme-stepmania-395 = { path = "../deadsync-theme-stepmania-395" }
 deadsync-theme-openitg = { path = "../deadsync-theme-openitg" }
-zstd = "0.14.4"
-tar = "0.4.46"
-tempfile = "3.27.0"
 deadsync-gameplay = { path = "../deadsync-gameplay", features = ["test-support"] }
 deadsync-song-lua = { path = "../deadsync-song-lua", features = ["test-support"] }
 deadlib-render-core = { path = "../deadlib-render-core", features = ["test-util"] }
@@ -74,3 +68,7 @@ deadsync-theme-simply-love = { path = "../deadsync-theme-simply-love", features 
 perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

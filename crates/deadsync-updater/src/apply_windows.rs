@@ -557,7 +557,9 @@ fn collect_files(root: &Path) -> Result<Vec<PathBuf>, UpdaterError> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[cfg(feature = "reference-tests")]
     use zip::write::SimpleFileOptions;
+    #[cfg(feature = "reference-tests")]
     use zip::{CompressionMethod, ZipWriter};
 
     fn tempdir(stem: &str) -> PathBuf {
@@ -574,6 +576,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "reference-tests")]
     fn build_zip(entries: &[(&str, &[u8])], top: Option<&str>) -> Vec<u8> {
         let mut buf = Vec::new();
         {
@@ -687,6 +690,7 @@ mod tests {
         assert!(sanitize_entry("pkg/", Some("pkg")).is_none());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn extract_archive_strips_single_top_level_dir() {
         let zip = build_zip(
@@ -702,6 +706,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dest);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn extract_archive_keeps_layout_when_no_common_prefix() {
         let zip = build_zip(&[("a.txt", b"A"), ("dir/b.txt", b"B")], None);
@@ -744,6 +749,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dest);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn extract_archive_rejects_symlink_entry() {
         // Build a zip that contains one regular file and one symlink
@@ -921,6 +927,7 @@ mod tests {
         assert!(!is_dir_writable(&dir));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn apply_zip_installs_files_and_writes_applied_journal() {
         let exe_dir = tempdir("apply-zip");
@@ -975,6 +982,7 @@ mod tests {
         let _ = fs::remove_dir_all(&exe_dir);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn apply_zip_then_recover_cleans_backups_and_staging() {
         let exe_dir = tempdir("apply-zip-recover");

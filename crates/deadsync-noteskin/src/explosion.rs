@@ -2140,6 +2140,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn frame_child_flash_retains_native_sleep_timing() {
         let parent = HashMap::from([
@@ -2205,6 +2206,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn draw_order_is_immediate_metadata_and_preserves_native_tweens() {
         let cases: serde_json::Value =

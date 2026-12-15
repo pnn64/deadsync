@@ -531,6 +531,7 @@ mod tests {
         not(target_pointer_width = "32"),
         not(target_vendor = "win7")
     ))]
+    #[cfg(feature = "reference-tests")]
     #[test]
     #[ignore = "requires a window system; run alone because asset paths are session-global"]
     fn loose_preview_uploads() {

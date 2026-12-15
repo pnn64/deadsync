@@ -3146,7 +3146,7 @@ pub(super) mod tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "reference-tests"))]
     #[test]
     fn workshop_components_animate_in_rows_and_picker() {
         use super::super::{pack_options, render};

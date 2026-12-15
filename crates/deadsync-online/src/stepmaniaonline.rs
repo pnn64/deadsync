@@ -1660,9 +1660,12 @@ pub(crate) fn io_error(action: &'static str, error: std::io::Error) -> StepMania
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "reference-tests")]
     use std::io::Cursor;
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(feature = "reference-tests")]
     use zip::ZipWriter;
+    #[cfg(feature = "reference-tests")]
     use zip::write::SimpleFileOptions;
 
     const HEADER: &str = "ID, Pack Name, Song Count, Size, Sync, PackType, Substyle, Min Version\n";
@@ -1686,6 +1689,7 @@ mod tests {
         std::env::temp_dir().join(format!("deadsync-smo-{label}-{}-{id}", std::process::id()))
     }
 
+    #[cfg(feature = "reference-tests")]
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let mut bytes = Vec::new();
         {
@@ -1759,6 +1763,7 @@ mod tests {
         assert_eq!(sanitize_pack_name("Clean Pack", 3), "Clean Pack");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn download_accepts_stale_catalog_sizes_with_and_without_content_length() {
         let root = temp_dir("stale-size");
@@ -1840,6 +1845,7 @@ mod tests {
         fs::remove_dir_all(root).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn generated_pack_download_and_extract() {
         let root = temp_dir("generated-http-pack");
@@ -1881,6 +1887,7 @@ mod tests {
         fs::remove_dir_all(root).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     /// Resume waits short enough for a test; the stall is long enough that a
     /// busy machine never trips it by accident.
     const QUICK_RESUME: Resume<'static> = Resume {
@@ -1888,8 +1895,10 @@ mod tests {
         stall: Duration::from_secs(2),
     };
 
+    #[cfg(feature = "reference-tests")]
     type Reply = Box<dyn FnOnce(&mut std::net::TcpStream) + Send>;
 
+    #[cfg(feature = "reference-tests")]
     /// A local server that answers one connection per entry of `replies`, in
     /// order, each on its own thread so a reply that goes quiet holds up no
     /// other, and gives back each request's head, lowercased.
@@ -1923,6 +1932,7 @@ mod tests {
         (url, server)
     }
 
+    #[cfg(feature = "reference-tests")]
     /// Answers 200 for all of `bytes`, sends the first `upto` of them, then
     /// either hangs up or, given `quiet`, holds the connection open silently.
     fn reply_then_drop(
@@ -1947,6 +1957,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "reference-tests")]
     /// Answers 206 with `bytes[from..to]` of the whole. The body may go
     /// unread -- a refused answer is hung up on -- so a failed write is fine.
     fn reply_range(bytes: &Arc<Vec<u8>>, from: usize, to: usize) -> Reply {
@@ -1964,6 +1975,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "reference-tests")]
     /// A pack archive big enough to take several reads, with a song in it.
     fn resumable_pack(root: &Path) -> Arc<Vec<u8>> {
         let source = root.join("source.zip");
@@ -1981,6 +1993,7 @@ mod tests {
         Arc::new(fs::read(&source).unwrap())
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn pack_download_picks_up_where_a_dropped_connection_left_off() {
         let root = temp_dir("resumed-http-pack");
@@ -2017,6 +2030,7 @@ mod tests {
         fs::remove_dir_all(root).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn pack_download_picks_up_after_the_server_goes_quiet() {
         let root = temp_dir("stalled-http-pack");
@@ -2042,6 +2056,7 @@ mod tests {
         fs::remove_dir_all(root).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn pack_download_gives_up_on_a_connection_that_keeps_dropping() {
         let root = temp_dir("dropping-http-pack");
@@ -2066,6 +2081,7 @@ mod tests {
         fs::remove_dir_all(root).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn pack_download_never_stitches_an_answer_that_is_not_the_rest() {
         let root = temp_dir("restitched-http-pack");
@@ -2109,6 +2125,7 @@ mod tests {
         fs::remove_dir_all(root).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn archive_extracts_beneath_stripped_top_level_directory() {
         let root = temp_dir("extract");
@@ -2131,6 +2148,7 @@ mod tests {
         fs::remove_dir_all(root).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn archive_rejects_traversal_and_multiple_roots() {
         let root = temp_dir("unsafe");
@@ -2149,6 +2167,7 @@ mod tests {
         fs::remove_dir_all(root).expect("clean fixture root");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn archive_requires_a_supported_simfile() {
         let root = temp_dir("no-simfile");

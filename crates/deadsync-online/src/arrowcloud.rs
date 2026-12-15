@@ -2740,6 +2740,7 @@ mod tests {
         AccelEffectsMask, AppearanceEffectsMask, Perspective, ScrollOption, TurnOption,
         VisualEffectsMask,
     };
+    #[cfg(feature = "reference-tests")]
     use deadsync_rules::timing::ScatterFoot;
     use deadsync_rules::{judgment, scroll::ScrollSpeedSetting, timing::WindowCounts};
     use deadsync_score::{
@@ -2775,6 +2776,7 @@ mod tests {
         assert_eq!(user_url(), "https://api.arrowcloud.dance/user");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn modifiers_from_profile_reports_disabled_timing_windows() {
         let cases = [
@@ -2838,6 +2840,7 @@ mod tests {
         assert_eq!(format_length(3_661.0), "1:01:01");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn timing_data_from_scatter_keeps_misses_and_fail_cutoff() {
         let scatter = [
@@ -3510,6 +3513,7 @@ mod tests {
         assert_eq!(quad.lamp_index, Some(1));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn submit_payload_serializes_miss_and_counts() {
         let mut payload = ArrowCloudPayload {

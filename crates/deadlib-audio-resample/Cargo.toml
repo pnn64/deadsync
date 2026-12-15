@@ -1,13 +1,16 @@
 [package]
+autoexamples = false
+autotests = false
 name = "deadlib-audio-resample"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0"
 description = "Fixed-output planar audio sinc resampling"
 
-[dev-dependencies]
-rubato = { version = "=5.1.0", default-features = false, features = ["bench_asyncro"] }
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

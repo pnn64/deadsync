@@ -8,10 +8,11 @@ license = "GPL-3.0"
 deadlib-audio-decode = { path = "../deadlib-audio-decode" }
 deadlib-audio-loudness = { path = "../deadlib-audio-loudness" }
 
-[dev-dependencies]
-ebur128 = "=0.1.11"
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

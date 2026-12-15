@@ -1,4 +1,5 @@
 [package]
+autoexamples = false
 name = "deadlib-audio-decode-mp3"
 version = "0.1.0"
 edition = "2024"
@@ -9,8 +10,20 @@ repository = "https://github.com/pnn64/deadsync"
 
 [dependencies]
 
-[dev-dependencies]
-symphonia = { version = "=0.6.1", default-features = false, features = ["mp3"] }
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
+
+[[example]]
+name = "dsp"
+
+[[example]]
+name = "file"
+
+[[example]]
+name = "gapless"
+
+[[example]]
+name = "inspect"
+
+[[example]]
+name = "stream"

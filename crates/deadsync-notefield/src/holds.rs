@@ -2699,6 +2699,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn seventh_caps_match_native_drawn_rows_in_both_directions() {
         let native: serde_json::Value = serde_json::from_str(include_str!(
@@ -4148,6 +4149,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn reverse_short_hold_matches_cel_cap_pixels() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4867,6 +4869,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 mod confusion_strip_tests {
     use super::*;

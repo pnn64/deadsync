@@ -1,4 +1,6 @@
 [package]
+autoexamples = false
+autotests = false
 name = "deadsync-theme-simply-love"
 version.workspace = true
 edition = "2024"
@@ -7,7 +9,7 @@ license = "GPL-3.0"
 [features]
 test-support = ["deadsync-song-lua/test-support"]
 
-[[example]]
+[[package.metadata.reference.example]]
 name = "export_gameplay"
 path = "examples/gameplay/export_gameplay.rs"
 harness = false
@@ -45,19 +47,24 @@ deadlib-random = { path = "../deadlib-random" }
 deadlib-collection = { path = "../deadlib-collection" }
 
 [dev-dependencies]
-qrcodegen = "1.8.0"
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-serialize = { path = "../deadlib-serialize" }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
-askama = "0.16.1"
 deadlib-render-core = { path = "../deadlib-render-core", features = ["test-util"] }
 deadlib-render = { path = "../deadlib-render" }
 deadsync-notefield = { path = "../deadsync-notefield" }
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 deadlib-window = { path = "../deadlib-window" }
-tempfile = "3.27.0"
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }
+
+[[test]]
+name = "pack_sync_styles"
+
+[[test]]
+name = "step_stats_layout"

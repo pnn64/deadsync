@@ -129,7 +129,7 @@ $env:DEADLIB_FLAC_CORPUS = (Resolve-Path target/deadlib-flac-reference/conforman
 $env:DEADLIB_FLAC_GENERATED = "$pwd/target/deadlib-flac-reference/generated"
 $env:DEADLIB_FLAC_OGG_REPORT = "$pwd/target/flac-ogg-matrix.tsv"
 $env:DEADLIB_FLAC_OGG_CORPUS_REPORT = "$pwd/target/flac-ogg-corpus.tsv"
-cargo test -p deadlib-audio-decode-flac --target-dir target/deadlib-flac --release --test ogg_reference -- --ignored --test-threads=1
+python tools/reference-tests/run.py test -p deadlib-audio-decode-flac --target-dir target/deadlib-flac --release --test ogg_reference -- --ignored --test-threads=1
 ```
 
 On other platforms omit `-A x64` and adjust the oracle executable path. Explicit

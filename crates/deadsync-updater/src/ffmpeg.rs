@@ -806,6 +806,7 @@ mod tests {
         assert_eq!(MR_LINUX_X64.total_size(), None);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn install_tools_extracts_and_requires_both() {
         use std::io::Write;
@@ -840,6 +841,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn install_tools_errors_when_tool_missing() {
         use std::io::Write;

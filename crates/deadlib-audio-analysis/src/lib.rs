@@ -107,11 +107,13 @@ pub fn compute_loudness(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "reference-tests")]
     use ebur128::{EbuR128, Mode};
     use std::path::PathBuf;
 
     // Reproduce the old decoded-file path independently, including its
     // partial-frame handling and final f32 conversion.
+    #[cfg(feature = "reference-tests")]
     fn reference_loudness(path: &Path, options: decode::DecodeOptions) -> ReplayGainInfo {
         let opened = decode::open_file(path, options).unwrap();
         let channels = opened.channels.max(1);
@@ -139,6 +141,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn decoded_fixtures_match_reference_and_gain_bits() {
         let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -28,7 +28,7 @@ cargo run --offline --locked --release --manifest-path tools/unicode-tablegen/Ca
 ```
 
 The consumers retain the reference as a dev-dependency only.
-`cargo test --locked -p deadsync-simfile --test native_unicode` checks
+`python tools/reference-tests/run.py test --locked -p deadsync-simfile --test native_unicode` checks
 the generated data and algorithm against that independent reference.
 See [the performance report](../../docs/performance/2026-12-07-native-unicode.md).
 

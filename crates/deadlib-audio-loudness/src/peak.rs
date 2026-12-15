@@ -1005,6 +1005,7 @@ unsafe fn scan_avx<const N: usize, const F: usize>(
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 mod tests {
     use super::*;

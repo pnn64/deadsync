@@ -281,6 +281,7 @@ impl App {
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 mod tests {
     use super::super::{RuntimeRequest, ThemeEffect};

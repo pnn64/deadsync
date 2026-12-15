@@ -58,14 +58,15 @@ fn has_legacy_missing_granules(input: impl Read) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        OGG_CAPTURE_PATTERN, OGG_PAGE_HEADER_LEN, Reader, has_legacy_missing_granules, open_file,
-        snap_start_forward_to_packet,
-    };
+    use super::{Reader, open_file, snap_start_forward_to_packet};
+    #[cfg(feature = "reference-tests")]
+    use super::{OGG_CAPTURE_PATTERN, OGG_PAGE_HEADER_LEN, has_legacy_missing_granules};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(feature = "reference-tests")]
     use symphonia::core::checksum::Crc32;
+    #[cfg(feature = "reference-tests")]
     use symphonia::core::io::Monitor;
 
     const SEEK_COMPARE_FRAMES: usize = 4096;
@@ -89,6 +90,7 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/music/credits.ogg")
     }
 
+    #[cfg(feature = "reference-tests")]
     fn file_length_seconds(path: &Path) -> Result<f32, String> {
         crate::file_length_seconds(path, crate::DecodeOptions::default())
     }
@@ -122,6 +124,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "reference-tests")]
     fn missing_granule_fixture() -> TempFixture {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/sounds/boom.ogg");
         let mut bytes = fs::read(&source).expect("read OGG fixture");
@@ -247,6 +250,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     fn previous_demuxer(path: &Path) -> Box<dyn symphonia::core::formats::FormatReader> {
         use symphonia::core::formats::{FormatOptions, probe::Hint};
         use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
@@ -266,6 +270,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "reference-tests")]
     fn previous_preview_start(path: &Path, seconds: f64, rate: f64) -> Option<f64> {
         use symphonia::core::formats::{SeekMode, SeekTo};
         use symphonia::core::units::Duration;
@@ -292,6 +297,7 @@ mod tests {
         None
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn preview_starts_and_duration_match_the_previous_demuxer() {
         let assets = fixture_path()
@@ -345,6 +351,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn completed_packets_with_missing_granules_keep_audio_and_seek_exactly() {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/sounds/boom.ogg");
@@ -389,6 +396,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn ffmpeg_style_positive_first_page_offset_keeps_pcm_and_seeks() {
         use deadlib_audio_decode_ogg::{EOS, Page, encode_page};
@@ -549,6 +557,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     fn compare_reference_pcm(path: &Path, pcm: &[i16], channels: usize, offset: u64) {
         use symphonia::core::audio::{Audio, GenericAudioBufferRef};
         use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -590,6 +599,7 @@ mod tests {
         assert_eq!(position * channels, pcm.len());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     #[ignore = "requires DEADLIB_VORBIS_OFFSET_FILE and ffmpeg on PATH"]
     fn positive_offset_external_file_matches_reference_decoders() {

@@ -2595,6 +2595,7 @@ pub(crate) fn fill_move_col_extras(values: &[f32], out: &mut [f32]) {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn mini_x_effects_match_native_vectors() {
         let native: serde_json::Value = serde_json::from_str(include_str!(
@@ -2731,6 +2732,7 @@ mod tests {
         }));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn expand_matches_native_phase_and_travel() {
         let native: serde_json::Value = serde_json::from_str(include_str!(
@@ -2781,6 +2783,7 @@ mod tests {
         assert_eq!(steps, 144);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn shrink_matches_native_zoom() {
         let native: serde_json::Value = serde_json::from_str(include_str!(
@@ -2823,6 +2826,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn z_waves_match_native_positions() {
         let native: serde_json::Value = serde_json::from_str(include_str!(
@@ -2926,6 +2930,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn confusion_spin_matches_native_rotations() {
         let native: serde_json::Value = serde_json::from_str(include_str!(
@@ -2968,6 +2973,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn attenuation_matches_native_vectors() {
         let native: serde_json::Value = serde_json::from_str(include_str!(
@@ -3035,6 +3041,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn beat_family_matches_native_vectors() {
         let native: serde_json::Value = serde_json::from_str(include_str!(
@@ -3123,6 +3130,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn parabola_y_and_accels_match_native_travel() {
         let native: serde_json::Value = serde_json::from_str(include_str!(
@@ -3149,6 +3157,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn wave_period_matches_native_travel() {
         let native: serde_json::Value = serde_json::from_str(include_str!(

@@ -398,6 +398,7 @@ mod tests {
     use super::*;
 
     use std::sync::Arc;
+    #[cfg(feature = "reference-tests")]
     use std::time::Duration;
 
     #[derive(Default)]
@@ -429,6 +430,7 @@ mod tests {
         &bytes[space..]
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn utc_timestamp_matches_reference_over_calendar_boundaries_and_clock_changes() {
         let mut formatter = deadlib_log::Formatter::new();

@@ -12,10 +12,11 @@ deadlib-audio-decode-opus = { path = "../deadlib-audio/decode/opus" }
 deadlib-audio-decode-vorbis = { path = "../deadlib-audio/decode/vorbis" }
 deadlib-audio-decode-wav = { path = "../deadlib-audio/decode/wav" }
 
-[dev-dependencies]
-symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "ogg", "vorbis"] }
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

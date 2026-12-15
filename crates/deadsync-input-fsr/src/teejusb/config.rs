@@ -235,6 +235,7 @@ mod tests {
         assert!(invalid.validate().is_err());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn persisted_settings_round_trip_without_losing_configuration() {
         let dir = tempfile::tempdir().unwrap();

@@ -1862,6 +1862,7 @@ impl Integrated {
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 mod tests {
     use super::*;

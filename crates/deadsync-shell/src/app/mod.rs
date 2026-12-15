@@ -8,9 +8,9 @@ mod audio_requests;
 mod browser_skin;
 mod commands;
 mod config_requests;
-#[cfg(test)]
+#[cfg(all(test, feature = "reference-tests"))]
 mod course_transition_tests;
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(all(test, target_os = "windows", feature = "reference-tests"))]
 mod play_route_tests;
 mod evaluation_views;
 mod gameplay_actions;

@@ -23,10 +23,10 @@ dependency graph.
 Run from the repository root:
 
 ```sh
-cargo test --release -p deadlib-audio-resample --tests
+python tools/reference-tests/run.py test --release -p deadlib-audio-resample --tests
 cargo test --release -p deadlib-audio --lib
 cargo tree -p deadlib-audio-resample -e normal
-cargo run --release -p deadlib-audio-resample --example compare -- 11 1024
+python tools/reference-tests/run.py run --release -p deadlib-audio-resample --example compare -- 11 1024
 ```
 
 The tests compare exact floating-point bits, PCM conversion, consumed and

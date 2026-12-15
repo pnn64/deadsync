@@ -70,11 +70,12 @@ const MAX_ANSWER_BYTES: usize = 4 * 1024;
 
 mod wire;
 pub(super) use wire::{Asked, SharedSong, era_key};
-#[cfg(test)]
+#[cfg(all(test, feature = "reference-tests"))]
 use wire::{
-    FIRST_YEAR, MAX_CREDIT_CHARS, MAX_NAME_UNITS, MAX_NAMES, MAX_TEMPO, MAX_THROWN, site_year,
-    this_year,
+    FIRST_YEAR, MAX_CREDIT_CHARS, MAX_NAME_UNITS, MAX_NAMES, MAX_TEMPO, MAX_THROWN,
 };
+#[cfg(test)]
+use wire::{site_year, this_year};
 use wire::{MAX_SIMS, report_body, rip_id, site_file_name};
 
 // ------------------------------------------------------------------ report
@@ -409,7 +410,7 @@ pub(super) mod fake {
         ) -> Result<Answer, String> {
             let text = String::from_utf8(body).expect("utf-8");
             let dealt = url == RIPS_URL
-                && serde_json::from_str::<serde_json::Value>(&text).expect("json")["songs"]
+                && deadlib_serialize::json::from_str(&text).expect("json")["songs"]
                     .as_array()
                     .is_some_and(|songs| !songs.is_empty());
             self.sent.lock().unwrap().push((url, content_type, text));
@@ -532,6 +533,7 @@ mod tests {
         ]
     }
 
+    #[cfg(feature = "reference-tests")]
     /// Each card as it is, with no simfiles and no sync.
     fn bare(cards: &[RipSong]) -> Vec<SharedSong<'_>> {
         cards
@@ -593,6 +595,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_tempo_past_what_the_site_takes_is_sent_as_none() {
         let mut cards = cards();
@@ -628,6 +631,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_report_keeps_to_what_the_site_takes() {
         let long = "\u{e9}".repeat(70);
@@ -657,6 +661,7 @@ mod tests {
         assert_eq!(song["sims"].as_array().unwrap().len(), MAX_SIMS);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_name_the_site_refuses_is_left_out_not_sent() {
         let mut asked = first_rip();
@@ -688,6 +693,7 @@ mod tests {
         assert_eq!(site_parts("Pack/Song/song.sm"), Some(("Song", "song.sm")));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_year_or_credit_the_site_refuses_is_sent_as_none() {
         let this_year = this_year();
@@ -982,6 +988,7 @@ mod tests {
         assert_eq!(site_parts("Pack/Song"), None);
     }
 
+    #[cfg(feature = "reference-tests")]
     /// A pack zip of these files, stored, whose records lack the UTF-8 flag
     /// as some zippers write them. ZIP 9 and the relay both recognize the
     /// valid UTF-8 names even without that flag.
@@ -1009,6 +1016,7 @@ mod tests {
         bytes
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_folder_and_its_sims_are_named_as_the_relay_names_them() {
         let zip = unflagged_zip(&[

@@ -593,6 +593,7 @@ fn ultra_synergy_matrix_preserves_saved_reverse_through_song_lua() {
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[test]
 fn saved_mini_reaches_song_lua_constructor_and_reverse_path() {
     use deadsync_gameplay::{GameplayInputPlayerSide as Side, GameplaySession, GameplayViewport};
