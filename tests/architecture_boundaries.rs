@@ -5000,8 +5000,8 @@ fn window_backend_uses_native_desktop_apis() {
     let backend = crates.join("deadlib-window/src/backend");
     let selection = read_source(backend.join("mod.rs")).unwrap();
     assert!(selection.contains("mod win32;") && selection.contains("mod desktop;"));
-    for file in ["x11.c", "wayland.c", "appkit.m"] {
-        assert!(backend.join("desktop").join(file).is_file());
+    for file in ["unix/x11.rs", "unix/wayland.rs", "appkit.rs"] {
+        assert!(backend.join("desktop/native").join(file).is_file());
     }
     let manifest = read_source(crates.join("deadlib-window/Cargo.toml")).unwrap();
     for package in [
@@ -5804,8 +5804,8 @@ fn opengl_scene_uses_native_contexts_on_all_desktops() {
             "wglCreateContext",
         ),
         ("deadlib-render/src/opengl/egl.rs", "eglCreateContext"),
-        ("deadlib-render/src/opengl/cgl.rs", "deadlib_cgl_create"),
-        ("deadlib-render/src/opengl/cgl.m", "NSOpenGLContext"),
+        ("deadlib-render/src/opengl/cgl.rs", "Drawable::new"),
+        ("deadlib-render/src/opengl/cgl/drawable.rs", "NSOpenGLContext"),
     ] {
         let source = read_source(root.join("crates").join(file)).unwrap();
         assert!(source.contains(native_call), "{file}");

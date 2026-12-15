@@ -26,7 +26,6 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "Cargo.lock").write_bytes(original("Cargo.lock"))
     shutil.copytree(ROOT / WINDOW / "src", OUT / "src", dirs_exist_ok=True)
-    shutil.copyfile(ROOT / WINDOW / "build.rs", OUT / "build.rs")
     # Use the pinned manifest for the reference dependency. Add its trait
     # implementations inside each private backend so they see the same owner.
     for backend in ("win32", "desktop"):
@@ -42,7 +41,7 @@ def main():
             source.write("\nmod reference { use super::Window; use ::raw_window_handle::*;\n")
             source.write(imports + "\n" + old + "\n}\n")
     manifest = original(f"{WINDOW}/Cargo.toml").decode().replace('path = "../', 'path = "../../crates/')
-    (OUT / "Cargo.toml").write_text(manifest + """
+    (OUT / "Cargo.toml").write_text(manifest.replace("[package]", "[package]\nbuild = false") + """
 [workspace]
 [[bin]]
 name = "handle-reference"

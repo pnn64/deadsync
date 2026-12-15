@@ -8,28 +8,18 @@ use std::{
     error::Error,
     ffi::{CStr, c_void},
     io,
-    ptr::NonNull,
     sync::{Arc, OnceLock},
 };
 
-unsafe extern "C" {
-    fn pthread_main_np() -> i32;
-    fn deadlib_cgl_create(
-        view: *mut c_void,
-        high_dpi: bool,
-        owned_view: *mut *mut c_void,
-    ) -> *mut c_void;
-    fn deadlib_cgl_swap(context: *mut c_void);
-    fn deadlib_cgl_interval(context: *mut c_void, interval: i32);
-    fn deadlib_cgl_update(context: *mut c_void);
-    fn deadlib_cgl_destroy(context: *mut c_void, view: *mut c_void);
-}
+#[path = "cgl/drawable.rs"]
+mod drawable;
+use deadlib_window::appkit::pthread_main_np;
+use drawable::Drawable;
 
 pub(super) struct Context {
-    // Owned NSOpenGLContext and NSView. NonNull keeps both on the creating thread.
-    context: NonNull<c_void>,
+    // Detach and release the context before dropping the window.
+    drawable: Drawable,
     library: &'static Library,
-    view: *mut c_void,
     _window: Arc<Window>,
 }
 
@@ -55,18 +45,13 @@ impl Context {
         let RawWindowHandle::AppKit(handle) = window.window_handle()?.as_raw() else {
             return Err(io::Error::other("CGL requires an AppKit view").into());
         };
-        let mut view = std::ptr::null_mut();
-        // SAFETY: the window owns a live NSView on the main thread. On success
-        // the bridge transfers one retain each for the view and context.
-        let context = unsafe {
-            deadlib_cgl_create(handle.ns_view.as_ptr(), options.high_dpi_enabled, &mut view)
-        };
-        let context =
-            NonNull::new(context).ok_or_else(|| io::Error::other("No suitable CGL context"))?;
+        let view = handle.ns_view.as_ptr();
+        // SAFETY: the window owns a live NSView on the main thread.
+        let drawable = unsafe { Drawable::new(view, options.high_dpi_enabled) }
+            .ok_or_else(|| io::Error::other("No suitable CGL context"))?;
         Ok(Self {
-            context,
+            drawable,
             library,
-            view,
             _window: window,
         })
     }
@@ -79,26 +64,14 @@ impl Context {
 
     #[inline]
     pub(super) fn swap_buffers(&self) -> io::Result<()> {
-        // SAFETY: self owns a live context on its AppKit thread.
-        unsafe { deadlib_cgl_swap(self.context.as_ptr()) };
+        self.drawable.swap_buffers();
         Ok(())
     }
-
     pub(super) fn set_swap_interval(&self, enabled: bool) -> io::Result<()> {
-        // SAFETY: AppKit copies the interval during the call.
-        unsafe { deadlib_cgl_interval(self.context.as_ptr(), i32::from(enabled)) };
+        self.drawable.set_swap_interval(enabled);
         Ok(())
     }
-
     pub(super) fn resize(&self, _width: u32, _height: u32) {
-        // SAFETY: both the context and its drawable are live.
-        unsafe { deadlib_cgl_update(self.context.as_ptr()) };
-    }
-}
-
-impl Drop for Context {
-    fn drop(&mut self) {
-        // SAFETY: consumes both retains once, before the window is released.
-        unsafe { deadlib_cgl_destroy(self.context.as_ptr(), self.view) };
+        self.drawable.update();
     }
 }

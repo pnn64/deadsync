@@ -17,9 +17,9 @@ The Linux and FreeBSD backends are Rust. They load libxkbcommon and the
 active display libraries at runtime. Wayland uses libwayland-client. X11
 uses Xlib and XCB on one connection through libX11-xcb, with optional RandR.
 The window and software surface crates build without desktop C headers.
-macOS builds use Clang with the Apple SDK. For cross builds, set
-the target-specific CC and AR variables as in Cargo's native toolchain
-configuration. A cross check without the SDK validates Rust only.
+The macOS backend registers its window, view and delegate classes from Rust
+and uses the Objective-C runtime to call AppKit. Linking a macOS executable
+still requires the Apple SDK. A cross check without it validates Rust only.
 
 Physical gameplay input uses `deadlib-platform` types. Linux keyboard controls
 use focused window events, while controllers and the other platforms' native

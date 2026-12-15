@@ -5,6 +5,9 @@
 //! the native handle types in this crate.
 
 mod backend;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use deadlib_platform::appkit;
 pub mod display;
 pub mod dpi;
 pub mod event;

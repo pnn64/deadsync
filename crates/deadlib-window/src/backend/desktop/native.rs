@@ -1,6 +1,29 @@
-//! The AppKit backend shares this ABI through native.h. Only the owner thread dispatches callbacks.
+//! Only the owner thread dispatches desktop events.
 use super::*;
 pub(super) const WAYLAND: i32 = 2;
+const CLOSE: i32 = 0;
+const SIZE: i32 = 1;
+const FOCUS: i32 = 2;
+const OCCLUDED: i32 = 3;
+const REDRAW: i32 = 4;
+const POSITION: i32 = 5;
+const SCALE: i32 = 6;
+const KEY: i32 = 7;
+const SCREEN: i32 = 8;
+const MINIMIZED: i32 = 9;
+const OUTPUTS: i32 = 10;
+const FULLSCREEN: i32 = 11;
+
+const RESIZE: i32 = 0;
+const MOVE: i32 = 1;
+const MINIMIZE: i32 = 2;
+const VISIBLE: i32 = 3;
+const TRANSPARENT: i32 = 4;
+const CURSOR: i32 = 5;
+const MODE: i32 = 6;
+#[cfg(not(target_os = "macos"))]
+const FOCUS_BARE: i32 = 7;
+
 #[repr(C)]
 pub(super) struct Options {
     pub title: *const c_char,
@@ -45,10 +68,9 @@ mod unix;
 #[cfg(not(target_os = "macos"))]
 pub(super) use unix::x11::query as dw_x11_query;
 #[cfg(target_os = "macos")]
-unsafe extern "C" {
-    static dw_appkit: Api;
-    pub(super) fn dw_wake();
-}
+mod appkit;
+#[cfg(target_os = "macos")]
+pub(super) use appkit::wake as dw_wake;
 
 pub(super) fn main_thread() -> bool {
     #[cfg(target_os = "linux")]
@@ -79,7 +101,7 @@ pub(super) struct Hub {
 impl Hub {
     pub fn open(wake: Arc<Wake>) -> Result<Self, EventLoopError> {
         #[cfg(target_os = "macos")]
-        let (kind, api) = (3, unsafe { &dw_appkit });
+        let (kind, api) = (3, &appkit::API);
         #[cfg(not(target_os = "macos"))]
         let (kind, api) = {
             let set = |key| std::env::var_os(key).is_some_and(|s| !s.is_empty());
@@ -133,7 +155,6 @@ impl Drop for Hub {
     }
 }
 
-#[cfg_attr(target_os = "macos", unsafe(no_mangle))]
 unsafe extern "C" fn dw_output(
     list: *mut Vec<MonitorHandle>,
     id: u64,
@@ -163,7 +184,6 @@ unsafe extern "C" fn dw_output(
     };
     unsafe { &mut *list }.push(MonitorHandle(Arc::new(out)));
 }
-#[cfg_attr(target_os = "macos", unsafe(no_mangle))]
 unsafe extern "C" fn dw_video(
     list: *mut Vec<MonitorHandle>,
     mode: u64,
@@ -211,34 +231,33 @@ impl Text {
 
 // SAFETY: callbacks occur only while a strong window reference exists.
 // No application code runs inside a native callback or while holding the queue.
-#[cfg_attr(target_os = "macos", unsafe(no_mangle))]
 unsafe extern "C" fn dw_event(state: *const State, kind: i32, a: i64, b: i64, text: *const c_char) {
     let w = unsafe { &*state };
     let event = match kind {
-        0 => WindowEvent::CloseRequested,
-        1 => {
+        CLOSE => WindowEvent::CloseRequested,
+        SIZE => {
             let size = PhysicalSize::new(a as u32, b as u32);
             w.size.store(pack(size.width, size.height), Release);
             WindowEvent::Resized(size)
         }
-        2 => {
+        FOCUS => {
             w.focus.store(a != 0, Release);
             WindowEvent::Focused(a != 0)
         }
-        3 => WindowEvent::Occluded(a != 0),
-        4 => {
+        OCCLUDED => WindowEvent::Occluded(a != 0),
+        REDRAW => {
             w.redraw.store(true, Release);
             return;
         }
-        5 => {
+        POSITION => {
             w.pos.store(pack(a as u32, b as u32), Release);
             return;
         }
-        6 => {
+        SCALE => {
             w.scale.store((a as f64 / 120.).to_bits(), Release);
             return;
         }
-        7 => {
+        KEY => {
             let text = if text.is_null() {
                 Text::None
             } else {
@@ -259,19 +278,19 @@ unsafe extern "C" fn dw_event(state: *const State, kind: i32, a: i64, b: i64, te
             ));
             return;
         }
-        8 => {
+        SCREEN => {
             w.monitor.store(a as u64, Release);
             return;
         }
-        9 => {
+        MINIMIZED => {
             w.minimized.store(a != 0, Release);
             return;
         }
-        10 => {
+        OUTPUTS => {
             w.hub.events.lock().unwrap().push_back(Event::Outputs);
             return;
         }
-        11 => {
+        FULLSCREEN => {
             let mut mode = w.fullscreen.lock().unwrap();
             if a == 0 {
                 *mode = None;

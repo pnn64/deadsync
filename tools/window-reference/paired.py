@@ -43,7 +43,7 @@ def build(kind, mode):
     else:
         prefix = "crates/deadlib-render-backend-software"
         original(prefix + "/build.rs", dest / "build.rs")
-        shutil.copyfile(ROOT / "build_support/appkit.rs", OUT / "appkit.rs")
+        original("build_support/appkit.rs", OUT / "appkit.rs")
         script = dest / "build.rs"
         script.write_text(script.read_text().replace("../../build_support/appkit.rs", "../appkit.rs")
                           .replace("src/surface/unix/", "old/unix/"))
