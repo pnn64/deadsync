@@ -125,14 +125,9 @@ pub(super) fn build_playlist_entries_from_text(
 }
 
 pub(super) fn build_playlist_library(
-    grouped_entries: &[MusicWheelEntry],
     playlist_views: &[SelectMusicPlaylistView],
-    song_scan_roots: &[PathBuf],
+    lookup: &PlaylistSongLookup,
 ) -> Vec<PlaylistCacheEntry> {
-    if playlist_views.is_empty() {
-        return Vec::new();
-    }
-    let lookup = build_playlist_song_lookup(grouped_entries, song_scan_roots);
     let mut playlists: Vec<PlaylistCacheEntry> = playlist_views
         .iter()
         .map(|playlist| PlaylistCacheEntry {
@@ -144,7 +139,7 @@ pub(super) fn build_playlist_library(
                 ),
                 bottom_label: playlist.name.clone(),
             },
-            entries: build_playlist_entries_from_text(&playlist.text, &playlist.name, &lookup)
+            entries: build_playlist_entries_from_text(&playlist.text, &playlist.name, lookup)
                 .into(),
         })
         .collect();

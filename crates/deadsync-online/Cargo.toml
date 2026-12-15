@@ -21,6 +21,8 @@ deadsync-version = { path = "../deadsync-version" }
 deadlib-os = { path = "../deadlib-os" }
 deadlib-log = { path = "../deadlib-log" }
 deadlib-random = { path = "../deadlib-random" }
+deadlib-compress = { path = "../deadlib-compress" }
+deadlib-hash = { path = "../deadlib-hash" }
 deadlib-archive = { path = "../deadlib-archive", features = ["zip"] }
 
 [dev-dependencies]

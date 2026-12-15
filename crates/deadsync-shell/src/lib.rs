@@ -44,6 +44,7 @@ mod profile_import;
 mod profile_load;
 mod profile_session;
 mod qr_login;
+mod requestline;
 mod restart;
 mod runtime;
 mod score_import;

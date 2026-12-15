@@ -320,7 +320,8 @@ pub(super) fn apply_submenu_choice_delta(
     if let Some(x) = inline_x {
         state.sub_inline_x = x;
     }
-    queue_sfx(state, "assets/sounds/change_value.ogg");
+    let preview = requestline_sound_preview(state, kind, rows[row_index].id, new_index);
+    queue_sfx(state, preview.unwrap_or("assets/sounds/change_value.ogg"));
 
     if matches!(kind, SubmenuKind::Coin) {
         let request = match rows[row_index].id {
@@ -1176,13 +1177,8 @@ pub(super) fn apply_submenu_choice_delta(
         };
         let effect = online_config_effect(request);
         if row.id == SubRowId::EnableGrooveStats && !state.arrowcloud_regular_boards_set {
+            let arrowcloud_enabled = arrowcloud_enabled(state);
             let arrowcloud = &mut state.sub[SubmenuKind::ArrowCloud];
-            let arrowcloud_enabled = get_choice_by_id(
-                &arrowcloud.choice_indices,
-                ARROWCLOUD_OPTIONS_ROWS,
-                SubRowId::EnableArrowCloud,
-            )
-            .is_some_and(yes_no_from_choice);
             if enabled && arrowcloud_enabled {
                 // GrooveStats turned on after ArrowCloud: the config keeps the
                 // regular boards on, so the row stops following GrooveStats.
@@ -1252,6 +1248,30 @@ pub(super) fn apply_submenu_choice_delta(
             SubRowId::ArrowCloudQrLogin => crate::SimplyLoveOnlineConfigRequest::ArrowCloudQrLogin(
                 qr_login_policy_from_index(new_index),
             ),
+            SubRowId::RequestlineEnabled => {
+                state.requestline.enabled = enabled;
+                crate::SimplyLoveOnlineConfigRequest::Requestline(state.requestline)
+            }
+            SubRowId::RequestlineSide => {
+                state.requestline.side = requestline_side_from_index(new_index);
+                crate::SimplyLoveOnlineConfigRequest::Requestline(state.requestline)
+            }
+            SubRowId::RequestlineSound => {
+                state.requestline.sound = requestline_sound_from_index(new_index);
+                crate::SimplyLoveOnlineConfigRequest::Requestline(state.requestline)
+            }
+            SubRowId::RequestlineSoundTiming => {
+                state.requestline.sound_timing = requestline_sound_timing_from_index(new_index);
+                crate::SimplyLoveOnlineConfigRequest::Requestline(state.requestline)
+            }
+            SubRowId::RequestlinePopupIcon => {
+                state.requestline.visual = requestline_popup_icon_from_index(new_index);
+                crate::SimplyLoveOnlineConfigRequest::Requestline(state.requestline)
+            }
+            SubRowId::RequestlinePopupCorner => {
+                state.requestline.corner = requestline_popup_corner_from_index(new_index);
+                crate::SimplyLoveOnlineConfigRequest::Requestline(state.requestline)
+            }
             _ => return None,
         };
         let effect = online_config_effect(request);

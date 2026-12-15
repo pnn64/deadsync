@@ -1,5 +1,15 @@
 use super::*;
+use deadsync_config::requestline::{RequestlineSound, RequestlineVisual};
 use deadsync_theme::views::SystemOptionsServiceRow;
+
+pub(super) fn arrowcloud_enabled(state: &State) -> bool {
+    get_choice_by_id(
+        &state.sub[SubmenuKind::ArrowCloud].choice_indices,
+        ARROWCLOUD_OPTIONS_ROWS,
+        SubRowId::EnableArrowCloud,
+    )
+    .is_some_and(yes_no_from_choice)
+}
 
 pub(super) fn golf_features_enabled(state: &State) -> bool {
     get_choice_by_id(
@@ -16,6 +26,16 @@ pub(super) fn golf_features_enabled(state: &State) -> bool {
 pub(super) fn is_submenu_row_disabled(state: &State, kind: SubmenuKind, id: SubRowId) -> bool {
     match (kind, id) {
         (SubmenuKind::Bookkeeping, _) => true,
+        (
+            SubmenuKind::ArrowCloud,
+            SubRowId::RequestlineEnabled
+            | SubRowId::RequestlineSide
+            | SubRowId::RequestlineStatus
+            | SubRowId::RequestlineSound
+            | SubRowId::RequestlineSoundTiming
+            | SubRowId::RequestlinePopupIcon
+            | SubRowId::RequestlinePopupCorner,
+        ) => !arrowcloud_enabled(state),
         (SubmenuKind::SelectMusic, SubRowId::WheelScoreType) => {
             get_choice_by_id(
                 &state.sub[SubmenuKind::SelectMusic].choice_indices,
@@ -189,6 +209,34 @@ pub(super) fn submenu_visible_row_indices(
     rows: &[SubRow],
 ) -> Vec<usize> {
     match kind {
+        SubmenuKind::ArrowCloud => {
+            // With Requestline off only its switch shows. Sound timing only
+            // matters with a sound, the corner only with a popup.
+            let choices = &state.sub[SubmenuKind::ArrowCloud].choice_indices;
+            let choice = |id| get_choice_by_id(choices, ARROWCLOUD_OPTIONS_ROWS, id);
+            let requestline = choice(SubRowId::RequestlineEnabled).is_some_and(yes_no_from_choice);
+            let sound = choice(SubRowId::RequestlineSound)
+                .is_some_and(|index| requestline_sound_from_index(index) != RequestlineSound::Off);
+            let popup = choice(SubRowId::RequestlinePopupIcon).is_some_and(|index| {
+                requestline_popup_icon_from_index(index) != RequestlineVisual::Off
+            });
+            rows.iter()
+                .enumerate()
+                .filter_map(|(idx, row)| match row.id {
+                    SubRowId::RequestlineSide
+                    | SubRowId::RequestlineStatus
+                    | SubRowId::RequestlineSound
+                    | SubRowId::RequestlinePopupIcon
+                        if !requestline =>
+                    {
+                        None
+                    }
+                    SubRowId::RequestlineSoundTiming if !requestline || !sound => None,
+                    SubRowId::RequestlinePopupCorner if !requestline || !popup => None,
+                    _ => Some(idx),
+                })
+                .collect()
+        }
         SubmenuKind::GraphicsBasic => rows
             .iter()
             .enumerate()
