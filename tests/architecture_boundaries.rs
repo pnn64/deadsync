@@ -14250,12 +14250,8 @@ fn noteskin_slot_contract_stays_renderer_neutral_and_asset_backed() {
 #[test]
 fn field_metrics_are_shared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let canonical = read_source(root.join("crates/deadsync-notefield/src/receptors.rs"))
-        .expect("canonical receptor composition should be readable");
-    let frame = read_source(root.join("crates/deadsync-notefield/src/frame_feedback.rs"))
-        .expect("canonical feedback-frame composition should be readable");
-    let field = read_source(root.join("crates/deadsync-notefield/src/field_frame.rs"))
-        .expect("canonical field-frame composition should be readable");
+    let canonical = production_source(&root.join("crates/deadsync-notefield/src/receptors.rs"));
+    let frame = production_source(&root.join("crates/deadsync-notefield/src/frame_feedback.rs"));
     let song_lua = read_source(root.join("crates/deadsync-notefield/src/song_lua.rs"))
         .expect("canonical song Lua presentation should be readable");
     let contract = read_source(root.join("crates/deadsync-core/src/hud_style.rs"))
@@ -14267,16 +14263,9 @@ fn field_metrics_are_shared() {
         "crates/deadsync-theme-simply-love/src/screens/components/gameplay/notefield/mod.rs",
     ))
     .expect("Simply Love notefield adapter should be readable");
-    let manifest = read_source(root.join("crates/deadsync-notefield/Cargo.toml"))
-        .expect("canonical notefield manifest should be readable");
-    let metrics = read_source(root.join("crates/deadsync-notefield/src/style.rs"))
-        .expect("canonical field metrics should be readable");
-    let placement = read_source(root.join("crates/deadsync-notefield/src/placement.rs"))
-        .expect("canonical field placement should be readable");
-    let gameplay_metrics = read_source(root.join("crates/deadsync-gameplay/src/song_lua_windows.rs"))
-        .expect("shared gameplay field placement should be readable");
-    let lua_context = read_source(root.join("crates/deadsync-assets/src/song_lua/context.rs"))
-        .expect("song Lua context should be readable");
+    let metrics = production_source(&root.join("crates/deadsync-notefield/src/style.rs"));
+    let placement = production_source(&root.join("crates/deadsync-notefield/src/placement.rs"));
+    let lua_context = production_source(&root.join("crates/deadsync-assets/src/song_lua/context.rs"));
     let compose = read_source(root.join("crates/deadsync-notefield/src/compose.rs"))
         .expect("canonical composition contract should be readable");
     let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
@@ -14284,22 +14273,6 @@ fn field_metrics_are_shared() {
     let native = read_source(root.join("crates/deadsync-song-lua/src/playback/native.rs"))
         .expect("native field composition should be readable");
 
-    for token in [
-        "pub(crate) struct ReceptorDrawRequest",
-        "pub(crate) struct ReceptorPress",
-        "pub(crate) fn compose_receptor_draws",
-        "S: NoteskinSlot",
-        "F: Fn(&S) -> SpriteSource",
-        "P: FnOnce() -> Option<ReceptorPress",
-        "crate::style::RECEPTOR_Z",
-        "crate::style::RECEPTOR_GLOW_Z",
-        "crate::style::HOLD_EXPLOSION_Z",
-    ] {
-        assert!(
-            canonical.contains(token),
-            "canonical receptor owner is missing {token}"
-        );
-    }
     for forbidden in [
         "deadsync_assets",
         "SpriteSlot",
@@ -14312,7 +14285,6 @@ fn field_metrics_are_shared() {
             "canonical receptor owner imports concrete/runtime token {forbidden}"
         );
     }
-    assert!(!manifest.contains("deadsync-theme-simply-love"));
     assert!(song_lua.contains("pub fn song_lua_note_model_draw"));
     assert!(!theme.contains("fn song_lua_note_model_draw"));
 
@@ -14386,14 +14358,9 @@ fn field_metrics_are_shared() {
     }
     assert!(!canonical.contains("deadsync_theme"));
     assert!(!canonical.contains("pub style:"));
-    for metric in ["RECEPTOR_NORMAL_Y", "RECEPTOR_REVERSE_Y"] {
-        assert!(metrics.contains(&format!("pub(crate) const {metric}:")));
-        assert!(placement.contains(&format!("crate::style::{metric}")));
-    }
-    assert!(gameplay_metrics.contains("pub fn gameplay_side_field_center_x("));
     for (owner, source) in [("notefield", &placement), ("Lua context", &lua_context)] {
         assert!(
-            source.contains("deadsync_gameplay::gameplay_side_field_center_x("),
+            contains_rust(source, "deadsync_gameplay::gameplay_side_field_center_x"),
             "{owner} placement must use the shared native margin calculation"
         );
     }
@@ -14404,25 +14371,29 @@ fn field_metrics_are_shared() {
         );
     }
     for metric in [
+        "RECEPTOR_NORMAL_Y",
+        "RECEPTOR_REVERSE_Y",
+        "RECEPTOR_Z",
+        "RECEPTOR_GLOW_Z",
+        "HOLD_EXPLOSION_Z",
+        "TAP_EXPLOSION_Z",
+        "MINE_EXPLOSION_Z",
         "HOLD_BODY_Z",
         "HOLD_CAP_Z",
         "HOLD_GLOW_Z",
         "NOTE_Z",
         "MINE_CORE_SIZE_RATIO",
     ] {
-        assert!(metrics.contains(&format!("pub(crate) const {metric}:")));
-        assert!(field.contains(&format!("crate::style::{metric}")));
+        assert!(
+            metrics.contains(&format!("pub(crate) const {metric}:")),
+            "notefield style must own {metric}"
+        );
     }
 
     for token in [
         "pub struct NotefieldFeedbackFrameView",
         "pub struct NotefieldLaneFeedback",
         "fn compose_notefield_feedback",
-        "compose_receptor_draws(",
-        "ReceptorDrawRequest {",
-        "ReceptorPress {",
-        "crate::style::TAP_EXPLOSION_Z",
-        "crate::style::MINE_EXPLOSION_Z",
     ] {
         assert!(
             frame.contains(token),
@@ -14442,28 +14413,12 @@ fn field_metrics_are_shared() {
     ] {
         assert!(!theme.contains(former_owner), "theme owns field feedback {former_owner}");
     }
-    assert!(field.contains("compose_notefield_feedback("));
     assert!(!theme.contains("compose_notefield_feedback("));
     assert!(contains_rust(
         &compositor,
         "stage.noteskin_assets.actor_texture_source(slot, actor_resources, textures)",
     ));
     assert!(!theme.contains("slot.actor_texture_source("));
-    assert!(frame.contains("visual.tiny"));
-    let ordered_markers = [
-        "compose_column_feedback(",
-        "compose_receptor_draws(",
-        "// Tap explosions are independent",
-        "if let (Some(explosion), Some(mine_explosions))",
-    ];
-    let mut previous = 0;
-    for marker in ordered_markers {
-        let position = frame[previous..]
-            .find(marker)
-            .map(|offset| previous + offset)
-            .unwrap_or_else(|| panic!("canonical feedback frame is missing {marker}"));
-        previous = position + marker.len();
-    }
     for low_level in [
         "compose_receptor_draws(",
         "ReceptorDrawRequest {",

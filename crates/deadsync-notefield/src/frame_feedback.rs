@@ -2655,6 +2655,74 @@ mod tests {
     }
 
     #[test]
+    fn split_scroll_keeps_receptor_feedback_aligned_on_both_sides() {
+        let ns = noteskin();
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let hold = active_hold(0);
+        let taps = [tap(), None];
+        let mines = [None, mine()];
+        let mut frame = spline_feedback(&taps);
+        frame.lanes[0].active_hold = Some(&hold);
+        frame.lanes[1].receptor_press_visual = Some((1.0, 1.0));
+        frame.mine_explosions = Some(&mines);
+
+        for (player, side) in [FieldPlacement::P1, FieldPlacement::P2]
+            .into_iter()
+            .enumerate()
+        {
+            let notes = [note(2 * player)];
+            let mut req = request(&ns, &timing, &notes, &hides, side, player, 2, 2, 4);
+            req.geometry.screen_width = 854.0;
+            req.geometry.screen_center_x = 427.0;
+            req.geometry.column_dirs[1] = -1.0;
+            req.settings.notefield_offset = [20.0, 10.0];
+            req.visual.scroll.split = 1.0;
+            let prepared = prepare_notefield(&req).unwrap();
+            let mut draws = Vec::new();
+            compose_notefield_feedback(
+                &mut draws,
+                &mut Vec::new(),
+                &mut ModelMeshCache::default(),
+                &req,
+                &prepared,
+                &frame,
+                &source,
+            );
+
+            let center = deadsync_gameplay::gameplay_side_field_center_x(854.0, 427.0, player == 1)
+                + if player == 0 { -20.0 } else { 20.0 };
+            let normal = [center - 32.0, 125.0];
+            let reverse = [center + 32.0, 395.0];
+            let sprites: Vec<_> = draws
+                .iter()
+                .map(|draw| {
+                    let FlatDraw::Sprite(sprite) = draw else {
+                        panic!("expected sprite feedback");
+                    };
+                    (
+                        sprite.source.texture_key().unwrap(),
+                        sprite.center,
+                        sprite.z,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                sprites,
+                [
+                    ("target0", normal, 100),
+                    ("hold0", normal, 145),
+                    ("target1", reverse, 100),
+                    ("press1", reverse, 105),
+                    ("tap0", normal, 150),
+                    ("mine", reverse, 101),
+                ],
+                "player {player}"
+            );
+        }
+    }
+
+    #[test]
     fn feedback_frame_preserves_phase_and_lane_order() {
         let noteskin = noteskin();
         let timing = TimingData::default();
@@ -3451,7 +3519,7 @@ mod tests {
             CapturedActorScratch, HoldMeshScratch, MeasureLineMode, NotefieldCameraCache,
             NotefieldFieldFrameView, actor_from_flat_draw, compose_notefield_field,
         };
-        use deadlib_present::actors::{Actor, FlatPreparedU32};
+        use deadlib_present::actors::{Actor, FlatPreparedU32, SizeSpec};
         use deadsync_gameplay::{ChartNoteIndex, ColumnCueColumn};
         use deadsync_rules::note::HoldData;
 
@@ -3468,17 +3536,36 @@ mod tests {
             inner
         }
 
-        fn layers(actors: &[Actor]) -> Vec<&str> {
+        fn layers(actors: &[Actor], mine_size: f32) -> Vec<(&str, i16)> {
             actors
                 .iter()
                 .map(|actor| match actor {
                     Actor::Sprite {
                         source: SpriteSource::Solid,
+                        z,
                         ..
-                    } => "bar",
-                    Actor::Sprite { source, .. } => source.texture_key().unwrap(),
-                    Actor::TexturedMesh { texture, .. }
-                    | Actor::ReusableTexturedMesh { texture, .. } => texture.texture_key().unwrap(),
+                    } => ("bar", *z),
+                    Actor::Sprite {
+                        source, z, size, ..
+                    } => {
+                        let key = source.texture_key().unwrap();
+                        if matches!(key, "mine-core" | "mine-base") {
+                            let [SizeSpec::Px(width), SizeSpec::Px(height)] = *size else {
+                                panic!("expected a pixel-sized mine layer");
+                            };
+                            let side = if key == "mine-core" {
+                                mine_size * 0.45
+                            } else {
+                                mine_size
+                            };
+                            assert_eq!([width, height], [side; 2]);
+                        }
+                        (key, *z)
+                    }
+                    Actor::TexturedMesh { texture, z, .. }
+                    | Actor::ReusableTexturedMesh { texture, z, .. } => {
+                        (texture.texture_key().unwrap(), *z)
+                    }
                     _ => panic!("unexpected actor in the field layers"),
                 })
                 .collect()
@@ -3493,8 +3580,15 @@ mod tests {
             Arc::from([TestSlot::new("tap-base"), TestSlot::new("tap-rim")]);
             2 * deadsync_noteskin::NUM_QUANTIZATIONS
         ];
-        ns.mine_layers =
-            vec![Arc::from([TestSlot::new("mine-base"), TestSlot::new("mine-rim")]); 2];
+        ns.mine_layers = vec![
+            Arc::from([
+                TestSlot::new("fill-placeholder"),
+                TestSlot::new("mine-base"),
+                TestSlot::new("mine-rim"),
+            ]);
+            2
+        ];
+        ns.mine_fill_slots = vec![None, Some(TestSlot::new("mine-core"))];
         let mut notes = [note(0), note(1), note(1)];
         let note_rows = [96, 120, 144];
         let kinds = [NoteType::Hold, NoteType::Tap, NoteType::Mine];
@@ -3523,6 +3617,9 @@ mod tests {
         req.chart.lane_note_row_indices = &rows;
         req.chart.lane_hold_indices = &holds;
         req.settings.measure_line_mode = MeasureLineMode::Measure;
+        req.settings.mine_size_scale = 0.75;
+        // Partial Stealth adds a glow pass to the hold without hiding it.
+        req.visual.appearance.stealth_cols[0] = 0.25;
         req.visual.perspective.tilt = 0.4;
         let taps = [tap(), None];
         let mines = [None, mine()];
@@ -3616,25 +3713,30 @@ mod tests {
                 actors.extend(draws.into_iter().map(actor_from_flat_draw));
                 actors.as_slice()
             };
-            let keys = layers(content);
-            let bars = keys.iter().take_while(|key| **key == "bar").count();
+            let keys = layers(content, 64.0 * req.settings.mine_size_scale);
+            let bars = keys.iter().take_while(|key| **key == ("bar", 80)).count();
             assert!(bars > 0, "missing measure lines: {keys:?}");
             assert_eq!(bars, *bar_count.get_or_insert(bars));
             assert_eq!(
                 &keys[bars..],
                 [
-                    "target0",
-                    "target1",
-                    "tap0",
-                    "mine",
-                    "body",
-                    "top",
-                    "bottom",
-                    "head",
-                    "tap-base",
-                    "tap-rim",
-                    "mine-base",
-                    "mine-rim",
+                    ("target0", 100),
+                    ("target1", 100),
+                    ("tap0", 150),
+                    ("mine", 101),
+                    ("body", 110),
+                    ("body", 111),
+                    ("top", 110),
+                    ("top", 111),
+                    ("bottom", 110),
+                    ("bottom", 111),
+                    ("head", 140),
+                    ("head", 140),
+                    ("tap-base", 140),
+                    ("tap-rim", 140),
+                    ("mine-core", 138),
+                    ("mine-base", 140),
+                    ("mine-rim", 140),
                 ],
                 "capture mode: {:?}",
                 req.capture_requests
