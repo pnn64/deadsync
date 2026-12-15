@@ -4275,11 +4275,8 @@ return Def.ActorFrame {
         }
     }
 
-    fn write_direct_note_field_proxy_fixture() -> PathBuf {
-        let simfile = write_fixture(
-            "f6-direct-note-field",
-            generated_pipeline_song_lua_simfile(),
-        );
+    fn write_direct_note_field_proxy_fixture(name: &str) -> PathBuf {
+        let simfile = write_fixture(name, generated_pipeline_song_lua_simfile());
         let lua_dir = simfile
             .parent()
             .expect("fixture simfile should have a song directory")
@@ -4558,7 +4555,7 @@ return Def.ActorFrame{
 
     #[test]
     fn root_note_field_proxy_uses_repeatable_direct_segment() {
-        let simfile = write_direct_note_field_proxy_fixture();
+        let simfile = write_direct_note_field_proxy_fixture("f6-direct-note-field");
         with_session(
             profile_data::PlayStyle::Single,
             profile_data::PlayerSide::P1,
@@ -4675,6 +4672,215 @@ return Def.ActorFrame{
                 assert!(state.render_targets().is_empty());
 
                 assert_alternate_stage_presentation(state, practice, &assets);
+            },
+        );
+    }
+
+    struct FieldInputProbe {
+        scripted: bool,
+        editing: bool,
+        visits: std::cell::Cell<[usize; MAX_PLAYERS]>,
+    }
+
+    impl GameplayFramePresenter for FieldInputProbe {
+        type Profile = GameplayProfile;
+        type Slot = noteskin::SpriteSlot;
+        type View = GameplayFrameView;
+        type Policy = ();
+        type Scratch = ();
+
+        fn draw_layers<'a>(
+            &'a self,
+            _: &'a mut (),
+            _: FramePresentationContext<'a, GameplayFrameView, ()>,
+        ) -> impl FnMut(ScreenLayer, &mut Vec<Actor>, FieldLayout) + 'a {
+            |_, _, _| {}
+        }
+
+        fn field_presentation(
+            &self,
+            _: FramePresentationContext<'_, GameplayFrameView, ()>,
+            player: usize,
+        ) -> FieldPresentation<'_> {
+            let mut style = FieldPresentation::default();
+            style.hud_options.combo_offset = [12.0, 18.0 + player as f32];
+            style
+        }
+
+        fn draw_field_hud(
+            &self,
+            context: FramePresentationContext<'_, GameplayFrameView, ()>,
+            game: &State,
+            frame: &FieldFrame<'_>,
+            request: &deadsync_notefield::NotefieldComposeRequest<'_, Self::Slot>,
+            prepared: &deadsync_notefield::PreparedNotefield<'_, Self::Slot>,
+            _: FieldHudBuffers<'_>,
+        ) -> deadsync_notefield::NotefieldHudComposeResult {
+            use deadsync_notefield::FieldPlacement;
+            let player = frame.player;
+            let mut visits = self.visits.get();
+            visits[player] += 1;
+            self.visits.set(visits);
+
+            let geometry = request.geometry;
+            assert_eq!(
+                request.placement,
+                [FieldPlacement::P1, FieldPlacement::P2][player]
+            );
+            assert_eq!(geometry.player_idx, player);
+            assert_eq!(
+                (
+                    geometry.num_players,
+                    geometry.cols_per_player,
+                    geometry.total_cols
+                ),
+                (2, 4, 8)
+            );
+            assert!(!geometry.single_style && !geometry.double_style && !geometry.shared_sides);
+            assert_eq!(
+                [geometry.screen_width, geometry.screen_height],
+                [854.0, 480.0]
+            );
+            assert_eq!(prepared.frame_plan.col_start, 4 * player);
+            assert_eq!(prepared.frame_plan.num_cols, 4);
+            assert_eq!(request.arrow_effect_time_s, context.uptime_seconds);
+            assert_eq!(request.music_time_s, game.current_music_time_seconds());
+            assert_eq!(request.options.combo_offset, [12.0, 18.0 + player as f32]);
+            assert_eq!(
+                request.settings.notefield_offset,
+                [[5.0, -7.0], [15.0, 9.0]][player]
+            );
+
+            let chart = &request.chart;
+            assert_eq!(chart.note_range, game.note_range_for_player(player));
+            assert!(chart.note_range.0 < chart.note_range.1);
+            assert!(std::ptr::eq(chart.notes, game.notes()));
+            assert!(std::ptr::eq(
+                chart.note_time_cache_ns,
+                game.note_time_cache_ns()
+            ));
+            assert!(std::ptr::eq(
+                chart.timing.unwrap(),
+                game.timing_for_player(player).unwrap()
+            ));
+            assert_eq!(
+                chart.visible_music_time_ns,
+                game.visible_music_time_ns(player)
+            );
+            assert_eq!(chart.visible_beat, game.visible_beat(player));
+
+            assert_eq!(
+                request.capture_requests.direct_note_field,
+                self.scripted && !self.editing && player == 0
+            );
+            if self.editing {
+                assert!(request.song_lua.note_hides.is_none());
+                assert_eq!(request.visual.scroll.split, 1.0);
+                assert_eq!(geometry.column_dirs[..4], [1.0, 1.0, -1.0, -1.0]);
+                assert_eq!(prepared.field_zoom, 0.75);
+            } else {
+                assert!(std::ptr::eq(
+                    request.song_lua.note_hides.unwrap(),
+                    &game.song_lua_visuals().note_hides[player]
+                ));
+                assert_eq!(request.visual.scroll.reverse, player as f32);
+                assert_eq!(
+                    geometry.column_dirs[..4],
+                    [if player == 0 { 1.0 } else { -1.0 }; 4]
+                );
+                assert_eq!(
+                    prepared.scroll_speed,
+                    ScrollSpeedSetting::XMod([2.0, 2.25][player])
+                );
+            }
+            Default::default()
+        }
+    }
+
+    #[test]
+    fn native_and_scripted_frames_keep_each_players_notefield_inputs() {
+        with_session(
+            profile_data::PlayStyle::Versus,
+            profile_data::PlayerSide::P1,
+            true,
+            true,
+            || {
+                let assets = fixture_assets();
+                space::set_current_metrics(space::Metrics::centered(854.0, 480.0));
+                space::set_current_window_px(1280, 720);
+                for scripted in [false, true] {
+                    let simfile = if scripted {
+                        write_direct_note_field_proxy_fixture("field-inputs-proxy")
+                    } else {
+                        write_fixture("field-inputs-native", generated_sprite_core_simfile())
+                    };
+                    let mut profiles = std::array::from_fn(|player| profile_data::Profile {
+                        noteskin: profile_data::NoteSkin::new("lambda"),
+                        scroll_speed: ScrollSpeedSetting::XMod([2.0, 2.25][player]),
+                        note_field_offset_x: [5, 15][player],
+                        note_field_offset_y: [-7, 9][player],
+                        ..Default::default()
+                    });
+                    profiles[1].scroll_option = profile_data::ScrollOption::Reverse;
+                    let session = GameplaySession {
+                        play_style: deadsync_gameplay::GameplayInputPlayStyle::Versus,
+                        joined_sides: [true, true],
+                        ..Default::default()
+                    };
+                    let mut state = build_compiled_test_state(
+                        &simfile,
+                        GameplayViewport::new(1280.0, 720.0),
+                        session,
+                        profiles,
+                    );
+                    set_fixture_time(&mut state, 2.5);
+                    assert_eq!(state.song_frame().uses_song_lua_compositor(), scripted);
+                    for editing in [false, true] {
+                        let probe = FieldInputProbe {
+                            scripted,
+                            editing,
+                            visits: Default::default(),
+                        };
+                        let mut view = GameplayFrameView::default();
+                        let content = if editing {
+                            let practice = deadsync_gameplay::practice::PracticeSession::new(
+                                &mut state.gameplay,
+                                Default::default(),
+                            );
+                            view.notefield.field_zoom = Some(0.75);
+                            view.notefield.scroll = Some(deadsync_gameplay::ScrollEffects {
+                                split: 1.0,
+                                ..Default::default()
+                            });
+                            SongFrameContent::for_practice(&practice)
+                        } else {
+                            SongFrameContent::PLAYBACK
+                        };
+                        state.stage.with_frame_scratch(|stage, song| {
+                            compose_stage_frame(
+                                &mut Vec::new(),
+                                stage,
+                                &probe,
+                                GameplayFrameBuffers {
+                                    song,
+                                    presentation: &mut (),
+                                },
+                                FramePresentationContext {
+                                    assets: &assets,
+                                    view,
+                                    uptime_seconds: 123.000_000_01,
+                                    policy: (),
+                                },
+                                content,
+                            )
+                        });
+                        assert_eq!(
+                            probe.visits.get(),
+                            [1, 1],
+                            "scripted={scripted}, editing={editing}"
+                        );
+                    }
+                }
             },
         );
     }

@@ -12996,10 +12996,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
             "Simply Love reintroduced canonical notefield algorithm token {token}"
         );
     }
-    assert!(
-        compositor.contains("arrow_effect_time_s: context.uptime_seconds"),
-        "gameplay compositor must supply arrow-effect time"
-    );
     assert!(source.contains("pub(crate) fn compose_hud("));
     assert!(
         !source.contains("act!("),
@@ -13172,12 +13168,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
     let field_call = compositor
         .find("scratch.compose(")
         .expect("gameplay compositor must draw the canonical field pass");
-    // The field pass requires PreparedNotefield, whose private fields keep
-    // construction inside deadsync-notefield for both fresh and cached layouts.
-    assert!(
-        contains_rust(&compositor[..field_call], "NotefieldComposeRequest {"),
-        "gameplay must build the canonical notefield request before composing the field"
-    );
     let hud_hook = compositor
         .find("presenter.draw_field_hud(")
         .expect("gameplay compositor must invoke the HUD after the field");
@@ -13190,47 +13180,9 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         .expect("Simply Love must compose the canonical post-chrome HUD pass");
     assert!(display_mods_call < hud_call);
 
-    for (path, definition) in [
-        (
-            "crates/deadsync-notefield/src/compose.rs",
-            "pub struct NotefieldComposeRequest",
-        ),
-        (
-            "crates/deadsync-notefield/src/compose.rs",
-            "pub fn prepare_notefield",
-        ),
-    ] {
-        let owner =
-            read_source(root.join(path)).expect("canonical owner should be readable");
-        assert!(
-            owner.contains(definition),
-            "canonical notefield owner {path} is missing {definition}"
-        );
-    }
-
-    let compose = read_source(root.join("crates/deadsync-notefield/src/compose.rs"))
-        .expect("canonical notefield request should be readable");
-    for field in [
-        "pub placement: FieldPlacement",
-        "pub view: ViewOverride",
-        "pub geometry: NotefieldGeometry",
-        "pub visual: NotefieldVisualState",
-        "pub chart: NotefieldChartView",
-        "pub notes: &'a [Note]",
-        "pub noteskin: NotefieldNoteskinView",
-        "pub song_lua: NotefieldSongLuaView",
-        "pub settings: NotefieldSettings",
-        "pub options: NotefieldOptions",
-        "pub arrow_effect_time_s: f64",
-        "pub hold_explosion_enabled: bool",
-        "pub error_bar_modes: ErrorBarModes",
-        "pub measure_counter: Option<MeasureCounterOptions>",
-    ] {
-        assert!(
-            compose.contains(field),
-            "canonical notefield request is missing {field}"
-        );
-    }
+    let compose = production_source(&root.join("crates/deadsync-notefield/src/compose.rs"));
+    assert!(compose.contains("pub struct NotefieldComposeRequest"));
+    assert!(compose.contains("pub fn prepare_notefield"));
 
     let delegation = source
         .find("pub(crate) fn compose_hud(")
@@ -13254,10 +13206,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
             "Simply Love bypasses stage notefield settings via {profile_field}"
         );
     }
-    assert!(contains_rust(
-        &compositor,
-        "settings: stage.notefield_settings(player)",
-    ));
     let presenter =
         production_source(&root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"));
     assert!(contains_rust(&presenter, "fn field_presentation("));
@@ -14270,8 +14218,6 @@ fn field_metrics_are_shared() {
         .expect("canonical composition contract should be readable");
     let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
         .expect("game field composition should be readable");
-    let native = read_source(root.join("crates/deadsync-song-lua/src/playback/native.rs"))
-        .expect("native field composition should be readable");
 
     for forbidden in [
         "deadsync_assets",
@@ -14292,25 +14238,9 @@ fn field_metrics_are_shared() {
     assert!(compose.contains("pub hud_style: NotefieldHudStyle"));
     let compositor =
         production_source(&root.join("crates/deadsync-song-lua/src/gameplay_presentation.rs"));
-    for handoff in [
-        "let mut geometry = frame.geometry",
-        "chart: frame.chart",
-        "visual: frame.visual",
-        "song_lua: frame.song_lua",
-    ] {
-        assert!(contains_rust(&compositor, handoff), "missing notefield handoff {handoff}");
-    }
     let shared_hud = production_source(&root.join("crates/deadsync-assets/src/gameplay_presentation/field.rs"));
     assert!(contains_rust(&shared_hud, "frame.judgment_texture"));
-    for resolved in [
-        "resolve_notefield_motion(",
-        "NotefieldChartView::from_gameplay(state, player)",
-        "crate::judgment_texture_at(",
-        "FieldFrame::new(state, player_idx, placement, view)",
-    ] {
-        assert!(contains_rust(&playback, resolved), "missing game input {resolved}");
-    }
-    assert!(contains_rust(&native, "FieldFrame::new(state, player, placement, view)"));
+    assert!(contains_rust(&playback, "crate::judgment_texture_at("));
     for former_input_owner in [
         "NotefieldVisualState {",
         "NotefieldGeometry {",
@@ -14328,7 +14258,6 @@ fn field_metrics_are_shared() {
             "theme still reconstructs notefield input through {former_input_owner}"
         );
     }
-    assert!(contains_rust(&compose, "let play_style = game.setup.session.play_style"));
     for removed in [
         "NotefieldStyle",
         "ReceptorStyle",
