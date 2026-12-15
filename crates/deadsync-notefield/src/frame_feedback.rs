@@ -3440,6 +3440,203 @@ mod tests {
     }
 
     #[test]
+    fn field_layers_keep_their_order_and_camera_scope_in_proxy_captures() {
+        use crate::{
+            CapturedActorScratch, HoldMeshScratch, MeasureLineMode, NotefieldCameraCache,
+            NotefieldFieldFrameView, actor_from_flat_draw, compose_notefield_field,
+        };
+        use deadlib_present::actors::{Actor, FlatPreparedU32};
+        use deadsync_gameplay::{ChartNoteIndex, ColumnCueColumn};
+        use deadsync_rules::note::HoldData;
+
+        fn inside_camera(actors: &[Actor], projection: deadlib_math::Mat4) -> &[Actor] {
+            let [
+                Actor::CameraPush { view_proj },
+                inner @ ..,
+                Actor::CameraPop,
+            ] = actors
+            else {
+                panic!("expected a camera around the field");
+            };
+            assert_eq!(*view_proj, projection);
+            inner
+        }
+
+        fn layers(actors: &[Actor]) -> Vec<&str> {
+            actors
+                .iter()
+                .map(|actor| match actor {
+                    Actor::Sprite {
+                        source: SpriteSource::Solid,
+                        ..
+                    } => "bar",
+                    Actor::Sprite { source, .. } => source.texture_key().unwrap(),
+                    Actor::TexturedMesh { texture, .. }
+                    | Actor::ReusableTexturedMesh { texture, .. } => texture.texture_key().unwrap(),
+                    _ => panic!("unexpected actor in the field layers"),
+                })
+                .collect()
+        }
+
+        let mut ns = noteskin();
+        ns.hold_columns[0].head_inactive = Some(TestSlot::new("head"));
+        ns.hold_columns[0].body_inactive = Some(TestSlot::new("body"));
+        ns.hold_columns[0].topcap_inactive = Some(TestSlot::new("top"));
+        ns.hold_columns[0].bottomcap_inactive = Some(TestSlot::new("bottom"));
+        ns.note_layers = vec![
+            Arc::from([TestSlot::new("tap-base"), TestSlot::new("tap-rim")]);
+            2 * deadsync_noteskin::NUM_QUANTIZATIONS
+        ];
+        ns.mine_layers =
+            vec![Arc::from([TestSlot::new("mine-base"), TestSlot::new("mine-rim")]); 2];
+        let mut notes = [note(0), note(1), note(1)];
+        let note_rows = [96, 120, 144];
+        let kinds = [NoteType::Hold, NoteType::Tap, NoteType::Mine];
+        for ((n, kind), row) in notes.iter_mut().zip(kinds).zip(note_rows) {
+            n.note_type = kind;
+            n.row_index = row as usize;
+            n.beat = deadsync_core::timing::note_row_to_beat(row);
+        }
+        notes[0].hold = Some(HoldData {
+            end_row_index: 144,
+            end_beat: 3.0,
+            result: None,
+            life: 1.0,
+            let_go_started_at: None,
+            let_go_starting_life: 1.0,
+            last_held_row_index: 96,
+            last_held_beat: 2.0,
+        });
+        let index = |i| ChartNoteIndex::try_from_usize(i).unwrap();
+        let rows = [vec![], vec![index(1), index(2)]];
+        let holds = [vec![index(0)], vec![]];
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let mut req = request(&ns, &timing, &notes, &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        req.chart.note_itg_rows = &note_rows;
+        req.chart.lane_note_row_indices = &rows;
+        req.chart.lane_hold_indices = &holds;
+        req.settings.measure_line_mode = MeasureLineMode::Measure;
+        req.visual.perspective.tilt = 0.4;
+        let taps = [tap(), None];
+        let mines = [None, mine()];
+        let column_cues = [ColumnCue {
+            start_time: 0.0,
+            duration: 6.0,
+            columns: [ColumnCueColumn {
+                column: 0,
+                is_mine: false,
+            }]
+            .into(),
+        }];
+        let mut feedback = spline_feedback(&taps);
+        feedback.mine_explosions = Some(&mines);
+        feedback.column_cues = Some(&column_cues);
+        feedback.countdown_text_slot = 17;
+        let frame = NotefieldFieldFrameView {
+            feedback,
+            completed_rows: Default::default(),
+        };
+        let mut capture = CapturedActorScratch::with_capacities(32, 0);
+        let mut camera = NotefieldCameraCache::default();
+        let mut models = ModelMeshCache::default();
+        let mut meshes = HoldMeshScratch::with_columns(2);
+        let mut bar_count = None;
+        for (direct, field, player) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            req.capture_requests = ProxyCaptureRequests {
+                direct_note_field: direct,
+                note_field: field,
+                player,
+                ..Default::default()
+            };
+            let prepared = prepare_notefield(&req).unwrap();
+            let mut actors = Vec::new();
+            let mut draws = Vec::new();
+            let mut cues = Vec::new();
+            let result = compose_notefield_field(
+                &mut actors,
+                &mut draws,
+                &mut cues,
+                &mut models,
+                &mut meshes,
+                &mut capture,
+                &mut camera,
+                &req,
+                &prepared,
+                &frame,
+                &source,
+            );
+            assert!(
+                matches!(
+                    cues.as_slice(),
+                    [
+                        FlatDraw::Sprite(FlatSprite {
+                            source: SpriteSource::Solid,
+                            ..
+                        }),
+                        FlatDraw::PreparedU32(FlatPreparedU32 { slot: 17, .. }),
+                    ]
+                ),
+                "the cue and countdown must stay on the HUD"
+            );
+            let projection = result.camera.expect("tilted field camera");
+            let content = if field {
+                assert!(draws.is_empty());
+                assert_eq!(result.draw_range, None);
+                let [shared] = result.captured_actors.as_ref().unwrap();
+                let [Actor::Frame { children, .. }] = shared.as_ref() else {
+                    panic!("expected a captured field");
+                };
+                // A NoteField proxy bypasses the Player transform. A Player
+                // proxy owns the camera, so the wrapper moves inside it.
+                let (proxy, content) = if player {
+                    (actors.as_slice(), inside_camera(children, projection))
+                } else {
+                    (inside_camera(&actors, projection), children.as_slice())
+                };
+                assert!(
+                    matches!(proxy, [Actor::SharedFrame { children, .. }] if Arc::ptr_eq(children, shared))
+                );
+                content
+            } else {
+                assert!(actors.is_empty());
+                assert!(result.captured_actors.is_none());
+                assert_eq!(result.draw_range, direct.then_some(0..draws.len()));
+                actors.extend(draws.into_iter().map(actor_from_flat_draw));
+                actors.as_slice()
+            };
+            let keys = layers(content);
+            let bars = keys.iter().take_while(|key| **key == "bar").count();
+            assert!(bars > 0, "missing measure lines: {keys:?}");
+            assert_eq!(bars, *bar_count.get_or_insert(bars));
+            assert_eq!(
+                &keys[bars..],
+                [
+                    "target0",
+                    "target1",
+                    "tap0",
+                    "mine",
+                    "body",
+                    "top",
+                    "bottom",
+                    "head",
+                    "tap-base",
+                    "tap-rim",
+                    "mine-base",
+                    "mine-rim",
+                ],
+                "capture mode: {:?}",
+                req.capture_requests
+            );
+        }
+    }
+
+    #[test]
     fn practice_timing_labels_follow_edit_and_playback_fields() {
         use crate::{
             CapturedActorScratch, HoldMeshScratch, NotefieldCameraCache, NotefieldFieldFrameView,
