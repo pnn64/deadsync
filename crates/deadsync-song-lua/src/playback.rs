@@ -16021,7 +16021,6 @@ pub fn compose_frame<P: deadsync_gameplay::GameplayProfileData, S: NoteskinSlot 
                 && field_scratch.is_empty()
                 && hud_scratch.is_empty();
             let needs_direct_camera = direct_player
-                || direct_note_field_candidates[player_idx]
                 || direct_judgment_candidates[player_idx]
                 || direct_combo_candidates[player_idx];
             let direct_camera_suffix = needs_direct_camera
@@ -16142,9 +16141,12 @@ pub fn compose_frame<P: deadsync_gameplay::GameplayProfileData, S: NoteskinSlot 
                         .iter()
                         .any(|source| source.draw_start < source.draw_end)
                 });
-            let direct_note_field = direct_note_field_candidates[player_idx]
-                && song_lua_player_transform_is_direct_proxy(capture_transform)
-                && field_scratch.is_empty();
+            // ActorProxy calls NoteField::Draw directly. Its geometry already
+            // includes the field's local offset, but the parent's pose and
+            // perspective only belong to draws that enter through Player.
+            let field_origin = [layout_center_x, screen_center_y()];
+            let direct_note_field =
+                direct_note_field_candidates[player_idx] && field_scratch.is_empty();
             let direct_note_field_source = direct_note_field
                 .then_some(field_draw_range.as_ref())
                 .flatten()
@@ -16152,40 +16154,31 @@ pub fn compose_frame<P: deadsync_gameplay::GameplayProfileData, S: NoteskinSlot 
                     draws: SongLuaDirectDraws::Field,
                     draw_start: range.start,
                     draw_end: range.end,
-                    target: [capture_transform.target_x, capture_transform.target_y],
-                    tint: capture_transform.tint,
-                    camera: direct_field_camera,
+                    target: field_origin,
+                    tint: [1.0; 4],
+                    camera: None,
                     player_camera: None,
                 });
-            let mut note_field_source = if !player_actor.note_field_frames.is_empty() {
-                // ActorProxy draws NoteField in its own local frame, without
-                // Player's pose or perspective. Retain the child wrappers.
-                field_actors.and_then(|source| {
-                    let scratch = song_lua_proxy_actor_scratch
-                        .as_mut()?
-                        .player(player_idx, SONG_LUA_FIELD_PROXY_SOURCE)?;
-                    let local = SongLuaCaptureTransform {
-                        z_shift: 0,
-                        tint: [1.0; 4],
-                        blend: None,
-                        playfield_center_x: layout_center_x,
-                        target_x: layout_center_x,
-                        target_y: screen_center_y(),
-                        rotation_x: 0.0,
-                        rotation_y: 0.0,
-                        rotation_z: 0.0,
-                        skew_x: 0.0,
-                        skew_y: 0.0,
-                        zoom_x: 1.0,
-                        zoom_y: 1.0,
-                        zoom_z: 1.0,
-                        target_z: 0.0,
-                        wrappers: Matrix4::IDENTITY,
-                        field_camera_parts: None,
-                    };
-                    prepare_proxy_source(source, ProxyCapturePart::Field, local, scratch)
-                })
-            } else if direct_note_field_candidates[player_idx] {
+            let local_field = SongLuaCaptureTransform {
+                z_shift: 0,
+                tint: [1.0; 4],
+                blend: None,
+                playfield_center_x: layout_center_x,
+                target_x: field_origin[0],
+                target_y: field_origin[1],
+                rotation_x: 0.0,
+                rotation_y: 0.0,
+                rotation_z: 0.0,
+                skew_x: 0.0,
+                skew_y: 0.0,
+                zoom_x: 1.0,
+                zoom_y: 1.0,
+                zoom_z: 1.0,
+                target_z: 0.0,
+                wrappers: Matrix4::IDENTITY,
+                field_camera_parts: None,
+            };
+            let mut note_field_source = if direct_note_field_candidates[player_idx] {
                 (!direct_note_field)
                     .then(|| {
                         let range = field_draw_range.clone().unwrap_or(0..0);
@@ -16196,25 +16189,14 @@ pub fn compose_frame<P: deadsync_gameplay::GameplayProfileData, S: NoteskinSlot 
                         let scratch = song_lua_proxy_actor_scratch
                             .as_mut()?
                             .player(player_idx, SONG_LUA_FIELD_PROXY_SOURCE)?;
-                        prepare_field_proxy_source(
-                            actors,
-                            draws,
-                            proxy_field_camera,
-                            capture_transform,
-                            scratch,
-                        )
+                        prepare_field_proxy_source(actors, draws, None, local_field, scratch)
                     })
             } else {
                 field_actors.and_then(|source| {
                     let scratch = song_lua_proxy_actor_scratch
                         .as_mut()?
                         .player(player_idx, SONG_LUA_FIELD_PROXY_SOURCE)?;
-                    prepare_proxy_source(
-                        source,
-                        ProxyCapturePart::Field,
-                        capture_transform,
-                        scratch,
-                    )
+                    prepare_proxy_source(source, ProxyCapturePart::Field, local_field, scratch)
                 })
             };
             if !player_actor.note_field_frames.is_empty()

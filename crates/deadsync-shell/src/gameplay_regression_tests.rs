@@ -4554,6 +4554,107 @@ return Def.ActorFrame{
     }
 
     #[test]
+    fn note_field_proxy_applies_zoom_once_in_direct_and_offscreen_draws() {
+        with_session(profile_data::PlayStyle::Single, profile_data::PlayerSide::P1, true, false, || {
+            let metrics = space::Metrics::centered(854.0, 480.0);
+            space::set_current_metrics(metrics);
+            space::set_current_window_px(854, 480);
+            space::set_overscan(0, 0, 0, 0);
+            for offscreen in [false, true] {
+                let name = if offscreen { "aft-field-zoom" } else { "direct-field-zoom" };
+                let simfile = write_fixture(name, generated_pipeline_song_lua_simfile());
+                let lua_dir = simfile.parent().unwrap().join("lua");
+                fs::create_dir_all(&lua_dir).unwrap();
+                // Both actors scale around the standard receptor row at screen Y=115.
+                let script = r#"
+local proxy = Def.ActorProxy{
+    OnCommand=function(self)
+        local player = SCREENMAN:GetTopScreen():GetChild("PlayerP1")
+        local field = player:GetChild("NoteField")
+        field:visible(false)
+        player:y(302.5):zoom(1.5)
+        self:SetTarget(field)
+        self:xy(SCREEN_CENTER_X, 302.5):zoom(1.5)
+    end,
+}
+local target
+return Def.ActorFrame{
+    OnCommand=function(self) self:sleep(4) end,
+    DRAW,
+}
+"#;
+                let draw = if offscreen {
+                    r#"Def.ActorFrameTexture{
+                        InitCommand=function(self)
+                            target = self
+                            self:SetWidth(854)
+                            self:SetHeight(480)
+                            self:Create()
+                        end,
+                        proxy,
+                    },
+                    Def.Sprite{
+                        OnCommand=function(self)
+                            self:SetTexture(target:GetTexture())
+                            self:xy(SCREEN_CENTER_X, SCREEN_CENTER_Y)
+                        end,
+                    }"#
+                } else {
+                    "proxy"
+                };
+                fs::write(lua_dir.join("default.lua"), script.replace("DRAW", draw)).unwrap();
+                let profiles = std::array::from_fn(|_| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("cel"),
+                    ..Default::default()
+                });
+                let mut state = build_compiled_test_state(
+                    &simfile, GameplayViewport::design(), GameplaySession::default(), profiles,
+                );
+                set_fixture_time(&mut state, 1.0);
+                let handles: Vec<_> = state.noteskin_assets.receptor_noteskin[0]
+                    .as_ref()
+                    .or(state.noteskin_assets.noteskin[0].as_ref())
+                    .unwrap()
+                    .receptor_off.iter()
+                    .map(|slot| FIXTURE_TEXTURES.texture_handle(slot.texture_key()))
+                    .collect();
+                let frame = compose_fixture_frame(
+                    &mut state, &fixture_assets(), &metrics, &mut Vec::new(),
+                    &mut compose::TextLayoutCache::default(), &mut compose::ComposeScratch::default(),
+                );
+                let (ops, instances, cameras) = if offscreen {
+                    let pass = &frame.render_targets[0];
+                    (&pass.ops, &pass.sprite_instances, &pass.cameras)
+                } else {
+                    (&frame.ops, &frame.sprite_instances, &frame.cameras)
+                };
+                let mut columns = [false; 4];
+                for op in ops {
+                    let DrawOp::Sprite(run) = op else { continue };
+                    if !handles.contains(&run.texture_handle) { continue; }
+                    let camera = cameras.get(run.camera as usize).copied()
+                        .unwrap_or_else(|| metrics.projection());
+                    for instance in &instances[run.instance_start as usize
+                        ..(run.instance_start + run.instance_count) as usize]
+                    {
+                        let [x, y, z, _] = instance.center;
+                        let clip = camera.mul_vec4([x, y, z, 1.0].into());
+                        let screen_x = (1.0 + clip.x / clip.w) * 427.0;
+                        let screen_y = (1.0 - clip.y / clip.w) * 240.0;
+                        assert!((screen_y - 115.0).abs() < 0.01, "offscreen={offscreen}, Y={screen_y}");
+                        // The four 64-unit lanes should be spaced 96 units apart.
+                        for (column, seen) in columns.iter_mut().enumerate() {
+                            let expected_x = 427.0 + (column as f32 - 1.5) * 96.0;
+                            *seen |= (screen_x - expected_x).abs() < 0.01;
+                        }
+                    }
+                }
+                assert_eq!(columns, [true; 4], "offscreen={offscreen}");
+            }
+        });
+    }
+
+    #[test]
     fn root_note_field_proxy_uses_repeatable_direct_segment() {
         let simfile = write_direct_note_field_proxy_fixture("f6-direct-note-field");
         with_session(
