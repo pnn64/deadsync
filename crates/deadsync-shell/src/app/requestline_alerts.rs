@@ -9,58 +9,19 @@
 
 use super::{App, CurrentScreen};
 use deadlib_present::actors::Actor;
-use deadsync_chart::SongData;
-use deadsync_config::requestline::{
-    RequestlineOptions, RequestlineSound, RequestlineSoundTiming, RequestlineVisual,
-};
+use deadsync_config::requestline::{RequestlineOptions, RequestlineSound, RequestlineSoundTiming};
 use deadsync_online::requestline::QueueEntry;
-use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Arrivals this close together make one sound.
 const GROUP: Duration = Duration::from_secs(2);
 
-/// The newest request, its song resolved against the library on arrival.
+/// The newest request, as the site sent it. Its title is the site's, so no
+/// library lookup runs on the window thread when a request arrives mid-song.
 #[derive(Debug)]
 struct Arrival {
-    song: Option<Arc<SongData>>,
-    /// The title the site sent, for songs the library doesn't have.
     title: String,
     requester: String,
-}
-
-impl Arrival {
-    fn title(&self, translit: bool) -> &str {
-        self.song
-            .as_deref()
-            .map_or(self.title.as_str(), |song| song.display_title(translit))
-    }
-}
-
-/// Library songs by Requestline song id, rebuilt when the song cache changes.
-#[derive(Debug, Default)]
-struct LibrarySongs {
-    generation: Option<u64>,
-    by_id: HashMap<String, Arc<SongData>>,
-}
-
-impl LibrarySongs {
-    fn find(&mut self, song_id: &str) -> Option<Arc<SongData>> {
-        let generation = deadsync_simfile::runtime_cache::song_cache_generation();
-        if self.generation != Some(generation) {
-            self.generation = Some(generation);
-            self.by_id = deadsync_simfile::runtime_cache::get_song_cache()
-                .iter()
-                .flat_map(|pack| pack.songs.iter())
-                .filter_map(|song| {
-                    let id = deadsync_online::lobby_selection::song_path(song)?;
-                    Some((id, Arc::clone(song)))
-                })
-                .collect();
-        }
-        self.by_id.get(song_id).cloned()
-    }
 }
 
 #[derive(Debug, Default)]
@@ -73,7 +34,6 @@ pub(super) struct RequestAlerts {
     last_arrival: Option<Instant>,
     /// A sound owed for requests that arrived mid-song.
     sound_held: bool,
-    library: LibrarySongs,
 }
 
 impl RequestAlerts {
@@ -94,13 +54,7 @@ impl RequestAlerts {
             .is_some_and(|at| now.saturating_duration_since(at) < GROUP);
         self.last_arrival = Some(now);
         self.arrivals += count;
-        let song = if options.visual == RequestlineVisual::Off {
-            None
-        } else {
-            self.library.find(&newest.song_id)
-        };
         self.newest = Some(Arrival {
-            song,
             title: newest.title,
             requester: newest.name,
         });
@@ -213,7 +167,7 @@ impl App {
                 gameplay,
                 tournament: self.frame_config.tournament.enabled,
                 sides,
-                title: newest.title(self.frame_config.translated_titles),
+                title: &newest.title,
                 requester: &newest.requester,
                 arrivals: alerts.arrivals,
                 now,
@@ -226,6 +180,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deadsync_config::requestline::RequestlineVisual;
 
     fn entry(id: &str) -> QueueEntry {
         QueueEntry {
@@ -256,7 +211,7 @@ mod tests {
         assert_eq!(alerts.arrivals, 3);
         let newest = alerts.newest.as_ref().unwrap();
         assert_eq!(
-            (newest.title(false), newest.requester.as_str()),
+            (newest.title.as_str(), newest.requester.as_str()),
             ("Song c", "viewer c")
         );
         // Past the grouping: a new sound.
