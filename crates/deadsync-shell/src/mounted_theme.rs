@@ -63,6 +63,7 @@ pub struct ThemeMount {
     pub system_options: Option<Box<dyn SystemOptionsPresentation<Actor>>>,
     pub attract: Option<Box<dyn AttractPresentation<Actor>>>,
     pub chat: fn() -> Box<ChatPresentation>,
+    pub request_toast: fn() -> Box<RequestToastPresentation>,
 }
 
 /// Fallback presentation for screens without their own mounted transitions.
@@ -85,6 +86,11 @@ pub type ChatPresentation = dyn deadsync_theme::views::TwitchChatPresentation<
         Actor,
         deadsync_online::twitch::Entry,
         deadsync_config::streaming::TwitchOptions,
+    >;
+
+pub type RequestToastPresentation = dyn deadsync_theme::views::RequestToastPresentation<
+        Actor,
+        deadsync_config::requestline::RequestlineOptions,
     >;
 
 /// Stage construction calls `prepare` and `build` on the loader thread, before live Lua is attached.

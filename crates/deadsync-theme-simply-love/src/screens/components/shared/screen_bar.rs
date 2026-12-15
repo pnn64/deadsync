@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 // --- Constants ---
-const BAR_H: f32 = 32.0;
+pub const BAR_H: f32 = 32.0;
 const AVATAR_SIZE: f32 = 32.0;
 const TEXT_CACHE_LIMIT: usize = 512;
 
@@ -133,6 +133,13 @@ thread_local! {
 #[inline(always)]
 fn current_screen_size_bits() -> [u32; 2] {
     [screen_width().to_bits(), screen_height().to_bits()]
+}
+
+/// Where the footer's player names sit: their margin in from the screen
+/// edge, and their zoom.
+#[must_use]
+pub fn footer_side_text_metrics() -> (f32, f32) {
+    (wide_scale(38.0, 45.0), wide_scale(0.8, 0.9))
 }
 
 /// Helper to select a scale factor based on screen aspect ratio.
@@ -335,7 +342,7 @@ fn build_with_context(params: ScreenBarParams, context: ScreenBarContext) -> Act
             ));
 
             // Small side texts (Miso), positioned like Simply Love credits
-            let text_zoom = wide_scale(0.8, 0.9);
+            let (margin_x, text_zoom) = footer_side_text_metrics();
 
             if let Some(avatar) = params.left_avatar {
                 children.push(act!(sprite(avatar.texture_key):
@@ -355,7 +362,6 @@ fn build_with_context(params: ScreenBarParams, context: ScreenBarContext) -> Act
             }
 
             if let Some(text) = left_text {
-                let margin_x = wide_scale(38.0, 45.0);
                 children.push(act!(text:
                     align(0.0, 1.0): // horizalign,left; vertalign,bottom
                     xy(margin_x, BAR_H - 9.0):
@@ -376,7 +382,6 @@ fn build_with_context(params: ScreenBarParams, context: ScreenBarContext) -> Act
                 ));
             }
             if let Some(text) = right_text {
-                let margin_x = wide_scale(38.0, 45.0);
                 children.push(act!(text:
                     align(1.0, 1.0): // horizalign,right; vertalign,bottom
                     xy(screen_width() - margin_x, BAR_H - 9.0):

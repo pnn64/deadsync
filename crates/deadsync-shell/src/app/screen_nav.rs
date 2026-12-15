@@ -610,6 +610,17 @@ impl App {
         if prev == CurrentScreen::SelectMusic && target != CurrentScreen::Gameplay {
             self.gameplay_preload = None;
         }
+        // Leaving gameplay for anything but gameplay ends the song for
+        // Requestline: for results (passed or failed) it was played, for
+        // anywhere else it was quit. Gameplay to gameplay is a restart, a
+        // reload or the next course stage, whose start ends the previous stage.
+        if prev == CurrentScreen::Gameplay && target != CurrentScreen::Gameplay {
+            let played = matches!(
+                target,
+                CurrentScreen::Evaluation | CurrentScreen::EvaluationSummary
+            );
+            self.requestline.song_ended(!played);
+        }
         self.commit_screen_change(target);
         if target != CurrentScreen::Gameplay {
             self.state.gameplay_offset_save_prompt = None;

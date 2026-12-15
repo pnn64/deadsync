@@ -224,6 +224,13 @@ pub enum SubRowId {
     ArrowCloudSubmitFails,
     ArrowCloudResultDialogs,
     ArrowCloudQrLogin,
+    RequestlineEnabled,
+    RequestlineSide,
+    RequestlineStatus,
+    RequestlineSound,
+    RequestlineSoundTiming,
+    RequestlinePopupIcon,
+    RequestlinePopupCorner,
     // Online Scoring (launcher)
     GsBsOptions,
     ArrowCloudOptions,

@@ -8964,6 +8964,24 @@ fn twitch_service_does_not_own_overlay_presentation() {
 }
 
 #[test]
+fn requestline_alerts_do_not_own_toast_presentation() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crates");
+    let shell = root.join("deadsync-shell/src");
+    let alerts = production_source(&shell.join("app/requestline_alerts.rs"));
+    let mounting = production_source(&shell.join("mounted_theme.rs"));
+    assert!(!alerts.contains("deadsync_theme_simply_love"));
+    assert!(!alerts.contains("assets/sounds/"));
+    for presentation in ["FADE_IN", "FADE_OUT", "HOLD", "BottomCenter", "fn placement("] {
+        assert!(!alerts.contains(presentation), "shell decides {presentation}");
+    }
+    assert!(alerts.contains("fn update_requestline_alerts("));
+    assert!(alerts.contains(".request_sound("));
+    let draw = alerts.split_once("fn push_request_toast_actors(").unwrap().1;
+    assert!(!draw.contains("take_new_requests"));
+    assert!(mounting.contains("RequestToastPresentation"));
+}
+
+#[test]
 fn simply_love_navigation_flow_uses_narrow_shell_prepared_inputs() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let flow =

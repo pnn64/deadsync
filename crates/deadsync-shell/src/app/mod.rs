@@ -22,6 +22,7 @@ mod lua_loading;
 mod option_previews;
 mod profile_requests;
 mod reflex_runtime;
+mod requestline_alerts;
 mod screen_nav;
 mod screenshot;
 mod select_music_views;
@@ -254,6 +255,7 @@ use deadsync_theme::app_requests::{
     OnlineRequest,
     ProfileImportEvent,
     QrLoginService,
+    RequestlineRequest,
     RuntimeRequest,
     SyncEvent,
     SyncOwner,
@@ -326,6 +328,8 @@ struct FramePolicy {
     show_select_music_video_banners: bool,
     show_course_individual_scores: bool,
     show_version_overlay: bool,
+    /// Requestline's alert settings while Requestline and ArrowCloud are both on.
+    requestline: Option<config::requestline::RequestlineOptions>,
 }
 
 impl FramePolicy {
@@ -347,6 +351,8 @@ impl FramePolicy {
             show_select_music_video_banners: config.show_select_music_video_banners,
             show_course_individual_scores: config.show_course_individual_scores,
             show_version_overlay: config.show_version_overlay,
+            requestline: (config.requestline.enabled && config.enable_arrowcloud)
+                .then_some(config.requestline),
         }
     }
 }
@@ -1782,6 +1788,8 @@ pub struct App {
     gameplay_sfx: GameplaySfx,
     gameplay_live_textures: GameplayLiveTextures,
     ui_sfx: audio_requests::UiSfx,
+    /// Requestline's new-request sound and the newest arrival for the popup.
+    requestline_alerts: requestline_alerts::RequestAlerts,
     /// At most one CPU-only Gameplay or Practice construction job. Song Lua charts build
     /// their retained actor session here so the application thread can
     /// continue pumping the window and rendering the loading frame. The job is
@@ -1867,6 +1875,8 @@ pub struct App {
     select_music_downloads_visible: bool,
     select_music_shop_generation: u64,
     select_music_shop_visible: bool,
+    /// Dirty key for Select Music's Requestline view; see its type.
+    select_music_requestline_key: select_music_views::RequestlineRuntimeKey,
     /// Select Music's app-session lobby cursor. The shared cursor contract
     /// documents its ownership, capacity, miss behavior, and instrumentation.
     select_music_lobby: lobby_views::RuntimeCursor,
@@ -1948,8 +1958,10 @@ pub struct App {
     apply_replaygain: crate::apply_replaygain::Service,
     heart_rate: crate::heart_rate::Runtime,
     twitch: crate::twitch::Runtime,
+    requestline: crate::requestline::Runtime,
     twitch_chat: Box<crate::mounted_theme::ChatPresentation>,
     twitch_chat_sides: Option<(CurrentScreen, [bool; MAX_PLAYERS])>,
+    request_toast: Box<crate::mounted_theme::RequestToastPresentation>,
     qr_login: crate::qr_login::Service,
     score_import: crate::score_import::Service,
     sync_analysis: crate::sync_analysis::Service,
@@ -2563,6 +2575,16 @@ impl App {
                 }),
             ));
         }
+    }
+
+    fn sync_options_requestline(&mut self) {
+        if self.state.screens.current_screen != CurrentScreen::Options {
+            return;
+        }
+        options::sync_requestline_status(
+            &mut self.state.screens.options_state,
+            self.requestline.status().clone(),
+        );
     }
 
     fn sync_options_stepmaniaonline(&mut self) {
@@ -3263,6 +3285,15 @@ impl App {
                 "Gameplay transition timing: song='{}' restart={} payload_source={} payload_ms={:.3} init_ms={init_ms:.3} sfx_prewarm_ms={sfx_prewarm_ms:.3} asset_prewarm_ms={asset_prewarm_ms:.3} text_prewarm_ms={text_prewarm_ms:.3} elapsed_ms={total_ms:.3}",
                 song.title, finish.restart, payload_source, finish.payload_ms,
             );
+        }
+        if !finish.restart && !finish.lua_reload {
+            let side = crate::requestline::requests_side();
+            // The requests profile's chart; another player's in versus.
+            if let Some(player) =
+                (0..gs.num_players()).find(|&player| gs.runtime_player_side(player) == side)
+            {
+                self.requestline.song_started(song, &gs.charts()[player].short_hash);
+            }
         }
         let commands = vec![
             Command::SetPackBanner(gs.presentation.pack_banner_path().map(Path::to_path_buf)),
@@ -4865,6 +4896,8 @@ impl App {
         }
         let frame_policy = self.frame_policy;
         self.twitch.sync(self.frame_config.twitch);
+        self.requestline.poll();
+        self.update_requestline_alerts(frame_policy.requestline, maintenance_started);
         if work_caps & frame_work::SMX_CONFIG != 0 {
             self.reconcile_smx_assignment(frame_policy.smx);
             self.apply_smx_managed_preset(frame_policy.smx);
@@ -4876,6 +4909,7 @@ impl App {
         if work_caps & frame_work::OPTIONS_VIEW != 0 {
             self.sync_options_song_packs();
             self.sync_options_stepmaniaonline();
+            self.sync_options_requestline();
         }
         if work_caps & frame_work::CONTENT_BROWSER_VIEW != 0 {
             self.sync_content_browser_stepmaniaonline();
@@ -5702,6 +5736,7 @@ impl App {
         let gameplay_presentation = theme.gameplay;
         let practice_gameplay_presentation = theme.practice_gameplay;
         let twitch_chat = (theme.chat)();
+        let request_toast = (theme.request_toast)();
         let ui_sfx = audio_requests::UiSfx::prepare(&mut audio, ActiveTheme::SOUNDS, theme_resources.sounds);
         let audio_options = audio_requests::options_view(&audio);
         let state = AppState::new(
@@ -5761,6 +5796,7 @@ impl App {
             gameplay_sfx: GameplaySfx::default(),
             gameplay_live_textures: GameplayLiveTextures::default(),
             ui_sfx,
+            requestline_alerts: requestline_alerts::RequestAlerts::default(),
             pending_gameplay_init: None,
             pending_song_lua_reload: None,
             pending_gameplay_lua_inputs: Vec::new(),
@@ -5789,6 +5825,7 @@ impl App {
             select_music_downloads_visible: false,
             select_music_shop_generation: 0,
             select_music_shop_visible: false,
+            select_music_requestline_key: select_music_views::RequestlineRuntimeKey::default(),
             select_music_lobby: lobby_views::RuntimeCursor::default(),
             selection_profile_generation: 0,
             selection_profile_policy: None,
@@ -5823,8 +5860,10 @@ impl App {
             apply_replaygain: crate::apply_replaygain::Service::default(),
             heart_rate: crate::heart_rate::Runtime::default(),
             twitch: crate::twitch::Runtime::default(),
+            requestline: crate::requestline::Runtime::default(),
             twitch_chat,
             twitch_chat_sides: None,
+            request_toast,
             qr_login: crate::qr_login::Service::default(),
             score_import: crate::score_import::Service::default(),
             sync_analysis: crate::sync_analysis::Service::new(dirs.null_or_die_cache_file()),
@@ -6385,7 +6424,9 @@ impl App {
                     Vec::new()
                 }
                 RuntimeRequest::Config(ConfigRequest::Online(request)) => {
-                    config_requests::execute_online(request);
+                    if config_requests::execute_online(request) {
+                        self.requestline.settings_changed();
+                    }
                     Vec::new()
                 }
                 RuntimeRequest::Config(ConfigRequest::Options(request)) => {
@@ -6727,6 +6768,17 @@ impl App {
                     },
                 ) => {
                     deadsync_online::srpg_shop::runtime_purchase(shop_id, item_id, type_id);
+                    Vec::new()
+                }
+                RuntimeRequest::Online(OnlineRequest::Requestline(request)) => {
+                    match request {
+                        RequestlineRequest::SetOpen { open } => {
+                            self.requestline.set_requests_open(open);
+                        }
+                        RequestlineRequest::Remove { id } => {
+                            self.requestline.remove_request(id);
+                        }
+                    }
                     Vec::new()
                 }
             },
@@ -8496,16 +8548,7 @@ impl App {
 
         if self.frame_config.twitch.enabled {
             let screen = self.state.screens.current_screen;
-            let sides = match self.twitch_chat_sides {
-                Some((previous, sides)) if previous == screen => sides,
-                _ => {
-                    let session = profile::get_session_snapshot();
-                    let sides = [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2]
-                        .map(|side| session.side_joined(side));
-                    self.twitch_chat_sides = Some((screen, sides));
-                    sides
-                }
-            };
+            let sides = self.overlay_sides(screen);
             let (entries, revision) = self.twitch.snapshot();
             self.twitch_chat.push_chat(
                 &mut actors,
@@ -8593,9 +8636,25 @@ impl App {
             );
         }
 
-        self.append_screenshot_overlay_actors(&mut actors, Instant::now());
+        let now = Instant::now();
+        self.push_request_toast_actors(&mut actors, now);
+        self.append_screenshot_overlay_actors(&mut actors, now);
 
         (actors, CLEAR, gameplay_segments)
+    }
+
+    /// Joined sides for the chat and request overlays, read once per screen.
+    fn overlay_sides(&mut self, screen: CurrentScreen) -> [bool; MAX_PLAYERS] {
+        match self.twitch_chat_sides {
+            Some((previous, sides)) if previous == screen => sides,
+            _ => {
+                let session = profile::get_session_snapshot();
+                let sides = [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2]
+                    .map(|side| session.side_joined(side));
+                self.twitch_chat_sides = Some((screen, sides));
+                sides
+            }
+        }
     }
 
     fn push_frame_stats_overlay(&mut self, actors: &mut Vec<Actor>) {
@@ -10818,6 +10877,7 @@ impl App {
         if target == CurrentScreen::SelectMusic {
             self.state.clear_course_runtime();
             self.begin_play_session();
+            self.requestline.sync_library();
             let profile_session = profile::get_session_snapshot();
             if matches!(
                 profile_session.play_mode,
@@ -11398,6 +11458,8 @@ impl ApplicationHandler<UserEvent> for App {
             warn!("Failed to restore desktop on exit: {error}");
         }
         config::runtime::flush_pending_saves();
+        // The worker closes its socket so the page sees the game leave now.
+        self.requestline.shutdown();
         if let Some(backend) = &mut self.backend {
             self.dynamic_media
                 .destroy_assets(&mut self.asset_manager, backend);

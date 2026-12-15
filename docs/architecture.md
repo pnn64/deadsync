@@ -136,7 +136,9 @@ optional graph's life sample buffers before play and samples the same game
 life and timing data. The shell forwards the saved step artist preference
 to Select Music for the layout to interpret. Twitch connection state stays
 with the shell service. The mounted overlay reads a borrowed chat snapshot
-and owns placement, text, and its actor cache.
+and owns placement, text, and its actor cache. Requestline alerts take new
+requests during update; the mounted request toast receives the newest arrival
+and owns placement, timing, its sound files, and its actor cache.
 
 Shell services accept runtime requests and publish events through
 `deadsync-theme::app_requests`. The song search worker uses the game catalog
