@@ -1,13 +1,30 @@
-//! Single-member gzip decoding.
+//! Single-member gzip encoding and decoding.
 use crate::{
     Error,
     checksum::{Crc32, crc32},
-    zlib::{self, RawInflater, StreamStatus},
+    reserve,
+    zlib::{self, Compression, RawInflater, StreamStatus},
 };
 use std::io::{self, Read};
 
 mod stream;
 pub use stream::StreamReader;
+
+/// Member header without a name, comment, timestamp or operating system.
+const HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+
+/// Encode one gzip member with the same deflate blocks as `zlib::compress`.
+pub fn compress(input: &[u8], mode: Compression) -> Result<Vec<u8>, Error> {
+    let mut bytes = zlib::compress(input, mode)?;
+    // Keep the deflate stream between zlib's 2-byte header and Adler-32 trailer.
+    bytes.truncate(bytes.len() - 4);
+    reserve(&mut bytes, HEADER.len() + 6)?;
+    bytes.splice(..2, HEADER);
+    bytes.extend_from_slice(&crc32(input).to_le_bytes());
+    // ISIZE is the input length modulo 2^32.
+    bytes.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    Ok(bytes)
+}
 
 /// Decode the first gzip member, verifying its header, CRC and output size.
 /// Return the output and the number of input bytes consumed.
@@ -372,6 +389,30 @@ impl Read for ReplayReader<'_> {
     }
 }
 
+#[cfg(test)]
+mod compress_tests {
+    use super::*;
+
+    #[test]
+    fn compressed_members_round_trip_natively() {
+        let text = br#"{"id":"Pack/Song","charts":[{"hash":"0123abcd"}]},"#.repeat(4096);
+        for payload in [&b""[..], b"a", &text] {
+            for mode in [Compression::Stored, Compression::Fast, Compression::Rle] {
+                let member = compress(payload, mode).unwrap();
+                assert_eq!(member[..10], HEADER);
+                assert_eq!(
+                    decompress_prefix(&member, payload.len()),
+                    Ok((payload.to_vec(), member.len()))
+                );
+                let mut read = Vec::new();
+                Reader::new(&member).read_to_end(&mut read).unwrap();
+                assert_eq!(read, payload, "{mode:?}");
+            }
+        }
+        assert!(compress(&text, Compression::Fast).unwrap().len() < text.len() / 10);
+    }
+}
+
 #[cfg(feature = "reference-tests")]
 #[cfg(test)]
 mod tests {
@@ -496,6 +537,39 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(err.to_string(), checksum_error().to_string());
         }
+    }
+
+    #[test]
+    fn compressed_members_round_trip_through_both_readers() {
+        let mut state = 0x9e37_79b9_u32;
+        let noise: Vec<u8> = (0..40_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let text = br#"{"id":"Pack/Song","charts":[{"hash":"0123abcd"}]},"#.repeat(4096);
+        for payload in [&b""[..], b"a", &noise, &text] {
+            for mode in [Compression::Stored, Compression::Fast, Compression::Rle] {
+                let member = compress(payload, mode).unwrap();
+                assert_eq!(member[..10], HEADER);
+                assert_eq!(
+                    decompress_prefix(&member, payload.len()),
+                    Ok((payload.to_vec(), member.len()))
+                );
+                let mut native = Vec::new();
+                Reader::new(&member).read_to_end(&mut native).unwrap();
+                assert_eq!(native, payload);
+                let mut reference = Vec::new();
+                flate2::read::GzDecoder::new(member.as_slice())
+                    .read_to_end(&mut reference)
+                    .unwrap();
+                assert_eq!(reference, payload, "{mode:?}");
+            }
+        }
+        assert!(compress(&text, Compression::Fast).unwrap().len() < text.len() / 10);
     }
 
     #[test]
