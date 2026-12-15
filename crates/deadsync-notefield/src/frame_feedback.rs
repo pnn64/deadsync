@@ -1496,7 +1496,190 @@ mod tests {
     }
 
     #[test]
-    fn hud_ownership_survives_flat_and_player_captures() {
+    fn hud_keeps_timing_counter_and_mini_before_combo_milestones_and_number() {
+        use crate::{
+            BrokenRunLookup, CapturedActorScratch, ComboHudFrame, ComboMilestoneAssets,
+            ComboMilestoneSprite, CounterHudFrame, ErrorBarHudFrame, MeasureCounterOptions,
+            MiniHudFrame, NotefieldHudFrameView, compose_notefield_hud,
+        };
+        use deadlib_present::actors::{
+            Actor, FlatPreparedU32, InlineText, InlineU32Text, TextAlign, TextContent,
+        };
+        use deadlib_render_core::BlendMode;
+        use deadsync_gameplay::{ActiveComboMilestone, ComboMilestoneKind, OffsetIndicatorText};
+        use deadsync_rules::{judgment::TimingWindow, stream::StreamSegment};
+
+        let ns = noteskin();
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let mut req = request(&ns, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        req.options.error_ms_display = true;
+        req.options.zmod_layout.has_measure_counter = true;
+        req.options.measure_counter = Some(MeasureCounterOptions {
+            lookahead: 0,
+            multiplier: 1.0,
+            vertical: false,
+            left: false,
+            broken_run: false,
+            run_timer: false,
+        });
+        req.options.combo_visible = true;
+        let segments = [StreamSegment::new(0, 8, false)];
+        let sprite = |name: &'static str| ComboMilestoneSprite {
+            source: SpriteSource::Texture(name.into()),
+            native_size: [32.0; 2],
+            zoom_scale: 1.0,
+        };
+        let frame = NotefieldHudFrameView {
+            error_bar: Some(ErrorBarHudFrame {
+                mono_ticks: &[],
+                color_ticks: &[],
+                average_ticks: &[],
+                color_bar_started_at: None,
+                average_bar_started_at: None,
+                flash_early: &[],
+                flash_late: &[],
+                timing_windows_s: [0.0; 5],
+                offset_indicator: Some(OffsetIndicatorText {
+                    started_at: 0.0,
+                    offset_ms: -12.0,
+                    window: TimingWindow::W3,
+                }),
+                long_average_tick: None,
+                long_average_active: false,
+                text: None,
+                frame_text_slot: 10,
+                offset_text: |_| InlineText::copy_from("-12").unwrap(),
+                text_label: |_, _| unreachable!(),
+            }),
+            counter: Some(CounterHudFrame {
+                segments: &segments,
+                broken_run_lookup: &BrokenRunLookup::new(&segments),
+                current_bpm: 120.0,
+                font: "counter",
+                frame_text_slot: 20,
+                counter_text: |_| TextContent::Inline(InlineText::copy_from("1/8").unwrap()),
+                timer_text: |_, _, _| unreachable!(),
+            }),
+            mini: Some(MiniHudFrame {
+                text: TextContent::FrameInline {
+                    text: InlineText::copy_from("mini").unwrap(),
+                    slot: 30,
+                },
+                color: [1.0; 4],
+                failed: false,
+                font: "mini",
+            }),
+            combo: Some(ComboHudFrame {
+                milestones: &[ActiveComboMilestone {
+                    kind: ComboMilestoneKind::Hundred,
+                    elapsed: 0.0,
+                }],
+                milestone_assets: Some(&ComboMilestoneAssets {
+                    burst: sprite("burst"),
+                    hundred: sprite("hundred"),
+                    hundred_mini: sprite("hundred-mini"),
+                    thousand: sprite("thousand"),
+                }),
+                combo: 100,
+                miss_combo: 0,
+                player_color: [1.0; 4],
+                combo_color: [1.0; 4],
+                font: Some("combo"),
+                number_text_slot: 40,
+                label_text_slot: 41,
+                recent_tap_age: None,
+                transform: None,
+            }),
+            judgment: None,
+        };
+        let mut scratch = CapturedActorScratch::with_capacities(0, 16);
+        for player in [false, true] {
+            req.capture_requests.player = player;
+            req.capture_requests.direct_combo = !player;
+            let prepared = prepare_notefield(&req).unwrap();
+            let mut actors = Vec::new();
+            // The field pass can already have emitted a column countdown.
+            let mut draws = vec![FlatDraw::PreparedU32(FlatPreparedU32 {
+                align: [0.5; 2],
+                offset: [0.0; 2],
+                color: [1.0; 4],
+                font: "countdown",
+                text: InlineU32Text::new(3),
+                slot: 1,
+                align_text: TextAlign::Center,
+                z: 0,
+                scale: [1.0; 2],
+                blend: BlendMode::Alpha,
+                shadow_len: [0.0; 2],
+                shadow_color: [0.0; 4],
+            })];
+            let result = compose_notefield_hud(
+                &mut actors,
+                &mut draws,
+                &req,
+                &prepared,
+                &frame,
+                &mut scratch,
+            );
+            if player {
+                assert!(draws.is_empty());
+                assert_eq!(result.parts.underlay_actors, 4);
+                assert_eq!(result.parts.combo_actors, 5);
+                assert_eq!(result.parts.underlay_draws, 0);
+                assert_eq!(result.parts.combo_draws, 0);
+                assert_eq!(result.combo_draw_range, None);
+            } else {
+                assert!(actors.is_empty());
+                assert_eq!(result.parts.underlay_actors, 0);
+                assert_eq!(result.parts.combo_actors, 0);
+                assert_eq!(result.parts.underlay_draws, 4);
+                assert_eq!(result.parts.combo_draws, 5);
+                assert_eq!(result.combo_draw_range, Some(4..9));
+                actors.extend(draws.into_iter().map(crate::actor_from_flat_draw));
+            }
+            assert_eq!(actors.len(), 9);
+            assert!(matches!(
+                &actors[0],
+                Actor::Text {
+                    font: "countdown",
+                    content: TextContent::PreparedU32 { slot: 1, .. },
+                    ..
+                }
+            ));
+            for (actor, (expected, index)) in
+                actors[1..4]
+                    .iter()
+                    .zip([("-12", 10), ("1/8", 20), ("mini", 30)])
+            {
+                assert!(
+                    matches!(actor, Actor::Text { content: TextContent::FrameInline { text, slot }, .. }
+                    if text.as_str() == expected && *slot == index)
+                );
+            }
+            for (actor, expected) in
+                actors[4..8]
+                    .iter()
+                    .zip(["burst", "burst", "hundred", "hundred-mini"])
+            {
+                assert!(
+                    matches!(actor, Actor::Sprite { source: SpriteSource::Texture(key), .. }
+                    if key.as_ref() == expected)
+                );
+            }
+            assert!(matches!(
+                &actors[8],
+                Actor::Text {
+                    font: "combo",
+                    content: TextContent::PreparedU32 { slot: 40, .. },
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn hud_ownership_survives_flat_player_and_child_captures() {
         use crate::{
             CapturedActorScratch, ComboHudFrame, JudgmentHudFrame, MiniHudFrame,
             NotefieldHudFrameView, TapJudgmentHudFrame, TapJudgmentSprite, compose_notefield_hud,
@@ -1535,14 +1718,30 @@ mod tests {
             combo_pulse_duration: 0.05,
             combo_pulse_scale: 1.2,
         };
-        for (player_capture, styled) in [(false, false), (true, false), (false, true), (true, true)]
+        let captures = [
+            ProxyCaptureRequests {
+                direct_combo: true,
+                direct_judgment: true,
+                ..Default::default()
+            },
+            ProxyCaptureRequests {
+                player: true,
+                ..Default::default()
+            },
+            ProxyCaptureRequests {
+                combo: true,
+                judgment: true,
+                ..Default::default()
+            },
+        ];
+        for (capture, styled) in captures
+            .into_iter()
+            .flat_map(|mode| [(mode, false), (mode, true)])
         {
             let mut req = request(&ns, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
             req.hud_style.field_feedback = styled.then_some(&LABEL_STYLE);
             req.options.combo_visible = true;
-            req.capture_requests.player = player_capture;
-            req.capture_requests.direct_combo = !player_capture;
-            req.capture_requests.direct_judgment = !player_capture;
+            req.capture_requests = capture;
             let prepared = prepare_notefield(&req).expect("two-column HUD geometry");
             let frame = NotefieldHudFrameView {
                 combo: Some(ComboHudFrame {
@@ -1587,20 +1786,74 @@ mod tests {
             };
             let mut actors = Vec::new();
             let mut draws = Vec::new();
+            let mut scratch = CapturedActorScratch::with_capacities(32, 16);
             let result = compose_notefield_hud(
                 &mut actors,
                 &mut draws,
                 &req,
                 &prepared,
                 &frame,
-                &mut CapturedActorScratch::with_capacities(32, 16),
+                &mut scratch,
             );
             let combo_count = 1 + usize::from(styled);
-            if player_capture {
+            assert_eq!(result.parts.underlay_actors, 1);
+            assert_eq!(result.parts.underlay_draws, 0);
+            assert!(matches!(&actors[0], Actor::Text { font, .. } if *font == "widget"));
+            if capture.combo {
                 assert!(draws.is_empty());
-                assert_eq!(result.parts.underlay_actors, 1);
+                assert_eq!(result.parts.combo_actors, 1);
+                assert_eq!(result.parts.combo_draws, 0);
+                assert_eq!(result.combo_draw_range, None);
+                assert_eq!(result.judgment_draw_range, None);
+                let [
+                    _,
+                    Actor::SharedFrame {
+                        children: combo, ..
+                    },
+                    Actor::SharedFrame {
+                        children: judgment, ..
+                    },
+                ] = actors.as_slice()
+                else {
+                    panic!("expected separate combo and judgment frames after the underlay");
+                };
+                assert!(Arc::ptr_eq(combo, &result.combo_actors.unwrap()[0]));
+                assert!(Arc::ptr_eq(judgment, &result.judgment_actors.unwrap()[0]));
+                assert!(std::ptr::eq(combo.as_ref(), scratch.combo.actors()));
+                assert!(std::ptr::eq(judgment.as_ref(), scratch.judgment.actors()));
+                let [
+                    Actor::Frame {
+                        children: combo, ..
+                    },
+                ] = combo.as_ref()
+                else {
+                    panic!("expected combo capture frame");
+                };
+                let [
+                    Actor::Frame {
+                        children: judgment, ..
+                    },
+                ] = judgment.as_ref()
+                else {
+                    panic!("expected judgment capture frame");
+                };
+                assert_eq!(combo.len(), combo_count);
+                if styled {
+                    assert!(
+                        matches!(&combo[0], Actor::Text { content, .. } if content.as_str() == "Combo")
+                    );
+                }
+                assert!(matches!(
+                    &combo[combo_count - 1],
+                    Actor::Text { font: "combo", .. }
+                ));
+                assert!(matches!(judgment.as_slice(),
+                    [Actor::Sprite { source: SpriteSource::Texture(key), .. }] if key.as_ref() == "judgment"));
+            } else if capture.player {
+                assert!(draws.is_empty());
+                assert_eq!(actors.len(), combo_count + 2);
                 assert_eq!(result.parts.combo_actors, combo_count);
-                assert!(matches!(&actors[0], Actor::Text { font, .. } if *font == "widget"));
+                assert_eq!(result.parts.combo_draws, 0);
                 if styled {
                     assert!(
                         matches!(&actors[1], Actor::Text { content, .. } if content.as_str() == "Combo")
@@ -1613,10 +1866,10 @@ mod tests {
                     matches!(&actors[combo_count + 1], Actor::Sprite { source: SpriteSource::Texture(key), .. } if key.as_ref() == "judgment")
                 );
             } else {
-                assert_eq!(result.parts.underlay_actors, 1);
-                assert_eq!(result.parts.underlay_draws, 0);
+                assert_eq!(actors.len(), 1);
+                assert_eq!(draws.len(), combo_count + 1);
+                assert_eq!(result.parts.combo_actors, 0);
                 assert_eq!(result.parts.combo_draws, combo_count);
-                assert!(matches!(&actors[0], Actor::Text { font, .. } if *font == "widget"));
                 if styled {
                     assert!(
                         matches!(&draws[0], FlatDraw::PreparedInline(draw) if draw.text.as_str() == "Combo")
