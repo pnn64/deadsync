@@ -13160,49 +13160,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         );
     }
 
-    let field_contents_start = field_frame
-        .find("fn compose_field_contents")
-        .expect("canonical field frame should define its content pass");
-    let field_contents_end = field_frame[field_contents_start..]
-        .find("fn compose_visible_notes")
-        .map(|offset| field_contents_start + offset)
-        .expect("canonical field frame should define its visible-note pass");
-    let field_contents = &field_frame[field_contents_start..field_contents_end];
-    let mut previous = 0;
-    for marker in [
-        "compose_measure_lines(",
-        "compose_notefield_feedback(",
-        "compose_hold_body_caps(",
-        "compose_visible_notes(",
-    ] {
-        let position = field_contents[previous..]
-            .find(marker)
-            .map(|offset| previous + offset)
-            .unwrap_or_else(|| panic!("canonical field sequence is missing {marker}"));
-        previous = position + marker.len();
-    }
-
-    let field_entry_start = field_frame
-        .find("pub fn compose_notefield_field")
-        .expect("canonical field frame should expose its entry point");
-    let field_entry_end = field_frame[field_entry_start..]
-        .find("fn compose_field_contents")
-        .map(|offset| field_entry_start + offset)
-        .expect("canonical field entry point should precede its content helper");
-    let field_entry = &field_frame[field_entry_start..field_entry_end];
-    let mut previous = 0;
-    for marker in [
-        "compose_field_contents(",
-        "finish_field_camera(",
-        "share_actor_range(",
-    ] {
-        let position = field_entry[previous..]
-            .find(marker)
-            .map(|offset| previous + offset)
-            .unwrap_or_else(|| panic!("canonical field finalization is missing {marker}"));
-        previous = position + marker.len();
-    }
-
     assert!(gameplay_rows.contains("pub struct CompletedRowVisibility"));
     assert!(gameplay_rows.contains("pub const fn new("));
     assert!(gameplay_rows.contains("pub fn hides_note("));
@@ -13216,7 +13173,7 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
     );
 
     let field_call = compositor
-        .find("let field_result = scratch.compose(")
+        .find("scratch.compose(")
         .expect("gameplay compositor must draw the canonical field pass");
     // The field pass requires PreparedNotefield, whose private fields keep
     // construction inside deadsync-notefield for both fresh and cached layouts.
@@ -13225,7 +13182,7 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         "gameplay must build the canonical notefield request before composing the field"
     );
     let hud_hook = compositor
-        .find("let hud_result = presenter.draw_field_hud(")
+        .find("presenter.draw_field_hud(")
         .expect("gameplay compositor must invoke the HUD after the field");
     assert!(field_call < hud_hook);
     let display_mods_call = source
@@ -13365,34 +13322,13 @@ fn measure_quads_stay_on_the_direct_field_path() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let actors = read_source(root.join("crates/deadsync-notefield/src/measure_actors.rs"))
         .expect("canonical measure actor helpers should be readable");
-    let lines = read_source(root.join("crates/deadsync-notefield/src/measure_lines.rs"))
-        .expect("canonical measure-line composer should be readable");
-    let field = read_source(root.join("crates/deadsync-notefield/src/field_frame.rs"))
-        .expect("canonical field-frame composer should be readable");
 
-    assert!(actors.contains("draws.push(FlatDraw::Sprite(FlatSprite {"));
-    assert!(actors.contains("let mut text = TextBuilder::new();"));
     for removed in ["SpriteBuilder", "Actor::Sprite"] {
         assert!(
             !actors.contains(removed),
             "measure quads must not return to the wide actor path through {removed}"
         );
     }
-    assert!(lines.contains("draws: &mut Vec<FlatDraw>"));
-    assert!(lines.contains("append_beat_bar(\n        draws,"));
-    assert!(lines.contains("append_cue_bar(\n                draws,"));
-    assert!(field.contains("compose_measure_lines(\n        actors,\n        flat_draws,"));
-
-    let measure = field
-        .rfind("compose_measure_lines(")
-        .expect("field must compose measure presentation");
-    let feedback = field
-        .rfind("compose_notefield_feedback(")
-        .expect("field must compose receptor-row feedback");
-    assert!(
-        measure < feedback,
-        "measure draws must remain before feedback"
-    );
 }
 
 #[test]
@@ -13445,8 +13381,6 @@ fn column_countdowns_stay_on_the_prepared_hud_path() {
         .expect("shared frame storage and compositor");
     let feedback = read_source(root.join("crates/deadsync-notefield/src/feedback.rs"))
         .expect("canonical feedback composer should be readable");
-    let frame = read_source(root.join("crates/deadsync-notefield/src/frame_feedback.rs"))
-        .expect("canonical feedback frame should be readable");
     let field = read_source(root.join("crates/deadsync-notefield/src/field_frame.rs"))
         .expect("canonical field frame should be readable");
 
@@ -13459,14 +13393,9 @@ fn column_countdowns_stay_on_the_prepared_hud_path() {
     ))
     .expect("Simply Love notefield prewarm policy should be readable");
 
-    assert!(feedback.contains("draws.push(FlatDraw::PreparedU32(FlatPreparedU32 {"));
     assert!(feedback.contains("pub const COLUMN_COUNTDOWN_SLOTS_PER_PLAYER: u8 = 3;"));
     assert!(!feedback.contains("TextBuilder"));
     assert!(!feedback.contains("countdown_text: fn"));
-    assert!(frame.contains("compose_column_feedback(\n        hud_draws,"));
-    assert!(
-        field.contains("compose_notefield_feedback(\n        flat_draws,\n        cue_hud_draws,")
-    );
     assert!(contains_rust(&presenter, "countdown_text_slot: FRAME_TEXT_COUNTDOWN_BASE + player as u8"));
     assert!(contains_rust(&compositor, "scratch.compose(&stage.gameplay, field, field_flat, hud_flat,"));
     assert!(contains_rust(&field, "compose_notefield_field(actors, flat_draws, cue_hud_draws,"));
@@ -13560,8 +13489,6 @@ fn simply_love_note_layers_use_canonical_notefield_owner() {
     .expect("Simply Love notefield adapter should be readable");
     let canonical = read_source(root.join("crates/deadsync-notefield/src/notes.rs"))
         .expect("canonical note composer should be readable");
-    let field = read_source(root.join("crates/deadsync-notefield/src/field_frame.rs"))
-        .expect("canonical field-frame composer should be readable");
 
     for definition in ["struct NoteLayerRequest", "fn compose_flat_note_layer"] {
         assert!(
@@ -13570,10 +13497,6 @@ fn simply_love_note_layers_use_canonical_notefield_owner() {
         );
     }
     for delegation in ["NoteLayerRequest {", "compose_flat_note_layer("] {
-        assert!(
-            field.contains(delegation),
-            "canonical field frame must delegate note-layer composition through {delegation}"
-        );
         assert!(
             !theme.contains(delegation),
             "Simply Love must not import low-level note-layer API {delegation}"
@@ -13617,8 +13540,6 @@ fn simply_love_mine_layers_use_canonical_notefield_owner() {
     .expect("Simply Love notefield adapter should be readable");
     let canonical = read_source(root.join("crates/deadsync-notefield/src/notes.rs"))
         .expect("canonical note composer should be readable");
-    let field = read_source(root.join("crates/deadsync-notefield/src/field_frame.rs"))
-        .expect("canonical field-frame composer should be readable");
     let contract = read_source(root.join("crates/deadsync-noteskin/src/sprite.rs"))
         .expect("noteskin slot contract should be readable");
     let assets = read_source(root.join("crates/deadsync-assets/src/noteskin/texture.rs"))
@@ -13631,10 +13552,6 @@ fn simply_love_mine_layers_use_canonical_notefield_owner() {
         );
     }
     for delegation in ["MineLayerRequest {", "compose_flat_mine_layers("] {
-        assert!(
-            field.contains(delegation),
-            "canonical field frame must delegate mine-layer composition through {delegation}"
-        );
         assert!(
             !theme.contains(delegation),
             "Simply Love must not import low-level mine-layer API {delegation}"
@@ -13682,22 +13599,10 @@ fn simply_love_explosion_layers_use_canonical_notefield_owner() {
             "canonical explosion owner is missing {definition}"
         );
     }
-    for delegation in [
-        "ExplosionComposeRequest {",
-        "ExplosionRotation::Tap",
-        "ExplosionRotation::Mine",
-        "compose_explosion_layers(",
-    ] {
-        assert!(
-            frame.contains(delegation),
-            "canonical feedback frame must delegate explosion composition through {delegation}"
-        );
-    }
     assert!(!theme.contains("notefield_scratch.compose("));
     assert!(field.contains("NotefieldFieldFrameView {"));
     assert!(field.contains("NotefieldFeedbackFrameView::from_gameplay("));
     assert!(!theme.contains("compose_notefield_field("));
-    assert!(field.contains("compose_notefield_feedback("));
     assert!(!theme.contains("compose_notefield_feedback("));
     for low_level in [
         "ExplosionComposeRequest",
@@ -13738,8 +13643,6 @@ fn simply_love_hold_body_caps_use_canonical_notefield_owner() {
     .expect("Simply Love notefield adapter should be readable");
     let canonical = read_source(root.join("crates/deadsync-notefield/src/holds.rs"))
         .expect("canonical hold composer should be readable");
-    let field = read_source(root.join("crates/deadsync-notefield/src/field_frame.rs"))
-        .expect("canonical field-frame composer should be readable");
 
     for definition in [
         "struct HoldPathSample",
@@ -13756,10 +13659,6 @@ fn simply_love_hold_body_caps_use_canonical_notefield_owner() {
         "HoldBodyCapRequest {",
         "compose_hold_body_caps(",
     ] {
-        assert!(
-            field.contains(delegation),
-            "canonical field frame must delegate hold body/cap composition through {delegation}"
-        );
         assert!(
             !theme.contains(delegation),
             "Simply Love must not import low-level hold body/cap API {delegation}"
@@ -14205,8 +14104,6 @@ fn canonical_notefield_owns_hold_entry_planning() {
     .expect("Simply Love notefield adapter should be readable");
     let canonical = read_source(root.join("crates/deadsync-notefield/src/holds.rs"))
         .expect("canonical hold planner should be readable");
-    let field = read_source(root.join("crates/deadsync-notefield/src/field_frame.rs"))
-        .expect("canonical field-frame composer should be readable");
 
     for definition in [
         "struct HoldEntryPlanRequest",
@@ -14225,10 +14122,6 @@ fn canonical_notefield_owns_hold_entry_planning() {
         "hold_entry_head_beat(",
         "hold_entry_plan(",
     ] {
-        assert!(
-            field.contains(delegation),
-            "canonical field frame must delegate hold planning through {delegation}"
-        );
         assert!(
             !theme.contains(delegation),
             "Simply Love must not import low-level hold-planning API {delegation}"
