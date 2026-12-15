@@ -1753,6 +1753,27 @@ mod tests {
         }
     }
 
+    fn assert_shared_model_geometry(
+        slot: &GlowSlot,
+        cache: &mut ModelMeshCache,
+        draws: &[FlatDraw],
+    ) {
+        use deadlib_present::actors::FlatMeshVertices;
+
+        let (key, vertices) = cache.model_geometry(slot).expect("cached model");
+        assert_ne!(key, deadlib_render_core::INVALID_TMESH_CACHE_KEY);
+        for draw in draws {
+            let FlatDraw::TexturedMesh(mesh) = draw else {
+                panic!("expected a model draw");
+            };
+            let FlatMeshVertices::Shared(shared) = &mesh.vertices else {
+                panic!("model passes must share the cached geometry");
+            };
+            assert_eq!(mesh.geom_cache_key, key);
+            assert!(Arc::ptr_eq(shared, &vertices));
+        }
+    }
+
     #[test]
     fn note_layer_model_reuses_cached_geometry_for_diffuse_and_glow() {
         let slot = GlowSlot::model();
@@ -1810,7 +1831,7 @@ mod tests {
         assert_eq!(glow.uv_scale, mesh.uv_scale);
         assert_eq!(glow.uv_offset, mesh.uv_offset);
         assert_eq!(glow.uv_tex_shift, mesh.uv_tex_shift);
-        assert_eq!(glow.geom_cache_key, mesh.geom_cache_key);
+        assert_shared_model_geometry(&slot, &mut cache, &draws);
         assert_eq!(glow.texture, mesh.texture);
         assert_eq!(glow.blend, mesh.blend);
         assert_eq!(glow.depth_test, mesh.depth_test);
@@ -2419,6 +2440,7 @@ mod tests {
         };
         assert_eq!(mesh.tint, [1.0, 1.0, 1.0, 0.0]);
         assert_eq!(mesh.glow, [1.0, 1.0, 1.0, 0.6]);
+        assert_shared_model_geometry(&fill, &mut cache, &draws);
     }
 
     fn note(beat: f32) -> Note {

@@ -1527,7 +1527,7 @@ mod tests {
             cache.get_or_insert_with(&slot, || panic!("retained geometry must remain cached"));
 
         assert_eq!(builds, 1);
-        assert_eq!(key_a, hashed_model_cache_key(slot.stable_id()));
+        assert_ne!(key_a, deadlib_render_core::INVALID_TMESH_CACHE_KEY);
         assert_eq!(key_a, key_b);
         assert_eq!(key_a, key_c);
         assert_eq!(draw_a, Some(0));
@@ -1661,7 +1661,7 @@ mod tests {
 
         slot.model = model;
         let (key, vertices) = cache.model_geometry(&slot).expect("model geometry");
-        assert_eq!(key, hashed_model_cache_key(slot.stable_id()));
+        assert_ne!(key, deadlib_render_core::INVALID_TMESH_CACHE_KEY);
         assert_eq!(vertices[0].pos, [2.0, 3.0, 4.0]);
         cache.begin_hit_stats(true);
         let (cached_key, cached_vertices) = cache.model_geometry(&slot).expect("cached geometry");

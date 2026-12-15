@@ -14143,8 +14143,7 @@ fn canonical_notefield_owns_hold_entry_planning() {
 fn noteskin_model_cache_and_actors_use_canonical_notefield_owner() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let canonical_path = root.join("crates/deadsync-notefield/src/noteskin_model.rs");
-    let canonical = read_source(&canonical_path)
-        .expect("canonical noteskin model owner should be readable");
+    let canonical = production_source(&canonical_path);
     let notefield_lib = read_source(root.join("crates/deadsync-notefield/src/lib.rs"))
         .expect("notefield exports should be readable");
     let notefield_manifest = read_source(root.join("crates/deadsync-notefield/Cargo.toml"))
@@ -14162,14 +14161,12 @@ fn noteskin_model_cache_and_actors_use_canonical_notefield_owner() {
     assert!(notefield_lib.contains("mod noteskin_model;"));
     assert!(notefield_lib.contains("pub use noteskin_model::{"));
     assert!(!notefield_manifest.contains("twox-hash"));
-    assert!(canonical.contains("fn hashed_model_cache_key(stable_id: u64) -> TMeshCacheKey"));
-    assert!(canonical.contains("let geom_cache_key = hashed_model_cache_key(stable_id)"));
-    assert!(!notefield_manifest.contains("deadsync-assets"));
 
     for definition in [
         "pub struct ModelMeshCacheStats",
         "pub struct ModelMeshCache",
         "pub fn noteskin_model_actor_from_draw",
+        "pub fn noteskin_model_actor_from_draw_cached",
         "pub fn noteskin_model_actor_from_draw_depth_sorted_affine_cached_geometry",
         "pub fn noteskin_model_actor",
     ] {
@@ -14178,12 +14175,6 @@ fn noteskin_model_cache_and_actors_use_canonical_notefield_owner() {
             "canonical noteskin model owner is missing {definition}"
         );
     }
-    assert!(canonical.contains("pub fn noteskin_model_actor_from_draw_cached"));
-    assert!(canonical.contains("pub(crate) fn noteskin_model_flat_draw_cached"));
-    assert!(!canonical.contains("pub fn noteskin_model_flat_draw_cached"));
-    let note_composer = read_source(root.join("crates/deadsync-notefield/src/notes.rs"))
-        .expect("canonical note composer should be readable");
-    assert!(note_composer.contains("noteskin_model_flat_draw_cached"));
     for forbidden in ["deadsync_assets", "SpriteSlot", "texture_key_handle()"] {
         assert!(
             !canonical.contains(forbidden),
@@ -14246,51 +14237,14 @@ fn noteskin_model_cache_and_actors_use_canonical_notefield_owner() {
 #[test]
 fn noteskin_slot_contract_stays_renderer_neutral_and_asset_backed() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let contract = read_source(root.join("crates/deadsync-noteskin/src/sprite.rs"))
-        .expect("noteskin slot contract should be readable");
-    let assets = read_source(root.join("crates/deadsync-assets/src/noteskin/texture.rs"))
-        .expect("asset-backed noteskin slots should be readable");
-    let canonical =
-        read_source(root.join("crates/deadsync-notefield/src/noteskin_model.rs"))
-            .expect("canonical noteskin model owner should be readable");
+    let contract = production_source(&root.join("crates/deadsync-noteskin/src/sprite.rs"));
+    let assets = production_source(&root.join("crates/deadsync-assets/src/noteskin/texture.rs"));
 
-    for definition in [
-        "pub trait NoteskinSlot: Sized",
-        "fn sprite_def(&self)",
-        "fn source_size(&self)",
-        "fn size(&self)",
-        "fn logical_size(&self)",
-        "fn texture_key_shared(&self)",
-        "fn model(&self)",
-        "fn frame_index(&self",
-        "fn frame_index_from_phase(&self",
-        "fn uv_for_frame_at(&self",
-        "fn model_draw_at(&self",
-        "fn model_glow_with_draw(",
-        "fn model_uv_params(&self",
-        "pub fn model_vertex_for_sprite",
-    ] {
-        assert!(
-            contract.contains(definition),
-            "renderer-neutral noteskin contract is missing {definition}"
-        );
-    }
-
-    for implementation in [
-        "impl NoteskinSlot for SpriteSlot",
-        "SpriteSlot::texture_key_shared(self)",
-        "SpriteSlot::model_draw_at(self, time, beat)",
-        "pub fn texture_key_shared(&self)",
-        "model_vertex_for_sprite(&slot.def, vertex)",
-    ] {
-        assert!(
-            assets.contains(implementation),
-            "asset-backed noteskin slot lost {implementation}"
-        );
-    }
-    assert!(canonical.contains("S: NoteskinSlot"));
-    assert!(canonical.contains("let def = slot.sprite_def();")
-        && canonical.contains("model_vertex_for_sprite(def, vertex)"));
+    // Cargo checks renderer independence. The asset tests exercise the slot
+    // methods and compare the two geometry builders through ModelMeshCache.
+    assert!(contract.contains("pub trait NoteskinSlot"));
+    assert!(contract.contains("pub fn model_vertex_for_sprite"));
+    assert!(contains_rust(&assets, "impl NoteskinSlot for SpriteSlot"));
 }
 
 #[test]
