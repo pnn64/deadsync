@@ -13,9 +13,10 @@ and its connection alive while using borrowed handles from
 `deadlib_window::raw_window_handle`. This module owns its Rust types.
 Code that explicitly requires the upstream crate's traits needs an adapter.
 
-Linux and FreeBSD builds need a C compiler and Xlib, XCB, RandR, Wayland
-client and xkbcommon headers. Only the active desktop libraries are loaded
-at runtime. X11 shares one connection through libX11-xcb.
+The Linux and FreeBSD backends are Rust. They load libxkbcommon and the
+active display libraries at runtime. Wayland uses libwayland-client. X11
+uses Xlib and XCB on one connection through libX11-xcb, with optional RandR.
+The window and software surface crates build without desktop C headers.
 macOS builds use Clang with the Apple SDK. For cross builds, set
 the target-specific CC and AR variables as in Cargo's native toolchain
 configuration. A cross check without the SDK validates Rust only.

@@ -65,6 +65,4 @@ typedef struct {
   bool (*command)(void *, int, int64_t, int64_t, int64_t);
   int (*pump)(void *, int, int64_t);
 } DWApi;
-extern const DWApi dw_x11, dw_wayland, dw_appkit;
-
-uint64_t dw_x11_query(void *owner, int field);
+extern const DWApi dw_appkit;

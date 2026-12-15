@@ -6,24 +6,10 @@ use deadlib_window::{
     raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle},
     window::Window,
 };
-use std::{ffi::c_void, fs::File, io, num::NonZeroU32, os::fd::AsRawFd, ptr::NonNull, sync::Arc};
+use std::{fs::File, io, num::NonZeroU32, os::fd::AsRawFd, sync::Arc};
 
-unsafe extern "C" {
-    fn fb_wl_new(display: *mut c_void, surface: *mut c_void) -> *mut c_void;
-    fn fb_wl_wait(native: *mut c_void, index: u32) -> bool;
-    fn fb_wl_resize(
-        native: *mut c_void,
-        index: u32,
-        fd: i32,
-        capacity: i32,
-        width: i32,
-        height: i32,
-        stride: i32,
-    ) -> bool;
-    fn fb_wl_present(native: *mut c_void, index: u32, width: i32, height: i32);
-    fn fb_wl_clear(native: *mut c_void);
-    fn fb_wl_destroy(native: *mut c_void);
-}
+mod queue;
+use queue::Queue;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Size {
@@ -52,7 +38,7 @@ impl Size {
 }
 
 pub(super) struct Surface {
-    native: NonNull<c_void>,
+    native: Queue,
     buffers: Option<[Buffer; 2]>,
     back: usize,
     size: Option<Size>,
@@ -68,9 +54,7 @@ impl Surface {
             return Err(io::Error::other("Wayland window handle required").into());
         };
         // SAFETY: the retained Window outlives the borrowed surface and display.
-        let native =
-            NonNull::new(unsafe { fb_wl_new(display.display.as_ptr(), handle.surface.as_ptr()) })
-                .ok_or_else(io::Error::last_os_error)?;
+        let native = unsafe { Queue::new(display.display.as_ptr(), handle.surface.as_ptr()) }?;
         Ok(Self {
             native,
             buffers: None,
@@ -85,7 +69,7 @@ impl Surface {
     }
     pub(super) fn buffer_mut(&mut self) -> Result<&mut [u32]> {
         let size = self.size.expect("resize software surface before drawing");
-        let native = self.native;
+        let native = &mut self.native;
         let buffers = match &mut self.buffers {
             Some(buffers) => buffers,
             slot => {
@@ -93,7 +77,7 @@ impl Surface {
                 for (i, b) in buffers.iter_mut().enumerate() {
                     if let Err(error) = b.configure(native, i, size) {
                         // Roll back both pools before their backing files drop.
-                        unsafe { fb_wl_clear(native.as_ptr()) }
+                        native.clear();
                         return Err(error);
                     }
                 }
@@ -103,9 +87,7 @@ impl Surface {
         let back = &mut buffers[self.back];
         // SAFETY: the index toggles between the two native slots. Only
         // this thread dispatches releases for these buffers.
-        if !unsafe { fb_wl_wait(native.as_ptr(), self.back as u32) } {
-            return Err(io::Error::last_os_error().into());
-        }
+        native.wait(self.back)?;
         if back.size != size {
             back.configure(native, self.back, size)?;
         }
@@ -114,24 +96,12 @@ impl Surface {
     }
     pub(super) fn present(&mut self) -> Result<()> {
         let size = self.buffers.as_ref().expect("draw before presenting")[self.back].size;
-        unsafe {
-            fb_wl_present(
-                self.native.as_ptr(),
-                self.back as u32,
-                size.width,
-                size.height,
-            )
-        }
+        self.native.present(self.back, size);
         self.back ^= 1;
         Ok(())
     }
 }
-impl Drop for Surface {
-    fn drop(&mut self) {
-        // Destroy the proxies and their queue before unmapping either slot.
-        unsafe { fb_wl_destroy(self.native.as_ptr()) }
-    }
-}
+
 struct Buffer {
     file: File,
     mapping: Mapping,
@@ -147,23 +117,13 @@ impl Buffer {
             size,
         })
     }
-    fn configure(&mut self, native: NonNull<c_void>, index: usize, size: Size) -> Result<()> {
+    fn configure(&mut self, native: &mut Queue, index: usize, size: Size) -> Result<()> {
         if size.capacity as usize > self.mapping.bytes {
             self.file.set_len(size.capacity as u64)?;
             self.mapping = Mapping::new(&self.file, size.capacity as usize)?;
         }
         // The compositor takes its own fd reference when the pool is created.
-        if !unsafe {
-            fb_wl_resize(
-                native.as_ptr(),
-                index as u32,
-                self.file.as_raw_fd(),
-                size.capacity,
-                size.width,
-                size.height,
-                size.stride,
-            )
-        } {
+        if !native.resize(index, self.file.as_raw_fd(), size) {
             return Err(io::Error::other("Wayland framebuffer allocation failed").into());
         }
         self.size = size;
