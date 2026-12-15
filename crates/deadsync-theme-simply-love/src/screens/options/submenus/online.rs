@@ -158,6 +158,77 @@ pub(in crate::screens::options) const ARROWCLOUD_OPTIONS_ROWS: &[SubRow] = &[
         ],
         inline: true,
     },
+    SubRow {
+        id: SubRowId::RequestlineEnabled,
+        label: lookup_key("OptionsRequestline", "EnableRequestline"),
+        choices: &[
+            localized_choice("Common", "No"),
+            localized_choice("Common", "Yes"),
+        ],
+        inline: true,
+    },
+    SubRow {
+        id: SubRowId::RequestlineSide,
+        label: lookup_key("OptionsRequestline", "RequestlineSide"),
+        choices: &[
+            localized_choice("OptionsRequestline", "Player1"),
+            localized_choice("OptionsRequestline", "Player2"),
+        ],
+        inline: true,
+    },
+    SubRow {
+        id: SubRowId::RequestlineStatus,
+        label: lookup_key("OptionsRequestline", "RequestlineStatus"),
+        choices: &[],
+        inline: false,
+    },
+    SubRow {
+        id: SubRowId::RequestlineSound,
+        label: lookup_key("OptionsRequestline", "RequestSound"),
+        choices: &[
+            localized_choice("Common", "Off"),
+            localized_choice("OptionsRequestline", "SoundCoin"),
+            localized_choice("OptionsRequestline", "SoundChime"),
+            localized_choice("OptionsRequestline", "SoundDingDong"),
+            localized_choice("OptionsRequestline", "SoundPop"),
+            localized_choice("OptionsRequestline", "SoundSelector"),
+        ],
+        inline: false,
+    },
+    SubRow {
+        id: SubRowId::RequestlineSoundTiming,
+        label: lookup_key("OptionsRequestline", "SoundTiming"),
+        choices: &[
+            localized_choice("OptionsRequestline", "TimingHold"),
+            localized_choice("OptionsRequestline", "TimingNow"),
+        ],
+        inline: true,
+    },
+    SubRow {
+        id: SubRowId::RequestlinePopupIcon,
+        label: lookup_key("OptionsRequestline", "PopupIcon"),
+        choices: &[
+            localized_choice("Common", "Off"),
+            localized_choice("OptionsRequestline", "IconNotes"),
+            localized_choice("OptionsRequestline", "IconTicket"),
+            localized_choice("OptionsRequestline", "IconDisc"),
+            localized_choice("OptionsRequestline", "IconBell"),
+            localized_choice("OptionsRequestline", "IconRadio"),
+        ],
+        inline: false,
+    },
+    SubRow {
+        id: SubRowId::RequestlinePopupCorner,
+        label: lookup_key("OptionsRequestline", "PopupCorner"),
+        choices: &[
+            localized_choice("Common", "Auto"),
+            localized_choice("OptionsRequestline", "CornerTopLeft"),
+            localized_choice("OptionsRequestline", "CornerTopRight"),
+            localized_choice("OptionsRequestline", "CornerBottomLeft"),
+            localized_choice("OptionsRequestline", "CornerBottomRight"),
+        ],
+        inline: false,
+    },
 ];
 
 pub(in crate::screens::options) const ONLINE_SCORING_OPTIONS_ROWS: &[SubRow] = &[
@@ -328,6 +399,62 @@ pub(in crate::screens::options) const ARROWCLOUD_OPTIONS_ITEMS: &[Item] = &[
         help: &[HelpEntry::Paragraph(lookup_key(
             "OptionsGrooveStatsHelp",
             "ArrowCloudQRLoginHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcRequestline,
+        name: lookup_key("OptionsRequestline", "EnableRequestline"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsRequestlineHelp",
+            "EnableRequestlineHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcRequestlineSide,
+        name: lookup_key("OptionsRequestline", "RequestlineSide"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsRequestlineHelp",
+            "RequestlineSideHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcRequestlineStatus,
+        name: lookup_key("OptionsRequestline", "RequestlineStatus"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsRequestlineHelp",
+            "RequestlineStatusHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcRequestlineSound,
+        name: lookup_key("OptionsRequestline", "RequestSound"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsRequestlineHelp",
+            "RequestSoundHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcRequestlineSoundTiming,
+        name: lookup_key("OptionsRequestline", "SoundTiming"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsRequestlineHelp",
+            "SoundTimingHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcRequestlinePopupIcon,
+        name: lookup_key("OptionsRequestline", "PopupIcon"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsRequestlineHelp",
+            "PopupIconHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcRequestlinePopupCorner,
+        name: lookup_key("OptionsRequestline", "PopupCorner"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsRequestlineHelp",
+            "PopupCornerHelp",
         ))],
     },
     Item {

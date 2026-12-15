@@ -213,6 +213,25 @@ fn chunked_gzip_returns_connection_only_after_trailers() {
 }
 
 #[test]
+fn put_sends_its_body_under_put() {
+    let (url, peer) = fixture(|listener| {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let req = request(&tcp);
+        assert!(req.starts_with("PUT /upload?sig=x HTTP/1.1"), "{req}");
+        assert!(req.contains("content-length: 5\r\n"));
+        assert!(req.ends_with("bytes"));
+        tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+    });
+    let res = agent()
+        .put(format!("{url}/upload?sig=x"))
+        .send("bytes")
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    peer.join().unwrap();
+}
+
+#[test]
 fn redirects_never_replay_a_post_body() {
     let (url, peer) =
         reply(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /again\r\nContent-Length: 0\r\n\r\n");

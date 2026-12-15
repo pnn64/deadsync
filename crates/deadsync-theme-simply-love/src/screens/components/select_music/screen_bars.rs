@@ -1,9 +1,11 @@
 use crate::act;
 use crate::fonts::machine_font_key;
 use crate::i18n::tr;
+use crate::screens::components::select_music::request_chip::{self, RequestChip};
 use crate::screens::components::shared::screen_bar::{
     self, AvatarParams, ScreenBarParams, ScreenBarPosition, ScreenBarTitlePlacement,
 };
+use deadlib_assets::AssetView;
 use deadlib_present::actors::{Actor, SizeSpec};
 use deadlib_present::space::screen_center_x;
 use deadsync_config::theme::MachineFont;
@@ -17,6 +19,18 @@ pub struct Player<'a> {
     pub guest: bool,
     pub display_name: &'a str,
     pub avatar_texture_key: Option<&'a str>,
+}
+
+impl Player<'_> {
+    /// The profile name the footer shows for this side, if any: joined and
+    /// not a guest.
+    const fn footer_name(&self) -> Option<&str> {
+        if self.joined && !self.guest {
+            Some(self.display_name)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn push(
@@ -39,23 +53,15 @@ pub fn push(
     let press_start = (!p1.joined || !p2.joined).then(|| tr("Common", "PressStart"));
     let event_mode = tr("Common", "EventMode");
 
-    let (footer_left, left_avatar) = if p1.joined {
-        if p1.guest {
-            (insert_card.as_deref(), None)
-        } else {
-            (Some(p1.display_name), p1_avatar)
-        }
-    } else {
-        (press_start.as_deref(), None)
+    let (footer_left, left_avatar) = match p1.footer_name() {
+        Some(name) => (Some(name), p1_avatar),
+        None if p1.joined => (insert_card.as_deref(), None),
+        None => (press_start.as_deref(), None),
     };
-    let (footer_right, right_avatar) = if p2.joined {
-        if p2.guest {
-            (insert_card.as_deref(), None)
-        } else {
-            (Some(p2.display_name), p2_avatar)
-        }
-    } else {
-        (press_start.as_deref(), None)
+    let (footer_right, right_avatar) = match p2.footer_name() {
+        Some(name) => (Some(name), p2_avatar),
+        None if p2.joined => (insert_card.as_deref(), None),
+        None => (press_start.as_deref(), None),
     };
 
     out.push(screen_bar::build_select_music(ScreenBarParams {
@@ -84,6 +90,21 @@ pub fn push(
         right_avatar,
         visual_policy,
     }));
+}
+
+/// Requestline's pending-requests chip, by the footer's name on the chip's
+/// side. Nothing while that side shows no profile name.
+pub fn push_request_chip(
+    out: &mut Vec<Actor>,
+    players: [Player<'_>; 2],
+    chip: RequestChip,
+    accent: [f32; 4],
+    assets: &dyn AssetView,
+) {
+    let player = players[deadsync_profile::player_side_index(chip.side)];
+    if let Some(name) = player.footer_name() {
+        request_chip::push(out, name, chip, accent, assets);
+    }
 }
 
 #[must_use]

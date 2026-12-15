@@ -380,11 +380,19 @@ pub(super) fn execute_null_or_die(request: NullOrDieConfigRequest) {
     }
 }
 
-pub(super) fn execute_online(request: OnlineConfigRequest) {
+/// Returns whether a setting Requestline connects with changed.
+pub(super) fn execute_online(request: OnlineConfigRequest) -> bool {
     use OnlineConfigRequest as Request;
 
     match request {
         Request::TwitchChat(options) => config::runtime_update::update_twitch_chat(options),
+        Request::Requestline(options) => {
+            let before = config::runtime::get().requestline;
+            config::runtime_update::update_requestline(options);
+            // Only on/off and the profile change the connection; the alert
+            // settings are read where alerts are shown.
+            return (before.enabled, before.side) != (options.enabled, options.side);
+        }
         Request::EnableGrooveStats(enabled) => {
             config::runtime_update::update_enable_groovestats(enabled)
         }
@@ -423,7 +431,10 @@ pub(super) fn execute_online(request: OnlineConfigRequest) {
             config::runtime_update::update_groovestats_scorebox_boards(mask);
         }
         Request::EnableArrowCloud(enabled) => {
-            config::runtime_update::update_enable_arrowcloud(enabled)
+            let before = config::runtime::get().enable_arrowcloud;
+            config::runtime_update::update_enable_arrowcloud(enabled);
+            // Requestline is an ArrowCloud feature and stops with it.
+            return before != enabled;
         }
         Request::EnableGolf(enabled) => {
             if config::runtime::get().enable_golf != enabled {
@@ -459,6 +470,7 @@ pub(super) fn execute_online(request: OnlineConfigRequest) {
         }
         Request::ShareRips(enabled) => config::runtime_update::update_share_rips(enabled),
     }
+    false
 }
 
 pub(super) fn execute_select_music(request: SelectMusicConfigRequest) {

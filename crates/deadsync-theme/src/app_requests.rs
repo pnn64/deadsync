@@ -209,7 +209,16 @@ pub enum OnlineRequest {
         item_id: String,
         type_id: u8,
     },
+    Requestline(RequestlineRequest),
     FetchGrade(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestlineRequest {
+    /// Open or close the page's requests.
+    SetOpen { open: bool },
+    /// Take a request off the queue without playing it.
+    Remove { id: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -775,6 +784,7 @@ pub enum LightsConfigRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnlineConfigRequest {
     TwitchChat(deadsync_config::streaming::TwitchOptions),
+    Requestline(deadsync_config::requestline::RequestlineOptions),
     EnableGrooveStats(bool),
     ShowSrpgShop(bool),
     SrpgShopFolder(SrpgShopFolder),

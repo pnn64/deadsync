@@ -880,6 +880,24 @@ pub struct SelectMusicSettingsView {
     pub sync_confidence_percent: u8,
 }
 
+/// Requestline as Select Music shows it. Sent on screen entry, on a config
+/// change, and when the connection or the queue changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectMusicRequestlineView {
+    /// Requestline and ArrowCloud are both turned on.
+    pub enabled: bool,
+    /// The side whose profile runs Requestline; the footer's pending-requests
+    /// chip sits by its name.
+    pub side: PlayerSide,
+    /// The new-request popup choice; the chip shows the same icon.
+    pub visual: deadsync_config::requestline::RequestlineVisual,
+    pub status: deadsync_online::requestline::Status,
+    pub queue: Option<Arc<deadsync_online::requestline::QueueSnapshot>>,
+    /// Requests arrived since the last queue sent to Select Music. A
+    /// rebuilt screen gets the same queue again with this unset.
+    pub new_requests: bool,
+}
+
 /// Shell-prepared runtime data consumed by Simply Love's Select Music screen.
 #[derive(Clone, Debug)]
 pub struct SelectMusicRuntimeView {
@@ -898,6 +916,8 @@ pub struct SelectMusicRuntimeView {
     pub downloads: Option<Vec<SelectMusicDownloadView>>,
     /// Replacement snapshot emitted only when the shop runtime changes.
     pub srpg_shop: Option<Arc<deadsync_online::srpg_shop::SrpgShopSnapshot>>,
+    /// Replacement Requestline state emitted only when it changes.
+    pub requestline: Option<SelectMusicRequestlineView>,
     /// Replacement config state emitted only when the compiled policy changes.
     pub settings: Option<SelectMusicSettingsView>,
     /// Replacement snapshot emitted only when wheel inputs or score data change.
@@ -923,6 +943,7 @@ impl Default for SelectMusicRuntimeView {
             lobby: None,
             downloads: None,
             srpg_shop: None,
+            requestline: None,
             settings: None,
             music_wheel: None,
             scoreboxes: None,

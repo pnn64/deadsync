@@ -1,8 +1,9 @@
 //! The executable connects installed themes to the application runtime.
 
 use super::mounted_theme::{
-    ChatPresentation, GameplayPresentationMount, InstalledMenu, MountedGameplay, ScreenTransitionMount,
-    StartupScreen, SupplementalResources, ThemeMount, gameplay_lobby_code, standard_gameplay_settings,
+    ChatPresentation, GameplayPresentationMount, InstalledMenu, MountedGameplay,
+    RequestToastPresentation, ScreenTransitionMount, StartupScreen, SupplementalResources,
+    ThemeMount, gameplay_lobby_code, standard_gameplay_settings,
 };
 use deadsync_config::theme::ThemeFlag;
 use deadsync_theme::{Theme, ThemeResources, ThemeTransitionAudio, ThemeTransitions};
@@ -105,6 +106,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             system_options: Some(Box::new(StepManiaSystemOptions)),
             attract: Some(Box::new(StepManiaIntro::default())),
             chat: chat_overlay,
+            request_toast,
         },
         ThemeFlag::SimplyLove => ThemeMount {
             session_screen_support: SimplyLoveTheme::session_screen_support(),
@@ -125,6 +127,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             system_options: None,
             attract: None,
             chat: chat_overlay,
+            request_toast,
         },
         ThemeFlag::OpenItg => ThemeMount {
             session_screen_support: OpenItgTheme::session_screen_support(),
@@ -143,6 +146,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             system_options: Some(Box::new(OpenItgSystemOptions::default())),
             attract: Some(Box::new(OpenItgIntro::default())),
             chat: chat_overlay,
+            request_toast,
         },
     }
 }
@@ -156,6 +160,12 @@ fn startup_screen(color_index: i32) -> Box<StartupScreen> {
 fn chat_overlay() -> Box<ChatPresentation> {
     Box::new(
         deadsync_theme_simply_love::screens::components::shared::twitch_chat::Overlay::default(),
+    )
+}
+
+fn request_toast() -> Box<RequestToastPresentation> {
+    Box::new(
+        deadsync_theme_simply_love::screens::components::shared::request_toast::Popup::default(),
     )
 }
 
