@@ -56,6 +56,10 @@ name = "deadlib-compress"
 version = "0.1.0"
 
 [[package]]
+name = "deadlib-hash"
+version = "0.1.0"
+
+[[package]]
 name = "deadlib-log"
 version = "0.1.0"
 
@@ -64,11 +68,17 @@ name = "deadlib-net"
 version = "0.1.0"
 dependencies = [
  "deadlib-compress",
+ "deadlib-hash",
+ "deadlib-log",
+ "deadlib-random",
  "deadlib-serialize",
  "deadlib-text",
  "deadlib-websocket",
- "rustls",
 ]
+
+[[package]]
+name = "deadlib-random"
+version = "0.1.0"
 
 [[package]]
 name = "deadlib-serialize"
@@ -223,7 +233,12 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "tls-reference"
 version = "0.0.0"
 dependencies = [
+ "deadlib-compress",
+ "deadlib-hash",
+ "deadlib-log",
  "deadlib-net",
+ "deadlib-random",
+ "deadlib-websocket",
  "rustls",
 ]
 

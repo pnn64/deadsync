@@ -6,13 +6,84 @@ edition = "2024"
 version = "0.0.0"
 publish = false
 
+[lib]
+name = "reference_net"
+path = "reference_net.rs"
+test = false
+doctest = false
+
 [[bin]]
 name = "tls-reference"
 path = "main.rs"
 
+[[bin]]
+name = "tls-records"
+path = "records.rs"
+
+[[bin]]
+name = "tls-kdf"
+path = "kdf.rs"
+
+[[bin]]
+name = "tls-x25519"
+path = "x25519.rs"
+
+[[bin]]
+name = "tls-p256"
+path = "p256.rs"
+
+[[bin]]
+name = "tls-p384"
+path = "p384.rs"
+
+[[bin]]
+name = "tls-mlkem"
+path = "mlkem.rs"
+
+[[bin]]
+name = "tls-schedule"
+path = "schedule.rs"
+
+[[bin]]
+name = "tls-handshake"
+path = "handshake.rs"
+
+[[bin]]
+name = "tls-hello"
+path = "hello.rs"
+
+[[bin]]
+name = "tls-trust"
+path = "trust.rs"
+
+[[bin]]
+name = "tls-mldsa"
+path = "mldsa.rs"
+
+[[bin]]
+name = "tls-p521"
+path = "p521.rs"
+
+[[bin]]
+name = "tls-ed25519"
+path = "ed25519.rs"
+
+[[bin]]
+name = "tls-rsa"
+path = "rsa.rs"
+
+[[bin]]
+name = "tls-x509"
+path = "x509.rs"
+
 [dependencies]
+deadlib-log = { path = "../../crates/deadlib-log" }
+deadlib-random = { path = "../../crates/deadlib-random" }
+deadlib-hash = { path = "../../crates/deadlib-hash" }
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "logging", "tls12", "aws-lc-rs"] }
 deadlib-net = { path = "../../crates/deadlib-net" }
+deadlib-compress = { path = "../../crates/deadlib-compress" }
+deadlib-websocket = { path = "../../crates/deadlib-websocket" }
 
 [patch.crates-io.log]
 path = "../../crates/deadlib-log/compat"

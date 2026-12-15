@@ -112,7 +112,7 @@ members = [
 exclude = ["tools/vulkan-shaders", "tools/json-reference", "tools/unicode-tablegen", "tools/calendar-reference", "tools/log-reference"]
 resolver = "3"
 
-# Keep Rustls diagnostics on the same native facade as the application.
+# Keep transitive log users on the same native facade as the application.
 [patch.crates-io.log]
 path = "crates/deadlib-log/compat"
 

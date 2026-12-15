@@ -15,11 +15,14 @@ use std::{
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=assets");
 
-    configure_windows_stack();
     emit_build_info();
 
-    #[cfg(windows)]
-    windows_resource::embed()?;
+    // cfg(windows) describes the build host, which may be checking a Unix target.
+    if std::env::var("CARGO_CFG_TARGET_OS")? == "windows" {
+        configure_windows_stack();
+        #[cfg(windows)]
+        windows_resource::embed()?;
+    }
 
     let target_dir = compute_target_dir()?;
     asset_copy::copy_assets(Path::new("assets"), &target_dir)?;
@@ -28,10 +31,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn configure_windows_stack() {
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os != "windows" {
-        return;
-    }
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     const STACK_RESERVE_BYTES: usize = 32 * 1024 * 1024;
 

@@ -1,5 +1,42 @@
 pub mod websocket;
 
+/// Shared TLS settings and connections for HTTPS, proxies and secure WebSockets.
+pub use tls::client::{Connection as TlsConnection, Connector, ConnectorBuilder};
+pub use tls::client::{Connector as TlsClientConfig, ConnectorBuilder as TlsConfigBuilder};
+
+#[allow(dead_code)]
+mod tls {
+    use super::{TlsClientConfig, TlsConfigBuilder, TlsConnection};
+    use std::{
+        io::{self, Read, Write},
+        sync::{Arc, LazyLock},
+    };
+
+    // Share session state across default HTTP agents and WebSocket connections.
+    static DEFAULT: LazyLock<Arc<TlsClientConfig>> =
+        LazyLock::new(|| Arc::new(TlsConfigBuilder::default().build()));
+
+    pub(super) fn open<S: Read + Write>(
+        config: Option<&Arc<TlsClientConfig>>,
+        host: &str,
+        transport: S,
+    ) -> io::Result<Box<TlsConnection<S>>> {
+        config.unwrap_or(&DEFAULT).open(host, transport)
+    }
+
+    pub(crate) mod client;
+    mod hello;
+    mod kdf;
+    mod mlkem768;
+    mod p256;
+    mod p384;
+    mod p521;
+    mod record;
+    mod schedule;
+    mod x25519;
+    mod x509;
+}
+
 #[cfg(test)]
 use serde::de::DeserializeOwned;
 use std::error::Error;

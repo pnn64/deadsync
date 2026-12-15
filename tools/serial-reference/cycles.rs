@@ -24,21 +24,43 @@ impl Cycles {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+))]
 struct Cycles(std::fs::File);
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+))]
 impl Cycles {
     fn new() -> Self {
-        use std::os::fd::FromRawFd;
+        use std::{ffi::c_long, os::fd::FromRawFd};
+        // Linux UAPI asm/unistd.h, per syscall ABI.
+        #[cfg(target_arch = "x86_64")]
+        const PERF_EVENT_OPEN: c_long = 298;
+        #[cfg(target_arch = "x86")]
+        const PERF_EVENT_OPEN: c_long = 336;
+        #[cfg(target_arch = "aarch64")]
+        const PERF_EVENT_OPEN: c_long = 241;
         unsafe extern "C" {
-            fn syscall(n: i64, ...) -> i64;
+            fn syscall(n: c_long, ...) -> c_long;
         }
         // perf_event_attr v0, PERF_TYPE_HARDWARE / PERF_COUNT_HW_CPU_CYCLES,
         // exclude kernel and hypervisor. Attach to this thread on any CPU.
         let mut attr = [0u64; 8];
         attr[0] = 64u64 << 32;
         attr[5] = (1 << 5) | (1 << 6);
-        let fd = unsafe { syscall(298, attr.as_ptr(), 0i64, -1i64, -1i64, 0i64) };
+        let fd = unsafe {
+            syscall(
+                PERF_EVENT_OPEN,
+                attr.as_ptr(),
+                0 as c_long,
+                -1 as c_long,
+                -1 as c_long,
+                0 as c_long,
+            )
+        };
         assert!(
             fd >= 0,
             "perf_event_open: {}",

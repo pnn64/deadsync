@@ -12228,11 +12228,20 @@ fn net_takes_application_identity_from_its_callers() {
 }
 
 #[test]
-fn http_uses_only_workspace_code_and_the_existing_tls_stack() {
+fn http_and_tls_use_only_workspace_code() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let lock = read_source(root.join("Cargo.lock")).unwrap();
-    for package in ["ureq", "ureq-proto", "webpki-roots"] {
-        assert!(!lock.contains(&format!("name = \"{package}\"")));
+    for package in [
+        "ureq",
+        "ureq-proto",
+        "webpki-roots",
+        "rustls",
+        "rustls-webpki",
+        "rustls-pki-types",
+        "aws-lc-rs",
+        "aws-lc-sys",
+    ] {
+        assert!(!lock.contains(&format!("name = \"{package}\"")), "{package}");
     }
     let net = read_source(root.join("crates/deadlib-net/Cargo.toml")).unwrap();
     let dependencies = net
@@ -12243,11 +12252,8 @@ fn http_uses_only_workspace_code_and_the_existing_tls_stack() {
         .next()
         .unwrap();
     for line in dependencies.lines() {
-        if let Some((name, spec)) = line.split_once('=') {
-            assert!(
-                spec.contains("path = ") || name.trim() == "rustls",
-                "{line}"
-            );
+        if let Some((_, spec)) = line.split_once('=') {
+            assert!(spec.contains("path = "), "{line}");
         }
     }
 }
@@ -16407,7 +16413,7 @@ fn render_uploads_are_native_and_bytemuck_is_test_only() {
 }
 
 #[test]
-fn first_party_and_rustls_logging_share_the_native_facade() {
+fn first_party_and_transitive_logging_share_the_native_facade() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let native = read_source(root.join("crates/deadlib-log/Cargo.toml")).unwrap();
     assert!(!native.contains("dependencies]"));
@@ -16419,7 +16425,7 @@ fn first_party_and_rustls_logging_share_the_native_facade() {
     let mut packages = lock
         .split("[[package]]")
         .filter(|p| p.trim_start().starts_with("name = \"log\""));
-    let adapter = packages.next().expect("Rustls logging adapter");
+    let adapter = packages.next().expect("native logging adapter");
     assert!(!adapter.contains("source ="));
     assert!(adapter.contains("\"deadlib-log\""));
     assert!(packages.next().is_none(), "unexpected second logging facade");

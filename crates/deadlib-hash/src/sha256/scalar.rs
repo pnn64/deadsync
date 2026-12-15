@@ -87,7 +87,7 @@ pub(super) fn block(state: &mut State, input: &Block) {
 // The vector schedule backend builds W[t] + K[t] in advance. These rounds
 // consume that schedule without repeating scalar additions or indexing.
 #[inline(always)]
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86")]
 pub(super) fn scheduled(state: &mut State, wk: &[u32; 64]) {
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     macro_rules! load {

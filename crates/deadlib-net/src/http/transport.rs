@@ -1,30 +1,23 @@
 use super::{Error, Time, uri::Endpoint};
-use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
-    sync::{Arc, LazyLock, mpsc},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
-pub(crate) static TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
-    Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(super::roots::store())
-            .with_no_client_auth(),
-    )
-});
+pub(crate) type TlsConfig = Option<Arc<crate::TlsClientConfig>>;
 
 pub enum Stream {
     Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, Stream>>),
+    Tls(Box<crate::TlsConnection<Stream>>),
 }
 
 impl Stream {
     pub fn tcp(&self) -> &TcpStream {
         match self {
             Self::Plain(tcp) => tcp,
-            Self::Tls(tls) => tls.sock.tcp(),
+            Self::Tls(tls) => tls.transport().tcp(),
         }
     }
 
@@ -32,10 +25,8 @@ impl Stream {
         matches!(self, Self::Plain(_))
     }
 
-    pub(crate) fn secure(self, host: &str, config: Arc<ClientConfig>) -> io::Result<Self> {
-        let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
-        let conn = ClientConnection::new(config, name).map_err(io::Error::other)?;
-        Ok(Self::Tls(Box::new(StreamOwned::new(conn, self))))
+    pub(crate) fn secure(self, host: &str, config: &TlsConfig) -> io::Result<Self> {
+        crate::tls::open(config.as_ref(), host, self).map(Self::Tls)
     }
 }
 
@@ -181,16 +172,11 @@ impl Proxy {
         })
     }
 
-    fn tunnel(
-        &self,
-        target: Endpoint<'_>,
-        time: Time,
-        tls: &Arc<ClientConfig>,
-    ) -> Result<Stream, Error> {
+    fn tunnel(&self, target: Endpoint<'_>, time: Time, tls: &TlsConfig) -> Result<Stream, Error> {
         let ep = Endpoint::parse(&self.url, false)?;
         let mut s = dial(ep, time)?;
         if ep.secure {
-            s = s.secure(ep.host, tls.clone())?;
+            s = s.secure(ep.host, tls)?;
         }
         let mut authority = target.host.to_owned();
         if authority.contains(':') {
@@ -270,7 +256,7 @@ pub(super) fn connect(
         dial(ep, time)?
     };
     if ep.secure {
-        stream = stream.secure(ep.host, config.tls.clone())?;
+        stream = stream.secure(ep.host, &config.tls)?;
         stream.flush()?;
     }
     Ok(stream)

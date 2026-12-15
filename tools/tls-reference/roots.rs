@@ -11,19 +11,21 @@ struct Anchor {
     constraints: Option<&'static [u8]>,
 }
 
-static ANCHORS: &[Anchor] = include!("anchors.in");
+static ANCHORS: &[Anchor] = include!("../../crates/deadlib-net/src/http/anchors.in");
 
 pub(super) fn store() -> RootCertStore {
+    store_with_capacity(0)
+}
+
+pub(super) fn store_with_capacity(extra: usize) -> RootCertStore {
     // All fields borrow static bytes. Build the final vector directly so
     // we never dispatch through the owned-buffer cases of Der::clone.
-    let roots = ANCHORS
-        .iter()
-        .map(|anchor| TrustAnchor {
-            subject: Der::from_slice(anchor.subject),
-            subject_public_key_info: Der::from_slice(anchor.spki),
-            name_constraints: anchor.constraints.map(Der::from_slice),
-        })
-        .collect();
+    let mut roots = Vec::with_capacity(ANCHORS.len() + extra);
+    roots.extend(ANCHORS.iter().map(|anchor| TrustAnchor {
+        subject: Der::from_slice(anchor.subject),
+        subject_public_key_info: Der::from_slice(anchor.spki),
+        name_constraints: anchor.constraints.map(Der::from_slice),
+    }));
     RootCertStore { roots }
 }
 

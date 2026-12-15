@@ -12,15 +12,15 @@ Dependency-free, synchronous log backend for DeadSync and other local crates.
 
 DeadSync configures the level, target filters, log rotation and stderr/file
 output in `deadlib-platform`. The workspace patch at `compat/` re-exports
-this facade's macros for Rustls and the reference codecs. It owns no
+this facade's macros for the Rustls comparison tool and reference codecs. It owns no
 logger, level, buffer or sink. Its package name matches the Cargo dependency
 requested by those crates. It implements only the surface they use.
 
 Run `cargo test --locked --manifest-path tools/log-reference/Cargo.toml`
 from the repository root to compare against the original registry `log`
 and `env_logger` in an isolated workspace. The timestamp reference and
-runtime output tests run with `cargo test -p deadlib-platform`. The Rustls
-integration test runs with `cargo test -p deadlib-net --test tls_logging`.
+runtime output tests run with `cargo test -p deadlib-platform`. The TLS
+logging integration test runs with `cargo test -p deadlib-net --test tls_logging`.
 
 The terminal state table is adapted from anstyle-parse under MIT
 (see LICENSE-anstyle-MIT).

@@ -1,6 +1,6 @@
 # TLS compatibility and performance controls
 
-The starting application revision is `516e1beb5`. DeadSync still uses Rustls 0.23.49 and AWS-LC. Both columns below use that implementation with independent client configurations. The comparisons measure natural variation and provide a baseline for a future client. No replacement has passed.
+The starting application revision is `516e1beb5`. DeadSync still uses Rustls 0.23.49 and AWS-LC. Both columns below use that implementation with independent client configurations. The comparisons measure natural variation and provide a baseline for a future client. The [independent transport results](2026-12-13-tls-transport.md) supersede this historical control run.
 
 ## Run
 
@@ -28,9 +28,9 @@ Windows x64 and Linux x64 passed the controls with both RSA-2048 and ECDSA P-256
 
 ## Comparing a candidate
 
-Implement `Client` in [client.rs](../../tools/tls-reference/client.rs) and change only the `Candidate` alias. The client owns its cache, can use the default roots with or without the additional test CA, and can open a stream over a generic bidirectional transport. Run `py tools/tls-reference/run.py --require-candidate --pairs 64`. The guard was tested to exit with status 2 when the alias still resolves to `Reference`. The guard checks type identity only. A different type still needs independent implementation review.
+The [candidate](../../tools/tls-reference/client.rs) now uses the independent deadlib-net connector. Run the full comparison with --require-candidate --native-only to disable Rustls in deadlib-net. The reference client and loopback server retain Rustls. The type identity guard still rejects an accidental control build.
 
-Compare the paired measurements and allocation profiles, repeat noisy cases, and investigate slower cases before switching. A passing run covers these fixtures only. A production change would also need the [pinned trust checks](2026-12-13-native-tls-roots.md) against the candidate, application API and diagnostic compatibility, network interoperability and supported-platform testing, including Windows 7. The production integration checks currently exercise the existing application backend.
+Compare the paired measurements and allocation profiles, repeat noisy cases, and investigate slower cases before switching. A passing run covers these fixtures only. A production change would also need the [pinned trust checks](2026-12-13-native-tls-roots.md) against the candidate, application API and diagnostic compatibility, network interoperability and supported-platform testing, including Windows 7. The default comparison also runs the HTTP and WebSocket integration checks with the Rustls transport.
 
 ## Windows x64 baseline
 

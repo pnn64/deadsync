@@ -139,12 +139,19 @@ pub(super) fn avx2(state: &mut State, blocks: &[Block]) {
     let reverse = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
     ));
-    let (pairs, tail) = blocks.as_chunks::<2>();
-    for pair in pairs {
+    #[cfg(target_arch = "x86_64")]
+    let blocks = {
+        let (batches, tail) = blocks.as_chunks::<4>();
+        for batch in batches {
+            four(state, batch, reverse);
+        }
+        tail
+    };
+    for pair in blocks.chunks(2) {
         // Each lane's four loads stay inside its own complete block.
         let mut words: [__m256i; 4] = core::array::from_fn(|i| {
             let lo = unsafe { _mm_loadu_si128(pair[0].as_ptr().add(i * 16).cast()) };
-            let hi = unsafe { _mm_loadu_si128(pair[1].as_ptr().add(i * 16).cast()) };
+            let hi = unsafe { _mm_loadu_si128(pair.last().unwrap().as_ptr().add(i * 16).cast()) };
             _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), reverse)
         });
         let mut wk = [[0u32; 64]; 2];
@@ -179,26 +186,166 @@ pub(super) fn avx2(state: &mut State, blocks: &[Block]) {
                 save!($i, words[$j]);
             }};
         }
+        #[cfg(target_arch = "x86_64")]
+        let mut work = *state;
+        // Interleave expansion with integer rounds. The upper lane
+        // duplicates the last block for odd lengths and is then ignored.
+        macro_rules! step {
+            ($i:expr) => {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: avx2() requires BMI2.
+                unsafe {
+                    super::super::sha2_x86::step32::<8>(
+                        &mut work,
+                        wk[0][$i..].first_chunk().unwrap(),
+                    )
+                }
+            };
+        }
         save!(0, words[0]);
         save!(4, words[1]);
         save!(8, words[2]);
         save!(12, words[3]);
         expand!(16, 0);
         expand!(20, 1);
+        step!(0);
         expand!(24, 2);
         expand!(28, 3);
+        step!(8);
         expand!(32, 0);
         expand!(36, 1);
+        step!(16);
         expand!(40, 2);
         expand!(44, 3);
+        step!(24);
         expand!(48, 0);
         expand!(52, 1);
+        step!(32);
         expand!(56, 2);
         expand!(60, 3);
-        scalar::scheduled(state, &wk[0]);
-        scalar::scheduled(state, &wk[1]);
+        step!(40);
+        step!(48);
+        step!(56);
+        #[cfg(target_arch = "x86_64")]
+        {
+            for (x, y) in state.iter_mut().zip(work) {
+                *x = x.wrapping_add(y);
+            }
+            if pair.len() == 2 {
+                finish(state, &wk[1]);
+            }
+        }
+        #[cfg(target_arch = "x86")]
+        for schedule in &wk[..pair.len()] {
+            scalar::scheduled(state, schedule);
+        }
     }
-    for input in tail {
-        scalar::block(state, input);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+#[inline]
+fn finish(state: &mut State, schedule: &[u32; 64]) {
+    let mut work = *state;
+    // SAFETY: this function requires BMI2.
+    unsafe { super::super::sha2_x86::step32(&mut work, schedule) };
+    for (x, y) in state.iter_mut().zip(work) {
+        *x = x.wrapping_add(y);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+type V = __m256i;
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+#[inline]
+fn transpose(v: [V; 4]) -> [V; 4] {
+    let ab0 = _mm256_unpacklo_epi64(v[0], v[1]);
+    let ab1 = _mm256_unpackhi_epi64(v[0], v[1]);
+    let cd0 = _mm256_unpacklo_epi64(v[2], v[3]);
+    let cd1 = _mm256_unpackhi_epi64(v[2], v[3]);
+    [
+        _mm256_permute2x128_si256::<0x20>(ab0, cd0),
+        _mm256_permute2x128_si256::<0x20>(ab1, cd1),
+        _mm256_permute2x128_si256::<0x31>(ab0, cd0),
+        _mm256_permute2x128_si256::<0x31>(ab1, cd1),
+    ]
+}
+// Each 64-bit lane carries two consecutive words of one block.
+// Transpose before expansion and again before feeding sequential rounds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+fn four(state: &mut State, blocks: &[Block; 4], reverse: V) {
+    let mut w = [_mm256_setzero_si256(); 8];
+    for i in [0, 1] {
+        // SAFETY: each of the four blocks has two complete 32-byte halves.
+        let rows = core::array::from_fn(|j| unsafe {
+            _mm256_shuffle_epi8(
+                _mm256_loadu_si256(blocks[j].as_ptr().cast::<V>().add(i)),
+                reverse,
+            )
+        });
+        w[i * 4..][..4].copy_from_slice(&transpose(rows));
+    }
+    let mut wk = [[0u32; 64]; 4];
+    let mut work = *state;
+    macro_rules! sched {
+        ($base:expr) => {{
+            let start = $base;
+            let mut group = [_mm256_setzero_si256(); 4];
+            macro_rules! word {
+                ($k:expr) => {{
+                    let j = (start / 2 + $k) & 7;
+                    if start >= 16 {
+                        let x = _mm256_shuffle_epi32::<0xb1>(_mm256_blend_epi32::<0x55>(
+                            w[j],
+                            w[(j + 1) & 7],
+                        ));
+                        let y = _mm256_shuffle_epi32::<0xb1>(_mm256_blend_epi32::<0x55>(
+                            w[(j + 4) & 7],
+                            w[(j + 5) & 7],
+                        ));
+                        w[j] = _mm256_add_epi32(
+                            _mm256_add_epi32(w[j], y),
+                            _mm256_add_epi32(sig0(x), sig1(w[(j + 7) & 7])),
+                        );
+                    }
+                    let k = K[start + 2 * $k] as u64 | ((K[start + 2 * $k + 1] as u64) << 32);
+                    group[$k] = _mm256_add_epi32(w[j], _mm256_set1_epi64x(k as i64));
+                }};
+            }
+            word!(0);
+            word!(1);
+            word!(2);
+            word!(3);
+            let rows = transpose(group);
+            for i in 0..4 {
+                // SAFETY: start ranges from 0 to 56 inclusive in steps of eight.
+                unsafe {
+                    _mm256_storeu_si256(wk[i].as_mut_ptr().add(start).cast(), rows[i]);
+                }
+            }
+            // SAFETY: four() requires BMI2.
+            unsafe {
+                super::super::sha2_x86::step32::<8>(
+                    &mut work,
+                    wk[0][start..].first_chunk().unwrap(),
+                )
+            };
+        }};
+    }
+    sched!(0);
+    sched!(8);
+    sched!(16);
+    sched!(24);
+    sched!(32);
+    sched!(40);
+    sched!(48);
+    sched!(56);
+    for (x, y) in state.iter_mut().zip(work) {
+        *x = x.wrapping_add(y);
+    }
+    for schedule in &wk[1..] {
+        finish(state, schedule);
     }
 }
