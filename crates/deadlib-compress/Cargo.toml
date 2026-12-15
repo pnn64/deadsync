@@ -6,8 +6,9 @@ rust-version = "1.97"
 license = "GPL-3.0"
 description = "Native lossless compression and checksums"
 
-[dev-dependencies]
-flate2 = "1.1.11"
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

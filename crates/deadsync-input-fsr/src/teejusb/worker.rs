@@ -589,6 +589,7 @@ mod tests {
         assert!(!pad_view(&mut device).buttons[0].active);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn only_confirmed_edits_are_saved_and_newer_pending_values_survive_ack() {
         let mut device = test_device(2, &[("0 100\n", "t 100 500\n"), ("1 200\n", "t 100 500\n")]);

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "deadlib-render-core"
 version = "0.1.0"
 edition = "2024"
@@ -15,10 +16,13 @@ required-features = ["test-util"]
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-math = { path = "../deadlib-math" }
 
-[dev-dependencies]
-bytemuck = { version = "=1.25.2", features = ["derive"] }
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
+
+[[test]]
+name = "pass_geometry"
+
+[[test]]
+name = "sphere_mapping"

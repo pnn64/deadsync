@@ -9,8 +9,5 @@ repository = "https://github.com/pnn64/deadsync"
 
 [dependencies]
 
-[dev-dependencies]
-hound = "=3.5.1"
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

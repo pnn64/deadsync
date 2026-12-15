@@ -476,6 +476,7 @@ mod tests {
     use super::*;
     use deadlib_render_core::{SamplerFilter, SamplerWrap};
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn primary_bitmap_observations_match_native() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -539,6 +540,7 @@ mod tests {
         assert_eq!(uploads, 33, "retain every complete native upload");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn primary_bitmap_undefined_native_pixels_have_defined_rust_behavior() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

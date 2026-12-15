@@ -5,7 +5,44 @@ use std::path::{Path, PathBuf};
 // Git may check sources out with CRLF. Architecture contracts describe Rust
 // ownership and calls, independently of the checkout's newline convention.
 fn read_source(path: impl AsRef<Path>) -> std::io::Result<String> {
-    fs::read_to_string(path).map(|source| source.replace("\r\n", "\n"))
+    // The isolated suite uses generated manifests. Check the real workspace
+    // when evaluating dependency boundaries in either suite.
+    let path = path.as_ref();
+    let original = option_env!("DEADSYNC_REFERENCE_SOURCE").and_then(|root| {
+        let relative = path.strip_prefix(env!("CARGO_MANIFEST_DIR")).ok()?;
+        matches!(path.file_name()?.to_str()?, "Cargo.toml" | "Cargo.lock")
+            .then(|| Path::new(root).join(relative))
+    });
+    fs::read_to_string(original.as_deref().unwrap_or(path))
+        .map(|source| source.replace("\r\n", "\n"))
+}
+
+fn reference_dependencies(package: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/reference-tests/dependencies.toml");
+    let source = read_source(path).unwrap();
+    source
+        .split_once(&format!("[{package}]\n"))
+        .unwrap()
+        .1
+        .split("\n[")
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn main_workspace_resolves_no_registry_packages() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    for line in lock.lines().filter(|line| line.starts_with("source = ")) {
+        assert!(
+            line.starts_with("source = \"git+https://github.com/pnn64/rssp?")
+                || line.starts_with("source = \"git+https://github.com/pnn64/null-or-die?"),
+            "unexpected external dependency in main workspace: {line}"
+        );
+    }
+    let references = read_source(root.join("tools/reference-tests/Cargo.lock")).unwrap();
+    assert!(references.contains("source = \"registry+"));
 }
 
 fn contains_rust(source: &str, expected: &str) -> bool {
@@ -5506,10 +5543,11 @@ fn noteskin_runtime_uses_native_json_and_reference_only_dev_dependencies() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let owner = root.join("crates/deadsync-noteskin");
     let manifest = read_source(owner.join("Cargo.toml")).unwrap();
-    let (runtime, dev) = manifest.split_once("[dev-dependencies]").unwrap();
+    let runtime = manifest.split("[dev-dependencies]").next().unwrap();
+    let dev = reference_dependencies(owner.file_name().unwrap().to_str().unwrap());
     assert!(runtime.contains("deadlib-serialize"));
     assert!(!runtime.contains("serde =") && !runtime.contains("serde_json"));
-    assert!(dev.contains("serde_json.workspace = true"));
+    assert!(dev.contains("serde_json ="));
     assert!(read_source(owner.join("src/pack/wire.rs")).unwrap()
         .contains("json_decode_struct!(deny_unknown"));
     assert!(read_source(owner.join("src/pack.rs")).unwrap().contains("json::decode_slice"));
@@ -5558,7 +5596,8 @@ fn shell_has_no_runtime_serde_dependency() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let owner = root.join("crates/deadsync-shell");
     let manifest = read_source(owner.join("Cargo.toml")).unwrap();
-    let (runtime, dev) = manifest.split_once("[dev-dependencies]").unwrap();
+    let runtime = manifest.split("[dev-dependencies]").next().unwrap();
+    let dev = reference_dependencies(owner.file_name().unwrap().to_str().unwrap());
     assert!(runtime.contains("deadlib-serialize"));
     assert!(!runtime.contains("serde =") && !runtime.contains("serde_json"));
     assert!(dev.contains("serde =") && dev.contains("serde_json"));
@@ -14574,7 +14613,9 @@ fn noteskin_model_cache_and_actors_use_canonical_notefield_owner() {
     assert!(!shared_mod.contains("noteskin_model"));
     assert!(notefield_lib.contains("mod noteskin_model;"));
     assert!(notefield_lib.contains("pub use noteskin_model::{"));
-    assert!(notefield_manifest.contains("twox-hash ="));
+    assert!(!notefield_manifest.contains("twox-hash"));
+    assert!(canonical.contains("fn hashed_model_cache_key(stable_id: u64) -> TMeshCacheKey"));
+    assert!(canonical.contains("let geom_cache_key = hashed_model_cache_key(stable_id)"));
     assert!(!notefield_manifest.contains("deadsync-assets"));
 
     for definition in [
@@ -16313,7 +16354,7 @@ fn first_party_hashbrown_consumers_use_native_collections() {
     let manifest = read_source(root.join("crates/deadlib-collection/Cargo.toml")).unwrap();
     let runtime = manifest.split("[dev-dependencies]").next().unwrap();
     assert!(!runtime.contains("dependencies]"));
-    assert!(manifest.contains("hashbrown = \"=0.17.2\""));
+    assert!(reference_dependencies("deadlib-collection").contains("hashbrown = \"=0.17.2\""));
     let hash = read_source(root.join("crates/deadlib-hash/Cargo.toml")).unwrap();
     assert!(!hash.contains("dependencies]"));
     let lock = read_source(root.join("Cargo.lock")).unwrap();
@@ -16420,7 +16461,9 @@ fn first_party_and_transitive_logging_share_the_native_facade() {
     let root_manifest = read_source(root.join("Cargo.toml")).unwrap();
     assert!(!root_manifest.lines().any(|line| line.trim_start().starts_with("log =")));
     assert!(root_manifest.contains(r#"deadlib-log = { path = "crates/deadlib-log" }"#));
-    assert!(root_manifest.contains("[patch.crates-io.log]"));
+    assert!(!root_manifest.contains("[patch.crates-io.log]"));
+    let reference = read_source(root.join("tools/reference-tests/workspace.toml")).unwrap();
+    assert!(reference.contains("[patch.crates-io.log]"));
     let lock = read_source(root.join("Cargo.lock")).unwrap();
     let mut packages = lock
         .split("[[package]]")

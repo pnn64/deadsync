@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "deadsync-assets"
 version = "0.1.0"
 edition = "2024"
@@ -27,12 +28,13 @@ deadlib-image = { path = "../deadlib-image" }
 deadlib-log = { path = "../deadlib-log" }
 
 [dev-dependencies]
-image = { version = "0.25.10", default-features = false, features = ["png"] }
 deadsync-simfile = { path = "../deadsync-simfile" }
-serde_json = "1.0.154"
-tempfile = "3.27.0"
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

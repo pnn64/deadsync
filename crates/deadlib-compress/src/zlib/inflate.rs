@@ -1002,6 +1002,7 @@ impl RawInflater {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn contiguous_output_keeps_history_and_exact_zlib_end() {
         use std::io::Write;
@@ -1065,6 +1066,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn contiguous_output_checks_the_trailer_and_keeps_a_terminal_error() {
         use std::io::Write;

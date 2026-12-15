@@ -60,9 +60,9 @@ Initialize the pinned [test fixtures](../README.md#test-fixtures), then run:
 
 ```sh
 cargo test -p deadlib-lua
-cargo test -p deadsync-song-lua --features test-support
-cargo test -p deadsync-song-lua --test baked_children
-cargo test --test full_song_lua -- --list
+python tools/reference-tests/run.py test -p deadsync-song-lua --features test-support
+python tools/reference-tests/run.py test -p deadsync-song-lua --test baked_children
+python tools/reference-tests/run.py test --test full_song_lua -- --list
 ```
 
 Reference fixtures and native controls validate compatibility. Tests should

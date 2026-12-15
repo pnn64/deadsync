@@ -703,6 +703,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn rainbow_receptors_keep_native_colors_after_compiling_and_caching() {
         use deadsync_noteskin::runtime::{SkinPart, SkinParts};
@@ -769,6 +770,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn note_color_uvs_match_native_texture_allocation() {
         use deadsync_noteskin::runtime::{SkinPart, SkinParts};
@@ -886,6 +888,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn shock_mines_preserve_horizontal_sparks_and_continuous_hit_animation() {
         use deadsync_noteskin::runtime::{SkinPart, SkinParts};
@@ -993,6 +996,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn base_xy_half_turns_match_native_vertices_and_keep_hold_animation() {
         use deadsync_noteskin::runtime::{SkinPart, SkinParts};
@@ -1161,6 +1165,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn nested_sprite_cutouts_keep_fill_clock_and_quant_uvs() {
         use deadsync_noteskin::runtime::{SkinPart, SkinParts};
@@ -1428,9 +1433,8 @@ return Def.ActorFrame { children = {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
-        image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]))
-            .save(path)
-            .unwrap();
+        let image = deadlib_image::RgbaImage::from_pixel(64, 64, deadlib_image::Rgba([255; 4]));
+        deadlib_image_io::save_png(path, &image).unwrap();
         itg_register_texture_dims_for_path(path);
     }
 
@@ -1815,6 +1819,7 @@ return Def.Model {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn model_frames_and_grade_redirects_survive_cache_reload() {
         use deadsync_noteskin::{
@@ -2273,6 +2278,7 @@ return Def.ActorFrame {
         fs::remove_dir_all(root).expect("remove fixture");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn hold_caps_keep_column_redirects_after_cache_reload() {
         use deadsync_noteskin::{compiled, compiler};
@@ -2461,6 +2467,7 @@ end }
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn screen_height_receptor_transform_survives_cache_reload_and_logical_sizes() {
         use deadlib_present::space::{self, Metrics};
@@ -2542,6 +2549,7 @@ end }
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn layered_receptor_and_frame_explosion_keep_visible_children() {
         use deadlib_present::space::{self, Metrics};
@@ -2668,6 +2676,7 @@ end }
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn texture_header_probe_is_reused_before_upload() {
         init_asset_paths();
@@ -2713,6 +2722,7 @@ end }
         fs::remove_dir(&root).unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn mine_samples_reuse_sources_and_keep_regions_distinct() {
         init_asset_paths();
@@ -3931,6 +3941,7 @@ return Def.ActorFrame {{
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn receptor_aliases_keep_all_layers_and_column_rotations() {
         use deadsync_noteskin::{

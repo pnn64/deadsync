@@ -1,0 +1,12 @@
+# Keep the reference codecs on the same logging facade as DeadSync.
+[patch.crates-io.log]
+path = "crates/deadlib-log/compat"
+
+[profile.dev.package.rubato]
+opt-level = 3
+
+[profile.dev.package.symphonia-core]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-vorbis]
+opt-level = 3

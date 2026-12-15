@@ -24,12 +24,13 @@ deadlib-random = { path = "../deadlib-random" }
 deadlib-archive = { path = "../deadlib-archive", features = ["zip"] }
 
 [dev-dependencies]
-unicode-normalization = "=0.1.26"
-zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-serde_json = "1.0.154"
 deadsync-profile-gameplay = { path = "../deadsync-profile-gameplay" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

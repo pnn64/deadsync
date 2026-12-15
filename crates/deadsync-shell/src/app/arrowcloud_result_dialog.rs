@@ -168,6 +168,7 @@ fn decode_image(bytes: &[u8]) -> Result<RgbaImage, deadlib_image_io::ImageError>
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 mod tests {
     use super::*;

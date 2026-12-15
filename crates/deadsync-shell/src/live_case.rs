@@ -374,8 +374,10 @@ fn absolute_from(root: &Path, path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "reference-tests")]
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(feature = "reference-tests")]
     fn temp_case_root() -> PathBuf {
         std::env::temp_dir().join(format!(
             "deadsync-live-case-{}-{}",
@@ -426,6 +428,7 @@ mod tests {
         assert!(validate_hash("fixture", &"a".repeat(63)).is_err());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn manifest_resolves_fixture_paths_and_normalizes_hashes() {
         let root = temp_case_root();

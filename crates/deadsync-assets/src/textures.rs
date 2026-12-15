@@ -538,6 +538,7 @@ mod tests {
     use super::*;
     use deadlib_render_core::SamplerFilter;
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn latest_native_bitmap_uploads_match_production() {
         crate::init_asset_paths();
@@ -591,6 +592,7 @@ mod tests {
         assert_eq!((dimensions, images, bytes), (14, 11, 69_120));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn native_sprite_prepared_pixels() {
         crate::init_asset_paths();
@@ -632,6 +634,7 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn native_indexed_bitmap_pixels() {
         crate::init_asset_paths();
@@ -718,6 +721,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn native_indexed_model_dimensions() {
         crate::init_asset_paths();
@@ -747,6 +751,7 @@ mod tests {
         assert_eq!(image.as_raw(), &native);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn native_prepared_pixels() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))

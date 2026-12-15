@@ -239,10 +239,14 @@ pub(super) fn execute(audio: &mut AudioControl, sounds: &UiSfx, request: AudioRe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deadsync_theme::{Theme, ThemeAssetManifest, ThemeResources, ThemeScreenId};
+    use deadsync_theme::ThemeResources;
+    #[cfg(feature = "reference-tests")]
+    use deadsync_theme::{Theme, ThemeAssetManifest, ThemeScreenId};
 
+    #[cfg(feature = "reference-tests")]
     struct AlternateTheme;
 
+    #[cfg(feature = "reference-tests")]
     impl Theme for AlternateTheme {
         type Screen = ();
         type RuntimeRequest = ();
@@ -252,6 +256,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     impl ThemeResources for AlternateTheme {
         const SOUNDS: ThemeSounds = ThemeSounds {
             effects: &["alternate/menu.ogg"],
@@ -272,6 +277,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn alternate_theme_supplies_shell_cues_and_renderer_manifest() {
         let mut paths = Vec::new();
@@ -304,6 +310,7 @@ mod tests {
         assert_eq!(job.sampler.wrap, deadlib_render_core::SamplerWrap::Repeat);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn openitg_embedded_cues_decode_like_wav_files_at_device_rates() {
         use deadlib_audio::stream::{

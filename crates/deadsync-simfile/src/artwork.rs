@@ -370,6 +370,7 @@ mod tests {
         assert_eq!(artwork.cdtitle_path, Some(cdtitle));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn does_not_use_tagged_cdtitle_as_background() {
         let root = test_dir("tagged-cdtitle-not-background");
@@ -394,6 +395,7 @@ mod tests {
         assert_eq!(artwork.cdtitle_path, Some(cdtitle_path));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn skips_cdtitle_hint_before_dimension_fallback() {
         let root = test_dir("cdtitle-hint-not-background");

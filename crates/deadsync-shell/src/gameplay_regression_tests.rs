@@ -7,6 +7,7 @@ use deadsync_gameplay::{
 };
 use deadsync_rules::scroll::ScrollSpeedSetting;
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../../tests/support/song_fixture.rs"]
@@ -66,7 +67,9 @@ pub(crate) mod tests {
 
     static SESSION_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+    #[cfg(feature = "reference-tests")]
     include!("looping_rooms_regression_tests.rs");
+    #[cfg(feature = "reference-tests")]
     include!("paperclip_regression_tests.rs");
     include!("native_gameplay_regression_tests.rs");
 
@@ -744,6 +747,7 @@ pub(crate) mod tests {
         (prepared, scene, init_view)
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn lua_songs_render_combo_numbers_in_baked_and_runtime_modes() {
         std::thread::Builder::new()
@@ -794,6 +798,7 @@ pub(crate) mod tests {
             }).unwrap().join().unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn lua_submission_uses_the_current_compile_for_both_services() {
         std::thread::Builder::new()
@@ -1308,6 +1313,7 @@ end }
         });
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn sharkmode_compiled_draws_keep_notes_in_direct_and_texture_passes() {
         let fixture = song_fixture::from_source("280-MODS-[MASTER] Sharkmode/Sharkmode.ssc");
@@ -1346,6 +1352,7 @@ end }
         });
     }
 
+    #[cfg(feature = "reference-tests")]
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires a local Vulkan device and screenshot readback"]
@@ -1638,6 +1645,7 @@ return Def.ActorFrame { Name = 'Foreground',
         });
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn runtime_song_options_reach_note_effects_and_reset_for_both_players() {
         std::thread::Builder::new()
@@ -1811,6 +1819,7 @@ end
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn ordinary_song_modes_and_views_match_existing_composition() {
         use deadsync_gameplay::{GameplayInputPlayStyle as G, GameplayInputPlayerSide as S};
@@ -4801,6 +4810,7 @@ return Def.ActorFrame{
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn alternate_presenter_receives_stage_facts_before_live_lua_attachment() {
         std::thread::Builder::new()
@@ -5710,6 +5720,7 @@ return Def.ActorFrame{
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "long song-fixture playback and GPU readback regression"]
@@ -6318,6 +6329,7 @@ return Def.ActorFrame {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     #[ignore = "long full-song Mawaru transition and GPU readback regression"]
     fn mawaru7_compiled_notefield_transitions() {
@@ -6726,6 +6738,7 @@ return Def.ActorFrame {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     #[ignore = "long full-song 7th Gear native geometry regression"]
     fn seventh_saved_mini_reaches_aft_receptors() {
@@ -7352,6 +7365,7 @@ return Def.ActorFrame {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     #[ignore = "full-song fixture with GPU readback on Windows"]
     fn bank_account_draws_complete_proxy_stack() {
@@ -7472,6 +7486,7 @@ return Def.ActorFrame {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[cfg(target_os = "windows")]
     fn assert_bank_stack_pixels(state: &mut screen_gameplay::State, metrics: &space::Metrics) {
         let event_loop = deadlib_window::event_loop::EventLoop::builder()
@@ -7549,6 +7564,7 @@ return Def.ActorFrame {
         backend.cleanup();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     #[ignore = "long full-song compiled render comparison"]
     fn delightful_day_player_proxy_draws_noteskin_instances() {
@@ -7559,6 +7575,7 @@ return Def.ActorFrame {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     #[ignore = "long song-fixture video export and GPU readback regression"]
     fn delightful_day_hides_theme_and_keeps_video() {
@@ -7652,6 +7669,7 @@ return Def.ActorFrame {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[cfg(target_os = "windows")]
     fn assert_delightful_video_pixels(
         state: &mut screen_gameplay::State,
@@ -9086,6 +9104,7 @@ return Def.ActorFrame{}
             .expect("song-lua actor build regression thread should finish");
     }
 
+    #[cfg(feature = "reference-tests")]
     /// Dyscontrolled Galaxy's pad section (beats 34.5-43) moves and tilts
     /// PlayerP1, translates it in Z, and zooms its wrapper state in Z while
     /// Bumpy gives every note depth. Native draws the notefield through that
@@ -9560,6 +9579,7 @@ return Def.ActorFrame{}
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn dyscontrolled_ending_baked_keeps_player_fields_separated() {
         let fixture = song_fixture::from_source("Dyscontrolled Galaxy/steps.sm");
@@ -9685,6 +9705,7 @@ return Def.ActorFrame{}
             .unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn dyscontrolled_post_pad_matches_native_two_player_taps() {
         dyscontrolled_matches_native_taps(
@@ -9696,6 +9717,7 @@ return Def.ActorFrame{}
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn dyscontrolled_post_pad_matches_native_single_player_taps() {
         dyscontrolled_matches_native_taps(
@@ -9707,6 +9729,7 @@ return Def.ActorFrame{}
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn dyscontrolled_ending_matches_native_two_player_taps() {
         dyscontrolled_matches_native_taps(
@@ -9718,12 +9741,14 @@ return Def.ActorFrame{}
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[derive(Clone, Copy)]
     enum DyscontrolledNativeSection {
         PostPad,
         Ending,
     }
 
+    #[cfg(feature = "reference-tests")]
     /// The post-pad Mini/Bumpy transition and signed Hidden/Sudden modifiers
     /// exercise Single P1 and Versus. In Versus's stars section P2 remains
     /// visible during frames where P1 has no submitted taps. The geometric oracle

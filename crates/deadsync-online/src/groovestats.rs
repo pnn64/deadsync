@@ -3468,6 +3468,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn player_options_json_includes_submit_relevant_mods() {
         let mut profile = Profile::default();
@@ -3661,6 +3662,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn submit_player_payload_from_input_builds_wire_payload() {
         let mut scoring_counts = [0u32; judgment::JUDGE_GRADE_COUNT];
@@ -4597,6 +4599,7 @@ mod tests {
         assert!(result.score_proves_nonquint_ex);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn submit_payload_serializes_score_submit_shape() {
         let payload = GrooveStatsSubmitPlayerPayload {
@@ -4649,6 +4652,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn submit_request_parts_use_score_submit_shape() {
         let payload = GrooveStatsSubmitPlayerPayload {
@@ -4698,6 +4702,7 @@ mod tests {
         assert_eq!(body["player2"]["rate"], 150);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn submit_payload_omits_disabled_bad_windows() {
         let counts = GrooveStatsJudgmentCounts {

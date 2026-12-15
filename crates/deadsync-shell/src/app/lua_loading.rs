@@ -83,7 +83,9 @@ pub(super) struct SongLuaLoading {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "reference-tests")]
     use crate::app::course_transition_tests::{finish_pending_stage, on_app_thread, test_app};
+    #[cfg(feature = "reference-tests")]
     use crate::gameplay_regression_tests::tests::with_session;
 
     #[test]
@@ -107,6 +109,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     fn song(root: &std::path::Path) -> Arc<SongData> {
         let path = root.join("loading.ssc");
         std::fs::write(
@@ -127,6 +130,7 @@ mod tests {
         Arc::new(deadsync_simfile::app_runtime::parse_song_for_test(&path, 0.0).unwrap())
     }
 
+    #[cfg(feature = "reference-tests")]
     fn assert_loading_frame(app: &mut App) {
         let policy = app.frame_policy;
         let (actors, _, segments) = app.get_current_actors(0.0, policy);
@@ -147,6 +151,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn bake_progress_preload_is_visible_while_waiting_and_clears_on_cancel_or_error() {
         on_app_thread(|| {
@@ -216,6 +221,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn bake_progress_gameplay_and_practice_workers_show_the_bar_and_finish() {
         on_app_thread(|| {
@@ -325,6 +331,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn current_screen_file_tracks_players_added_by_song_lua() {
         on_app_thread(|| {
@@ -386,6 +393,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn practice_restart_load_failure_restores_options_for_the_requested_stage() {
         on_app_thread(|| {

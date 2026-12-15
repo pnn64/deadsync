@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "deadsync"
 version.workspace = true
 authors = ["Patrik Nilsson <perfecttaste@pm.me>"]
@@ -109,12 +110,8 @@ members = [
     "tools/audio-backend-probe",
 ]
 # Keep generators and differential tests in isolated dependency graphs.
-exclude = ["tools/vulkan-shaders", "tools/json-reference", "tools/unicode-tablegen", "tools/calendar-reference", "tools/log-reference"]
+exclude = ["tools/vulkan-shaders", "tools/json-reference", "tools/unicode-tablegen", "tools/calendar-reference", "tools/log-reference", "tools/reference-tests"]
 resolver = "3"
-
-# Keep transitive log users on the same native facade as the application.
-[patch.crates-io.log]
-path = "crates/deadlib-log/compat"
 
 # Single source of truth for the application version. The root `deadsync`
 # binary and the `deadsync-version` crate both inherit this via
@@ -127,12 +124,12 @@ version = "0.6.1641"
 name = "generate_pseudo"
 path = "scripts/generate_pseudo.rs"
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "full_song_lua"
 path = "tests/full_song_lua.rs"
 harness = false
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "live_song_lua"
 path = "tests/live_song_lua.rs"
 harness = false
@@ -171,14 +168,6 @@ deadsync-score = { path = "crates/deadsync-score" }
 deadsync-simfile = { path = "crates/deadsync-simfile" }
 deadsync-song-lua = { path = "crates/deadsync-song-lua", features = ["test-support"] }
 deadsync-theme-simply-love = { path = "crates/deadsync-theme-simply-love", features = ["test-support"] }
-# Reference-image tests only need these formats, not the parallel AVIF/EXR codecs.
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "gif"] }
-memmap2 = "0.9.12"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
-tar = "0.4.46"
-tempfile = "3.27.0"
-zstd = "0.14.4"
 
 [profile.release]
 opt-level = 3
@@ -250,15 +239,6 @@ opt-level = 3
 [profile.dev.package.deadlib-audio-decode-wav]
 opt-level = 3
 
-[profile.dev.package.rubato]
-opt-level = 3
-
-[profile.dev.package.symphonia-core]
-opt-level = 3
-
-[profile.dev.package.symphonia-codec-vorbis]
-opt-level = 3
-
 # Full-song fixtures verify large native traces and every archive member.
 # Keep SHA-256 fast when running the default cargo test profile.
 [profile.dev.package.deadlib-hash]
@@ -281,5 +261,20 @@ perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
 
-[workspace.dependencies]
-serde_json = "1.0.154"
+[[test]]
+name = "architecture_boundaries"
+
+[[test]]
+name = "build_asset_copy"
+
+[[test]]
+name = "i18n_coverage"
+
+[[test]]
+name = "rules_baseline"
+
+[[test]]
+name = "score_baseline"
+
+[[test]]
+name = "song_lua_wrapper"

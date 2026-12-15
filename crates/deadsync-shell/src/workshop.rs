@@ -400,6 +400,7 @@ fn archive_path(name: &str, prefix: &str) -> Result<Option<PathBuf>, UpdaterErro
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 fn extract(
     archive: &Path,
@@ -488,8 +489,10 @@ fn io_error(error: io::Error) -> UpdaterError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "reference-tests")]
     use std::io::Write;
 
+    #[cfg(feature = "reference-tests")]
     fn archive(stage: &Stage, entries: &[(&str, &[u8])]) -> PathBuf {
         let path = stage.0.join("test.zip");
         let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
@@ -506,6 +509,7 @@ mod tests {
         path
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn extraction_keeps_assets_and_omits_gallery() {
         let stage = create_stage(&std::env::temp_dir()).unwrap();
@@ -527,6 +531,7 @@ mod tests {
         assert!(!target.join("Preview Gallery").exists());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn extraction_rejects_escaping_and_duplicate_paths() {
         for name in [
@@ -554,6 +559,7 @@ mod tests {
         assert!(extract(&zip, &stage.0.join("pack"), || false).is_err());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn cancellation_and_invalid_installs_preserve_existing_files() {
         let stage = create_stage(&std::env::temp_dir()).unwrap();
@@ -595,6 +601,7 @@ mod tests {
         assert!(old.join("nested/file").exists());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn generated_download_installs_and_reinstalls_workshop() {
         use deadlib_hash::Sha256;

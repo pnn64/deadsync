@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "deadlib-audio-decode-flac"
 version = "0.1.0"
 edition = "2024"
@@ -10,8 +11,26 @@ repository = "https://github.com/pnn64/deadsync"
 [dependencies]
 deadlib-audio-decode-ogg = { path = "../ogg", version = "0.1.0" }
 
-[dev-dependencies]
-symphonia = { version = "=0.6.1", default-features = false, features = ["flac", "ogg"] }
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
+
+[[test]]
+name = "decoder_parity"
+
+[[test]]
+name = "frames"
+
+[[test]]
+name = "ogg_mapping"
+
+[[test]]
+name = "performance"
+
+[[test]]
+name = "primitives"
+
+[[test]]
+name = "seeking"
+
+[[test]]
+name = "streaming"

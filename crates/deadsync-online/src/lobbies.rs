@@ -1586,8 +1586,10 @@ fn runtime_handle_text_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "reference-tests")]
     use serde_json::Value;
 
+    #[cfg(feature = "reference-tests")]
     fn native_value(value: &Value) -> OrderedValue<'static> {
         deadlib_serialize::json::decode_str::<OrderedValue<'_>>(
             &serde_json::to_string(value).unwrap(),
@@ -2437,6 +2439,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn lobby_command_action_builds_update_machine_payload() {
         let command = LobbyCommand::UpdateMachine {
@@ -2510,6 +2513,7 @@ mod tests {
         assert!(DEFAULT_RUNTIME_HOOKS.local_machine_state.is_none());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn local_lobby_machine_state_uses_session_side_when_no_sides_joined() {
         let value = local_lobby_machine_state_value(
@@ -2546,6 +2550,7 @@ mod tests {
         assert_eq!(value["player2"]["score"], 98.5);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn local_lobby_machine_state_uses_joined_sides_when_present() {
         let value = local_lobby_machine_state_value(
@@ -2581,6 +2586,7 @@ mod tests {
         assert!(value["player2"].is_null());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn runtime_local_lobby_machine_state_reads_profile_session_state() {
         {
@@ -2731,6 +2737,7 @@ mod tests {
         assert_eq!(envelope.data, deadlib_serialize::json::OrderedValue::Null);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn outbound_envelope_serializes_event_and_data() {
         let data = OrderedValue::object([("code", "ABCD".into()), ("password", "1234".into())]);
@@ -2742,6 +2749,7 @@ mod tests {
         assert_eq!(value["data"]["password"], "1234");
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn outbound_lobby_text_helpers_serialize_event_shapes() {
         let machine = serde_json::json!({
@@ -2787,6 +2795,7 @@ mod tests {
         assert_eq!(update["data"]["machine"], machine);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn select_song_text_serializes_song_info() {
         let song = LobbySongInfo {
@@ -2924,6 +2933,7 @@ mod tests {
         assert!(searched.lobbies[0].is_password_protected);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn lobby_machine_player_serializes_server_shape() {
         let player = lobby_machine_player(

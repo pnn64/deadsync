@@ -10,11 +10,12 @@ deadlib-serialize = { path = "../deadlib-serialize" }
 deadsync-input = { path = "../deadsync-input" }
 deadlib-log = { path = "../deadlib-log" }
 
-[dev-dependencies]
-tempfile = "3.27.0"
-
 [target.'cfg(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
 deadlib-hid = { path = "../deadlib-hid", features = ["macos-shared-device"] }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

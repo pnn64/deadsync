@@ -13,12 +13,11 @@ deadsync-noteskin = { path = "../deadsync-noteskin" }
 deadsync-rules = { path = "../deadsync-rules" }
 deadlib-math = { path = "../deadlib-math" }
 
-[dev-dependencies]
-# Notefield image fixtures are PNGs.
-image = { version = "0.25.10", default-features = false, features = ["png"] }
-serde_json = "1.0.154"
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

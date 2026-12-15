@@ -755,6 +755,7 @@ fn feed(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn dance_percent_native_values() {
         let native: serde_json::Value = serde_json::from_str(include_str!(concat!(

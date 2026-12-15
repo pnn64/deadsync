@@ -222,6 +222,7 @@ mod tests {
         let output = json::to_vec_pretty(&config);
         assert_eq!(json::decode_slice::<Config>(&output).unwrap(), config);
     }
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn settings_round_trip_and_invalid_settings_are_preserved() {
         let dir = tempfile::tempdir().unwrap();

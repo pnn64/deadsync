@@ -41,7 +41,7 @@ Regenerate only through the external oracle (from the repository root):
 
 ```powershell
 $env:DEADLIB_VORBIS_GOLDEN_OUTPUT = "$pwd/crates/deadlib-audio/decode/vorbis/tests/fixtures/surround.libvorbis-pcm"
-cargo test -p deadlib-audio-decode-vorbis --release --test pcm regenerate_surround_pcm_golden -- --ignored
+python tools/reference-tests/run.py test -p deadlib-audio-decode-vorbis --release --test pcm regenerate_surround_pcm_golden -- --ignored
 ```
 
 Set `DEADLIB_LIBVORBIS_ORACLE` as described in the oracle README. The regeneration
@@ -106,7 +106,7 @@ Normal tests explicitly enable empty-book/IEEE policies where required.
 Regenerate with the pinned oracle configured:
 
 ```powershell
-cargo test -p deadlib-audio-decode-vorbis --release --test codebook_compatibility regenerate_degenerate_book_golden -- --ignored
+python tools/reference-tests/run.py test -p deadlib-audio-decode-vorbis --release --test codebook_compatibility regenerate_degenerate_book_golden -- --ignored
 ```
 
 See degenerate books for policy distinctions and evidence.

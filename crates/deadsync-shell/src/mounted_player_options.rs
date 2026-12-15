@@ -127,6 +127,7 @@ impl PlayerOptionsState {
         ActiveTheme::player_options_noteskin_textures(skin, parts)
     }
 
+    #[cfg(feature = "reference-tests")]
     #[cfg(test)]
     pub(crate) fn editor_mut(&mut self) -> &mut EditorState {
         &mut self.editor

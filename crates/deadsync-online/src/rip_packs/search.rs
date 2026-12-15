@@ -2068,6 +2068,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     /// A zip of these stored files, in this order, and its index as a read of
     /// its last `tail` bytes has it.
     fn zip_index(files: &[(&str, &[u8])], tail: usize) -> PackIndex {
@@ -2094,6 +2095,7 @@ mod tests {
         pack_archive::index_from_bytes(&pack_archive::index_to_bytes(&read)).expect("an index")
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_pack_ini_is_read_only_from_the_tail_already_held() {
         let ini: &[u8] = b"[Group]\r\nName=Old Pack\r\nYear=2009\r\nSyncOffset=ITG\r\n";
@@ -2201,6 +2203,7 @@ mod tests {
         assert!(table.holds("5:5", &song_names("Toho", None, None)));
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn a_song_folders_audio_is_its_biggest_mp3_or_ogg_directly_in_it() {
         let audio = vec![7u8; 4000];
@@ -2238,6 +2241,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     /// The zip's own CRC-32, for checking what the directory records.
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = !0u32;

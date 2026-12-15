@@ -165,7 +165,7 @@ Build the pinned [test oracle](tests/oracle/README.md), then:
 ```powershell
 $env:DEADLIB_LIBVORBIS_ORACLE = "$pwd/target/deadlib-audio-reference/vorbis-oracle-build/Release/deadlib_vorbis_oracle.exe"
 $env:DEADLIB_VORBIS_ENCODE_REPORT = "$pwd/target/encode-matrix.tsv"
-cargo test -p deadlib-audio-decode-vorbis --release --test encoding --test allocations -- --include-ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-audio-decode-vorbis --release --test encoding --test allocations -- --include-ignored --nocapture
 ```
 
 The initial encoder milestone's release gate passed 106 tests with reference/corpus cases enabled

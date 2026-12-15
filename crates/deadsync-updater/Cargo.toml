@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "deadsync-updater"
 version = "0.1.0"
 edition = "2024"
@@ -14,13 +15,11 @@ deadlib-serialize = { path = "../deadlib-serialize" }
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-net = { path = "../deadlib-net" }
 
-[dev-dependencies]
-zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-tar = { version = "0.4.46", default-features = false }
-# Match the application backend selected by its existing ZIP readers.
-flate2 = { version = "1.1.11", features = ["zlib-rs"] }
-
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }

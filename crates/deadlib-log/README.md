@@ -11,7 +11,7 @@ Dependency-free, synchronous log backend for DeadSync and other local crates.
   flush each complete record under it.
 
 DeadSync configures the level, target filters, log rotation and stderr/file
-output in `deadlib-platform`. The workspace patch at `compat/` re-exports
+output in `deadlib-platform`. The isolated reference workspaces use the adapter at `compat/` to re-export
 this facade's macros for the Rustls comparison tool and reference codecs. It owns no
 logger, level, buffer or sink. Its package name matches the Cargo dependency
 requested by those crates. It implements only the surface they use.

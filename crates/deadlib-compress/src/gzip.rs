@@ -372,6 +372,7 @@ impl Read for ReplayReader<'_> {
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 mod tests {
     use super::*;

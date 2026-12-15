@@ -1,4 +1,6 @@
 [package]
+autoexamples = false
+autotests = false
 name = "deadsync-song-lua"
 version = "0.1.0"
 edition = "2024"
@@ -34,11 +36,7 @@ perf = { level = "warn", priority = -1 }
 inline_always = "allow"
 
 [dev-dependencies]
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 deadlib-audio-decode = { path = "../deadlib-audio-decode" }
-zstd = "0.14.4"
-tempfile = "3.27.0"
 deadsync-assets = { path = "../deadsync-assets" }
 deadsync-config = { path = "../deadsync-config" }
 deadsync-profile = { path = "../deadsync-profile" }
@@ -52,37 +50,37 @@ deadlib-window = { path = "../deadlib-window" }
 name = "performance"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "live_gameplay"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "gameplay_session"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "arrows"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "native_note_field"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "live_visuals"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "clock"
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "random"
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "loader"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "definitions"
 required-features = ["test-support"]
 
@@ -106,23 +104,23 @@ required-features = ["test-support"]
 name = "wrappers"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "sound"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "sprites"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "meshes"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "proxies"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "framebuffers"
 required-features = ["test-support"]
 
@@ -130,19 +128,19 @@ required-features = ["test-support"]
 name = "draw"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "bitmap_text"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "text_displays"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "banners"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "graphs"
 required-features = ["test-support"]
 
@@ -154,7 +152,7 @@ required-features = ["test-support"]
 name = "courses"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "models"
 required-features = ["test-support"]
 
@@ -170,11 +168,11 @@ required-features = ["test-support"]
 name = "sl"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "catalog"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "song_options"
 required-features = ["test-support"]
 
@@ -190,11 +188,11 @@ required-features = ["test-support"]
 name = "player_state"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "game_state"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "noteskin"
 required-features = ["test-support"]
 
@@ -202,7 +200,7 @@ required-features = ["test-support"]
 name = "profiles"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "statistics"
 required-features = ["test-support"]
 
@@ -246,11 +244,11 @@ required-features = ["test-support"]
 name = "steps_displays"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "transitions"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "preparation"
 required-features = ["test-support"]
 
@@ -258,7 +256,7 @@ required-features = ["test-support"]
 name = "top_screen"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "files"
 required-features = ["test-support"]
 
@@ -266,7 +264,7 @@ required-features = ["test-support"]
 name = "screen_assembly"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "gameplay_theme"
 required-features = ["test-support"]
 
@@ -291,63 +289,63 @@ required-features = ["test-support"]
 name = "scene_retirement"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "song_layers"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "song_activation"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "song_column_output"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "song_update_output"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "song_frame_capture"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "song_updates"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "song_multitap"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "song_compiler"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "song_diagnostics"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "song_observations"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "live_frames"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "live_actors"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "live_layers"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "live_scene"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "live_compiler"
 required-features = ["test-support"]
 
@@ -355,11 +353,11 @@ required-features = ["test-support"]
 name = "actor_setters"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "actor_inputs"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "actor_input_contract"
 required-features = ["test-support"]
 
@@ -375,7 +373,7 @@ required-features = ["test-support"]
 name = "actor_method_name"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "compat_globals"
 required-features = ["test-support"]
 
@@ -383,7 +381,7 @@ required-features = ["test-support"]
 name = "actor_copy"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "unit_host"
 required-features = ["test-support"]
 
@@ -391,19 +389,19 @@ required-features = ["test-support"]
 name = "unit_input"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "unit_live"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "unit_option_bindings"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "unit_tables"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "unit_environment"
 required-features = ["test-support"]
 
@@ -411,7 +409,7 @@ required-features = ["test-support"]
 name = "unit_text_publication"
 required-features = ["test-support"]
 
-[[test]]
+[[package.metadata.reference.test]]
 name = "unit_multitap"
 required-features = ["test-support"]
 
@@ -434,3 +432,37 @@ required-features=["test-support"]
 [[test]]
 name="unit_native_storage"
 required-features=["test-support"]
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }
+
+[[test]]
+name = "actor_input_render"
+
+[[test]]
+name = "live_effects"
+
+[[test]]
+name = "live_vibration"
+
+[[test]]
+name = "lua_registry_capacity"
+
+[[test]]
+name = "overlay_state"
+
+[[test]]
+name = "peach_bake"
+
+[[test]]
+name = "playable_steps"
+
+[[test]]
+name = "unit_cmd"
+
+[[test]]
+name = "unit_helpers"
+
+[[test]]
+name = "unit_raw_stack"

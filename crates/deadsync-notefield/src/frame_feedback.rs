@@ -2769,6 +2769,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn riddle_note_and_feedback_rotation_match_native_vertices() {
         use deadlib_present::compose::{ActorSegment, ComposeScratch};
@@ -4091,6 +4092,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn seventh_native_swap_frames_evaluate_on_their_captured_clock() {
         use deadsync_gameplay::{
@@ -6276,6 +6278,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn composed_note_travel_matches_native_acceleration_vectors() {
         use crate::{
@@ -6344,6 +6347,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn composed_attenuation_matches_native_positions() {
         use crate::{
@@ -6495,6 +6499,7 @@ mod tests {
         assert_eq!(checked, 896);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn composed_beat_matches_native_positions() {
         use crate::{
@@ -6658,6 +6663,7 @@ mod tests {
         assert_eq!(checked, 6400);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn composed_z_waves_match_native_positions() {
         use crate::{
@@ -6870,6 +6876,7 @@ mod tests {
         assert_eq!(checked, 1152);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn zoom_spline_matches_native_assignment() {
         let native: serde_json::Value = serde_json::from_str(include_str!(
@@ -6909,6 +6916,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn composed_expand_matches_native_travel() {
         use crate::{
@@ -7125,6 +7133,7 @@ mod tests {
         assert_eq!(body_checked, 41472);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn composed_shrink_matches_native_widths() {
         use crate::{
@@ -7316,6 +7325,7 @@ mod tests {
         assert_eq!(checked, 9072);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn composed_confusion_matches_native_rotations() {
         use crate::{
@@ -7693,6 +7703,7 @@ mod tests {
             }
         }
     }
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn mini_x_effects_reach_composed_notes_and_receptors() {
         use crate::{
@@ -7838,6 +7849,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn confusion_x_and_roll_match_native() {
         use crate::{

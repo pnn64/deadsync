@@ -270,6 +270,7 @@ mod tests {
         QR_CACHE.with(|cache| cache.borrow().len())
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn native_mesh_matches_reference_geometry() {
         for (content, size) in [

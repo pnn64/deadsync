@@ -132,6 +132,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn song_lua_mode_selects_execution_and_reports_bake_progress() {
         use deadsync_config::options::SongLuaMode;
@@ -241,6 +242,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn pump_preparation_applies_its_retained_game_qualified_style() {
         use deadsync_gameplay::GameplayInputPlayStyle as Style;
@@ -319,6 +321,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn chart_reload_commits_only_after_all_replacements_load() {
         use deadsync_gameplay::GameplaySession;

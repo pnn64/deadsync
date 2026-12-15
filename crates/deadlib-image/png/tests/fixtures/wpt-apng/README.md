@@ -38,8 +38,8 @@ Regenerate into a fresh directory using the oracle built from `tests/oracle`:
 
 ```powershell
 python crates/deadlib-image/png/scripts/generate_apng_render_goldens.py --oracle target/deadlib-image-reference/oracle-build/Release/deadlib_png_oracle.exe --output target/wpt-apng-regenerated
-cargo test -p deadlib-image-png --release --test apng_rendered
-cargo test -p deadlib-image-png --release --test apng_rendered regenerate_exact_render_goldens_with_independent_libpng_and_fractions -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test apng_rendered
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test apng_rendered regenerate_exact_render_goldens_with_independent_libpng_and_fractions -- --ignored --nocapture
 ```
 
 Set `DEADLIB_LIBPNG_ORACLE` for the ignored regeneration test, and optionally

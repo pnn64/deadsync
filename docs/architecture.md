@@ -812,7 +812,7 @@ stage and preserve canonical progress. Shell integration tests use real parsed
 partner charts and verify rollback and course score ownership.
 
 ```sh
-cargo test -p deadsync --test layer_dependencies --test architecture_boundaries
+python tools/reference-tests/run.py test -p deadsync --test layer_dependencies --test architecture_boundaries
 cargo test -p deadsync-assets --lib gameplay_noteskin
 cargo test -p deadsync-gameplay --lib
 cargo test -p deadsync-gameplay --lib exit_route
@@ -822,12 +822,12 @@ cargo test -p deadsync-gameplay --lib course_life_config_tests
 cargo test -p deadsync-simfile --lib course::tests::course_type_follows_itg_precedence
 cargo test -p deadsync-simfile --lib course_selection
 cargo test -p deadsync-theme-simply-love --lib screens::select_course
-cargo test -p deadsync-shell --lib -- course::partner_tests app::course_transition_tests --test-threads=1
+python tools/reference-tests/run.py test -p deadsync-shell --lib -- course::partner_tests app::course_transition_tests --test-threads=1
 cargo test -p deadsync-online --lib gameplay_lobby
 cargo test -p deadsync-online --lib lobby_wait
 cargo test -p deadsync-online --lib lobby_selection
 cargo test -p deadsync-input --test input_pipeline_allocations
-cargo test -p deadsync-song-lua --features test-support --test gameplay_session
+python tools/reference-tests/run.py test -p deadsync-song-lua --features test-support --test gameplay_session
 ```
 
 ## Screen transitions

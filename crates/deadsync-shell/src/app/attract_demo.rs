@@ -317,6 +317,7 @@ impl App {
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 mod tests {
     use super::super::course_transition_tests::{on_app_thread, test_app_with_theme};

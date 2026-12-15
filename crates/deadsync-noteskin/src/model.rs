@@ -1441,6 +1441,7 @@ Materials: 1
         assert_eq!(plan.model_auto_rot_z_keys[0].z_deg, 45.0);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn load_model_slots_builds_layer_plans() {
         let root = temp_model_root("slot-loader");
@@ -1496,6 +1497,7 @@ Materials: 1
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn load_model_slots_reads_separate_pieces() {
         let root = temp_model_root("model-pieces");
@@ -1695,6 +1697,7 @@ Materials: 1
         fs::remove_dir(root).unwrap();
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn model_material_paths_accept_windows_separators() {
         let root = temp_model_root("windows-separators");

@@ -616,6 +616,7 @@ fn matches_one_edit(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn native_query_and_title_folds_match_previous_implementation() {
         fn old_fold(c: char) -> Option<char> {
@@ -679,6 +680,7 @@ mod tests {
     const SPEED_ALIASES: &[&str] = &["speed", "cmod", "mmod", "xmod"];
     const NOTESKIN_ALIASES: &[&str] = &["arrows", "skin", "notes"];
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn bounded_distance_matches_full_distance_at_every_short_word_threshold() {
         let mut words = vec![String::new()];

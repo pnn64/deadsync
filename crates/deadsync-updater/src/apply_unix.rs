@@ -523,8 +523,11 @@ fn collect_files(root: &Path) -> Result<Vec<PathBuf>, UpdaterError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "reference-tests")]
     use flate2::Compression;
+    #[cfg(feature = "reference-tests")]
     use flate2::write::GzEncoder;
+    #[cfg(feature = "reference-tests")]
     use tar::{Builder, Header};
 
     fn tempdir(stem: &str) -> PathBuf {
@@ -541,6 +544,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "reference-tests")]
     fn build_tar_gz(entries: &[(&str, &[u8])], top: Option<&str>) -> Vec<u8> {
         let mut buf = Vec::new();
         {
@@ -679,6 +683,7 @@ mod tests {
         assert!(sanitize_entry("/abs/path", None).is_none());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn extract_tar_gz_strips_single_top_level_dir() {
         let bytes = build_tar_gz(
@@ -693,6 +698,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dest);
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn extract_tar_gz_keeps_layout_when_no_common_prefix() {
         let bytes = build_tar_gz(&[("a.txt", b"A"), ("dir/b.txt", b"B")], None);
@@ -717,6 +723,7 @@ mod tests {
         assert!(sanitize_entry("../escape.txt", None).is_none());
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn extract_tar_gz_rejects_symlink_entry() {
         use tar::EntryType;

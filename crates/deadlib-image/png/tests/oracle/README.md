@@ -23,8 +23,8 @@ cmake -S crates/deadlib-image/png/tests/oracle -B target/deadlib-image-reference
 cmake --build target/deadlib-image-reference/oracle-build --config Release --target deadlib_png_oracle --parallel 4
 $env:DEADLIB_LIBPNG_ORACLE = (Resolve-Path target/deadlib-image-reference/oracle-build/Release/deadlib_png_oracle.exe).Path
 cargo test -p deadlib-image-png --release --test libpng libpng_native_sample_conformance -- --ignored
-cargo test -p deadlib-image-png --release --test profiles -- --ignored
-cargo test -p deadlib-image-png --release --test zlib_headers c_zlib_header_and_history_oracle -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test profiles -- --ignored
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test zlib_headers c_zlib_header_and_history_oracle -- --ignored --nocapture
 ```
 
 Omit `-A x64` and use the platform's executable path for other CMake generators.
@@ -83,7 +83,7 @@ cmake -S crates/deadlib-image/png/tests/oracle -B target/deadlib-image-reference
 cmake --build target/deadlib-image-reference/oracle-strict-build --config Release --target deadlib_png_oracle --parallel 4
 $env:DEADLIB_LIBPNG_ORACLE = (Resolve-Path target/deadlib-image-reference/oracle-strict-build/Release/deadlib_png_oracle.exe).Path
 $env:DEADLIB_ZLIB_STRICT_WINDOW = '1'
-cargo test -p deadlib-image-png --release --test zlib_headers c_zlib_header_and_history_oracle -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test zlib_headers c_zlib_header_and_history_oracle -- --ignored --nocapture
 Remove-Item Env:DEADLIB_ZLIB_STRICT_WINDOW
 ```
 
@@ -119,10 +119,10 @@ cmake -S crates/deadlib-image/png/tests/oracle -B "$ref/oracle-pkzip-build" -DRE
 cmake --build "$ref/oracle-pkzip-build" --config Release --target deadlib_png_oracle --parallel 4
 $env:DEADLIB_LIBPNG_ORACLE = "$ref/oracle-pkzip-build/Release/deadlib_png_oracle.exe"
 $env:DEADLIB_ZLIB_PKZIP_WORKAROUND = '1'
-cargo test -p deadlib-image-png --release --test huffman c_zlib_huffman_oracle -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test huffman c_zlib_huffman_oracle -- --ignored --nocapture
 Remove-Item Env:DEADLIB_ZLIB_PKZIP_WORKAROUND
 $env:DEADLIB_LIBPNG_ORACLE = "$ref/oracle-build/Release/deadlib_png_oracle.exe"
-cargo test -p deadlib-image-png --release --test huffman c_zlib_huffman_oracle -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test huffman c_zlib_huffman_oracle -- --ignored --nocapture
 ```
 
 The two runs, exact commands and source/binary hashes are retained in
@@ -137,7 +137,7 @@ equivalence-class audit, not enumeration of every possible compressed stream.
 
 ```powershell
 $env:DEADLIB_LIBPNG_ORACLE = (Resolve-Path target/deadlib-image-reference/oracle-build/Release/deadlib_png_oracle.exe).Path
-cargo test -p deadlib-image-png --release --test chunks libpng_unknown_chunk_and_core_order_comparison -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test chunks libpng_unknown_chunk_and_core_order_comparison -- --ignored --nocapture
 ```
 
 This compares 1,893 independently constructed files: all 16 unknown chunk
@@ -169,7 +169,7 @@ translated-keyword fields are not part of this protocol.
 ```powershell
 cmake --build target/deadlib-image-reference/oracle-build --config Release --target deadlib_png_oracle --parallel 4
 $env:DEADLIB_LIBPNG_ORACLE = (Resolve-Path target/deadlib-image-reference/oracle-build/Release/deadlib_png_oracle.exe).Path
-cargo test -p deadlib-image-png --release --test keywords libpng_ -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test keywords libpng_ -- --ignored --nocapture
 ```
 
 The named-field test checks 3,710 files covering all single-byte names, every
@@ -189,7 +189,7 @@ ICC/Exif oracle modes.
 ## Latin-1 text-body boundary
 
 ```powershell
-cargo test -p deadlib-image-png --release --test text_body libpng_all_body_bytes_and_native_writer_values -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test text_body libpng_all_body_bytes_and_native_writer_values -- --ignored --nocapture
 ```
 
 Using the same version-1 named-metadata mode, this checks all 256 single-byte
@@ -205,7 +205,7 @@ the final regression test failing against the isolated pre-fix source.
 ## APNG static recovery
 
 ```powershell
-cargo test -p deadlib-image-png --release --test apng_recovery libpng_static_fallback_known_answers_and_crc_policy -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test apng_recovery libpng_static_fallback_known_answers_and_crc_policy -- --ignored --nocapture
 ```
 
 The test constructs native known answers independently for all 15 formats,
@@ -221,7 +221,7 @@ No C reference rejection is silently treated as a sample mismatch.
 ## Exact HDR metadata
 
 ```powershell
-cargo test -p deadlib-image-png --release --test hdr libpng_exact_hdr_fixed_values_and_invalid_integer_policy -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test hdr libpng_exact_hdr_fixed_values_and_invalid_integer_policy -- --ignored --nocapture
 ```
 
 `--hdr-metadata` emits big-endian u32 words: protocol version 1, presence bits
@@ -240,7 +240,7 @@ policy difference. `hdr-oracle-validation.log` retains the results.
 ## Literal values and code widths
 
 ```powershell
-cargo test -p deadlib-image-png --release --test primary_pairs c_zlib_literal_pair_values_and_widths -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test primary_pairs c_zlib_literal_pair_values_and_widths -- --ignored --nocapture
 ```
 
 The existing `--zlib-batch` protocol checks 65,668 independent dynamic streams:
@@ -256,8 +256,8 @@ the existing Huffman, length/distance, block, PNG and checksum matrices.
 ## APNG scalar controls and delay words
 
 ```powershell
-cargo test -p deadlib-image-png --release --test animation_fields -- --nocapture
-cargo test -p deadlib-image-png --release --test animation_fields rust_png_control_fields_and_all_delay_words -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test animation_fields -- --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test animation_fields rust_png_control_fields_and_all_delay_words -- --ignored --nocapture
 ./crates/deadlib-image/png/scripts/verify_independent.ps1 -Test animation_fields -LogPath target/apng-independent-fresh.log
 ```
 
@@ -281,8 +281,8 @@ target offline; omitting it retains the full standalone suite.
 ## Streaming literal runs and language extensions
 
 ```powershell
-cargo test -p deadlib-image-png --release --test stream_literals --test language_extensions -- --nocapture
-cargo test -p deadlib-image-png --release --test stream_literals c_zlib_literal_runs_and_history_wraps -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test stream_literals --test language_extensions -- --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test stream_literals c_zlib_literal_runs_and_history_wraps -- --ignored --nocapture
 ./crates/deadlib-image/png/scripts/verify_independent.ps1 -Test stream_literals -LogPath target/stream-literals-independent-fresh.log
 ```
 
@@ -309,8 +309,8 @@ individual extension. `stream-literals-validation.*` retains the exact checks.
 ## Huffman symbol/depth assignments
 
 ```powershell
-cargo test -p deadlib-image-png --release --test huffman_permutations -- --nocapture
-cargo test -p deadlib-image-png --release --test huffman_permutations c_zlib_symbol_permutations -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test huffman_permutations -- --nocapture
+python tools/reference-tests/run.py test -p deadlib-image-png --release --test huffman_permutations c_zlib_symbol_permutations -- --ignored --nocapture
 ./crates/deadlib-image/png/scripts/verify_independent.ps1 -Test huffman_permutations -LogPath target/permutations-independent-fresh.log
 ```
 

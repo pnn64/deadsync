@@ -16526,6 +16526,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn folder_stats_renders_imported_quints_after_history_refresh() {
         use deadsync_online::arrowcloud::scores_from_retrieve_entry_map;

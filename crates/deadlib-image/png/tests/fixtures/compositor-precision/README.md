@@ -24,7 +24,7 @@ uncompressed answers so zlib version differences cannot change the result.
 Reproduce into fresh scratch directories from the workspace root:
 
 ```powershell
-cargo run -p deadlib-image-png --release --example compositor_fixtures -- target/compositor-inputs-fresh
+python tools/reference-tests/run.py run -p deadlib-image-png --release --example compositor_fixtures -- target/compositor-inputs-fresh
 python crates/deadlib-image/png/scripts/generate_compositor_goldens.py --input target/compositor-inputs-fresh --oracle target/deadlib-image-reference/oracle-build/Release/deadlib_png_oracle.exe --output target/compositor-answers-fresh
 ```
 

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "deadlib-assets"
 version = "0.1.0"
 edition = "2024"
@@ -15,12 +16,22 @@ deadlib-log = { path = "../deadlib-log" }
 
 [dev-dependencies]
 deadlib-render = { path = "../deadlib-render" }
-gif = "0.14.2"
-image = { version = "0.25.10", default-features = false, features = ["png"] }
-serde_json = { workspace = true }
 deadlib-window = { path = "../deadlib-window" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }
 
 inline_always = "allow"
+
+# Only the isolated workspace declares this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("reference-tests"))'] }
+
+[[test]]
+name = "bmp_scratch"
+
+[[test]]
+name = "filename_metadata"
+
+[[test]]
+name = "texture_binding"

@@ -217,6 +217,7 @@ fn lossy_string(bytes: Vec<u8>) -> String {
     }
 }
 
+#[cfg(feature = "reference-tests")]
 #[cfg(test)]
 fn decode_plain_head(bytes: &[u8], cap: u64) -> Option<String> {
     read_limited_to_string(
@@ -1000,6 +1001,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn gzip_import_matches_reference_for_members_caps_and_corruption() {
         use flate2::{Compression, GzBuilder};
@@ -1039,6 +1041,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn gzip_decode_preserves_valid_text_and_replaces_invalid_utf8() {
         use flate2::Compression;
@@ -1060,6 +1063,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reference-tests")]
     #[test]
     fn plain_and_gzip_head_readers_honor_caps_and_decode_lossily() {
         use flate2::Compression;

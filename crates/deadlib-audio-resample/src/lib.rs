@@ -333,5 +333,5 @@ fn make_sincs(ratio: f64) -> Vec<AlignedRow> {
     rows
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "reference-tests"))]
 mod backend_tests;

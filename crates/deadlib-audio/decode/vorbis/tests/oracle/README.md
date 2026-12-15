@@ -16,13 +16,13 @@ cmake --build target/deadlib-audio-reference/vorbis-oracle-build --config Releas
 $env:DEADLIB_LIBVORBIS_ORACLE = (Resolve-Path target/deadlib-audio-reference/vorbis-oracle-build/Release/deadlib_vorbis_oracle.exe).Path
 $env:DEADLIB_VORBIS_CORPUS = (Resolve-Path assets).Path
 cargo test -p deadlib-audio-decode-vorbis --release --test libvorbis -- --ignored --nocapture
-cargo test -p deadlib-audio-decode-vorbis --release --test headers -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-audio-decode-vorbis --release --test headers -- --ignored --nocapture
 $env:DEADLIB_VORBIS_REPORT = "$pwd/target/vorbis-raw-pcm.tsv"
-cargo test -p deadlib-audio-decode-vorbis --release --test pcm -- --ignored --skip historical_floor0 --skip regenerate_surround_pcm_golden --nocapture
+python tools/reference-tests/run.py test -p deadlib-audio-decode-vorbis --release --test pcm -- --ignored --skip historical_floor0 --skip regenerate_surround_pcm_golden --nocapture
 $env:DEADLIB_VORBIS_MAPPING_REPORT = "$pwd/target/vorbis-ogg-pcm.tsv"
-cargo test -p deadlib-audio-decode-vorbis --release --test ogg_mapping -- --include-ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-audio-decode-vorbis --release --test ogg_mapping -- --include-ignored --nocapture
 $env:DEADLIB_VORBIS_SEEK_REPORT = "$pwd/target/vorbis-seeks.tsv"
-cargo test -p deadlib-audio-decode-vorbis --release --test seeking -- --include-ignored --skip historical_floor0 --nocapture
+python tools/reference-tests/run.py test -p deadlib-audio-decode-vorbis --release --test seeking -- --include-ignored --skip historical_floor0 --nocapture
 ```
 
 Skip clones already present. Use platform executable paths and omit `-A x64`
@@ -66,8 +66,8 @@ repository):
 ```powershell
 $env:DEADLIB_VORBIS_FLOOR0 = "$pwd/target/deadlib-audio-reference/corpus/floor0/vorbis_floor_type_0.ogg"
 Invoke-WebRequest 'https://samples.ffmpeg.org/A-codecs/vorbis/floor_type_0/vorbis_floor_type_0.ogg' -OutFile $env:DEADLIB_VORBIS_FLOOR0
-cargo test -p deadlib-audio-decode-vorbis --release --test pcm historical_floor0 -- --ignored --nocapture
-cargo test -p deadlib-audio-decode-vorbis --release --test seeking historical_floor0 -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-audio-decode-vorbis --release --test pcm historical_floor0 -- --ignored --nocapture
+python tools/reference-tests/run.py test -p deadlib-audio-decode-vorbis --release --test seeking historical_floor0 -- --ignored --nocapture
 ```
 
 ## Pinned upstream coded test grid
