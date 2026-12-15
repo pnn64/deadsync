@@ -12926,11 +12926,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         .expect("canonical field-frame composer should be readable");
     let hud_frame = read_source(root.join("crates/deadsync-notefield/src/frame_hud.rs"))
         .expect("canonical HUD-frame composer should be readable");
-    let gameplay_rows = read_source(root.join("crates/deadsync-gameplay/src/rows.rs"))
-        .expect("gameplay row views should be readable");
-    let gameplay_runtime =
-        read_source(root.join("crates/deadsync-gameplay/src/runtime_update.rs"))
-            .expect("gameplay runtime accessors should be readable");
 
     for token in [
         "fn scroll_travel",
@@ -13160,17 +13155,19 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         );
     }
 
-    assert!(gameplay_rows.contains("pub struct CompletedRowVisibility"));
-    assert!(gameplay_rows.contains("pub const fn new("));
-    assert!(gameplay_rows.contains("pub fn hides_note("));
-    assert!(gameplay_runtime.contains("pub fn completed_row_visibility("));
-    assert!(field_frame.contains("pub completed_rows: CompletedRowVisibility"));
-    assert!(field_frame.contains("completed_rows.hides_note(note_index)"));
-    assert!(field_frame.contains("game.completed_row_visibility(request.geometry.player_idx)"));
     assert!(
-        !source.contains("row_hides_completed_note("),
-        "Simply Love must consume the borrowed completed-row view instead of querying runtime rows"
+        contains_rust(
+            &field_frame,
+            ".completed_row_visibility(request.geometry.player_idx)"
+        ),
+        "the field composer must borrow completed rows from gameplay for the requested player"
     );
+    for query in ["row_hides_completed_note(", "completed_row_visibility("] {
+        assert!(
+            !contains_rust(&source, query),
+            "Simply Love must leave completed-row visibility to the field composer"
+        );
+    }
 
     let field_call = compositor
         .find("scratch.compose(")
@@ -13291,7 +13288,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
     }
     assert!(!source.contains("TARGET_ARROW_PIXEL_SIZE"));
     assert!(!compose.contains("pub target_arrow_pixel_size:"));
-    assert!(compose.contains("target_arrow_px: ScrollSpeedSetting::ARROW_SPACING * field_zoom"));
     for concrete in [
         "deadsync_profile",
         "deadsync_assets",

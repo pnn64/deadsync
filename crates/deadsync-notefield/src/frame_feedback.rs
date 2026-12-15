@@ -1295,13 +1295,16 @@ mod tests {
         }];
         let mut request = request(&base, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
         let mut scratch = NotefieldFieldScratch::new::<TestSlot>(2, [0, 0], [None; 4]);
-        let mut compare = |request: &NotefieldComposeRequest<'_, TestSlot>| {
+        let mut compare = |request: &NotefieldComposeRequest<'_, TestSlot>, zoom: f32| {
             let expected = prepare_notefield(request).unwrap();
+            let arrow_px = ScrollSpeedSetting::ARROW_SPACING * zoom;
+            let expected_notes = expected.notes.as_ref().unwrap();
+            assert_eq!(expected_notes.target_arrow_px, arrow_px);
             for _ in 0..2 {
                 let actual = scratch.prepare(request).unwrap();
                 assert_eq!(actual.field, expected.field);
                 let actual_notes = actual.notes.unwrap();
-                let expected_notes = expected.notes.as_ref().unwrap();
+                assert_eq!(actual_notes.target_arrow_px, arrow_px);
                 assert_eq!(actual_notes.col_offsets, expected_notes.col_offsets);
                 assert_eq!(
                     actual_notes.measure_column_xs,
@@ -1319,11 +1322,11 @@ mod tests {
             expected.field
         };
 
-        let normal = compare(&request);
+        let normal = compare(&request, 1.0);
         request.visual.scroll.reverse = 1.0;
         request.geometry.column_dirs.fill(-1.0);
         assert_ne!(
-            compare(&request).column_receptor_ys,
+            compare(&request, 1.0).column_receptor_ys,
             normal.column_receptor_ys
         );
         request.view.field_zoom = Some(0.0075);
@@ -1331,7 +1334,7 @@ mod tests {
         request.geometry.screen_center_x = 427.0;
         request.geometry.screen_center_y = 300.0;
         request.options.combo_offset = [3.0, 11.0];
-        compare(&request);
+        compare(&request, 0.0075);
 
         request.view.field_zoom = Some(0.75);
         request.noteskin.base = Some(&replacement);
@@ -1340,19 +1343,22 @@ mod tests {
         request.visual.visual.invert = 1.0;
         request.visual.visual.tiny = 0.25;
         request.visual.visual.move_x_cols[0] = 0.3;
-        let static_layout = compare(&request);
+        let static_layout = compare(&request, 0.75);
         request.visual.visual.drunk = 0.5;
-        compare(&request);
+        compare(&request, 0.75);
         request.visual.visual.drunk = 0.0;
         request.song_lua.column_offsets = &offsets;
-        let moving = compare(&request);
+        let moving = compare(&request, 0.75);
         request.chart.visible_music_time_ns = 750_000_000;
         assert_ne!(
-            compare(&request).column_receptor_ys,
+            compare(&request, 0.75).column_receptor_ys,
             moving.column_receptor_ys
         );
         request.song_lua.column_offsets = &[];
-        assert_eq!(compare(&request), static_layout);
+        assert_eq!(compare(&request, 0.75), static_layout);
+        request.geometry.field_zoom = 0.5;
+        request.view.field_zoom = None;
+        compare(&request, 0.5);
     }
 
     #[test]
@@ -5682,6 +5688,109 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn judged_taps_follow_the_final_grade_of_their_row() {
+        use crate::{
+            CapturedActorScratch, HoldMeshScratch, NotefieldCameraCache, NotefieldFieldFrameView,
+            compose_notefield_field,
+        };
+        use deadsync_gameplay::{
+            ChartNoteIndex, CompletedRowVisibility, build_gameplay_row_indices,
+            finalized_row_judgment_for_entry,
+        };
+        use deadsync_noteskin::NUM_QUANTIZATIONS;
+        use deadsync_rules::judgment::{Judgment, TimingWindow};
+
+        // Both jumps contain a Great. The second jump finishes with a Decent.
+        let great = Judgment {
+            time_error_ms: 60.0,
+            time_error_music_ns: 60_000_000,
+            grade: JudgeGrade::Great,
+            window: Some(TimingWindow::W3),
+            miss_because_held: false,
+        };
+        let decent = Judgment {
+            time_error_ms: 110.0,
+            time_error_music_ns: 110_000_000,
+            grade: JudgeGrade::Decent,
+            window: Some(TimingWindow::W4),
+            miss_because_held: false,
+        };
+        let tap = |column, row, quantization_idx, result| Note {
+            note_type: NoteType::Tap,
+            beat: deadsync_core::timing::note_row_to_beat(row),
+            row_index: row as usize,
+            quantization_idx,
+            result: Some(result),
+            ..note(column)
+        };
+        let notes = [
+            tap(0, 48, 0, great),
+            tap(1, 48, 0, great),
+            tap(0, 72, 1, great),
+            tap(1, 72, 1, decent),
+        ];
+        let rows = notes.each_ref().map(|note| note.row_index as i32);
+        let times = [500_000_000, 500_000_000, 750_000_000, 750_000_000];
+        let (mut entries, _, indices) =
+            build_gameplay_row_indices(&notes, &[(0, 4), (4, 4)], &times, 1, 2);
+        let mut ns = noteskin();
+        ns.notes = vec![TestSlot::new("first"); 2 * NUM_QUANTIZATIONS];
+        for lane in 0..2 {
+            ns.notes[lane * NUM_QUANTIZATIONS + 1] = TestSlot::new("second");
+        }
+        let index = |i| ChartNoteIndex::try_from_usize(i).unwrap();
+        let lanes = [vec![index(0), index(2)], vec![index(1), index(3)]];
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let mut req = request(&ns, &timing, &notes, &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        req.chart.lane_note_row_indices = &lanes;
+        req.chart.note_itg_rows = &rows;
+        req.chart.note_row_metadata = &indices;
+        req.chart.note_time_cache_ns = &times;
+        let prepared = prepare_notefield(&req).unwrap();
+        let visible_taps = |completed_rows: CompletedRowVisibility<'_>| {
+            let mut draws = Vec::new();
+            let frame = NotefieldFieldFrameView {
+                feedback: spline_feedback(&[]),
+                completed_rows,
+            };
+            compose_notefield_field(
+                &mut Vec::new(),
+                &mut draws,
+                &mut Vec::new(),
+                &mut ModelMeshCache::default(),
+                &mut HoldMeshScratch::default(),
+                &mut CapturedActorScratch::with_capacities(32, 0),
+                &mut NotefieldCameraCache::default(),
+                &req,
+                &prepared,
+                &frame,
+                &source,
+            );
+            let keys = sprite_keys(&draws);
+            ["first", "second"].map(|key| keys.iter().filter(|&&k| k == key).count())
+        };
+
+        assert_eq!(
+            visible_taps(CompletedRowVisibility::new(&entries, &indices)),
+            [2, 2],
+            "individual judgments must wait for row finalization"
+        );
+        for entry in &mut entries {
+            entry.final_outcome = Some(
+                finalized_row_judgment_for_entry(&notes, entry)
+                    .unwrap()
+                    .outcome,
+            );
+        }
+        assert_eq!(
+            visible_taps(CompletedRowVisibility::new(&entries, &indices)),
+            [0, 2],
+            "only the Great row should disappear"
+        );
     }
 
     #[test]
