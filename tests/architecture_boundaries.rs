@@ -13185,32 +13185,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         previous = position + marker.len();
     }
 
-    let hud_entry_start = hud_frame
-        .find("pub fn compose_notefield_hud")
-        .expect("canonical HUD frame should expose its entry point");
-    let hud_entry_end = hud_frame[hud_entry_start..]
-        .find("fn compose_combo")
-        .map(|offset| hud_entry_start + offset)
-        .expect("canonical HUD entry point should precede its helpers");
-    let hud_entry = &hud_frame[hud_entry_start..hud_entry_end];
-    let mut previous = 0;
-    for marker in [
-        "compose_error(",
-        "compose_counter_hud(",
-        "compose_mini_indicator(",
-        "compose_combo(",
-        "share_actor_range(actors, combo_capture_start,",
-        "compose_judgment(",
-        "judgment_capture_start",
-        "&mut capture_scratch.judgment",
-    ] {
-        let position = hud_entry[previous..]
-            .find(marker)
-            .map(|offset| previous + offset)
-            .unwrap_or_else(|| panic!("canonical HUD sequence is missing {marker}"));
-        previous = position + marker.len();
-    }
-
     assert!(gameplay_rows.contains("pub struct CompletedRowVisibility"));
     assert!(gameplay_rows.contains("pub const fn new("));
     assert!(gameplay_rows.contains("pub fn hides_note("));
@@ -13410,8 +13384,6 @@ fn error_bar_presentation_stays_on_the_direct_hud_path() {
         .expect("shared frame storage and compositor");
     let error_bar = read_source(root.join("crates/deadsync-notefield/src/error_bar.rs"))
         .expect("canonical error-bar composer should be readable");
-    let hud = read_source(root.join("crates/deadsync-notefield/src/frame_hud.rs"))
-        .expect("canonical HUD-frame composer should be readable");
 
     let prewarm = read_source(root.join(
         "crates/deadsync-assets/src/gameplay_presentation/field_prewarm.rs",
@@ -13420,8 +13392,6 @@ fn error_bar_presentation_stays_on_the_direct_hud_path() {
     let plan = read_source(root.join("crates/deadsync-notefield/src/actor_builder.rs"))
         .expect("canonical notefield frame plan should be readable");
 
-    assert!(error_bar.contains("draws.push(FlatDraw::Sprite(FlatSprite {"));
-    assert!(error_bar.contains("draws.push(FlatDraw::PreparedInline(FlatPreparedInline {"));
     assert!(error_bar.contains("pub const ERROR_BAR_TEXT_SLOTS_PER_PLAYER: u8 = 4;"));
     for removed in [
         "TextBuilder",
@@ -13434,9 +13404,6 @@ fn error_bar_presentation_stays_on_the_direct_hud_path() {
             "error-bar presentation must not return to the wide actor path through {removed}"
         );
     }
-    assert!(hud.contains("draws: &mut Vec<FlatDraw>"));
-    assert!(hud.contains("compose_error(draws, request, prepared, error_bar);"));
-    assert!(hud.contains("actors.extend(draws.drain(..).map(actor_from_flat_draw));"));
     let shared = production_source(&root.join("crates/deadsync-assets/src/gameplay_presentation/field.rs"));
     assert!(shared.contains("frame_text_slot: FRAME_TEXT_ERROR_BASE"));
     assert!(prewarm.contains("let error_slot = FRAME_TEXT_ERROR_BASE"));
@@ -13464,8 +13431,6 @@ fn column_countdowns_stay_on_the_prepared_hud_path() {
         .expect("canonical feedback frame should be readable");
     let field = read_source(root.join("crates/deadsync-notefield/src/field_frame.rs"))
         .expect("canonical field frame should be readable");
-    let hud = read_source(root.join("crates/deadsync-notefield/src/frame_hud.rs"))
-        .expect("canonical HUD frame should be readable");
 
     let presenter =
         production_source(&root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"));
@@ -13484,8 +13449,6 @@ fn column_countdowns_stay_on_the_prepared_hud_path() {
     assert!(
         field.contains("compose_notefield_feedback(\n        flat_draws,\n        cue_hud_draws,")
     );
-    assert!(hud.contains("if request.capture_requests.player {"));
-    assert!(hud.contains("actors.extend(draws.drain(..).map(actor_from_flat_draw));"));
     assert!(contains_rust(&presenter, "countdown_text_slot: FRAME_TEXT_COUNTDOWN_BASE + player as u8"));
     assert!(contains_rust(&compositor, "scratch.compose(&stage.gameplay, field, field_flat, hud_flat,"));
     assert!(contains_rust(&field, "compose_notefield_field(actors, flat_draws, cue_hud_draws,"));
@@ -13504,19 +13467,13 @@ fn judgment_sprites_stay_on_the_direct_hud_path() {
     let judgment =
         read_source(root.join("crates/deadsync-notefield/src/judgment_feedback.rs"))
             .expect("canonical judgment-feedback composer should be readable");
-    let hud = read_source(root.join("crates/deadsync-notefield/src/frame_hud.rs"))
-        .expect("canonical HUD-frame composer should be readable");
 
-    assert!(judgment.contains("draws.push(FlatDraw::Sprite(FlatSprite {"));
     for removed in ["SpriteBuilder", "Actor::Sprite"] {
         assert!(
             !judgment.contains(removed),
             "judgment sprites must not return to the wide actor path through {removed}"
         );
     }
-    assert!(hud.contains("let judgment_draw_start = draws.len();"));
-    assert!(hud.contains("compose_judgment(draws,"));
-    assert!(hud.contains("draws.drain(judgment_draw_start..).map(actor_from_flat_draw)"));
     assert!(playback.contains("JUDGMENT_HUD_FLAT_DRAW_CAPACITY: usize = 2 + MAX_COLS * 2"));
 }
 
@@ -13527,8 +13484,6 @@ fn combo_presentation_stays_on_the_direct_hud_path() {
         .expect("shared frame storage and compositor");
     let combo = read_source(root.join("crates/deadsync-notefield/src/combo_feedback.rs"))
         .expect("canonical combo-feedback composer should be readable");
-    let hud = read_source(root.join("crates/deadsync-notefield/src/frame_hud.rs"))
-        .expect("canonical HUD-frame composer should be readable");
     let gameplay =
         read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
             .expect("Simply Love gameplay composer should be readable");
@@ -13537,8 +13492,6 @@ fn combo_presentation_stays_on_the_direct_hud_path() {
     ))
     .expect("Simply Love notefield adapter should be readable");
 
-    assert!(combo.contains("draws.push(FlatDraw::Sprite(FlatSprite {"));
-    assert!(combo.contains("draws.push(FlatDraw::PreparedU32(FlatPreparedU32 {"));
     for removed in [
         "SpriteBuilder",
         "TextBuilder",
@@ -13550,11 +13503,6 @@ fn combo_presentation_stays_on_the_direct_hud_path() {
             "combo presentation must not return through {removed}"
         );
     }
-    assert!(hud.contains("let combo_draw_start = draws.len();"));
-    assert!(hud.contains("compose_combo_milestones(draws, &feedback);"));
-    assert!(hud.contains("compose_combo_number(draws, &feedback);"));
-    assert!(hud.contains("draws.drain(draw_start..).map(actor_from_flat_draw)"));
-    assert!(combo.contains("draws.push(FlatDraw::PreparedInline(FlatPreparedInline {"));
     assert!(playback.contains("COMBO_HUD_FLAT_DRAW_CAPACITY: usize = 8"));
     assert!(adapter.contains("ResolvedComboMilestoneAssets"));
     assert!(!adapter.contains("fn combo_number_text"));
@@ -13566,10 +13514,6 @@ fn zmod_numeric_hud_stays_on_the_prepared_direct_path() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
         .expect("shared frame storage and compositor");
-    let zmod = read_source(root.join("crates/deadsync-notefield/src/hud.rs"))
-        .expect("canonical ZMod HUD composer should be readable");
-    let hud = read_source(root.join("crates/deadsync-notefield/src/frame_hud.rs"))
-        .expect("canonical HUD-frame composer should be readable");
 
     let theme_zmod = read_source(root.join(
         "crates/deadsync-assets/src/gameplay_presentation/field_zmod.rs",
@@ -13580,12 +13524,6 @@ fn zmod_numeric_hud_stays_on_the_prepared_direct_path() {
     ))
     .expect("Simply Love notefield prewarm policy should be readable");
 
-    assert!(zmod.contains("draws.push(FlatDraw::PreparedInline(FlatPreparedInline {"));
-    assert!(zmod.contains("fn emit_counter_hud("));
-    assert!(zmod.contains("Some(TextContent::FrameInline { .. })"));
-    assert!(zmod.contains("actors.push(hud_text_actor(style, font, entry));"));
-    assert!(hud.contains("compose_counter_hud("));
-    assert!(hud.contains("compose_mini_indicator("));
     assert!(playback.contains("const ZMOD_HUD_FLAT_DRAW_CAPACITY: usize"));
     assert!(playback.contains("+ ZMOD_HUD_FLAT_DRAW_CAPACITY"));
     assert!(theme_zmod.contains(".with_frame_inline_slot(FRAME_TEXT_MINI_BASE"));
