@@ -1,5 +1,5 @@
-//! Check production layering and theme-free game-controller test builds, including
-//! dependencies hidden by aliases, optional features, and target/build tables.
+//! Check layer and subsystem boundaries, including dependencies hidden by
+//! aliases, optional features, target/build tables and workspace helpers.
 
 use deadlib_serialize::{json, json_decode_struct};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -67,6 +67,90 @@ fn points_upward(source: Layer, dependency: Layer) -> bool {
         Layer::Game => matches!(dependency, Layer::Theme | Layer::Application),
         Layer::Theme => matches!(dependency, Layer::Application),
         Layer::Application | Layer::Other => false,
+    }
+}
+
+fn presentation_crate(name: &str) -> bool {
+    matches!(layer(name), Layer::Theme)
+        || matches!(
+            name,
+            "deadlib-render-core"
+                | "deadlib-present"
+                | "deadlib-assets"
+                | "deadsync-assets"
+                | "deadsync-notefield"
+                | "deadsync-song-lua"
+        )
+}
+
+fn runtime_renderer(name: &str) -> bool {
+    matches!(name, "deadlib-render" | "deadlib-renderer")
+        || name.starts_with("deadlib-render-backend-")
+}
+
+fn subsystem_forbids(owner: &str, dependency: &str, direct: bool) -> bool {
+    // Test fixtures may exercise the renderer facade, never a concrete backend.
+    if direct
+        && presentation_crate(owner)
+        && runtime_renderer(dependency)
+        && dependency != "deadlib-render"
+    {
+        return true;
+    }
+
+    // Both crates reach platform types through logical input. Only gameplay
+    // imports logical input directly, and neither may use platform APIs directly.
+    if matches!(owner, "deadsync-gameplay" | "deadsync-notefield") {
+        return (direct && dependency == "deadlib-platform")
+            || (direct && owner == "deadsync-notefield" && dependency == "deadsync-input")
+            || matches!(
+                dependency,
+                "deadsync-assets"
+                    | "deadsync-config"
+                    | "deadsync-input-fsr"
+                    | "deadsync-lights"
+                    | "deadsync-online"
+                    | "deadsync-profile"
+                    | "deadsync-profile-gameplay"
+                    | "deadsync-simfile"
+                    | "deadsync-smx"
+                    | "deadsync-updater"
+                    | "deadlib-input-native"
+                    | "rfd"
+                    | "winit"
+            )
+            || dependency.starts_with("deadsync-audio")
+            || dependency.starts_with("deadlib-audio")
+            || dependency.starts_with("deadlib-video")
+            || runtime_renderer(dependency)
+            || (owner == "deadsync-gameplay"
+                && matches!(
+                    dependency,
+                    "deadsync-notefield"
+                        | "deadsync-noteskin"
+                        | "deadsync-score"
+                        | "deadsync-song-lua"
+                        | "deadlib-present"
+                        | "deadlib-render-core"
+                        | "rssp"
+                        | "rssp-core"
+                ));
+    }
+
+    match owner {
+        "deadlib-platform" | "deadsync-config" => dependency == "deadlib-input-native",
+        "deadsync-profile" => {
+            matches!(dependency, "deadsync-config" | "deadlib-input-native")
+                || dependency.starts_with("deadsync-input")
+        }
+        "deadsync-noteskin" => {
+            matches!(
+                dependency,
+                "deadlib-platform" | "deadlib-present" | "deadlib-render-core"
+            ) || runtime_renderer(dependency)
+        }
+        "deadsync-theme" => dependency == "deadsync-notefield",
+        _ => false,
     }
 }
 
@@ -146,6 +230,10 @@ fn dependency_violations(metadata: &Metadata, test_owner: Option<&str>) -> Vec<S
                 if points_upward(source_layer, layer(dependency))
                     || (matches!(source_layer, Layer::Theme)
                         && dependency.starts_with("deadsync-theme-"))
+                    || subsystem_forbids(source, dependency, path.len() == 1)
+                    // Presentation tests can render fixtures through the runtime.
+                    || (test_owner.is_none() && presentation_crate(source)
+                        && runtime_renderer(dependency))
                 {
                     failures.push(next.join(" -> "));
                 } else {
@@ -190,9 +278,45 @@ fn production_crate_dependencies_follow_layer_direction() {
     let failures = violations(workspace_metadata());
     assert!(
         failures.is_empty(),
-        "production dependencies must point from themes to game to engine; \
-         only deadsync and deadsync-shell may compose all layers:\n{}",
+        "production dependencies cross layer or subsystem boundaries:\n{}",
         failures.join("\n")
+    );
+}
+
+#[test]
+fn game_presentation_contracts_are_owned_below_themes() {
+    let metadata = workspace_metadata();
+    for (owner, required) in [
+        ("deadsync-notefield", "deadsync-core"),
+        ("deadsync-theme", "deadsync-core"),
+        ("deadsync-theme-simply-love", "deadsync-theme"),
+        ("deadsync-theme-simply-love", "deadsync-notefield"),
+    ] {
+        let package = metadata
+            .packages
+            .iter()
+            .find(|p| p.name == owner)
+            .unwrap_or_else(|| panic!("missing workspace package {owner}"));
+        assert!(
+            package
+                .dependencies
+                .iter()
+                .any(|d| d.name == required && d.kind.is_none()),
+            "{owner} must consume {required} directly in production"
+        );
+    }
+
+    let assets = metadata
+        .packages
+        .iter()
+        .find(|p| p.name == "deadlib-assets")
+        .expect("engine assets workspace package");
+    assert!(
+        assets
+            .dependencies
+            .iter()
+            .any(|d| { d.name == "deadlib-render" && d.kind.as_deref() == Some("dev") }),
+        "engine asset rendering fixtures need the renderer as a dev dependency"
     );
 }
 
@@ -222,20 +346,35 @@ fn optional_themes_are_registered_by_the_executable() {
 }
 
 #[test]
-fn game_controller_test_builds_stay_independent_of_themes_and_application() {
+fn test_builds_respect_subsystem_and_layer_boundaries() {
     let metadata = workspace_metadata();
     for owner in [
+        "deadlib-assets",
+        "deadlib-platform",
+        "deadlib-present",
+        "deadlib-render-core",
         "deadsync-assets",
+        "deadsync-config",
         "deadsync-gameplay",
+        "deadsync-notefield",
+        "deadsync-noteskin",
         "deadsync-online",
+        "deadsync-profile",
         "deadsync-simfile",
         "deadsync-song-lua",
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        metadata
+            .packages
+            .iter()
+            .filter(|p| matches!(layer(&p.name), Layer::Theme))
+            .map(|p| p.name.as_str()),
+    ) {
         let failures = dependency_violations(metadata, Some(owner));
         assert!(
             failures.is_empty(),
-            "{owner} behavior must be testable without a theme or application; \
-             its test build has upward dependencies:\n{}",
+            "{owner} test dependencies cross layer or subsystem boundaries:\n{}",
             failures.join("\n")
         );
     }
@@ -338,6 +477,80 @@ fn guard_accepts_downward_dependencies_and_application_composition() {
         package("deadlib-future", &[("deadsync-future", Some("dev"))]),
     ]);
     assert!(violations(&metadata).is_empty());
+}
+
+#[test]
+fn subsystem_guards_follow_helpers_and_report_the_full_path() {
+    for (owner, forbidden) in [
+        ("deadsync-gameplay", "deadsync-score"),
+        ("deadsync-gameplay", "deadsync-profile-gameplay"),
+        ("deadsync-gameplay", "deadlib-audio-backend-alsa"),
+        ("deadsync-gameplay", "deadlib-render-core"),
+        ("deadsync-notefield", "deadsync-config"),
+        ("deadsync-noteskin", "deadlib-present"),
+        ("deadsync-noteskin", "deadlib-render-core"),
+        ("deadsync-profile", "deadsync-input"),
+        ("deadsync-profile", "deadsync-config"),
+        ("deadsync-config", "deadlib-input-native"),
+        ("deadlib-platform", "deadlib-input-native"),
+        ("deadsync-theme", "deadsync-notefield"),
+        ("deadsync-theme-future", "deadlib-render"),
+        ("deadlib-present", "deadlib-render-backend-future"),
+    ] {
+        let metadata = fixture(vec![
+            package(owner, &[("helper", None)]),
+            package("helper", &[(forbidden, Some("build"))]),
+            package(forbidden, &[]),
+        ]);
+        assert_eq!(
+            violations(&metadata),
+            [format!("{owner} -> helper -> {forbidden}")]
+        );
+    }
+}
+
+#[test]
+fn logical_input_can_supply_platform_types_without_direct_platform_access() {
+    let mut metadata = fixture(vec![
+        package("deadsync-notefield", &[("deadsync-gameplay", None)]),
+        package("deadsync-gameplay", &[("deadsync-input", None)]),
+        package("deadsync-input", &[("deadlib-platform", None)]),
+        package("deadlib-platform", &[]),
+    ]);
+    assert!(violations(&metadata).is_empty());
+    metadata.packages[0] = package("deadsync-notefield", &[("deadsync-input", None)]);
+    metadata.packages[1] = package("deadsync-gameplay", &[("deadlib-platform", None)]);
+    assert_eq!(
+        violations(&metadata),
+        [
+            "deadsync-gameplay -> deadlib-platform",
+            "deadsync-notefield -> deadsync-input",
+        ]
+    );
+}
+
+#[test]
+fn rendering_fixtures_are_distinct_from_runtime_dependencies() {
+    let metadata = fixture(vec![
+        package(
+            "deadsync-song-lua",
+            &[
+                ("deadlib-render-core", None),
+                ("deadlib-render", Some("dev")),
+            ],
+        ),
+        package("deadlib-render", &[("deadlib-render-backend-future", None)]),
+        package(
+            "deadsync-theme-future",
+            &[("deadlib-render-backend-future", Some("dev"))],
+        ),
+    ]);
+    assert!(violations(&metadata).is_empty());
+    assert!(dependency_violations(&metadata, Some("deadsync-song-lua")).is_empty());
+    assert_eq!(
+        dependency_violations(&metadata, Some("deadsync-theme-future")),
+        ["deadsync-theme-future -> deadlib-render-backend-future"]
+    );
 }
 
 #[test]

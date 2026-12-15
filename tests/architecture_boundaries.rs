@@ -778,14 +778,6 @@ fn chart_lua_playback_has_no_theme_dependency() {
         !root.join("crates/deadsync-song-playback").exists(),
         "playback must use existing crate owners"
     );
-    let simulation = read_source(root.join("crates/deadsync-gameplay/Cargo.toml"))
-        .expect("simulation manifest");
-    for presentation in ["deadsync-song-lua", "deadlib-present", "deadsync-theme"] {
-        assert!(
-            !simulation.contains(presentation),
-            "simulation depends on {presentation}"
-        );
-    }
 }
 
 #[test]
@@ -1558,10 +1550,6 @@ fn asset_catalog_policy_stays_above_the_engine() {
             );
         }
     }
-    let engine =
-        read_source(root.join("crates/deadlib-assets/Cargo.toml")).expect("engine manifest");
-    assert!(engine.contains("deadlib-render ="));
-    assert!(!engine.contains("deadsync-"));
     let game =
         read_source(root.join("crates/deadsync-assets/src/lib.rs")).expect("game assets");
     assert!(!game.contains("pub use manager::AssetManager"));
@@ -2424,67 +2412,6 @@ const NET_RESPONSE_BODY_SCAN_DIRS: &[&str] = &[
 
 const GAME_TRANSPORT_CRATES: &[&str] = &["deadlib_net", "deadlib_websocket", "tungstenite", "ureq::"];
 
-const NOTESKIN_CRATE_FORBIDDEN_TOKENS: &[&str] = &[
-    "deadlib_platform",
-    "deadlib_present",
-    "deadlib_render",
-    "crate::assets",
-    "crate::config",
-    "crate::game",
-    "crate::screens",
-    "TextureKeyHandle",
-    "INVALID_TEXTURE_HANDLE",
-];
-
-const NOTEFIELD_CRATE_FORBIDDEN_TOKENS: &[&str] = &[
-    "deadsync-assets",
-    "deadsync_assets",
-    "deadsync_assets::noteskin",
-    "deadsync::game::parsing::noteskin",
-    "deadsync-theme",
-    "deadsync_theme",
-    "deadsync-shell",
-    "deadsync_shell",
-    "deadsync-config",
-    "deadsync_config",
-    "deadsync-profile",
-    "deadsync_profile",
-    "deadsync-online",
-    "deadsync_online",
-    "deadsync-simfile",
-    "deadsync_simfile",
-    "deadlib-renderer",
-    "deadlib_renderer",
-    "deadlib-render-backend-",
-    "deadlib_render_backend_",
-    "deadlib-video",
-    "deadlib_video",
-    "deadsync-input-fsr",
-    "deadsync_input_fsr",
-    "deadlib-input-native",
-    "deadlib_input_native",
-    "deadsync-input =",
-    "deadsync_input::",
-    "deadsync-audio",
-    "deadsync_audio",
-    "deadsync-audio-stream",
-    "deadsync_audio_stream",
-    "deadlib-platform",
-    "deadlib_platform",
-    "deadsync-smx",
-    "deadsync_smx",
-    "deadsync-lights",
-    "deadsync_lights",
-    "deadsync-updater",
-    "deadsync_updater",
-    "rfd",
-    "winit",
-    "std::fs",
-    "std::net",
-    "std::process",
-    "Instant::now",
-];
-
 const CONTRACT_CRATE_FORBIDDEN_TOKENS: &[&str] = &[
     "deadsync-assets",
     "deadsync_assets",
@@ -2626,59 +2553,45 @@ fn game_layer_does_not_import_transport_crates() {
     );
 }
 
-#[test]
-fn noteskin_crate_stays_renderer_and_app_independent() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut files = rust_files(&root.join("crates/deadsync-noteskin/src"));
-    files.push(root.join("crates/deadsync-noteskin/Cargo.toml"));
+// Cargo metadata checks dependencies in layer_dependencies.rs. Keep source
+// checks for APIs and local module paths that do not appear in that graph.
+fn forbid_source_tokens(name: &str, tokens: &[&str]) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = rust_files(&root.join("crates").join(name).join("src"));
+    assert!(!files.is_empty(), "missing sources for {name}");
     let mut failures = Vec::new();
-
     for file in files {
-        let text = read_source(&file).expect("noteskin crate file should be readable");
-        let rel = rel_path(&root, &file);
-        for token in NOTESKIN_CRATE_FORBIDDEN_TOKENS {
-            let count = text.match_indices(token).count();
-            if count != 0 {
-                failures.push(format!(
-                    "{rel} references forbidden token {token} {count} times"
-                ));
+        let text = read_source(&file).expect("crate source should be readable");
+        for token in tokens {
+            if text.contains(token) {
+                failures.push(format!("{}: {token}", rel_path(root, &file)));
             }
         }
     }
+    assert!(failures.is_empty(), "{name} uses forbidden APIs:\n{}", failures.join("\n"));
+}
 
-    assert!(
-        failures.is_empty(),
-        "deadsync-noteskin must stay renderer/app independent:\n{}",
-        failures.join("\n")
-    );
+#[test]
+fn noteskin_crate_stays_renderer_and_app_independent() {
+    forbid_source_tokens("deadsync-noteskin", &[
+        "crate::assets",
+        "crate::config",
+        "crate::game",
+        "crate::screens",
+        "TextureKeyHandle",
+        "INVALID_TEXTURE_HANDLE",
+    ]);
 }
 
 #[test]
 fn notefield_crate_stays_independent_of_themes_and_runtime() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let crate_dir = root.join("crates/deadsync-notefield");
-    let mut files = rust_files(&crate_dir.join("src"));
-    files.push(crate_dir.join("Cargo.toml"));
-    let mut failures = Vec::new();
-
-    for file in files {
-        let text = read_source(&file).expect("notefield crate file should be readable");
-        let rel = rel_path(&root, &file);
-        for token in NOTEFIELD_CRATE_FORBIDDEN_TOKENS {
-            let count = text.match_indices(token).count();
-            if count != 0 {
-                failures.push(format!(
-                    "{rel} references forbidden token {token} {count} times"
-                ));
-            }
-        }
-    }
-
-    assert!(
-        failures.is_empty(),
-        "deadsync-notefield must consume engine and game-owned data only:\n{}",
-        failures.join("\n")
-    );
+    forbid_source_tokens("deadsync-notefield", &[
+        "deadsync::game::parsing::noteskin",
+        "std::fs",
+        "std::net",
+        "std::process",
+        "Instant::now",
+    ]);
 }
 
 #[test]
@@ -9234,67 +9147,6 @@ fn simply_love_gameplay_smx_execution_is_shell_owned() {
 }
 
 #[test]
-fn presentation_crates_do_not_import_runtime_renderers() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut failures = Vec::new();
-
-    for crate_name in [
-        "deadsync-notefield",
-        "deadsync-theme",
-        "deadsync-theme-simply-love",
-    ] {
-        let crate_dir = root.join("crates").join(crate_name);
-        let mut files = rust_files(&crate_dir.join("src"));
-        files.push(crate_dir.join("Cargo.toml"));
-        for file in files {
-            let text = read_source(&file).expect("presentation file should be readable");
-            for token in [
-                "deadlib-renderer",
-                "deadlib_renderer",
-                "deadlib-render-backend-",
-                "deadlib_render_backend_",
-            ] {
-                if text.contains(token) {
-                    failures.push(format!("{}: {token}", rel_path(&root, &file)));
-                }
-            }
-        }
-    }
-
-    assert!(
-        failures.is_empty(),
-        "presentation crates must consume render contracts, not runtime renderers:\n{}",
-        failures.join("\n")
-    );
-}
-
-#[test]
-fn game_presentation_contracts_are_owned_below_themes() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let manifest = |name: &str| {
-        read_source(root.join("crates").join(name).join("Cargo.toml"))
-            .expect("manifest should be readable")
-    };
-    let theme = manifest("deadsync-theme");
-    let notefield = manifest("deadsync-notefield");
-    let simply_love = manifest("deadsync-theme-simply-love");
-
-    for game in [
-        &notefield,
-        &manifest("deadsync-config"),
-        &manifest("deadsync-assets"),
-    ] {
-        assert!(!game.contains("deadsync-theme"));
-    }
-    assert!(notefield.contains("deadsync-core ="));
-    assert!(theme.contains("deadsync-core ="));
-    assert!(!theme.contains("deadsync-notefield ="));
-    assert!(!theme.contains("deadsync-theme-simply-love"));
-    assert!(simply_love.contains("deadsync-theme ="));
-    assert!(simply_love.contains("deadsync-notefield ="));
-}
-
-#[test]
 fn simply_love_platform_access_is_limited_to_physical_input() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crate_dir = root.join("crates/deadsync-theme-simply-love");
@@ -9350,111 +9202,17 @@ fn simply_love_platform_access_is_limited_to_physical_input() {
 
 #[test]
 fn deterministic_gameplay_crate_stays_runtime_independent() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let crate_dir = root.join("crates/deadsync-gameplay");
-    let mut failures = Vec::new();
-
-    if !crate_dir.exists() {
-        failures.push("crates/deadsync-gameplay is missing".to_string());
-    }
-
-    if let Ok(manifest) = read_source(crate_dir.join("Cargo.toml")) {
-        for token in [
-            "deadsync-audio",
-            "deadsync-audio-backend-",
-            "deadsync-audio-stream",
-            "deadlib-platform",
-            "deadsync-config",
-            "deadsync-input-fsr",
-            "deadlib-input-native",
-            "deadsync-lights",
-            "deadsync-notefield",
-            "deadsync-noteskin",
-            "deadsync-online",
-            "deadlib-present",
-            "deadsync-profile",
-            "deadsync-simfile",
-            "deadsync-shell",
-            "deadsync-smx",
-            "deadsync-song-lua",
-            "deadsync-theme",
-            "deadsync-updater",
-            "deadlib-render",
-            "deadlib-render-backend-",
-            "deadlib-renderer",
-            "deadsync-score",
-            "deadlib-video",
-            "rssp",
-            "rfd",
-            "winit",
-        ] {
-            let count = manifest.match_indices(token).count();
-            if count != 0 {
-                failures.push(format!(
-                    "crates/deadsync-gameplay/Cargo.toml references runtime dependency {token} {count} times"
-                ));
-            }
-        }
-    }
-
-    let src_dir = crate_dir.join("src");
-    if src_dir.exists() {
-        for file in rust_files(&src_dir) {
-            let rel = rel_path(&root, &file);
-            let text = read_source(&file).expect("source file should be readable");
-            for token in [
-                "crate::app",
-                "crate::assets",
-                "crate::config",
-                "crate::game",
-                "crate::screens",
-                "deadsync_audio",
-                "deadsync_audio_backend_",
-                "deadsync_audio_stream",
-                "deadlib_platform",
-                "deadsync_config",
-                "deadsync_input_fsr",
-                "deadlib_input_native",
-                "deadsync_lights",
-                "deadsync_notefield",
-                "deadsync_noteskin",
-                "deadsync_online",
-                "deadlib_present",
-                "deadsync_profile",
-                "deadsync_simfile",
-                "deadsync_shell",
-                "deadsync_smx",
-                "deadsync_song_lua",
-                "deadsync_theme",
-                "deadsync_updater",
-                "deadlib_render",
-                "deadlib_render_backend_",
-                "deadlib_renderer",
-                "deadsync_score",
-                "deadlib_video",
-                "rssp::",
-                "rfd",
-                "std::fs",
-                "std::io",
-                "std::net",
-                "std::process",
-                "winit",
-            ] {
-                let count = text.match_indices(token).count();
-                if count != 0 {
-                    failures.push(format!(
-                        "{rel} references runtime dependency token {token} {count} times"
-                    ));
-                }
-            }
-        }
-    }
-
-    assert!(
-        failures.is_empty(),
-        "deterministic gameplay crate should stay free of runtime dependencies:\n{}",
-        failures.join("\n")
-    );
+    forbid_source_tokens("deadsync-gameplay", &[
+        "crate::app",
+        "crate::assets",
+        "crate::config",
+        "crate::game",
+        "crate::screens",
+        "std::fs",
+        "std::io",
+        "std::net",
+        "std::process",
+    ]);
 }
 
 #[test]
@@ -10424,50 +10182,6 @@ fn application_config_is_independent_of_presentation() {
             "{} imports presentation code",
             file.display(),
         );
-    }
-}
-
-#[test]
-fn profiles_do_not_depend_on_application_config_or_input() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let profile = root.join("crates/deadsync-profile");
-    let manifest = read_source(profile.join("Cargo.toml")).expect("profile manifest");
-    assert!(
-        !manifest.contains("deadsync-config"),
-        "the profile crate must receive machine settings from its caller"
-    );
-    assert!(!manifest.contains("deadsync-input"));
-    for file in production_rust_files(&profile.join("src")) {
-        assert!(
-            !production_source(&file).contains("deadsync_config"),
-            "{} imports application config",
-            file.display(),
-        );
-        assert!(
-            !production_source(&file).contains("deadsync_input"),
-            "{} imports the input runtime",
-            file.display(),
-        );
-    }
-}
-
-#[test]
-fn controller_preferences_do_not_depend_on_native_drivers() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for name in ["deadlib-platform", "deadsync-config", "deadsync-profile"] {
-        let crate_dir = root.join("crates").join(name);
-        let manifest = read_source(crate_dir.join("Cargo.toml")).expect("crate manifest");
-        assert!(
-            !manifest.contains("deadlib-input-native"),
-            "{name} depends on native input drivers"
-        );
-        for file in production_rust_files(&crate_dir.join("src")) {
-            assert!(
-                !production_source(&file).contains("deadlib_input_native"),
-                "{} imports native input drivers",
-                file.display()
-            );
-        }
     }
 }
 
