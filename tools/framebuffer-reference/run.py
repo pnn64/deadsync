@@ -41,7 +41,7 @@ def main():
 name = "framebuffer-reference"
 version = "0.0.0"
 edition = "2024"
-build = {str(not args.baseline).lower()}
+build = false
 [[bin]]
 name = "framebuffer-reference"
 path = "main.rs"
@@ -57,8 +57,6 @@ opt-level = 3
 lto = true
 panic = "abort"
 """)
-    if not args.baseline:
-        shutil.copyfile(current / "build.rs", OUT / "build.rs")
     for name in ("cycles.rs", "allocations.rs"):
         shutil.copyfile(HERE.parent / "serial-reference" / name, OUT / name)
     shutil.copyfile(HERE / "main.rs", OUT / "main.rs")

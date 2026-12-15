@@ -6,32 +6,15 @@ use deadlib_window::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::Window,
 };
-use std::{
-    ffi::c_void,
-    io,
-    num::NonZeroU32,
-    ptr::{self, NonNull},
-    sync::Arc,
-};
+use std::{ffi::c_void, io, num::NonZeroU32, ptr, sync::Arc};
 
-unsafe extern "C" {
-    fn pthread_main_np() -> i32;
-    fn deadlib_layer_create(view: *mut c_void, state: *mut *mut c_void) -> i32;
-    fn deadlib_layer_present(
-        state: *mut c_void,
-        width: usize,
-        height: usize,
-        pixels: *const c_void,
-        bytes: usize,
-        release: unsafe extern "C" fn(*mut c_void, *const c_void, usize),
-    ) -> i32;
-    fn deadlib_layer_destroy(state: *mut c_void);
-}
+mod layer;
+use deadlib_window::appkit::pthread_main_np;
+use layer::Layer;
 
 pub(crate) struct Surface {
-    // Owned observer, root layer, child layer and color space. NonNull keeps
-    // this surface on the thread that registered the observer.
-    state: NonNull<c_void>,
+    // Drop before the Window. Raw layer handles keep the surface thread-bound.
+    state: Layer,
     width: usize,
     height: usize,
     pixels: Vec<u32>,
@@ -49,12 +32,8 @@ impl Surface {
         let RawWindowHandle::AppKit(handle) = window.window_handle()?.as_raw() else {
             return Err(io::Error::other("software renderer requires an AppKit window").into());
         };
-        let mut state = ptr::null_mut();
-        // SAFETY: the window owns a live NSView. Only a successful creation
-        // transfers a retained observer through the out parameter.
-        let status = unsafe { deadlib_layer_create(handle.ns_view.as_ptr(), &mut state) };
-        assert!(status >= 0, "unable to create software RGB color space");
-        let state = NonNull::new(state)
+        // SAFETY: the retained window owns this view on the AppKit thread.
+        let state = unsafe { Layer::new(handle.ns_view.as_ptr()) }
             .ok_or_else(|| io::Error::other("unable to create AppKit software layer"))?;
         Ok(Self {
             state,
@@ -95,14 +74,8 @@ impl Surface {
         // SAFETY: the live layer borrows self. A created provider owns the
         // pixels until its last release, even when image creation fails.
         match unsafe {
-            deadlib_layer_present(
-                self.state.as_ptr(),
-                self.width,
-                self.height,
-                pixels,
-                bytes,
-                release,
-            )
+            self.state
+                .present(self.width, self.height, pixels, bytes, release)
         } {
             1 => Ok(()),
             0 => Err(io::Error::other("unable to create software framebuffer image").into()),
@@ -112,13 +85,5 @@ impl Surface {
                 panic!("unable to create software framebuffer data provider")
             }
         }
-    }
-}
-
-impl Drop for Surface {
-    fn drop(&mut self) {
-        // SAFETY: unregister both observers and consume the retained state
-        // exactly once, before the owning window is dropped.
-        unsafe { deadlib_layer_destroy(self.state.as_ptr()) };
     }
 }

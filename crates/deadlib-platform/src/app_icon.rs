@@ -1,23 +1,27 @@
 //! AppKit application icon selection on the event-loop thread.
+use crate::appkit::*;
 use std::path::PathBuf;
-
-unsafe extern "C" {
-    fn pthread_main_np() -> i32;
-    fn deadlib_set_app_icon(path: *const u8, length: usize) -> bool;
-}
 
 /// Resolve candidates lazily and stop after the first image AppKit can read.
 pub fn set_from_files(paths: impl IntoIterator<Item = PathBuf>) {
-    // SAFETY: pthread_main_np has no preconditions.
     assert!(
         unsafe { pthread_main_np() } == 1,
         "AppKit icon setup requires the main thread"
     );
     for path in paths {
-        let path = path.to_string_lossy();
-        // SAFETY: AppKit copies the UTF-8 bytes synchronously on the main thread.
-        if unsafe { deadlib_set_app_icon(path.as_ptr(), path.len()) } {
-            break;
+        // SAFETY: the NSString copies the borrowed bytes. AppKit retains the
+        // selected image independently of our two alloc/init references.
+        unsafe {
+            let app = msg!(class!(NSApplication), "sharedApplication"; Id);
+            let name = string(&path.to_string_lossy());
+            let image =
+                msg!(msg!(class!(NSImage), "alloc"; Id), "initWithContentsOfFile:", Id => name; Id);
+            objc_release(name);
+            if !image.is_null() {
+                msg!(app, "setApplicationIconImage:", Id => image);
+                objc_release(image);
+                break;
+            }
         }
     }
 }

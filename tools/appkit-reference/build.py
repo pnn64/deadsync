@@ -23,7 +23,9 @@ def reference():
 
 
 def section(path, start, end):
-    source = (ROOT / "crates" / path).read_text()
+    # Keep the historical objc2 vs Clang comparison reproducible.
+    source = subprocess.check_output(
+        ["git", "show", f"1877239a7:crates/{path}"], cwd=ROOT, text=True)
     i = source.index(start)
     return source[i:source.index(end, i)]
 

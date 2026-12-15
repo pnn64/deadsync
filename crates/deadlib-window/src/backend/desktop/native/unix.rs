@@ -1,6 +1,10 @@
 //! Both display systems use the owner thread's wake descriptor and XKB
 //! compose state. Renderer threads only borrow handles and query XCB.
-use super::{Api, Handles, MonitorHandle, Options, State, dw_event, dw_output, dw_video};
+use super::{
+    Api, CLOSE, CURSOR, FOCUS, FOCUS_BARE, FULLSCREEN, Handles, KEY, MINIMIZE, MINIMIZED, MODE,
+    MOVE, MonitorHandle, OCCLUDED, OUTPUTS, Options, POSITION, REDRAW, RESIZE, SCALE, SCREEN, SIZE,
+    State, TRANSPARENT, VISIBLE, dw_event, dw_output, dw_video,
+};
 use crate::unix::Library;
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -168,7 +172,7 @@ impl Keyboard {
             }
             dw_event(
                 rust,
-                7,
+                KEY,
                 key.into(),
                 flags,
                 if text.is_null() || *text == 0 {
@@ -180,25 +184,3 @@ impl Keyboard {
         }
     }
 }
-
-// Matches the narrow AppKit callback ABI in native.h.
-const CLOSE: i32 = 0;
-const SIZE: i32 = 1;
-const FOCUS: i32 = 2;
-const OCCLUDED: i32 = 3;
-const REDRAW: i32 = 4;
-const POSITION: i32 = 5;
-const SCALE: i32 = 6;
-const SCREEN: i32 = 8;
-const MINIMIZED: i32 = 9;
-const OUTPUTS: i32 = 10;
-const FULLSCREEN: i32 = 11;
-
-const RESIZE: i32 = 0;
-const MOVE: i32 = 1;
-const MINIMIZE: i32 = 2;
-const VISIBLE: i32 = 3;
-const TRANSPARENT: i32 = 4;
-const CURSOR: i32 = 5;
-const MODE: i32 = 6;
-const FOCUS_BARE: i32 = 7;
