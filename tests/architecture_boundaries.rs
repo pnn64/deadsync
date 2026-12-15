@@ -13281,11 +13281,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
     assert!(display_mods.contains("pub fn compose("));
     assert!(display_mods.contains("actors.push(act!("));
 
-    assert!(
-        compositor.contains("NotefieldComposeRequest {")
-            && compositor.contains("prepare_notefield(&request)"),
-        "gameplay compositor must enter the canonical notefield request boundary"
-    );
     let shared = production_source(&root.join("crates/deadsync-assets/src/gameplay_presentation/field.rs"));
     assert!(shared.contains("NotefieldHudFrameView {"));
     assert_eq!(compositor.match_indices("scratch.compose(").count(), 1);
@@ -13517,6 +13512,12 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
     let field_call = compositor
         .find("let field_result = scratch.compose(")
         .expect("gameplay compositor must draw the canonical field pass");
+    // The field pass requires PreparedNotefield, whose private fields keep
+    // construction inside deadsync-notefield for both fresh and cached layouts.
+    assert!(
+        contains_rust(&compositor[..field_call], "NotefieldComposeRequest {"),
+        "gameplay must build the canonical notefield request before composing the field"
+    );
     let hud_hook = compositor
         .find("let hud_result = presenter.draw_field_hud(")
         .expect("gameplay compositor must invoke the HUD after the field");
