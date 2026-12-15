@@ -265,6 +265,9 @@ inline_always = "allow"
 name = "architecture_boundaries"
 
 [[test]]
+name = "layer_dependencies"
+
+[[test]]
 name = "build_asset_copy"
 
 [[test]]

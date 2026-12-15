@@ -1270,7 +1270,7 @@ mod tests {
 
     #[test]
     fn retained_lane_layout_matches_fresh_layout_across_input_changes() {
-        use crate::compose::{NotefieldLayoutCache, prepare_notefield_cached};
+        use crate::NotefieldFieldScratch;
         use deadsync_gameplay::{
             SongLuaColumnOffsetWindowRuntime, SongLuaColumnTransformTarget, SongLuaEase,
         };
@@ -1294,11 +1294,11 @@ mod tests {
             opt2: None,
         }];
         let mut request = request(&base, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
-        let mut cache = NotefieldLayoutCache::default();
+        let mut scratch = NotefieldFieldScratch::new::<TestSlot>(2, [0, 0], [None; 4]);
         let mut compare = |request: &NotefieldComposeRequest<'_, TestSlot>| {
             let expected = prepare_notefield(request).unwrap();
             for _ in 0..2 {
-                let actual = prepare_notefield_cached(request, Some(&mut cache)).unwrap();
+                let actual = scratch.prepare(request).unwrap();
                 assert_eq!(actual.field, expected.field);
                 let actual_notes = actual.notes.unwrap();
                 let expected_notes = expected.notes.as_ref().unwrap();
