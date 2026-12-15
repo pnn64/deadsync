@@ -360,6 +360,10 @@ impl Window {
             return None;
         }
         let ms = self.0.hub.monitors.lock().unwrap();
+        // A single output is both the only possible match and the fallback.
+        if let [only] = ms.as_slice() {
+            return Some(only.clone());
+        }
         ms.iter()
             .find(|m| m.0.id == id)
             .or_else(|| ms.first())

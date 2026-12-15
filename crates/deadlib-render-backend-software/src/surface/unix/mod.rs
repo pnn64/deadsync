@@ -3,14 +3,7 @@ use deadlib_window::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::Window,
 };
-use std::{
-    fs::File,
-    io,
-    num::NonZeroU32,
-    os::fd::{AsRawFd, FromRawFd},
-    ptr::NonNull,
-    sync::Arc,
-};
+use std::{fs::File, io, num::NonZeroU32, os::fd::AsRawFd, ptr::NonNull, sync::Arc};
 
 mod wayland;
 mod x11;
@@ -67,27 +60,8 @@ impl Surface {
     }
 }
 
-// The probe and integration tests also compile this module directly.
-#[link(name = "deadlib_framebuffer", kind = "static")]
-#[cfg_attr(target_os = "linux", link(name = "dl"))]
-#[cfg_attr(target_os = "linux", link(name = "rt"))]
-unsafe extern "C" {
-    fn fb_shared_file() -> i32;
-    fn fb_map(fd: i32, bytes: usize) -> *mut u32;
-    fn fb_unmap(ptr: *mut u32, bytes: usize);
-}
-
-// A file stays private until its mapping is shared with the display server.
-fn shared_file(bytes: usize) -> io::Result<File> {
-    let fd = unsafe { fb_shared_file() };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fb_shared_file transfers a new, owned descriptor to us.
-    let file = unsafe { File::from_raw_fd(fd) };
-    file.set_len(bytes as u64)?;
-    Ok(file)
-}
+mod storage;
+use storage::{fb_map, fb_unmap, shared_file};
 
 struct Mapping {
     ptr: NonNull<u32>,

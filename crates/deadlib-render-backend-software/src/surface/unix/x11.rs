@@ -6,28 +6,14 @@ use deadlib_window::{
     window::Window,
 };
 use std::{
-    ffi::c_void,
     io,
     num::NonZeroU32,
-    os::fd::IntoRawFd,
     ptr::{self, NonNull},
     sync::Arc,
 };
 
-unsafe extern "C" {
-    fn fb_x11_new(
-        display: *mut c_void,
-        xlib: bool,
-        xid: u32,
-        visual: *mut u32,
-        probe: i32,
-        shared: *mut bool,
-    ) -> *mut c_void;
-    fn fb_x11_wait(surface: *mut c_void) -> bool;
-    fn fb_x11_replace(surface: *mut c_void, fd: i32) -> bool;
-    fn fb_x11_present(surface: *mut c_void, width: u16, height: u16, pixels: *const u32) -> bool;
-    fn fb_x11_destroy(surface: *mut c_void);
-}
+mod xcb;
+use xcb::Connection;
 
 enum Buffer {
     Shared(Option<Mapping>),
@@ -35,7 +21,7 @@ enum Buffer {
 }
 
 pub(super) struct Surface {
-    native: NonNull<c_void>,
+    native: Connection,
     size: Option<(u16, u16)>,
     buffer: Buffer,
     _window: Arc<Window>,
@@ -56,29 +42,15 @@ impl Surface {
             ),
             _ => return Err(io::Error::other("X11 window handle required").into()),
         };
-        let probe = shared_file(4096).map_or(-1, IntoRawFd::into_raw_fd);
-        let mut shared = false;
-        // SAFETY: the retained Window owns the display and XID. The probe
-        // descriptor is consumed on every return path, including fallback.
-        let ptr = unsafe {
-            fb_x11_new(
+        // SAFETY: the retained Window owns the display and XID.
+        let (native, shared) = unsafe {
+            Connection::new(
                 display.map_or(ptr::null_mut(), NonNull::as_ptr),
                 xlib,
                 xid,
                 &mut visual,
-                probe,
-                &mut shared,
             )
-        };
-        let Some(native) = NonNull::new(ptr) else {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Unsupported {
-                return Err(
-                    io::Error::other(format!("unsupported X11 pixel visual 0x{visual:x}")).into(),
-                );
-            }
-            return Err(error.into());
-        };
+        }?;
         let buffer = if shared {
             Buffer::Shared(None)
         } else {
@@ -101,15 +73,20 @@ impl Surface {
         }
         let bytes = byte_count(width.get(), height.get())?;
         match &mut self.buffer {
+            // Allow calloc to supply zero pages on first use. Later resizes
+            // preserve the existing pixels and capacity as before.
+            Buffer::Wire(pixels) if pixels.capacity() == 0 && bytes >= 16 => {
+                *pixels = vec![0; bytes / 4];
+            }
             Buffer::Wire(pixels) => pixels.resize(bytes / 4, 0),
             Buffer::Shared(slot) => {
                 let capacity = pool_size(bytes)?;
                 if slot.as_ref().is_none_or(|m| m.bytes < capacity) {
-                    wait(self.native)?;
+                    self.native.wait()?;
                     let file = shared_file(capacity)?;
                     let mapping = Mapping::new(&file, capacity)?;
                     // XCB consumes the descriptor; the mapping needs no open file.
-                    if !unsafe { fb_x11_replace(self.native.as_ptr(), file.into_raw_fd()) } {
+                    if !self.native.replace(file) {
                         return Err(io::Error::other("X11 framebuffer attachment failed").into());
                     }
                     *slot = Some(mapping);
@@ -126,7 +103,7 @@ impl Surface {
         match &mut self.buffer {
             Buffer::Wire(pixels) => Ok(pixels),
             Buffer::Shared(slot) => {
-                wait(self.native)?;
+                self.native.wait()?;
                 // SAFETY: the fence excludes server reads until present.
                 Ok(unsafe {
                     slot.as_mut()
@@ -147,23 +124,9 @@ impl Surface {
         };
         // SAFETY: XCB copies wire bytes before returning. Shared storage
         // remains mapped until the reply fence signals completion.
-        if !unsafe { fb_x11_present(self.native.as_ptr(), w, h, pixels) } {
+        if !unsafe { self.native.present(w, h, pixels) } {
             return Err(io::Error::other("X11 framebuffer presentation failed").into());
         }
         Ok(())
-    }
-}
-#[inline]
-fn wait(surface: NonNull<c_void>) -> Result<()> {
-    if unsafe { fb_x11_wait(surface.as_ptr()) } {
-        Ok(())
-    } else {
-        Err(io::Error::other("X11 buffer synchronization failed").into())
-    }
-}
-impl Drop for Surface {
-    fn drop(&mut self) {
-        // Finish the last read and detach before the mapping and window drop.
-        unsafe { fb_x11_destroy(self.native.as_ptr()) }
     }
 }

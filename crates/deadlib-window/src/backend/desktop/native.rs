@@ -1,4 +1,4 @@
-//! C ABI shared with native.h. Only the owner thread dispatches callbacks.
+//! The AppKit backend shares this ABI through native.h. Only the owner thread dispatches callbacks.
 use super::*;
 pub(super) const WAYLAND: i32 = 2;
 #[repr(C)]
@@ -41,11 +41,9 @@ pub(super) struct Api {
     pub pump: unsafe extern "C" fn(usize, i32, i64) -> i32,
 }
 #[cfg(not(target_os = "macos"))]
-unsafe extern "C" {
-    static dw_x11: Api;
-    pub(super) fn dw_x11_query(owner: usize, field: i32) -> u64;
-    static dw_wayland: Api;
-}
+mod unix;
+#[cfg(not(target_os = "macos"))]
+pub(super) use unix::x11::query as dw_x11_query;
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     static dw_appkit: Api;
@@ -86,9 +84,9 @@ impl Hub {
         let (kind, api) = {
             let set = |key| std::env::var_os(key).is_some_and(|s| !s.is_empty());
             if set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET") {
-                (WAYLAND, unsafe { &dw_wayland })
+                (WAYLAND, &unix::wayland::API)
             } else if set("DISPLAY") {
-                (1, unsafe { &dw_x11 })
+                (1, &unix::x11::API)
             } else {
                 return Err(EventLoopError(
                     "neither WAYLAND_DISPLAY nor WAYLAND_SOCKET nor DISPLAY is set.".into(),
@@ -135,7 +133,7 @@ impl Drop for Hub {
     }
 }
 
-#[unsafe(no_mangle)]
+#[cfg_attr(target_os = "macos", unsafe(no_mangle))]
 unsafe extern "C" fn dw_output(
     list: *mut Vec<MonitorHandle>,
     id: u64,
@@ -165,7 +163,7 @@ unsafe extern "C" fn dw_output(
     };
     unsafe { &mut *list }.push(MonitorHandle(Arc::new(out)));
 }
-#[unsafe(no_mangle)]
+#[cfg_attr(target_os = "macos", unsafe(no_mangle))]
 unsafe extern "C" fn dw_video(
     list: *mut Vec<MonitorHandle>,
     mode: u64,
@@ -213,7 +211,7 @@ impl Text {
 
 // SAFETY: callbacks occur only while a strong window reference exists.
 // No application code runs inside a native callback or while holding the queue.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_os = "macos", unsafe(no_mangle))]
 unsafe extern "C" fn dw_event(state: *const State, kind: i32, a: i64, b: i64, text: *const c_char) {
     let w = unsafe { &*state };
     let event = match kind {

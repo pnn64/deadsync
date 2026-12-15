@@ -9,6 +9,9 @@ pub mod display;
 pub mod dpi;
 pub mod event;
 pub mod raw_window_handle;
+#[cfg(all(unix, not(target_os = "macos")))]
+#[doc(hidden)]
+pub mod unix;
 #[cfg(windows)]
 mod win32;
 pub mod window_focus;
