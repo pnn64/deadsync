@@ -14037,13 +14037,11 @@ fn song_playback_transforms_use_canonical_notefield_owner() {
             .expect("Simply Love gameplay bridge should be readable");
     let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
         .expect("shared playback should be readable");
-    let canonical = read_source(root.join("crates/deadsync-notefield/src/song_lua.rs"))
-        .expect("canonical Song Lua notefield transforms should be readable");
+    let canonical = production_source(&root.join("crates/deadsync-notefield/src/song_lua.rs"));
 
     for definition in [
         "pub const fn song_lua_player_skew_x_matrix",
         "pub const fn song_lua_player_skew_y_matrix",
-        "pub rotation_y_deg: f32",
         "pub fn song_lua_player_transform_matrix",
     ] {
         assert!(
@@ -14059,22 +14057,12 @@ fn song_playback_transforms_use_canonical_notefield_owner() {
         "fn song_lua_player_y_fold_actor",
         "fn song_lua_player_transform_matrix",
     ] {
-        assert!(
-            !theme.contains(forbidden_definition),
-            "Simply Love reintroduced canonical Song Lua transform {forbidden_definition}"
-        );
-    }
-
-    for delegation in [
-        "song_lua_player_skew_x_matrix(skew_x)",
-        "song_lua_player_skew_y_matrix(skew_y)",
-        "rotation_y_deg: transform.rotation_y",
-        "song_lua_player_transform_matrix(SongLuaPlayerTransformRequest",
-    ] {
-        assert!(
-            playback.contains(delegation),
-            "Shared playback must delegate Song Lua notefield transforms through {delegation}"
-        );
+        for (owner, source) in [("Simply Love", &theme), ("Song Lua playback", &playback)] {
+            assert!(
+                !source.contains(forbidden_definition),
+                "{owner} must leave {forbidden_definition} in deadsync-notefield"
+            );
+        }
     }
 
     for hidden_global in ["screen_width()", "screen_height()", "screen_center_y()"] {

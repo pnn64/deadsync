@@ -16961,6 +16961,10 @@ pub mod actor_capture_test_support {
 pub mod actor_conformance;
 
 #[cfg(test)]
+#[path = "playback/player_transform_tests.rs"]
+mod player_transform_tests;
+
+#[cfg(test)]
 playback_fixture_tests! {
     #[path = "playback/screen_projection_tests.rs"]
     mod screen_projection_tests;
