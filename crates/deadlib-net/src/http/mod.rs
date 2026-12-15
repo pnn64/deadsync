@@ -218,6 +218,14 @@ impl HttpAgent {
     pub fn post(&self, url: impl AsRef<str>) -> Request<'_> {
         Request::new(self, url.as_ref(), true)
     }
+    /// A request with a body, as POST is, sent as PUT: for uploads to
+    /// presigned storage URLs, which are signed for one method.
+    pub fn put(&self, url: impl AsRef<str>) -> Request<'_> {
+        Request {
+            put: true,
+            ..Request::new(self, url.as_ref(), true)
+        }
+    }
 }
 
 fn token(bytes: &[u8]) -> bool {
@@ -235,6 +243,8 @@ pub struct Request<'a> {
     url: String,
     headers: String,
     post: bool,
+    /// Sent as PUT; otherwise handled as `post`.
+    put: bool,
     errors: bool,
     stall: Option<Duration>,
     invalid: bool,
@@ -247,6 +257,7 @@ impl<'a> Request<'a> {
             url,
             headers: String::new(),
             post,
+            put: false,
             errors: true,
             stall: None,
             invalid: false,
@@ -323,7 +334,11 @@ impl<'a> Request<'a> {
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         out.clear();
-        out.extend_from_slice(if self.post { b"POST " } else { b"GET " });
+        out.extend_from_slice(match (self.put, self.post) {
+            (true, _) => b"PUT ",
+            (false, true) => b"POST ",
+            (false, false) => b"GET ",
+        });
         if ep.path.starts_with('?') {
             out.push(b'/');
         }
@@ -447,6 +462,7 @@ impl<'a> Request<'a> {
                 .ok_or(Error::Protocol("redirect failed"))?;
             self.url = ep.redirect(location.to_str()?)?;
             self.post = false;
+            self.put = false;
             body = &[];
             io::copy(&mut response.body_mut().take(65536), &mut io::sink())?;
         }
