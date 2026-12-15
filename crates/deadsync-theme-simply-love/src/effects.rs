@@ -38,6 +38,7 @@ pub use deadsync_theme::app_requests::{
     QrLoginService as SimplyLoveQrLoginService,
     QrLoginSlot as SimplyLoveQrLoginSlot,
     QrLoginSlotAvailability as SimplyLoveQrLoginSlotAvailability,
+    RequestlineRequest as SimplyLoveRequestlineRequest,
     RuntimeRequest as SimplyLoveRuntimeRequest,
     ScoreImportEvent as SimplyLoveScoreImportEvent,
     ScoreImportProfile as SimplyLoveScoreImportProfile,

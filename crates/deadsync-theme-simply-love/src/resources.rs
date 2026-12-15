@@ -1,3 +1,7 @@
+use crate::screens::components::shared::requestline_style::{
+    REQUESTLINE_CHIME_SFX, REQUESTLINE_COIN_SFX, REQUESTLINE_DINGDONG_SFX, REQUESTLINE_POP_SFX,
+    REQUESTLINE_SELECTOR_SFX,
+};
 use deadlib_assets::{FontAssetSpec, TextureAssetSpec, texture_asset};
 use deadsync_config::theme::{MachineFont, SrpgVariant, VisualStyle};
 pub use deadsync_theme::FontRole;
@@ -663,6 +667,11 @@ pub const SFX_PATHS: &[&str] = &[
     "assets/sounds/next_row.ogg",
     "assets/sounds/prev_row.ogg",
     "assets/sounds/prompt.ogg",
+    REQUESTLINE_CHIME_SFX,
+    REQUESTLINE_COIN_SFX,
+    REQUESTLINE_DINGDONG_SFX,
+    REQUESTLINE_POP_SFX,
+    REQUESTLINE_SELECTOR_SFX,
     "assets/sounds/screen_edit_marker.ogg",
     "assets/sounds/screen_edit_snap.ogg",
     "assets/sounds/screenshot.ogg",
@@ -1160,6 +1169,13 @@ mod tests {
         }
         assert!(bundled_music_asset_paths().any(|path| path == ECS15_GAMEOVER_MUSIC));
         assert!(SFX_PATHS.contains(&ECS15_EVAL_PASSED_SFX));
+        for sound in deadsync_config::requestline::RequestlineSound::ALL {
+            if let Some(path) =
+                crate::screens::components::shared::requestline_style::sound_path(sound)
+            {
+                assert!(SFX_PATHS.contains(&path), "{path} is not prepared");
+            }
+        }
         assert!(SFX_PATHS.contains(&ECS15_EVAL_FAILED_SFX));
     }
 

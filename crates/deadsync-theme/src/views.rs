@@ -1011,3 +1011,30 @@ pub trait TwitchChatPresentation<A, Message, Options> {
         view: TwitchChatView<'_, Message, Options>,
     );
 }
+
+/// The newest Requestline arrival and the screen facts its popup is placed by.
+pub struct RequestToastView<'a, Options> {
+    pub screen: crate::Screen,
+    pub gameplay: Option<GameplayChatLayout>,
+    pub tournament: bool,
+    pub sides: [bool; MAX_PLAYERS],
+    /// The newest request's song title and requester.
+    pub title: &'a str,
+    pub requester: &'a str,
+    /// Requests that have arrived so far; moves with every arrival.
+    pub arrivals: u64,
+    pub now: std::time::Instant,
+    pub options: Options,
+}
+
+pub trait RequestToastPresentation<A, Options> {
+    /// The theme's sound file for the new-request sound `options` choose.
+    fn request_sound(&self, options: &Options) -> Option<&'static str>;
+
+    fn push_request_toast(
+        &mut self,
+        actors: &mut Vec<A>,
+        assets: &dyn deadlib_assets::AssetView,
+        view: RequestToastView<'_, Options>,
+    );
+}
