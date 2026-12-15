@@ -42,7 +42,8 @@ pub struct SeekOptions {
     /// Accept a positive initial timestamp derived from the first marked
     /// audio overlap page, even if the second audio packet did not flush
     /// its page as required by Appendix A.2. Seekable readers can establish
-    /// this origin before returning PCM. Later granules must still agree.
+    /// this origin before returning PCM. Later granules must still agree
+    /// after accounting for VLC's one-frame rounding on interior pages.
     pub allow_initial_page_offset: bool,
     /// For streams with an endpoint patched to this many seconds, bound
     /// that exact timestamp to the final packet's overlap during indexing.
@@ -155,12 +156,31 @@ pub struct SeekStream {
     /// True when the declared endpoint needs the explicit cross-packet policy.
     pub extended_end_trim: bool,
     origin: i128,
+    vlc_rounding: bool,
     setup_packet: Vec<u8>,
     marks: Vec<SeekMark>,
     packet_modes: Vec<u8>,
     first_audio: Option<u64>,
 }
 impl SeekStream {
+    // Overlaps are sums of quarter blocks, so every untrimmed page ends
+    // on the same grid relative to the origin. VLC can mark a page at
+    // the exact quarter-block boundary instead of one frame below it.
+    // Normalize seek anchors as well as validation, never EOS padding or
+    // the original headers used to verify the source.
+    fn timing_header(&self, mut header: container::PageHeader) -> container::PageHeader {
+        if self.vlc_rounding
+            && !header.is_eos()
+            && header.granule_position != 0
+            && header
+                .granule_position
+                .is_multiple_of((self.info.identification.block_sizes[0] / 4) as u64)
+        {
+            header.granule_position -= 1;
+        }
+        header
+    }
+
     /// Half the first audio packet's block size. It establishes overlap
     /// history and is discarded before PCM is returned.
     pub fn priming_frames(&self) -> u64 {
@@ -494,6 +514,7 @@ impl IndexBuilder {
                 end_padding_frames: 0,
                 extended_end_trim: false,
                 origin: 0,
+                vlc_rounding: false,
                 setup_packet: Vec::new(),
                 marks: Vec::new(),
                 packet_modes: Vec::new(),
@@ -611,7 +632,15 @@ impl IndexBuilder {
                         .ok_or(Error::LimitExceeded("PCM frame position"))?;
                     let end = granule(header.granule_position)?;
                     if raw_end != 0 && end > raw_end {
-                        state.timing.origin = Some((end - raw_end) as i128);
+                        let offset = end - raw_end;
+                        state.timing.origin = Some(offset as i128);
+                        stream.vlc_rounding = offset + 1 == (block_sizes[0] / 4) as u64
+                            && options.seek_behavior == SeekBehavior::Retained
+                            && stream
+                                .info
+                                .metadata
+                                .values(b"ENCODER")
+                                .any(|value| value.eq_ignore_ascii_case(b"VLC media player"));
                     }
                 }
                 // A patched timestamp must not crop every packet on its
@@ -628,7 +657,7 @@ impl IndexBuilder {
                     state.timing.raw_end,
                     frames,
                     packet.info.granule_position.is_some() && !defer_clock && !defer_eos,
-                    header,
+                    stream.timing_header(header),
                     ends_packet,
                 )?;
                 state.previous_size = block_size;
@@ -679,7 +708,9 @@ impl IndexBuilder {
         {
             state.timing.clamp_eos(&mut header)?;
         }
-        let header = state.timing.completed_page_header(header, completed)?;
+        let header = state
+            .timing
+            .completed_page_header(stream.timing_header(header), completed)?;
         if state.modes.is_empty() {
             if header.granule_position != 0 && header.granule_position != UNKNOWN_GRANULE_POSITION {
                 return Err(Error::Invalid("nonzero Vorbis header granule"));
@@ -1165,7 +1196,7 @@ impl<R: Read + Seek> OggSeekReader<R> {
             let actual = if page.header().is_eos() {
                 stream.end.end_granule as i128
             } else {
-                granule(page.header().granule_position)? as i128
+                granule(stream.timing_header(page.header()).granule_position)? as i128
             };
             if page.header().is_eos() {
                 if self.index.options.eos_behavior == EosBehavior::Vorbis

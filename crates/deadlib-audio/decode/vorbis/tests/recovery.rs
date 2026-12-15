@@ -79,6 +79,79 @@ fn suffix<R: Read + Seek>(reader: &mut OggLinearReader<R>, expected: &[Vec<f32>]
 }
 
 #[test]
+fn vlc_rounded_page_keeps_pcm_and_exact_seek_anchors() {
+    // Reproduce the 63/64/63 timestamps and empty EOS from Mr. Electron
+    // using the bundled stereo packets. Padding forces the sparse path.
+    let (packets, ends) = vectors::raw(vectors::FILES[0]);
+    let make = |encoder: &[u8], extra: u64| {
+        let mut writer = ogg::PacketWriter::with_options(
+            Vec::new(),
+            947,
+            ogg::WriteOptions {
+                target_page_body: 60_000,
+            },
+        );
+        let comment = Comments {
+            vendor: b"test",
+            comments: vec![encoder],
+        }
+        .encode(&Limits::default())
+        .unwrap();
+        for header in [&packets[0], &comment, &packets[2]] {
+            writer.write_packet(header, 0, false).unwrap();
+        }
+        writer.flush_page().unwrap();
+        let padding = vec![1; 32 * 1024];
+        for (i, &end) in ends.iter().enumerate() {
+            if i != 0 {
+                writer.write_packet(&padding, 0, false).unwrap();
+            }
+            let gp = end + 63 + if i == 2 { extra } else { 0 };
+            writer.write_packet(&packets[3 + i], gp, false).unwrap();
+            if i != 0 {
+                writer.flush_page().unwrap();
+            }
+        }
+        writer
+            .write_packet(&[], ends.last().unwrap() + 63, true)
+            .unwrap();
+        writer.into_inner()
+    };
+    let options = SeekOptions {
+        allow_initial_page_offset: true,
+        ..SeekOptions::default()
+    };
+    let vlc = b"ENCODER=VLC media player";
+    let bytes = make(vlc, 1);
+    for bad in [make(vlc, 2), make(b"ENCODER=other", 1)] {
+        assert!(VorbisIndex::read(&mut Cursor::new(bad), options).is_err());
+    }
+    let clean = fixture(0, vectors::Tail::Audio);
+    let (expected, _) = decode(&clean, OggOptions::default());
+    let mut indexed = OggSeekReader::with_options(Cursor::new(&bytes), options).unwrap();
+    let mut linear = OggLinearReader::try_open(Cursor::new(&bytes), options)
+        .ok()
+        .unwrap();
+    assert_eq!(indexed.selected().end, linear.selected().end);
+    assert_eq!(linear.selected().end.emitted_start_granule, 63);
+    while indexed.read_next(|_| {}).unwrap() {}
+    while linear.read_packet_timed(|_| {}).unwrap() {}
+    assert_eq!(linear.position(), expected[0].len() as u64);
+
+    let priming = indexed.selected().priming_frames();
+    let rate = f64::from(indexed.selected().info.identification.sample_rate);
+    for target in [ends[2] - 1, ends[2], ends[2] + 1] {
+        suffix(&mut linear, &expected, target);
+        let seconds = (target as f64 + priming as f64 - 0.25) / rate;
+        let boundary = if target > ends[2] { ends[3] } else { ends[2] };
+        assert_eq!(
+            VorbisIndex::probe_preview_start(&mut Cursor::new(&bytes), seconds, options).unwrap(),
+            Some(Some((boundary + priming) as f64 / rate))
+        );
+    }
+}
+
+#[test]
 fn missing_nil_eos_preserves_complete_pcm_duration_and_repeated_seeks() {
     for fixture_id in 0..vectors::FILES.len() {
         let complete = fixture(fixture_id, vectors::Tail::Nil);

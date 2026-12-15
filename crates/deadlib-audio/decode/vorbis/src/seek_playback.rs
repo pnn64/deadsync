@@ -78,7 +78,7 @@ pub(super) fn probe_preview_start<R: Read + Seek>(
     let Some(mut previous) = previous else {
         return Ok(None);
     };
-    let mut at = base.header.granule_position;
+    let mut at = stream.timing_header(base.header).granule_position;
     let mut next_sequence = base.header.sequence.wrapping_add(1);
     let mut reanchoring = false;
     let mut clean_preroll = false;
@@ -89,7 +89,7 @@ pub(super) fn probe_preview_start<R: Read + Seek>(
             return Ok(None);
         };
         let page = located.page;
-        let header = page.header();
+        let header = stream.timing_header(page.header());
         if header.serial != stream.info.id.serial || header.is_bos() {
             return Ok(None);
         }
@@ -567,7 +567,8 @@ pub(super) fn probe_recovered<R: Read + Seek>(
                 } else if page.completed_packets() != 0
                     && header.granule_position != UNKNOWN_GRANULE_POSITION
                 {
-                    let got = granule(header.granule_position)? as i128;
+                    let got =
+                        granule(builder.streams[0].timing_header(header).granule_position)? as i128;
                     if reanchoring && got >= expected {
                         clock_origin += got - expected;
                         reanchoring = false;
@@ -1069,7 +1070,8 @@ impl<R: Read + Seek> OggLinearReader<R> {
                 if base.header.is_eos() {
                     return Ok(None);
                 }
-                let raw = u64::try_from(base.header.granule_position as i128 - stream.origin)
+                let anchor = stream.timing_header(base.header).granule_position;
+                let raw = u64::try_from(anchor as i128 - stream.origin)
                     .map_err(|_| Error::Invalid("seek raw frame"))?;
                 let mut pages = PageReader::new(source);
                 pages.seek(base.offset)?;
@@ -1151,7 +1153,9 @@ impl<R: Read + Seek> OggLinearReader<R> {
         if base.is_some()
             && next_playback_page(&mut self.pages, self.recovery_header_end, self.physical_len)?
         {
-            let header = self.pages.current_page().unwrap().page.header();
+            let header = self
+                .stream
+                .timing_header(self.pages.current_page().unwrap().page.header());
             if self.next_sequence == Some(header.sequence)
                 && header.serial == self.stream.info.id.serial
                 && !header.is_bos()
@@ -1211,7 +1215,9 @@ impl<R: Read + Seek> OggLinearReader<R> {
         let mut clock = if playback {
             self.timeline_origin + self.decoder.position() as i128
         } else {
-            base.map_or(stream.origin, |base| base.header.granule_position as i128)
+            base.map_or(stream.origin, |base| {
+                stream.timing_header(base.header).granule_position as i128
+            })
         };
         let mut has_overlap = if playback {
             previous.is_some()
@@ -1357,7 +1363,7 @@ impl<R: Read + Seek> OggLinearReader<R> {
             }
             if page.completed_packets() != 0 && header.granule_position != UNKNOWN_GRANULE_POSITION
             {
-                let got = granule(header.granule_position)? as i128;
+                let got = granule(stream.timing_header(header).granule_position)? as i128;
                 if recovering {
                     // Retained sequential overlap supplies a lower bound even
                     // though its first post-hole block is not safe seek pre-roll.
@@ -1610,6 +1616,7 @@ impl<R: Read + Seek> OggLinearReader<R> {
             return Err(error);
         }
         self.pending_page = !complete;
+        let header = stream.timing_header(header);
         if complete
             && ((page.completed_packets() != 0
                 && header.granule_position != UNKNOWN_GRANULE_POSITION)

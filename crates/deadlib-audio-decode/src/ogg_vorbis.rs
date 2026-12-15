@@ -58,9 +58,9 @@ fn has_legacy_missing_granules(input: impl Read) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Reader, open_file, snap_start_forward_to_packet};
     #[cfg(feature = "reference-tests")]
     use super::{OGG_CAPTURE_PATTERN, OGG_PAGE_HEADER_LEN, has_legacy_missing_granules};
+    use super::{Reader, open_file, snap_start_forward_to_packet};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -534,7 +534,7 @@ mod tests {
                     previous_preview_start(shifted_file.path(), seconds, rate)
                 );
             }
-            compare_reference_pcm(shifted_file.path(), &expected_pcm, channels, OFFSET);
+            compare_reference_pcm(shifted_file.path(), &expected_pcm, channels, OFFSET, false);
 
             // Missing EOS recovery must keep the same initial origin rather
             // than treating it as extra decoded samples.
@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[cfg(feature = "reference-tests")]
-    fn compare_reference_pcm(path: &Path, pcm: &[i16], channels: usize, offset: u64) {
+    fn compare_reference_pcm(path: &Path, pcm: &[i16], channels: usize, offset: u64, vlc: bool) {
         use symphonia::core::audio::{Audio, GenericAudioBufferRef};
         use symphonia::core::codecs::audio::AudioDecoderOptions;
 
@@ -579,10 +579,15 @@ mod tests {
             if frames == 0 {
                 continue;
             }
-            assert_eq!(
-                packet.pts.get() + packet.trim_start.get() as i64,
-                (offset + position as u64) as i64
-            );
+            let pts = packet.pts.get() + packet.trim_start.get() as i64;
+            let expected = (offset + position as u64) as i64;
+            // Symphonia follows a rounded VLC timestamp for one page and
+            // trims a frame when the clock returns. Compare its surviving
+            // samples at their packet offsets. FFmpeg checks every frame.
+            let rounded = vlc && pts == expected + 1;
+            if !rounded {
+                assert_eq!(pts, expected);
+            }
             assert_eq!(frames as u64, packet.dur.get());
             for channel in 0..channels {
                 for (frame, &sample) in audio.plane(channel).unwrap().iter().enumerate() {
@@ -595,6 +600,9 @@ mod tests {
                 }
             }
             position += frames;
+            if rounded && packet.trim_end.get() == 1 {
+                position += 1;
+            }
         }
         assert_eq!(position * channels, pcm.len());
     }
@@ -631,7 +639,12 @@ mod tests {
             file_length_seconds(&path).unwrap(),
             (frames as f64 / rate) as f32
         );
-        compare_reference_pcm(&path, &pcm, channels, offset);
+        let vlc = index.streams()[0]
+            .info
+            .metadata
+            .values(b"ENCODER")
+            .any(|value| value.eq_ignore_ascii_case(b"VLC media player"));
+        compare_reference_pcm(&path, &pcm, channels, offset, vlc);
 
         let reference = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
