@@ -659,6 +659,8 @@ name = "deadsync-online"
 version = "0.1.0"
 dependencies = [
  "deadlib-archive",
+ "deadlib-compress",
+ "deadlib-hash",
  "deadlib-log",
  "deadlib-net",
  "deadlib-os",
