@@ -1,7 +1,6 @@
 //! Blocking HTTP/1.1 for game services, the workshop and updater.
 mod body;
 mod cookie;
-mod roots;
 #[cfg(test)]
 mod tests;
 pub(crate) mod transport;
@@ -71,7 +70,7 @@ pub struct Config {
     pub timeouts: Timeouts,
     pub max_idle_connections: usize,
     pub max_idle_connections_per_host: usize,
-    tls: Arc<rustls::ClientConfig>,
+    tls: transport::TlsConfig,
     proxy: Option<Proxy>,
 }
 impl Default for Config {
@@ -81,7 +80,7 @@ impl Default for Config {
             timeouts: Timeouts::default(),
             max_idle_connections: 10,
             max_idle_connections_per_host: 3,
-            tls: transport::TLS.clone(),
+            tls: None,
             proxy: Proxy::from_env(),
         }
     }
@@ -115,8 +114,20 @@ impl Config {
         self.max_idle_connections_per_host = v;
         self
     }
-    pub fn tls_config(mut self, v: Arc<rustls::ClientConfig>) -> Self {
-        self.tls = v;
+    /// Configure HTTPS, including HTTPS connections to a proxy. The same
+    /// configuration can be shared with [crate::websocket::client_with_tls_config].
+    ///
+    /// ```
+    /// use deadlib_net::{HttpAgent, TlsConfigBuilder};
+    /// use std::sync::Arc;
+    /// let tls = TlsConfigBuilder::default()
+    ///     .alpn_protocols(&[b"http/1.1"])?
+    ///     .build();
+    /// let agent = HttpAgent::config_builder().tls_config(Arc::new(tls)).build();
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn tls_config(mut self, v: Arc<crate::TlsClientConfig>) -> Self {
+        self.tls = Some(v);
         self
     }
     pub fn build(self) -> HttpAgent {

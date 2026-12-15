@@ -49,6 +49,12 @@ The Vulkan renderer loads the system driver at runtime. Checked-in bindings
 and precompiled shaders let you build without the Vulkan SDK. The SDK is
 useful for validation layers and [regenerating the Vulkan bindings](crates/deadlib-render-backend-vulkan/README.md).
 
+### HTTPS and WebSockets
+
+DeadSync uses the TLS client in `deadlib-net` on all platforms. Standard builds
+need no TLS feature flags. Rustls is used only by the independent
+[comparison tools](tools/tls-reference). See the [release checks and measurements](docs/performance/2026-12-15-tls-production.md).
+
 ### Windows build dependencies
 
 Install the MSVC C++ build tools for the Rust linker and native platform

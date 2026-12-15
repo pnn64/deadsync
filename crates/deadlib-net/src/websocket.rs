@@ -1,7 +1,7 @@
 //! WebSocket connections for the online workers. Reuse the HTTPS client's
-//! rustls provider and trust roots on an already connected TCP socket.
+//! TLS configuration and trust roots on an already connected TCP socket.
 pub use crate::http::transport::Stream;
-use crate::http::{transport::TLS, uri::Endpoint};
+use crate::http::{transport::TlsConfig, uri::Endpoint};
 pub use deadlib_websocket::{Error, Limits, Message, WebSocket, accept_key};
 use std::net::{TcpStream, ToSocketAddrs};
 
@@ -16,16 +16,31 @@ fn upgrade(
     uri: &Endpoint<'_>,
     host: &str,
     limits: Limits,
+    tls: &TlsConfig,
 ) -> Result<Socket, Error> {
-    let mut stream = Stream::Plain(tcp);
-    if uri.secure {
-        stream = stream.secure(uri.host, TLS.clone())?;
-    }
+    let stream = Stream::Plain(tcp);
+    let stream = if uri.secure {
+        stream.secure(uri.host, tls)?
+    } else {
+        stream
+    };
     let path = uri.path;
     if path.starts_with('?') {
         return WebSocket::client(stream, host, &format!("/{path}"), limits);
     }
     WebSocket::client(stream, host, path, limits)
+}
+
+/// Upgrade a TCP socket using the same TLS configuration as an HTTP agent.
+/// Cloning the Arc shares the session cache. Plain ws:// connections ignore TLS.
+pub fn client_with_tls_config(
+    url: &str,
+    tcp: TcpStream,
+    limits: Limits,
+    config: std::sync::Arc<crate::TlsClientConfig>,
+) -> Result<Socket, Error> {
+    let uri = endpoint(url)?;
+    upgrade(tcp, &uri, uri.authority, limits, &Some(config)).map_err(describe)
 }
 
 fn describe(e: Error) -> Error {
@@ -60,7 +75,7 @@ fn describe(e: Error) -> Error {
 /// Upgrade a worker-selected stream without repeating DNS or redirecting it.
 pub fn client(url: &str, tcp: TcpStream, limits: Limits) -> Result<Socket, Error> {
     let uri = endpoint(url)?;
-    upgrade(tcp, &uri, uri.authority, limits).map_err(describe)
+    upgrade(tcp, &uri, uri.authority, limits, &None).map_err(describe)
 }
 
 /// Blocking connect with the same three-redirect allowance as the prior client.
@@ -76,7 +91,7 @@ pub fn connect(url: &str) -> Result<Socket, Error> {
             .find_map(|addr| TcpStream::connect(addr).ok())
             .ok_or_else(|| Error::Transport(format!("URL error: Unable to connect to {next}")))?;
         tcp.set_nodelay(true)?;
-        match upgrade(tcp, &uri, host, Limits::default()) {
+        match upgrade(tcp, &uri, host, Limits::default(), &None) {
             Err(Error::Http {
                 status: 300..=399,
                 location: Some(url),

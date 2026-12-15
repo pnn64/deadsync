@@ -1,7 +1,6 @@
-//! Verify Cargo routes Rustls itself through the application facade.
+//! Preserve the historical TLS log targets and runtime level filter.
 use deadlib_log::{Level, LevelFilter, Log, Record};
-use rustls::{ClientConfig, ClientConnection, RootCertStore};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 struct Capture(Mutex<Vec<(Level, String, String)>>);
 static EVENTS: Capture = Capture(Mutex::new(Vec::new()));
@@ -20,13 +19,31 @@ impl Log for Capture {
     fn flush(&self) {}
 }
 
-#[test]
-fn rustls_client_obeys_the_live_native_level_and_preserves_its_target() {
-    let config = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth(),
+fn check_level(level: LevelFilter) {
+    let events = std::mem::take(&mut *EVENTS.0.lock().unwrap());
+    assert!(
+        events
+            .iter()
+            .all(|(severity, _, _)| level.allows(*severity))
     );
+    let debug: Vec<_> = events
+        .into_iter()
+        .filter_map(|(severity, target, text)| {
+            (severity == Level::Debug && target == "rustls::client::hs").then_some(text)
+        })
+        .collect();
+    if level.allows(Level::Debug) {
+        assert_eq!(debug.len(), 2);
+        assert!(debug[0].starts_with("No cached session for "));
+        assert_eq!(debug[1], "Not resuming any session");
+    } else {
+        assert!(debug.is_empty());
+    }
+}
+
+#[test]
+fn client_obeys_the_live_native_level_and_preserves_its_target() {
+    let native = deadlib_net::Connector::default();
     deadlib_log::set_logger(&EVENTS).unwrap();
     for level in [
         LevelFilter::Off,
@@ -35,25 +52,14 @@ fn rustls_client_obeys_the_live_native_level_and_preserves_its_target() {
         LevelFilter::Trace,
     ] {
         deadlib_log::set_max_level(level);
-        let name = "fixture.invalid".try_into().unwrap();
-        let _client = ClientConnection::new(config.clone(), name).unwrap();
-        let events = std::mem::take(&mut *EVENTS.0.lock().unwrap());
-        assert!(
-            events
-                .iter()
-                .all(|(severity, _, _)| level.allows(*severity))
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|(severity, target, text)| {
-                    *severity == Level::Debug
-                        && target == "rustls::client::hs"
-                        && text.starts_with("No cached session for ")
-                        && text.contains("fixture.invalid")
-                })
-                .count(),
-            usize::from(level.allows(Level::Debug))
-        );
+        for host in ["fixture.invalid", "127.0.0.1", "::1"] {
+            // Capture the ClientHello diagnostics without contacting a server.
+            assert!(
+                native
+                    .connect(host, std::io::Cursor::new(Vec::new()))
+                    .is_err()
+            );
+            check_level(level);
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! Independent reference for the pinned Mozilla anchors. Run snapshot.py first.
-#[path = "../../crates/deadlib-net/src/http/roots.rs"]
+#[path = "../tls-reference/roots.rs"]
 mod roots;
 
 #[cfg(feature = "allocations")]

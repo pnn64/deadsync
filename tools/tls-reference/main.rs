@@ -1,61 +1,52 @@
-//! Run via run.py. All connections go to a local test peer.
+//! Run via run.py. The standard suite uses a local test peer.
+mod alerts;
+mod alpn;
+mod auth;
+mod certificates;
+mod certwire;
 mod checks;
 mod client;
-#[path = "../../crates/deadlib-net/src/http/roots.rs"]
+mod coalesced;
+mod configuration;
+mod duplex;
+mod empty_io;
+mod encrypted;
+mod failed;
+mod finished;
+mod flight;
+mod hints;
+mod keyshare;
+mod keyshare13;
+mod peer;
+mod pending;
+mod post;
+mod proofs;
+mod protected_io;
+mod renewal;
+mod requests;
 mod roots;
+mod tickets;
+mod updates;
+mod writes;
 
 #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 mod bench;
 
 use client::{Candidate, Client, Reference};
-use rustls::{ServerConfig, ServerConnection, StreamOwned, SupportedProtocolVersion, version};
+use peer::*;
+use rustls::{ServerConfig, version};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
-const LIMIT: Duration = Duration::from_secs(5);
-
-fn server(version: &'static SupportedProtocolVersion) -> Arc<ServerConfig> {
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    let config = ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[version])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![std::fs::read("leaf.der").unwrap().into()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(std::fs::read("key.der").unwrap()).into(),
-        )
-        .unwrap();
-    Arc::new(config)
-}
-
-fn tls<S: Read + Write>(tcp: S, server: &Arc<ServerConfig>) -> StreamOwned<ServerConnection, S> {
-    StreamOwned::new(ServerConnection::new(server.clone()).unwrap(), tcp)
-}
-
-fn socket(tcp: TcpStream) -> TcpStream {
-    tcp.set_read_timeout(Some(LIMIT)).unwrap();
-    tcp.set_write_timeout(Some(LIMIT)).unwrap();
-    tcp.set_nodelay(true).unwrap();
-    tcp
-}
-
-fn dial(addr: SocketAddr) -> TcpStream {
-    socket(TcpStream::connect_timeout(&addr, LIMIT).unwrap())
-}
-
-fn listen() -> (TcpListener, SocketAddr) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let addr = listener.local_addr().unwrap();
-    (listener, addr)
-}
-
 fn main() {
-    let ca = std::fs::read("ca.der").unwrap();
+    static CA: std::sync::LazyLock<Vec<u8>> =
+        std::sync::LazyLock::new(|| std::fs::read("ca.der").unwrap());
+    let ca = CA.as_slice();
     let mode = std::env::args().nth(1);
     if mode.as_deref() == Some("proxy-child") {
-        return checks::proxy_child(&ca);
+        return checks::proxy_child(ca);
     }
     let control = std::any::TypeId::of::<Reference>() == std::any::TypeId::of::<Candidate>();
     if control && std::env::var_os("REQUIRE_TLS_CANDIDATE").is_some() {
@@ -67,18 +58,119 @@ fn main() {
         std::any::type_name::<Reference>(),
         std::any::type_name::<Candidate>()
     );
+    if let Some(side) = mode.as_deref().and_then(|s| s.strip_prefix("--stateless-")) {
+        return keyshare13::retry::stateless(
+            ca,
+            side,
+            std::env::args().nth(2).unwrap().parse().unwrap(),
+        );
+    }
+    if mode.is_none() {
+        keyshare13::suites::check(ca);
+        configuration::clock::check(ca);
+        configuration::roots::check(ca);
+        failed::zero_hello();
+        failed::initial();
+        checks::entropy_failures();
+        checks::first_io(&Reference::new(None, false));
+        checks::first_io(&Candidate::new(None, false));
+        eprintln!("7 first I/O comparisons passed");
+        if std::env::var_os("DEADSYNC_TEST_BOUNDS").is_some() {
+            keyshare13::bounds::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_MISPLACED").is_some() {
+            keyshare13::misplaced::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_ORDERING").is_some() {
+            keyshare13::ordering::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_POST").is_some() {
+            post::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_CCS").is_some() {
+            keyshare13::resumption::ccs::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_RESUMPTION").is_some() {
+            keyshare13::resumption::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_ENCRYPTED").is_some() {
+            encrypted::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_NEGOTIATION").is_some() {
+            keyshare13::negotiation::check();
+        }
+        if std::env::var_os("DEADSYNC_TEST_SELECTION").is_some() {
+            keyshare13::selection::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_RETRY").is_some() {
+            keyshare13::retry::check();
+        }
+        if std::path::Path::new("reversed.der").exists() {
+            proofs::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_FINISHED").is_some() {
+            finished::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_CERTWIRE").is_some() {
+            certwire::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_REQUESTS").is_some() {
+            requests::check(ca);
+        }
+        if std::env::var_os("DEADSYNC_TEST_KEYSHARE").is_some() {
+            keyshare::check(ca);
+            keyshare13::check();
+        }
+        proofs::schemes(ca);
+        certificates::check(ca);
+        alerts::initial();
+        alpn::check(ca);
+        auth::check(ca);
+        hints::check(ca);
+        renewal::check(ca);
+        if std::env::var_os("DEADSYNC_TEST_HOSTS").is_some() {
+            hints::hosts(ca);
+        }
+    }
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    if std::env::args().nth(2).as_deref() == Some("alerts") {
+        return alerts::measure();
+    }
     for (name, version) in [("tls12", &version::TLS12), ("tls13", &version::TLS13)] {
         let config = server(version);
         if mode.is_none() {
-            let reference = checks::exercise::<Reference>(&ca, &config);
-            let candidate = checks::exercise::<Candidate>(&ca, &config);
+            checks::interrupted_hellos(ca, &config, false);
+            if name == "tls13" {
+                let retry = hints::peer(rustls::crypto::aws_lc_rs::kx_group::X25519, 0);
+                checks::interrupted_hellos(ca, &retry, true);
+            }
+            pending::check(ca, &config);
+            protected_io::check(name == "tls12", ca, &config);
+            checks::paused_hello(&Reference::new(Some(ca), true), &config);
+            checks::paused_hello(&Candidate::new(Some(ca), true), &config);
+            eprintln!("{name} partial ServerHello retries passed");
+            let reference = checks::exercise::<Reference>(ca, &config);
+            let candidate = checks::exercise::<Candidate>(ca, &config);
             assert_eq!(reference, candidate, "{name}");
             assert_eq!(reference.protocol, version.version);
-            checks::production(&ca, &config);
+            checks::production(ca, &config, false);
+            checks::production(ca, &config, true);
+            checks::shared(ca, &config);
+            configuration::check(ca, &config);
+            coalesced::check(ca, &config, name == "tls13");
+            duplex::check(ca, &config);
+            pending::flight::check(ca, &config, name == "tls12");
+            failed::check(ca, &config);
+            empty_io::check(ca, &config);
+            writes::check(ca, &config, name == "tls13");
+            alerts::established(ca, version);
+            if name == "tls13" {
+                updates::check(ca, &config);
+            }
             eprintln!("{name} passed {reference:?}");
         } else {
             #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
-            bench::measure(name, &ca, &config);
+            bench::measure(name, ca, &config);
             #[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
             panic!("cycle counter unavailable on this host");
         }

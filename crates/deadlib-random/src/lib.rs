@@ -8,6 +8,13 @@ mod entropy;
 mod shuffle;
 pub use shuffle::shuffle;
 
+/// Fill one seed directly from the OS. Independent of the thread-local
+/// stream. On error the caller must discard the entire buffer.
+#[inline]
+pub fn try_os_seed<const LEN: usize>(seed: &mut [u8; LEN]) -> std::io::Result<()> {
+    entropy::try_fill(seed)
+}
+
 const FAILURE: &str = "could not seed thread RNG";
 const BLOCKS_PER_KEY: u32 = 1024;
 const WORDS: usize = 64;

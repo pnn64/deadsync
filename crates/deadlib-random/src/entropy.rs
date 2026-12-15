@@ -5,7 +5,7 @@ use super::FAILURE;
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
 #[inline]
-pub(super) fn fill(bytes: &mut [u8]) {
+pub(super) fn try_fill(bytes: &mut [u8]) -> std::io::Result<()> {
     #[cfg_attr(
         target_arch = "x86",
         link(
@@ -23,41 +23,55 @@ pub(super) fn fill(bytes: &mut [u8]) {
     }
     // SAFETY: the buffer is writable for exactly len bytes.
     if unsafe { ProcessPrng(bytes.as_mut_ptr(), bytes.len()) } != 1 {
-        failed()
+        return Err(std::io::ErrorKind::Other.into());
     }
+    Ok(())
 }
 
 #[cfg(all(windows, target_vendor = "win7"))]
 #[inline]
-pub(super) fn fill(bytes: &mut [u8]) {
+pub(super) fn try_fill(bytes: &mut [u8]) -> std::io::Result<()> {
     #[link(name = "advapi32")]
     unsafe extern "system" {
         #[link_name = "SystemFunction036"]
         fn RtlGenRandom(ptr: *mut u8, len: u32) -> u8;
     }
-    let len = u32::try_from(bytes.len()).unwrap();
+    let len = u32::try_from(bytes.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     // SAFETY: len is the checked writable buffer length.
     if unsafe { RtlGenRandom(bytes.as_mut_ptr(), len) } != 1 {
-        failed()
+        return Err(std::io::ErrorKind::Other.into());
     }
+    Ok(())
 }
 
 #[cfg(target_vendor = "apple")]
 #[inline]
-pub(super) fn fill(bytes: &mut [u8]) {
+pub(super) fn try_fill(bytes: &mut [u8]) -> std::io::Result<()> {
     unsafe extern "C" {
         fn CCRandomGenerateBytes(ptr: *mut u8, len: usize) -> i32;
     }
     // SAFETY: the system writes at most the supplied buffer size.
     if unsafe { CCRandomGenerateBytes(bytes.as_mut_ptr(), bytes.len()) } != 0 {
-        failed()
+        return Err(std::io::ErrorKind::Other.into());
     }
+    Ok(())
 }
 
-#[cfg(any(windows, target_vendor = "apple"))]
-#[cold]
-fn failed() -> ! {
-    panic!("{FAILURE}")
+#[inline]
+pub(super) fn fill(bytes: &mut [u8]) {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Err(err) = read_random::<true>(bytes) {
+        panic!("{FAILURE}: {err}");
+    }
+    #[cfg(any(windows, target_vendor = "apple"))]
+    if try_fill(bytes).is_err() {
+        panic!("{FAILURE}");
+    }
+    #[cfg(all(
+        unix,
+        not(any(target_os = "freebsd", target_os = "linux", target_vendor = "apple"))
+    ))]
+    try_fill(bytes).expect(FAILURE);
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
@@ -101,7 +115,9 @@ fn source() -> Option<GetRandom> {
 
 #[cfg(target_os = "linux")]
 #[cold]
-fn fallback(bytes: &mut [u8]) {
+// Preserve the thread RNG's initialization and failure diagnostics.
+// TLS callers must be able to propagate an error and retry initialization.
+fn fallback<const THREAD_RNG: bool>(bytes: &mut [u8]) -> std::io::Result<()> {
     use std::{
         fs::File,
         io::{Error, ErrorKind, Read},
@@ -118,9 +134,14 @@ fn fallback(bytes: &mut [u8]) {
         fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
     }
     static RANDOM: OnceLock<File> = OnceLock::new();
-    let mut device = RANDOM.get_or_init(|| {
+    let open = || -> std::io::Result<File> {
         // Wait until the kernel entropy pool is ready before reading urandom.
-        let file = File::open("/dev/random").expect("could not open /dev/random");
+        let file = File::open("/dev/random");
+        let file = if THREAD_RNG {
+            file.expect("could not open /dev/random")
+        } else {
+            file?
+        };
         let mut fd = PollFd {
             fd: file.as_raw_fd(),
             events: 1,
@@ -133,22 +154,43 @@ fn fallback(bytes: &mut [u8]) {
                 break;
             }
             if rc >= 0 || Error::last_os_error().kind() != ErrorKind::Interrupted {
-                panic!("could not wait for /dev/random");
+                if THREAD_RNG {
+                    panic!("could not wait for /dev/random");
+                }
+                return Err(if rc < 0 {
+                    Error::last_os_error()
+                } else {
+                    ErrorKind::Other.into()
+                });
             }
         }
-        File::open("/dev/urandom").expect("could not open /dev/urandom")
-    });
-    device.read_exact(bytes).expect(FAILURE);
+        File::open("/dev/urandom")
+    };
+    if THREAD_RNG {
+        let mut device = RANDOM.get_or_init(|| open().expect("could not open /dev/urandom"));
+        device.read_exact(bytes).expect(FAILURE);
+        return Ok(());
+    }
+    if RANDOM.get().is_none() {
+        let _ = RANDOM.set(open()?);
+    }
+    RANDOM.get().unwrap().read_exact(bytes)
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[inline]
-pub(super) fn fill(bytes: &mut [u8]) {
+pub(super) fn try_fill(bytes: &mut [u8]) -> std::io::Result<()> {
+    read_random::<false>(bytes)
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[inline]
+fn read_random<const THREAD_RNG: bool>(bytes: &mut [u8]) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     static SOURCE: std::sync::OnceLock<Option<GetRandom>> = std::sync::OnceLock::new();
     #[cfg(target_os = "linux")]
     let Some(read) = *SOURCE.get_or_init(source) else {
-        return fallback(bytes);
+        return fallback::<THREAD_RNG>(bytes);
     };
     #[cfg(target_os = "freebsd")]
     let read: GetRandom = getrandom;
@@ -161,21 +203,24 @@ pub(super) fn fill(bytes: &mut [u8]) {
         } else {
             let err = std::io::Error::last_os_error();
             if n == 0 || err.kind() != std::io::ErrorKind::Interrupted {
-                panic!("{FAILURE}: {err}");
+                return Err(if n == 0 && !THREAD_RNG {
+                    std::io::ErrorKind::UnexpectedEof.into()
+                } else {
+                    err
+                });
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(all(
     unix,
     not(any(target_os = "freebsd", target_os = "linux", target_vendor = "apple"))
 ))]
-pub(super) fn fill(bytes: &mut [u8]) {
+pub(super) fn try_fill(bytes: &mut [u8]) -> std::io::Result<()> {
     use std::io::Read;
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(bytes))
-        .expect(FAILURE);
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(bytes))
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -183,7 +228,7 @@ pub(super) fn fill(bytes: &mut [u8]) {
 fn legacy_kernel_source_reads_fresh_bytes() {
     let mut a = [0; 16];
     let mut b = [0; 16];
-    fallback(&mut a);
-    fallback(&mut b);
+    fallback::<true>(&mut a).unwrap();
+    fallback::<false>(&mut b).unwrap();
     assert_ne!(a, b);
 }

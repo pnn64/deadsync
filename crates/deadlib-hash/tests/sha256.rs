@@ -30,7 +30,7 @@ fn standard_sha256_vectors() {
 }
 
 fn input() -> [u8; 4096] {
-    let mut x = 0x12_3456_789a_bcde_fu64;
+    let mut x = 0x0123_4567_89ab_cdef_u64;
     core::array::from_fn(|_| {
         x ^= x << 13;
         x ^= x >> 7;
