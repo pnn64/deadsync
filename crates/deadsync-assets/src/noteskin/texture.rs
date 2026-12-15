@@ -2252,6 +2252,52 @@ Materials: 1
     }
 
     #[test]
+    fn model_cache_tracks_moved_slots_and_separates_mirrored_clones() {
+        use deadsync_notefield::ModelMeshCache;
+
+        let mut original = test_model_slot();
+        let model = Arc::make_mut(original.model.as_mut().unwrap());
+        model.vertices = Arc::from([ModelVertex {
+            pos: [2.0, 3.0, 4.0],
+            normal: [0.6, 0.8, 0.0],
+            uv: [0.25, 0.75],
+            tex_matrix_scale: [5.0, 6.0],
+        }]);
+        let mut mirrored = original.clone();
+        mirrored.def.mirror_h = true;
+
+        let mut cache = ModelMeshCache::with_capacity(2);
+        assert!(cache.prewarm_slot(&original));
+        assert!(cache.prewarm_slot(&mirrored));
+        cache.seal();
+        let (original_key, original_vertices) = cache.model_geometry(&original).unwrap();
+        let (mirror_key, mirror_vertices) = cache.model_geometry(&mirrored).unwrap();
+        assert_ne!(original_key, mirror_key);
+        assert_eq!(original_vertices, build_model_geometry(&original));
+        assert_eq!(mirror_vertices, build_model_geometry(&mirrored));
+        assert_eq!(mirror_vertices[0].pos, [-2.0, 3.0, 4.0]);
+        assert_eq!(mirror_vertices[0].normal[..3], [-0.6, 0.8, 0.0]);
+        assert_eq!(mirror_vertices[0].uv, [0.75, 0.75]);
+
+        // Move both slots and reverse their registration order in a fresh cache.
+        let moved = Box::new([mirrored, original]);
+        cache.begin_frame();
+        let mut fresh = ModelMeshCache::default();
+        for (slot, (key, vertices)) in moved.iter().zip([
+            (mirror_key, mirror_vertices),
+            (original_key, original_vertices),
+        ]) {
+            assert_ne!(key, deadlib_render_core::INVALID_TMESH_CACHE_KEY);
+            let (retained_key, retained) = cache.model_geometry(slot).unwrap();
+            assert_eq!(retained_key, key);
+            assert!(Arc::ptr_eq(&retained, &vertices));
+            let (fresh_key, rebuilt) = fresh.model_geometry(slot).unwrap();
+            assert_eq!(fresh_key, key);
+            assert_eq!(rebuilt, vertices);
+        }
+    }
+
+    #[test]
     fn noteskin_slot_contract_preserves_data_and_identity() {
         let slot = test_model_slot();
         let cloned_slot = slot.clone();
