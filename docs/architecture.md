@@ -505,6 +505,15 @@ the same window during stage preparation. Composition uses the window for the
 foreground's actors, proxy requests, and render targets. Shared screen and
 player tracks are evaluated on their own timelines.
 
+For a baked intro, the primary beat-zero foreground can appear during the
+lead-in requested with `SetMinSecondsToMusic` if it handles a message scheduled
+before beat zero. Its final beat and the timing of startup sounds stay fixed.
+
+At startup, each enabled player's explicit `ModsLevel_Song` noteskin takes
+precedence over a `ModsLevel_Preferred` request. The selection applies to
+that play only. Lua retains separate option levels and the saved profile
+keeps its noteskin.
+
 Stage preparation prewarms the notefield model cache against the selected
 noteskins and sizes the hold mesh and field capture buffers. The stage retains
 these caches and the hold emitters across frames. `deadsync-notefield` samples

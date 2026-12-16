@@ -599,7 +599,37 @@ pub fn compile_prepared_song_lua_layers<S, V>(
     for (layer, beats) in layers.iter_mut().zip(activation.foreground_beats) {
         layer.foreground_beats = beats;
     }
+    include_foreground_intro(&mut layers[primary], &selected);
     Ok(layers)
+}
+
+// Baked charts can use the opening foreground as a screen overlay during a
+// requested lead-in. Only extend visibility for a layer with pre-song cues.
+// On, queued sounds and expiry still use the authored start beat.
+fn include_foreground_intro<S, V>(layer: &mut Output<S, V>, context: &SongLuaCompileContext) {
+    let (Some(window), Some(seconds)) =
+        (&layer.foreground_beats, layer.startup.min_seconds_to_music)
+    else {
+        return;
+    };
+    if *window.start() != 0.0 || seconds <= 0.0 {
+        return;
+    }
+    let mut cues = layer.messages.iter().take_while(|m| m.beat < 0.0);
+    if cues.any(|cue| {
+        crate::message_command_lists_have_listener(
+            layer.overlays.iter().map(|a| a.message_commands.as_slice()),
+            &cue.message,
+        )
+    }) {
+        // The lead-in counts back from music time zero, including any offset.
+        let music_time = -seconds * crate::song_music_rate(context);
+        let start = context.song_timing.as_ref().map_or_else(
+            || crate::song_beat_at_elapsed_seconds(-seconds, context),
+            |timing| timing.get_song_position(music_time).beat,
+        );
+        layer.foreground_beats = Some(start..=*window.end());
+    }
 }
 
 impl SongRuntime {

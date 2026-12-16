@@ -459,6 +459,9 @@ name = "peach_bake"
 name = "playable_steps"
 
 [[test]]
+name = "song_startup"
+
+[[test]]
 name = "unit_cmd"
 
 [[test]]

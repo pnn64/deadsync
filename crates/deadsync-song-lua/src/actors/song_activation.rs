@@ -169,12 +169,17 @@ impl Actors {
         vm: &mut Vm,
         screen: ActorScene,
         context: &SongLuaCompileContext,
+        catalog: Root,
         requests: Arc<Mutex<Requests>>,
     ) -> Result<SongActivation, Error> {
         let output = Arc::new(Mutex::new(None));
         let function = vm.new_host_function_with_data(
             activate,
-            &[Value::Table(self.registry), Value::Table(self.helpers)],
+            &[
+                Value::Table(self.registry),
+                Value::Table(self.helpers),
+                vm.rooted(catalog)?,
+            ],
             Activate {
                 scene: screen.id,
                 context: context.clone(),
@@ -383,7 +388,8 @@ fn activate(call: &mut HostCall<'_>) -> Result<(), Error> {
             }
             let wrapper_initials = song_capture::wrapper_initials(call, roots)?;
             let foreground_beats = baked_foreground_beats(call, roots, &data.context)?;
-            let options = read_options(call, globals, &data.context)?;
+            let catalog = table(call, call.captures()[2])?;
+            let options = read_options(call, globals, catalog, &data.context)?;
             *data.output.lock().unwrap() = Some(SongActivation {
                 initialized_globals: initialized,
                 wrapper_initials,
@@ -518,20 +524,28 @@ fn startup_tree(
 fn read_options(
     call: &mut HostCall<'_>,
     globals: TableId,
+    catalog: TableId,
     context: &SongLuaCompileContext,
 ) -> Result<SongLuaStartup, Error> {
     let mut options = SongLuaStartup::default();
+    let players = get_static(call, catalog, b"player_options")?;
+    let players = table(call, players)?;
     for (i, key) in crate::SONG_LUA_PLAYER_OPTIONS_KEYS.iter().enumerate() {
         if !context.players[i].enabled {
             continue;
         }
-        let table = sprites::field(call, globals, key)?;
-        call.with_roots(&[table], |call| {
-            let value = get_static(
-                call,
-                super::table(call, table)?,
-                b"__songlua_noteskin_override",
-            )?;
+        let song = sprites::field(call, globals, key)?;
+        call.with_roots(&[song], |call| {
+            let key = b"__songlua_noteskin_override";
+            let mut value = get_static(call, table(call, song)?, key)?;
+            // Older charts request a per-play skin through Preferred before
+            // the field is built. Keep the Lua levels independent and give
+            // any explicit Song override precedence.
+            if value == Value::Nil {
+                let levels = call.raw_table_get(players, Value::Number((i + 1) as f64))?;
+                let preferred = call.raw_table_get(table(call, levels)?, Value::Number(1.0))?;
+                value = get_static(call, table(call, preferred)?, key)?;
+            }
             options.noteskins[i] = initial_state::value_text(call, value)?;
             Ok(())
         })?;
