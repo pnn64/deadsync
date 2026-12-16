@@ -39,6 +39,7 @@ impl SongRuntime {
             &mut self.vm,
             screen,
             context,
+            self.catalog,
             self.screen.state.clone(),
         )?;
         if !(context.live && context.defer_initial_live_update) {
