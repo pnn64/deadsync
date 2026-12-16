@@ -13010,6 +13010,9 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         "compose_flat_note_layer(",
         "MineLayerRequest",
         "compose_flat_mine_layers(",
+        "ExplosionComposeRequest",
+        "ExplosionRotation",
+        "compose_explosion_layers(",
         "compose_notefield_feedback(",
         "compose_notefield_field(",
         "NotefieldFieldFrameView {",
@@ -13075,15 +13078,7 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         ),
         (
             "crates/deadsync-notefield/src/notes.rs",
-            "pub struct MineLayerRequest",
-        ),
-        (
-            "crates/deadsync-notefield/src/notes.rs",
             "pub fn compose_flat_note_layer",
-        ),
-        (
-            "crates/deadsync-notefield/src/notes.rs",
-            "pub fn compose_flat_mine_layers",
         ),
         (
             "crates/deadsync-notefield/src/frame_feedback.rs",
@@ -13328,7 +13323,7 @@ fn combo_presentation_stays_on_the_direct_hud_path() {
 }
 
 #[test]
-fn simply_love_note_layers_use_canonical_notefield_owner() {
+fn simply_love_note_and_mine_layers_use_canonical_notefield_owner() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = read_source(root.join(
         "crates/deadsync-theme-simply-love/src/screens/components/gameplay/notefield/mod.rs",
@@ -13341,12 +13336,6 @@ fn simply_love_note_layers_use_canonical_notefield_owner() {
         assert!(
             canonical.contains(definition),
             "canonical note-layer owner is missing {definition}"
-        );
-    }
-    for delegation in ["NoteLayerRequest {", "compose_flat_note_layer("] {
-        assert!(
-            !theme.contains(delegation),
-            "Simply Love must not import low-level note-layer API {delegation}"
         );
     }
     for retired_public_seam in [
@@ -13364,6 +13353,7 @@ fn simply_love_note_layers_use_canonical_notefield_owner() {
         "fn push_note_glow_actor",
         "compose_note_glow(",
         "noteskin_model_actor_from_draw_cached",
+        ".source.frame_count()",
     ] {
         assert!(
             !theme.contains(old_definition),
@@ -13379,46 +13369,6 @@ fn simply_love_note_layers_use_canonical_notefield_owner() {
 }
 
 #[test]
-fn simply_love_mine_layers_use_canonical_notefield_owner() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let theme = read_source(root.join(
-        "crates/deadsync-theme-simply-love/src/screens/components/gameplay/notefield/mod.rs",
-    ))
-    .expect("Simply Love notefield adapter should be readable");
-    let canonical = read_source(root.join("crates/deadsync-notefield/src/notes.rs"))
-        .expect("canonical note composer should be readable");
-    let contract = read_source(root.join("crates/deadsync-noteskin/src/sprite.rs"))
-        .expect("noteskin slot contract should be readable");
-    let assets = read_source(root.join("crates/deadsync-assets/src/noteskin/texture.rs"))
-        .expect("asset-backed noteskin slot should be readable");
-
-    for definition in ["struct MineLayerRequest", "fn compose_flat_mine_layers"] {
-        assert!(
-            canonical.contains(definition),
-            "canonical mine-layer owner is missing {definition}"
-        );
-    }
-    for delegation in ["MineLayerRequest {", "compose_flat_mine_layers("] {
-        assert!(
-            !theme.contains(delegation),
-            "Simply Love must not import low-level mine-layer API {delegation}"
-        );
-    }
-    assert!(
-        !theme.contains(".source.frame_count()"),
-        "Simply Love must not inspect concrete mine sprite sources"
-    );
-    assert!(contract.contains("fn frame_count(&self) -> usize"));
-    assert!(assets.contains("self.source.frame_count()"));
-    for concrete in ["deadsync_assets", "TextureKeyHandle", "texture_key_handle"] {
-        assert!(
-            !canonical.contains(concrete),
-            "canonical mine-layer composition imports concrete asset token {concrete}"
-        );
-    }
-}
-
-#[test]
 fn simply_love_explosion_layers_use_canonical_notefield_owner() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = read_source(root.join(
@@ -13429,39 +13379,9 @@ fn simply_love_explosion_layers_use_canonical_notefield_owner() {
         .expect("canonical explosion composer should be readable");
     let frame = read_source(root.join("crates/deadsync-notefield/src/frame_feedback.rs"))
         .expect("canonical feedback-frame composer should be readable");
-    let field = read_source(root.join("crates/deadsync-notefield/src/field_frame.rs"))
-        .expect("canonical field-frame composer should be readable");
-    let contract = read_source(root.join("crates/deadsync-noteskin/src/sprite.rs"))
-        .expect("noteskin slot contract should be readable");
-    let assets = read_source(root.join("crates/deadsync-assets/src/noteskin/texture.rs"))
-        .expect("asset-backed noteskin slot should be readable");
 
-    for definition in [
-        "pub(crate) enum ExplosionRotation",
-        "pub(crate) struct ExplosionComposeRequest",
-        "pub(crate) fn compose_explosion_layers",
-    ] {
-        assert!(
-            canonical.contains(definition),
-            "canonical explosion owner is missing {definition}"
-        );
-    }
-    assert!(!theme.contains("notefield_scratch.compose("));
-    assert!(field.contains("NotefieldFieldFrameView {"));
-    assert!(field.contains("NotefieldFeedbackFrameView::from_gameplay("));
-    assert!(!theme.contains("compose_notefield_field("));
-    assert!(!theme.contains("compose_notefield_feedback("));
-    for low_level in [
-        "ExplosionComposeRequest",
-        "ExplosionRotation",
-        "compose_explosion_layers(",
-    ] {
-        assert!(
-            !theme.contains(low_level),
-            "Simply Love still imports low-level explosion API {low_level}"
-        );
-    }
     for old_emission in [
+        "notefield_scratch.compose(",
         "layer.animation.state_at",
         "glow_strength",
         ".source.is_beat_based()",
@@ -13471,8 +13391,6 @@ fn simply_love_explosion_layers_use_canonical_notefield_owner() {
             "Simply Love reintroduced explosion actor logic {old_emission}"
         );
     }
-    assert!(contract.contains("fn animation_is_beat_based(&self) -> bool"));
-    assert!(assets.contains("self.source.is_beat_based()"));
     for concrete in ["deadsync_assets", "TextureKeyHandle", "texture_key_handle"] {
         assert!(
             !canonical.contains(concrete) && !frame.contains(concrete),
@@ -13836,6 +13754,8 @@ fn canonical_notefield_keeps_internal_composition_helpers_crate_private() {
         ("feedback.rs", "fn judgment_actor_zoom"),
         ("feedback.rs", "fn tap_judgment_rows"),
         ("feedback.rs", "const fn hold_glow_color"),
+        ("notes.rs", "struct MineLayerRequest"),
+        ("notes.rs", "fn compose_flat_mine_layers"),
         ("explosions.rs", "enum ExplosionRotation"),
         ("explosions.rs", "struct ExplosionComposeRequest"),
         ("explosions.rs", "fn compose_explosion_layers"),

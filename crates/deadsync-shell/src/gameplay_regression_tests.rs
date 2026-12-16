@@ -2801,6 +2801,168 @@ end
         );
     }
 
+    fn animated_field_slot(
+        key: &'static str,
+        frame_count: usize,
+        rate: noteskin::AnimationRate,
+    ) -> noteskin::SpriteSlot {
+        use std::sync::atomic::AtomicU64;
+
+        let mut slot = noteskin::test_model_slot();
+        slot.model = None;
+        slot.def.size = [64; 2];
+        let texel_scale = [1.0 / 256.0, 1.0 / 64.0];
+        slot.source = Arc::new(noteskin::SpriteSource::Animated {
+            texture_key: Arc::from(key),
+            tex_dims: (256, 64),
+            texel_scale,
+            frame_size: [64; 2],
+            grid: (4, 1),
+            frame_count,
+            frame_indices: None,
+            rate,
+            frame_durations: None,
+            frame_timing: None,
+            uv_cache: deadsync_noteskin::SpriteAnimatedUvCache::new(
+                texel_scale,
+                &slot.def,
+                [64; 2],
+                [4, 1],
+                frame_count,
+                false,
+            ),
+            cached_handle: AtomicU64::new(deadlib_render_core::INVALID_TEXTURE_HANDLE),
+            cached_generation: AtomicU64::new(u64::MAX),
+            cached_actor_texture: AtomicU64::new(0),
+        });
+        slot
+    }
+
+    #[test]
+    fn mine_and_explosion_layers_follow_selected_noteskin_frames_and_clocks() {
+        use noteskin::AnimationRate::{FramesPerBeat, FramesPerSecond};
+
+        let simfile = write_fixture(
+            "mine-explosion-frames",
+            "#TITLE:Mine and explosion layers;\n#BPMS:0=120;\n#NOTEDATA:;\n\
+             #STEPSTYPE:dance-single;\n#DIFFICULTY:Challenge;\n#METER:8;\n\
+             #NOTES:\n1000\n0000\n0000\nMM00\n,\n0000\n0010\n0000\n0001\n;\n",
+        );
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                let metrics = space::Metrics::centered(640.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(640, 480);
+                let profiles = std::array::from_fn(|_| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("lambda"),
+                    scroll_speed: ScrollSpeedSetting::XMod(1.0),
+                    ..Default::default()
+                });
+                let mut state = build_test_state(
+                    &simfile,
+                    GameplayViewport::new(640.0, 480.0),
+                    GameplaySession::default(),
+                    profiles,
+                );
+                let base = state.noteskin_assets.noteskin[0].as_deref().unwrap();
+                let mut mines = base.clone();
+                let mut hits = base.clone();
+                let still = |key| animated_field_slot(key, 1, FramesPerSecond(4.0));
+                let mut animated = animated_field_slot("animated-fill", 4, FramesPerSecond(4.0));
+                animated.actor_frame_child = true;
+                mines.mine_layers[0] = Arc::from([still("static-fill"), still("static-rim")]);
+                mines.mine_layers[1] = Arc::from([animated, still("animated-rim")]);
+                mines.mine_fill_slots[0] = Some(still("static-gradient"));
+                mines.mine_fill_slots[1] = Some(still("animated-gradient"));
+                mines.mine_hit_explosion = Some(noteskin::TapExplosion::from_single(
+                    animated_field_slot("mine-hit", 4, FramesPerBeat(4.0)),
+                    Default::default(),
+                ));
+                let mut animation = noteskin::ExplosionAnimation::default();
+                animation.segments[0].duration = 1.0;
+                let mut hit = noteskin::TapExplosion::from_single(
+                    animated_field_slot("hit-beat", 4, FramesPerBeat(4.0)),
+                    animation.clone(),
+                );
+                hit.layers = Arc::from([
+                    hit.layers[0].clone(),
+                    deadsync_noteskin::TapExplosionLayer {
+                        slot: animated_field_slot("hit-time", 4, FramesPerSecond(4.0)),
+                        animation,
+                    },
+                ]);
+                hits.tap_explosions_by_col.clear();
+                hits.tap_explosions = deadsync_noteskin::TapExplosionMap::from([("W1", hit)]);
+                state.noteskin_assets.mine_noteskin[0] = Some(Arc::new(mines));
+                state.noteskin_assets.tap_explosion_noteskin[0] = Some(Arc::new(hits));
+
+                let assets = fixture_assets();
+                let mut actors = Vec::new();
+                let mut cache = compose::TextLayoutCache::default();
+                let mut scratch = compose::ComposeScratch::default();
+                // At 120 BPM the tap starts at beat 1.75, or 0.875 seconds.
+                // Sample inside each cell, away from frame boundaries. The mine uses
+                // screen time for its fill and the absolute beat for its explosion.
+                for (time, fill, mine_hit, tap_beat, tap_time) in
+                    [(1.05, 2, 0, 1, 0), (1.30, 3, 2, 3, 1)]
+                {
+                    set_fixture_time(&mut state, time);
+                    state.boundary.total_elapsed_in_screen = 9.5 + time;
+                    state.trigger_mine_explosion(3);
+                    state.display.visual_feedback.set_tap_explosion_for_test(
+                        2,
+                        Some(deadsync_gameplay::ActiveTapExplosion {
+                            window: "W1",
+                            bright: false,
+                            elapsed: time - 0.875,
+                            duration: 1.0,
+                            start_beat: 1.75,
+                            effect_started_at_screen_s: 10.375,
+                        }),
+                    );
+                    let frame = compose_fixture_frame(
+                        &mut state,
+                        &assets,
+                        &metrics,
+                        &mut actors,
+                        &mut cache,
+                        &mut scratch,
+                    );
+                    let check_cells = |key: &str, expected: &[usize]| {
+                        let handle = FIXTURE_TEXTURES.texture_handle(key);
+                        let mut cells = Vec::new();
+                        for op in &frame.ops {
+                            let DrawOp::Sprite(run) = op else { continue };
+                            if run.texture_handle != handle {
+                                continue;
+                            }
+                            for sprite in &frame.sprite_instances[run.instance_start as usize
+                                ..(run.instance_start + run.instance_count) as usize]
+                            {
+                                let center = sprite.uv_offset[0] + sprite.uv_scale[0] * 0.5;
+                                cells.push((center * 4.0).floor() as usize);
+                            }
+                        }
+                        assert_eq!(cells, expected, "{key} at {time}s");
+                    };
+                    check_cells("static-fill", &[]);
+                    check_cells("static-gradient", &[0]);
+                    check_cells("static-rim", &[0]);
+                    check_cells("animated-gradient", &[]);
+                    check_cells("animated-fill", &[fill]);
+                    check_cells("animated-rim", &[0]);
+                    check_cells("mine-hit", &[mine_hit]);
+                    check_cells("hit-beat", &[tap_beat]);
+                    check_cells("hit-time", &[tap_time]);
+                }
+            },
+        );
+    }
+
     fn generated_hold_mine_simfile() -> &'static str {
         r#"#VERSION:0.83;
 #TITLE:F0 Hold Mine;
