@@ -378,3 +378,91 @@ fn crossfade_preserves_original_float_formula_across_pcm_range() {
         assert_eq!(actual.to_bits(), (b - a).mul_add(weight, a).to_bits());
     }
 }
+
+#[test]
+fn correlation_simd_and_scalar_backends_agree_across_amplitude_modes() {
+    // Exercise all three AVX2 span modes (<= 8_191, 8_192..=32_767, > 32_767),
+    // odd/boundary pattern lengths, exact ties, tight-bound filtering, and
+    // the SSE2 and scalar exact-PCM backends directly.
+    for len in [8usize, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 330, 360] {
+        for (div, seed) in [(16i16, 1u32), (3, 2), (1, 3), (16, 4), (3, 5), (1, 6)] {
+            let mut buffer: Vec<i16> = noise(len + 97, seed).into_iter().map(|v| v / div).collect();
+            let pattern: Vec<i16> = noise(len, seed + 50).into_iter().map(|v| v / div).collect();
+            if seed >= 4 {
+                // Plant a near-match early and an exact match near the end to
+                // test the tight-bound pre-filter across all amplitude modes.
+                buffer[13..13 + len].copy_from_slice(&pattern);
+                buffer[13] ^= 1;
+                if seed == 6 {
+                    buffer[89..89 + len].copy_from_slice(&pattern);
+                }
+            }
+            let expected = reference(&buffer, &pattern);
+            assert_eq!(
+                find_closest_match_pcm_scalar(&buffer, &pattern),
+                Some(expected),
+                "scalar len={len} div={div} seed={seed}"
+            );
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if std::arch::is_x86_feature_detected!("sse2") {
+                // SAFETY: SSE2 detected and len >= 8.
+                assert_eq!(
+                    unsafe { find_closest_match_pcm_sse2(&buffer, &pattern) },
+                    Some(expected),
+                    "sse2 len={len} div={div} seed={seed}"
+                );
+            }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if len >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected and len >= 16.
+                assert_eq!(
+                    unsafe { find_closest_match_pcm_avx2(&buffer, &pattern) },
+                    Some(expected),
+                    "avx2 len={len} div={div} seed={seed}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn deinterleave_sse2_fallback_matches_scalar() {
+    if !std::arch::is_x86_feature_detected!("sse2") {
+        return;
+    }
+    for frames in [0usize, 1, 7, 8, 9, 15, 16, 17, 65, 137] {
+        // Stereo SSE2
+        let stereo = noise(frames * 2, 101);
+        let mut l = vec![0i16; frames];
+        let mut r = vec![0i16; frames];
+        // SAFETY: SSE2 detected; slices sized to `frames`.
+        let done = unsafe {
+            deinterleave_stereo_sse2(stereo.as_ptr(), l.as_mut_ptr(), r.as_mut_ptr(), frames)
+        };
+        for i in 0..done {
+            assert_eq!(l[i], stereo[i * 2], "stereo L frames={frames} i={i}");
+            assert_eq!(r[i], stereo[i * 2 + 1], "stereo R frames={frames} i={i}");
+        }
+        // 6ch / 8ch / 16ch SSE2
+        fn check_fixed<const C: usize>(frames: usize) {
+            let input = noise(frames * C, 200 + C as u32);
+            let mut planes = vec![vec![0i16; frames]; C];
+            let dsts: [*mut i16; C] = std::array::from_fn(|c| planes[c].as_mut_ptr());
+            // SAFETY: SSE2 detected; pointers valid for `frames`.
+            let done = unsafe { deinterleave_fixed_sse2::<C>(input.as_ptr(), &dsts, frames) };
+            for f in 0..done {
+                for c in 0..C {
+                    assert_eq!(
+                        planes[c][f],
+                        input[f * C + c],
+                        "{C}ch frames={frames} f={f} c={c}"
+                    );
+                }
+            }
+        }
+        check_fixed::<6>(frames);
+        check_fixed::<8>(frames);
+        check_fixed::<16>(frames);
+    }
+}

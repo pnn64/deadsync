@@ -1,9 +1,5 @@
 //! Borrowed metadata keeps application, reserved blocks, and tag bytes intact.
-use crate::{
-    Error, Limits,
-    bitstream::{BitReader, BitWriter},
-    reserve,
-};
+use crate::{Error, Limits, bitstream::BitReader, reserve};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StreamInfo {
@@ -58,21 +54,18 @@ impl StreamInfo {
     }
     pub fn encode(&self) -> Result<[u8; 34], Error> {
         self.validate()?;
-        let mut w = BitWriter::new();
-        for (x, n) in [
-            (self.min_block_size as u64, 16),
-            (self.max_block_size as u64, 16),
-            (self.min_frame_size as u64, 24),
-            (self.max_frame_size as u64, 24),
-            (self.sample_rate as u64, 20),
-            (self.channels as u64 - 1, 3),
-            (self.bits_per_sample as u64 - 1, 5),
-            (self.total_samples, 36),
-        ] {
-            w.write(x, n)?;
-        }
-        let mut result = [0; 34];
-        result[..18].copy_from_slice(w.as_bytes());
+        let mut result = [0u8; 34];
+        result[0..2].copy_from_slice(&self.min_block_size.to_be_bytes());
+        result[2..4].copy_from_slice(&self.max_block_size.to_be_bytes());
+        let min_f = self.min_frame_size.to_be_bytes();
+        result[4..7].copy_from_slice(&min_f[1..4]);
+        let max_f = self.max_frame_size.to_be_bytes();
+        result[7..10].copy_from_slice(&max_f[1..4]);
+        let packed = (u64::from(self.sample_rate) << 44)
+            | (u64::from(self.channels - 1) << 41)
+            | (u64::from(self.bits_per_sample - 1) << 36)
+            | self.total_samples;
+        result[10..18].copy_from_slice(&packed.to_be_bytes());
         result[18..].copy_from_slice(&self.md5);
         Ok(result)
     }
