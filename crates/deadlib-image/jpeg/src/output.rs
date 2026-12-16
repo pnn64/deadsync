@@ -109,6 +109,31 @@ impl<S: Sink> Output<S> {
         self.bytes.push(bytes)
     }
 
+    /// Pre-reserve output capacity up to `self.limit` when writing to an owning buffer.
+    /// Never fails with `LimitExceeded`; tight limits still enforce on actual writes.
+    pub fn reserve_hint(&mut self, additional: usize) -> Result<()> {
+        if !S::RETAINS_OUTPUT || additional == 0 {
+            return Ok(());
+        }
+        let headroom = self.limit.saturating_sub(self.bytes.len());
+        let want = additional.min(headroom);
+        if want != 0 {
+            self.bytes.reserve(want, self.limit)?;
+        }
+        Ok(())
+    }
+
+    pub fn bit_stream(&mut self) -> BitStream<'_, S> {
+        debug_assert_eq!(self.bits, 0);
+        BitStream {
+            out: self,
+            buf: 0,
+            bits: 0,
+            stage: [0u8; 512],
+            len: 0,
+        }
+    }
+
     pub fn marker(&mut self, marker: u8) -> Result<()> {
         self.raw(&[0xff, marker])
     }
@@ -194,5 +219,109 @@ impl<S: Sink> Output<S> {
         }
         self.buffer = 0;
         Ok(())
+    }
+}
+
+/// Register-resident 64-bit Huffman bit writer with stack staging and branchless
+/// SWAR 4-byte `0xFF` stuffing detection. Works identically for `Vec<u8>` and
+/// bounded streaming `Sink`s.
+pub(crate) struct BitStream<'a, S: Sink> {
+    out: &'a mut Output<S>,
+    buf: u64,
+    bits: u32,
+    stage: [u8; 512],
+    len: usize,
+}
+
+impl<S: Sink> BitStream<'_, S> {
+    /// Append `n` bits (`1 <= n <= 31`, `value < (1 << n)`).
+    #[inline(always)]
+    pub fn put_bits(&mut self, value: u64, n: u32) -> Result<()> {
+        debug_assert!(n <= 31 && (n == 0 || value < (1u64 << n)));
+        self.buf = (self.buf << n) | value;
+        self.bits += n;
+        if self.bits >= 32 {
+            self.bits -= 32;
+            let w = (self.buf >> self.bits) as u32;
+            let inv = !w;
+            if (inv.wrapping_sub(0x0101_0101) & !inv & 0x8080_8080) == 0 {
+                self.stage[self.len..self.len + 4].copy_from_slice(&w.to_be_bytes());
+                self.len += 4;
+            } else {
+                self.push_stuffed_word(w);
+            }
+            if self.len >= 504 {
+                self.flush_stage()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_stuffed_word(&mut self, w: u32) {
+        for byte in w.to_be_bytes() {
+            self.stage[self.len] = byte;
+            self.len += 1;
+            if byte == 0xff {
+                self.stage[self.len] = 0;
+                self.len += 1;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_stage(&mut self) -> Result<()> {
+        if self.len != 0 {
+            self.out.raw(&self.stage[..self.len])?;
+            self.len = 0;
+        }
+        Ok(())
+    }
+
+    fn drain_bits_and_pad(&mut self) -> Result<()> {
+        if self.len >= 496 {
+            self.flush_stage()?;
+        }
+        while self.bits >= 8 {
+            self.bits -= 8;
+            let byte = (self.buf >> self.bits) as u8;
+            self.stage[self.len] = byte;
+            self.len += 1;
+            if byte == 0xff {
+                self.stage[self.len] = 0;
+                self.len += 1;
+            }
+        }
+        if self.bits > 0 {
+            let pad = 8 - self.bits;
+            let byte = (((self.buf << pad) | ((1u64 << pad) - 1)) & 0xff) as u8;
+            self.stage[self.len] = byte;
+            self.len += 1;
+            if byte == 0xff {
+                self.stage[self.len] = 0;
+                self.len += 1;
+            }
+            self.bits = 0;
+        }
+        self.buf = 0;
+        Ok(())
+    }
+
+    pub fn restart(&mut self, index: u8) -> Result<()> {
+        self.drain_bits_and_pad()?;
+        if self.len >= 510 {
+            self.flush_stage()?;
+        }
+        self.stage[self.len] = 0xff;
+        self.stage[self.len + 1] = 0xd0 + index;
+        self.len += 2;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        self.drain_bits_and_pad()?;
+        self.flush_stage()
     }
 }

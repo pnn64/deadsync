@@ -128,8 +128,9 @@ impl<W: Write> StreamEncoder<W> {
         options: crate::EncodeOptions<'_>,
         metadata: crate::MetadataOptions<'_>,
     ) -> WriteResult<usize> {
-        let image = crate::quantize(input, options)?;
-        self.encode_coefficients(&image, options.coding, metadata)
+        self.emit(|sink| {
+            crate::pixel_encode::write_samples_with_sink(input, options, metadata, sink)
+        })
     }
     /// Convert a shared image through the raster DCT encoding path.
     pub fn encode_image(

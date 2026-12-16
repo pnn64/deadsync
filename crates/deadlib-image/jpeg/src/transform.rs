@@ -1,6 +1,7 @@
 // A separable orthonormal IDCT with Q20 cosine factors. The first pass retains
 // four fractional bits; all accumulators are i64. For i16 coefficients and u16
 // quantizers even adversarial blocks stay within i64 at both stages.
+#[cfg(test)]
 const BASIS: [[i64; 8]; 8] = [
     [
         370728, 514214, 484379, 435930, 370728, 291279, 200636, 102284,
@@ -408,29 +409,184 @@ fn fdct_inner(
     out
 }
 
+/// Precomputed Q20 FDCT quantization parameters for exact 32-bit reciprocal
+/// division on 8-bit and 12-bit blocks.
+///
+/// For any non-negative integer `N` and `q >= 1`:
+///   `floor((N + q * 2^23) / (q * 2^24)) == floor(((N >> 23) + q) / (2 * q))`
+/// For 8-bit (`A <= 1681`) and 12-bit (`A <= 26904`) blocks and all `q in 1..=65535`,
+/// `((A + q) * ceil(2^32 / (2*q))) >> 32` is exact with zero correction step.
+#[derive(Clone, Copy)]
+pub(crate) struct FdctQuant {
+    pub(crate) quant: [u16; 64],
+    pub(crate) q_even: [[u64; 4]; 8],
+    pub(crate) q_odd: [[u64; 4]; 8],
+    pub(crate) recip_even: [[u64; 4]; 8],
+    pub(crate) recip_odd: [[u64; 4]; 8],
+}
+
+impl FdctQuant {
+    pub(crate) fn new(quant: &[u16; 64]) -> Self {
+        let mut q_even = [[0u64; 4]; 8];
+        let mut q_odd = [[0u64; 4]; 8];
+        let mut recip_even = [[0u64; 4]; 8];
+        let mut recip_odd = [[0u64; 4]; 8];
+        for v in 0..8 {
+            for lane in 0..4 {
+                let qe = u64::from(quant[v * 8 + lane * 2]);
+                let qo = u64::from(quant[v * 8 + lane * 2 + 1]);
+                q_even[v][lane] = qe;
+                q_odd[v][lane] = qo;
+                recip_even[v][lane] = (1u64 << 32).div_ceil(2 * qe);
+                recip_odd[v][lane] = (1u64 << 32).div_ceil(2 * qo);
+            }
+        }
+        Self {
+            quant: *quant,
+            q_even,
+            q_odd,
+            recip_even,
+            recip_odd,
+        }
+    }
+}
+
+/// Exact Q20 8-bit FDCT + quantization directly from an 8x8 strided byte block.
+#[inline]
+pub(crate) fn fdct8_strided(src: &[u8], stride: usize, quant: &FdctQuant) -> [i16; 64] {
+    let mut out = [0i16; 64];
+    if crate::simd::fdct8_strided(src, stride, quant, &mut out) {
+        return out;
+    }
+    fdct8_strided_scalar(src, stride, quant)
+}
+
+/// Exact Q20 12-bit FDCT + quantization directly from an 8x8 strided u16 block.
+#[inline]
+pub(crate) fn fdct12_strided(src: &[u16], stride: usize, quant: &FdctQuant) -> [i16; 64] {
+    let mut out = [0i16; 64];
+    if crate::simd::fdct12_strided(src, stride, quant, &mut out) {
+        return out;
+    }
+    fdct12_strided_scalar(src, stride, quant)
+}
+
+#[inline(always)]
+fn quantize_fast_exact(sum: i64, q: u64, recip: u64) -> i16 {
+    let a = sum.unsigned_abs() >> 23;
+    let quot = (((a + q) * recip) >> 32) as i64;
+    (if sum < 0 { -quot } else { quot }) as i16
+}
+
+fn fdct8_strided_scalar(src: &[u8], stride: usize, quant: &FdctQuant) -> [i16; 64] {
+    let first = src[0];
+    let mut constant = true;
+    for y in 0..8 {
+        if src[y * stride..y * stride + 8].iter().any(|&v| v != first) {
+            constant = false;
+            break;
+        }
+    }
+    if constant {
+        let dc = (i64::from(first) - 128) * 8;
+        let q = i64::from(quant.quant[0]);
+        let mut out = [0i16; 64];
+        out[0] = (dc.signum() * ((dc.abs() + q / 2) / q)) as i16;
+        return out;
+    }
+    let mut tmp = [[0i64; 8]; 8];
+    for y in 0..8 {
+        let row = &src[y * stride..y * stride + 8];
+        let sums = forward_line(core::array::from_fn(|x| i64::from(row[x]) - 128));
+        for (u, sum) in sums.into_iter().enumerate() {
+            tmp[y][u] = (sum + (1 << 15)) >> 16;
+        }
+    }
+    let mut out = [0i16; 64];
+    for u in 0..8 {
+        let sums = forward_line(core::array::from_fn(|y| tmp[y][u]));
+        let lane = u >> 1;
+        let odd = u & 1 != 0;
+        for (v, sum) in sums.into_iter().enumerate() {
+            let (q, r) = if odd {
+                (quant.q_odd[v][lane], quant.recip_odd[v][lane])
+            } else {
+                (quant.q_even[v][lane], quant.recip_even[v][lane])
+            };
+            out[v * 8 + u] = quantize_fast_exact(sum, q, r);
+        }
+    }
+    out
+}
+
+fn fdct12_strided_scalar(src: &[u16], stride: usize, quant: &FdctQuant) -> [i16; 64] {
+    let first = src[0];
+    let mut constant = true;
+    for y in 0..8 {
+        if src[y * stride..y * stride + 8].iter().any(|&v| v != first) {
+            constant = false;
+            break;
+        }
+    }
+    if constant {
+        let dc = (i64::from(first) - 2048) * 8;
+        let q = i64::from(quant.quant[0]);
+        let mut out = [0i16; 64];
+        out[0] = (dc.signum() * ((dc.abs() + q / 2) / q)) as i16;
+        return out;
+    }
+    let mut tmp = [[0i64; 8]; 8];
+    for y in 0..8 {
+        let row = &src[y * stride..y * stride + 8];
+        let sums = forward_line(core::array::from_fn(|x| i64::from(row[x]) - 2048));
+        for (u, sum) in sums.into_iter().enumerate() {
+            tmp[y][u] = (sum + (1 << 15)) >> 16;
+        }
+    }
+    let mut out = [0i16; 64];
+    for u in 0..8 {
+        let sums = forward_line(core::array::from_fn(|y| tmp[y][u]));
+        let lane = u >> 1;
+        let odd = u & 1 != 0;
+        for (v, sum) in sums.into_iter().enumerate() {
+            let (q, r) = if odd {
+                (quant.q_odd[v][lane], quant.recip_odd[v][lane])
+            } else {
+                (quant.q_even[v][lane], quant.recip_even[v][lane])
+            };
+            out[v * 8 + u] = quantize_fast_exact(sum, q, r);
+        }
+    }
+    out
+}
+
 /// The Q20 basis is symmetric for even frequencies and antisymmetric for odd
-/// frequencies. Pairing mirrored samples halves the multiplies in both DCT
-/// passes without changing the exact integer result or either rounding point.
+/// frequencies. Factoring identical magnitudes further halves even-frequency
+/// multiplies without changing the exact integer result or rounding points.
 #[inline(always)]
 fn forward_line(input: [i64; 8]) -> [i64; 8] {
-    let pairs = [
-        [
-            input[0] + input[7],
-            input[1] + input[6],
-            input[2] + input[5],
-            input[3] + input[4],
-        ],
-        [
-            input[0] - input[7],
-            input[1] - input[6],
-            input[2] - input[5],
-            input[3] - input[4],
-        ],
-    ];
-    core::array::from_fn(|u| {
-        let x = &pairs[u & 1];
-        x[0] * BASIS[0][u] + x[1] * BASIS[1][u] + x[2] * BASIS[2][u] + x[3] * BASIS[3][u]
-    })
+    let p0 = input[0] + input[7];
+    let p1 = input[1] + input[6];
+    let p2 = input[2] + input[5];
+    let p3 = input[3] + input[4];
+    let m0 = input[0] - input[7];
+    let m1 = input[1] - input[6];
+    let m2 = input[2] - input[5];
+    let m3 = input[3] - input[4];
+    let s03 = p0 + p3;
+    let s12 = p1 + p2;
+    let d03 = p0 - p3;
+    let d12 = p1 - p2;
+    [
+        (s03 + s12) * 370_728,
+        m0 * 514_214 + m1 * 435_930 + m2 * 291_279 + m3 * 102_284,
+        d03 * 484_379 + d12 * 200_636,
+        m0 * 435_930 - m1 * 102_284 - m2 * 514_214 - m3 * 291_279,
+        (s03 - s12) * 370_728,
+        m0 * 291_279 - m1 * 514_214 + m2 * 102_284 + m3 * 435_930,
+        d03 * 200_636 - d12 * 484_379,
+        m0 * 102_284 - m1 * 291_279 + m2 * 435_930 - m3 * 514_214,
+    ]
 }
 
 #[cfg(test)]
@@ -745,6 +901,101 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fast_exact_fdct_matches_reference_across_precisions_strides_and_quantizers() {
+        let mut state = 0x7a31_9c5du32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        // Exhaustively verify the 32-bit exact reciprocal identity for all q in 1..=65535
+        // at extreme 8-bit and 12-bit boundaries.
+        for q in 1u16..=u16::MAX {
+            let d = 2 * u64::from(q);
+            let r = (1u64 << 32).div_ceil(d);
+            for a in [
+                0u64,
+                1,
+                u64::from(q).saturating_sub(1),
+                u64::from(q),
+                u64::from(q).saturating_add(1),
+                1681,
+                26_904,
+            ] {
+                if a > 26_904 {
+                    continue;
+                }
+                let exact = (a + u64::from(q)) / d;
+                let fast = ((a + u64::from(q)) * r) >> 32;
+                assert_eq!(fast, exact, "q={q} a={a}");
+            }
+        }
+        // Differential test for 8-bit and 12-bit AVX2 and portable strided FDCT.
+        for case in 0..1000 {
+            let quant: [u16; 64] = core::array::from_fn(|i| match (case + i) % 9 {
+                0 => 1,
+                1 => 2,
+                2 => 3,
+                3 => 255,
+                4 => 256,
+                5 => 32767,
+                6 => u16::MAX,
+                _ => (next() as u16).max(1),
+            });
+            let fq = FdctQuant::new(&quant);
+            let stride = 8 + (case % 17);
+
+            // 8-bit
+            let mut s8_u16 = [0u16; 64];
+            let mut buf8 = vec![0x55u8; stride * 8];
+            let fill_const = case % 11 == 0;
+            let const_val = (next() & 0xff) as u8;
+            for y in 0..8 {
+                for x in 0..8 {
+                    let v = if fill_const {
+                        const_val
+                    } else if case % 13 == 0 {
+                        if (x + y) & 1 == 0 { 0 } else { 255 }
+                    } else {
+                        (next() & 0xff) as u8
+                    };
+                    s8_u16[y * 8 + x] = u16::from(v);
+                    buf8[y * stride + x] = v;
+                }
+            }
+            let expected8 = fdct(&s8_u16, &quant, 8);
+            let got8 = fdct8_strided(&buf8, stride, &fq);
+            let port8 = crate::simd::portable(|| fdct8_strided(&buf8, stride, &fq));
+            assert_eq!(got8, expected8, "8-bit AVX2 mismatch case={case}");
+            assert_eq!(port8, expected8, "8-bit portable mismatch case={case}");
+
+            // 12-bit
+            let mut s12 = [0u16; 64];
+            let mut buf12 = vec![0x555u16; stride * 8];
+            let const12 = (next() & 0xfff) as u16;
+            for y in 0..8 {
+                for x in 0..8 {
+                    let v = if fill_const {
+                        const12
+                    } else if case % 13 == 0 {
+                        if (x + y) & 1 == 0 { 0 } else { 4095 }
+                    } else {
+                        (next() & 0xfff) as u16
+                    };
+                    s12[y * 8 + x] = v;
+                    buf12[y * stride + x] = v;
+                }
+            }
+            let expected12 = fdct(&s12, &quant, 12);
+            let got12 = fdct12_strided(&buf12, stride, &fq);
+            let port12 = crate::simd::portable(|| fdct12_strided(&buf12, stride, &fq));
+            assert_eq!(got12, expected12, "12-bit AVX2 mismatch case={case}");
+            assert_eq!(port12, expected12, "12-bit portable mismatch case={case}");
         }
     }
 }
