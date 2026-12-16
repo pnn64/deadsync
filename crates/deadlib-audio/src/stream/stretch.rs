@@ -36,12 +36,136 @@
 
 const WINDOW_SIZE_MS: u32 = 30;
 const I16_SCALE: f32 = 1.0 / 32768.0;
+const EXACT_F32_PCM_LIMIT: u32 = 512 * 32_768;
+const TIGHT_PCM_THRESHOLD: u32 = 8_192;
+/// Maximum pattern length for the signed-offset SIMD L1 accumulators.
+/// Each 16-sample vector subtracts 16 * 32_768 = 524_288 from the horizontal
+/// i32 sum; up to 4095 vectors (65_520 samples), the biased sum stays within
+/// `[-2^31 + 1, 2^31 - 1]` and never overflows `i32`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const MAX_BIASED_SIMD_LEN: usize = 65_520;
+
+#[cfg(target_arch = "x86")]
+use std::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
 
 #[inline]
 fn append_stereo_i16(left: &mut Vec<i16>, right: &mut Vec<i16>, interleaved: &[i16]) {
-    let frames = interleaved.as_chunks::<2>().0;
-    left.extend(frames.iter().map(|frame| frame[0]));
-    right.extend(frames.iter().map(|frame| frame[1]));
+    let frames = interleaved.len() / 2;
+    if frames == 0 {
+        return;
+    }
+    left.reserve(frames);
+    right.reserve(frames);
+    let l_len = left.len();
+    let r_len = right.len();
+    let src = interleaved.as_ptr();
+    // SAFETY: `reserve(frames)` ensures space for `frames` i16s beyond current len.
+    let l_dst = unsafe { left.as_mut_ptr().add(l_len) };
+    let r_dst = unsafe { right.as_mut_ptr().add(r_len) };
+
+    let mut i = 0usize;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if frames >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 detected; src has `frames * 2` readable i16s and
+            // l_dst/r_dst each have `frames` writable i16s.
+            i = unsafe { deinterleave_stereo_avx2(src, l_dst, r_dst, frames) };
+        } else if frames >= 8 && std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 detected; pointer bounds as above.
+            i = unsafe { deinterleave_stereo_sse2(src, l_dst, r_dst, frames) };
+        }
+    }
+    while i < frames {
+        // SAFETY: i < frames, so 2 * i + 1 < frames * 2 <= interleaved.len()
+        // and l_dst/r_dst have capacity for `frames` writes.
+        unsafe {
+            *l_dst.add(i) = *src.add(i * 2);
+            *r_dst.add(i) = *src.add(i * 2 + 1);
+        }
+        i += 1;
+    }
+    // SAFETY: indices `0..frames` beyond old len were initialized above.
+    unsafe {
+        left.set_len(l_len + frames);
+        right.set_len(r_len + frames);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+/// # Safety
+/// Caller must verify AVX2 support, `src` readable for `frames * 2` i16s,
+/// and `l_dst`/`r_dst` writable and non-overlapping with `src` for `frames` i16s.
+unsafe fn deinterleave_stereo_avx2(
+    src: *const i16,
+    l_dst: *mut i16,
+    r_dst: *mut i16,
+    frames: usize,
+) -> usize {
+    let shuf = _mm256_setr_epi8(
+        0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15, // low 128-bit lane
+        0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15, // high 128-bit lane
+    );
+    let mut i = 0usize;
+    while i + 16 <= frames {
+        // SAFETY: i + 16 <= frames, so 32 i16s at src + 2*i and 16 i16s at dst + i are valid.
+        let v0 = unsafe { _mm256_loadu_si256(src.add(i * 2).cast::<__m256i>()) };
+        let v1 = unsafe { _mm256_loadu_si256(src.add(i * 2 + 16).cast::<__m256i>()) };
+        let a = _mm256_shuffle_epi8(v0, shuf);
+        let b = _mm256_shuffle_epi8(v1, shuf);
+        let l = _mm256_permute4x64_epi64::<0b_11_01_10_00>(_mm256_unpacklo_epi64(a, b));
+        let r = _mm256_permute4x64_epi64::<0b_11_01_10_00>(_mm256_unpackhi_epi64(a, b));
+        unsafe {
+            _mm256_storeu_si256(l_dst.add(i).cast::<__m256i>(), l);
+            _mm256_storeu_si256(r_dst.add(i).cast::<__m256i>(), r);
+        }
+        i += 16;
+    }
+    if i + 8 <= frames {
+        let shuf128 = _mm256_castsi256_si128(shuf);
+        // SAFETY: i + 8 <= frames.
+        let v0 = unsafe { _mm_loadu_si128(src.add(i * 2).cast::<__m128i>()) };
+        let v1 = unsafe { _mm_loadu_si128(src.add(i * 2 + 8).cast::<__m128i>()) };
+        let a = _mm_shuffle_epi8(v0, shuf128);
+        let b = _mm_shuffle_epi8(v1, shuf128);
+        unsafe {
+            _mm_storeu_si128(l_dst.add(i).cast::<__m128i>(), _mm_unpacklo_epi64(a, b));
+            _mm_storeu_si128(r_dst.add(i).cast::<__m128i>(), _mm_unpackhi_epi64(a, b));
+        }
+        i += 8;
+    }
+    i
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+/// # Safety
+/// Caller must verify SSE2 support, `src` readable for `frames * 2` i16s,
+/// and `l_dst`/`r_dst` writable and non-overlapping with `src` for `frames` i16s.
+unsafe fn deinterleave_stereo_sse2(
+    src: *const i16,
+    l_dst: *mut i16,
+    r_dst: *mut i16,
+    frames: usize,
+) -> usize {
+    let mut i = 0usize;
+    while i + 8 <= frames {
+        // SAFETY: i + 8 <= frames.
+        let v0 = unsafe { _mm_loadu_si128(src.add(i * 2).cast::<__m128i>()) };
+        let v1 = unsafe { _mm_loadu_si128(src.add(i * 2 + 8).cast::<__m128i>()) };
+        let l0 = _mm_srai_epi32(_mm_slli_epi32(v0, 16), 16);
+        let l1 = _mm_srai_epi32(_mm_slli_epi32(v1, 16), 16);
+        let r0 = _mm_srai_epi32(v0, 16);
+        let r1 = _mm_srai_epi32(v1, 16);
+        unsafe {
+            _mm_storeu_si128(l_dst.add(i).cast::<__m128i>(), _mm_packs_epi32(l0, l1));
+            _mm_storeu_si128(r_dst.add(i).cast::<__m128i>(), _mm_packs_epi32(r0, r1));
+        }
+        i += 8;
+    }
+    i
 }
 
 #[inline]
@@ -49,24 +173,81 @@ fn append_crossfade(prev: &[i16], current: &[i16], weights: &[f32], out: &mut Ve
     debug_assert_eq!(prev.len(), current.len());
     debug_assert_eq!(prev.len(), weights.len());
     if std::ptr::eq(prev.as_ptr(), current.as_ptr()) {
-        out.extend(current.iter().map(|&sample| f32::from(sample) * I16_SCALE));
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if current.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 detected before the call.
+            unsafe { append_identity_avx2(current, out) };
+            return;
+        }
+        append_identity_scalar(current, out);
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: both target features are detected before the call. The
-        // specialized body uses only safe slice and Vec operations.
+        // SAFETY: both target features are detected before the call.
         unsafe { append_crossfade_avx2(prev, current, weights, out) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if std::arch::is_x86_feature_detected!("fma") {
         // SAFETY: runtime detection includes CPU and OS support for FMA.
-        // The specialized function uses only safe slice/Vec operations.
         unsafe { append_crossfade_fma(prev, current, weights, out) };
         return;
     }
     append_crossfade_samples(prev, current, weights, out);
+}
+
+#[inline]
+fn append_identity_scalar(current: &[i16], out: &mut Vec<f32>) {
+    out.extend(current.iter().map(|&sample| f32::from(sample) * I16_SCALE));
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+/// # Safety
+/// The caller must establish CPU and OS support for AVX2.
+unsafe fn append_identity_avx2(current: &[i16], out: &mut Vec<f32>) {
+    let len = current.len();
+    out.reserve(len);
+    let old_len = out.len();
+    let src = current.as_ptr();
+    // SAFETY: `reserve(len)` ensures `len` writable slots beyond `old_len`.
+    let dst = unsafe { out.as_mut_ptr().add(old_len) };
+    let scale = _mm256_set1_ps(I16_SCALE);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        // SAFETY: i + 16 <= len.
+        let a = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(unsafe {
+            _mm_loadu_si128(src.add(i).cast::<__m128i>())
+        }));
+        let b = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(unsafe {
+            _mm_loadu_si128(src.add(i + 8).cast::<__m128i>())
+        }));
+        unsafe {
+            _mm256_storeu_ps(dst.add(i), _mm256_mul_ps(a, scale));
+            _mm256_storeu_ps(dst.add(i + 8), _mm256_mul_ps(b, scale));
+        }
+        i += 16;
+    }
+    if i + 8 <= len {
+        // SAFETY: i + 8 <= len.
+        let a = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(unsafe {
+            _mm_loadu_si128(src.add(i).cast::<__m128i>())
+        }));
+        unsafe {
+            _mm256_storeu_ps(dst.add(i), _mm256_mul_ps(a, scale));
+        }
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: i < len.
+        unsafe {
+            *dst.add(i) = f32::from(*src.add(i)) * I16_SCALE;
+        }
+        i += 1;
+    }
+    // SAFETY: all `len` elements beyond `old_len` are initialized.
+    unsafe { out.set_len(old_len + len) };
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -144,15 +325,329 @@ fn append_fixed_channels<const CHANNELS: usize>(state: &mut [ChannelState], inpu
     let state: &mut [ChannelState; CHANNELS] = state
         .try_into()
         .expect("channel state matches input layout");
-    let frames = input.as_chunks::<CHANNELS>().0;
-    for channel in state.iter_mut() {
-        channel.data.reserve(frames.len());
+    let frames = input.len() / CHANNELS;
+    if frames == 0 {
+        return;
     }
-    for block in frames.chunks((4096 / CHANNELS).max(1)) {
-        for (index, channel) in state.iter_mut().enumerate() {
-            channel.data.extend(block.iter().map(|frame| frame[index]));
+    let mut old_lens = [0usize; CHANNELS];
+    let mut dsts = [std::ptr::null_mut::<i16>(); CHANNELS];
+    for (c, channel) in state.iter_mut().enumerate() {
+        channel.data.reserve(frames);
+        let len = channel.data.len();
+        old_lens[c] = len;
+        // SAFETY: `reserve(frames)` ensures `frames` writable slots after `len`.
+        dsts[c] = unsafe { channel.data.as_mut_ptr().add(len) };
+    }
+    let src = input.as_ptr();
+    let mut f = 0usize;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 detected; `src` has `frames * CHANNELS` readable i16s
+            // and every `dsts[c]` has `frames` writable i16s, disjoint from `src`.
+            f = unsafe { deinterleave_fixed_avx2::<CHANNELS>(src, &dsts, frames) };
+        } else if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 detected; pointer bounds as above.
+            f = unsafe { deinterleave_fixed_sse2::<CHANNELS>(src, &dsts, frames) };
         }
     }
+    while f < frames {
+        let base = f * CHANNELS;
+        for (c, &dst) in dsts.iter().enumerate() {
+            // SAFETY: base + c < frames * CHANNELS <= input.len() and f < frames.
+            unsafe {
+                *dst.add(f) = *src.add(base + c);
+            }
+        }
+        f += 1;
+    }
+    for (c, channel) in state.iter_mut().enumerate() {
+        // SAFETY: all `frames` elements beyond `old_lens[c]` were initialized.
+        unsafe { channel.data.set_len(old_lens[c] + frames) };
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn transpose_8x8_avx2(r: [__m256i; 8]) -> [__m256i; 8] {
+    let t0 = _mm256_unpacklo_epi16(r[0], r[1]);
+    let t1 = _mm256_unpackhi_epi16(r[0], r[1]);
+    let t2 = _mm256_unpacklo_epi16(r[2], r[3]);
+    let t3 = _mm256_unpackhi_epi16(r[2], r[3]);
+    let t4 = _mm256_unpacklo_epi16(r[4], r[5]);
+    let t5 = _mm256_unpackhi_epi16(r[4], r[5]);
+    let t6 = _mm256_unpacklo_epi16(r[6], r[7]);
+    let t7 = _mm256_unpackhi_epi16(r[6], r[7]);
+
+    let u0 = _mm256_unpacklo_epi32(t0, t2);
+    let u1 = _mm256_unpackhi_epi32(t0, t2);
+    let u2 = _mm256_unpacklo_epi32(t1, t3);
+    let u3 = _mm256_unpackhi_epi32(t1, t3);
+    let u4 = _mm256_unpacklo_epi32(t4, t6);
+    let u5 = _mm256_unpackhi_epi32(t4, t6);
+    let u6 = _mm256_unpacklo_epi32(t5, t7);
+    let u7 = _mm256_unpackhi_epi32(t5, t7);
+
+    [
+        _mm256_unpacklo_epi64(u0, u4),
+        _mm256_unpackhi_epi64(u0, u4),
+        _mm256_unpacklo_epi64(u1, u5),
+        _mm256_unpackhi_epi64(u1, u5),
+        _mm256_unpacklo_epi64(u2, u6),
+        _mm256_unpackhi_epi64(u2, u6),
+        _mm256_unpacklo_epi64(u3, u7),
+        _mm256_unpackhi_epi64(u3, u7),
+    ]
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+#[inline]
+fn transpose_8x8_sse2(r: [__m128i; 8]) -> [__m128i; 8] {
+    let t0 = _mm_unpacklo_epi16(r[0], r[1]);
+    let t1 = _mm_unpackhi_epi16(r[0], r[1]);
+    let t2 = _mm_unpacklo_epi16(r[2], r[3]);
+    let t3 = _mm_unpackhi_epi16(r[2], r[3]);
+    let t4 = _mm_unpacklo_epi16(r[4], r[5]);
+    let t5 = _mm_unpackhi_epi16(r[4], r[5]);
+    let t6 = _mm_unpacklo_epi16(r[6], r[7]);
+    let t7 = _mm_unpackhi_epi16(r[6], r[7]);
+
+    let u0 = _mm_unpacklo_epi32(t0, t2);
+    let u1 = _mm_unpackhi_epi32(t0, t2);
+    let u2 = _mm_unpacklo_epi32(t1, t3);
+    let u3 = _mm_unpackhi_epi32(t1, t3);
+    let u4 = _mm_unpacklo_epi32(t4, t6);
+    let u5 = _mm_unpackhi_epi32(t4, t6);
+    let u6 = _mm_unpacklo_epi32(t5, t7);
+    let u7 = _mm_unpackhi_epi32(t5, t7);
+
+    [
+        _mm_unpacklo_epi64(u0, u4),
+        _mm_unpackhi_epi64(u0, u4),
+        _mm_unpacklo_epi64(u1, u5),
+        _mm_unpackhi_epi64(u1, u5),
+        _mm_unpacklo_epi64(u2, u6),
+        _mm_unpackhi_epi64(u2, u6),
+        _mm_unpacklo_epi64(u3, u7),
+        _mm_unpackhi_epi64(u3, u7),
+    ]
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+/// # Safety
+/// Caller must verify AVX2 support, `src` readable for `frames * CHANNELS` i16s,
+/// and each `dsts[c]` writable and non-overlapping with `src` for `frames` i16s.
+unsafe fn deinterleave_fixed_avx2<const CHANNELS: usize>(
+    src: *const i16,
+    dsts: &[*mut i16; CHANNELS],
+    frames: usize,
+) -> usize {
+    let mut f = 0usize;
+    // Large multi-channel buffers (especially power-of-2 Vec capacities >= 4096)
+    // often place all channel buffers at the same 4 KiB L1D cache set, causing
+    // 8-way set conflict thrashing when scattering to 6/8/16 channels at once.
+    // Staging 64 frames (128 bytes/channel = 2 cache lines) in a stack tile
+    // eliminates set conflicts and lets each channel flush sequentially.
+    let use_tile = frames >= 1024
+        || (CHANNELS >= 6
+            && frames >= 64
+            && ((dsts[1] as usize).wrapping_sub(dsts[0] as usize) & 0xFFF) == 0);
+    if CHANNELS == 8 {
+        if use_tile {
+            let mut tile = std::mem::MaybeUninit::<[[i16; 64]; 8]>::uninit();
+            let tile_ptr = tile.as_mut_ptr().cast::<[i16; 64]>();
+            while f + 64 <= frames {
+                for step in (0..64).step_by(16) {
+                    let base_f = f + step;
+                    let mut rows = [_mm256_setzero_si256(); 8];
+                    for (k, row) in rows.iter_mut().enumerate() {
+                        // SAFETY: (base_f + k + 8) * 8 + 8 <= frames * 8.
+                        let lo =
+                            unsafe { _mm_loadu_si128(src.add((base_f + k) * 8).cast::<__m128i>()) };
+                        let hi = unsafe {
+                            _mm_loadu_si128(src.add((base_f + k + 8) * 8).cast::<__m128i>())
+                        };
+                        *row = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+                    }
+                    let cols = transpose_8x8_avx2(rows);
+                    for (c, col) in cols.into_iter().enumerate() {
+                        // SAFETY: c < 8 and step + 16 <= 64.
+                        unsafe {
+                            let plane = (*tile_ptr.add(c)).as_mut_ptr();
+                            _mm256_storeu_si256(plane.add(step).cast::<__m256i>(), col);
+                        }
+                    }
+                }
+                for (c, &dst) in dsts.iter().enumerate() {
+                    // SAFETY: all 64 i16s of tile[c] were written above, and f + 64 <= frames.
+                    unsafe {
+                        let plane = (*tile_ptr.add(c)).as_ptr();
+                        std::ptr::copy_nonoverlapping(plane, dst.add(f), 64);
+                    }
+                }
+                f += 64;
+            }
+        }
+        while f + 16 <= frames {
+            let mut rows = [_mm256_setzero_si256(); 8];
+            for (k, row) in rows.iter_mut().enumerate() {
+                // SAFETY: (f + k + 8) * 8 + 8 <= frames * 8.
+                let lo = unsafe { _mm_loadu_si128(src.add((f + k) * 8).cast::<__m128i>()) };
+                let hi = unsafe { _mm_loadu_si128(src.add((f + k + 8) * 8).cast::<__m128i>()) };
+                *row = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+            }
+            let cols = transpose_8x8_avx2(rows);
+            for (c, col) in cols.into_iter().enumerate() {
+                // SAFETY: f + 16 <= frames.
+                unsafe { _mm256_storeu_si256(dsts[c].add(f).cast::<__m256i>(), col) };
+            }
+            f += 16;
+        }
+    } else if CHANNELS == 6 {
+        // Each 128-bit load reads 8 i16s (6 channels + 2 lookahead i16s from the
+        // next frame); requiring f + N + 1 <= frames keeps the final read in bounds.
+        if use_tile {
+            let mut tile = std::mem::MaybeUninit::<[[i16; 64]; 6]>::uninit();
+            let tile_ptr = tile.as_mut_ptr().cast::<[i16; 64]>();
+            while f + 65 <= frames {
+                for step in (0..64).step_by(16) {
+                    let base_f = f + step;
+                    let mut rows = [_mm256_setzero_si256(); 8];
+                    for (k, row) in rows.iter_mut().enumerate() {
+                        // SAFETY: (base_f + k + 8) * 6 + 8 <= 6 * (f + 63) + 8 <= frames * 6.
+                        let lo =
+                            unsafe { _mm_loadu_si128(src.add((base_f + k) * 6).cast::<__m128i>()) };
+                        let hi = unsafe {
+                            _mm_loadu_si128(src.add((base_f + k + 8) * 6).cast::<__m128i>())
+                        };
+                        *row = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+                    }
+                    let cols = transpose_8x8_avx2(rows);
+                    for (c, &col) in cols.iter().take(6).enumerate() {
+                        // SAFETY: c < 6 and step + 16 <= 64.
+                        unsafe {
+                            let plane = (*tile_ptr.add(c)).as_mut_ptr();
+                            _mm256_storeu_si256(plane.add(step).cast::<__m256i>(), col);
+                        }
+                    }
+                }
+                for (c, &dst) in dsts.iter().enumerate() {
+                    // SAFETY: all 64 i16s of tile[c] were written above, and f + 64 <= frames.
+                    unsafe {
+                        let plane = (*tile_ptr.add(c)).as_ptr();
+                        std::ptr::copy_nonoverlapping(plane, dst.add(f), 64);
+                    }
+                }
+                f += 64;
+            }
+        }
+        while f + 17 <= frames {
+            let mut rows = [_mm256_setzero_si256(); 8];
+            for (k, row) in rows.iter_mut().enumerate() {
+                // SAFETY: (f + k + 8) * 6 + 8 <= 6 * f + 98 <= frames * 6.
+                let lo = unsafe { _mm_loadu_si128(src.add((f + k) * 6).cast::<__m128i>()) };
+                let hi = unsafe { _mm_loadu_si128(src.add((f + k + 8) * 6).cast::<__m128i>()) };
+                *row = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+            }
+            let cols = transpose_8x8_avx2(rows);
+            for c in 0..6 {
+                // SAFETY: f + 16 <= frames.
+                unsafe { _mm256_storeu_si256(dsts[c].add(f).cast::<__m256i>(), cols[c]) };
+            }
+            f += 16;
+        }
+    } else if CHANNELS == 16 {
+        while f + 8 <= frames {
+            let mut rows = [_mm256_setzero_si256(); 8];
+            for (k, row) in rows.iter_mut().enumerate() {
+                // SAFETY: (f + k) * 16 + 16 <= frames * 16.
+                *row = unsafe { _mm256_loadu_si256(src.add((f + k) * 16).cast::<__m256i>()) };
+            }
+            let cols = transpose_8x8_avx2(rows);
+            for (c, col) in cols.into_iter().enumerate() {
+                // SAFETY: f + 8 <= frames and c + 8 < 16.
+                unsafe {
+                    _mm_storeu_si128(
+                        dsts[c].add(f).cast::<__m128i>(),
+                        _mm256_castsi256_si128(col),
+                    );
+                    _mm_storeu_si128(
+                        dsts[c + 8].add(f).cast::<__m128i>(),
+                        _mm256_extracti128_si256(col, 1),
+                    );
+                }
+            }
+            f += 8;
+        }
+    }
+    f
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+/// # Safety
+/// Caller must verify SSE2 support, `src` readable for `frames * CHANNELS` i16s,
+/// and each `dsts[c]` writable and non-overlapping with `src` for `frames` i16s.
+unsafe fn deinterleave_fixed_sse2<const CHANNELS: usize>(
+    src: *const i16,
+    dsts: &[*mut i16; CHANNELS],
+    frames: usize,
+) -> usize {
+    let mut f = 0usize;
+    if CHANNELS == 8 {
+        while f + 8 <= frames {
+            let mut rows = [_mm_setzero_si128(); 8];
+            for (k, row) in rows.iter_mut().enumerate() {
+                // SAFETY: (f + k) * 8 + 8 <= frames * 8.
+                *row = unsafe { _mm_loadu_si128(src.add((f + k) * 8).cast::<__m128i>()) };
+            }
+            let cols = transpose_8x8_sse2(rows);
+            for (c, col) in cols.into_iter().enumerate() {
+                // SAFETY: f + 8 <= frames.
+                unsafe { _mm_storeu_si128(dsts[c].add(f).cast::<__m128i>(), col) };
+            }
+            f += 8;
+        }
+    } else if CHANNELS == 6 {
+        while f + 9 <= frames {
+            let mut rows = [_mm_setzero_si128(); 8];
+            for (k, row) in rows.iter_mut().enumerate() {
+                // SAFETY: (f + k) * 6 + 8 <= 6 * f + 50 <= frames * 6.
+                *row = unsafe { _mm_loadu_si128(src.add((f + k) * 6).cast::<__m128i>()) };
+            }
+            let cols = transpose_8x8_sse2(rows);
+            for c in 0..6 {
+                // SAFETY: f + 8 <= frames.
+                unsafe { _mm_storeu_si128(dsts[c].add(f).cast::<__m128i>(), cols[c]) };
+            }
+            f += 8;
+        }
+    } else if CHANNELS == 16 {
+        while f + 8 <= frames {
+            let mut lo_rows = [_mm_setzero_si128(); 8];
+            let mut hi_rows = [_mm_setzero_si128(); 8];
+            for k in 0..8 {
+                // SAFETY: (f + k) * 16 + 16 <= frames * 16.
+                lo_rows[k] = unsafe { _mm_loadu_si128(src.add((f + k) * 16).cast::<__m128i>()) };
+                hi_rows[k] =
+                    unsafe { _mm_loadu_si128(src.add((f + k) * 16 + 8).cast::<__m128i>()) };
+            }
+            let lo_cols = transpose_8x8_sse2(lo_rows);
+            let hi_cols = transpose_8x8_sse2(hi_rows);
+            for c in 0..8 {
+                // SAFETY: f + 8 <= frames.
+                unsafe {
+                    _mm_storeu_si128(dsts[c].add(f).cast::<__m128i>(), lo_cols[c]);
+                    _mm_storeu_si128(dsts[c + 8].add(f).cast::<__m128i>(), hi_cols[c]);
+                }
+            }
+            f += 8;
+        }
+    }
+    f
 }
 
 pub struct SolaStretcher {
@@ -311,6 +806,43 @@ impl SolaStretcher {
         self.data_avail_frames
     }
 
+    /// Steady-state per-channel source buffer capacity for the current speed
+    /// ratio and incoming packet size. Pre-reserving this once on the first
+    /// push eliminates cold-start geometric reallocations while keeping unused
+    /// stretchers free of channel buffers.
+    fn initial_channel_capacity(&self, first_packet_frames: usize) -> usize {
+        let ratio = self.speed_ratio.max(self.trailing_speed_ratio);
+        let w = self.window_frames;
+        let tol = self.tolerance_frames;
+        let advance = ((w as f32) * ratio).ceil() as usize + 1;
+        // Account for cursor divergence across steps before `erase_front`:
+        // - For ratio >= 1.0: `uncorrelated_pos` can sit `advance - w` ahead of
+        //   the lagging channel, so `prospective_uncorrelated + tol + w` reaches
+        //   `2 * advance + tol`.
+        // - For ratio < 1.0: a channel cursor can sit `w + tol - advance` ahead
+        //   of `uncorrelated_pos`, so `max_correlated_pos + 2 * w` reaches
+        //   `3 * w + tol - advance`.
+        let max_needed = if advance >= w {
+            advance.saturating_mul(2).saturating_add(tol)
+        } else {
+            w.saturating_mul(3)
+                .saturating_add(tol)
+                .saturating_sub(advance)
+        };
+        let cap = if first_packet_frames >= max_needed {
+            first_packet_frames
+        } else {
+            max_needed.saturating_add(first_packet_frames)
+        };
+        // Avoid 4 KiB (2048 i16) multiples so multi-channel planar buffers do
+        // not alias the same L1D cache set during SIMD deinterleaving.
+        if cap.is_multiple_of(2048) {
+            cap.saturating_add(64)
+        } else {
+            cap
+        }
+    }
+
     /// Push raw interleaved i16 source frames into the search buffer.
     pub(super) fn push_interleaved_i16(&mut self, interleaved: &[i16]) {
         if interleaved.is_empty() || self.channels == 0 {
@@ -318,6 +850,12 @@ impl SolaStretcher {
         }
         debug_assert_eq!(interleaved.len() % self.channels, 0);
         let frames = interleaved.len() / self.channels;
+        if self.state[0].data.capacity() == 0 {
+            let cap = self.initial_channel_capacity(frames);
+            for channel in &mut self.state {
+                channel.data.reserve_exact(cap);
+            }
+        }
         self.reclaim_source_prefix(frames);
         match self.channels {
             1 => self.state[0].data.extend_from_slice(interleaved),
@@ -603,89 +1141,801 @@ fn find_closest_match(buffer: &[i16], correlate: &[i16]) -> usize {
     if std::ptr::eq(first.as_ptr(), correlate.as_ptr()) || first == correlate {
         return 0;
     }
-    let first_score = correlation_score(first, correlate, f32::INFINITY);
-    // Every PCM quantum is exactly representable through 512 normalized
-    // units (2^24 quanta). With a best score in that range, any improving
-    // candidate has an exact integer sum. Larger sums cannot win, including
-    // after float rounding. Keep comparisons and rejection entirely in PCM.
-    if first_score <= 512.0 {
-        let best_score = (first_score * 32768.0) as u32;
-        // A rounded score of exactly 512 can hide additional PCM quanta.
-        // The rolling sum requires the exact initial sum.
-        if first_score < 512.0
-            && correlate.len() >= 32
-            && correlate[1..].iter().all(|&sample| sample == correlate[0])
-        {
-            return find_closest_flat_match(buffer, correlate.len(), correlate[0], best_score);
+    // Constant patterns can be scanned in O(buffer.len()) with a rolling sum.
+    // Checking correlate[1] != correlate[0] rejects non-flat audio in one comparison.
+    if correlate.len() >= 32
+        && correlate[1] == correlate[0]
+        && correlate[2..].iter().all(|&sample| sample == correlate[0])
+    {
+        let sample = correlate[0];
+        let first_sum = pcm_flat_sum(first, sample);
+        if let Some(offset) = find_closest_flat_match(buffer, correlate.len(), sample, first_sum) {
+            return offset;
         }
-        return find_closest_match_pcm(buffer, correlate, best_score);
+        return find_closest_match_float(buffer, correlate);
     }
-    find_closest_match_after_first(buffer, correlate, first_score)
+    // Every PCM quantum is exact in f32 through 512 normalized units (2^24 quanta),
+    // and any candidate with exact integer sum >= 2^24 has f32 score >= 512.0.
+    // Therefore, if ANY offset scores strictly below 2^24 in exact integer PCM,
+    // no offset at or above 2^24 can beat or tie it even after float rounding,
+    // and the earliest integer minimum is guaranteed identical to the float oracle.
+    if let Some(offset) = find_closest_match_pcm_exact(buffer, correlate) {
+        return offset;
+    }
+    // Only reachable when EVERY candidate offset has exact sum >= 2^24 (>= 512.0).
+    find_closest_match_float(buffer, correlate)
+}
+
+#[inline]
+fn pcm_flat_sum(slice: &[i16], sample: i16) -> u64 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if slice.len() >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is detected above.
+        return unsafe { pcm_flat_sum_avx2(slice, sample) };
+    }
+    slice.iter().map(|&v| u64::from(v.abs_diff(sample))).sum()
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+/// # Safety
+/// Caller must verify CPU and OS support for AVX2.
+unsafe fn pcm_flat_sum_avx2(slice: &[i16], sample: i16) -> u64 {
+    let sign_bit = _mm256_set1_epi16(i16::MIN);
+    let ones = _mm256_set1_epi16(1);
+    let target = _mm256_set1_epi16(sample);
+    let ptr = slice.as_ptr();
+    let len = slice.len();
+    let mut total = 0u64;
+    let mut i = 0usize;
+    while i < len {
+        let block_end = (i + 32_768).min(len) & !15;
+        if block_end <= i {
+            break;
+        }
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let start = i;
+        while i + 32 <= block_end {
+            // SAFETY: i + 32 <= block_end <= len.
+            let v0 = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+            let v1 = unsafe { _mm256_loadu_si256(ptr.add(i + 16).cast::<__m256i>()) };
+            let d0 = _mm256_xor_si256(
+                _mm256_sub_epi16(_mm256_max_epi16(v0, target), _mm256_min_epi16(v0, target)),
+                sign_bit,
+            );
+            let d1 = _mm256_xor_si256(
+                _mm256_sub_epi16(_mm256_max_epi16(v1, target), _mm256_min_epi16(v1, target)),
+                sign_bit,
+            );
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(d0, ones));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(d1, ones));
+            i += 32;
+        }
+        let mut acc = _mm256_add_epi32(acc0, acc1);
+        while i + 16 <= block_end {
+            // SAFETY: i + 16 <= block_end <= len.
+            let v = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+            let d = _mm256_xor_si256(
+                _mm256_sub_epi16(_mm256_max_epi16(v, target), _mm256_min_epi16(v, target)),
+                sign_bit,
+            );
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(d, ones));
+            i += 16;
+        }
+        let count = (i - start) as u32;
+        let block_sum = (hsum_avx2_i32(acc) as u32).wrapping_add(count << 15);
+        total += u64::from(block_sum);
+    }
+    while i < len {
+        // SAFETY: i < len.
+        total += u64::from(unsafe { *ptr.add(i) }.abs_diff(sample));
+        i += 1;
+    }
+    total
 }
 
 // For a constant pattern, adjacent candidates differ only in the outgoing
-// and incoming samples. Once the first score is within the exact f32 range,
-// no larger integer sum can win even if it would round in the float path.
-fn find_closest_flat_match(buffer: &[i16], len: usize, sample: i16, first_score: u32) -> usize {
-    let mut score = u64::from(first_score);
-    let mut best_score = score;
+// and incoming samples. Returns `Some(offset)` whenever any candidate scores
+// strictly below `EXACT_F32_PCM_LIMIT` (2^24 quanta).
+fn find_closest_flat_match(
+    buffer: &[i16],
+    len: usize,
+    sample: i16,
+    first_score: u64,
+) -> Option<usize> {
+    let limit = u64::from(EXACT_F32_PCM_LIMIT);
+    let mut score = first_score;
+    let mut best_score = limit;
     let mut best_offset = 0;
+    if score < best_score {
+        best_score = score;
+    }
+    // Keep the inner update branchless (compiles to cmov) — typical transitions
+    // from silence into noise never hit score == 0, so an inner early-return
+    // branch only adds mispredictions on a short rolling scan.
     for (index, (&old, &new)) in buffer.iter().zip(&buffer[len..]).enumerate() {
-        score -= u64::from(old.abs_diff(sample));
-        score += u64::from(new.abs_diff(sample));
+        score = score - u64::from(old.abs_diff(sample)) + u64::from(new.abs_diff(sample));
         if score < best_score {
             best_score = score;
             best_offset = index + 1;
-            if score == 0 {
+        }
+    }
+    (best_score < limit).then_some(best_offset)
+}
+
+#[inline]
+fn find_closest_match_pcm_exact(buffer: &[i16], correlate: &[i16]) -> Option<usize> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        let len = correlate.len();
+        if (16..=MAX_BIASED_SIMD_LEN).contains(&len) && std::arch::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: AVX2 is detected above; buffer.len() > correlate.len()
+            // and 16 <= correlate.len() <= MAX_BIASED_SIMD_LEN.
+            return unsafe { find_closest_match_pcm_avx2(buffer, correlate) };
+        }
+        if (8..=MAX_BIASED_SIMD_LEN).contains(&len) && std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 is detected above; buffer.len() > correlate.len()
+            // and 8 <= correlate.len() <= MAX_BIASED_SIMD_LEN.
+            return unsafe { find_closest_match_pcm_sse2(buffer, correlate) };
+        }
+    }
+    find_closest_match_pcm_scalar(buffer, correlate)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn hsum_avx2_i32(v: __m256i) -> i32 {
+    let lo = _mm256_castsi256_si128(v);
+    let hi = _mm256_extracti128_si256(v, 1);
+    let s4 = _mm_add_epi32(lo, hi);
+    let s2 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0b_01_00_11_10));
+    let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0b_10_11_00_01));
+    _mm_cvtsi128_si32(s1)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn hsum4_avx2_i32(acc0: __m256i, acc1: __m256i, acc2: __m256i, acc3: __m256i) -> __m128i {
+    let s01 = _mm256_add_epi32(
+        _mm256_unpacklo_epi32(acc0, acc1),
+        _mm256_unpackhi_epi32(acc0, acc1),
+    );
+    let s23 = _mm256_add_epi32(
+        _mm256_unpacklo_epi32(acc2, acc3),
+        _mm256_unpackhi_epi32(acc2, acc3),
+    );
+    let sum256 = _mm256_add_epi32(
+        _mm256_unpacklo_epi64(s01, s23),
+        _mm256_unpackhi_epi64(s01, s23),
+    );
+    _mm_add_epi32(
+        _mm256_castsi256_si128(sum256),
+        _mm256_extracti128_si256(sum256, 1),
+    )
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn min_max_i16_avx2(slice: &[i16]) -> (i16, i16) {
+    let ptr = slice.as_ptr();
+    let len = slice.len();
+    let mut min0 = _mm256_set1_epi16(i16::MAX);
+    let mut max0 = _mm256_set1_epi16(i16::MIN);
+    let mut min1 = min0;
+    let mut max1 = max0;
+    let mut i = 0usize;
+    while i + 32 <= len {
+        // SAFETY: i + 32 <= len.
+        let v0 = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+        let v1 = unsafe { _mm256_loadu_si256(ptr.add(i + 16).cast::<__m256i>()) };
+        min0 = _mm256_min_epi16(min0, v0);
+        max0 = _mm256_max_epi16(max0, v0);
+        min1 = _mm256_min_epi16(min1, v1);
+        max1 = _mm256_max_epi16(max1, v1);
+        i += 32;
+    }
+    let mut min_v = _mm256_min_epi16(min0, min1);
+    let mut max_v = _mm256_max_epi16(max0, max1);
+    if i + 16 <= len {
+        // SAFETY: i + 16 <= len.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+        min_v = _mm256_min_epi16(min_v, v);
+        max_v = _mm256_max_epi16(max_v, v);
+        i += 16;
+    }
+    let mut min128 = _mm_min_epi16(
+        _mm256_castsi256_si128(min_v),
+        _mm256_extracti128_si256(min_v, 1),
+    );
+    let mut max128 = _mm_max_epi16(
+        _mm256_castsi256_si128(max_v),
+        _mm256_extracti128_si256(max_v, 1),
+    );
+    min128 = _mm_min_epi16(min128, _mm_srli_si128(min128, 8));
+    min128 = _mm_min_epi16(min128, _mm_srli_si128(min128, 4));
+    min128 = _mm_min_epi16(min128, _mm_srli_si128(min128, 2));
+    max128 = _mm_max_epi16(max128, _mm_srli_si128(max128, 8));
+    max128 = _mm_max_epi16(max128, _mm_srli_si128(max128, 4));
+    max128 = _mm_max_epi16(max128, _mm_srli_si128(max128, 2));
+    let mut min_s = _mm_cvtsi128_si32(min128) as i16;
+    let mut max_s = _mm_cvtsi128_si32(max128) as i16;
+    while i < len {
+        // SAFETY: i < len.
+        let s = unsafe { *ptr.add(i) };
+        min_s = min_s.min(s);
+        max_s = max_s.max(s);
+        i += 1;
+    }
+    (min_s, max_s)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+#[inline]
+unsafe fn diff8_sse2(a: *const i16, b: *const i16) -> u32 {
+    let sign_bit = _mm_set1_epi16(i16::MIN);
+    let ones = _mm_set1_epi16(1);
+    // SAFETY: caller guarantees both pointers are valid for 8 i16 reads.
+    let va = unsafe { _mm_loadu_si128(a.cast::<__m128i>()) };
+    let vb = unsafe { _mm_loadu_si128(b.cast::<__m128i>()) };
+    let d = _mm_sub_epi16(_mm_max_epi16(va, vb), _mm_min_epi16(va, vb));
+    let p = _mm_madd_epi16(_mm_xor_si128(d, sign_bit), ones);
+    let s2 = _mm_add_epi32(p, _mm_shuffle_epi32(p, 0b_01_00_11_10));
+    let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0b_10_11_00_01));
+    (_mm_cvtsi128_si32(s1) as u32).wrapping_add(8 << 15)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+/// # Safety
+/// Caller must verify AVX2 support, `len <= MAX_BIASED_SIMD_LEN`, and that
+/// `b_ptr` and `cor_ptr` are valid for `len` `i16` reads.
+unsafe fn score_single_avx2(
+    b_ptr: *const i16,
+    cor_ptr: *const i16,
+    len: usize,
+    best_score: u32,
+) -> u32 {
+    let sign_bit = _mm256_set1_epi16(i16::MIN);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut j = 0usize;
+    while j + 32 <= len {
+        // SAFETY: j + 32 <= len.
+        let p0 = unsafe { _mm256_loadu_si256(cor_ptr.add(j).cast::<__m256i>()) };
+        let v0 = unsafe { _mm256_loadu_si256(b_ptr.add(j).cast::<__m256i>()) };
+        let p1 = unsafe { _mm256_loadu_si256(cor_ptr.add(j + 16).cast::<__m256i>()) };
+        let v1 = unsafe { _mm256_loadu_si256(b_ptr.add(j + 16).cast::<__m256i>()) };
+        let d0 = _mm256_xor_si256(
+            _mm256_sub_epi16(_mm256_max_epi16(v0, p0), _mm256_min_epi16(v0, p0)),
+            sign_bit,
+        );
+        let d1 = _mm256_xor_si256(
+            _mm256_sub_epi16(_mm256_max_epi16(v1, p1), _mm256_min_epi16(v1, p1)),
+            sign_bit,
+        );
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(d0, ones));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(d1, ones));
+        j += 32;
+        let score =
+            (hsum_avx2_i32(_mm256_add_epi32(acc0, acc1)) as u32).wrapping_add((j as u32) << 15);
+        if score >= best_score {
+            return score;
+        }
+    }
+    let mut acc = _mm256_add_epi32(acc0, acc1);
+    if j + 16 <= len {
+        // SAFETY: j + 16 <= len.
+        let p = unsafe { _mm256_loadu_si256(cor_ptr.add(j).cast::<__m256i>()) };
+        let v = unsafe { _mm256_loadu_si256(b_ptr.add(j).cast::<__m256i>()) };
+        let d = _mm256_xor_si256(
+            _mm256_sub_epi16(_mm256_max_epi16(v, p), _mm256_min_epi16(v, p)),
+            sign_bit,
+        );
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(d, ones));
+        j += 16;
+    }
+    let mut score = (hsum_avx2_i32(acc) as u32).wrapping_add((j as u32) << 15);
+    if score >= best_score {
+        return score;
+    }
+    if j + 8 <= len {
+        // SAFETY: j + 8 <= len; AVX2 implies SSE2.
+        score = score.wrapping_add(unsafe { diff8_sse2(b_ptr.add(j), cor_ptr.add(j)) });
+        j += 8;
+        if score >= best_score {
+            return score;
+        }
+    }
+    while j < len {
+        // SAFETY: j < len.
+        score += u32::from(unsafe { *b_ptr.add(j) }.abs_diff(unsafe { *cor_ptr.add(j) }));
+        j += 1;
+    }
+    score
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+/// # Safety
+/// Caller must verify CPU and OS support for AVX2, `buffer.len() > correlate.len()`,
+/// and `16 <= correlate.len() <= MAX_BIASED_SIMD_LEN`.
+unsafe fn find_closest_match_pcm_avx2(buffer: &[i16], correlate: &[i16]) -> Option<usize> {
+    // Bound max |buffer[i] - correlate[j]| across the entire window (~35 cycles).
+    // When every difference fits in signed i16 (<= 32_767), `vpabsw(vpsubw)`
+    // replaces `vpmaxsw+vpminsw+vpsubw+vpxor` and micro-fuses the buffer load.
+    // When every difference is <= 8_191, four consecutive 16-sample vectors sum
+    // directly in i16 via `vpaddw` (max 32_764 <= i16::MAX) before one `vpmaddwd`.
+    let (buf_min, buf_max) = min_max_i16_avx2(buffer);
+    let (cor_min, cor_max) = min_max_i16_avx2(correlate);
+    let span = (i32::from(buf_max) - i32::from(cor_min))
+        .max(i32::from(cor_max) - i32::from(buf_min))
+        .max(1) as u32;
+    if span <= 8_191 {
+        // SAFETY: AVX2 enabled, buffer/correlate bounds checked by caller, span <= 8_191.
+        unsafe { find_closest_match_pcm_avx2_mode::<0>(buffer, correlate, span) }
+    } else if span <= 32_767 {
+        // SAFETY: AVX2 enabled, buffer/correlate bounds checked by caller, span <= 32_767.
+        unsafe { find_closest_match_pcm_avx2_mode::<1>(buffer, correlate, span) }
+    } else {
+        // SAFETY: AVX2 enabled, buffer/correlate bounds checked by caller.
+        unsafe { find_closest_match_pcm_avx2_mode::<2>(buffer, correlate, span) }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+/// Monomorphized 4-offset AVX2 search:
+/// - `MODE == 0`: `span <= 8_191` (4-step `vpaddw` in `i16` before `vpmaddwd`)
+/// - `MODE == 1`: `span <= 32_767` (`vpsubw` + `vpabsw` + `vpmaddwd`, zero bias)
+/// - `MODE == 2`: full `i16` range (`vpmaxsw` - `vpminsw` + `vpxor(0x8000)` + `vpmaddwd`)
+///
+/// # Safety
+/// Caller must verify AVX2 support, `buffer.len() > correlate.len()`,
+/// `16 <= correlate.len() <= MAX_BIASED_SIMD_LEN`, and that `span` upper-bounds
+/// `|buffer[i] - correlate[j]|` for all valid indices matching `MODE`.
+unsafe fn find_closest_match_pcm_avx2_mode<const MODE: u8>(
+    buffer: &[i16],
+    correlate: &[i16],
+    span: u32,
+) -> Option<usize> {
+    let len = correlate.len();
+    let distance = buffer.len() - len;
+    let total_offsets = distance + 1;
+    let buf_ptr = buffer.as_ptr();
+    let cor_ptr = correlate.as_ptr();
+    let sign_bit = _mm256_set1_epi16(i16::MIN);
+    let ones = _mm256_set1_epi16(1);
+
+    // Only enter the 16-wide sample pre-filter when `best_score` is well below
+    // `span`, so the 4-sample filter genuinely rejects >90% of candidates
+    // instead of downgrading quiet audio from 4-offset to 1-offset scoring.
+    let tight_threshold = (span / 2).min(TIGHT_PCM_THRESHOLD);
+
+    let mut best_score = EXACT_F32_PCM_LIMIT;
+    let mut best_offset = 0usize;
+    let mut o = 0usize;
+    let check_step = if MODE == 1 { 32usize } else { 64usize };
+    let mut min_check_j = if MODE == 0 {
+        (((best_score - 1) / span) as usize & !63usize).min(len & !63usize)
+    } else {
+        0
+    };
+
+    while o + 4 <= total_offsets {
+        // SAFETY: o + 3 <= distance = buffer.len() - len, so b0..b3 are each
+        // valid for `len` i16 reads.
+        let b0 = unsafe { buf_ptr.add(o) };
+        let b1 = unsafe { buf_ptr.add(o + 1) };
+        let b2 = unsafe { buf_ptr.add(o + 2) };
+        let b3 = unsafe { buf_ptr.add(o + 3) };
+
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+        let mut j = 0usize;
+        let mut rejected = false;
+
+        macro_rules! step16 {
+            ($off:expr) => {{
+                // SAFETY: $off + 16 <= len, so all five 16-sample loads are in bounds.
+                let p = unsafe { _mm256_loadu_si256(cor_ptr.add($off).cast::<__m256i>()) };
+                let v0 = unsafe { _mm256_loadu_si256(b0.add($off).cast::<__m256i>()) };
+                let v1 = unsafe { _mm256_loadu_si256(b1.add($off).cast::<__m256i>()) };
+                let v2 = unsafe { _mm256_loadu_si256(b2.add($off).cast::<__m256i>()) };
+                let v3 = unsafe { _mm256_loadu_si256(b3.add($off).cast::<__m256i>()) };
+                if MODE == 2 {
+                    let d0 = _mm256_xor_si256(
+                        _mm256_sub_epi16(_mm256_max_epi16(v0, p), _mm256_min_epi16(v0, p)),
+                        sign_bit,
+                    );
+                    let d1 = _mm256_xor_si256(
+                        _mm256_sub_epi16(_mm256_max_epi16(v1, p), _mm256_min_epi16(v1, p)),
+                        sign_bit,
+                    );
+                    let d2 = _mm256_xor_si256(
+                        _mm256_sub_epi16(_mm256_max_epi16(v2, p), _mm256_min_epi16(v2, p)),
+                        sign_bit,
+                    );
+                    let d3 = _mm256_xor_si256(
+                        _mm256_sub_epi16(_mm256_max_epi16(v3, p), _mm256_min_epi16(v3, p)),
+                        sign_bit,
+                    );
+                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(d0, ones));
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(d1, ones));
+                    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(d2, ones));
+                    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(d3, ones));
+                } else {
+                    let d0 = _mm256_abs_epi16(_mm256_sub_epi16(v0, p));
+                    let d1 = _mm256_abs_epi16(_mm256_sub_epi16(v1, p));
+                    let d2 = _mm256_abs_epi16(_mm256_sub_epi16(v2, p));
+                    let d3 = _mm256_abs_epi16(_mm256_sub_epi16(v3, p));
+                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(d0, ones));
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(d1, ones));
+                    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(d2, ones));
+                    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(d3, ones));
+                }
+            }};
+        }
+
+        macro_rules! step64_quiet {
+            ($off:expr) => {{
+                // SAFETY: $off + 64 <= len, and span <= 8_191 so 4 * 8_191 = 32_764 <= i16::MAX.
+                // Process one 16-sample pattern chunk at a time to keep YMM pressure low
+                // and let LLVM micro-fuse each buffer load into `vpsubw`.
+                let p0 = unsafe { _mm256_loadu_si256(cor_ptr.add($off).cast::<__m256i>()) };
+                let mut s0 = _mm256_abs_epi16(_mm256_sub_epi16(
+                    unsafe { _mm256_loadu_si256(b0.add($off).cast::<__m256i>()) },
+                    p0,
+                ));
+                let mut s1 = _mm256_abs_epi16(_mm256_sub_epi16(
+                    unsafe { _mm256_loadu_si256(b1.add($off).cast::<__m256i>()) },
+                    p0,
+                ));
+                let mut s2 = _mm256_abs_epi16(_mm256_sub_epi16(
+                    unsafe { _mm256_loadu_si256(b2.add($off).cast::<__m256i>()) },
+                    p0,
+                ));
+                let mut s3 = _mm256_abs_epi16(_mm256_sub_epi16(
+                    unsafe { _mm256_loadu_si256(b3.add($off).cast::<__m256i>()) },
+                    p0,
+                ));
+
+                for sub in [16usize, 32, 48] {
+                    let p =
+                        unsafe { _mm256_loadu_si256(cor_ptr.add($off + sub).cast::<__m256i>()) };
+                    s0 = _mm256_add_epi16(
+                        s0,
+                        _mm256_abs_epi16(_mm256_sub_epi16(
+                            unsafe { _mm256_loadu_si256(b0.add($off + sub).cast::<__m256i>()) },
+                            p,
+                        )),
+                    );
+                    s1 = _mm256_add_epi16(
+                        s1,
+                        _mm256_abs_epi16(_mm256_sub_epi16(
+                            unsafe { _mm256_loadu_si256(b1.add($off + sub).cast::<__m256i>()) },
+                            p,
+                        )),
+                    );
+                    s2 = _mm256_add_epi16(
+                        s2,
+                        _mm256_abs_epi16(_mm256_sub_epi16(
+                            unsafe { _mm256_loadu_si256(b2.add($off + sub).cast::<__m256i>()) },
+                            p,
+                        )),
+                    );
+                    s3 = _mm256_add_epi16(
+                        s3,
+                        _mm256_abs_epi16(_mm256_sub_epi16(
+                            unsafe { _mm256_loadu_si256(b3.add($off + sub).cast::<__m256i>()) },
+                            p,
+                        )),
+                    );
+                }
+
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(s0, ones));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(s1, ones));
+                acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(s2, ones));
+                acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(s3, ones));
+            }};
+        }
+
+        if MODE == 0 {
+            while j < min_check_j {
+                step64_quiet!(j);
+                j += 64;
+            }
+        }
+        while j + check_step <= len {
+            if MODE == 0 {
+                step64_quiet!(j);
+            } else if MODE == 1 {
+                step16!(j);
+                step16!(j + 16);
+            } else {
+                step16!(j);
+                step16!(j + 16);
+                step16!(j + 32);
+                step16!(j + 48);
+            }
+            j += check_step;
+            let sums = hsum4_avx2_i32(acc0, acc1, acc2, acc3);
+            let thresh_val = if MODE == 2 {
+                (best_score as i32).wrapping_sub(((j as u32) << 15) as i32)
+            } else {
+                best_score as i32
+            };
+            let thresh = _mm_set1_epi32(thresh_val);
+            let mask = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(thresh, sums)));
+            if mask == 0 {
+                rejected = true;
                 break;
             }
         }
-    }
-    best_offset
-}
 
-fn find_closest_match_pcm(buffer: &[i16], correlate: &[i16], mut best_score: u32) -> usize {
-    // At 0.25 normalized units (8192 PCM quanta), a single sample often
-    // rejects a candidate. Switch phases only when the bound improves so
-    // the ordinary grouped scan pays no per-candidate threshold check.
-    if best_score <= 8192 {
-        return find_closest_match_tight_pcm(buffer, correlate, best_score);
-    }
-    let mut best_offset = 0;
-    for (offset, frames) in buffer.windows(correlate.len()).enumerate().skip(1) {
-        let score = pcm_correlation_score(frames, correlate, best_score);
-        if score < best_score {
-            if score == 0 {
-                return offset;
+        if !rejected {
+            while j + 16 <= len {
+                step16!(j);
+                j += 16;
             }
-            if score <= 8192 {
-                return offset + find_closest_match_tight_pcm(&buffer[offset..], correlate, score);
+            let sums = hsum4_avx2_i32(acc0, acc1, acc2, acc3);
+            let bias = if MODE == 2 { (j as u32) << 15 } else { 0 };
+            let thresh = _mm_set1_epi32((best_score as i32).wrapping_sub(bias as i32));
+            let mask = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(thresh, sums)));
+            if mask != 0 {
+                let mut lane_sums = [0i32; 4];
+                // SAFETY: lane_sums holds 4 i32s (16 bytes).
+                unsafe { _mm_storeu_si128(lane_sums.as_mut_ptr().cast::<__m128i>(), sums) };
+                for (k, &lane_sum) in lane_sums.iter().enumerate() {
+                    if (mask & (1 << k)) != 0 {
+                        let mut score = (lane_sum as u32).wrapping_add(bias);
+                        if score < best_score {
+                            // SAFETY: o + k <= distance, so bk is valid for `len` i16 reads.
+                            let bk = unsafe { buf_ptr.add(o + k) };
+                            let mut t = j;
+                            if t + 8 <= len {
+                                score = score
+                                    .wrapping_add(unsafe { diff8_sse2(bk.add(t), cor_ptr.add(t)) });
+                                t += 8;
+                            }
+                            while t < len {
+                                score += u32::from(
+                                    unsafe { *bk.add(t) }.abs_diff(unsafe { *cor_ptr.add(t) }),
+                                );
+                                t += 1;
+                            }
+                            if score < best_score {
+                                best_score = score;
+                                best_offset = o + k;
+                                if score == 0 {
+                                    return Some(best_offset);
+                                }
+                                if MODE == 0 {
+                                    min_check_j = (((best_score - 1) / span) as usize & !63usize)
+                                        .min(len & !63usize);
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            best_score = score;
-            best_offset = offset;
+        }
+        o += 4;
+        if best_score <= tight_threshold {
+            break;
         }
     }
-    best_offset
+
+    // Tight-bound phase: screen 16 consecutive candidate offsets at once with
+    // sample 0 and refine surviving lanes with 3 additional spaced samples.
+    if best_score <= tight_threshold && o <= distance {
+        // SAFETY: len >= 16, so 0 < q1 < q2 < q3 < len.
+        let q1 = len / 4;
+        let q2 = len / 2;
+        let q3 = (3 * len) / 4;
+        let c0 = _mm256_set1_epi16(unsafe { *cor_ptr });
+        let c1 = _mm256_set1_epi16(unsafe { *cor_ptr.add(q1) });
+        let c2 = _mm256_set1_epi16(unsafe { *cor_ptr.add(q2) });
+        let c3 = _mm256_set1_epi16(unsafe { *cor_ptr.add(q3) });
+        let mut thresh_u16 = _mm256_set1_epi16((best_score as u16 ^ 0x8000) as i16);
+
+        while o + 16 <= total_offsets {
+            // SAFETY: o + 15 <= distance = buffer.len() - len and q < len,
+            // so o + q + 16 <= buffer.len() for all four offsets.
+            let b0 = unsafe { _mm256_loadu_si256(buf_ptr.add(o).cast::<__m256i>()) };
+            let d0 = _mm256_sub_epi16(_mm256_max_epi16(b0, c0), _mm256_min_epi16(b0, c0));
+            let lt0 = _mm256_cmpgt_epi16(thresh_u16, _mm256_xor_si256(d0, sign_bit));
+            let mut mask = _mm256_movemask_epi8(lt0) as u32;
+            if mask != 0 {
+                let b1 = unsafe { _mm256_loadu_si256(buf_ptr.add(o + q1).cast::<__m256i>()) };
+                let b2 = unsafe { _mm256_loadu_si256(buf_ptr.add(o + q2).cast::<__m256i>()) };
+                let b3 = unsafe { _mm256_loadu_si256(buf_ptr.add(o + q3).cast::<__m256i>()) };
+                let d1 = _mm256_sub_epi16(_mm256_max_epi16(b1, c1), _mm256_min_epi16(b1, c1));
+                let d2 = _mm256_sub_epi16(_mm256_max_epi16(b2, c2), _mm256_min_epi16(b2, c2));
+                let d3 = _mm256_sub_epi16(_mm256_max_epi16(b3, c3), _mm256_min_epi16(b3, c3));
+                let s4 = _mm256_adds_epu16(_mm256_adds_epu16(d0, d1), _mm256_adds_epu16(d2, d3));
+                let lt4 = _mm256_cmpgt_epi16(thresh_u16, _mm256_xor_si256(s4, sign_bit));
+                mask = _mm256_movemask_epi8(lt4) as u32;
+                while mask != 0 {
+                    let lane = (mask.trailing_zeros() >> 1) as usize;
+                    mask &= !(3u32 << (lane * 2));
+                    let cand = o + lane;
+                    // SAFETY: cand <= distance, valid for `len` i16 reads.
+                    let score =
+                        unsafe { score_single_avx2(buf_ptr.add(cand), cor_ptr, len, best_score) };
+                    if score < best_score {
+                        best_score = score;
+                        best_offset = cand;
+                        if score == 0 {
+                            return Some(best_offset);
+                        }
+                        thresh_u16 = _mm256_set1_epi16((best_score as u16 ^ 0x8000) as i16);
+                    }
+                }
+            }
+            o += 16;
+        }
+        while o <= distance {
+            // SAFETY: o <= distance, valid for `len` i16 reads.
+            let d0 = u32::from(unsafe { *buf_ptr.add(o) }.abs_diff(unsafe { *cor_ptr }));
+            if d0 < best_score {
+                let score = unsafe { score_single_avx2(buf_ptr.add(o), cor_ptr, len, best_score) };
+                if score < best_score {
+                    best_score = score;
+                    best_offset = o;
+                    if score == 0 {
+                        return Some(best_offset);
+                    }
+                }
+            }
+            o += 1;
+        }
+        return (best_score < EXACT_F32_PCM_LIMIT).then_some(best_offset);
+    }
+
+    // Remaining 0..3 offsets after the 4-way batch loop.
+    while o <= distance {
+        // SAFETY: o <= distance, valid for `len` i16 reads.
+        let score = unsafe { score_single_avx2(buf_ptr.add(o), cor_ptr, len, best_score) };
+        if score < best_score {
+            best_score = score;
+            best_offset = o;
+            if score == 0 {
+                return Some(best_offset);
+            }
+        }
+        o += 1;
+    }
+
+    (best_score < EXACT_F32_PCM_LIMIT).then_some(best_offset)
 }
 
-fn find_closest_match_tight_pcm(buffer: &[i16], correlate: &[i16], mut best_score: u32) -> usize {
-    let mut best_offset = 0;
-    for (offset, frames) in buffer.windows(correlate.len()).enumerate().skip(1) {
-        // A single sample can rule out a candidate once the best match is
-        // close. Avoid a 32-sample reduction for these obvious misses.
-        if u32::from(frames[0].abs_diff(correlate[0])) >= best_score {
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+#[inline]
+fn hsum_sse2_i32(v: __m128i) -> i32 {
+    let s2 = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b_01_00_11_10));
+    let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0b_10_11_00_01));
+    _mm_cvtsi128_si32(s1)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+/// # Safety
+/// Caller must verify CPU and OS support for SSE2, `buffer.len() > correlate.len()`,
+/// and `8 <= correlate.len() <= MAX_BIASED_SIMD_LEN`.
+unsafe fn find_closest_match_pcm_sse2(buffer: &[i16], correlate: &[i16]) -> Option<usize> {
+    let len = correlate.len();
+    let distance = buffer.len() - len;
+    let buf_ptr = buffer.as_ptr();
+    let cor_ptr = correlate.as_ptr();
+    let sign_bit = _mm_set1_epi16(i16::MIN);
+    let ones = _mm_set1_epi16(1);
+
+    let mut best_score = EXACT_F32_PCM_LIMIT;
+    let mut best_offset = 0usize;
+
+    for o in 0..=distance {
+        // SAFETY: o <= distance = buffer.len() - len, so b_ptr is valid for `len` reads.
+        let b_ptr = unsafe { buf_ptr.add(o) };
+        if best_score <= TIGHT_PCM_THRESHOLD
+            && u32::from(unsafe { *b_ptr }.abs_diff(unsafe { *cor_ptr })) >= best_score
+        {
+            continue;
+        }
+        let mut acc0 = _mm_setzero_si128();
+        let mut acc1 = _mm_setzero_si128();
+        let mut j = 0usize;
+        let mut rejected = false;
+        while j + 32 <= len {
+            for k in [0usize, 16] {
+                // SAFETY: j + k + 16 <= len.
+                let p0 = unsafe { _mm_loadu_si128(cor_ptr.add(j + k).cast::<__m128i>()) };
+                let v0 = unsafe { _mm_loadu_si128(b_ptr.add(j + k).cast::<__m128i>()) };
+                let p1 = unsafe { _mm_loadu_si128(cor_ptr.add(j + k + 8).cast::<__m128i>()) };
+                let v1 = unsafe { _mm_loadu_si128(b_ptr.add(j + k + 8).cast::<__m128i>()) };
+                let d0 = _mm_xor_si128(
+                    _mm_sub_epi16(_mm_max_epi16(v0, p0), _mm_min_epi16(v0, p0)),
+                    sign_bit,
+                );
+                let d1 = _mm_xor_si128(
+                    _mm_sub_epi16(_mm_max_epi16(v1, p1), _mm_min_epi16(v1, p1)),
+                    sign_bit,
+                );
+                acc0 = _mm_add_epi32(acc0, _mm_madd_epi16(d0, ones));
+                acc1 = _mm_add_epi32(acc1, _mm_madd_epi16(d1, ones));
+            }
+            j += 32;
+            let score =
+                (hsum_sse2_i32(_mm_add_epi32(acc0, acc1)) as u32).wrapping_add((j as u32) << 15);
+            if score >= best_score {
+                rejected = true;
+                break;
+            }
+        }
+        if rejected {
+            continue;
+        }
+        let mut acc = _mm_add_epi32(acc0, acc1);
+        while j + 8 <= len {
+            // SAFETY: j + 8 <= len.
+            let p = unsafe { _mm_loadu_si128(cor_ptr.add(j).cast::<__m128i>()) };
+            let v = unsafe { _mm_loadu_si128(b_ptr.add(j).cast::<__m128i>()) };
+            let d = _mm_xor_si128(
+                _mm_sub_epi16(_mm_max_epi16(v, p), _mm_min_epi16(v, p)),
+                sign_bit,
+            );
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(d, ones));
+            j += 8;
+        }
+        let mut score = (hsum_sse2_i32(acc) as u32).wrapping_add((j as u32) << 15);
+        if score >= best_score {
+            continue;
+        }
+        while j < len {
+            // SAFETY: j < len.
+            score += u32::from(unsafe { *b_ptr.add(j) }.abs_diff(unsafe { *cor_ptr.add(j) }));
+            j += 1;
+        }
+        if score < best_score {
+            best_score = score;
+            best_offset = o;
+            if score == 0 {
+                return Some(best_offset);
+            }
+        }
+    }
+
+    (best_score < EXACT_F32_PCM_LIMIT).then_some(best_offset)
+}
+
+fn find_closest_match_pcm_scalar(buffer: &[i16], correlate: &[i16]) -> Option<usize> {
+    let mut best_score = EXACT_F32_PCM_LIMIT;
+    let mut best_offset = 0usize;
+    for (offset, frames) in buffer.windows(correlate.len()).enumerate() {
+        if best_score <= TIGHT_PCM_THRESHOLD
+            && u32::from(frames[0].abs_diff(correlate[0])) >= best_score
+        {
             continue;
         }
         let score = pcm_correlation_score(frames, correlate, best_score);
         if score < best_score {
-            if score == 0 {
-                return offset;
-            }
             best_score = score;
             best_offset = offset;
+            if score == 0 {
+                return Some(best_offset);
+            }
         }
     }
-    best_offset
+    (best_score < EXACT_F32_PCM_LIMIT).then_some(best_offset)
 }
 
 #[inline(always)]
@@ -714,28 +1964,17 @@ fn pcm_correlation_score(frames: &[i16], correlate: &[i16], best_score: u32) -> 
             .sum::<u32>()
 }
 
-// Continue with candidate zero already scored, preserving its lead on ties.
-#[inline]
-fn find_closest_match_after_first(buffer: &[i16], correlate: &[i16], mut best_score: f32) -> usize {
+// Exact f32 fallback, only entered when EVERY candidate offset has exact
+// integer sum >= 2^24 (>= 512.0 normalized units).
+#[inline(never)]
+fn find_closest_match_float(buffer: &[i16], correlate: &[i16]) -> usize {
     let distance = buffer.len() - correlate.len();
+    let mut best_score = correlation_score(&buffer[..correlate.len()], correlate, f32::INFINITY);
     let mut best_offset = 0usize;
     for i in 1..=distance {
         let frames = &buffer[i..i + correlate.len()];
         let score = correlation_score(frames, correlate, best_score);
         if score < best_score {
-            // Absolute differences cannot beat zero; keep the first exact match.
-            if score == 0.0 {
-                return i;
-            }
-            if score <= 512.0 {
-                // Later candidates cannot improve this exact score through
-                // float rounding; finish the search with grouped PCM sums.
-                return i + find_closest_match_pcm(
-                    &buffer[i..],
-                    correlate,
-                    (score * 32768.0) as u32,
-                );
-            }
             best_score = score;
             best_offset = i;
         }
