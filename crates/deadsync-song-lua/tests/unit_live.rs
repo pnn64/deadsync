@@ -1655,16 +1655,14 @@ return Def.ActorFrame {
         .take()
         .expect("owned scheduled scene");
     let startup = scene.take_startup_output();
-    let names = startup
-        .broadcasts
-        .iter()
-        .map(|(_, name, _)| name.as_str())
-        .collect::<Vec<_>>();
-    assert!(names.contains(&"Construct:early") && names.contains(&"Construct:late"));
-    assert!(
-        !names
+    assert!(startup.errors.is_empty(), "{:?}", startup.errors);
+    assert_eq!(
+        startup
+            .source_broadcasts
             .iter()
-            .any(|name| name.starts_with("On:") || name.starts_with("Later:"))
+            .map(|event| event.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Construct:early", "Construct:late"]
     );
     for (index, (music_seconds, expected)) in [
         (0.75, None),
@@ -1687,16 +1685,58 @@ return Def.ActorFrame {
                 ..Default::default()
             })
             .expect("scheduled frame");
-        assert!(output.errors.is_empty());
-        let names = output
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        // Screen transitions can broadcast on the same frame as a song cue.
+        // Check the foreground's explicit MESSAGEMAN calls on the music clock.
+        assert_eq!(
+            output
+                .source_broadcasts
+                .iter()
+                .map(|event| (event.name.as_str(), event.music_seconds))
+                .collect::<Vec<_>>(),
+            expected.map(|name| (name, music_seconds)).as_slice(),
+            "music second {music_seconds}"
+        );
+    }
+}
+
+#[test]
+fn live_ready_completion_ends_gameplay_lead_in_once_with_music_stopped() {
+    let mut compiled = compile("ready-completion", "return Def.Actor {}");
+    let mut scene = compiled.live_scene.take().expect("live scene");
+    let startup = scene.take_startup_output();
+    assert!(startup.errors.is_empty(), "{:?}", startup.errors);
+    let lead_in_changes = |output: &SongLuaLiveOutput| {
+        output
             .broadcasts
             .iter()
-            .map(|(_, name, _)| name.as_str())
-            .collect::<Vec<_>>();
+            .filter(|(_, name, _)| name == "GameplayLeadInChanged")
+            .count()
+    };
+    assert_eq!(lead_in_changes(&startup), 0);
+    assert!(!scene.gameplay_clock_active());
+    // The In tween drains over two seconds. The next update starts Ready,
+    // which completes on its next visit while music remains at beat zero.
+    for frame in 1..=7 {
+        let output = scene
+            .advance(SongLuaLiveFrame {
+                screen_seconds: f64::from(frame) * 0.5,
+                delta_seconds: 0.5,
+                ..Default::default()
+            })
+            .expect("screen transition frame");
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
         assert_eq!(
-            names,
-            expected.into_iter().collect::<Vec<_>>(),
-            "music second {music_seconds}"
+            lead_in_changes(&output),
+            usize::from(frame == 6),
+            "frame {frame}"
+        );
+        assert!(output.source_broadcasts.is_empty(), "frame {frame}");
+        assert_eq!(scene.gameplay_clock_active(), frame >= 6, "frame {frame}");
+        assert_eq!(
+            scene_bool(&scene, "return GAMESTATE:GetGameplayLeadIn()").unwrap(),
+            frame < 6,
+            "frame {frame}"
         );
     }
 }
