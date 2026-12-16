@@ -13003,7 +13003,9 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         "MeasureComposeRequest",
         "compose_measure_lines(",
         "HoldEntryPlanRequest",
+        "hold_entry_head_beat(",
         "hold_entry_plan(",
+        "HoldPathSample",
         "HoldBodyCapRequest",
         "compose_hold_body_caps(",
         "NoteLayerRequest",
@@ -13063,14 +13065,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         (
             "crates/deadsync-notefield/src/measure_lines.rs",
             "pub fn compose_measure_lines",
-        ),
-        (
-            "crates/deadsync-notefield/src/holds.rs",
-            "pub struct HoldBodyCapRequest",
-        ),
-        (
-            "crates/deadsync-notefield/src/holds.rs",
-            "pub fn compose_hold_body_caps",
         ),
         (
             "crates/deadsync-notefield/src/notes.rs",
@@ -13400,52 +13394,37 @@ fn simply_love_explosion_layers_use_canonical_notefield_owner() {
 }
 
 #[test]
-fn simply_love_hold_body_caps_use_canonical_notefield_owner() {
+fn canonical_notefield_owns_hold_planning_and_composition() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let theme = read_source(root.join(
+    let theme = production_source(&root.join(
         "crates/deadsync-theme-simply-love/src/screens/components/gameplay/notefield/mod.rs",
-    ))
-    .expect("Simply Love notefield adapter should be readable");
-    let canonical = read_source(root.join("crates/deadsync-notefield/src/holds.rs"))
-        .expect("canonical hold composer should be readable");
+    ));
+    let holds = production_source(&root.join("crates/deadsync-notefield/src/holds.rs"));
 
-    for definition in [
-        "struct HoldPathSample",
-        "struct HoldBodyCapRequest",
-        "fn compose_hold_body_caps",
+    for helper in [
+        "preferred_hold_visual",
+        "hold_strip_actor",
+        "hold_strip_glow_actor",
+        "clipped_hold_body_bounds",
+        "hold_strip_row_3d",
+        "hold_tail_cap_bounds",
+        "bottom_cap_uv_window",
     ] {
         assert!(
-            canonical.contains(definition),
-            "canonical hold body/cap owner is missing {definition}"
+            !theme.contains(helper),
+            "Simply Love must leave hold planning and drawing to the notefield: {helper}"
         );
     }
-    for delegation in [
-        "HoldPathSample {",
-        "HoldBodyCapRequest {",
-        "compose_hold_body_caps(",
+    for concrete in [
+        "deadsync_assets",
+        "SpriteSlot",
+        "ModelMeshCache",
+        "noteskin_model_actor_from_draw",
+        "TextureKeyHandle",
+        "texture_key_handle",
     ] {
         assert!(
-            !theme.contains(delegation),
-            "Simply Love must not import low-level hold body/cap API {delegation}"
-        );
-    }
-    for old_emission in [
-        "actors.push(act!(sprite(",
-        "actors.push(hold_strip_actor(",
-        "actors.push(hold_strip_glow_actor(",
-        "clipped_hold_body_bounds(",
-        "hold_strip_row_3d(",
-        "hold_tail_cap_bounds(",
-        "bottom_cap_uv_window(",
-    ] {
-        assert!(
-            !theme.contains(old_emission),
-            "Simply Love reintroduced hold actor logic {old_emission}"
-        );
-    }
-    for concrete in ["deadsync_assets", "TextureKeyHandle", "texture_key_handle"] {
-        assert!(
-            !canonical.contains(concrete),
+            !holds.contains(concrete),
             "canonical hold composition imports concrete asset token {concrete}"
         );
     }
@@ -13779,6 +13758,13 @@ fn canonical_notefield_keeps_internal_composition_helpers_crate_private() {
         ("mini_indicator.rs", "fn zmod_indicator_default_color"),
         ("mini_indicator.rs", "fn zmod_indicator_detailed_color"),
         ("mini_indicator.rs", "fn zmod_combo_rainbow_color"),
+        ("holds.rs", "struct HoldEntryPlanRequest"),
+        ("holds.rs", "struct HoldEntryPlan<"),
+        ("holds.rs", "const fn hold_entry_head_beat"),
+        ("holds.rs", "fn hold_entry_plan"),
+        ("holds.rs", "struct HoldPathSample"),
+        ("holds.rs", "struct HoldBodyCapRequest"),
+        ("holds.rs", "fn compose_hold_body_caps"),
         ("holds.rs", "fn scale_effect_size"),
         ("holds.rs", "fn hold_strip_row_3d"),
         ("holds.rs", "fn scale_sprite_to_arrow"),
@@ -13846,66 +13832,6 @@ fn song_playback_transforms_use_canonical_notefield_owner() {
         assert!(
             !canonical.contains(forbidden_asset_type),
             "canonical Song Lua transforms must stay independent of {forbidden_asset_type}"
-        );
-    }
-}
-
-#[test]
-fn canonical_notefield_owns_hold_entry_planning() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let theme = read_source(root.join(
-        "crates/deadsync-theme-simply-love/src/screens/components/gameplay/notefield/mod.rs",
-    ))
-    .expect("Simply Love notefield adapter should be readable");
-    let canonical = read_source(root.join("crates/deadsync-notefield/src/holds.rs"))
-        .expect("canonical hold planner should be readable");
-
-    for definition in [
-        "struct HoldEntryPlanRequest",
-        "struct HoldEntryPlan",
-        "fn hold_entry_head_beat",
-        "fn hold_entry_plan",
-        "fn preferred_hold_visual",
-    ] {
-        assert!(
-            canonical.contains(definition),
-            "canonical hold owner is missing {definition}"
-        );
-    }
-    for delegation in [
-        "HoldEntryPlanRequest {",
-        "hold_entry_head_beat(",
-        "hold_entry_plan(",
-    ] {
-        assert!(
-            !theme.contains(delegation),
-            "Simply Love must not import low-level hold-planning API {delegation}"
-        );
-    }
-    for forbidden in [
-        "deadsync_assets",
-        "SpriteSlot",
-        "ModelMeshCache",
-        "noteskin_model_actor_from_draw",
-    ] {
-        assert!(
-            !canonical.contains(forbidden),
-            "canonical hold planner must not own asset/model adapter token {forbidden}"
-        );
-    }
-
-    for old_algorithm in [
-        "let mut hold_start_y = if lane_reverse",
-        "let mut hold_end_y = if lane_reverse",
-        "let hold_color_scale = let_go_gray",
-        "std::mem::swap(&mut top_cap_slot",
-        "let head_layers = if use_active",
-        "let head_slot = if head_layers.is_none()",
-        "let Some(body_slot) = if use_active",
-    ] {
-        assert!(
-            !theme.contains(old_algorithm),
-            "Simply Love reintroduced canonical hold planning token {old_algorithm}"
         );
     }
 }
