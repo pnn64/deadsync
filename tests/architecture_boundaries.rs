@@ -13255,7 +13255,6 @@ fn error_bar_presentation_stays_on_the_direct_hud_path() {
     let plan = read_source(root.join("crates/deadsync-notefield/src/actor_builder.rs"))
         .expect("canonical notefield frame plan should be readable");
 
-    assert!(error_bar.contains("pub const ERROR_BAR_TEXT_SLOTS_PER_PLAYER: u8 = 4;"));
     for removed in [
         "TextBuilder",
         "Actor::Text",
@@ -13267,10 +13266,6 @@ fn error_bar_presentation_stays_on_the_direct_hud_path() {
             "error-bar presentation must not return to the wide actor path through {removed}"
         );
     }
-    let shared = production_source(&root.join("crates/deadsync-assets/src/gameplay_presentation/field.rs"));
-    assert!(shared.contains("frame_text_slot: FRAME_TEXT_ERROR_BASE"));
-    assert!(prewarm.contains("let error_slot = FRAME_TEXT_ERROR_BASE"));
-    assert!(prewarm.contains("error_slot + 3"));
     for removed in [
         "cache.prewarm_text(fonts, \"game\", \"Early\", None)",
         "cache.prewarm_text(fonts, \"wendy\", \"EARLY\", None)",
@@ -13278,7 +13273,6 @@ fn error_bar_presentation_stays_on_the_direct_hud_path() {
         assert!(!prewarm.contains(removed));
     }
     assert!(!plan.contains("usize::from(features.error_bar_text)"));
-    assert!(playback.contains("notefield_hud_flat_draw_scratch"));
     assert!(playback.contains("82 + deadsync_notefield::ERROR_BAR_TEXT_SLOTS_PER_PLAYER as usize"));
     assert!(playback.contains("hud.with_flat_draws("));
 }
@@ -13290,26 +13284,13 @@ fn column_countdowns_stay_on_the_prepared_hud_path() {
         .expect("shared frame storage and compositor");
     let feedback = read_source(root.join("crates/deadsync-notefield/src/feedback.rs"))
         .expect("canonical feedback composer should be readable");
-    let field = read_source(root.join("crates/deadsync-notefield/src/field_frame.rs"))
-        .expect("canonical field frame should be readable");
-
-    let presenter =
-        production_source(&root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"));
-    let compositor =
-        production_source(&root.join("crates/deadsync-song-lua/src/gameplay_presentation.rs"));
     let prewarm = read_source(root.join(
         "crates/deadsync-assets/src/gameplay_presentation/field_prewarm.rs",
     ))
     .expect("Simply Love notefield prewarm policy should be readable");
 
-    assert!(feedback.contains("pub const COLUMN_COUNTDOWN_SLOTS_PER_PLAYER: u8 = 3;"));
     assert!(!feedback.contains("TextBuilder"));
     assert!(!feedback.contains("countdown_text: fn"));
-    assert!(contains_rust(&presenter, "countdown_text_slot: FRAME_TEXT_COUNTDOWN_BASE + player as u8"));
-    assert!(contains_rust(&compositor, "scratch.compose(&stage.gameplay, field, field_flat, hud_flat,"));
-    assert!(contains_rust(&field, "compose_notefield_field(actors, flat_draws, cue_hud_draws,"));
-    assert!(prewarm.contains("let countdown_slot = FRAME_TEXT_COUNTDOWN_BASE"));
-    assert!(prewarm.contains("prewarm_u32_text_slot("));
     assert!(!prewarm.contains("COLUMN_COUNTDOWN_PREWARM_CAP"));
     assert!(playback.contains("const CUE_COUNTDOWN_FLAT_DRAW_CAPACITY: usize"));
     assert!(playback.contains("+ CUE_COUNTDOWN_FLAT_DRAW_CAPACITY;"));

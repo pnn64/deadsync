@@ -4986,6 +4986,213 @@ return Def.ActorFrame{
         );
     }
 
+    #[test]
+    fn mounted_hud_prewarms_each_players_error_text_and_overlapping_countdowns() {
+        use deadsync_assets::gameplay_presentation::{
+            GameplayTextPrewarm,
+            text_slots::{FRAME_TEXT_COUNTDOWN_BASE, FRAME_TEXT_ERROR_BASE},
+        };
+        use deadsync_gameplay::{ColumnCue, ColumnCueColumn, GameplayCueRuntimeState};
+        use deadsync_notefield::{
+            COLUMN_COUNTDOWN_SLOTS_PER_PLAYER, ERROR_BAR_TEXT_SLOTS_PER_PLAYER,
+        };
+
+        fn cue(column: usize, duration: f32) -> ColumnCue {
+            ColumnCue {
+                start_time: 0.0,
+                duration,
+                columns: [ColumnCueColumn {
+                    column,
+                    is_mine: false,
+                }]
+                .into(),
+            }
+        }
+
+        let simfile = write_fixture("versus-prepared-underlay", generated_sprite_core_simfile());
+        with_session(
+            profile_data::PlayStyle::Versus,
+            profile_data::PlayerSide::P1,
+            true,
+            true,
+            || {
+                let metrics = space::Metrics::centered(854.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(1280, 720);
+                let profiles = std::array::from_fn(|player| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("lambda"),
+                    column_cues: true,
+                    crossover_cues: true,
+                    column_countdown: true,
+                    error_ms_display: true,
+                    error_bar_active_mask: profile_data::ErrorBarMask::MONOCHROME
+                        | profile_data::ErrorBarMask::TEXT,
+                    text_error_bar_scalable: player == 1,
+                    text_error_bar_threshold_ms: 10,
+                    ..Default::default()
+                });
+                let mut state = build_mounted_test_state(
+                    &simfile,
+                    GameplayViewport::new(1280.0, 720.0),
+                    GameplaySession {
+                        play_style: deadsync_gameplay::GameplayInputPlayStyle::Versus,
+                        joined_sides: [true, true],
+                        ..Default::default()
+                    },
+                    profiles,
+                    crate::theme_registry::mount(deadsync_config::theme::ThemeFlag::SimplyLove)
+                        .gameplay,
+                );
+                let mut cues = GameplayCueRuntimeState::new(
+                    Default::default(),
+                    [vec![cue(0, 6.0)], vec![cue(4, 9.0)]],
+                    [
+                        vec![cue(1, 7.0), cue(2, 8.0)],
+                        vec![cue(5, 10.0), cue(6, 11.0)],
+                    ],
+                );
+                for player in 0..2 {
+                    cues.update_column_cue_cursor(player, 0.0);
+                    cues.update_crossover_cue_anchors(player, 0.0);
+                }
+                state.display.cue_runtime = cues;
+
+                let assets = fixture_assets();
+                let mut cache = compose::TextLayoutCache::default();
+                let mut scratch = compose::ComposeScratch::default();
+                state.presentation.prewarm_text(
+                    &state.stage,
+                    &state.lobby_session,
+                    GameplayTextPrewarm {
+                        cache: &mut cache,
+                        scratch: &mut scratch,
+                        assets: &assets,
+                        edit_measure_text: false,
+                    },
+                );
+                cache.lock_growth();
+                // Fallback layouts can display the same text. Render each draw in isolation
+                // so another widget's reusable geometry cannot hide a missing prewarm.
+                let mut assert_prepared = |draw: &FlatDraw| {
+                    let segment = compose::ActorSegment::new(&[])
+                        .with_flat_draws(std::slice::from_ref(draw), None);
+                    let frame = compose::build_passes(
+                        std::iter::once(segment),
+                        &[],
+                        [0.0; 4],
+                        &metrics,
+                        assets.fonts(),
+                        0.0,
+                        &mut cache,
+                        &mut scratch,
+                        &FIXTURE_TEXTURES,
+                        None,
+                    );
+                    assert!(
+                        !frame.tmesh_geometries.is_empty(),
+                        "missing text for {draw:?}"
+                    );
+                    for mesh in &frame.tmesh_geometries {
+                        assert!(
+                            matches!(
+                                mesh.vertices,
+                                deadlib_render_core::TexturedMeshVertices::Reusable(_)
+                            ),
+                            "missing prepared geometry for {draw:?}"
+                        );
+                    }
+                };
+                let mut actors = Vec::new();
+                for (second, offsets, labels, counts) in [
+                    (
+                        1.0,
+                        [-32, 32],
+                        ["EARLY", "SLOW"],
+                        [["5", "6", "7"], ["8", "9", "10"]],
+                    ),
+                    (
+                        2.0,
+                        [32, -32],
+                        ["LATE", "FAST"],
+                        [["4", "5", "6"], ["7", "8", "9"]],
+                    ),
+                ] {
+                    state.boundary.total_elapsed_in_screen = second;
+                    state.set_current_music_time_ns(
+                        deadsync_core::song_time::song_time_ns_from_seconds(second),
+                    );
+                    for (player, offset) in offsets.iter().copied().enumerate() {
+                        state.error_bar_register_tap(
+                            player,
+                            &Judgment {
+                                time_error_ms: offset as f32,
+                                time_error_music_ns: i64::from(offset) * 1_000_000,
+                                grade: JudgeGrade::Excellent,
+                                window: Some(TimingWindow::W2),
+                                miss_because_held: false,
+                            },
+                            second,
+                        );
+                    }
+                    actors.clear();
+                    crate::gameplay_runtime::push_actors(
+                        &mut actors,
+                        &mut state,
+                        &assets,
+                        Default::default(),
+                        123.0,
+                        (),
+                    );
+                    for player in 0..2 {
+                        let draws = state.song_frame().direct_player_underlay_draws(player);
+                        let mut errors = Vec::new();
+                        let mut countdowns = Vec::new();
+                        for draw in draws {
+                            match draw {
+                                FlatDraw::PreparedInline(t) => {
+                                    errors.push((t.slot, t.text.as_str()))
+                                }
+                                FlatDraw::PreparedU32(t) => {
+                                    countdowns.push((t.slot, t.text.as_str()))
+                                }
+                                _ => continue,
+                            }
+                            assert_prepared(draw);
+                        }
+                        assert_eq!(errors.len(), usize::from(ERROR_BAR_TEXT_SLOTS_PER_PLAYER));
+                        assert_eq!(
+                            countdowns.len(),
+                            usize::from(COLUMN_COUNTDOWN_SLOTS_PER_PLAYER)
+                        );
+                        let error =
+                            FRAME_TEXT_ERROR_BASE + player as u8 * ERROR_BAR_TEXT_SLOTS_PER_PLAYER;
+                        let ms = if offsets[player] < 0 {
+                            "-32.00ms"
+                        } else {
+                            "32.00ms"
+                        };
+                        assert_eq!(
+                            errors,
+                            [
+                                (error, ms),
+                                (error + 1, "Early"),
+                                (error + 2, "Late"),
+                                (error + 3, labels[player])
+                            ]
+                        );
+                        let cue = FRAME_TEXT_COUNTDOWN_BASE
+                            + player as u8 * COLUMN_COUNTDOWN_SLOTS_PER_PLAYER;
+                        let [regular, cross_a, cross_b] = counts[player];
+                        assert_eq!(
+                            countdowns,
+                            [(cue, regular), (cue + 1, cross_a), (cue + 2, cross_b)]
+                        );
+                    }
+                }
+            },
+        );
+    }
+
     fn single_tap_judgment(draws: &[FlatDraw]) -> &FlatSprite {
         use deadsync_assets::gameplay_presentation::field_style::DEFAULT_GAMEPLAY_HUD_STYLE;
 
