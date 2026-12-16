@@ -13018,6 +13018,15 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         "compose_notefield_feedback(",
         "compose_notefield_field(",
         "NotefieldFieldFrameView {",
+        "NotefieldLaneFeedback {",
+        "NotefieldFeedbackFrameView {",
+        "HoldEmitterState::",
+        "active_hold_for_render(",
+        "compose_receptor_draws(",
+        "ReceptorDrawRequest {",
+        "ReceptorPress {",
+        "compose_column_feedback(",
+        "ColumnFeedbackRequest {",
         "ComboFeedbackRequest",
         "compose_combo_feedback(",
         "ErrorBarComposeRequest",
@@ -13073,10 +13082,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         (
             "crates/deadsync-notefield/src/notes.rs",
             "pub fn compose_flat_note_layer",
-        ),
-        (
-            "crates/deadsync-notefield/src/frame_feedback.rs",
-            "pub fn compose_notefield_feedback",
         ),
         (
             "crates/deadsync-notefield/src/combo_feedback.rs",
@@ -13720,6 +13725,7 @@ fn canonical_notefield_keeps_internal_composition_helpers_crate_private() {
         ("notes.rs", "struct ScrollTravelRequest"),
         ("notes.rs", "fn scroll_travel"),
         ("notes.rs", "const fn mine_hides_after_resolution"),
+        ("frame_feedback.rs", "fn compose_notefield_feedback"),
         ("receptors.rs", "fn hold_indicator_column_x"),
         ("receptors.rs", "struct ReceptorDrawRequest"),
         ("receptors.rs", "struct ReceptorPress"),
@@ -14062,47 +14068,11 @@ fn field_metrics_are_shared() {
         );
     }
 
-    for token in [
-        "pub struct NotefieldFeedbackFrameView",
-        "pub struct NotefieldLaneFeedback",
-        "fn compose_notefield_feedback",
-    ] {
-        assert!(
-            frame.contains(token),
-            "canonical feedback-frame owner is missing {token}"
-        );
-    }
-    assert!(!theme.contains("notefield_scratch.compose("));
-    assert!(contains_rust(&frame, "hold_emitter.update("));
-    assert!(contains_rust(&frame, "game.receptor_glow_visual_for_col(col)"));
-    for former_owner in [
-        "NotefieldLaneFeedback {",
-        "NotefieldFeedbackFrameView {",
-        "NotefieldFieldFrameView {",
-        "HoldEmitterState::",
-        "active_hold_for_render(",
-        "compose_notefield_field(",
-    ] {
-        assert!(!theme.contains(former_owner), "theme owns field feedback {former_owner}");
-    }
-    assert!(!theme.contains("compose_notefield_feedback("));
     assert!(contains_rust(
         &compositor,
         "stage.noteskin_assets.actor_texture_source(slot, actor_resources, textures)",
     ));
     assert!(!theme.contains("slot.actor_texture_source("));
-    for low_level in [
-        "compose_receptor_draws(",
-        "ReceptorDrawRequest {",
-        "ReceptorPress {",
-        "compose_column_feedback(",
-        "ColumnFeedbackRequest {",
-    ] {
-        assert!(
-            !theme.contains(low_level),
-            "Simply Love still imports low-level feedback API {low_level}"
-        );
-    }
 }
 
 fn count_download_protocol_game_facade_refs(text: &str, symbol: &str) -> usize {

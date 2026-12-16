@@ -3312,6 +3312,195 @@ M000
         }
     }
 
+    fn fixture_hold_emitter(
+        key: &'static str,
+        interval_s: f32,
+    ) -> deadsync_noteskin::HoldEmitter<noteskin::SpriteSlot> {
+        let mut animation = noteskin::ExplosionAnimation::default();
+        animation.segments[0].duration = 0.5;
+        deadsync_noteskin::HoldEmitter {
+            flash: deadsync_noteskin::TapExplosionLayer {
+                slot: animated_field_slot(key, 1, noteskin::AnimationRate::FramesPerSecond(1.0)),
+                animation,
+            },
+            interval_s,
+            count: 3,
+        }
+    }
+
+    fn assert_lane_feedback(
+        frame: &deadlib_render_core::RenderFrame,
+        elapsed: f32,
+        glow: Option<(f32, f32)>,
+        hold: &[f32],
+        roll: &[f32],
+    ) {
+        let at_target = |key, target| {
+            let targets = field_sprites(frame, target);
+            assert_eq!(targets.len(), 1, "{target}");
+            let sprites = field_sprites(frame, key);
+            for sprite in &sprites {
+                assert_eq!(
+                    sprite.center[..2],
+                    targets[0].center[..2],
+                    "{key} at {elapsed}s"
+                );
+            }
+            sprites
+        };
+        let presses = at_target("press-glow", "press-target");
+        assert_eq!(
+            presses.len(),
+            usize::from(glow.is_some()),
+            "glow at {elapsed}s"
+        );
+        if let Some((alpha, size)) = glow {
+            assert_eq!(presses[0].tint[3], alpha, "glow at {elapsed}s");
+            assert_eq!(presses[0].size, [size; 2], "glow at {elapsed}s");
+        }
+        for (key, target, expected) in [
+            ("hold-flash", "hold-target", hold),
+            ("roll-flash", "roll-target", roll),
+        ] {
+            let mut alphas: Vec<_> = at_target(key, target).iter().map(|s| s.tint[3]).collect();
+            alphas.sort_by(f32::total_cmp);
+            assert_eq!(alphas, expected, "{key} at {elapsed}s");
+        }
+    }
+
+    #[test]
+    fn receptor_glow_and_hold_flashes_follow_lane_feedback_across_frames() {
+        let simfile = write_fixture("lane-feedback", generated_hold_mine_simfile());
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                let metrics = space::Metrics::centered(640.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(640, 480);
+                let profiles = std::array::from_fn(|_| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("lambda"),
+                    mini_percent: 0,
+                    ..Default::default()
+                });
+                let mut state = build_test_state(
+                    &simfile,
+                    GameplayViewport::new(640.0, 480.0),
+                    GameplaySession::default(),
+                    profiles.clone(),
+                );
+                let receptors =
+                    Arc::make_mut(state.noteskin_assets.receptor_noteskin[0].as_mut().unwrap());
+                let still = |key| {
+                    animated_field_slot(key, 1, noteskin::AnimationRate::FramesPerSecond(1.0))
+                };
+                receptors.receptor_idle_glow = noteskin::ReceptorIdleGlow::None;
+                for (col, key) in ["hold-target", "roll-target", "press-target", "idle-target"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    receptors.receptor_off[col] = still(key);
+                    receptors.receptor_glow[col] = Some(still("press-glow"));
+                }
+                receptors.receptor_glow_behavior = noteskin::ReceptorGlowBehavior {
+                    press_duration: 0.125,
+                    press_alpha_start: 0.75,
+                    press_zoom_start: 1.25,
+                    lift_alpha_start: Some(0.5),
+                    lift_zoom_start: Some(0.75),
+                    duration: 0.25,
+                    tween: noteskin::TweenType::Linear,
+                    ..Default::default()
+                };
+                let hits = Arc::make_mut(
+                    state.noteskin_assets.tap_explosion_noteskin[0]
+                        .as_mut()
+                        .unwrap(),
+                );
+                hits.hold_columns[0].emitter = Some(fixture_hold_emitter("hold-flash", 0.125));
+                hits.roll_columns[1].emitter = Some(fixture_hold_emitter("roll-flash", 0.25));
+                state.display.noteskin_effects =
+                    state.noteskin_assets.gameplay_data(4, 1, &profiles).effects;
+                set_fixture_time(&mut state, 2.5);
+                add_hold_mine_state(&mut state);
+                state.display.receptor_feedback.reset_for_practice();
+                state.start_receptor_glow_press(2);
+                let assets = fixture_assets();
+                let mut actors = Vec::new();
+                let mut cache = compose::TextLayoutCache::default();
+                let mut scratch = compose::ComposeScratch::default();
+                // Keep the song at beat five while screen time drives the two emitters.
+                let start = state.boundary.total_elapsed_in_screen;
+                let mut check = |state: &mut screen_gameplay::State,
+                                 elapsed: f32,
+                                 glow: Option<(f32, f32)>,
+                                 hold: &[f32],
+                                 roll: &[f32]| {
+                    let delta = start + elapsed - state.boundary.total_elapsed_in_screen;
+                    state.boundary.total_elapsed_in_screen = start + elapsed;
+                    if delta > 0.0 {
+                        let display = &mut state.gameplay.display;
+                        display.receptor_feedback.tick(
+                            &display.noteskin_effects,
+                            4,
+                            1,
+                            4,
+                            &Default::default(),
+                            delta,
+                        );
+                    }
+                    let frame = compose_fixture_frame(
+                        state,
+                        &assets,
+                        &metrics,
+                        &mut actors,
+                        &mut cache,
+                        &mut scratch,
+                    );
+                    assert_lane_feedback(&frame, elapsed, glow, hold, roll);
+                };
+                // Compare the glow's alpha and pixel size, and each flash's alpha.
+                // Flashes fade linearly over half a second and start with the frame delta.
+                check(&mut state, 0.0, Some((0.75, 80.0)), &[1.0], &[1.0]);
+                state.release_receptor_glow(2);
+                check(&mut state, 0.125, Some((0.25, 56.0)), &[0.75], &[0.75]);
+                check(
+                    &mut state,
+                    0.1875,
+                    Some((0.125, 60.0)),
+                    &[0.625, 0.875],
+                    &[0.625],
+                );
+                state.clear_active_holds();
+                // Each lane finishes one queued flash after release. No new flashes follow.
+                check(
+                    &mut state,
+                    0.1875,
+                    Some((0.125, 60.0)),
+                    &[0.625, 0.875],
+                    &[0.625],
+                );
+                check(
+                    &mut state,
+                    0.3125,
+                    None,
+                    &[0.375, 0.625, 0.75],
+                    &[0.375, 0.75],
+                );
+                check(
+                    &mut state,
+                    0.4375,
+                    None,
+                    &[0.125, 0.375, 0.5],
+                    &[0.125, 0.5],
+                );
+                check(&mut state, 0.75, None, &[], &[]);
+            },
+        );
+    }
+
     fn assert_engaged_hold_sprites(
         frame: &deadlib_render_core::RenderFrame,
         receptor_key: &str,
