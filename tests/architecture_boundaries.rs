@@ -416,6 +416,8 @@ fn gameplay_noteskin_preparation_stays_below_the_theme() {
             "fn gameplay_receptor_glow_behavior(",
             "fn gameplay_receptor_step_behavior(",
             "tap_explosion_noteskin_visible",
+            ".notefield_noteskins(",
+            ".actor_texture_source(",
         ] {
             assert!(
                 !source.contains(implementation),
@@ -425,14 +427,6 @@ fn gameplay_noteskin_preparation_stays_below_the_theme() {
         }
     }
     assert!(!theme.contains("pub noteskin_assets: GameplayNoteskinAssets"));
-    let compositor =
-        production_source(&root.join("crates/deadsync-song-lua/src/gameplay_presentation.rs"));
-    assert!(contains_rust(
-        &compositor,
-        "noteskin: stage.notefield_noteskins(player)",
-    ));
-    assert!(contains_rust(&owner, "slot.actor_texture_source(arena, textures)"));
-    assert!(!theme.contains("stage.notefield_noteskins("));
 }
 
 #[test]
@@ -13988,8 +13982,6 @@ fn field_metrics_are_shared() {
 
     assert!(contract.contains("pub struct NotefieldHudStyle"));
     assert!(compose.contains("pub hud_style: NotefieldHudStyle"));
-    let compositor =
-        production_source(&root.join("crates/deadsync-song-lua/src/gameplay_presentation.rs"));
     for former_input_owner in [
         "NotefieldVisualState {",
         "NotefieldGeometry {",
@@ -14067,12 +14059,6 @@ fn field_metrics_are_shared() {
             "notefield style must own {metric}"
         );
     }
-
-    assert!(contains_rust(
-        &compositor,
-        "stage.noteskin_assets.actor_texture_source(slot, actor_resources, textures)",
-    ));
-    assert!(!theme.contains("slot.actor_texture_source("));
 }
 
 fn count_download_protocol_game_facade_refs(text: &str, symbol: &str) -> usize {

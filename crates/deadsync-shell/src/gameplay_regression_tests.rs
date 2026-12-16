@@ -2856,6 +2856,158 @@ end
     }
 
     #[test]
+    fn noteskin_bindings_keep_stage_ids_local_across_texture_reloads() {
+        use deadlib_present::actors::ActorResourceArena;
+        use deadsync_song_lua::gameplay_session::StageNoteskins;
+
+        let skins = GameplayNoteskinAssets::default();
+        let atlas = noteskin::test_model_slot();
+        let sheet = animated_field_slot(
+            "animated-sheet",
+            4,
+            noteskin::AnimationRate::FramesPerBeat(2.0),
+        );
+        let first = ActorResourceArena::new(2);
+        let second = ActorResourceArena::new(2);
+        let mut assets = RenderAssets::new();
+        let bind =
+            |slot: &noteskin::SpriteSlot, arena: &ActorResourceArena, assets: &RenderAssets| {
+                let textures = assets.texture_context();
+                let source = skins.actor_texture_source(slot, arena, textures);
+                let SpriteSource::ArenaTextureHandle {
+                    id,
+                    handle,
+                    generation,
+                } = source
+                else {
+                    panic!("expected an arena binding for {}", slot.texture_key());
+                };
+                assert_eq!(handle, textures.texture_handle(slot.texture_key()));
+                (id, generation)
+            };
+
+        // Stage preparation can run before the renderer has handles for the keys.
+        let (atlas_id, _) = bind(&atlas, &first, &assets);
+        let (sheet_id, empty_generation) = bind(&sheet, &first, &assets);
+        assert_ne!(atlas_id, sheet_id);
+        first.lock_growth();
+        assets.reserve_texture_handle(atlas.texture_key().into());
+        let old_handle = assets.reserve_texture_handle(sheet.texture_key().into());
+        assert_eq!(bind(&atlas, &first, &assets).0, atlas_id);
+        let (loaded_sheet_id, loaded_generation) = bind(&sheet, &first, &assets);
+        assert_eq!(loaded_sheet_id, sheet_id);
+        assert_ne!(loaded_generation, empty_generation);
+
+        // A shared slot can be visited by a second stage in a different order.
+        let (other_sheet_id, _) = bind(&sheet, &second, &assets);
+        let (other_atlas_id, _) = bind(&atlas, &second, &assets);
+        assert_ne!(other_sheet_id, other_atlas_id);
+        assert_eq!(second.stats().texture_misses, 2);
+        second.lock_growth();
+        assets.remove_texture(sheet.texture_key());
+        let new_handle = assets.reserve_texture_handle(sheet.texture_key().into());
+        assert_ne!(new_handle, old_handle);
+        for (arena, expected_atlas, expected_sheet) in [
+            (&first, atlas_id, sheet_id),
+            (&second, other_atlas_id, other_sheet_id),
+        ] {
+            let (id, generation) = bind(&sheet, arena, &assets);
+            assert_eq!(id, expected_sheet);
+            assert_ne!(generation, loaded_generation);
+            assert_eq!(bind(&atlas, arena, &assets).0, expected_atlas);
+            assert_eq!(arena.stats().textures, 2);
+            assert_eq!(arena.stats().texture_saturated, 0);
+        }
+    }
+
+    #[test]
+    fn noteskin_bindings_use_prewarmed_stage_keys_and_fall_back_for_late_sprites() {
+        use deadsync_song_lua::gameplay_session::StageNoteskins;
+
+        let simfile = write_fixture("stage-texture-bindings", generated_sprite_core_simfile());
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                let (mut state, assets, metrics) = sprite_core_fixture(&simfile);
+                let arena = state.actor_resources();
+                let prewarmed = arena.stats().textures;
+                assert!(prewarmed > 0);
+                arena.reset_stats();
+                arena.begin_hit_stats(true);
+                let mut slots = 0;
+                for skin in state
+                    .noteskin_assets
+                    .components_for_player(0)
+                    .into_iter()
+                    .flatten()
+                {
+                    skin.for_each_slot(|slot| {
+                        let source = state.noteskin_assets.actor_texture_source(
+                            slot,
+                            arena,
+                            &FIXTURE_TEXTURES,
+                        );
+                        assert!(
+                            matches!(source, SpriteSource::ArenaTextureHandle { .. }),
+                            "{}",
+                            slot.texture_key()
+                        );
+                        slots += 1;
+                    });
+                }
+                assert!(slots > 0);
+                assert_eq!(arena.stats().texture_hits, slots);
+                assert_eq!(arena.stats().texture_misses, 0);
+                let mut actors = Vec::new();
+                let mut cache = compose::TextLayoutCache::default();
+                let mut scratch = compose::ComposeScratch::default();
+                let mut render = |state: &mut screen_gameplay::State| {
+                    state.actor_resources().reset_stats();
+                    let frame = compose_fixture_frame(
+                        state,
+                        &assets,
+                        &metrics,
+                        &mut actors,
+                        &mut cache,
+                        &mut scratch,
+                    );
+                    let stats = state.actor_resources().stats();
+                    assert_eq!(stats.textures, prewarmed);
+                    assert_eq!(stats.texture_misses, 0);
+                    assert!(stats.texture_hits > 0);
+                    (frame, stats.texture_saturated)
+                };
+                let (warm, saturated) = render(&mut state);
+                assert_eq!(saturated, 0);
+                // Only this receptor missed stage preparation. It must keep its own key
+                // so the render pass can resolve it against a different texture registry.
+                let late = animated_field_slot(
+                    "late-receptor",
+                    4,
+                    noteskin::AnimationRate::FramesPerSecond(2.0),
+                );
+                let receptors =
+                    Arc::make_mut(state.noteskin_assets.receptor_noteskin[0].as_mut().unwrap());
+                let original = std::mem::replace(&mut receptors.receptor_off[0], late);
+                let before = field_sprites(&warm, original.texture_key()).len();
+                assert!(before > 0);
+                for _ in 0..2 {
+                    let (frame, saturated) = render(&mut state);
+                    assert_eq!(saturated, 1);
+                    assert_eq!(field_sprites(&frame, "late-receptor").len(), 1);
+                    assert_eq!(
+                        field_sprites(&frame, original.texture_key()).len(),
+                        before - 1
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
     fn mine_and_explosion_layers_follow_selected_noteskin_frames_and_clocks() {
         use noteskin::AnimationRate::{FramesPerBeat, FramesPerSecond};
 
