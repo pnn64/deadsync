@@ -1,6 +1,9 @@
 use crate::{
-    EncodeOptions, Error, FrameEncoder, Limits, Metadata, MetadataBlock, StreamInfo, checksum::Md5,
-    encode::resize, metadata::SeekPoint, reserve,
+    EncodeOptions, Error, FrameEncoder, Limits, Metadata, MetadataBlock, StreamInfo,
+    checksum::Md5,
+    encode::{check_range_i32, resize},
+    metadata::SeekPoint,
+    pcm_md5, reserve,
 };
 use std::io::{Seek, SeekFrom, Write};
 
@@ -51,37 +54,57 @@ impl<W: Write> Encoder<W> {
         if metadata.iter().any(|m| matches!(m.kind, 0 | 3)) {
             return Err(Error::Invalid("encoder owns STREAMINFO and SEEKTABLE"));
         }
-        let mut header = b"fLaC".to_vec();
-        MetadataBlock {
-            kind: 0,
-            data: &info.encode()?,
-        }
-        .write(seek_slots == 0 && metadata.is_empty(), &mut header)?;
-        if seek_slots != 0 {
-            let mut table = Vec::new();
-            reserve(&mut table, usize::from(seek_slots) * 18)?;
-            for _ in 0..seek_slots {
-                table.extend_from_slice(&u64::MAX.to_be_bytes());
-                table.extend_from_slice(&[0; 10]);
-            }
+        let header_len = if seek_slots == 0 && metadata.is_empty() {
+            let mut header = [0u8; 42];
+            header[0..4].copy_from_slice(b"fLaC");
+            header[4] = 0x80;
+            header[7] = 34;
+            header[8..42].copy_from_slice(&info.encode()?);
+            output.write_all(&header)?;
+            header.len()
+        } else {
+            let mut header = Vec::new();
+            let extra_bytes: usize = metadata.iter().map(|m| 4 + m.data.len()).sum();
+            let seek_bytes = if seek_slots != 0 {
+                4 + usize::from(seek_slots) * 18
+            } else {
+                0
+            };
+            reserve(&mut header, 42 + seek_bytes + extra_bytes)?;
+            header.extend_from_slice(b"fLaC");
             MetadataBlock {
-                kind: 3,
-                data: &table,
+                kind: 0,
+                data: &info.encode()?,
             }
-            .write(metadata.is_empty(), &mut header)?;
-        }
-        for (i, block) in metadata.iter().enumerate() {
-            block.write(i + 1 == metadata.len(), &mut header)?;
-        }
-        // Apply the same structural and singleton validation as native input.
-        Metadata::parse(
-            &header,
-            Limits {
-                metadata_bytes: usize::MAX,
-                metadata_blocks: usize::MAX,
-                ..Limits::default()
-            },
-        )?;
+            .write(false, &mut header)?;
+            if seek_slots != 0 {
+                let mut table = Vec::new();
+                reserve(&mut table, usize::from(seek_slots) * 18)?;
+                for _ in 0..seek_slots {
+                    table.extend_from_slice(&u64::MAX.to_be_bytes());
+                    table.extend_from_slice(&[0; 10]);
+                }
+                MetadataBlock {
+                    kind: 3,
+                    data: &table,
+                }
+                .write(metadata.is_empty(), &mut header)?;
+            }
+            for (i, block) in metadata.iter().enumerate() {
+                block.write(i + 1 == metadata.len(), &mut header)?;
+            }
+            // Apply the same structural and singleton validation as native input.
+            Metadata::parse(
+                &header,
+                Limits {
+                    metadata_bytes: usize::MAX,
+                    metadata_blocks: usize::MAX,
+                    ..Limits::default()
+                },
+            )?;
+            output.write_all(&header)?;
+            header.len()
+        };
         let mut pcm = Vec::new();
         resize(
             &mut pcm,
@@ -90,7 +113,6 @@ impl<W: Write> Encoder<W> {
         )?;
         let mut seek_points = Vec::new();
         reserve(&mut seek_points, seek_slots as usize)?;
-        output.write_all(&header)?;
         Ok(Self {
             output,
             options,
@@ -99,8 +121,8 @@ impl<W: Write> Encoder<W> {
             pending: 0,
             samples: 0,
             frames: 0,
-            bytes: header.len() as u64,
-            audio_offset: header.len() as u64,
+            bytes: header_len as u64,
+            audio_offset: header_len as u64,
             info,
             digest: Md5::new(),
             seek_slots: seek_slots as usize,
@@ -127,7 +149,10 @@ impl<W: Write> Encoder<W> {
         if !input.len().is_multiple_of(channels) {
             return Err(Error::Invalid("partial interleaved sample"));
         }
-        self.check_input(input.len() / channels, input.iter().copied())?;
+        self.check_count(input.len() / channels)?;
+        if !check_range_i32(input, self.options.bits_per_sample) {
+            return Err(Error::Invalid("PCM outside encoder bit depth"));
+        }
         let block = self.options.block_size as usize;
         for chunk in input.chunks_exact(channels) {
             for (ch, &sample) in chunk.iter().enumerate() {
@@ -158,7 +183,12 @@ impl<W: Write> Encoder<W> {
         if planes.iter().any(|p| p.len() != samples) {
             return Err(Error::Invalid("unequal planar lengths"));
         }
-        self.check_input(samples, planes.iter().flat_map(|p| p.iter().copied()))?;
+        self.check_count(samples)?;
+        for &plane in planes {
+            if !check_range_i32(plane, self.options.bits_per_sample) {
+                return Err(Error::Invalid("PCM outside encoder bit depth"));
+            }
+        }
         let block = self.options.block_size as usize;
         let mut pos = 0;
         while pos < samples {
@@ -175,16 +205,9 @@ impl<W: Write> Encoder<W> {
         }
         Ok(())
     }
-    fn check_input(&self, count: usize, samples: impl Iterator<Item = i32>) -> Result<(), Error> {
+    fn check_count(&self, count: usize) -> Result<(), Error> {
         if count as u64 > ((1u64 << 36) - 1).saturating_sub(self.samples_written()) {
             return Err(Error::Invalid("encoder sample count exceeds 36 bits"));
-        }
-        let bound = 1i64 << (self.options.bits_per_sample - 1);
-        if samples
-            .into_iter()
-            .any(|x| i64::from(x) < -bound || i64::from(x) >= bound)
-        {
-            return Err(Error::Invalid("PCM outside encoder bit depth"));
         }
         Ok(())
     }
@@ -213,20 +236,11 @@ impl<W: Write> Encoder<W> {
         }
         self.info.max_frame_size = self.info.max_frame_size.max(frame_bytes);
         // Batch interleaved, sign-extended little-endian PCM for RFC 9639 MD5.
-        let width = usize::from(self.options.bits_per_sample.div_ceil(8));
-        let mut buf = [0u8; 4096];
-        let mut used = 0;
-        for i in 0..self.pending {
-            for plane in &planes[..channels] {
-                if used + width > buf.len() {
-                    self.digest.update(&buf[..used]);
-                    used = 0;
-                }
-                buf[used..used + width].copy_from_slice(&plane[i].to_le_bytes()[..width]);
-                used += width;
-            }
-        }
-        self.digest.update(&buf[..used]);
+        pcm_md5::update_planes(
+            &planes[..channels],
+            &mut self.digest,
+            self.options.bits_per_sample,
+        );
         if self.seek_slots != 0 && self.frames.is_multiple_of(self.seek_stride) {
             if self.seek_points.len() == self.seek_slots && self.seek_slots > 1 {
                 let mut dest = 0;
