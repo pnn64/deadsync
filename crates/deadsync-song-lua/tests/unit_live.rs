@@ -4493,7 +4493,7 @@ return Def.ActorFrame { OnCommand = function(self)
             stats:GetCurrentPossibleDancePoints(), stats:GetCurrentLife(), stats:GetFailed(),
             stats:GetCurrentCombo(), stats:GetCurrentMissCombo(), stats:GetTapNoteScores('TapNoteScore_Miss'),
             stats:GetTapNoteScores('TapNoteScore_W1'), stats:GetTapNoteScores('TapNoteScore_HitMine'),
-            stage:GetGameplaySeconds()}
+            stage:GetGameplaySeconds(), stage:GetStepsSeconds()}
     end)
 end }
 "#,
@@ -4509,18 +4509,28 @@ end }
     player.judgment_counts = [3, 0, 0, 0, 0, 6];
     player.scoring_counts = [0, 0, 0, 0, 0, 2];
     player.mines_hit = 1;
-    let output = scene
-        .advance(SongLuaLiveFrame {
-            screen_seconds: 3.5,
-            delta_seconds: 0.5,
-            players: [
-                SongLuaLivePlayer::from_player(&player, 25),
-                SongLuaLivePlayer::default(),
-            ],
-            ..SongLuaLiveFrame::default()
-        })
-        .expect("actual stage snapshot");
-    assert!(output.errors.is_empty());
+    let mut frame = SongLuaLiveFrame {
+        screen_seconds: 3.5,
+        gameplay_seconds: 2.0,
+        steps_seconds: 1.0,
+        delta_seconds: 0.5,
+        ..Default::default()
+    };
+    frame.players[0] = SongLuaLivePlayer::from_player(&player, 25);
+    let pending = scene.advance(frame.clone()).expect("before stage failure");
+    assert!(pending.errors.is_empty(), "{:?}", pending.errors);
+    assert!(
+        !scene_bool(&scene, "return OBSERVED[5]").expect("pending failure"),
+        "zero life and a failure timestamp alone do not mark the stage failed"
+    );
+    assert_eq!(scene_number(&scene, "return OBSERVED[11]").unwrap(), 2.0);
+
+    player.stage_failed = true;
+    frame.players[0] = SongLuaLivePlayer::from_player(&player, 25);
+    frame.screen_seconds += 0.5;
+    frame.gameplay_seconds += 0.5;
+    let output = scene.advance(frame).expect("after stage failure");
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
     let observed = scene_global_table(&scene, "OBSERVED").expect("callback values");
     assert_eq!(
         scene_index_field_number(&scene, observed, 1, false)
@@ -4556,10 +4566,12 @@ end }
         );
     }
     assert_eq!(
-        scene_index_field_number(&scene, observed, 11, false)
-            .map(|value| value as f64)
-            .expect("screen seconds"),
-        3.5
+        scene_index_field_number(&scene, observed, 11, false).expect("gameplay seconds"),
+        2.5
+    );
+    assert_eq!(
+        scene_index_field_number(&scene, observed, 12, false).expect("steps seconds"),
+        1.0
     );
 }
 
@@ -6284,7 +6296,13 @@ fn live_arrow_x_matches_captured_native_source_and_cached_update_phase() {
             Some("nan") => actual.is_nan(),
             Some("infinity") => actual == f32::INFINITY,
             Some("-infinity") => actual == f32::NEG_INFINITY,
-            _ => (actual - expected.as_f64().unwrap() as f32).abs() <= 0.0001,
+            _ => {
+                let expected = expected.as_f64().unwrap() as f32;
+                // Beyond 1024 pixels even adjacent f32 positions differ by more than 0.0001.
+                actual.is_finite()
+                    && ((actual - expected).abs() <= 0.0001
+                        || actual.to_bits().abs_diff(expected.to_bits()) == 1)
+            }
         };
         assert!(
             valid,
@@ -9663,35 +9681,40 @@ fn live_empty_callback_slots_preserve_single_update_detection() {
         r#"
 return Def.ActorFrame {
     Def.ActorFrame { Name = 'Update',
-        InitCommand = function(self) self:SetUpdateFunction(function() end) end,
+        InitCommand = function(self) UPDATE = self end,
         Def.Quad {},
     },
 }
 "#,
         |context| {
+            context.defer_initial_live_update = true;
             for player in &mut context.players {
-                player.hide_lifebar = true;
+                player.mini = 0.0;
+                player.perspective.tilt = 0.0;
+                player.perspective.skew = 0.0;
             }
         },
     );
     let mut scene = compiled.live_scene.take().expect("scene");
-    // The screen's native BPM callback is independent of the subtree under test.
-    let screen = scene_global_table(&scene, "__songlua_top_screen").unwrap();
-    let underlay = scene_child(&scene, screen, "Underlay").unwrap();
-    for owner in scene_direct_children(&scene, underlay).unwrap() {
-        if scene_optional_child(&scene, owner, "RatemodDisplay")
-            .unwrap()
-            .is_some()
-        {
-            let inner = scene_direct_children(&scene, owner).unwrap()[1].clone();
-            scene_write_value(&scene, inner, "SetUpdateFunction", Value::Nil).unwrap();
-        }
-    }
-    scene.advance(SongLuaLiveFrame::default()).unwrap();
+    let startup = scene.take_startup_output();
+    assert!(startup.errors.is_empty(), "{:?}", startup.errors);
+    // Isolate the authored subtree from the screen's recurring theme work.
+    scene_exec(
+        &scene,
+        r#"
+__songlua_top_screen = nil
+__songlua_top_screen_player_1 = nil
+__songlua_top_screen_player_2 = nil
+UPDATE:SetUpdateFunction(function() end)
+"#,
+    )
+    .unwrap();
     assert!(scene_update_only(&scene).expect("only the current update callback counts"));
     let root: Root = scene_entry_root(&scene).expect("authored root");
     scene_empty_update(&scene, root).expect("install second callback");
     assert!(!scene_update_only(&scene).expect("additional callbacks still prevent substitution"));
+    scene_write_value(&scene, root, "SetUpdateFunction", Value::Nil).unwrap();
+    assert!(scene_update_only(&scene).expect("clearing the extra callback restores eligibility"));
 }
 
 fn scene_query_value(
@@ -10721,7 +10744,9 @@ fn live_overlay_fails_judged_autoplay_during_off_after_exit_decision() {
 OFFS, FAILED_AT_OFF = 0, false
 return Def.ActorFrame { OffCommand = function(self)
     OFFS = OFFS + 1
-    FAILED_AT_OFF = STATSMAN:GetCurStageStats():GetPlayerStageStats(PLAYER_1):GetFailed()
+    local stats = STATSMAN:GetCurStageStats():GetPlayerStageStats(PLAYER_1)
+    FAILED_AT_OFF = stats:GetFailed()
+    SCORE_AT_OFF = stats:GetScore()
 end }
 "#,
             |context| {
@@ -10735,7 +10760,15 @@ end }
             ..Default::default()
         };
         frame.players[0].autoplay = autoplay;
-        scene.advance(frame.clone()).expect("controller frame");
+        frame.players[0].score = Some(12_345);
+        frame.players[0].tap_scores[9] = 3; // W1
+        let controller = scene.advance(frame.clone()).expect("controller frame");
+        assert!(
+            controller.errors.is_empty(),
+            "{name}: {:?}",
+            controller.errors
+        );
+        assert!(controller.player_writes.is_empty(), "{name}");
         assert_eq!(
             scene_bool(&scene, "return IsAutoplay(PLAYER_1)").unwrap(),
             autoplay
@@ -10751,6 +10784,7 @@ end }
         frame.players[0].autoplay = false;
         frame.gameplay_outro = true;
         let boundary = scene.advance(frame.clone()).expect("NotesEnded posted");
+        assert!(boundary.errors.is_empty(), "{name}: {:?}", boundary.errors);
         assert!(boundary.player_writes.is_empty());
         assert_eq!(
             scene_global_number(&scene, "OFFS")
@@ -10761,6 +10795,7 @@ end }
         let off = scene
             .advance(frame.clone())
             .expect("LeaveGameplay after actor update");
+        assert!(off.errors.is_empty(), "{name}: {:?}", off.errors);
         assert_eq!(
             scene_global_number(&scene, "OFFS")
                 .map(|value| value as i64)
@@ -10774,14 +10809,32 @@ end }
             "overlay Off precedes foreground Off"
         );
         assert_eq!(
-            off.player_writes,
-            if autoplay && judgment {
-                vec![SongLuaLivePlayerWrite::Fail { player: 0 }]
-            } else {
-                vec![]
-            }
+            scene_global_number(&scene, "SCORE_AT_OFF").unwrap(),
+            12_345.0,
+            "{name}: foreground Off precedes the outgoing transition"
+        );
+        let mut expected = Vec::new();
+        if autoplay && judgment {
+            expected.push(SongLuaLivePlayerWrite::Fail { player: 0 });
+        }
+        // The ITG out transition saves the white count independently of failure.
+        expected.push(SongLuaLivePlayerWrite::SetScore {
+            player: 0,
+            score: 3,
+            maximum: false,
+        });
+        assert_eq!(off.player_writes, expected, "{name}");
+        assert_eq!(
+            scene_number(
+                &scene,
+                "return STATSMAN:GetCurStageStats():GetPlayerStageStats(PLAYER_1):GetScore()"
+            )
+            .unwrap(),
+            3.0,
+            "{name}"
         );
         frame.players[0].failed = autoplay && judgment;
+        frame.players[0].score = Some(3);
         assert!(
             scene
                 .advance(frame.clone())
