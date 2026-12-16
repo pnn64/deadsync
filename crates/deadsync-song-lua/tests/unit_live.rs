@@ -1655,16 +1655,14 @@ return Def.ActorFrame {
         .take()
         .expect("owned scheduled scene");
     let startup = scene.take_startup_output();
-    let names = startup
-        .broadcasts
-        .iter()
-        .map(|(_, name, _)| name.as_str())
-        .collect::<Vec<_>>();
-    assert!(names.contains(&"Construct:early") && names.contains(&"Construct:late"));
-    assert!(
-        !names
+    assert!(startup.errors.is_empty(), "{:?}", startup.errors);
+    assert_eq!(
+        startup
+            .source_broadcasts
             .iter()
-            .any(|name| name.starts_with("On:") || name.starts_with("Later:"))
+            .map(|event| event.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Construct:early", "Construct:late"]
     );
     for (index, (music_seconds, expected)) in [
         (0.75, None),
@@ -1687,16 +1685,58 @@ return Def.ActorFrame {
                 ..Default::default()
             })
             .expect("scheduled frame");
-        assert!(output.errors.is_empty());
-        let names = output
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        // Screen transitions can broadcast on the same frame as a song cue.
+        // Check the foreground's explicit MESSAGEMAN calls on the music clock.
+        assert_eq!(
+            output
+                .source_broadcasts
+                .iter()
+                .map(|event| (event.name.as_str(), event.music_seconds))
+                .collect::<Vec<_>>(),
+            expected.map(|name| (name, music_seconds)).as_slice(),
+            "music second {music_seconds}"
+        );
+    }
+}
+
+#[test]
+fn live_ready_completion_ends_gameplay_lead_in_once_with_music_stopped() {
+    let mut compiled = compile("ready-completion", "return Def.Actor {}");
+    let mut scene = compiled.live_scene.take().expect("live scene");
+    let startup = scene.take_startup_output();
+    assert!(startup.errors.is_empty(), "{:?}", startup.errors);
+    let lead_in_changes = |output: &SongLuaLiveOutput| {
+        output
             .broadcasts
             .iter()
-            .map(|(_, name, _)| name.as_str())
-            .collect::<Vec<_>>();
+            .filter(|(_, name, _)| name == "GameplayLeadInChanged")
+            .count()
+    };
+    assert_eq!(lead_in_changes(&startup), 0);
+    assert!(!scene.gameplay_clock_active());
+    // The In tween drains over two seconds. The next update starts Ready,
+    // which completes on its next visit while music remains at beat zero.
+    for frame in 1..=7 {
+        let output = scene
+            .advance(SongLuaLiveFrame {
+                screen_seconds: f64::from(frame) * 0.5,
+                delta_seconds: 0.5,
+                ..Default::default()
+            })
+            .expect("screen transition frame");
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
         assert_eq!(
-            names,
-            expected.into_iter().collect::<Vec<_>>(),
-            "music second {music_seconds}"
+            lead_in_changes(&output),
+            usize::from(frame == 6),
+            "frame {frame}"
+        );
+        assert!(output.source_broadcasts.is_empty(), "frame {frame}");
+        assert_eq!(scene.gameplay_clock_active(), frame >= 6, "frame {frame}");
+        assert_eq!(
+            scene_bool(&scene, "return GAMESTATE:GetGameplayLeadIn()").unwrap(),
+            frame < 6,
+            "frame {frame}"
         );
     }
 }
@@ -11012,9 +11052,10 @@ fn live_shared_bpm_owns_native_hierarchy_and_updates_real_timing_and_rate() {
                 }
         );
         assert_eq!(pose.y, 52.0);
-        assert!((pose.zoom - 1.33).abs() < 1e-6);
-        assert_eq!(scene_state(&scene, rate).unwrap().y, 12.0);
-        assert!((scene_state(&scene, rate).unwrap().zoom - 0.5).abs() < 1e-6);
+        assert_eq!(song::overlay_state_axis_scale(pose), [1.33; 2]);
+        let rate_pose = scene_state(&scene, rate).unwrap();
+        assert_eq!(rate_pose.y, 12.0);
+        assert_eq!(song::overlay_state_axis_scale(rate_pose), [0.5; 2]);
         for text in &texts {
             assert_eq!(
                 scene_field_string(&scene, *text, "Font", true).unwrap(),
@@ -11835,6 +11876,50 @@ fn scene_registry(scene: &SongLuaLiveScene) -> Result<Vec<Root>, Error> {
 fn scene_draw_storage(scene: &SongLuaLiveScene) -> (usize, usize, usize) {
     song::test_support::live_draw_storage(&scene.runtime())
 }
+// Older pose observations include the native scalar fields. Check the live
+// renderer's neutral aliases separately and keep the original axis values.
+fn reference_pose(
+    scene: &SongLuaLiveScene,
+    owner: Root,
+    mut pose: SongLuaOverlayState,
+) -> SongLuaOverlayState {
+    assert_eq!((pose.zoom, pose.basezoom), (1.0, 1.0));
+    let mut runtime = scene.runtime();
+    let actor = runtime.vm_mut().rooted(owner).unwrap();
+    (pose.zoom, pose.basezoom) =
+        song::test_support::live_actor_scalar_zoom(&runtime, actor).unwrap();
+    pose
+}
+fn reference_quad_states(scene: &SongLuaLiveScene, quad: Root) -> Vec<SongLuaOverlayState> {
+    let mut states = scene.states().to_vec();
+    states[1] = reference_pose(scene, quad, states[1]);
+    states
+}
+
+/// These fixtures install a single root callback. Even a silent callback
+/// owns its subtree and replaces automatic traversal for the frame.
+fn callback_draws<const N: usize>(
+    output: &SongLuaLiveOutput,
+    overlays: [usize; N],
+) -> [SongLuaOverlayState; N] {
+    let [frame] = output.draw_frames.as_slice() else {
+        panic!(
+            "expected one callback frame, got {}",
+            output.draw_frames.len()
+        );
+    };
+    assert!(!frame.immediate);
+    assert_eq!(frame.owners, [0]);
+    assert_eq!(frame.owner_ends, [N]);
+    assert_eq!(frame.ops.len(), N);
+    std::array::from_fn(|i| {
+        let SongLuaDrawOp::Draw { source, state, .. } = frame.ops.get(i).unwrap() else {
+            panic!("expected a draw at operation {i}");
+        };
+        assert_eq!(source, SongLuaDrawSource::Overlay(overlays[i]));
+        state
+    })
+}
 fn scene_bool(scene: &SongLuaLiveScene, source: impl AsRef<str>) -> Result<bool, Error> {
     let mut runtime = scene.runtime();
     let code = compile_named(
@@ -12213,7 +12298,8 @@ return Def.ActorFrame {
         }; LUA_PLAYERS],
         ..Default::default()
     };
-    scene.update(frame.clone()).expect("update without draw");
+    let update = scene.update(frame.clone()).expect("update without draw");
+    assert!(update.draw_frames.is_empty());
     assert_eq!(
         scene_global_number(&scene, "DRAWS")
             .map(|value| value as u32)
@@ -12226,7 +12312,9 @@ return Def.ActorFrame {
             .unwrap(),
         1
     );
-    scene.draw().expect("separate draw");
+    let draw = scene.draw().expect("separate draw");
+    let [leaf] = callback_draws(&draw, [2]);
+    assert_eq!(leaf.x, 2.0);
     assert_eq!(
         scene_global_number(&scene, "DRAWS")
             .map(|value| value as u32)
@@ -12314,6 +12402,7 @@ return Def.ActorFrame {
         "draw mutations are reflected in the current live visual poses"
     );
     scene_exec(&scene, "ROOT:SetDrawFunction(ORIGINAL_DRAW)").unwrap();
+    let nested = scene_global_number(&scene, "NESTED").unwrap() as f32;
     for index in 0..2000 {
         let output = scene
             .advance(SongLuaLiveFrame {
@@ -12324,13 +12413,10 @@ return Def.ActorFrame {
             })
             .unwrap();
         assert!(output.errors.is_empty(), "{:?}", output.errors);
-        let (frames, calls, bytes) = scene_draw_storage(&scene);
-        assert_eq!(frames, 1, "draw storage must retain only the current frame");
-        assert_eq!(calls, 1, "one explicitly drawn leaf per live frame");
-        assert!(
-            bytes < 8192,
-            "live draw storage must not accumulate song history"
-        );
+        let [leaf] = callback_draws(&output, [2]);
+        assert_eq!(leaf.x, nested + index as f32 + 1.0);
+        // The output owns the completed frame. The VM retains no history.
+        assert_eq!(scene_draw_storage(&scene), (0, 0, 0));
     }
     let draws = scene_global_number(&scene, "DRAWS")
         .map(|value| value as u32)
@@ -13099,7 +13185,7 @@ return Def.ActorFrame {
 
             reference_test::assert_debug(
                 "song/unit/live.rs::live_native_base_transforms_preserve_getters_draws_and_reset::assert_0",
-                &(live.states()),
+                &reference_quad_states(&live, q),
             );
         }
         let frame = SongLuaLiveFrame {
@@ -13115,12 +13201,11 @@ return Def.ActorFrame {
 
         reference_test::assert_debug(
             "song/unit/live.rs::live_native_base_transforms_preserve_getters_draws_and_reset::assert_1",
-            &(live.states()),
+            &reference_quad_states(&live, q),
         );
-        reference_test::assert_debug(
-            "song/unit/live.rs::live_native_base_transforms_preserve_getters_draws_and_reset::assert_2",
-            &(actual.draw_frames),
-        );
+        let [first, second] = callback_draws(&actual, [1, 1]);
+        assert_eq!((first.basezoom_x, first.halign), (2.0, 0.0));
+        assert_eq!((second.basezoom_x, second.halign), (3.0, 1.0));
         for actor in registry(&live) {
             for field in song::test_support::base_transform_state_keys() {
                 assert!(
@@ -13141,7 +13226,7 @@ return Def.ActorFrame {
 
     reference_test::assert_debug(
         "song/unit/live.rs::live_native_base_transforms_preserve_getters_draws_and_reset::assert_3",
-        &(scene_state(&live, q).unwrap()),
+        &reference_pose(&live, q, scene_state(&live, q).unwrap()),
     );
     let snapshot = scene_snapshot(&live, q, true).unwrap();
     let exported = scene_new_table(&live).unwrap();
@@ -13224,9 +13309,11 @@ return Def.ActorFrame {
     };
     let mut live = build();
 
-    let registry = |scene: &SongLuaLiveScene| scene_registry(scene).unwrap();
-
-    let q: Root = scene_global_table(&live, "Q").unwrap();
+    // Theme sprites can have raw texture flags from construction. Check
+    // every actor targeted by the song's recursive writes.
+    let actors =
+        ["ROOT", "Q", "CHILD", "GRANDCHILD"].map(|name| scene_global_table(&live, name).unwrap());
+    let q = actors[1];
     for frame in 0..6 {
         if frame == 2 {
             let input = song::SongLuaInputEvent {
@@ -13268,14 +13355,14 @@ return Def.ActorFrame {
             "song/unit/live.rs::live_native_render_flags_preserve_recursive_writes_draws_and_reset::assert_1",
             &(live.states()),
         );
-        reference_test::assert_debug(
-            "song/unit/live.rs::live_native_render_flags_preserve_recursive_writes_draws_and_reset::assert_2",
-            &(output.draw_frames),
-        );
+        let [first, second] = callback_draws(&output, [1, 1]);
+        assert!(!first.depth_test && !first.depth_test_on_fail && !first.texture_filtering);
+        assert!(second.depth_test && second.depth_test_on_fail && second.texture_filtering);
+        assert!(!first.depth_write && !second.depth_write);
         let state = scene_state(&live, q).unwrap();
         assert!(state.depth_test && state.depth_test_on_fail && !state.depth_write);
         assert!(state.mask_source && state.mask_dest && state.texture_filtering);
-        for actor in registry(&live) {
+        for actor in actors {
             for flag in song::test_support::render_flag_state_keys() {
                 assert!(
                     (scene_field_value(&live, actor, flag, true).unwrap() == Value::Nil),
@@ -13303,9 +13390,7 @@ return Def.ActorFrame {
         scene_init_state(scene, root).unwrap();
         scene_exec(&scene, "assert(ROOT.authored.retained)").unwrap();
     }
-    for name in ["ROOT", "Q", "CHILD", "GRANDCHILD"] {
-        let actor: Root = scene_global_table(&live, name).unwrap();
-
+    for actor in actors {
         reference_test::assert_debug(
             "song/unit/live.rs::live_native_render_flags_preserve_recursive_writes_draws_and_reset::assert_4",
             &(scene_state(&live, actor).unwrap()),
@@ -13404,13 +13489,30 @@ return root
 
         assert!(after.errors.is_empty(), "{:?}", after.errors);
 
-        reference_test::assert_debug(
-            "song/unit/live.rs::live_effect_clocks_preserve_effects_getters_and_update_order::assert_0",
-            &(after.draw_frames),
-        );
+        // Hibernate suppresses all three explicit draws, but the callback
+        // still owns the frame and reads the clocks.
+        if matches!(frame, 5 | 6) {
+            callback_draws(&after, []);
+        } else {
+            let draws = callback_draws(&after, [1, 2, 3]);
+            assert_eq!(draws, native.states()[1..=3], "frame {frame}");
+        }
+
+        // The reference predates live effect_time. The script writes the
+        // actor's elapsed effect units into x before drawing.
+        let mut states = native.states().to_vec();
+        for state in &mut states[1..=3] {
+            let clock = if state.effect_clock == deadlib_present::anim::EffectClock::Beat {
+                input.beat
+            } else {
+                input.music_seconds
+            };
+            let expected = matches!(frame, 1..=12 | 17..=23).then_some([clock as f32, state.x]);
+            assert_eq!(state.effect_time.take(), expected, "frame {frame}");
+        }
         reference_test::assert_debug(
             "song/unit/live.rs::live_effect_clocks_preserve_effects_getters_and_update_order::assert_1",
-            &(native.states()),
+            &states,
         );
         reference_test::assert_debug(
             "song/unit/live.rs::live_effect_clocks_preserve_effects_getters_and_update_order::assert_2",
@@ -13499,8 +13601,17 @@ return Def.ActorFrame {
     let mut live = build();
 
     let registry = |scene: &SongLuaLiveScene| scene_registry(scene).unwrap();
-    // Exercise the previous capture-backed setters with identical Lua,
-    // queues and frames. Its old frame boundary discarded audit blocks.
+    let q = scene_global_table(&live, "Q").unwrap();
+    let mut initial_tracked = None;
+    let reference_states = |scene: &SongLuaLiveScene| {
+        let mut states = reference_quad_states(scene, q);
+        // Check the UV fields separately from the pre-UV reference.
+        let sprite = &mut states[2];
+        assert!(sprite.texture_wrapping);
+        assert_eq!(sprite.custom_texture_rect.take(), Some([0.0, 0.0, 1.0, 1.0]));
+        sprite.texture_wrapping = false;
+        states
+    };
 
     for frame in 0..20 {
         if frame == 5 {
@@ -13523,7 +13634,7 @@ return Def.ActorFrame {
 
             reference_test::assert_debug(
                 "song/unit/live.rs::live_native_queues_preserve_behavior_without_capture_history::assert_0",
-                &(live.states()),
+                &reference_states(&live),
             );
             scene_exec(&live, "assert(Q:GetWidth()==99)").unwrap();
         }
@@ -13539,21 +13650,34 @@ return Def.ActorFrame {
 
         assert!(output.errors.is_empty(), "{:?}", output.errors);
 
-        reference_test::assert_debug(
-            "song/unit/live.rs::live_native_queues_preserve_behavior_without_capture_history::assert_1",
-            &(output.draw_frames),
-        );
+        let tick = (frame + 1) as f32;
+        // Q is visible on even ticks, but still hibernating on tick four.
+        // D always draws twice, changing just the left edge between calls.
+        let [top, left] = if frame % 2 == 1 && frame != 3 {
+            let [first, second, top, left] = callback_draws(&output, [1, 1, 3, 3]);
+            assert_eq!(first.shadow_len, [tick, -(tick + 2.0)]);
+            assert_eq!(second.shadow_len, [tick, -(tick + 4.0)]);
+            [top, left]
+        } else {
+            callback_draws(&output, [3, 3])
+        };
+        assert_eq!(top.vertex_colors.unwrap()[0], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(left.vertex_colors.unwrap()[0], [0.0, 1.0, 0.0, 0.25]);
         reference_test::assert_debug(
             "song/unit/live.rs::live_native_queues_preserve_behavior_without_capture_history::assert_2",
-            &(live.states()),
+            &reference_states(&live),
         );
-        reference_test::assert_debug(
-            "song/unit/live.rs::live_native_queues_preserve_behavior_without_capture_history::assert_3",
-            &(live
-                .tracked_states()
-                .map(|(_, state)| state)
-                .collect::<Vec<_>>()),
-        );
+        // Song-local queues must leave the theme's tracked actors untouched.
+        let tracked = live
+            .tracked_states()
+            .map(|(_, state)| state)
+            .collect::<Vec<_>>();
+        if let Some(initial) = &initial_tracked {
+            assert_eq!(&tracked, initial, "frame {frame}");
+        } else {
+            assert!(!tracked.is_empty());
+            initial_tracked = Some(tracked);
+        }
         reference_test::assert_debug(
             "song/unit/live.rs::live_native_queues_preserve_behavior_without_capture_history::assert_4",
             &(scene_global_string(&live, "OBSERVED").unwrap()),
@@ -13658,12 +13782,9 @@ SECOND:stoptweening():x(100):linear(1):x(108)
         assert!(output.errors.is_empty(), "{:?}", output.errors);
         scene_exec(&scene, assertion).unwrap();
         for actor in scene_actor_roots(&scene).unwrap() {
-            // Export a table-backed destination for the old decoder. Live
-            // setters no longer maintain these private mirror fields.
-
             reference_test::assert_debug(
                 "song/unit/live.rs::live_native_pose_getters_preserve_queue_and_sibling_order::assert_0",
-                &(scene_state(&scene, actor).unwrap()),
+                &reference_pose(&scene, actor, scene_state(&scene, actor).unwrap()),
             );
         }
     }
