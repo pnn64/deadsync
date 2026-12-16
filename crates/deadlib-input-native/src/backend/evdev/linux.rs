@@ -6,7 +6,7 @@ use crate::backend::axis_fix::{AxisRange, DirectionState};
 use crate::backend::poll_registration;
 use crate::backend::unix_abi as sys;
 use deadlib_platform::input::{KeyCode, RawKeyboardEvent};
-use deadlib_log::{debug, warn};
+use deadlib_log::{debug, info, warn};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::fs;
@@ -42,11 +42,10 @@ const BTN_DPAD_RIGHT: u16 = 0x223;
 const BTN_TRIGGER_HAPPY1: u16 = 0x2c0;
 const BTN_TRIGGER_HAPPY4: u16 = 0x2c3;
 
-const KEY_ESC: u16 = 1;
-const KEY_ENTER: u16 = 28;
-const KEY_A: u16 = 30;
-const KEY_Z: u16 = 44;
-const KEY_SPACE: u16 = 57;
+const KEY_CODE_END: u16 = 0x100; // BTN_MISC
+
+const ENXIO: i32 = 6;
+const ENODEV: i32 = 19;
 
 const INPUT_PATH: &[u8] = b"/dev/input\0";
 const INPUT_SUBSYSTEM: &[u8] = b"input\0";
@@ -55,6 +54,7 @@ const ID_INPUT_JOYSTICK: &[u8] = b"ID_INPUT_JOYSTICK\0";
 const VALUE_ONE: &[u8] = b"1\0";
 const ACTION_ADD: &[u8] = b"add\0";
 const ACTION_REMOVE: &[u8] = b"remove\0";
+const ID_INPUT_KEY: &[u8] = b"ID_INPUT_KEY\0";
 const ID_INPUT_KEYBOARD: &[u8] = b"ID_INPUT_KEYBOARD\0";
 const INOTIFY_MASK: u32 =
     sys::IN_CREATE | sys::IN_DELETE | sys::IN_ATTRIB | sys::IN_MOVED_TO | sys::IN_MOVED_FROM;
@@ -320,13 +320,13 @@ const WINDOW_FOCUSED: u8 = 1 << 1;
 const CAPTURE_ACTIVE: u8 = CAPTURE_ENABLED | WINDOW_FOCUSED;
 static KEYBOARD_CAPTURE_STATE: AtomicU8 = AtomicU8::new(CAPTURE_ENABLED);
 static KEYBOARD_BACKEND_ACTIVE: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_UNREADABLE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct KeyboardStartupStats {
-    candidates: u32,
     opened: u32,
+    unreadable: u32,
     permission_denied: u32,
-    open_errors: u32,
 }
 
 #[inline(always)]
@@ -341,12 +341,22 @@ pub fn set_keyboard_capture_enabled(enabled: bool) {
 
 #[inline(always)]
 pub fn keyboard_backend_active() -> bool {
-    KEYBOARD_BACKEND_ACTIVE.load(Ordering::Relaxed)
+    KEYBOARD_BACKEND_ACTIVE.load(Ordering::Relaxed) && !KEYBOARD_UNREADABLE.load(Ordering::Relaxed)
 }
 
 #[inline(always)]
-fn keyboard_capture_active() -> bool {
-    KEYBOARD_CAPTURE_STATE.load(Ordering::Relaxed) == CAPTURE_ACTIVE
+fn keyboard_edge_captured(pressed: bool) -> bool {
+    edge_captured(KEYBOARD_CAPTURE_STATE.load(Ordering::Relaxed), pressed)
+}
+
+// Releases only need focus, so keys let go during transitions don't stick.
+#[inline(always)]
+const fn edge_captured(state: u8, pressed: bool) -> bool {
+    if pressed {
+        state == CAPTURE_ACTIVE
+    } else {
+        state & WINDOW_FOCUSED != 0
+    }
 }
 
 #[inline(always)]
@@ -359,32 +369,24 @@ fn set_keyboard_capture_flag(flag: u8, enabled: bool) {
 }
 
 #[inline(always)]
-fn publish_keyboard_backend_state(key_devs: &[KeyDev]) {
+fn publish_keyboard_backend_state(key_devs: &[KeyDev], unreadable: &[String]) {
+    KEYBOARD_UNREADABLE.store(!unreadable.is_empty(), Ordering::Relaxed);
     KEYBOARD_BACKEND_ACTIVE.store(!key_devs.is_empty(), Ordering::Relaxed);
 }
 
-fn warn_keyboard_startup(stats: &KeyboardStartupStats) {
-    if stats.candidates == 0 || stats.opened != 0 {
-        return;
-    }
-    if stats.permission_denied == stats.candidates {
+fn log_keyboard_startup(stats: &KeyboardStartupStats) {
+    if stats.unreadable != 0 {
         warn!(
-            "linux evdev could not open any of the {} keyboard candidates due to permissions; using focused-window keyboard fallback until /dev/input/event* is readable",
-            stats.candidates
+            "linux evdev could not open {} keyboard(s) ({} due to permissions); using window keyboard events",
+            stats.unreadable, stats.permission_denied
         );
-        return;
-    }
-    if stats.permission_denied != 0 {
-        warn!(
-            "linux evdev could not open {} of {} keyboard candidates due to permissions",
-            stats.permission_denied, stats.candidates
+    } else if stats.opened != 0 {
+        info!(
+            "linux evdev reading {} keyboard(s) with kernel timestamps",
+            stats.opened
         );
-    }
-    if stats.open_errors != 0 {
-        warn!(
-            "linux evdev hit open errors on {} of {} keyboard candidates during startup; using focused-window keyboard fallback",
-            stats.open_errors, stats.candidates
-        );
+    } else {
+        info!("linux evdev found no keyboards; using window keyboard events");
     }
 }
 
@@ -614,6 +616,16 @@ impl UdevDevice {
         cstr_matches(unsafe { udev_device_get_action(self.0) }, value)
     }
 
+    // Split and NKRO interfaces are often only ID_INPUT_KEY.
+    fn class(&self, path: &str) -> Option<DevClass> {
+        if self.property_matches(ID_INPUT_JOYSTICK, VALUE_ONE) {
+            return Some(DevClass::Pad);
+        }
+        let keys = self.property_matches(ID_INPUT_KEYBOARD, VALUE_ONE)
+            || self.property_matches(ID_INPUT_KEY, VALUE_ONE);
+        (keys && node_sends_mapped_keys(path)).then_some(DevClass::Keyboard)
+    }
+
     fn property_matches(&self, key: &[u8], value: &[u8]) -> bool {
         cstr_matches(
             // SAFETY: `self.0` is a live udev device handle, `key` is a valid
@@ -657,15 +669,8 @@ impl UdevMonitor {
             }
             let dev = UdevDevice(ptr);
             if dev.action_matches(ACTION_ADD) {
-                let class = if dev.property_matches(ID_INPUT_JOYSTICK, VALUE_ONE) {
-                    Some(DevClass::Pad)
-                } else if dev.property_matches(ID_INPUT_KEYBOARD, VALUE_ONE) {
-                    Some(DevClass::Keyboard)
-                } else {
-                    None
-                };
                 if let Some(path) = dev.devnode()
-                    && let Some(class) = class
+                    && let Some(class) = dev.class(&path)
                     && let Some(spec) = dev_spec_from_event_path(&path, class)
                 {
                     out.push(HotplugEvent::Add(spec));
@@ -713,15 +718,8 @@ impl UdevState {
             let Some(dev) = self._ctx.device_from_syspath(syspath.as_c_str()) else {
                 continue;
             };
-            let class = if dev.property_matches(ID_INPUT_JOYSTICK, VALUE_ONE) {
-                Some(DevClass::Pad)
-            } else if dev.property_matches(ID_INPUT_KEYBOARD, VALUE_ONE) {
-                Some(DevClass::Keyboard)
-            } else {
-                None
-            };
             if let Some(path) = dev.devnode()
-                && let Some(class) = class
+                && let Some(class) = dev.class(&path)
                 && let Some(spec) = dev_spec_from_event_path(&path, class)
             {
                 out.push(spec);
@@ -869,30 +867,35 @@ fn looks_like_controller(ev: &CapabilityBits, key: &CapabilityBits, abs: &Capabi
     primaries && (dpad || menu || sticks || hats)
 }
 
-#[inline(always)]
-fn looks_like_keyboard(ev: &CapabilityBits, key: &CapabilityBits, abs: &CapabilityBits) -> bool {
+fn sends_mapped_keys(ev: &CapabilityBits, key: &CapabilityBits) -> bool {
     ev.has(EV_KEY)
-        && !abs.has(ABS_X)
-        && !abs.has(ABS_Y)
-        && key.has(KEY_ESC)
-        && key.has(KEY_ENTER)
-        && key.has(KEY_A)
-        && key.has(KEY_Z)
-        && key.has(KEY_SPACE)
+        && (1..KEY_CODE_END).any(|code| key.has(code) && KeyCode::from_evdev_code(code).is_some())
+}
+
+fn read_capabilities(sys: &str, kind: &str) -> CapabilityBits {
+    read_trimmed(&format!("{sys}/capabilities/{kind}"))
+        .map_or_else(CapabilityBits::default, |text| CapabilityBits::parse(&text))
+}
+
+fn node_sends_mapped_keys(path: &str) -> bool {
+    event_name_from_path(path).is_some_and(|event_name| {
+        let sys = format!("/sys/class/input/{event_name}/device");
+        sends_mapped_keys(
+            &read_capabilities(&sys, "ev"),
+            &read_capabilities(&sys, "key"),
+        )
+    })
 }
 
 fn fallback_spec_from_event_path(path: &str) -> Option<DevSpec> {
     let event_name = event_name_from_path(path)?;
     let sys = format!("/sys/class/input/{event_name}/device");
-    let ev = read_trimmed(&format!("{sys}/capabilities/ev"))
-        .map_or_else(CapabilityBits::default, |text| CapabilityBits::parse(&text));
-    let key = read_trimmed(&format!("{sys}/capabilities/key"))
-        .map_or_else(CapabilityBits::default, |text| CapabilityBits::parse(&text));
-    let abs = read_trimmed(&format!("{sys}/capabilities/abs"))
-        .map_or_else(CapabilityBits::default, |text| CapabilityBits::parse(&text));
+    let ev = read_capabilities(&sys, "ev");
+    let key = read_capabilities(&sys, "key");
+    let abs = read_capabilities(&sys, "abs");
     let class = if looks_like_controller(&ev, &key, &abs) {
         Some(DevClass::Pad)
-    } else if looks_like_keyboard(&ev, &key, &abs) {
+    } else if sends_mapped_keys(&ev, &key) {
         Some(DevClass::Keyboard)
     } else {
         None
@@ -940,6 +943,7 @@ fn remove_dev_by_path(
     path: &str,
     devs: &mut Vec<Dev>,
     key_devs: &mut Vec<KeyDev>,
+    unreadable: &mut Vec<String>,
     emit_pad: &mut impl FnMut(PadEvent),
     emit_sys: &mut impl FnMut(GpSystemEvent),
     host: BackendHost,
@@ -949,9 +953,14 @@ fn remove_dev_by_path(
         disconnect_dev(dev, emit_pad, emit_sys, host);
         return;
     }
-    if let Some(idx) = key_devs.iter().position(|dev| dev.path == path) {
+    let unreadable_len = unreadable.len();
+    unreadable.retain(|node| node != path);
+    let key_idx = key_devs.iter().position(|dev| dev.path == path);
+    if let Some(idx) = key_idx {
         key_devs.swap_remove(idx);
-        publish_keyboard_backend_state(key_devs);
+    }
+    if key_idx.is_some() || unreadable.len() != unreadable_len {
+        publish_keyboard_backend_state(key_devs, unreadable);
     }
 }
 
@@ -997,30 +1006,46 @@ fn open_dev(
     })
 }
 
-fn open_key_dev(spec: DevSpec, mut stats: Option<&mut KeyboardStartupStats>) -> Option<KeyDev> {
-    if let Some(stats) = &mut stats {
-        stats.candidates = stats.candidates.saturating_add(1);
-    }
+#[inline(always)]
+fn node_vanished(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::NotFound || matches!(err.raw_os_error(), Some(ENODEV | ENXIO))
+}
+
+fn open_key_dev(
+    spec: DevSpec,
+    unreadable: &mut Vec<String>,
+    stats: Option<&mut KeyboardStartupStats>,
+) -> Option<KeyDev> {
     let file = match std::fs::File::open(&spec.path) {
         Ok(file) => file,
-        Err(err) => {
-            if let Some(stats) = &mut stats {
-                if err.kind() == ErrorKind::PermissionDenied {
-                    stats.permission_denied = stats.permission_denied.saturating_add(1);
-                } else {
-                    stats.open_errors = stats.open_errors.saturating_add(1);
-                }
-            }
-            warn!(
-                "linux evdev could not open keyboard candidate '{}' at '{}': {err}",
+        Err(err) if node_vanished(&err) => {
+            debug!(
+                "linux evdev keyboard candidate '{}' at '{}' vanished: {err}",
                 spec.name, spec.path
             );
             return None;
         }
+        Err(err) => {
+            if let Some(stats) = stats {
+                stats.unreadable = stats.unreadable.saturating_add(1);
+                if err.kind() == ErrorKind::PermissionDenied {
+                    stats.permission_denied = stats.permission_denied.saturating_add(1);
+                }
+            }
+            warn!(
+                "linux evdev could not open keyboard '{}' at '{}': {err}; using window keyboard events",
+                spec.name, spec.path
+            );
+            if !unreadable.contains(&spec.path) {
+                unreadable.push(spec.path);
+            }
+            return None;
+        }
     };
-    if let Some(stats) = &mut stats {
+    if let Some(stats) = stats {
         stats.opened = stats.opened.saturating_add(1);
     }
+    unreadable.retain(|node| *node != spec.path);
     configure_evdev_clock(&file);
     Some(KeyDev {
         path: spec.path,
@@ -1059,23 +1084,25 @@ fn add_dev_if_new(
     }
 }
 
+// Callers publish once the whole batch is open.
 fn add_key_dev_if_new(
     spec: DevSpec,
     key_devs: &mut Vec<KeyDev>,
+    unreadable: &mut Vec<String>,
     stats: Option<&mut KeyboardStartupStats>,
 ) {
     if key_devs.iter().any(|dev| dev.path == spec.path) {
         return;
     }
-    if let Some(dev) = open_key_dev(spec, stats) {
+    if let Some(dev) = open_key_dev(spec, unreadable, stats) {
         key_devs.push(dev);
-        publish_keyboard_backend_state(key_devs);
     }
 }
 
 fn refresh_fallback(
     devs: &mut Vec<Dev>,
     key_devs: &mut Vec<KeyDev>,
+    unreadable: &mut Vec<String>,
     id_by_uuid: &mut HashMap<[u8; 16], PadId>,
     scratch: &mut FallbackScratch,
     scan_keyboards: bool,
@@ -1099,15 +1126,18 @@ fn refresh_fallback(
         key_devs.swap_remove(idx);
     }
 
-    publish_keyboard_backend_state(key_devs);
+    // Retried below, so nodes that became readable open now.
+    unreadable.clear();
     for spec in scratch.specs.drain(..) {
         match spec.class {
             DevClass::Pad => add_dev_if_new(spec, devs, id_by_uuid, false, emit_sys, host),
-            DevClass::Keyboard if scan_keyboards => add_key_dev_if_new(spec, key_devs, None),
+            DevClass::Keyboard if scan_keyboards => {
+                add_key_dev_if_new(spec, key_devs, unreadable, None)
+            }
             DevClass::Keyboard => {}
         }
     }
-    publish_keyboard_backend_state(key_devs);
+    publish_keyboard_backend_state(key_devs, unreadable);
 }
 
 fn init_discovery() -> Discovery {
@@ -1149,6 +1179,7 @@ fn run_inner(
     let discovery = init_discovery();
     let mut devs: Vec<Dev> = Vec::new();
     let mut key_devs: Vec<KeyDev> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
     let mut fallback = FallbackScratch::default();
     let mut keyboard_startup = KeyboardStartupStats::default();
     let mut id_by_uuid: HashMap<[u8; 16], PadId> = HashMap::new();
@@ -1160,9 +1191,12 @@ fn run_inner(
                     DevClass::Pad => {
                         add_dev_if_new(spec, &mut devs, &mut id_by_uuid, true, &mut emit_sys, host)
                     }
-                    DevClass::Keyboard if scan_keyboards => {
-                        add_key_dev_if_new(spec, &mut key_devs, Some(&mut keyboard_startup))
-                    }
+                    DevClass::Keyboard if scan_keyboards => add_key_dev_if_new(
+                        spec,
+                        &mut key_devs,
+                        &mut unreadable,
+                        Some(&mut keyboard_startup),
+                    ),
                     DevClass::Keyboard => {}
                 }
             }
@@ -1174,17 +1208,20 @@ fn run_inner(
                     DevClass::Pad => {
                         add_dev_if_new(spec, &mut devs, &mut id_by_uuid, true, &mut emit_sys, host)
                     }
-                    DevClass::Keyboard if scan_keyboards => {
-                        add_key_dev_if_new(spec, &mut key_devs, Some(&mut keyboard_startup))
-                    }
+                    DevClass::Keyboard if scan_keyboards => add_key_dev_if_new(
+                        spec,
+                        &mut key_devs,
+                        &mut unreadable,
+                        Some(&mut keyboard_startup),
+                    ),
                     DevClass::Keyboard => {}
                 }
             }
         }
     }
-    publish_keyboard_backend_state(&key_devs);
+    publish_keyboard_backend_state(&key_devs, &unreadable);
     if scan_keyboards {
-        warn_keyboard_startup(&keyboard_startup);
+        log_keyboard_startup(&keyboard_startup);
     }
 
     emit_sys(GpSystemEvent::StartupComplete);
@@ -1363,14 +1400,14 @@ fn run_inner(
                 if ev.type_ != EV_KEY {
                     continue;
                 }
-                if !keyboard_capture_active() {
+                let pressed = ev.value != 0;
+                if !keyboard_backend_active() || !keyboard_edge_captured(pressed) {
                     continue;
                 }
                 let Some(code) = KeyCode::from_evdev_code(ev.code) else {
                     continue;
                 };
                 let repeat = ev.value == 2;
-                let pressed = ev.value != 0;
                 let (event_timestamp, event_host_nanos) =
                     receipt.event_time(host, i64::from(ev.tv_sec), i64::from(ev.tv_usec));
                 emit_key(RawKeyboardEvent {
@@ -1393,7 +1430,7 @@ fn run_inner(
         // Ordinary input does not change keyboard presence.
         for &idx in key_remove.iter().rev() {
             key_devs.swap_remove(idx);
-            publish_keyboard_backend_state(&key_devs);
+            publish_keyboard_backend_state(&key_devs, &unreadable);
         }
 
         for event in hotplug.drain(..) {
@@ -1403,7 +1440,7 @@ fn run_inner(
                         add_dev_if_new(spec, &mut devs, &mut id_by_uuid, false, &mut emit_sys, host)
                     }
                     DevClass::Keyboard if scan_keyboards => {
-                        add_key_dev_if_new(spec, &mut key_devs, None)
+                        add_key_dev_if_new(spec, &mut key_devs, &mut unreadable, None)
                     }
                     DevClass::Keyboard => {}
                 },
@@ -1412,6 +1449,7 @@ fn run_inner(
                         &path,
                         &mut devs,
                         &mut key_devs,
+                        &mut unreadable,
                         &mut emit_pad,
                         &mut emit_sys,
                         host,
@@ -1423,6 +1461,7 @@ fn run_inner(
             refresh_fallback(
                 &mut devs,
                 &mut key_devs,
+                &mut unreadable,
                 &mut id_by_uuid,
                 &mut fallback,
                 scan_keyboards,
@@ -1432,6 +1471,7 @@ fn run_inner(
             );
         }
         if topology_changed {
+            publish_keyboard_backend_state(&key_devs, &unreadable);
             (dev_offset, key_offset) = poll_registration::rebuild(
                 discovery_pollfd,
                 devs.iter().map(|dev| dev.file.as_raw_fd()),
@@ -1602,6 +1642,7 @@ mod tests {
         }
         let mut devs = vec![dev];
         let mut key_devs = Vec::new();
+        let mut unreadable = Vec::new();
         let releases = std::cell::RefCell::new(Vec::new());
         let disconnected = std::cell::Cell::new(false);
         let before = Instant::now();
@@ -1609,6 +1650,7 @@ mod tests {
             "/dev/null",
             &mut devs,
             &mut key_devs,
+            &mut unreadable,
             &mut |event| {
                 let PadEvent::Dir {
                     id,
@@ -1649,7 +1691,7 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_removal_publishes_presence_without_poll_refresh() {
+    fn keyboard_removal_publishes_ownership_without_poll_refresh() {
         let mut devs = Vec::new();
         let mut key_devs: Vec<_> = ["first", "last"]
             .into_iter()
@@ -1658,36 +1700,148 @@ mod tests {
                 file: std::fs::File::open("/dev/null").unwrap(),
             })
             .collect();
-        publish_keyboard_backend_state(&key_devs);
-        assert!(keyboard_backend_active());
-        for (path, expected_active) in [("missing", true), ("first", true), ("last", false)] {
+        let mut unreadable = vec!["locked".to_owned()];
+        publish_keyboard_backend_state(&key_devs, &unreadable);
+        assert!(
+            !keyboard_backend_active(),
+            "an unreadable keyboard keeps window events"
+        );
+        for (path, expected_active) in [
+            ("missing", false),
+            ("locked", true),
+            ("first", true),
+            ("last", false),
+        ] {
             remove_dev_by_path(
                 path,
                 &mut devs,
                 &mut key_devs,
+                &mut unreadable,
                 &mut |_| panic!("keyboard removal must not emit pad input"),
                 &mut |_| panic!("keyboard removal must not emit a pad disconnect"),
                 test_host(),
             );
-            assert_eq!(keyboard_backend_active(), expected_active);
+            assert_eq!(
+                keyboard_backend_active(),
+                expected_active,
+                "after removing {path}"
+            );
         }
         assert!(key_devs.is_empty());
+        assert!(unreadable.is_empty());
+    }
+
+    fn key_spec(path: &str) -> DevSpec {
+        DevSpec {
+            class: DevClass::Keyboard,
+            path: path.to_owned(),
+            name: "Test keyboard".to_owned(),
+            uuid: [1; 16],
+            vendor_id: None,
+            product_id: None,
+        }
     }
 
     #[test]
-    fn keyboard_capture_requires_enabled_and_focused_flags() {
+    fn unreadable_keyboard_is_kept_until_it_opens() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!("deadsync-evdev-{}", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let node = path.to_string_lossy().into_owned();
+        let mut unreadable = Vec::new();
+        let mut stats = KeyboardStartupStats::default();
+        let locked = open_key_dev(key_spec(&node), &mut unreadable, Some(&mut stats));
+        // Root ignores the mode.
+        if locked.is_none() {
+            assert_eq!(unreadable, std::slice::from_ref(&node));
+            assert_eq!((stats.unreadable, stats.permission_denied), (1, 1));
+            assert!(open_key_dev(key_spec(&node), &mut unreadable, None).is_none());
+            assert_eq!(
+                unreadable.len(),
+                1,
+                "a retry must not record the node twice"
+            );
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(open_key_dev(key_spec(&node), &mut unreadable, None).is_some());
+        assert!(
+            unreadable.is_empty(),
+            "a node that opens is no longer unreadable"
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(open_key_dev(key_spec(&node), &mut unreadable, None).is_none());
+        assert!(unreadable.is_empty(), "a vanished node is not unreadable");
+    }
+
+    #[test]
+    fn removed_device_errors_are_not_unreadable_keyboards() {
+        for (errno, vanished) in [
+            (2, true),
+            (ENODEV, true),
+            (ENXIO, true),
+            (13, false),
+            (5, false),
+        ] {
+            assert_eq!(
+                node_vanished(&std::io::Error::from_raw_os_error(errno)),
+                vanished,
+                "errno {errno}"
+            );
+        }
+    }
+
+    #[test]
+    fn released_keys_pass_while_capture_is_off() {
+        for (state, press, release) in [
+            (0, false, false),
+            (CAPTURE_ENABLED, false, false),
+            (WINDOW_FOCUSED, false, true),
+            (CAPTURE_ACTIVE, true, true),
+        ] {
+            assert_eq!(
+                edge_captured(state, true),
+                press,
+                "press with state {state}"
+            );
+            assert_eq!(
+                edge_captured(state, false),
+                release,
+                "release with state {state}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_capture_flags_gate_presses_and_releases() {
         set_keyboard_capture_enabled(false);
         set_keyboard_window_focused(false);
-        assert!(!keyboard_capture_active());
+        assert!(!keyboard_edge_captured(true) && !keyboard_edge_captured(false));
         set_keyboard_window_focused(true);
-        assert!(!keyboard_capture_active());
+        assert!(!keyboard_edge_captured(true) && keyboard_edge_captured(false));
         set_keyboard_capture_enabled(true);
-        assert!(keyboard_capture_active());
+        assert!(keyboard_edge_captured(true) && keyboard_edge_captured(false));
         set_keyboard_window_focused(false);
-        assert!(!keyboard_capture_active());
+        assert!(!keyboard_edge_captured(true) && !keyboard_edge_captured(false));
 
         // Restore the process default for other backend tests.
         set_keyboard_capture_enabled(true);
+    }
+
+    #[test]
+    fn any_device_with_mapped_keys_is_a_keyboard() {
+        const KEY_UP: u16 = 103;
+        const KEY_LEFT: u16 = 105;
+        const KEY_VOLUMEUP: u16 = 115;
+        const BTN_LEFT: u16 = 0x110;
+        let ev = caps(&[EV_KEY]);
+        assert!(sends_mapped_keys(&ev, &caps(&[KEY_UP, KEY_LEFT])));
+        assert!(sends_mapped_keys(&ev, &caps(&[KEY_VOLUMEUP])));
+        assert!(!sends_mapped_keys(&ev, &caps(&[BTN_LEFT])));
+        assert!(!sends_mapped_keys(&caps(&[EV_ABS]), &caps(&[KEY_UP])));
+        assert!(!sends_mapped_keys(&ev, &CapabilityBits::default()));
     }
 
     fn caps(bits: &[u16]) -> CapabilityBits {

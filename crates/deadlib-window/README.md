@@ -21,9 +21,9 @@ The macOS backend registers its window, view and delegate classes from Rust
 and uses the Objective-C runtime to call AppKit. Linking a macOS executable
 still requires the Apple SDK. A cross check without it validates Rust only.
 
-Physical gameplay input uses `deadlib-platform` types. Linux keyboard controls
-use focused window events, while controllers and the other platforms' native
-input paths continue to use `deadlib-input-native`.
+Physical gameplay input uses `deadlib-platform` types and
+`deadlib-input-native`. Linux keyboards fall back to window events when evdev
+can't read them.
 The platform's pure display preferences remain independent of the window backend
 so non-window code does not acquire its dependencies.
 

@@ -9392,9 +9392,6 @@ impl App {
         event_loop: &ActiveEventLoop,
         key_event: &deadlib_window::event::KeyEvent<'_>,
     ) {
-        // Linux always uses window keyboard events. FreeBSD retains its
-        // existing evdev-first fallback.
-        #[cfg(target_os = "freebsd")]
         if deadlib_input_native::unix_raw_keyboard_backend_active() {
             return;
         }
