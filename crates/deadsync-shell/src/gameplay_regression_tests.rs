@@ -448,7 +448,7 @@ pub(crate) mod tests {
         use deadsync_theme::views::{GameplayStageIntro, GameplayStageView};
 
         let (mut prepared, scene, init) = prepare_stage_fixture(
-            simfile, viewport, session, profiles, "Software", Some(32.0), false, None, None, false,
+            simfile, viewport, session, profiles, "Software", Some(32.0), false, None, None, false, None,
         );
         let config = deadsync_config::app_config::Config {
             arrowcloud_regular_boards: Some(init.runtime.policy.scorebox_pane_filter.arrowcloud_regular),
@@ -573,7 +573,7 @@ pub(crate) mod tests {
     ) -> screen_gameplay::State {
         let (mut prepared, scene, mut init) = prepare_stage_fixture(
             simfile, viewport, session, player_profiles, renderer, until_beat,
-            live_diagnostic, configure_compile_clocks, config_override, runtime_fallback,
+            live_diagnostic, configure_compile_clocks, config_override, runtime_fallback, None,
         );
         prepared.configure_density_graph(deadsync_theme_simply_love::step_stats::density_graph_layout);
         let scores = std::mem::take(&mut init.scores);
@@ -611,6 +611,7 @@ pub(crate) mod tests {
         configure_compile_clocks: Option<&dyn Fn(&mut deadsync_song_lua::SongLuaCompileContext)>,
         config_override: Option<GameplayConfig>,
         runtime_fallback: bool,
+        lead_in_timing: Option<super::LeadInTiming>,
     ) -> (PreparedGameplayStage, Option<deadsync_song_lua::SongLuaLiveScene>, GameplayInitView) {
         // Ordinary fixtures use zero global offset. Native-oracle fixtures can
         // supply recorded preferences consistently to parsing and playback.
@@ -733,7 +734,7 @@ pub(crate) mod tests {
             player_profiles,
             replay_edges: None,
             replay_offsets: None,
-            lead_in_timing: None,
+            lead_in_timing,
             course_display_carry: None,
             course_display_totals: None,
             course_display_timing: None,
@@ -849,6 +850,14 @@ pub(crate) mod tests {
     }
 
     fn set_fixture_time(state: &mut screen_gameplay::State, music_time: f32) {
+        advance_fixture_frame(state, music_time);
+        if state.song_lua.is_some() {
+            let output = state.stage.take_output();
+            assert!(output.errors.is_empty(), "fixture Lua frame failed: {:?}", output.errors);
+        }
+    }
+
+    fn advance_fixture_frame(state: &mut screen_gameplay::State, music_time: f32) {
         state.boundary.total_elapsed_in_screen = 10.0;
         state.set_current_music_time_ns(deadsync_core::song_time::song_time_ns_from_seconds(
             music_time,
@@ -864,8 +873,6 @@ pub(crate) mod tests {
                     ..Default::default()
                 }, ..Default::default()
             }, 0.001, || 1_000_000, &mut Vec::new());
-            let output = state.stage.take_output();
-            assert!(output.errors.is_empty(), "fixture Lua frame failed: {:?}", output.errors);
         }
     }
 
@@ -3007,6 +3014,167 @@ end
         );
     }
 
+    fn feedback_skin(
+        base: &noteskin::Noteskin,
+        receptor: &'static str,
+        mine: &'static str,
+        tap: &'static str,
+        duration: f32,
+    ) -> Arc<noteskin::Noteskin> {
+        let still =
+            |key| animated_field_slot(key, 1, noteskin::AnimationRate::FramesPerSecond(1.0));
+        let mut skin = base.clone();
+        skin.receptor_off[0] = still(receptor);
+        skin.receptor_glow_behavior.press_duration = duration;
+        let mut animation = noteskin::ExplosionAnimation::default();
+        animation.segments[0].duration = duration;
+        skin.mine_hit_explosion = Some(noteskin::TapExplosion::from_single(
+            still(mine),
+            animation.clone(),
+        ));
+        skin.tap_explosions_by_col.clear();
+        skin.tap_explosions.insert_window(
+            "W1",
+            noteskin::TapExplosion::from_single(still(tap), animation),
+        );
+        Arc::new(skin)
+    }
+
+    #[test]
+    fn versus_noteskin_fallback_respects_each_players_hidden_tap_explosions() {
+        let simfile = write_fixture("versus-noteskin-fallback", generated_sprite_core_simfile());
+        with_session(
+            profile_data::PlayStyle::Versus,
+            profile_data::PlayerSide::P1,
+            true,
+            true,
+            || {
+                let metrics = space::Metrics::centered(854.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(1280, 720);
+                let mut profiles = std::array::from_fn(|_| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("lambda"),
+                    ..Default::default()
+                });
+                profiles[0].tap_explosion_noteskin = Some(profile_data::NoteSkin::new("metal"));
+                profiles[1].tap_explosion_noteskin = Some(profile_data::NoteSkin::none_choice());
+                let mut state = build_test_state(
+                    &simfile,
+                    GameplayViewport::new(1280.0, 720.0),
+                    GameplaySession {
+                        play_style: deadsync_gameplay::GameplayInputPlayStyle::Versus,
+                        joined_sides: [true, true],
+                        ..Default::default()
+                    },
+                    profiles.clone(),
+                );
+                set_fixture_time(&mut state, 2.5);
+                // Check the actual stage preparation before substituting labeled sprites.
+                let selected = state.noteskin_assets.tap_explosion_noteskin[0]
+                    .as_ref()
+                    .unwrap();
+                assert!(
+                    selected
+                        .custom_parts
+                        .contains(deadsync_noteskin::runtime::SkinPart::TapExplosions)
+                );
+                assert!(state.noteskin_assets.tap_explosion_noteskin[1].is_none());
+                let duration = selected.tap_explosion_for_col(0, "W1").unwrap().duration();
+                let effects = &state.display.noteskin_effects;
+                assert_eq!(
+                    effects.tap_explosion_duration(0, 0, "W1", false),
+                    Some(duration)
+                );
+                assert_eq!(effects.tap_explosion_duration(1, 0, "W1", false), None);
+
+                let source = state.noteskin_assets.noteskin[0].as_deref().unwrap();
+                let base = feedback_skin(source, "base-target", "base-mine", "base-tap", 0.25);
+                let custom =
+                    feedback_skin(source, "custom-target", "custom-mine", "custom-tap", 0.75);
+                let assets = fixture_assets();
+                let mut actors = Vec::new();
+                let mut cache = compose::TextLayoutCache::default();
+                let mut scratch = compose::ComposeScratch::default();
+
+                // Swap overrides between players so both an explicit skin and the
+                // base fallback must honor P2's choice to hide tap explosions.
+                for custom_hits in [0, 1] {
+                    state.clear_visual_feedback();
+                    let skins = &mut state.noteskin_assets;
+                    skins.noteskin = [Some(base.clone()), Some(base.clone())];
+                    skins.tap_explosion_noteskin =
+                        std::array::from_fn(|p| (p == custom_hits).then(|| custom.clone()));
+                    skins.mine_noteskin = skins.tap_explosion_noteskin.clone();
+                    skins.receptor_noteskin =
+                        std::array::from_fn(|p| (p != custom_hits).then(|| custom.clone()));
+                    state.display.noteskin_effects = skins.gameplay_data(4, 2, &profiles).effects;
+
+                    for player in 0..2 {
+                        let col = 4 * player;
+                        let (hit_duration, press_duration) = if player == custom_hits {
+                            (0.75, 0.25)
+                        } else {
+                            (0.25, 0.75)
+                        };
+                        assert_eq!(
+                            state.receptor_glow_behavior_for_col(col).press_duration,
+                            press_duration
+                        );
+                        state.trigger_mine_explosion(col);
+                        assert_eq!(
+                            state.mine_explosions_for_columns(col, 1)[0]
+                                .as_ref()
+                                .unwrap()
+                                .duration,
+                            hit_duration
+                        );
+                        state.spawn_tap_explosion(col, "W1", false);
+                        assert_eq!(
+                            state.tap_explosions_for_columns(col, 1)[0].map(|hit| hit.duration),
+                            (player == 0).then_some(hit_duration)
+                        );
+                    }
+                    // A pending hit must also be suppressed by the field itself.
+                    let pending = state.tap_explosions_for_columns(0, 1)[0];
+                    state.set_tap_explosion(4, pending);
+                    let frame = compose_fixture_frame(
+                        &mut state,
+                        &assets,
+                        &metrics,
+                        &mut actors,
+                        &mut cache,
+                        &mut scratch,
+                    );
+                    let center = |key| {
+                        let sprites = field_sprites(&frame, key);
+                        assert_eq!(
+                            sprites.len(),
+                            1,
+                            "{key} with custom hits for player {custom_hits}"
+                        );
+                        sprites[0].center[0]
+                    };
+                    // The player with custom hits uses the base receptor, and vice versa.
+                    let base_x = center("base-target");
+                    let custom_x = center("custom-target");
+                    assert_eq!(center("custom-mine"), base_x);
+                    assert_eq!(center("base-mine"), custom_x);
+                    let (p1, p2, visible, hidden) = if custom_hits == 0 {
+                        (base_x, custom_x, "custom-tap", "base-tap")
+                    } else {
+                        (custom_x, base_x, "base-tap", "custom-tap")
+                    };
+                    assert!(p1 < p2, "expected P1 to the left of P2");
+                    assert_eq!(center(visible), p1);
+                    assert!(
+                        field_sprites(&frame, hidden).is_empty(),
+                        "{hidden} reached P2"
+                    );
+                }
+            },
+        );
+    }
+
     #[test]
     fn mine_and_explosion_layers_follow_selected_noteskin_frames_and_clocks() {
         use noteskin::AnimationRate::{FramesPerBeat, FramesPerSecond};
@@ -4528,6 +4696,236 @@ return root
         fs::write(simfile.parent().unwrap().join("easing.lua"),
             include_str!("../../../tests/fixtures/song_lua/easing.lua")).unwrap();
         simfile
+    }
+
+    #[test]
+    fn stage_startup_respects_lua_music_and_first_step_minimums() {
+        let simfile = write_fixture("stage-lead-in", generated_pipeline_song_lua_simfile());
+        let folder = simfile.parent().unwrap().join("lua");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("default.lua"),
+            r#"SCREENMAN:GetTopScreen():SetMinSecondsToMusic(7.5)
+               return Def.ActorFrame {}"#,
+        )
+        .unwrap();
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                space::set_current_metrics(space::Metrics::centered(640.0, 480.0));
+                space::set_current_window_px(640, 480);
+                let timing = |music, step| {
+                    Some(super::LeadInTiming {
+                        min_seconds_to_music: music,
+                        min_seconds_to_step: step,
+                    })
+                };
+                // The first step is at time zero. Lua can extend either a default
+                // or a course lead-in, but cannot shorten the requested minimums.
+                for (lead_in, expected) in [
+                    (None, 7.5),
+                    (timing(0.0, 1.0), 7.5),
+                    (timing(8.5, 1.0), 8.5),
+                    (timing(1.0, 9.0), 9.0),
+                ] {
+                    let (prepared, _, _) = prepare_stage_fixture(
+                        &simfile,
+                        GameplayViewport::new(640.0, 480.0),
+                        GameplaySession::default(),
+                        std::array::from_fn(|_| profile_data::Profile::default()),
+                        "Software",
+                        Some(32.0),
+                        false,
+                        None,
+                        None,
+                        false,
+                        lead_in,
+                    );
+                    let (stage, _) = prepared.into_parts();
+                    assert_eq!(
+                        stage.clock.audio_clock.lead_in_seconds(),
+                        expected,
+                        "{lead_in:?}"
+                    );
+                    assert_eq!(stage.current_music_time_seconds(), -expected, "{lead_in:?}");
+                }
+            },
+        );
+    }
+
+    fn foreground_sound_fixture(name: &str) -> PathBuf {
+        let chart = generated_pipeline_song_lua_simfile().replace(
+            "StretchNoLoop====;",
+            "StretchNoLoop====,6.000=lua/late.lua=1.000=0=0=0=StretchNoLoop====;",
+        );
+        let simfile = write_fixture(name, &chart);
+        let folder = simfile.parent().unwrap().join("lua");
+        fs::create_dir_all(&folder).unwrap();
+        // Two silent 8-bit PCM samples.
+        let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x02\0\0\0\x80\x80";
+        for file in ["intro.wav", "hit.wav", "tail.wav"] {
+            fs::write(folder.join(file), wav).unwrap();
+        }
+        simfile
+    }
+
+    #[test]
+    fn delayed_foreground_sounds_follow_the_start_beat_in_live_and_baked_playback() {
+        let simfile = foreground_sound_fixture("delayed-foreground-sounds");
+        let folder = simfile.parent().unwrap().join("lua");
+        fs::write(
+            folder.join("default.lua"),
+            r#"
+return Def.ActorFrame {
+    Def.Sound { File="intro.wav", OnCommand=function(self) self:play() end },
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            folder.join("late.lua"),
+            r#"
+return Def.ActorFrame {
+    OnCommand=function(self) SOUND:PlayOnce("lua/tail.wav") end,
+    Def.Sound { File="hit.wav", OnCommand=function(self) self:play() end },
+}
+"#,
+        )
+        .unwrap();
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                space::set_current_metrics(space::Metrics::centered(640.0, 480.0));
+                space::set_current_window_px(640, 480);
+                for live in [true, false] {
+                    let mut state = build_test_state_with_lua_mode(
+                        &simfile,
+                        GameplayViewport::new(640.0, 480.0),
+                        GameplaySession::default(),
+                        std::array::from_fn(|_| profile_data::Profile::default()),
+                        "Software",
+                        None,
+                        live,
+                    );
+                    assert_eq!(state.song_lua.is_some(), live);
+                    let mut advance = |now| {
+                        let previous = state.stage.current_music_time_display();
+                        advance_fixture_frame(&mut state, now);
+                        let output = state.stage.take_output();
+                        assert!(output.errors.is_empty(), "{:?}", output.errors);
+                        let mut sounds: Vec<_> =
+                            output.sounds.into_iter().map(|event| event.path).collect();
+                        for command in output.actor_sounds {
+                            if let deadsync_song_lua::SongLuaActorSound::Play { path, .. } = command
+                            {
+                                sounds.push(path);
+                            }
+                        }
+                        state.stage.for_each_scheduled_song_sound(previous, |path| {
+                            sounds.push(path.to_owned())
+                        });
+                        sounds.sort();
+                        sounds
+                    };
+                    assert!(advance(-0.25).is_empty(), "lead-in, live={live}");
+                    assert_eq!(
+                        advance(0.0),
+                        [folder.join("intro.wav")],
+                        "beat zero, live={live}"
+                    );
+                    assert!(advance(2.75).is_empty(), "before beat six, live={live}");
+                    assert_eq!(
+                        advance(3.0),
+                        [folder.join("hit.wav"), folder.join("tail.wav")],
+                        "beat six, live={live}"
+                    );
+                    assert!(advance(3.25).is_empty(), "after beat six, live={live}");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn stage_startup_deduplicates_lua_sound_paths_and_preserves_playback_cues() {
+        let simfile = foreground_sound_fixture("stage-sounds");
+        let folder = simfile.parent().unwrap().join("lua");
+        let intro = folder.join("intro.wav");
+        let hit = folder.join("hit.wav");
+        let tail = folder.join("tail.wav");
+        fs::write(
+            folder.join("default.lua"),
+            r#"
+mod_actions = {{2, "Ding", true}, {4, "Ding", true}, {6, "Echo", true}, {8, "Finish", true}}
+return Def.ActorFrame {
+    Def.Sound { File="intro.wav", OnCommand=function(self) self:play() end },
+    Def.Sound { File="hit.wav", DingMessageCommand=function(self) self:play() end },
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            folder.join("late.lua"),
+            r#"
+return Def.ActorFrame {
+    Def.Sound { File="hit.wav", EchoMessageCommand=function(self) self:play() end },
+    Def.Sound { File="tail.wav", FinishMessageCommand=function(self) self:play() end },
+}
+"#,
+        )
+        .unwrap();
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                space::set_current_metrics(space::Metrics::centered(640.0, 480.0));
+                space::set_current_window_px(640, 480);
+                let mut state = build_compiled_test_state(
+                    &simfile,
+                    GameplayViewport::new(640.0, 480.0),
+                    GameplaySession::default(),
+                    std::array::from_fn(|_| profile_data::Profile::default()),
+                );
+                let stage = &mut state.stage;
+                let paths = &stage.song_media.sound_paths;
+                assert_eq!(paths.len(), 3, "{paths:?}");
+                for path in [&intro, &hit, &tail] {
+                    assert!(paths.contains(path), "missing {path:?} in {paths:?}");
+                }
+                let mut advance = |now| {
+                    let previous = stage.current_music_time_display();
+                    stage.set_current_music_time_ns(
+                        deadsync_core::song_time::song_time_ns_from_seconds(now),
+                    );
+                    let mut sounds = Vec::new();
+                    stage.for_each_scheduled_song_sound(previous, |path| {
+                        sounds.push(path.to_owned())
+                    });
+                    sounds
+                };
+                // At 120 BPM the first foreground's beats two and four are at 1s and 2s.
+                assert!(advance(-0.25).is_empty());
+                assert_eq!(advance(0.0), [intro]);
+                assert!(advance(0.0).is_empty());
+                assert!(advance(0.75).is_empty());
+                assert_eq!(advance(1.0), [hit.clone()]);
+                assert_eq!(advance(2.25), [hit.clone()]);
+                // The second foreground starts at 3s. Its beat-six and beat-eight
+                // message cues are relative to that start.
+                assert!(advance(5.75).is_empty());
+                assert_eq!(advance(6.0), [hit.clone()]);
+                assert_eq!(advance(7.0), [tail.clone()]);
+                assert!(advance(0.75).is_empty());
+                assert_eq!(advance(7.0), [hit.clone(), hit.clone(), hit, tail]);
+            },
+        );
     }
 
     #[test]
@@ -6340,6 +6738,7 @@ return Def.ActorFrame{
                             None,
                             None,
                             false,
+                            None,
                         );
                         assert!(scene.is_some());
                         let mut host = crate::gameplay_runtime::present_stage(

@@ -19,6 +19,8 @@ pub struct SongActivation {
     pub wrapper_initials: HashMap<TableId, crate::SongLuaOverlayState>,
     pub broadcasts: Vec<(f32, String, bool)>,
     pub(crate) foreground_beats: Vec<Option<std::ops::RangeInclusive<f32>>>,
+    /// Layer ownership of the initial sound capture, before queue discovery.
+    pub(crate) foreground_sound_layers: Vec<Option<usize>>,
 }
 impl SongRuntime {
     /// Activate initialized authored layers once, in the production order.
