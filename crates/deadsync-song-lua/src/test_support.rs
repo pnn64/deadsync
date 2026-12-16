@@ -704,6 +704,13 @@ pub fn live_actor_registry(runtime: &super::SongRuntime) -> Vec<deadlib_lua::Val
 pub fn live_draw_storage(runtime: &super::SongRuntime) -> (usize, usize, usize) {
     runtime.actors.fixture_draw_storage(&runtime.vm)
 }
+/// Scalar zoom values before the live renderer switches to absolute axis scales.
+pub fn live_actor_scalar_zoom(
+    runtime: &super::SongRuntime,
+    actor: deadlib_lua::Value,
+) -> Option<(f32, f32)> {
+    runtime.actors.fixture_scalar_zoom(&runtime.vm, actor)
+}
 pub fn live_command_depth(runtime: &super::SongRuntime) -> usize {
     runtime.actors.fixture_command_depth(&runtime.vm)
 }
