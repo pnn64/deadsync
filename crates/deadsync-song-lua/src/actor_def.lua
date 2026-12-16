@@ -4,7 +4,7 @@
 -- actors are adapted here. Remaining decoration helpers have pending bindings.
 -- See docs/testing/2026-11-04-rust-lua-actor-definitions.md for provenance.
 local theme_path_actor_type = __songlua_theme_path_actor_type
-local rawset, getinfo = rawset, debug.getinfo
+local rawget, rawset, getinfo = rawget, rawset, debug.getinfo
 
 -- File chunks normally carry @. The production compiler also uses bare
 -- absolute authored names; its Def constructor recognizes those source paths.
@@ -20,6 +20,13 @@ local function DebugPathToRealPath( p )
     end
     local pos = Path:match("^.*()[/\\]") or 0
     return string.sub(Path, 1, pos)
+end
+
+local function LoaderDirectory()
+	if __songlua_production_loaders == true
+		and type(__songlua_script_dir) == "string" and __songlua_script_dir ~= "" then
+		return __songlua_script_dir
+	end
 end
 
 local function MergeTables( left, right )
@@ -100,6 +107,14 @@ setmetatable( Def, {
 				end
 			until t._Dir or not info
 
+			-- A tail call such as return Def.Sound{...} can elide the file
+			-- frame. Keep the loader's directory for later asset lookups
+			-- without changing the source metadata reported by debug.getinfo.
+			if not t._Dir and rawget(t, "__songlua_script_dir") == nil then
+				local dir = LoaderDirectory()
+				if dir then rawset(t, "__songlua_script_dir", dir) end
+			end
+
 			setmetatable( t, DefMetatable )
 			return t
 		end
@@ -113,9 +128,9 @@ function ResolveRelativePath(path, level, optional)
 		local sDir = info and DebugPathToRealPath(info.source)
 		-- Production host loaders retain a file directory for C callers.
 		-- Declaration helpers require an authored caller, as upstream does.
-		if not sDir and __songlua_production_loaders == true
-			and type(__songlua_script_dir) == "string" and __songlua_script_dir ~= "" then
-			sDir = __songlua_script_dir .. "/"
+		if not sDir then
+			local dir = LoaderDirectory()
+			if dir then sDir = dir .. "/" end
 		end
 		assert( sDir )
 

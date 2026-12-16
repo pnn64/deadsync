@@ -4779,9 +4779,7 @@ return root
         fs::write(
             folder.join("default.lua"),
             r#"
-return Def.ActorFrame {
-    Def.Sound { File="intro.wav", OnCommand=function(self) self:play() end },
-}
+return Def.Sound { File="intro.wav", OnCommand=function(self) self:play() end }
 "#,
         )
         .unwrap();
@@ -4789,7 +4787,7 @@ return Def.ActorFrame {
             folder.join("late.lua"),
             r#"
 return Def.ActorFrame {
-    OnCommand=function(self) SOUND:PlayOnce("lua/tail.wav") end,
+    OnCommand=function(self) SOUND:PlayOnce("tail.wav") end,
     Def.Sound { File="hit.wav", OnCommand=function(self) self:play() end },
 }
 "#,
