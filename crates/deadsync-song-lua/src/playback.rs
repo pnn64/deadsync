@@ -14921,6 +14921,12 @@ impl FrameScratch {
         )
     }
 
+    /// Direct draws routed to the player's underlay before the field and judgment passes.
+    #[cfg(feature = "test-support")]
+    pub fn direct_player_underlay_draws(&self, player: usize) -> &[FlatDraw] {
+        &self.notefield_underlay_draws[player]
+    }
+
     pub fn render_targets(&self) -> &[deadlib_present::actors::RenderTarget] {
         &self.render_targets
     }
