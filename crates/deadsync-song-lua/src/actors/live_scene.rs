@@ -272,6 +272,13 @@ impl Actors {
             .as_ref()
             .map_or((0, 0, 0), crate::draw_commands::Capture::fixture_storage)
     }
+    pub(crate) fn fixture_scalar_zoom(&self, vm: &Vm, value: Value) -> Option<(f32, f32)> {
+        let Value::Table(id) = value else {
+            return None;
+        };
+        let actor = vm.store_ref().actors.get(&id)?;
+        Some((actor.current.zoom, actor.state.render.basezoom))
+    }
     pub(crate) fn fixture_command_depth(&self, vm: &Vm) -> usize {
         vm.store_ref().song_callback_depth
     }
