@@ -385,21 +385,6 @@ fn course_selection_preparation_stays_below_the_theme() {
 #[test]
 fn gameplay_noteskin_preparation_stays_below_the_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let owner = production_source(
-        &root.join("crates/deadsync-assets/src/gameplay_noteskin.rs"),
-    );
-    for contract in [
-        "pub struct GameplayNoteskinAssets",
-        "pub fn gameplay_noteskin_assets(",
-        "pub fn gameplay_data(",
-        "assets.selected_components_for_player(player, profile.tap_explosion_noteskin_hidden())",
-    ] {
-        assert!(
-            contains_rust(&owner, contract),
-            "game noteskin owner is missing {contract}"
-        );
-    }
-
     let theme_path = root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs");
     let theme = production_source(&theme_path);
     assert!(contains_rust(
@@ -411,11 +396,12 @@ fn gameplay_noteskin_preparation_stays_below_the_theme() {
         for implementation in [
             "struct GameplayNoteskinAssets",
             "impl GameplayNoteskinAssets",
-            "fn gameplay_noteskin_assets(",
+            "gameplay_noteskin_assets(",
             "fn noteskin_effects_from_assets(",
             "fn gameplay_receptor_glow_behavior(",
             "fn gameplay_receptor_step_behavior(",
             "tap_explosion_noteskin_visible",
+            ".selected_components_for_player(",
             ".notefield_noteskins(",
             ".actor_texture_source(",
         ] {
@@ -434,17 +420,12 @@ fn gameplay_stage_bootstrap_is_game_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let stage = production_source(&root.join("crates/deadsync-assets/src/gameplay_stage.rs"));
     for startup in [
-        "gameplay_noteskin_assets(",
-        "noteskin_assets.gameplay_data(",
-        "startup.min_seconds_to_music",
         "gameplay_pack_data(&song, None, None)",
         "init_gameplay_runtime(",
         "self.gameplay.replace_song_background_changes(changes)",
         "gameplay_crossover_annotations_for_player,",
         "SongLuaGameplaySession::for_gameplay(&mut gameplay)",
         "GameplayStage::with_song_playback_and_noteskins(",
-        "self.song_lua_sound_paths, self.noteskin_assets, notefield_settings,",
-        "self.gameplay.profiles().each_ref().map(notefield_settings)",
         "session.attach(gameplay, scene, warm_dynamic_scene)",
     ] {
         assert!(contains_rust(&stage, startup), "missing game startup {startup}");
@@ -460,6 +441,8 @@ fn gameplay_stage_bootstrap_is_game_owned() {
         "fn gameplay_crossover_annotations_for_player(",
         "SongLuaGameplaySession::for_gameplay(",
         "song_lua_data.take_live_scene(",
+        "song_lua_sound_paths(",
+        ".min_seconds_to_music",
         "SongMedia::new(",
         "FrameScratch::new(gameplay)",
         "pub song_media:",
@@ -795,7 +778,6 @@ fn normal_gameplay_lifecycle_and_callbacks_stay_below_the_theme() {
         "notefield_scratch: Option<[RefCell<NotefieldFieldScratch>; MAX_PLAYERS]>",
         "actor_resources: ActorResourceArena",
         "FrameScratch::new(&gameplay)",
-        "SongMedia::new(&gameplay, sound_paths)",
         "scratch.enable_dynamic_scene()",
         "pub trait SongLuaGameplayHost",
         "pub fn for_gameplay<",

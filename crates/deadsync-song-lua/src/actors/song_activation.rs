@@ -358,9 +358,26 @@ fn activate(call: &mut HostCall<'_>) -> Result<(), Error> {
             }
             messages::record(call, b"ScreenChanged", false)?;
             messages::dispatch(call, b"ScreenChanged", None, true)?;
+            let mut foreground_sound_layers = Vec::new();
             {
                 let previous = song_capture::capture_startup_commands(call.store());
-                let result = startup(call, roots);
+                let context = &data.context;
+                let foregrounds = context.background_layer_count..context.layer_start_beats.len();
+                let result = startup_tree(call, roots, |call, child, layer| {
+                    if context.live || !foregrounds.contains(&layer) {
+                        return startup(call, child);
+                    }
+                    // Baked On runs eagerly. Keep the whole subtree's calls on
+                    // its foreground clock, including actorless SOUND calls.
+                    let start = call.store().prepared_sounds.len();
+                    startup(call, child)?;
+                    let end = call.store().prepared_sounds.len();
+                    if end > start {
+                        foreground_sound_layers.resize(start, None);
+                        foreground_sound_layers.resize(end, Some(layer));
+                    }
+                    Ok(())
+                });
                 song_capture::restore_startup_commands(call.store(), previous);
                 result?;
             }
@@ -374,6 +391,7 @@ fn activate(call: &mut HostCall<'_>) -> Result<(), Error> {
                 tweens: HashMap::new(),
                 broadcasts: Vec::new(),
                 foreground_beats,
+                foreground_sound_layers,
                 options,
                 new_screen: None,
             });
@@ -424,6 +442,13 @@ fn named_tree(call: &mut HostCall<'_>, actor: TableId, name: &[u8]) -> Result<()
     })
 }
 pub(super) fn startup(call: &mut HostCall<'_>, actor: TableId) -> Result<(), Error> {
+    startup_tree(call, actor, |call, child, _| startup(call, child))
+}
+fn startup_tree(
+    call: &mut HostCall<'_>,
+    actor: TableId,
+    mut start_child: impl FnMut(&mut HostCall<'_>, TableId, usize) -> Result<(), Error>,
+) -> Result<(), Error> {
     call.with_roots(&[Value::Table(actor)], |call| {
         if truthy(get_static(call, actor, b"__songlua_defer_on")?) {
             return Ok(());
@@ -459,7 +484,7 @@ pub(super) fn startup(call: &mut HostCall<'_>, actor: TableId) -> Result<(), Err
             if let Value::Table(child) = child {
                 call.with_roots(&[Value::Table(child)], |call| {
                     native_children::adopt_declared(call, child, actor)?;
-                    startup(call, child)
+                    start_child(call, child, i - 1)
                 })?;
             }
             i += 1;
