@@ -4986,11 +4986,114 @@ return Def.ActorFrame{
         );
     }
 
+    fn mounted_versus_hud(
+        simfile: &Path,
+        profiles: [profile_data::Profile; MAX_PLAYERS],
+    ) -> MountedStageFixture {
+        space::set_current_metrics(space::Metrics::centered(854.0, 480.0));
+        space::set_current_window_px(1280, 720);
+        build_mounted_test_state(
+            simfile,
+            GameplayViewport::new(1280.0, 720.0),
+            GameplaySession {
+                play_style: deadsync_gameplay::GameplayInputPlayStyle::Versus,
+                joined_sides: [true, true],
+                ..Default::default()
+            },
+            profiles,
+            crate::theme_registry::mount(deadsync_config::theme::ThemeFlag::SimplyLove).gameplay,
+        )
+    }
+
+    struct PrewarmedHud {
+        assets: RenderAssets,
+        cache: compose::TextLayoutCache,
+        scratch: compose::ComposeScratch,
+        actors: Vec<Actor>,
+    }
+
+    impl PrewarmedHud {
+        fn new(state: &MountedStageFixture) -> Self {
+            use deadsync_assets::gameplay_presentation::GameplayTextPrewarm;
+
+            let assets = fixture_assets();
+            let mut cache = compose::TextLayoutCache::default();
+            let mut scratch = compose::ComposeScratch::default();
+            state.presentation.prewarm_text(
+                &state.stage,
+                &state.lobby_session,
+                GameplayTextPrewarm {
+                    cache: &mut cache,
+                    scratch: &mut scratch,
+                    assets: &assets,
+                    edit_measure_text: false,
+                },
+            );
+            cache.lock_growth();
+            Self {
+                assets,
+                cache,
+                scratch,
+                actors: Vec::new(),
+            }
+        }
+
+        fn compose(&mut self, state: &mut MountedStageFixture) {
+            self.actors.clear();
+            crate::gameplay_runtime::push_actors(
+                &mut self.actors,
+                state,
+                &self.assets,
+                Default::default(),
+                123.0,
+                (),
+            );
+            for player in 0..state.num_players() {
+                for draw in state.song_frame().direct_player_underlay_draws(player) {
+                    if matches!(draw, FlatDraw::PreparedInline(_) | FlatDraw::PreparedU32(_)) {
+                        self.assert_prepared(draw);
+                    }
+                }
+            }
+        }
+
+        // Fallback layouts can display the same text. Render each draw in isolation
+        // so another widget's reusable geometry cannot hide a missing prewarm.
+        fn assert_prepared(&mut self, draw: &FlatDraw) {
+            let segment =
+                compose::ActorSegment::new(&[]).with_flat_draws(std::slice::from_ref(draw), None);
+            let frame = compose::build_passes(
+                std::iter::once(segment),
+                &[],
+                [0.0; 4],
+                &space::current_metrics(),
+                self.assets.fonts(),
+                0.0,
+                &mut self.cache,
+                &mut self.scratch,
+                &FIXTURE_TEXTURES,
+                None,
+            );
+            assert!(
+                !frame.tmesh_geometries.is_empty(),
+                "missing text for {draw:?}"
+            );
+            for mesh in &frame.tmesh_geometries {
+                assert!(
+                    matches!(
+                        mesh.vertices,
+                        deadlib_render_core::TexturedMeshVertices::Reusable(_)
+                    ),
+                    "missing prepared geometry for {draw:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn mounted_hud_prewarms_each_players_error_text_and_overlapping_countdowns() {
-        use deadsync_assets::gameplay_presentation::{
-            GameplayTextPrewarm,
-            text_slots::{FRAME_TEXT_COUNTDOWN_BASE, FRAME_TEXT_ERROR_BASE},
+        use deadsync_assets::gameplay_presentation::text_slots::{
+            FRAME_TEXT_COUNTDOWN_BASE, FRAME_TEXT_ERROR_BASE,
         };
         use deadsync_gameplay::{ColumnCue, ColumnCueColumn, GameplayCueRuntimeState};
         use deadsync_notefield::{
@@ -5016,9 +5119,6 @@ return Def.ActorFrame{
             true,
             true,
             || {
-                let metrics = space::Metrics::centered(854.0, 480.0);
-                space::set_current_metrics(metrics);
-                space::set_current_window_px(1280, 720);
                 let profiles = std::array::from_fn(|player| profile_data::Profile {
                     noteskin: profile_data::NoteSkin::new("lambda"),
                     column_cues: true,
@@ -5031,18 +5131,7 @@ return Def.ActorFrame{
                     text_error_bar_threshold_ms: 10,
                     ..Default::default()
                 });
-                let mut state = build_mounted_test_state(
-                    &simfile,
-                    GameplayViewport::new(1280.0, 720.0),
-                    GameplaySession {
-                        play_style: deadsync_gameplay::GameplayInputPlayStyle::Versus,
-                        joined_sides: [true, true],
-                        ..Default::default()
-                    },
-                    profiles,
-                    crate::theme_registry::mount(deadsync_config::theme::ThemeFlag::SimplyLove)
-                        .gameplay,
-                );
+                let mut state = mounted_versus_hud(&simfile, profiles);
                 let mut cues = GameplayCueRuntimeState::new(
                     Default::default(),
                     [vec![cue(0, 6.0)], vec![cue(4, 9.0)]],
@@ -5057,52 +5146,7 @@ return Def.ActorFrame{
                 }
                 state.display.cue_runtime = cues;
 
-                let assets = fixture_assets();
-                let mut cache = compose::TextLayoutCache::default();
-                let mut scratch = compose::ComposeScratch::default();
-                state.presentation.prewarm_text(
-                    &state.stage,
-                    &state.lobby_session,
-                    GameplayTextPrewarm {
-                        cache: &mut cache,
-                        scratch: &mut scratch,
-                        assets: &assets,
-                        edit_measure_text: false,
-                    },
-                );
-                cache.lock_growth();
-                // Fallback layouts can display the same text. Render each draw in isolation
-                // so another widget's reusable geometry cannot hide a missing prewarm.
-                let mut assert_prepared = |draw: &FlatDraw| {
-                    let segment = compose::ActorSegment::new(&[])
-                        .with_flat_draws(std::slice::from_ref(draw), None);
-                    let frame = compose::build_passes(
-                        std::iter::once(segment),
-                        &[],
-                        [0.0; 4],
-                        &metrics,
-                        assets.fonts(),
-                        0.0,
-                        &mut cache,
-                        &mut scratch,
-                        &FIXTURE_TEXTURES,
-                        None,
-                    );
-                    assert!(
-                        !frame.tmesh_geometries.is_empty(),
-                        "missing text for {draw:?}"
-                    );
-                    for mesh in &frame.tmesh_geometries {
-                        assert!(
-                            matches!(
-                                mesh.vertices,
-                                deadlib_render_core::TexturedMeshVertices::Reusable(_)
-                            ),
-                            "missing prepared geometry for {draw:?}"
-                        );
-                    }
-                };
-                let mut actors = Vec::new();
+                let mut hud = PrewarmedHud::new(&state);
                 for (second, offsets, labels, counts) in [
                     (
                         1.0,
@@ -5134,15 +5178,7 @@ return Def.ActorFrame{
                             second,
                         );
                     }
-                    actors.clear();
-                    crate::gameplay_runtime::push_actors(
-                        &mut actors,
-                        &mut state,
-                        &assets,
-                        Default::default(),
-                        123.0,
-                        (),
-                    );
+                    hud.compose(&mut state);
                     for player in 0..2 {
                         let draws = state.song_frame().direct_player_underlay_draws(player);
                         let mut errors = Vec::new();
@@ -5155,9 +5191,8 @@ return Def.ActorFrame{
                                 FlatDraw::PreparedU32(t) => {
                                     countdowns.push((t.slot, t.text.as_str()))
                                 }
-                                _ => continue,
+                                _ => {}
                             }
-                            assert_prepared(draw);
                         }
                         assert_eq!(errors.len(), usize::from(ERROR_BAR_TEXT_SLOTS_PER_PLAYER));
                         assert_eq!(
@@ -5186,6 +5221,176 @@ return Def.ActorFrame{
                         assert_eq!(
                             countdowns,
                             [(cue, regular), (cue + 1, cross_a), (cue + 2, cross_b)]
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn mounted_hud_prewarms_pace_and_ghost_indicators_in_each_players_font() {
+        use deadlib_present::actors::TextAlign;
+        use deadsync_assets::gameplay_presentation::text_slots::FRAME_TEXT_MINI_BASE;
+        use deadsync_gameplay::{GameplayGhostState, GameplayGhostTarget};
+        use deadsync_rules::judgment::judge_grade_ix;
+        use profile_data::{
+            ComboFont, MiniIndicator, MiniIndicatorSubtractiveDisplay, TargetScoreSetting,
+        };
+
+        let simfile = write_fixture("versus-mini-indicators", generated_sprite_core_simfile());
+        with_session(
+            profile_data::PlayStyle::Versus,
+            profile_data::PlayerSide::P1,
+            true,
+            true,
+            || {
+                let mut profiles = std::array::from_fn(|_| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("lambda"),
+                    ..Default::default()
+                });
+                profiles[0].mini_indicator = MiniIndicator::PaceScoring;
+                profiles[0].combo_font = ComboFont::Wendy;
+                profiles[1].mini_indicator = MiniIndicator::SubtractiveScoring;
+                profiles[1].mini_indicator_subtractive_display =
+                    MiniIndicatorSubtractiveDisplay::Points;
+                profiles[1].combo_font = ComboFont::SourceCode;
+                profiles[1].target_score = TargetScoreSetting::GhostData;
+                let mut state = mounted_versus_hud(&simfile, profiles);
+                state.players_runtime.players[1].ghost = GameplayGhostState::new(
+                    3,
+                    GameplayGhostTarget {
+                        points: vec![8.0, 12.0, 19.0],
+                        ..Default::default()
+                    },
+                    80.0,
+                );
+                let mut hud = PrewarmedHud::new(&state);
+                hud.compose(&mut state);
+                for player in 0..2 {
+                    assert!(
+                        !state
+                            .song_frame()
+                            .direct_player_underlay_draws(player)
+                            .iter()
+                            .any(|draw| matches!(draw, FlatDraw::PreparedInline(_)))
+                    );
+                }
+
+                // Before the first ghost sample, P2 shows points lost. The same
+                // slot then follows the ghost through a lead, a tie and a deficit.
+                for (possible, earned, expected, ghost_color) in [
+                    (5, 4, ["80.00%", "-1"], None),
+                    (10, 9, ["90.00%", "+1.25%"], Some([0.0, 1.0, 0.0, 1.0])),
+                    (15, 12, ["80.00%", "0.00%"], Some([1.0; 4])),
+                    (20, 17, ["85.00%", "-2.50%"], Some([1.0, 0.0, 0.0, 1.0])),
+                ] {
+                    for p in &mut state.players_runtime.players {
+                        p.scoring_counts[judge_grade_ix(JudgeGrade::Excellent)] += 1;
+                        p.current_possible_points = possible;
+                        p.earned_grade_points = earned;
+                    }
+                    if ghost_color.is_some() {
+                        state.players_runtime.players[1].ghost.record([
+                            f64::from(earned),
+                            0.0,
+                            0.0,
+                        ]);
+                    }
+                    hud.compose(&mut state);
+                    for (player, text) in expected.into_iter().enumerate() {
+                        let draws = state.song_frame().direct_player_underlay_draws(player);
+                        let mut indicators = draws.iter().filter_map(|draw| match draw {
+                            FlatDraw::PreparedInline(t) => Some(t),
+                            _ => None,
+                        });
+                        let indicator =
+                            indicators.next().expect("expected a direct mini indicator");
+                        assert!(indicators.next().is_none());
+                        assert_eq!(indicator.slot, FRAME_TEXT_MINI_BASE + player as u8);
+                        assert_eq!(indicator.align_text, TextAlign::Left);
+                        assert_eq!(indicator.font, ["wendy", "combo_source_code"][player]);
+                        assert_eq!(indicator.text.as_str(), text);
+                        if player == 1
+                            && let Some(color) = ghost_color
+                        {
+                            assert_eq!(indicator.color, color);
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn mounted_hud_prewarms_measure_lookahead_broken_run_and_timer_together() {
+        use deadlib_present::actors::TextAlign;
+        use deadsync_assets::gameplay_presentation::text_slots::FRAME_TEXT_COUNTER_BASE;
+        use deadsync_notefield::COUNTER_TEXT_SLOTS_PER_PLAYER;
+
+        // Three streams separated by short breaks form a single 20-measure run.
+        let sparse = "1000\n0100\n0010\n0001\n";
+        let dense = sparse.repeat(2);
+        let measures = (0..20)
+            .map(|i| match i {
+                4..=5 | 11..=13 => sparse,
+                _ => dense.as_str(),
+            })
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let simfile = write_fixture(
+            "versus-measure-indicators",
+            &format!(
+                "#TITLE:Counter slots;\n#BPMS:0=120;\n#NOTEDATA:;\n#STEPSTYPE:dance-single;\n\
+                 #DIFFICULTY:Challenge;\n#METER:8;\n#NOTES:\n{measures};\n"
+            ),
+        );
+        with_session(
+            profile_data::PlayStyle::Versus,
+            profile_data::PlayerSide::P1,
+            true,
+            true,
+            || {
+                let profiles = std::array::from_fn(|_| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("lambda"),
+                    measure_counter: profile_data::MeasureCounter::Eighth,
+                    measure_counter_lookahead: 4,
+                    broken_run: true,
+                    run_timer: true,
+                    ..Default::default()
+                });
+                let mut state = mounted_versus_hud(&simfile, profiles);
+                let mut hud = PrewarmedHud::new(&state);
+                for (second, current, broken, timer) in [
+                    (1.25, "1/4", "1/20", "0.07 "),
+                    (3.25, "2/4", "2/20", "0.05 "),
+                ] {
+                    state.set_current_music_time_ns(
+                        deadsync_core::song_time::song_time_ns_from_seconds(second),
+                    );
+                    hud.compose(&mut state);
+                    for player in 0..2 {
+                        let base =
+                            FRAME_TEXT_COUNTER_BASE + player as u8 * COUNTER_TEXT_SLOTS_PER_PLAYER;
+                        let mut counters = Vec::new();
+                        for draw in state.song_frame().direct_player_underlay_draws(player) {
+                            if let FlatDraw::PreparedInline(t) = draw {
+                                assert_eq!(t.align_text, TextAlign::Center);
+                                counters.push((t.slot, t.text.as_str()));
+                            }
+                        }
+                        counters.sort_unstable_by_key(|&(slot, _)| slot);
+                        assert_eq!(
+                            counters,
+                            [
+                                (base, current),
+                                (base + 1, "(2)"),
+                                (base + 2, "5"),
+                                (base + 3, "(3)"),
+                                (base + 4, "6"),
+                                (base + 5, broken),
+                                (base + 6, timer),
+                            ]
                         );
                     }
                 }

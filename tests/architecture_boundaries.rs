@@ -13328,26 +13328,6 @@ fn combo_presentation_stays_on_the_direct_hud_path() {
 }
 
 #[test]
-fn zmod_numeric_hud_stays_on_the_prepared_direct_path() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-
-    let theme_zmod = read_source(root.join(
-        "crates/deadsync-assets/src/gameplay_presentation/field_zmod.rs",
-    ))
-    .expect("Simply Love ZMod adapter should be readable");
-    let prewarm = read_source(root.join(
-        "crates/deadsync-assets/src/gameplay_presentation/field_prewarm.rs",
-    ))
-    .expect("Simply Love notefield prewarm policy should be readable");
-
-    assert!(theme_zmod.contains(".with_frame_inline_slot(FRAME_TEXT_MINI_BASE"));
-    assert!(prewarm.contains("prewarm_prepared_inline_text_slot("));
-    assert!(prewarm.contains("FRAME_TEXT_MINI_BASE + player as u8"));
-    assert!(prewarm.contains("TextAlign::Left"));
-    assert!(!prewarm.contains("prewarm_frame_inline_text_slot("));
-}
-
-#[test]
 fn simply_love_note_layers_use_canonical_notefield_owner() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = read_source(root.join(
