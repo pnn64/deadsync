@@ -69,43 +69,48 @@ impl RgbaImage {
     }
 
     pub fn from_pixel(width: u32, height: u32, pixel: Rgba) -> Self {
-        let length = Self::byte_count(width, height).expect("RGBA raster dimensions overflow");
-        if length <= 64 * 1024 {
-            let mut bytes = Vec::with_capacity(length);
-            for _ in 0..length / 4 {
-                bytes.extend_from_slice(&pixel.0);
-            }
+        let count = Self::pixel_count(width, height).expect("RGBA raster dimensions overflow");
+        let length = count
+            .checked_mul(4)
+            .expect("RGBA raster dimensions overflow");
+        if pixel.0 == [0; 4] {
             return Self {
                 width,
                 height,
-                bytes,
+                bytes: vec![0; length],
             };
         }
-        let mut bytes = Vec::with_capacity(length);
-        bytes.extend_from_slice(&pixel.0);
-        while bytes.len() < length {
-            let count = bytes.len().min(length - bytes.len());
-            bytes.extend_from_within(..count);
+        if count.is_multiple_of(4) {
+            let [r, g, b, a] = pixel.0;
+            let quad = [r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a];
+            return Self {
+                width,
+                height,
+                bytes: vec![quad; count / 4].into_flattened(),
+            };
         }
         Self {
             width,
             height,
-            bytes,
+            bytes: vec![pixel.0; count].into_flattened(),
         }
     }
 
     pub fn from_fn(width: u32, height: u32, mut pixel: impl FnMut(u32, u32) -> Rgba) -> Self {
-        let length = Self::byte_count(width, height).expect("RGBA raster dimensions overflow");
-        let mut bytes = Vec::with_capacity(length);
+        let count = Self::pixel_count(width, height).expect("RGBA raster dimensions overflow");
+        count
+            .checked_mul(4)
+            .expect("RGBA raster dimensions overflow");
+        let mut pixels = Vec::with_capacity(count);
         for y in 0..height {
             for x in 0..width {
-                bytes.extend_from_slice(&pixel(x, y).0);
+                pixels.push(pixel(x, y).0);
             }
         }
         Self {
             width,
             height,
-            bytes,
+            bytes: pixels.into_flattened(),
         }
     }
 

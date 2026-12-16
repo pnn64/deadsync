@@ -444,6 +444,71 @@ mod tests {
     }
 
     #[test]
+    fn rice_partition_writer_matches_bitwise_unary_and_write() {
+        let limit = u64::from(u32::MAX - 1);
+        for k in 0..=30u8 {
+            let mask = (1u64 << k) - 1;
+            let mut folded = vec![
+                0u64,
+                1,
+                2,
+                3,
+                4,
+                5,
+                15,
+                16,
+                mask,
+                mask.saturating_sub(1),
+                (1u64 << k).min(limit),
+                ((1u64 << k) | 1).min(limit),
+                ((3u64 << k) | (mask & 5)).min(limit),
+                ((31u64 << k) | mask).min(limit),
+                ((62u64 << k) | mask).min(limit),
+                ((63u64 << k) | mask).min(limit),
+                ((64u64 << k) | (mask & 0x55)).min(limit),
+                (130u64 << k).min(limit),
+                ((130u64 << k) | mask).min(limit),
+            ];
+            if k >= 24 {
+                folded.push(limit);
+                folded.push(limit - 1);
+            }
+            let samples: Vec<i32> = folded
+                .into_iter()
+                .map(|f| ((f >> 1) as i32) ^ -((f & 1) as i32))
+                .collect();
+            for offset in 0..8u32 {
+                let mut expected = BitWriter::new();
+                expected.write(0xaa, offset).unwrap();
+                for &x in &samples {
+                    let f = u64::from(((x as u32) << 1) ^ ((x >> 31) as u32));
+                    expected.unary(f >> k).unwrap();
+                    expected.write(f & mask, u32::from(k)).unwrap();
+                }
+                expected.write(0x55, 5).unwrap();
+                expected.align_zero();
+
+                let mut actual = BitWriter::new();
+                actual.write(0xaa, offset).unwrap();
+                actual.write_rice_partition(&samples, k).unwrap();
+                actual.write(0x55, 5).unwrap();
+                actual.align_zero();
+
+                assert_eq!(
+                    actual.as_bytes(),
+                    expected.as_bytes(),
+                    "k={k} offset={offset}"
+                );
+                assert_eq!(
+                    actual.position(),
+                    expected.position(),
+                    "k={k} offset={offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fused_rice_rejects_forbidden_magnitude() {
         for k in 22..=30 {
             for offset in 0..8 {
@@ -474,6 +539,89 @@ impl BitWriter {
     pub fn clear(&mut self) {
         self.data.clear();
         self.bits = 0;
+    }
+    pub(crate) fn reserve_frame(&mut self, needed: usize) -> Result<(), Error> {
+        if needed > self.data.capacity() {
+            let target = if self.data.capacity() == 0 {
+                needed
+            } else {
+                // Grow with 25% headroom so minor frame-size variance does not
+                // reallocate on every frame without doubling single-frame memory.
+                needed.saturating_add(needed / 4)
+            };
+            self.data
+                .try_reserve_exact(target.saturating_sub(self.data.len()))
+                .map_err(|_| Error::Allocation)?;
+        }
+        Ok(())
+    }
+    /// Appends one unescaped Rice partition using a 64-bit register accumulator
+    /// so common symbols emit quotient, stop bit, and remainder in one shift+OR.
+    pub(crate) fn write_rice_partition(&mut self, part: &[i32], k: u8) -> Result<(), Error> {
+        let k_u32 = u32::from(k);
+        let mask = (1u64 << k_u32) - 1;
+        let stop = 1u64 << k_u32;
+        let mut acc: u64 = 0;
+        let mut bits: u32 = u32::from(self.bits);
+        if bits != 0 {
+            let last = self.data.pop().unwrap();
+            acc = u64::from(last) << 56;
+        }
+        for &sample in part {
+            let f = u64::from(((sample as u32) << 1) ^ ((sample >> 31) as u32));
+            let q = f >> k_u32;
+            let total = q + 1 + u64::from(k_u32);
+            if total < 64 - u64::from(bits) {
+                let total = total as u32;
+                let code = stop | (f & mask);
+                acc |= code << (64 - bits - total);
+                bits += total;
+                if bits >= 32 {
+                    crate::reserve(&mut self.data, 4)?;
+                    self.data
+                        .extend_from_slice(&((acc >> 32) as u32).to_be_bytes());
+                    acc <<= 32;
+                    bits -= 32;
+                }
+            } else {
+                // Flush accumulator, emit rare wide symbol via general path, then reload.
+                let flush_bytes = bits.div_ceil(8) as usize;
+                if flush_bytes != 0 {
+                    crate::reserve(&mut self.data, flush_bytes)?;
+                    while bits >= 8 {
+                        self.data.push((acc >> 56) as u8);
+                        acc <<= 8;
+                        bits -= 8;
+                    }
+                    if bits != 0 {
+                        self.data.push((acc >> 56) as u8);
+                    }
+                }
+                self.bits = bits as u8;
+                self.unary(q)?;
+                self.write(f, k_u32)?;
+                bits = u32::from(self.bits);
+                acc = if bits != 0 {
+                    u64::from(self.data.pop().unwrap()) << 56
+                } else {
+                    0
+                };
+            }
+        }
+        let flush_bytes = bits.div_ceil(8) as usize;
+        if flush_bytes != 0 {
+            crate::reserve(&mut self.data, flush_bytes)?;
+            while bits >= 8 {
+                self.data.push((acc >> 56) as u8);
+                acc <<= 8;
+                bits -= 8;
+            }
+            if bits != 0 {
+                self.data.push((acc >> 56) as u8);
+            }
+        }
+        self.bits = bits as u8;
+        Ok(())
     }
     pub fn position(&self) -> usize {
         self.data.len() * 8

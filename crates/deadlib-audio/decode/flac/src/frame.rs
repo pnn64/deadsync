@@ -408,7 +408,25 @@ fn stereo<const WIDE: bool>(
 ) -> Result<(), Error> {
     let (left, right) = output.split_at_mut(header.block_size);
     let bits = u32::from(header.bits_per_sample);
-    match header.channel_assignment {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if !WIDE
+        && (4..=30).contains(&bits)
+        && left.len() >= 16
+        && std::is_x86_feature_detected!("avx2")
+    {
+        return x86::stereo_avx2(left, right, header.channel_assignment, bits);
+    }
+    stereo_scalar::<WIDE>(left, right, side, header.channel_assignment, bits)
+}
+
+fn stereo_scalar<const WIDE: bool>(
+    left: &mut [i32],
+    right: &mut [i32],
+    side: &[i64],
+    assignment: u8,
+    bits: u32,
+) -> Result<(), Error> {
+    match assignment {
         8 => {
             for (i, (l, r)) in left.iter().zip(right).enumerate() {
                 let s = if WIDE { side[i] } else { i64::from(*r) };
@@ -440,6 +458,127 @@ fn stereo<const WIDE: bool>(
         _ => unreachable!(),
     }
     Ok(())
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+mod x86 {
+    use super::*;
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    /// 8-wide AVX2 stereo decorrelation for `4 <= bits <= 30`.
+    /// Callers guarantee non-side samples are within `[-2^(bits-1), 2^(bits-1)-1]`
+    /// and side samples within `[-2^bits, 2^bits-1]`, so every intermediate
+    /// sum/difference fits in `i32` without overflow.
+    pub(super) fn stereo_avx2(
+        left: &mut [i32],
+        right: &mut [i32],
+        assignment: u8,
+        bits: u32,
+    ) -> Result<(), Error> {
+        debug_assert_eq!(left.len(), right.len());
+        debug_assert!((4..=30).contains(&bits));
+        assert!(std::is_x86_feature_detected!("avx2"));
+        // SAFETY: AVX2 support verified above.
+        unsafe { stereo_avx2_inner(left, right, assignment, bits) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn stereo_avx2_inner(
+        left: &mut [i32],
+        right: &mut [i32],
+        assignment: u8,
+        bits: u32,
+    ) -> Result<(), Error> {
+        let n = left.len();
+        let lptr = left.as_mut_ptr();
+        let rptr = right.as_mut_ptr();
+        let bound_v = _mm256_set1_epi32(1i32 << (bits - 1));
+        let mask_v = _mm256_set1_epi32((!((1u32 << bits) - 1)) as i32);
+        let mut oob = _mm256_setzero_si256();
+        let mut i = 0usize;
+        match assignment {
+            8 => {
+                // SAFETY: `i + 8 <= n`, `left` and `right` are disjoint slices.
+                unsafe {
+                    while i + 8 <= n {
+                        let l = _mm256_loadu_si256(lptr.add(i).cast());
+                        let s = _mm256_loadu_si256(rptr.add(i).cast());
+                        let r = _mm256_sub_epi32(l, s);
+                        oob = _mm256_or_si256(oob, _mm256_add_epi32(r, bound_v));
+                        _mm256_storeu_si256(rptr.add(i).cast(), r);
+                        i += 8;
+                    }
+                }
+                if _mm256_testz_si256(oob, mask_v) == 0 {
+                    return Err(Error::Invalid("sample outside declared bit depth"));
+                }
+                for (l, r) in left[i..].iter().zip(&mut right[i..]) {
+                    let value = i64::from(*l) - i64::from(*r);
+                    check_sample(value, bits)?;
+                    *r = value as i32;
+                }
+            }
+            9 => {
+                // SAFETY: `i + 8 <= n`, `left` and `right` are disjoint slices.
+                unsafe {
+                    while i + 8 <= n {
+                        let s = _mm256_loadu_si256(lptr.add(i).cast());
+                        let r = _mm256_loadu_si256(rptr.add(i).cast());
+                        let l = _mm256_add_epi32(s, r);
+                        oob = _mm256_or_si256(oob, _mm256_add_epi32(l, bound_v));
+                        _mm256_storeu_si256(lptr.add(i).cast(), l);
+                        i += 8;
+                    }
+                }
+                if _mm256_testz_si256(oob, mask_v) == 0 {
+                    return Err(Error::Invalid("sample outside declared bit depth"));
+                }
+                for (l, r) in left[i..].iter_mut().zip(&right[i..]) {
+                    let value = i64::from(*l) + i64::from(*r);
+                    check_sample(value, bits)?;
+                    *l = value as i32;
+                }
+            }
+            10 => {
+                let ones = _mm256_set1_epi32(1);
+                // SAFETY: `i + 8 <= n`, `left` and `right` are disjoint slices.
+                unsafe {
+                    while i + 8 <= n {
+                        let m = _mm256_loadu_si256(lptr.add(i).cast());
+                        let s = _mm256_loadu_si256(rptr.add(i).cast());
+                        let h = _mm256_srai_epi32::<1>(s);
+                        let odd = _mm256_and_si256(s, ones);
+                        let a = _mm256_add_epi32(_mm256_add_epi32(m, h), odd);
+                        let b = _mm256_sub_epi32(m, h);
+                        oob = _mm256_or_si256(oob, _mm256_add_epi32(a, bound_v));
+                        oob = _mm256_or_si256(oob, _mm256_add_epi32(b, bound_v));
+                        _mm256_storeu_si256(lptr.add(i).cast(), a);
+                        _mm256_storeu_si256(rptr.add(i).cast(), b);
+                        i += 8;
+                    }
+                }
+                if _mm256_testz_si256(oob, mask_v) == 0 {
+                    return Err(Error::Invalid("sample outside declared bit depth"));
+                }
+                for (l, r) in left[i..].iter_mut().zip(&mut right[i..]) {
+                    let s = i64::from(*r);
+                    let mid = (i64::from(*l) << 1) | (s & 1);
+                    let a = (mid + s) >> 1;
+                    let b = (mid - s) >> 1;
+                    check_sample(a, bits)?;
+                    check_sample(b, bits)?;
+                    *l = a as i32;
+                    *r = b as i32;
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
 }
 
 fn footer(r: &mut BitReader<'_>, data: &[u8], header_bytes: usize) -> Result<usize, Error> {
@@ -1061,6 +1200,105 @@ mod tests {
                     check_sample(sample, bits).is_ok(),
                     (-bound..bound).contains(&sample)
                 );
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn stereo_avx2_matches_scalar_across_assignments_depths_and_overflows() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x51a7_9b3du32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for bits in [4u32, 8, 12, 16, 20, 24, 30] {
+            let min_p = -(1i32 << (bits - 1));
+            let max_p = (1i32 << (bits - 1)) - 1;
+            let min_s = -(1i32 << bits);
+            let max_s = (1i32 << bits) - 1;
+            for assignment in [8u8, 9, 10] {
+                for len in [1usize, 7, 8, 15, 16, 17, 23, 33] {
+                    // Valid encoded stereo inputs (including min/max extremes).
+                    let mut left = Vec::with_capacity(len);
+                    let mut right = Vec::with_capacity(len);
+                    for i in 0..len {
+                        let (a, b) = match i {
+                            0 => (min_p, max_p),
+                            1 => (max_p, min_p),
+                            2 => (min_p, min_p),
+                            3 => (max_p, max_p),
+                            4 => (0, -1),
+                            5 => (-1, 0),
+                            _ => {
+                                let shift = 32 - bits;
+                                ((next() as i32) >> shift, (next() as i32) >> shift)
+                            }
+                        };
+                        match assignment {
+                            8 => {
+                                left.push(a);
+                                right.push(a - b);
+                            }
+                            9 => {
+                                left.push(a - b);
+                                right.push(b);
+                            }
+                            10 => {
+                                left.push((a + b) >> 1);
+                                right.push(a - b);
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    let (mut l_ref, mut r_ref) = (left.clone(), right.clone());
+                    let (mut l_vec, mut r_vec) = (left, right);
+                    let res_ref =
+                        stereo_scalar::<false>(&mut l_ref, &mut r_ref, &[], assignment, bits);
+                    let res_vec = x86::stereo_avx2(&mut l_vec, &mut r_vec, assignment, bits);
+                    assert_eq!(
+                        res_vec, res_ref,
+                        "valid bits={bits} a={assignment} len={len}"
+                    );
+                    assert_eq!(l_vec, l_ref, "left bits={bits} a={assignment} len={len}");
+                    assert_eq!(r_vec, r_ref, "right bits={bits} a={assignment} len={len}");
+
+                    // Out-of-range inputs at both vector and tail positions.
+                    for bad_pos in [0, len - 1] {
+                        for &(l_bad, r_bad) in &[
+                            (min_p, max_s),
+                            (max_p, min_s),
+                            (min_s, min_p),
+                            (max_s, max_p),
+                        ] {
+                            let mut l_ref = vec![0i32; len];
+                            let mut r_ref = vec![0i32; len];
+                            let (lb, rb) = match assignment {
+                                9 => (l_bad.clamp(min_s, max_s), r_bad.clamp(min_p, max_p)),
+                                _ => (l_bad.clamp(min_p, max_p), r_bad.clamp(min_s, max_s)),
+                            };
+                            l_ref[bad_pos] = lb;
+                            r_ref[bad_pos] = rb;
+                            let (mut l_vec, mut r_vec) = (l_ref.clone(), r_ref.clone());
+                            let res_ref = stereo_scalar::<false>(
+                                &mut l_ref,
+                                &mut r_ref,
+                                &[],
+                                assignment,
+                                bits,
+                            );
+                            let res_vec =
+                                x86::stereo_avx2(&mut l_vec, &mut r_vec, assignment, bits);
+                            assert_eq!(
+                                res_vec, res_ref,
+                                "oob bits={bits} a={assignment} len={len} pos={bad_pos}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
