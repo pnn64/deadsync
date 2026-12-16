@@ -420,14 +420,12 @@ fn gameplay_stage_bootstrap_is_game_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let stage = production_source(&root.join("crates/deadsync-assets/src/gameplay_stage.rs"));
     for startup in [
-        "startup.min_seconds_to_music",
         "gameplay_pack_data(&song, None, None)",
         "init_gameplay_runtime(",
         "self.gameplay.replace_song_background_changes(changes)",
         "gameplay_crossover_annotations_for_player,",
         "SongLuaGameplaySession::for_gameplay(&mut gameplay)",
         "GameplayStage::with_song_playback_and_noteskins(",
-        "self.song_lua_sound_paths,",
         "session.attach(gameplay, scene, warm_dynamic_scene)",
     ] {
         assert!(contains_rust(&stage, startup), "missing game startup {startup}");
@@ -443,6 +441,8 @@ fn gameplay_stage_bootstrap_is_game_owned() {
         "fn gameplay_crossover_annotations_for_player(",
         "SongLuaGameplaySession::for_gameplay(",
         "song_lua_data.take_live_scene(",
+        "song_lua_sound_paths(",
+        ".min_seconds_to_music",
         "SongMedia::new(",
         "FrameScratch::new(gameplay)",
         "pub song_media:",
@@ -778,7 +778,6 @@ fn normal_gameplay_lifecycle_and_callbacks_stay_below_the_theme() {
         "notefield_scratch: Option<[RefCell<NotefieldFieldScratch>; MAX_PLAYERS]>",
         "actor_resources: ActorResourceArena",
         "FrameScratch::new(&gameplay)",
-        "SongMedia::new(&gameplay, sound_paths)",
         "scratch.enable_dynamic_scene()",
         "pub trait SongLuaGameplayHost",
         "pub fn for_gameplay<",
