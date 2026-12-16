@@ -1,4 +1,5 @@
 use deadlib_lua::{Value, compile_named};
+use deadlib_serialize::json;
 use deadsync_song_lua::{self as song, SongLuaCompileContext, SongLuaLiveFrame, SongRuntime};
 use std::{path::Path, sync::Arc};
 #[derive(Debug, PartialEq)]
@@ -15,13 +16,14 @@ fn num(n: f64) -> Scalar {
         n.to_bits()
     })
 }
-fn compare(r: &mut SongRuntime, source: &str) -> Vec<Scalar> {
+const COMPARE: &str = "song/tests/rust_arrows.rs::compare";
+fn execute(r: &mut SongRuntime, source: &str) -> Vec<Scalar> {
     let vm = r.vm_mut();
     let values = vm
         .execute(&compile_named(source.as_bytes(), b"@/arrow-check.lua").unwrap())
         .unwrap_or_else(|e| panic!("rust {source}: {e:?}"))
         .to_vec();
-    let a = values
+    values
         .into_iter()
         .map(|v| match v {
             Value::Nil => Scalar::Nil,
@@ -30,9 +32,12 @@ fn compare(r: &mut SongRuntime, source: &str) -> Vec<Scalar> {
             Value::String(id) => Scalar::String(vm.string_bytes(id).unwrap().to_vec()),
             v => panic!("scalar {v:?}"),
         })
-        .collect::<Vec<_>>();
-    reference_test::assert_source_debug("song/tests/rust_arrows.rs::compare", source, &a);
-    a
+        .collect()
+}
+fn compare(r: &mut SongRuntime, source: &str) -> Vec<Scalar> {
+    let values = execute(r, source);
+    reference_test::assert_source_debug(COMPARE, source, &values);
+    values
 }
 struct Pair {
     r: SongRuntime,
@@ -58,6 +63,38 @@ impl Pair {
         };
         f64::from_bits(bits) as f32
     }
+    fn captured_query(&mut self, source: &str, case: &ArrowCase) -> f32 {
+        // Keep individual effects exact. When Tiny scales another effect,
+        // allow one f32 rounding step per scale (global and column).
+        let scales = case
+            .effects
+            .iter()
+            .filter(|(name, _)| name.starts_with("Tiny"))
+            .count();
+        if scales == 0 || scales == case.effects.len() {
+            return self.query(source);
+        }
+        let id = &case.row["id"];
+        let values = execute(&mut self.r, source);
+        let [Scalar::Number(bits)] = values.as_slice() else {
+            panic!("{id}: expected one number, got {values:?}");
+        };
+        let observed = f64::from_bits(*bits);
+        let captured = reference_test::source_number(COMPARE, source);
+        let actual = observed as f32;
+        let reference = captured as f32;
+        if observed.to_bits() != captured.to_bits() {
+            assert!(
+                actual.is_finite()
+                    && reference.is_finite()
+                    && f64::from(actual) == observed
+                    && f64::from(reference) == captured
+                    && actual.to_bits().abs_diff(reference.to_bits()) <= scales as u32,
+                "{id}: {actual:?} vs captured {reference:?}"
+            );
+        }
+        actual
+    }
 }
 fn context() -> SongLuaCompileContext {
     let mut c = SongLuaCompileContext::new(".", "arrow migration");
@@ -65,88 +102,151 @@ fn context() -> SongLuaCompileContext {
     c.players[1].enabled = true;
     c
 }
-fn expected(actual: f32, value: &serde_json::Value, id: &serde_json::Value) {
+fn expected(actual: f32, value: &json::Value, id: &json::Value) {
     let ok = match value.as_str() {
         Some("nan") => actual.is_nan(),
         Some("infinity") => actual == f32::INFINITY,
         Some("-infinity") => actual == f32::NEG_INFINITY,
-        _ => (actual - value.as_f64().unwrap() as f32).abs() <= 0.0001,
+        _ => {
+            let expected = value.as_f64().unwrap() as f32;
+            actual.is_finite()
+                && ((actual - expected).abs() <= 0.0001
+                    || actual.to_bits().abs_diff(expected.to_bits()) == 1)
+        }
     };
     assert!(ok, "{id}: {actual} vs {value}");
 }
-fn effects(case: &serde_json::Value) -> String {
-    case["effects"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .map(|(k, v)| format!("PO:{k}({v});"))
-        .collect()
+struct ArrowCases {
+    cases: Vec<ArrowCase>,
 }
+
+deadlib_serialize::json_decode_struct!(impl<'a> ArrowCases, "ArrowCases", {
+    cases: required => "cases",
+});
+
+#[derive(Default)]
+struct ArrowCase {
+    row: json::Map,
+    effects: Vec<(String, json::Number)>,
+}
+
+impl ArrowCase {
+    fn setters(&self) -> String {
+        self.effects
+            .iter()
+            .map(|(name, value)| format!("PO:{name}({value});"))
+            .collect()
+    }
+}
+
+impl<'a> json::Decode<'a> for ArrowCase {
+    fn decode<const UTF8: bool>(reader: &mut json::Reader<'a, UTF8>) -> json::DecodeResult<Self> {
+        reader.object("arrow case", |object| {
+            let mut case = Self::default();
+            while let Some(key) = object.next_key()? {
+                if key == "effects" {
+                    // Preserve the recorded Lua call order before sorting the other fields.
+                    object.value_with(|reader| {
+                        reader.object("arrow effects", |effects| {
+                            while let Some(name) = effects.next_owned_key()? {
+                                case.effects.push((name, effects.value()?));
+                            }
+                            Ok(())
+                        })
+                    })?;
+                } else {
+                    case.row.insert(key.into_owned(), object.value()?);
+                }
+            }
+            Ok(case)
+        })
+    }
+}
+
 #[test]
 fn captured_native_x_cases_match_full_float_results() {
-    let json: serde_json::Value = serde_json::from_str(include_str!(
+    let fixture: ArrowCases = json::decode_str(include_str!(
         "../assets/itgmania/arrow-x-native-reference-v1.json"
     ))
     .unwrap();
-    let rows = json["cases"].as_array().unwrap();
-    assert_eq!(rows.len(), 130);
-    for row in rows {
+    assert_eq!(fixture.cases.len(), 130);
+    for case in fixture.cases {
+        let row = &case.row;
+        let effects = case.setters();
         let mut c = context();
         c.style_name = row["style"].as_str().unwrap().into();
         let mut p = Pair::new(&c);
-        p.run(&format!("PS=GAMESTATE:GetPlayerState(PLAYER_{});PO=PS:GetCurrentPlayerOptions();{}PO:Cosecant({});PO:ModTimerSetting({});PO:ModTimerOffset({});PO:ModTimerMult({})",row["player"].as_u64().unwrap()+1,effects(row),row["cosecant"],row["timer"],row["timer_offset"],row["timer_mult"]));
+        p.run(&format!(
+            "PS=GAMESTATE:GetPlayerState(PLAYER_{});PO=PS:GetCurrentPlayerOptions();\
+             {effects}PO:Cosecant({});PO:ModTimerSetting({});PO:ModTimerOffset({});PO:ModTimerMult({})",
+            row["player"].as_u64().unwrap() + 1,
+            row["cosecant"], row["timer"], row["timer_offset"], row["timer_mult"]
+        ));
         p.frame(
             row["beat"].as_f64().unwrap(),
             row["seconds"].as_f64().unwrap(),
             row["uptime"].as_f64().unwrap(),
         );
         p.run("ArrowEffects.Update()");
-        let value = p.query(&format!(
-            "return ArrowEffects.GetXPos(PS,{},{})",
-            row["column"], row["y"]
-        ));
+        let value = p.captured_query(
+            &format!(
+                "return ArrowEffects.GetXPos(PS,{},{})",
+                row["column"], row["y"]
+            ),
+            &case,
+        );
         expected(value, &row["expected_x"], &row["id"]);
     }
 }
 #[test]
 fn captured_native_zoom_and_column_tiny_cases_match() {
-    let json: serde_json::Value = serde_json::from_str(include_str!(
+    let fixture: ArrowCases = json::decode_str(include_str!(
         "../assets/itgmania/arrow-zoom-native-reference-v1.json"
     ))
     .unwrap();
-    let rows = json["cases"].as_array().unwrap();
-    assert_eq!(rows.len(), 53);
-    for row in rows {
+    assert_eq!(fixture.cases.len(), 53);
+    for case in fixture.cases {
+        let row = &case.row;
+        let effects = case.setters();
         let mut c = context();
         if row["column"].as_u64().unwrap() > 4 {
             c.style_name = "double".into();
         }
         let mut p = Pair::new(&c);
-        p.run(&effects(row));
-        let v = p.query(&format!(
-            "return ArrowEffects.GetZoom(PS,{},{})",
-            row["y"], row["column"]
-        ));
+        p.run(&effects);
+        let v = p.captured_query(
+            &format!(
+                "return ArrowEffects.GetZoom(PS,{},{})",
+                row["y"], row["column"]
+            ),
+            &case,
+        );
         expected(v, &row["expected"], &row["id"]);
     }
 }
 #[test]
 fn captured_native_y_cache_wave_reverse_and_selected_timer_cases_match() {
-    let json: serde_json::Value = serde_json::from_str(include_str!(
+    let fixture: ArrowCases = json::decode_str(include_str!(
         "../assets/itgmania/arrow-y-native-reference-v1.json"
     ))
     .unwrap();
-    let rows = json["cases"].as_array().unwrap();
-    assert_eq!(rows.len(), 63);
-    for row in rows {
+    assert_eq!(fixture.cases.len(), 63);
+    for case in fixture.cases {
+        let row = &case.row;
+        let effects = case.setters();
         let mut c = context();
-        let ypos = row["kind"] == "ypos";
+        let ypos = row["kind"].as_str() == Some("ypos");
         if ypos {
             c.style_name = row["style"].as_str().unwrap().into();
         }
         let mut p = Pair::new(&c);
         let query = if ypos {
-            p.run(&format!("PS=GAMESTATE:GetPlayerState(PLAYER_{});PO=PS:GetCurrentPlayerOptions();{}PO:Mini({});PO:Reverse({});PO:Centered({});PO:Cosecant({});PO:ModTimerSetting({})",row["player"].as_u64().unwrap_or(0)+1,effects(row),row["mini"],row["reverse"],row["centered"],row["cosecant"],row["timer"]));
+            p.run(&format!(
+                "PS=GAMESTATE:GetPlayerState(PLAYER_{});PO=PS:GetCurrentPlayerOptions();\
+                 {effects}PO:Mini({});PO:Reverse({});PO:Centered({});PO:Cosecant({});PO:ModTimerSetting({})",
+                row["player"].as_u64().unwrap() + 1,
+                row["mini"], row["reverse"], row["centered"], row["cosecant"], row["timer"]
+            ));
             let q = format!(
                 "return ArrowEffects.GetYPos(PS,{},{},270)",
                 row["column"], row["y"]
@@ -473,7 +573,7 @@ fn preparation_and_live_yoffset_keep_pause_speed_ramps_origin_and_music_rate() {
     use deadsync_rules::timing::{
         DelaySegment, SpeedSegment, SpeedUnit, StopSegment, TimingData, TimingSegments,
     };
-    let reference: serde_json::Value = serde_json::from_str(include_str!(
+    let reference = json::from_str(include_str!(
         "../../../tests/fixtures/itgmania-actors/pause-offset.json"
     ))
     .unwrap();

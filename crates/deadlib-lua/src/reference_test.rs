@@ -255,6 +255,16 @@ pub(crate) fn source_bool(id: &str, source: impl AsRef<[u8]>) -> bool {
         .expect("source fixture must be Boolean")
 }
 
+/// Read the bits of a single Lua numeric result bound to its input program.
+pub(crate) fn source_number(id: &str, source: impl AsRef<[u8]>) -> f64 {
+    let value = source_value(id, source);
+    let bits = value
+        .strip_prefix("[Number(")
+        .and_then(|value| value.strip_suffix(")]"))
+        .expect("fixture must contain exactly one numeric result");
+    f64::from_bits(bits.parse().expect("number fixture must contain f64 bits"))
+}
+
 /// Preserve the reference writer's block boundaries, including empty blocks.
 pub(crate) fn native_writer_blocks(id: &str, source: impl AsRef<[u8]>) -> Vec<Vec<u8>> {
     let value = source_value(id, source);

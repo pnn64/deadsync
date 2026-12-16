@@ -37,6 +37,13 @@ impl Pair {
                 |_| Some(visual()),
             )
             .unwrap();
+        // The multitap reference captures song output. Check the screen's
+        // Ready transition separately for each replay path below.
+        let song_broadcasts: Vec<_> = b
+            .broadcasts
+            .iter()
+            .filter(|(_, name, _)| name != "GameplayLeadInChanged")
+            .collect();
         reference_test::assert_debug(
             "song/tests/rust_song_multitap.rs::stage",
             &(
@@ -46,7 +53,7 @@ impl Pair {
                 &b.column_transforms,
                 &b.column_splines,
                 &b.stateful_messages,
-                &b.broadcasts,
+                &song_broadcasts,
                 &b_sound,
                 &b_judgment,
                 b_sprite.len(),
@@ -438,6 +445,10 @@ fn update_stage_selects_analytic_curves_and_prepares_hits() {
     let out = pair.stage();
     assert!(!out.overlay_eases.is_empty());
     assert!(out.overlay_tracks.is_empty());
+    assert!(
+        out.broadcasts.is_empty(),
+        "isolated curves skip screen updates"
+    );
     assert!(pair.rows.actors.iter().any(|r| {
         r.actor
             .message_commands
@@ -445,6 +456,14 @@ fn update_stage_selects_analytic_curves_and_prepares_hits() {
             .any(|c| c.message == "__songlua_tap_1_1_W1")
     }));
     pair.finish();
+}
+
+fn assert_ready_completion(out: &deadsync_song_lua::SongUpdateOutput) {
+    // At one beat per second the second 60 Hz update completes Ready.
+    assert_eq!(
+        out.broadcasts,
+        [(2.0 / 60.0, "GameplayLeadInChanged".to_owned(), false)]
+    );
 }
 
 #[test]
@@ -456,6 +475,7 @@ fn update_stage_keeps_chronological_theme_and_authored_callbacks() {
     let mut pair = Pair::new(&source, |_| {});
     let out = pair.stage();
     assert!(!out.overlay_tracks.is_empty());
+    assert_ready_completion(&out);
     pair.finish();
 }
 
@@ -525,7 +545,8 @@ fn update_stage_installs_model_clocks_from_compiled_initial_state() {
         .actor
         .initial_state
         .sprite_state_index = Some(1);
-    pair.stage();
+    let out = pair.stage();
+    assert_ready_completion(&out);
 
     let actor = pair
         .rust
