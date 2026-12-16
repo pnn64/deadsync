@@ -560,7 +560,9 @@ pub fn compile_prepared_song_lua_layers<S, V>(
             persists: false,
         });
         out.overlays.push(sound_actor(message, event.path));
-        tags.push(primary);
+        // Direct startup calls precede the queued and frame events added
+        // during discovery and replay. Only that initial prefix has layer tags.
+        tags.push(activation.foreground_sound_layers.get(i).copied().flatten().unwrap_or(primary));
     }
     finalize_tracked(&mut out, std::mem::take(&mut tracked.actors), judgments);
     out.hidden_players = hidden;

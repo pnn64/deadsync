@@ -850,6 +850,14 @@ pub(crate) mod tests {
     }
 
     fn set_fixture_time(state: &mut screen_gameplay::State, music_time: f32) {
+        advance_fixture_frame(state, music_time);
+        if state.song_lua.is_some() {
+            let output = state.stage.take_output();
+            assert!(output.errors.is_empty(), "fixture Lua frame failed: {:?}", output.errors);
+        }
+    }
+
+    fn advance_fixture_frame(state: &mut screen_gameplay::State, music_time: f32) {
         state.boundary.total_elapsed_in_screen = 10.0;
         state.set_current_music_time_ns(deadsync_core::song_time::song_time_ns_from_seconds(
             music_time,
@@ -865,8 +873,6 @@ pub(crate) mod tests {
                     ..Default::default()
                 }, ..Default::default()
             }, 0.001, || 1_000_000, &mut Vec::new());
-            let output = state.stage.take_output();
-            assert!(output.errors.is_empty(), "fixture Lua frame failed: {:?}", output.errors);
         }
     }
 
@@ -4750,23 +4756,108 @@ return root
         );
     }
 
-    #[test]
-    fn stage_startup_deduplicates_lua_sound_paths_and_preserves_playback_cues() {
+    fn foreground_sound_fixture(name: &str) -> PathBuf {
         let chart = generated_pipeline_song_lua_simfile().replace(
             "StretchNoLoop====;",
             "StretchNoLoop====,6.000=lua/late.lua=1.000=0=0=0=StretchNoLoop====;",
         );
-        let simfile = write_fixture("stage-sounds", &chart);
+        let simfile = write_fixture(name, &chart);
         let folder = simfile.parent().unwrap().join("lua");
         fs::create_dir_all(&folder).unwrap();
+        // Two silent 8-bit PCM samples.
+        let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x02\0\0\0\x80\x80";
+        for file in ["intro.wav", "hit.wav", "tail.wav"] {
+            fs::write(folder.join(file), wav).unwrap();
+        }
+        simfile
+    }
+
+    #[test]
+    fn delayed_foreground_sounds_follow_the_start_beat_in_live_and_baked_playback() {
+        let simfile = foreground_sound_fixture("delayed-foreground-sounds");
+        let folder = simfile.parent().unwrap().join("lua");
+        fs::write(
+            folder.join("default.lua"),
+            r#"
+return Def.ActorFrame {
+    Def.Sound { File="intro.wav", OnCommand=function(self) self:play() end },
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            folder.join("late.lua"),
+            r#"
+return Def.ActorFrame {
+    OnCommand=function(self) SOUND:PlayOnce("lua/tail.wav") end,
+    Def.Sound { File="hit.wav", OnCommand=function(self) self:play() end },
+}
+"#,
+        )
+        .unwrap();
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                space::set_current_metrics(space::Metrics::centered(640.0, 480.0));
+                space::set_current_window_px(640, 480);
+                for live in [true, false] {
+                    let mut state = build_test_state_with_lua_mode(
+                        &simfile,
+                        GameplayViewport::new(640.0, 480.0),
+                        GameplaySession::default(),
+                        std::array::from_fn(|_| profile_data::Profile::default()),
+                        "Software",
+                        None,
+                        live,
+                    );
+                    assert_eq!(state.song_lua.is_some(), live);
+                    let mut advance = |now| {
+                        let previous = state.stage.current_music_time_display();
+                        advance_fixture_frame(&mut state, now);
+                        let output = state.stage.take_output();
+                        assert!(output.errors.is_empty(), "{:?}", output.errors);
+                        let mut sounds: Vec<_> =
+                            output.sounds.into_iter().map(|event| event.path).collect();
+                        for command in output.actor_sounds {
+                            if let deadsync_song_lua::SongLuaActorSound::Play { path, .. } = command
+                            {
+                                sounds.push(path);
+                            }
+                        }
+                        state.stage.for_each_scheduled_song_sound(previous, |path| {
+                            sounds.push(path.to_owned())
+                        });
+                        sounds.sort();
+                        sounds
+                    };
+                    assert!(advance(-0.25).is_empty(), "lead-in, live={live}");
+                    assert_eq!(
+                        advance(0.0),
+                        [folder.join("intro.wav")],
+                        "beat zero, live={live}"
+                    );
+                    assert!(advance(2.75).is_empty(), "before beat six, live={live}");
+                    assert_eq!(
+                        advance(3.0),
+                        [folder.join("hit.wav"), folder.join("tail.wav")],
+                        "beat six, live={live}"
+                    );
+                    assert!(advance(3.25).is_empty(), "after beat six, live={live}");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn stage_startup_deduplicates_lua_sound_paths_and_preserves_playback_cues() {
+        let simfile = foreground_sound_fixture("stage-sounds");
+        let folder = simfile.parent().unwrap().join("lua");
         let intro = folder.join("intro.wav");
         let hit = folder.join("hit.wav");
         let tail = folder.join("tail.wav");
-        // Two silent 8-bit PCM samples.
-        let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x02\0\0\0\x80\x80";
-        for path in [&intro, &hit, &tail] {
-            fs::write(path, wav).unwrap();
-        }
         fs::write(
             folder.join("default.lua"),
             r#"
@@ -4778,7 +4869,6 @@ return Def.ActorFrame {
 "#,
         )
         .unwrap();
-        // Baked On commands run at startup. Use explicit messages to time late cues.
         fs::write(
             folder.join("late.lua"),
             r#"
