@@ -3007,6 +3007,167 @@ end
         );
     }
 
+    fn feedback_skin(
+        base: &noteskin::Noteskin,
+        receptor: &'static str,
+        mine: &'static str,
+        tap: &'static str,
+        duration: f32,
+    ) -> Arc<noteskin::Noteskin> {
+        let still =
+            |key| animated_field_slot(key, 1, noteskin::AnimationRate::FramesPerSecond(1.0));
+        let mut skin = base.clone();
+        skin.receptor_off[0] = still(receptor);
+        skin.receptor_glow_behavior.press_duration = duration;
+        let mut animation = noteskin::ExplosionAnimation::default();
+        animation.segments[0].duration = duration;
+        skin.mine_hit_explosion = Some(noteskin::TapExplosion::from_single(
+            still(mine),
+            animation.clone(),
+        ));
+        skin.tap_explosions_by_col.clear();
+        skin.tap_explosions.insert_window(
+            "W1",
+            noteskin::TapExplosion::from_single(still(tap), animation),
+        );
+        Arc::new(skin)
+    }
+
+    #[test]
+    fn versus_noteskin_fallback_respects_each_players_hidden_tap_explosions() {
+        let simfile = write_fixture("versus-noteskin-fallback", generated_sprite_core_simfile());
+        with_session(
+            profile_data::PlayStyle::Versus,
+            profile_data::PlayerSide::P1,
+            true,
+            true,
+            || {
+                let metrics = space::Metrics::centered(854.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(1280, 720);
+                let mut profiles = std::array::from_fn(|_| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("lambda"),
+                    ..Default::default()
+                });
+                profiles[0].tap_explosion_noteskin = Some(profile_data::NoteSkin::new("metal"));
+                profiles[1].tap_explosion_noteskin = Some(profile_data::NoteSkin::none_choice());
+                let mut state = build_test_state(
+                    &simfile,
+                    GameplayViewport::new(1280.0, 720.0),
+                    GameplaySession {
+                        play_style: deadsync_gameplay::GameplayInputPlayStyle::Versus,
+                        joined_sides: [true, true],
+                        ..Default::default()
+                    },
+                    profiles.clone(),
+                );
+                set_fixture_time(&mut state, 2.5);
+                // Check the actual stage preparation before substituting labeled sprites.
+                let selected = state.noteskin_assets.tap_explosion_noteskin[0]
+                    .as_ref()
+                    .unwrap();
+                assert!(
+                    selected
+                        .custom_parts
+                        .contains(deadsync_noteskin::runtime::SkinPart::TapExplosions)
+                );
+                assert!(state.noteskin_assets.tap_explosion_noteskin[1].is_none());
+                let duration = selected.tap_explosion_for_col(0, "W1").unwrap().duration();
+                let effects = &state.display.noteskin_effects;
+                assert_eq!(
+                    effects.tap_explosion_duration(0, 0, "W1", false),
+                    Some(duration)
+                );
+                assert_eq!(effects.tap_explosion_duration(1, 0, "W1", false), None);
+
+                let source = state.noteskin_assets.noteskin[0].as_deref().unwrap();
+                let base = feedback_skin(source, "base-target", "base-mine", "base-tap", 0.25);
+                let custom =
+                    feedback_skin(source, "custom-target", "custom-mine", "custom-tap", 0.75);
+                let assets = fixture_assets();
+                let mut actors = Vec::new();
+                let mut cache = compose::TextLayoutCache::default();
+                let mut scratch = compose::ComposeScratch::default();
+
+                // Swap overrides between players so both an explicit skin and the
+                // base fallback must honor P2's choice to hide tap explosions.
+                for custom_hits in [0, 1] {
+                    state.clear_visual_feedback();
+                    let skins = &mut state.noteskin_assets;
+                    skins.noteskin = [Some(base.clone()), Some(base.clone())];
+                    skins.tap_explosion_noteskin =
+                        std::array::from_fn(|p| (p == custom_hits).then(|| custom.clone()));
+                    skins.mine_noteskin = skins.tap_explosion_noteskin.clone();
+                    skins.receptor_noteskin =
+                        std::array::from_fn(|p| (p != custom_hits).then(|| custom.clone()));
+                    state.display.noteskin_effects = skins.gameplay_data(4, 2, &profiles).effects;
+
+                    for player in 0..2 {
+                        let col = 4 * player;
+                        let (hit_duration, press_duration) = if player == custom_hits {
+                            (0.75, 0.25)
+                        } else {
+                            (0.25, 0.75)
+                        };
+                        assert_eq!(
+                            state.receptor_glow_behavior_for_col(col).press_duration,
+                            press_duration
+                        );
+                        state.trigger_mine_explosion(col);
+                        assert_eq!(
+                            state.mine_explosions_for_columns(col, 1)[0]
+                                .as_ref()
+                                .unwrap()
+                                .duration,
+                            hit_duration
+                        );
+                        state.spawn_tap_explosion(col, "W1", false);
+                        assert_eq!(
+                            state.tap_explosions_for_columns(col, 1)[0].map(|hit| hit.duration),
+                            (player == 0).then_some(hit_duration)
+                        );
+                    }
+                    // A pending hit must also be suppressed by the field itself.
+                    let pending = state.tap_explosions_for_columns(0, 1)[0];
+                    state.set_tap_explosion(4, pending);
+                    let frame = compose_fixture_frame(
+                        &mut state,
+                        &assets,
+                        &metrics,
+                        &mut actors,
+                        &mut cache,
+                        &mut scratch,
+                    );
+                    let center = |key| {
+                        let sprites = field_sprites(&frame, key);
+                        assert_eq!(
+                            sprites.len(),
+                            1,
+                            "{key} with custom hits for player {custom_hits}"
+                        );
+                        sprites[0].center[0]
+                    };
+                    // The player with custom hits uses the base receptor, and vice versa.
+                    let base_x = center("base-target");
+                    let custom_x = center("custom-target");
+                    assert_eq!(center("custom-mine"), base_x);
+                    assert_eq!(center("base-mine"), custom_x);
+                    let (p1, p2, visible, hidden) = if custom_hits == 0 {
+                        (base_x, custom_x, "custom-tap", "base-tap")
+                    } else {
+                        (custom_x, base_x, "base-tap", "custom-tap")
+                    };
+                    assert!(p1 < p2, "expected P1 to the left of P2");
+                    assert_eq!(center(visible), p1);
+                    assert!(
+                        field_sprites(&frame, hidden).is_empty(),
+                        "{hidden} reached P2"
+                    );
+                }
+            },
+        );
+    }
+
     #[test]
     fn mine_and_explosion_layers_follow_selected_noteskin_frames_and_clocks() {
         use noteskin::AnimationRate::{FramesPerBeat, FramesPerSecond};
