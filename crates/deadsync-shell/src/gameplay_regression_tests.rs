@@ -25,7 +25,7 @@ pub(crate) mod tests {
     use super::{MAX_PLAYERS, ScrollSpeedSetting, refresh_active_attack_masks};
     use crate::graphics::RenderAssets;
     use deadlib_present::{
-        actors::{Actor, SpriteSource},
+        actors::{Actor, FlatDraw, FlatSprite, SpriteSource},
         compose::{self, TextureContext, TextureMeta},
         space,
     };
@@ -4982,6 +4982,222 @@ return Def.ActorFrame{
                         );
                     }
                 }
+            },
+        );
+    }
+
+    fn single_tap_judgment(draws: &[FlatDraw]) -> &FlatSprite {
+        use deadsync_assets::gameplay_presentation::field_style::DEFAULT_GAMEPLAY_HUD_STYLE;
+
+        let style = DEFAULT_GAMEPLAY_HUD_STYLE.judgment_feedback;
+        let mut taps = draws.iter().filter_map(|draw| match draw {
+            FlatDraw::Sprite(s) if s.z == style.tap_front_z || s.z == style.tap_back_z => Some(s),
+            _ => None,
+        });
+        let tap = taps.next().expect("expected a direct tap judgment");
+        assert!(taps.next().is_none(), "duplicated tap judgment");
+        tap
+    }
+
+    #[test]
+    fn simply_love_hud_keeps_player_feedback_and_modifiers_independent() {
+        use deadsync_assets::gameplay_presentation::{
+            field::preferred_mods_text, field_style::DEFAULT_GAMEPLAY_HUD_STYLE as STYLE,
+            text_slots::FRAME_TEXT_COMBO_BASE,
+        };
+
+        let simfile = write_fixture("versus-field-hud", generated_sprite_core_simfile());
+        with_session(
+            profile_data::PlayStyle::Versus,
+            profile_data::PlayerSide::P1,
+            true,
+            true,
+            || {
+                space::set_current_metrics(space::Metrics::centered(854.0, 480.0));
+                space::set_current_window_px(1280, 720);
+                let profiles = std::array::from_fn(|player| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("lambda"),
+                    scroll_speed: ScrollSpeedSetting::XMod([2.0, 2.25][player]),
+                    note_field_offset_y: [-7, 9][player],
+                    judgment_back: player == 1,
+                    hide_combo_explosions: player == 1,
+                    ..Default::default()
+                });
+                let mut state = build_test_state(
+                    &simfile,
+                    GameplayViewport::new(1280.0, 720.0),
+                    GameplaySession {
+                        play_style: deadsync_gameplay::GameplayInputPlayStyle::Versus,
+                        joined_sides: [true, true],
+                        ..Default::default()
+                    },
+                    profiles,
+                );
+                set_fixture_time(&mut state, 2.5);
+                state.boundary.total_elapsed_in_screen = 5.0;
+                add_sprite_core_feedback(&mut state, 0, 0, 100);
+                add_sprite_core_feedback(&mut state, 1, 4, 200);
+                let mods = [0, 1].map(|player| preferred_mods_text(&state.gameplay, player));
+                assert_ne!(mods[0], mods[1]);
+                let assets = fixture_assets();
+                let policy =
+                    deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView::default();
+                let milestone = policy.assets.effects.combo_100milestone_splode;
+                let mut actors = Vec::new();
+                for (elapsed, hide_display_mods, hide_combo, alpha) in [
+                    (5.0, false, false, Some(1.0)),
+                    (5.0, true, false, None),
+                    (5.25, false, true, Some(0.25)),
+                    (5.5, false, false, None),
+                ] {
+                    state.boundary.total_elapsed_in_screen = elapsed;
+                    actors.clear();
+                    let view = screen_gameplay::ActorViewOverride {
+                        notefield: screen_gameplay::NotefieldViewOverride {
+                            hide_display_mods,
+                            hide_combo,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    crate::gameplay_runtime::push_actors(
+                        &mut actors,
+                        &mut state,
+                        &assets,
+                        view,
+                        123.0,
+                        policy,
+                    );
+                    for (player, text) in mods.iter().enumerate() {
+                        let (hud, draws) = state.song_frame().direct_player_hud(player);
+                        let labels = hud
+                            .iter()
+                            .filter_map(|actor| match actor {
+                                Actor::Text {
+                                    content,
+                                    offset,
+                                    color,
+                                    ..
+                                } if mods
+                                    .iter()
+                                    .any(|label| label.as_ref() == content.as_str()) =>
+                                {
+                                    Some((content.as_str(), offset[1], color[3]))
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            labels,
+                            alpha
+                                .map(|a| (text.as_ref(), [149.0, 165.0][player], a))
+                                .as_slice()
+                        );
+                        let numbers = draws
+                            .iter()
+                            .filter_map(|draw| match draw {
+                                FlatDraw::PreparedU32(n)
+                                    if n.z == STYLE.combo_feedback.number_z =>
+                                {
+                                    Some((n.text.as_str(), n.slot))
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            numbers,
+                            (!hide_combo)
+                                .then_some((
+                                    ["100", "200"][player],
+                                    FRAME_TEXT_COMBO_BASE + player as u8
+                                ))
+                                .as_slice()
+                        );
+                        let bursts = draws.iter().filter(|draw| {
+                            matches!(draw, FlatDraw::Sprite(s) if s.source.texture_key() == Some(milestone))
+                        }).count();
+                        assert_eq!(bursts, usize::from(player == 0 && !hide_combo));
+                        if elapsed == 5.0 {
+                            let judgment = STYLE.judgment_feedback;
+                            assert_eq!(
+                                single_tap_judgment(draws).z,
+                                [judgment.tap_front_z, judgment.tap_back_z][player]
+                            );
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn song_judgment_sheet_replaces_the_profile_sprite_only_while_visuals_are_enabled() {
+        let simfile = write_fixture(
+            "field-judgment-sheet",
+            &generated_pipeline_song_lua_simfile().replace("lua/default.lua", "default.lua"),
+        );
+        let song = simfile.parent().unwrap();
+        let sheet = song.join("Chart 2x6.png");
+        deadlib_image_io::save_png(&sheet, &deadlib_image::RgbaImage::new(128, 192)).unwrap();
+        fs::write(
+            song.join("default.lua"),
+            r#"
+return Def.ActorFrame{
+    OnCommand=function(self)
+        local player = SCREENMAN:GetTopScreen():GetChild("PlayerP1")
+        player:GetChild("Judgment"):GetChild("JudgmentWithOffsets"):Load("Chart 2x6.png")
+        self:sleep(4)
+    end,
+}
+"#,
+        )
+        .unwrap();
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                space::set_current_metrics(space::Metrics::centered(640.0, 480.0));
+                space::set_current_window_px(640, 480);
+                let mut state = build_compiled_test_state(
+                    &simfile,
+                    GameplayViewport::new(640.0, 480.0),
+                    GameplaySession::default(),
+                    std::array::from_fn(|_| profile_data::Profile::default()),
+                );
+                set_fixture_time(&mut state, 2.5);
+                assert!(state.mods.song_lua_compile_succeeded);
+                let textures = &state.song_lua_visuals().player_actors[0].judgment.textures;
+                assert_eq!(
+                    textures.len(),
+                    1,
+                    "expected a baked judgment sheet: {textures:?}"
+                );
+                add_sprite_core_feedback(&mut state, 0, 0, 42);
+                let assets = fixture_assets();
+                let mut actors = Vec::new();
+                let mut judgment = |show| {
+                    actors.clear();
+                    screen_gameplay::compose_frame(
+                        &mut state,
+                        &mut actors,
+                        FramePresentationContext {
+                            assets: &assets,
+                            view: Default::default(),
+                            uptime_seconds: 123.0,
+                            policy: Default::default(),
+                        },
+                        SongFrameContent::preview(true, show),
+                    );
+                    let (_, draws) = state.song_frame().direct_player_hud(0);
+                    let tap = single_tap_judgment(draws);
+                    (tap.source.texture_key().map(PathBuf::from), tap.uv_rect)
+                };
+                let profile = judgment(false);
+                assert_ne!(profile.0.as_ref(), Some(&sheet));
+                assert_eq!(judgment(true), (Some(sheet), [0.0, 0.0, 0.5, 1.0 / 6.0]));
+                assert_eq!(judgment(false), profile);
             },
         );
     }

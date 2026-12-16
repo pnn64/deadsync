@@ -14912,6 +14912,15 @@ impl FrameScratch {
         );
         frame_scratch
     }
+    /// Inspect the underlay actors and direct feedback draws of an uncaptured player.
+    #[cfg(feature = "test-support")]
+    pub fn direct_player_hud(&self, player: usize) -> (&[Actor], &[FlatDraw]) {
+        (
+            &self.notefield_underlay_actors[player],
+            &self.notefield_hud_flat_draw_scratch[player],
+        )
+    }
+
     pub fn render_targets(&self) -> &[deadlib_present::actors::RenderTarget] {
         &self.render_targets
     }

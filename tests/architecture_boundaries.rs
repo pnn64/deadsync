@@ -12917,11 +12917,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
     .expect("Simply Love notefield adapter should be readable");
     let compositor =
         production_source(&root.join("crates/deadsync-song-lua/src/gameplay_presentation.rs"));
-    let display_mods =
-        read_source(root.join(
-            "crates/deadsync-assets/src/gameplay_presentation/display_mods.rs",
-        ))
-        .expect("Simply Love DisplayMods component should be readable");
     let field_frame = read_source(root.join("crates/deadsync-notefield/src/field_frame.rs"))
         .expect("canonical field-frame composer should be readable");
     let hud_frame = read_source(root.join("crates/deadsync-notefield/src/frame_hud.rs"))
@@ -12996,19 +12991,11 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
             "Simply Love reintroduced canonical notefield algorithm token {token}"
         );
     }
-    assert!(source.contains("pub(crate) fn compose_hud("));
     assert!(
         !source.contains("act!("),
         "Simply Love's notefield adapter must assemble canonical DTOs, not actors"
     );
-    assert!(display_mods.contains("pub fn compose("));
-    assert!(display_mods.contains("actors.push(act!("));
-
-    let shared = production_source(&root.join("crates/deadsync-assets/src/gameplay_presentation/field.rs"));
-    assert!(shared.contains("NotefieldHudFrameView {"));
     assert_eq!(compositor.match_indices("scratch.compose(").count(), 1);
-    assert_eq!(shared.match_indices("compose_notefield_hud(").count(), 1);
-    assert_eq!(source.match_indices("field::compose_hud(").count(), 1);
     for field_owner in ["NotefieldComposeRequest {", "prepare_notefield(", "notefield_scratch"] {
         assert!(!source.contains(field_owner), "Simply Love HUD owns {field_owner}");
     }
@@ -13172,22 +13159,11 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         .find("presenter.draw_field_hud(")
         .expect("gameplay compositor must invoke the HUD after the field");
     assert!(field_call < hud_hook);
-    let display_mods_call = source
-        .find("display_mods::compose(")
-        .expect("Simply Love must retain its concrete DisplayMods insertion point");
-    let hud_call = source
-        .find("field::compose_hud(")
-        .expect("Simply Love must compose the canonical post-chrome HUD pass");
-    assert!(display_mods_call < hud_call);
 
     let compose = production_source(&root.join("crates/deadsync-notefield/src/compose.rs"));
     assert!(compose.contains("pub struct NotefieldComposeRequest"));
     assert!(compose.contains("pub fn prepare_notefield"));
 
-    let delegation = source
-        .find("pub(crate) fn compose_hud(")
-        .expect("Simply Love should cross the canonical composition boundary once");
-    let actor_emission = &source[delegation..];
     for profile_field in [
         "profile.hide_targets",
         "profile.measure_lines",
@@ -13200,17 +13176,6 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         "profile.note_field_offset_x",
         "profile.note_field_offset_y",
         "profile.tap_explosion_active_mask",
-    ] {
-        assert!(
-            !source.contains(profile_field),
-            "Simply Love bypasses stage notefield settings via {profile_field}"
-        );
-    }
-    let presenter =
-        production_source(&root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"));
-    assert!(contains_rust(&presenter, "fn field_presentation("));
-    assert!(contains_rust(&presenter, "notefield::compose_hud("));
-    for profile_field in [
         "profile.hide_combo",
         "profile.hide_combo_explosions",
         "profile.judgment_back",
@@ -13230,8 +13195,8 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
         "profile.mini_indicator_size",
     ] {
         assert!(
-            !actor_emission.contains(profile_field),
-            "Simply Love actor emission bypasses NotefieldOptions via {profile_field}"
+            !source.contains(profile_field),
+            "Simply Love bypasses stage notefield settings via {profile_field}"
         );
     }
     assert!(!source.contains("TARGET_ARROW_PIXEL_SIZE"));
@@ -13375,9 +13340,6 @@ fn combo_presentation_stays_on_the_direct_hud_path() {
         .expect("shared frame storage and compositor");
     let combo = read_source(root.join("crates/deadsync-notefield/src/combo_feedback.rs"))
         .expect("canonical combo-feedback composer should be readable");
-    let gameplay =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
-            .expect("Simply Love gameplay composer should be readable");
     let adapter = read_source(root.join(
         "crates/deadsync-theme-simply-love/src/screens/components/gameplay/notefield/mod.rs",
     ))
@@ -13395,9 +13357,7 @@ fn combo_presentation_stays_on_the_direct_hud_path() {
         );
     }
     assert!(playback.contains("COMBO_HUD_FLAT_DRAW_CAPACITY: usize = 8"));
-    assert!(adapter.contains("ResolvedComboMilestoneAssets"));
     assert!(!adapter.contains("fn combo_number_text"));
-    assert!(gameplay.contains("notefield_combo_assets"));
 }
 
 #[test]
@@ -14216,9 +14176,6 @@ fn field_metrics_are_shared() {
     let lua_context = production_source(&root.join("crates/deadsync-assets/src/song_lua/context.rs"));
     let compose = read_source(root.join("crates/deadsync-notefield/src/compose.rs"))
         .expect("canonical composition contract should be readable");
-    let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
-        .expect("game field composition should be readable");
-
     for forbidden in [
         "deadsync_assets",
         "SpriteSlot",
@@ -14238,9 +14195,6 @@ fn field_metrics_are_shared() {
     assert!(compose.contains("pub hud_style: NotefieldHudStyle"));
     let compositor =
         production_source(&root.join("crates/deadsync-song-lua/src/gameplay_presentation.rs"));
-    let shared_hud = production_source(&root.join("crates/deadsync-assets/src/gameplay_presentation/field.rs"));
-    assert!(contains_rust(&shared_hud, "frame.judgment_texture"));
-    assert!(contains_rust(&playback, "crate::judgment_texture_at("));
     for former_input_owner in [
         "NotefieldVisualState {",
         "NotefieldGeometry {",
