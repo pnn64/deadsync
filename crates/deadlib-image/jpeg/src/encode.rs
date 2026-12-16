@@ -284,25 +284,25 @@ pub(crate) fn encode_frame<S: Sink, T: Sink>(
         limits.max_scans,
     )?;
     let scan_count = plan.len();
-    let books = if options.entropy_coding == EntropyCoding::Huffman {
+    let (books, estimated_scan_bytes) = if options.entropy_coding == EntropyCoding::Huffman {
         let mut histograms = [[0u64; 256]; 4];
         // Validate categories and collect frequencies before allocating output.
         for s in 0..scan_count {
-            walk(
-                image,
-                plan.get(s)?,
-                options.restart_interval,
-                &mut |token| {
+            let scan = plan.get(s)?;
+            if scan.progression.is_none() {
+                hist_sequential_scan(image, scan, options.restart_interval, &mut histograms)?;
+            } else {
+                walk(image, scan, options.restart_interval, &mut |token| {
                     if let Token::Symbol(table, symbol) = token {
                         histograms[table][symbol as usize] += 1;
                     }
                     Ok(())
-                },
-            )?;
+                })?;
+            }
         }
         let make = |i: usize| {
             if options.optimize_huffman && histograms[i].iter().any(|&v| v != 0) {
-                Codebook::optimized(&histograms[i])
+                Codebook::optimized(&histograms[i], i >= 2)
             } else {
                 Codebook::fixed(
                     i >= 2,
@@ -312,11 +312,36 @@ pub(crate) fn encode_frame<S: Sink, T: Sink>(
                 )
             }
         };
-        Some([make(0)?, make(1)?, make(2)?, make(3)?])
+        let books = [make(0)?, make(1)?, make(2)?, make(3)?];
+        let mut est_bits = 0u64;
+        for (t, book) in books.iter().enumerate() {
+            let ac = t >= 2;
+            for (sym, &freq) in histograms[t].iter().enumerate() {
+                if freq != 0 {
+                    let extra = if ac { sym & 15 } else { sym };
+                    est_bits = est_bits.saturating_add(
+                        freq.saturating_mul(u64::from(book.lengths[sym]) + extra as u64),
+                    );
+                }
+            }
+        }
+        let mut est_bytes = (est_bits / 8) as usize;
+        if options.progressive {
+            // Account for progressive refinement bit-planes not tracked in symbol histograms.
+            est_bytes = est_bytes.saturating_add(est_bytes / 2);
+        }
+        // Reserve exact scan estimate + 2.5% stuffing headroom + headers to avoid Vec realloc churn.
+        let hint = est_bytes
+            .saturating_add(est_bytes / 40)
+            .saturating_add(1024);
+        (Some(books), hint)
     } else {
         options.arithmetic_conditioning.validate()?;
-        None
+        (None, 0)
     };
+    if estimated_scan_bytes != 0 {
+        out.reserve_hint(estimated_scan_bytes)?;
+    }
     let mut quantizers = [[0u16; 64]; 4];
     let mut quantizer_count = 0;
     let mut qslots = [0u8; 255];
@@ -387,14 +412,14 @@ pub(crate) fn encode_frame<S: Sink, T: Sink>(
                 crate::HuffmanClass::Dc,
                 i as u8,
                 &books[i].counts,
-                &books[i].symbols,
+                books[i].symbols(),
             )?;
             tables.huffman(
                 out,
                 crate::HuffmanClass::Ac,
                 i as u8,
                 &books[2 + i].counts,
-                &books[2 + i].symbols,
+                books[2 + i].symbols(),
             )?;
         }
     } else {
@@ -442,20 +467,24 @@ pub(crate) fn encode_frame<S: Sink, T: Sink>(
         let length = 4 + 2 * scan.count;
         out.segment(0xda, &sos[..length])?;
         if let Some(books) = &books {
-            walk(
-                image,
-                scan,
-                options.restart_interval,
-                &mut |token| match token {
-                    Token::Symbol(table, symbol) => books[table].write(out, symbol),
-                    Token::Bits(value, n) => out.write_bits(value, n),
-                    Token::Restart(i) => {
-                        out.pad()?;
-                        out.marker(0xd0 + i)
-                    }
-                },
-            )?;
-            out.pad()?;
+            if scan.progression.is_none() {
+                emit_sequential_scan(out, image, scan, options.restart_interval, books)?;
+            } else {
+                let mut stream = out.bit_stream();
+                walk(
+                    image,
+                    scan,
+                    options.restart_interval,
+                    &mut |token| match token {
+                        Token::Symbol(table, symbol) => {
+                            books[table].write_stream(&mut stream, symbol)
+                        }
+                        Token::Bits(value, n) => stream.put_bits(u64::from(value), u32::from(n)),
+                        Token::Restart(i) => stream.restart(i),
+                    },
+                )?;
+                stream.finish()?;
+            }
         } else {
             let mut coder = Coder::new(out);
             let mut statistics = Statistics::default();
@@ -731,32 +760,253 @@ fn walk_blocks<'a>(
         let c = &image.components[scan.indices[0]];
         (c.width.div_ceil(8), c.height.div_ceil(8))
     };
-    let mut restart = 0;
-    for mcu in 0..cols * rows {
-        if interval != 0 && mcu != 0 && mcu % interval as usize == 0 {
-            emit(BlockToken::Restart(restart))?;
-            restart = (restart + 1) & 7;
-        }
-        for (j, &i) in scan.indices[..scan.count].iter().enumerate() {
-            let c = &image.components[i];
-            let (h, v) = if interleaved {
-                (
-                    c.spec.horizontal_sampling as usize,
-                    c.spec.vertical_sampling as usize,
-                )
-            } else {
-                (1, 1)
-            };
-            for y in 0..v {
-                for x in 0..h {
-                    let block =
-                        &c.blocks[(mcu / cols * v + y) * c.blocks_wide + mcu % cols * h + x];
-                    emit(BlockToken::Block(i, j, block))?;
+    let mut restart = 0u8;
+    let mut restart_left = usize::from(interval);
+    for my in 0..rows {
+        for mx in 0..cols {
+            if interval != 0 {
+                if restart_left == 0 {
+                    emit(BlockToken::Restart(restart))?;
+                    restart = (restart + 1) & 7;
+                    restart_left = usize::from(interval);
+                }
+                restart_left -= 1;
+            }
+            for (j, &i) in scan.indices[..scan.count].iter().enumerate() {
+                let c = &image.components[i];
+                let (h, v) = if interleaved {
+                    (
+                        c.spec.horizontal_sampling as usize,
+                        c.spec.vertical_sampling as usize,
+                    )
+                } else {
+                    (1, 1)
+                };
+                for y in 0..v {
+                    let row_base = (my * v + y) * c.blocks_wide + mx * h;
+                    for x in 0..h {
+                        emit(BlockToken::Block(i, j, &c.blocks[row_base + x]))?;
+                    }
                 }
             }
         }
     }
     Ok(())
+}
+
+fn scan_grid(image: DctFrame<'_>, scan: Scan) -> (usize, usize, bool) {
+    let interleaved = scan.count > 1;
+    let (cols, rows) = if interleaved {
+        let max_h = image
+            .components
+            .iter()
+            .map(|c| c.spec.horizontal_sampling)
+            .max()
+            .unwrap() as usize;
+        let max_v = image
+            .components
+            .iter()
+            .map(|c| c.spec.vertical_sampling)
+            .max()
+            .unwrap() as usize;
+        (
+            (image.frame.width as usize).div_ceil(max_h * 8),
+            (image.frame.height as usize).div_ceil(max_v * 8),
+        )
+    } else {
+        let c = &image.components[scan.indices[0]];
+        (c.width.div_ceil(8), c.height.div_ceil(8))
+    };
+    (cols, rows, interleaved)
+}
+
+fn hist_sequential_scan(
+    image: DctFrame<'_>,
+    scan: Scan,
+    interval: u16,
+    histograms: &mut [[u64; 256]; 4],
+) -> Result<()> {
+    let (cols, rows, interleaved) = scan_grid(image, scan);
+    let differential = image.frame.process.is_differential();
+    let dc_limit = 1i32 << (image.frame.precision + 3);
+    let max_dc_size = image.frame.precision + 3;
+    let max_ac_size = image.frame.precision + u8::from(differential) + 2;
+    let mut predictors = [0i32; 4];
+    let mut restart_left = usize::from(interval);
+
+    for my in 0..rows {
+        for mx in 0..cols {
+            if interval != 0 {
+                if restart_left == 0 {
+                    predictors.fill(0);
+                    restart_left = usize::from(interval);
+                }
+                restart_left -= 1;
+            }
+            for (j, &i) in scan.indices[..scan.count].iter().enumerate() {
+                let c = &image.components[i];
+                let group = usize::from(i != 0);
+                let (h, v) = if interleaved {
+                    (
+                        c.spec.horizontal_sampling as usize,
+                        c.spec.vertical_sampling as usize,
+                    )
+                } else {
+                    (1, 1)
+                };
+                for y in 0..v {
+                    let row_base = (my * v + y) * c.blocks_wide + mx * h;
+                    for x in 0..h {
+                        let block = &c.blocks[row_base + x];
+                        if differential {
+                            predictors[j] = 0;
+                        }
+                        let dc = i32::from(block[0]);
+                        if dc < -dc_limit || dc >= dc_limit {
+                            return Err(Error::Invalid("encoder DC coefficient range"));
+                        }
+                        let diff = dc - predictors[j];
+                        predictors[j] = dc;
+                        let dc_size = category(diff);
+                        if dc_size > max_dc_size {
+                            return Err(Error::Invalid("encoder DC magnitude"));
+                        }
+                        histograms[group][dc_size as usize] += 1;
+
+                        let ac_hist = &mut histograms[group + 2];
+                        let mut mask = crate::simd::ac_nonzero_mask(block);
+                        if mask == 0 {
+                            ac_hist[0] += 1;
+                        } else {
+                            let mut prev = 0usize;
+                            while mask != 0 {
+                                let k = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let mut run = (k - prev - 1) as u8;
+                                prev = k;
+                                while run >= 16 {
+                                    ac_hist[0xf0] += 1;
+                                    run -= 16;
+                                }
+                                let val = i32::from(block[ZIGZAG[k]]);
+                                let size = category(val);
+                                if size > max_ac_size {
+                                    return Err(Error::Invalid("encoder AC magnitude"));
+                                }
+                                ac_hist[((run << 4) | size) as usize] += 1;
+                            }
+                            if prev < 63 {
+                                ac_hist[0] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_sequential_scan<S: Sink>(
+    out: &mut Output<S>,
+    image: DctFrame<'_>,
+    scan: Scan,
+    interval: u16,
+    books: &[Codebook; 4],
+) -> Result<()> {
+    let (cols, rows, interleaved) = scan_grid(image, scan);
+    let differential = image.frame.process.is_differential();
+    let dc_limit = 1i32 << (image.frame.precision + 3);
+    let max_dc_size = image.frame.precision + 3;
+    let max_ac_size = image.frame.precision + u8::from(differential) + 2;
+    let mut predictors = [0i32; 4];
+    let mut restart = 0u8;
+    let mut restart_left = usize::from(interval);
+    let mut stream = out.bit_stream();
+
+    for my in 0..rows {
+        for mx in 0..cols {
+            if interval != 0 {
+                if restart_left == 0 {
+                    stream.restart(restart)?;
+                    restart = (restart + 1) & 7;
+                    predictors.fill(0);
+                    restart_left = usize::from(interval);
+                }
+                restart_left -= 1;
+            }
+            for (j, &i) in scan.indices[..scan.count].iter().enumerate() {
+                let c = &image.components[i];
+                let group = usize::from(i != 0);
+                let dc_book = &books[group];
+                let ac_book = &books[group + 2];
+                let (h, v) = if interleaved {
+                    (
+                        c.spec.horizontal_sampling as usize,
+                        c.spec.vertical_sampling as usize,
+                    )
+                } else {
+                    (1, 1)
+                };
+                for y in 0..v {
+                    let row_base = (my * v + y) * c.blocks_wide + mx * h;
+                    for x in 0..h {
+                        let block = &c.blocks[row_base + x];
+                        if differential {
+                            predictors[j] = 0;
+                        }
+                        let dc = i32::from(block[0]);
+                        if dc < -dc_limit || dc >= dc_limit {
+                            return Err(Error::Invalid("encoder DC coefficient range"));
+                        }
+                        let diff = dc - predictors[j];
+                        predictors[j] = dc;
+                        let (dc_size, dc_amp) = cat_amp(diff);
+                        if dc_size > max_dc_size {
+                            return Err(Error::Invalid("encoder DC magnitude"));
+                        }
+                        dc_book.write_symbol_amp(&mut stream, dc_size, dc_amp)?;
+
+                        let mut mask = crate::simd::ac_nonzero_mask(block);
+                        if mask == 0 {
+                            ac_book.write_stream(&mut stream, 0)?;
+                        } else {
+                            let mut prev = 0usize;
+                            while mask != 0 {
+                                let k = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let mut run = (k - prev - 1) as u8;
+                                prev = k;
+                                while run >= 16 {
+                                    ac_book.write_stream(&mut stream, 0xf0)?;
+                                    run -= 16;
+                                }
+                                let val = i32::from(block[ZIGZAG[k]]);
+                                let (size, amp) = cat_amp(val);
+                                if size > max_ac_size {
+                                    return Err(Error::Invalid("encoder AC magnitude"));
+                                }
+                                ac_book.write_symbol_amp(&mut stream, (run << 4) | size, amp)?;
+                            }
+                            if prev < 63 {
+                                ac_book.write_stream(&mut stream, 0)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stream.finish()
+}
+
+#[inline(always)]
+pub(crate) fn cat_amp(value: i32) -> (u8, u32) {
+    let sign = value >> 31;
+    let abs = (value ^ sign) - sign;
+    let size = (32 - (abs as u32).leading_zeros()) as u8;
+    let amp = ((value + sign) as u32) & ((1u32 << size) - 1);
+    (size, amp)
 }
 
 #[inline]
@@ -782,32 +1032,42 @@ fn emit_ac(
     al: u8,
     emit: &mut impl FnMut(Token) -> Result<()>,
 ) -> Result<()> {
+    let range_mask = (u64::MAX >> (63 - se)) & (u64::MAX << ss);
+    let mut mask = crate::simd::ac_nonzero_mask(block) & range_mask;
+    if mask == 0 {
+        return emit(Token::Symbol(table, 0));
+    }
+    let mut prev = ss - 1;
     let mut run = 0u8;
-    for &index in &ZIGZAG[ss..=se] {
-        let original = i32::from(block[index]);
+    while mask != 0 {
+        let k = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        run += (k - prev - 1) as u8;
+        prev = k;
+        let original = i32::from(block[ZIGZAG[k]]);
         let magnitude = original.unsigned_abs() >> al;
+        if magnitude == 0 {
+            run += 1;
+            continue;
+        }
         let value = if original < 0 {
             -(magnitude as i32)
         } else {
             magnitude as i32
         };
-        if value == 0 {
-            run += 1;
-            continue;
-        }
         while run >= 16 {
             emit(Token::Symbol(table, 0xf0))?;
             run -= 16;
         }
-        let size = category(value);
+        let (size, amp) = cat_amp(value);
         if size > precision + 2 {
             return Err(Error::Invalid("encoder AC magnitude"));
         }
         emit(Token::Symbol(table, (run << 4) | size))?;
-        emit(Token::Bits(amplitude(value, size), size))?;
+        emit(Token::Bits(amp, size))?;
         run = 0;
     }
-    if run > 0 {
+    if run > 0 || prev < se {
         emit(Token::Symbol(table, 0))?;
     }
     Ok(())
@@ -832,13 +1092,48 @@ fn emit_ac_refine(
     scan: crate::progressive::ProgressiveScan,
     emit: &mut impl FnMut(Token) -> Result<()>,
 ) -> Result<()> {
+    let range_mask = (u64::MAX >> (63 - scan.se)) & (u64::MAX << scan.ss);
+    let mask = crate::simd::ac_nonzero_mask(block) & range_mask;
+    if mask == 0 {
+        return emit(Token::Symbol(table, 0));
+    }
     let magnitude = |k: usize| i32::from(block[ZIGZAG[k]]).unsigned_abs();
-    let last_new = (scan.ss..=scan.se).rfind(|&k| magnitude(k) >> scan.al == 1);
+    let mut rev = mask;
+    let mut last_new = None;
+    while rev != 0 {
+        let k = 63 - rev.leading_zeros() as usize;
+        rev ^= 1u64 << k;
+        if magnitude(k) >> scan.al == 1 {
+            last_new = Some(k);
+            break;
+        }
+    }
     let mut corrections = 0u64;
     let mut count = 0u8;
     let mut run = 0u8;
+    let mut m = mask;
     if let Some(last) = last_new {
-        for k in scan.ss..=last {
+        let mut prev = scan.ss - 1;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            if k > last {
+                break;
+            }
+            m &= m - 1;
+            let total_run = run + (k - prev - 1) as u8;
+            let zrls = total_run >> 4;
+            if zrls != 0 {
+                for _ in 0..zrls {
+                    emit(Token::Symbol(table, 0xf0))?;
+                    correction_bits(corrections, count, emit)?;
+                    corrections = 0;
+                    count = 0;
+                }
+                run = total_run & 15;
+            } else {
+                run = total_run;
+            }
+            prev = k;
             let value = magnitude(k) >> scan.al;
             if value > 1 {
                 corrections = (corrections << 1) | u64::from(value & 1);
@@ -864,7 +1159,9 @@ fn emit_ac_refine(
     }
     let tail = last_new.map_or(scan.ss, |k| k + 1);
     if tail <= scan.se {
-        for k in tail..=scan.se {
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
             let value = magnitude(k) >> scan.al;
             if value > 1 {
                 corrections = (corrections << 1) | u64::from(value & 1);

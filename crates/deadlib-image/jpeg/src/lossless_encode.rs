@@ -695,7 +695,7 @@ pub(crate) fn encode_frame<S: Sink, T: Sink>(
     }
     let make = |i: usize| {
         if options.optimize_huffman && histograms[i].iter().any(|&v| v != 0) {
-            Codebook::optimized(&histograms[i])
+            Codebook::optimized(&histograms[i], false)
         } else {
             Codebook::lossless_fixed()
         }
@@ -735,7 +735,7 @@ pub(crate) fn encode_frame<S: Sink, T: Sink>(
             crate::HuffmanClass::Dc,
             0,
             &books[0].counts,
-            &books[0].symbols,
+            books[0].symbols(),
         )?;
         if frame.components.len() > 1 {
             tables.huffman(
@@ -743,7 +743,7 @@ pub(crate) fn encode_frame<S: Sink, T: Sink>(
                 crate::HuffmanClass::Dc,
                 1,
                 &books[1].counts,
-                &books[1].symbols,
+                books[1].symbols(),
             )?;
         }
     } else {
