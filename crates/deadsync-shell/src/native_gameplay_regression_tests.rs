@@ -117,6 +117,159 @@ fn compose_native_fixture_frame<T: TextureContext + ?Sized>(
 }
 
 #[test]
+fn playback_reuses_full_player_hud_buffers_and_renders_every_draw() {
+    use deadsync_core::input::MAX_COLS;
+    use deadsync_song_lua::playback::{FrameOptions, compose_frame};
+
+    // Exercise the producer limits independently of playback's reservation.
+    // The full error bar includes four labels. Counters share the underlay with
+    // the mini indicator and the regular and overlapping crossover countdowns.
+    const ERROR_BAR: usize = 86;
+    const COUNTERS_AND_MINI: usize = deadsync_notefield::COUNTER_TEXT_SLOTS_PER_PLAYER as usize + 1;
+    const COUNTDOWNS: usize = deadsync_notefield::COLUMN_COUNTDOWN_SLOTS_PER_PLAYER as usize;
+    const UNDERLAY: usize = ERROR_BAR + COUNTERS_AND_MINI + COUNTDOWNS;
+    const COMBO: usize = 6 + 2; // Both milestones, label and number.
+    const JUDGMENT: usize = 2 + 2 * MAX_COLS; // Split tap, held misses and hold results.
+    const TOTAL: usize = UNDERLAY + COMBO + JUDGMENT;
+    const KEYS: [[&str; 3]; 2] = [
+        ["p1-underlay", "p1-combo", "p1-judgment"],
+        ["p2-underlay", "p2-combo", "p2-judgment"],
+    ];
+
+    fn fill_hud(player: usize, draws: &mut Vec<FlatDraw>) -> deadsync_notefield::BuiltNotefield {
+        draws.clear();
+        assert!(
+            draws.capacity() >= TOTAL,
+            "player {player} needs {TOTAL} HUD draws"
+        );
+        let center = [160.0 + 320.0 * player as f32, 240.0];
+        for (key, count) in KEYS[player].into_iter().zip([UNDERLAY, COMBO, JUDGMENT]) {
+            let marker = FlatDraw::Sprite(FlatSprite {
+                source: SpriteSource::static_texture(key),
+                center,
+                size: [8.0; 2],
+                tint: [1.0; 4],
+                world_z: 0.0,
+                vertex_color_encoding: Default::default(),
+                glow: [0.0; 4],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                flip_x: false,
+                flip_y: false,
+                fade: [0.0; 4],
+                blend: deadlib_render_core::BlendMode::Alpha,
+                rot_x_deg: 0.0,
+                rot_y_deg: 0.0,
+                rot_z_deg: 0.0,
+                z: 0,
+            });
+            draws.resize(draws.len() + count, marker);
+        }
+        let mut result = deadsync_notefield::BuiltNotefield::empty(center[0]);
+        result.hud_parts.underlay_draws = UNDERLAY;
+        result.hud_parts.combo_draws = COMBO;
+        result
+    }
+
+    fn check_frame(frame: &deadlib_render_core::RenderFrame, song: &FrameScratch, scripted: bool) {
+        for (player, keys) in KEYS.iter().enumerate() {
+            assert_eq!(song.direct_player_underlay_draws(player).len(), UNDERLAY);
+            assert_eq!(song.direct_player_hud(player).1.len(), COMBO + JUDGMENT);
+            for (key, count) in keys.iter().zip([UNDERLAY, COMBO, JUDGMENT]) {
+                let handle = FIXTURE_TEXTURES.texture_handle(key);
+                let mut rendered = 0;
+                for op in &frame.ops {
+                    if let DrawOp::Sprite(run) = op
+                        && run.texture_handle == handle
+                    {
+                        rendered += run.instance_count as usize;
+                        if scripted && player == 0 && *key != keys[0] {
+                            assert_eq!(
+                                frame.sprite_instances[run.instance_start as usize].tint[0],
+                                0.5
+                            );
+                        }
+                    }
+                }
+                assert_eq!(rendered, count, "{key}, scripted={scripted}");
+            }
+        }
+    }
+
+    with_session(
+        profile_data::PlayStyle::Versus,
+        profile_data::PlayerSide::P1,
+        true,
+        true,
+        || {
+            let metrics = space::Metrics::centered(640.0, 480.0);
+            space::set_current_metrics(metrics);
+            space::set_current_window_px(640, 480);
+            let assets = fixture_assets();
+            let mut actors = Vec::new();
+            let mut text = compose::TextLayoutCache::default();
+            let mut scratch = compose::ComposeScratch::default();
+            for scripted in [false, true] {
+                let mut state = gameplay_identity_fixture(false, scripted);
+                if scripted {
+                    // Rotation selects the transformed path. Tint distinguishes its output.
+                    let player = &mut state.mods.song_lua_visuals.player_actors[0].initial_state;
+                    player.rot_z_deg = 5.0;
+                    player.diffuse[0] = 0.5;
+                }
+                let view = FrameOptions {
+                    uptime_seconds: 123.0,
+                    play_style: state.setup.session.play_style,
+                    player_side: state.setup.session.player_side,
+                    notefield: Default::default(),
+                    hide_song_bg: [true; MAX_PLAYERS],
+                    hide_gameplay_hud: false,
+                    keep_notefield_hud: false,
+                    apply_attacks: true,
+                    show_song_visuals: true,
+                };
+                let mut song = FrameScratch::new(&state.gameplay);
+                let storage = |song: &FrameScratch| {
+                    [0, 1].map(|player| {
+                        (
+                            song.direct_player_underlay_draws(player).as_ptr(),
+                            song.direct_player_hud(player).1.as_ptr(),
+                        )
+                    })
+                };
+                let initial = storage(&song);
+                for _ in 0..2 {
+                    actors.clear();
+                    let segments = compose_frame(
+                        &mut actors,
+                        &state.gameplay,
+                        &state.song_media,
+                        &mut song,
+                        &assets,
+                        view,
+                        |_, _, _| {},
+                        |field, _, _, _, _, draws| fill_hud(field.player, draws),
+                    );
+                    assert_eq!(storage(&song), initial, "scripted={scripted}");
+                    let frame = compose::build_passes(
+                        segments.segments(&song, &actors),
+                        song.render_targets(),
+                        [0.0; 4],
+                        &metrics,
+                        assets.fonts(),
+                        10.0,
+                        &mut text,
+                        &mut scratch,
+                        &FIXTURE_TEXTURES,
+                        Some(state.actor_resources()),
+                    );
+                    check_frame(&frame, &song, scripted);
+                }
+            }
+        },
+    );
+}
+
+#[test]
 fn native_gameplay_hud_controls_footer_and_layering() {
     std::thread::Builder::new()
         .name("native-gameplay-footer".into())

@@ -13243,8 +13243,6 @@ fn measure_quads_stay_on_the_direct_field_path() {
 #[test]
 fn error_bar_presentation_stays_on_the_direct_hud_path() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
-        .expect("shared frame storage and compositor");
     let error_bar = read_source(root.join("crates/deadsync-notefield/src/error_bar.rs"))
         .expect("canonical error-bar composer should be readable");
 
@@ -13273,15 +13271,11 @@ fn error_bar_presentation_stays_on_the_direct_hud_path() {
         assert!(!prewarm.contains(removed));
     }
     assert!(!plan.contains("usize::from(features.error_bar_text)"));
-    assert!(playback.contains("82 + deadsync_notefield::ERROR_BAR_TEXT_SLOTS_PER_PLAYER as usize"));
-    assert!(playback.contains("hud.with_flat_draws("));
 }
 
 #[test]
 fn column_countdowns_stay_on_the_prepared_hud_path() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
-        .expect("shared frame storage and compositor");
     let feedback = read_source(root.join("crates/deadsync-notefield/src/feedback.rs"))
         .expect("canonical feedback composer should be readable");
     let prewarm = read_source(root.join(
@@ -13292,15 +13286,11 @@ fn column_countdowns_stay_on_the_prepared_hud_path() {
     assert!(!feedback.contains("TextBuilder"));
     assert!(!feedback.contains("countdown_text: fn"));
     assert!(!prewarm.contains("COLUMN_COUNTDOWN_PREWARM_CAP"));
-    assert!(playback.contains("const CUE_COUNTDOWN_FLAT_DRAW_CAPACITY: usize"));
-    assert!(playback.contains("+ CUE_COUNTDOWN_FLAT_DRAW_CAPACITY;"));
 }
 
 #[test]
 fn judgment_sprites_stay_on_the_direct_hud_path() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
-        .expect("shared frame storage and compositor");
     let judgment =
         read_source(root.join("crates/deadsync-notefield/src/judgment_feedback.rs"))
             .expect("canonical judgment-feedback composer should be readable");
@@ -13311,14 +13301,11 @@ fn judgment_sprites_stay_on_the_direct_hud_path() {
             "judgment sprites must not return to the wide actor path through {removed}"
         );
     }
-    assert!(playback.contains("JUDGMENT_HUD_FLAT_DRAW_CAPACITY: usize = 2 + MAX_COLS * 2"));
 }
 
 #[test]
 fn combo_presentation_stays_on_the_direct_hud_path() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
-        .expect("shared frame storage and compositor");
     let combo = read_source(root.join("crates/deadsync-notefield/src/combo_feedback.rs"))
         .expect("canonical combo-feedback composer should be readable");
     let adapter = read_source(root.join(
@@ -13337,15 +13324,12 @@ fn combo_presentation_stays_on_the_direct_hud_path() {
             "combo presentation must not return through {removed}"
         );
     }
-    assert!(playback.contains("COMBO_HUD_FLAT_DRAW_CAPACITY: usize = 8"));
     assert!(!adapter.contains("fn combo_number_text"));
 }
 
 #[test]
 fn zmod_numeric_hud_stays_on_the_prepared_direct_path() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
-        .expect("shared frame storage and compositor");
 
     let theme_zmod = read_source(root.join(
         "crates/deadsync-assets/src/gameplay_presentation/field_zmod.rs",
@@ -13356,8 +13340,6 @@ fn zmod_numeric_hud_stays_on_the_prepared_direct_path() {
     ))
     .expect("Simply Love notefield prewarm policy should be readable");
 
-    assert!(playback.contains("const ZMOD_HUD_FLAT_DRAW_CAPACITY: usize"));
-    assert!(playback.contains("+ ZMOD_HUD_FLAT_DRAW_CAPACITY"));
     assert!(theme_zmod.contains(".with_frame_inline_slot(FRAME_TEXT_MINI_BASE"));
     assert!(prewarm.contains("prewarm_prepared_inline_text_slot("));
     assert!(prewarm.contains("FRAME_TEXT_MINI_BASE + player as u8"));
