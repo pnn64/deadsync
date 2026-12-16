@@ -2801,6 +2801,23 @@ end
         );
     }
 
+    fn field_sprites<'a>(
+        frame: &'a deadlib_render_core::RenderFrame,
+        key: &str,
+    ) -> Vec<&'a deadlib_render_core::SpriteInstanceRaw> {
+        let handle = FIXTURE_TEXTURES.texture_handle(key);
+        let mut sprites = Vec::new();
+        for op in &frame.ops {
+            if let DrawOp::Sprite(run) = op
+                && run.texture_handle == handle
+            {
+                let start = run.instance_start as usize;
+                sprites.extend(&frame.sprite_instances[start..start + run.instance_count as usize]);
+            }
+        }
+        sprites
+    }
+
     fn animated_field_slot(
         key: &'static str,
         frame_count: usize,
@@ -2933,20 +2950,13 @@ end
                         &mut scratch,
                     );
                     let check_cells = |key: &str, expected: &[usize]| {
-                        let handle = FIXTURE_TEXTURES.texture_handle(key);
-                        let mut cells = Vec::new();
-                        for op in &frame.ops {
-                            let DrawOp::Sprite(run) = op else { continue };
-                            if run.texture_handle != handle {
-                                continue;
-                            }
-                            for sprite in &frame.sprite_instances[run.instance_start as usize
-                                ..(run.instance_start + run.instance_count) as usize]
-                            {
+                        let cells: Vec<_> = field_sprites(&frame, key)
+                            .into_iter()
+                            .map(|sprite| {
                                 let center = sprite.uv_offset[0] + sprite.uv_scale[0] * 0.5;
-                                cells.push((center * 4.0).floor() as usize);
-                            }
-                        }
+                                (center * 4.0).floor() as usize
+                            })
+                            .collect();
                         assert_eq!(cells, expected, "{key} at {time}s");
                     };
                     check_cells("static-fill", &[]);
@@ -3302,6 +3312,45 @@ M000
         }
     }
 
+    fn assert_engaged_hold_sprites(
+        frame: &deadlib_render_core::RenderFrame,
+        receptor_key: &str,
+        body_key: &str,
+        beats: usize,
+        reverse: bool,
+    ) {
+        let context = format!("{body_key}, reverse={reverse}");
+        let receptors = field_sprites(frame, receptor_key);
+        let heads = field_sprites(frame, "active-head");
+        assert_eq!(receptors.len(), 1, "{context}");
+        assert_eq!(heads.len(), 1, "{context}");
+        let [x, y, ..] = receptors[0].center;
+        assert_eq!(heads[0].center[..2], [x, y], "{context}");
+
+        // Measure from the receptor toward the tail. Render space has positive Y up.
+        let direction = if reverse { 1.0 } else { -1.0 };
+        let centers = |key| {
+            let mut distances = Vec::new();
+            for sprite in field_sprites(frame, key) {
+                assert_eq!(sprite.center[0], x, "{context} {key}");
+                assert_eq!(sprite.size, [64.0; 2], "{context} {key}");
+                assert!(sprite.uv_scale[0] > 0.0, "{context} {key}");
+                assert!(sprite.uv_scale[1] * direction < 0.0, "{context} {key}");
+                distances.push((sprite.center[1] - y) * direction);
+            }
+            distances.sort_by(f32::total_cmp);
+            distances
+        };
+        let expected: Vec<_> = (0..beats).map(|i| 32.0 + 64.0 * i as f32).collect();
+        assert_eq!(centers("active-top"), [-32.0], "{context}");
+        assert_eq!(centers(body_key), expected, "{context}");
+        assert_eq!(
+            centers("active-bottom"),
+            [64.0 * beats as f32 + 32.0],
+            "{context}"
+        );
+    }
+
     #[test]
     fn disabling_holding_explosions_keeps_hold_and_roll_heads_engaged() {
         let simfile = write_fixture("holding-explosion-off", generated_hold_mine_simfile());
@@ -3315,76 +3364,92 @@ M000
                 space::set_current_metrics(metrics);
                 space::set_current_window_px(640, 480);
                 space::set_overscan(0, 0, 0, 0);
-
-                let mut profiles = [
-                    profile_data::Profile::default(),
-                    profile_data::Profile::default(),
-                ];
-                profiles[0].noteskin = profile_data::NoteSkin::new("lambda");
-                profiles[0]
-                    .tap_explosion_active_mask
-                    .remove(profile_data::TapExplosionMask::HOLDING);
-                let mut state = build_test_state(
-                    &simfile,
-                    GameplayViewport::new(640.0, 480.0),
-                    GameplaySession::default(),
-                    profiles,
-                );
-                set_fixture_time(&mut state, 2.5);
-                add_hold_mine_state(&mut state);
-                let hold = state
-                    .active_hold(0)
-                    .cloned()
-                    .expect("fixture hold should be active");
-                let roll = state
-                    .active_hold(1)
-                    .cloned()
-                    .expect("fixture roll should be active");
-                state.clear_active_holds();
-
                 let assets = fixture_assets();
                 let mut actors = Vec::with_capacity(512);
                 let mut text_cache = compose::TextLayoutCache::default();
                 let mut compose_scratch = compose::ComposeScratch::default();
-                let inactive = compose_fixture_frame(
-                    &mut state,
-                    &assets,
-                    &metrics,
-                    &mut actors,
-                    &mut text_cache,
-                    &mut compose_scratch,
-                );
 
-                state.set_active_hold(0, Some(hold));
-                let engaged_hold = compose_fixture_frame(
-                    &mut state,
-                    &assets,
-                    &metrics,
-                    &mut actors,
-                    &mut text_cache,
-                    &mut compose_scratch,
-                );
-                assert_ne!(
-                    compare_render_frames(&inactive, &engaged_hold),
-                    Ok(()),
-                    "an active hold must stay pinned when Holding explosions are disabled"
-                );
-
-                state.set_active_hold(0, None);
-                state.set_active_hold(1, Some(roll));
-                let engaged_roll = compose_fixture_frame(
-                    &mut state,
-                    &assets,
-                    &metrics,
-                    &mut actors,
-                    &mut text_cache,
-                    &mut compose_scratch,
-                );
-                assert_ne!(
-                    compare_render_frames(&inactive, &engaged_roll),
-                    Ok(()),
-                    "an active roll must stay pinned when Holding explosions are disabled"
-                );
+                for reverse in [false, true] {
+                    let mut profiles = std::array::from_fn(|_| profile_data::Profile::default());
+                    let profile = &mut profiles[0];
+                    profile.noteskin = profile_data::NoteSkin::new("lambda");
+                    profile.scroll_speed = ScrollSpeedSetting::XMod(1.0);
+                    profile.mini_percent = 0;
+                    profile
+                        .tap_explosion_active_mask
+                        .remove(profile_data::TapExplosionMask::HOLDING);
+                    if reverse {
+                        profile.set_scroll_option(profile_data::ScrollOption::Reverse);
+                    }
+                    let mut state = build_test_state(
+                        &simfile,
+                        GameplayViewport::new(640.0, 480.0),
+                        GameplaySession::default(),
+                        profiles,
+                    );
+                    let still = |key| {
+                        animated_field_slot(key, 1, noteskin::AnimationRate::FramesPerSecond(1.0))
+                    };
+                    let receptors =
+                        Arc::make_mut(state.noteskin_assets.receptor_noteskin[0].as_mut().unwrap());
+                    receptors.receptor_off[0] = still("hold-receptor");
+                    receptors.receptor_off[1] = still("roll-receptor");
+                    let skin = Arc::make_mut(state.noteskin_assets.noteskin[0].as_mut().unwrap());
+                    let display = &mut skin.note_display_metrics;
+                    display.flip_hold_body_when_reverse = true;
+                    display.flip_head_and_tail_when_reverse = true;
+                    display.start_drawing_hold_body_offset_from_head = 0.0;
+                    display.stop_drawing_hold_body_offset_from_tail = 0.0;
+                    skin.hold_columns[0].body_active = Some(still("hold-body"));
+                    skin.roll_columns[1].body_active = Some(still("roll-body"));
+                    for visual in [&mut skin.hold_columns[0], &mut skin.roll_columns[1]] {
+                        visual.head_active_layers = None;
+                        visual.head_inactive_layers = None;
+                        visual.head_active = Some(still("active-head"));
+                        visual.topcap_active = Some(still("active-top"));
+                        visual.bottomcap_active = Some(still("active-bottom"));
+                        visual.topcap_inactive = Some(still("idle-top"));
+                        visual.bottomcap_inactive = Some(still("idle-bottom"));
+                    }
+                    set_fixture_time(&mut state, 2.5);
+                    add_hold_mine_state(&mut state);
+                    let hold = state.active_hold(0).cloned().unwrap();
+                    let roll = state.active_hold(1).cloned().unwrap();
+                    let mut render = |state: &mut screen_gameplay::State| {
+                        compose_fixture_frame(
+                            state,
+                            &assets,
+                            &metrics,
+                            &mut actors,
+                            &mut text_cache,
+                            &mut compose_scratch,
+                        )
+                    };
+                    state.clear_active_holds();
+                    let inactive = render(&mut state);
+                    for key in [
+                        "active-head",
+                        "hold-body",
+                        "roll-body",
+                        "active-top",
+                        "active-bottom",
+                    ] {
+                        assert!(
+                            field_sprites(&inactive, key).is_empty(),
+                            "{key} before engagement"
+                        );
+                    }
+                    // At beat five the hold ends in three beats and the roll in four.
+                    for (col, active, receptor, body, beats) in [
+                        (0, hold, "hold-receptor", "hold-body", 3),
+                        (1, roll, "roll-receptor", "roll-body", 4),
+                    ] {
+                        state.clear_active_holds();
+                        state.set_active_hold(col, Some(active));
+                        let frame = render(&mut state);
+                        assert_engaged_hold_sprites(&frame, receptor, body, beats, reverse);
+                    }
+                }
             },
         );
     }
