@@ -472,6 +472,24 @@ fn run_check_now(generation: u64) {
         }
         FetchOutcome::Fresh { info, .. } => info,
     };
+    let current = deadsync_version::current();
+    let info = if deadsync_version::is_newer(&info.version, &current)
+        && let Some(target) = host_target()
+    {
+        match crate::resolve_update_for_host(&agent, info.clone(), &current, target) {
+            Ok((resolved, _)) => resolved,
+            Err(err) => {
+                if worker_should_stop(generation) {
+                    return;
+                }
+                deadlib_log::warn!("Manual update check failed: {err}");
+                set_phase_if_current(generation, classify_error(&err));
+                return;
+            }
+        }
+    } else {
+        info
+    };
     let state = classify(info);
     // Mirror the passive snapshot used by the menu banner so a manual
     // check refreshes that too.  This is unconditional: even a

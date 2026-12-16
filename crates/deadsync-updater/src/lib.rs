@@ -400,6 +400,54 @@ pub fn pick_asset_for_host<'a>(
         .find(|asset| asset_name_matches(&asset.name, version_tag, target))
 }
 
+/// Resolve the newest release newer than `current` that has an asset for
+/// `target`. The latest release is preferred; if it is missing the host
+/// asset, the recent release list is searched for a usable fallback.
+pub fn resolve_update_for_host(
+    agent: &deadlib_net::HttpAgent,
+    latest: ReleaseInfo,
+    current: &Version,
+    target: HostTarget,
+) -> Result<(ReleaseInfo, ReleaseAsset), UpdaterError> {
+    let latest_asset = pick_asset_for_host(&latest.assets, &latest.tag, target).cloned();
+    if let Some(asset) = latest_asset {
+        return Ok((latest, asset));
+    }
+
+    let fallback = newest_release_with_asset(fetch_releases(agent)?, current, target);
+    if let Some((info, asset)) = fallback {
+        deadlib_log::warn!(
+            "Latest release {} is missing {}; falling back to {}",
+            latest.tag,
+            expected_asset_name(&latest.tag, target),
+            info.tag
+        );
+        return Ok((info, asset));
+    }
+
+    Err(UpdaterError::AssetNotFound(expected_asset_name(
+        &latest.tag,
+        target,
+    )))
+}
+
+fn newest_release_with_asset(
+    releases: impl IntoIterator<Item = ReleaseInfo>,
+    current: &Version,
+    target: HostTarget,
+) -> Option<(ReleaseInfo, ReleaseAsset)> {
+    releases
+        .into_iter()
+        .filter_map(|info| {
+            if info.version <= *current {
+                return None;
+            }
+            let asset = pick_asset_for_host(&info.assets, &info.tag, target)?.clone();
+            Some((info, asset))
+        })
+        .max_by(|(a, _), (b, _)| a.version.cmp(&b.version))
+}
+
 #[inline]
 fn asset_name_matches(name: &str, version_tag: &str, target: HostTarget) -> bool {
     let Some(rest) = name.strip_prefix("deadsync-") else {
@@ -705,6 +753,31 @@ mod tests {
         // Pretend we're running an old build: nothing in the feed is older.
         let current = Version::new(0, 3, 800);
         assert!(rollback_candidates(releases, &current, WIN_X64).is_empty());
+    }
+
+    #[test]
+    fn newest_release_with_asset_skips_missing_arch_and_old_releases() {
+        let mut releases = parse_releases_json(RELEASES_FIXTURE).unwrap();
+        releases.reverse();
+        let current = Version::new(0, 3, 871);
+        let mac_arm64 = target("arm64", "macos", "tar.gz");
+
+        let (info, asset) =
+            newest_release_with_asset(releases, &current, mac_arm64).expect("fallback exists");
+
+        assert_eq!(info.tag, "v0.3.873");
+        assert_eq!(asset.name, expected_asset_name(&info.tag, mac_arm64));
+    }
+
+    #[test]
+    fn newest_release_with_asset_returns_none_when_no_newer_asset_exists() {
+        let releases = parse_releases_json(RELEASES_FIXTURE).unwrap();
+        let current = Version::new(0, 3, 875);
+
+        assert!(
+            newest_release_with_asset(releases, &current, target("arm64", "macos", "tar.gz"))
+                .is_none()
+        );
     }
 
     fn fixture_assets() -> Vec<ReleaseAsset> {

@@ -188,10 +188,13 @@ pub fn run_update(
         );
         return Ok(());
     }
-    let asset = super::pick_asset_for_host(&info.assets, &info.tag, target).ok_or_else(|| {
-        UpdaterError::AssetNotFound(super::expected_asset_name(&info.tag, target))
-    })?;
-    let (dest, expected) = download_update(asset)?;
+    let (info, asset) = super::resolve_update_for_host(
+        &super::check_agent(),
+        info,
+        &deadsync_version::current(),
+        target,
+    )?;
+    let (dest, expected) = download_update(&asset)?;
     eprintln!("Installing {}...", info.tag);
     apply_archive(&dest, &expected, exe_dir)?;
     eprintln!("Updated to {}.", info.tag);
