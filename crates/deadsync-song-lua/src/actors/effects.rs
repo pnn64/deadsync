@@ -559,6 +559,26 @@ pub(super) fn advance(call: &mut HostCall<'_>, actor: TableId, delta: f32) -> Re
     advance_cached(call, actor, delta, &mut cache)
 }
 
+#[inline]
+pub(super) fn advance_timer_only(entry: &mut Actor, delta: f32) -> bool {
+    let render = &entry.state.render;
+    if !render.effect_timer || entry.effects.spin_seen {
+        return false;
+    }
+    let motion = entry.effects.motion.get_or_insert_with(Motion::default);
+    let mut units = motion.units.unwrap_or(0.0) + delta;
+    if units > render.effect_period {
+        units -= render.effect_period;
+    }
+    *motion = Motion {
+        units: Some(units),
+        delta,
+    };
+    entry.effects.clock_visible |=
+        delta != 0. || render.rainbow || render.effect_mode != EffectMode::None;
+    true
+}
+
 pub(super) fn advance_cached(
     call: &mut HostCall<'_>,
     actor: TableId,

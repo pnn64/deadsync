@@ -135,7 +135,7 @@ impl Vm {
         else {
             return Ok(false);
         };
-        let Some((target, index, values, private)) =
+        let Some((target, index, values, private_owner)) =
             self.resolve_triplet_write(self.registers[call], self.registers[slot - 1], [x, y, z])
         else {
             return Ok(false);
@@ -148,7 +148,10 @@ impl Vm {
         {
             return Ok(false);
         }
-        if private && self.overwrite_private_triplet_at(target, index, values) {
+        if let Some(owner) = private_owner
+            && self.overwrite_private_triplet_at(target, index, values)
+        {
+            self.bump_unpublished_rows(owner, crate::table::NumberRows::Triplets);
             return Ok(true);
         }
         let array = self.try_allocate_dense_table(3)?;
@@ -156,6 +159,9 @@ impl Vm {
         let replaced =
             self.tables[slot_index(target.0)].replace_array_value(index, Value::Table(array));
         debug_assert!(replaced);
+        if let Some(owner) = private_owner {
+            self.bump_unpublished_rows(owner, crate::table::NumberRows::Triplets);
+        }
         Ok(true)
     }
 }

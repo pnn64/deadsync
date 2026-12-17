@@ -21,6 +21,30 @@ const SUPPORTED_MASK: u128 = targets_mask(&crate::tween_pose::TARGETS)
 pub(super) fn supported(target: Target) -> bool {
     (SUPPORTED_MASK & (1u128 << (target as usize))) != 0
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FallbackStatus {
+    None,
+    Idle,
+    Active,
+}
+
+pub(super) fn fallback_status(store: &Store, id: TableId) -> FallbackStatus {
+    let Some((owner, index)) = fallback_context(store, id) else {
+        return FallbackStatus::None;
+    };
+    if store.scenes[&owner]
+        .song_session
+        .as_ref()
+        .and_then(|s| s.messages.as_ref())
+        .and_then(|m| m.immediate.frame(index))
+        .is_some()
+    {
+        FallbackStatus::Active
+    } else {
+        FallbackStatus::Idle
+    }
+}
+
 pub(super) fn mode(store: &Store, id: TableId) -> bool {
     fallback_context(store, id).is_some()
 }
@@ -159,15 +183,52 @@ pub(super) fn advance_position(call: &mut HostCall<'_>, id: TableId) -> Result<b
             [position[0], position[1], position[2]];
         position
     };
-    for (key, value) in [
-        "__songlua_current_x",
-        "__songlua_current_y",
-        "__songlua_current_z",
+    let ver_before = call.raw_fields_version(id)?;
+    let added_before = call.raw_string_keys_added(id)?;
+    let synced_before = call
+        .store_ref()
+        .actors
+        .get(&id)
+        .and_then(|a| a.synced_getters.as_deref().copied())
+        .filter(|s| s.fields_version == ver_before);
+    for (idx, (key, value)) in [
+        ("__songlua_current_x", position[0]),
+        ("__songlua_current_y", position[1]),
+        ("__songlua_current_z", position[2]),
     ]
     .into_iter()
-    .zip(position)
+    .enumerate()
     {
-        song_replay::raw_set(call, id, key, Value::Number(f64::from(value)))?;
+        let unchanged = synced_before
+            .is_some_and(|s| s.current_xyz()[idx].to_bits() == value.to_bits());
+        if !unchanged {
+            song_replay::raw_set(call, id, key, Value::Number(f64::from(value)))?;
+        }
+    }
+    let ver_after = call.raw_fields_version(id)?;
+    if ver_after != ver_before {
+        let same_keys_added =
+            added_before < u32::MAX && call.raw_string_keys_added(id)? == added_before;
+        if let Some(actor) = call.store().actors.get_mut(&id) {
+            actor.known.advance_version(id, ver_before, ver_after);
+            if let Some(synced) = &mut actor.synced_getters {
+                synced.patch_current_xyz(ver_before, ver_after, [position[0], position[1], position[2]]);
+            }
+            if actor.capture_timing_zero_at == Some(ver_before) {
+                actor.capture_timing_zero_at = Some(ver_after);
+            }
+            if let Some(motion) = &mut actor.motion_default_at
+                && motion.fields_ver == ver_before
+            {
+                motion.fields_ver = ver_after;
+            }
+            if same_keys_added
+                && let Some(reset) = &mut actor.baked_capture_reset
+                && reset.fields == ver_before
+            {
+                reset.fields = ver_after;
+            }
+        }
     }
     Ok(true)
 }

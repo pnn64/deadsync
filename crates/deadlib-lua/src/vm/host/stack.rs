@@ -18,6 +18,7 @@ mod protected;
 mod root;
 mod scalars;
 mod tables;
+pub use tables::TableSnapshot;
 mod thread;
 mod thread_stack;
 pub use thread_stack::NativeThreadStack;

@@ -26,11 +26,19 @@ struct ColumnSnapshot {
     columns: Option<TableId>,
     handlers: Vec<HandlerSnapshot>,
 }
+enum SavedPoints {
+    Unpublished {
+        version: u64,
+        entries: Arc<[(u32, [f64; 3])]>,
+    },
+    Value(Value),
+}
 struct HandlerSnapshot {
     handler: TableId,
     spline: TableId,
-    values: Vec<(&'static str, Value)>,
-    spline_values: Vec<(&'static str, Value)>,
+    values: [(&'static str, Value); 4],
+    spline_values: [(&'static str, Value); 2],
+    points: SavedPoints,
 }
 #[derive(Clone)]
 pub(super) struct Scope {
@@ -183,12 +191,12 @@ pub(super) fn install(vm: &mut Vm, helpers: TableId) -> Result<(), Error> {
     let function = vm.execute(&code)?[0];
     super::super::put(vm, helpers, "function_action_clone", function)
 }
-fn global(call: &mut HostCall<'_>, name: &str) -> Result<Value, Error> {
-    let key = call.try_intern(name.as_bytes())?;
+fn global(call: &mut HostCall<'_>, name: &'static str) -> Result<Value, Error> {
+    let key = call.intern_static(name.as_bytes())?;
     call.table_get(helper(call, 5)?, key)
 }
-fn field(call: &mut HostCall<'_>, actor: TableId, name: &str) -> Result<Value, Error> {
-    sprites::field_named(call, actor, name)
+fn field(call: &mut HostCall<'_>, actor: TableId, name: &'static str) -> Result<Value, Error> {
+    sprites::field(call, actor, name)
 }
 fn optional_table(call: &HostCall<'_>, value: Value) -> Result<Option<TableId>, Error> {
     if value == Value::Nil {
@@ -209,10 +217,16 @@ impl Scope {
         Ok(value)
     }
     fn copy(&self, call: &mut HostCall<'_>, value: Value) -> Result<Value, Error> {
+        if !matches!(value, Value::Table(_)) {
+            return self.keep(call, value);
+        }
         call.with_roots(&[value], |call| {
+            if let Some(cloned) = clone_table_native(call, value)? {
+                return call.with_roots(&[cloned], |call| self.keep(call, cloned));
+            }
             let clone = native_children::helper_function(call, b"function_action_clone")?;
             let result = call.call(clone, &[value])?[0];
-            self.keep(call, result)
+            call.with_roots(&[result], |call| self.keep(call, result))
         })
     }
     pub(super) fn before_actor_restore(&self, call: &mut HostCall<'_>) -> Result<(), Error> {
@@ -242,11 +256,59 @@ impl Scope {
         let globals = helper(call, 5)?;
         for (i, name) in GLOBALS.iter().enumerate() {
             let old = call.raw_table_get(self.retained, Value::Number((i * 2 + 1) as f64))?;
-            let key = call.try_intern(name.as_bytes())?;
+            let key = call.intern_static(name.as_bytes())?;
             call.table_set(globals, key, old)?;
         }
         Ok(())
     }
+}
+fn clone_table_native_depth(
+    stack: &mut deadlib_lua::NativeStack<'_, '_>,
+    source_index: isize,
+    depth: usize,
+) -> Result<bool, Error> {
+    if depth == 0 || !stack.check_stack(6) {
+        return Ok(false);
+    }
+    stack.create_table(0, 0)?;
+    let dest = stack.top_offset();
+    stack.push(Value::Nil)?;
+    while stack.next_table(source_index)? {
+        let key = stack.value(-2).unwrap();
+        let val = stack.value(-1).unwrap();
+        let key_idx = stack.top_offset() - 1;
+        let val_idx = stack.top_offset();
+        if matches!(key, Value::Table(_)) {
+            if !clone_table_native_depth(stack, key_idx, depth - 1)? {
+                return Ok(false);
+            }
+        } else {
+            stack.push(key)?;
+        }
+        if matches!(val, Value::Table(_)) {
+            if !clone_table_native_depth(stack, val_idx, depth - 1)? {
+                return Ok(false);
+            }
+        } else {
+            stack.push(val)?;
+        }
+        stack.set_table(dest, true)?;
+        stack.set_top(stack.top() - 1)?;
+    }
+    Ok(true)
+}
+fn clone_table_native(call: &mut HostCall<'_>, value: Value) -> Result<Option<Value>, Error> {
+    let mut stack = call.native_stack()?;
+    let base = stack.top();
+    stack.push(value)?;
+    let source = stack.top_offset();
+    let cloned = if clone_table_native_depth(&mut stack, source, 12)? {
+        Some(stack.value(-1).unwrap())
+    } else {
+        None
+    };
+    stack.set_top(base)?;
+    Ok(cloned)
 }
 fn setup(call: &mut HostCall<'_>) -> Result<(), Error> {
     let scope = call.function_data::<Scope>().unwrap().clone();
@@ -268,7 +330,7 @@ fn setup(call: &mut HostCall<'_>) -> Result<(), Error> {
         if i < 2 {
             call.raw_table_set(scope.retained, Value::Number((i * 2 + 2) as f64), next)?;
         }
-        let key = call.try_intern(name.as_bytes())?;
+        let key = call.intern_static(name.as_bytes())?;
         call.table_set(helper(call, 5)?, key, next)?;
     }
     Ok(())
@@ -330,35 +392,56 @@ fn snapshot_columns(call: &mut HostCall<'_>, scope: &Scope) -> Result<Vec<Column
                     let Some(spline) = optional_table(call, value)? else {
                         continue;
                     };
-                    let mut values = Vec::new();
-                    let mut spline_values = Vec::new();
-                    for key in [
-                        "__songlua_spline_mode",
-                        "__songlua_subtract_song_beat",
-                        "__songlua_receptor_t",
-                        "__songlua_beats_per_t",
-                    ] {
-                        let value = field(call, handler, key)?;
-                        values.push((key, scope.copy(call, value)?));
-                    }
-                    for key in [
-                        "__songlua_spline_size",
-                        "__songlua_spline_loop",
-                        "__songlua_spline_points",
-                    ] {
-                        let value = field(call, spline, key)?;
-                        let value = if key == "__songlua_spline_loop" {
-                            scope.keep(call, value)?
+                    let points_key = call.intern_static(splines::POINTS.as_bytes())?;
+                    let mode = field(call, handler, "__songlua_spline_mode")?;
+                    let mode = scope.copy(call, mode)?;
+                    let sub = field(call, handler, "__songlua_subtract_song_beat")?;
+                    let sub = scope.copy(call, sub)?;
+                    let rec = field(call, handler, "__songlua_receptor_t")?;
+                    let rec = scope.copy(call, rec)?;
+                    let bpt = field(call, handler, "__songlua_beats_per_t")?;
+                    let bpt = scope.copy(call, bpt)?;
+                    let size = field(call, spline, "__songlua_spline_size")?;
+                    let size = scope.copy(call, size)?;
+                    let looping = field(call, spline, "__songlua_spline_loop")?;
+                    let looping = scope.keep(call, looping)?;
+                    let points = if let Some(version) =
+                        call.unpublished_triplets_version(spline, points_key)
+                    {
+                        let entries = if let Some((cached_ver, cached_entries)) =
+                            call.store_ref().spline_point_snapshots.get(&spline)
+                            && *cached_ver == version
+                        {
+                            Arc::clone(cached_entries)
                         } else {
-                            scope.copy(call, value)?
+                            let entries: Arc<[(u32, [f64; 3])]> = call
+                                .snapshot_unpublished_triplets(spline, points_key)
+                                .unwrap()
+                                .into();
+                            call.store()
+                                .spline_point_snapshots
+                                .insert(spline, (version, Arc::clone(&entries)));
+                            entries
                         };
-                        spline_values.push((key, value));
-                    }
+                        SavedPoints::Unpublished { version, entries }
+                    } else {
+                        let value = field(call, spline, splines::POINTS)?;
+                        SavedPoints::Value(scope.copy(call, value)?)
+                    };
                     handlers.push(HandlerSnapshot {
                         handler,
                         spline,
-                        values,
-                        spline_values,
+                        values: [
+                            ("__songlua_spline_mode", mode),
+                            ("__songlua_subtract_song_beat", sub),
+                            ("__songlua_receptor_t", rec),
+                            ("__songlua_beats_per_t", bpt),
+                        ],
+                        spline_values: [
+                            ("__songlua_spline_size", size),
+                            ("__songlua_spline_loop", looping),
+                        ],
+                        points,
                     });
                 }
             }
@@ -389,12 +472,59 @@ fn restore_columns(call: &mut HostCall<'_>, columns: Vec<ColumnSnapshot>) -> Res
             }
             Ok(())
         })?;
+        let points_key = call.intern_static(splines::POINTS.as_bytes())?;
         for handler in saved.handlers {
             for (key, value) in handler.values {
-                sprites::set(call, handler.handler, key, value)?;
+                sprites::set_static(call, handler.handler, key, value)?;
             }
             for (key, value) in handler.spline_values {
-                sprites::set(call, handler.spline, key, value)?;
+                sprites::set_static(call, handler.spline, key, value)?;
+            }
+            match handler.points {
+                SavedPoints::Unpublished { version, entries } => {
+                    if call.unpublished_triplets_version(handler.spline, points_key)
+                        != Some(version)
+                    {
+                        if call.raw_metatable(handler.spline)?.is_none() {
+                            call.set_empty_triplet_array(
+                                handler.spline,
+                                splines::POINTS.as_bytes(),
+                            )?;
+                            for &(index, values) in entries.iter() {
+                                call.set_unpublished_triplet(
+                                    handler.spline,
+                                    points_key,
+                                    index,
+                                    values,
+                                )?;
+                            }
+                            if let Some(new_ver) =
+                                call.unpublished_triplets_version(handler.spline, points_key)
+                            {
+                                call.store()
+                                    .spline_point_snapshots
+                                    .insert(handler.spline, (new_ver, entries));
+                            }
+                        } else {
+                            let table = call.try_new_table()?;
+                            call.with_roots(&[Value::Table(table)], |call| {
+                                for &(index, values) in entries.iter() {
+                                    call.raw_table_set_number_array(table, index, &values)?;
+                                }
+                                sprites::set_static(
+                                    call,
+                                    handler.spline,
+                                    splines::POINTS,
+                                    Value::Table(table),
+                                )?;
+                                Ok(())
+                            })?;
+                        }
+                    }
+                }
+                SavedPoints::Value(value) => {
+                    sprites::set_static(call, handler.spline, splines::POINTS, value)?;
+                }
             }
         }
     }
@@ -404,6 +534,11 @@ fn side_effect_count(call: &mut HostCall<'_>) -> Result<i64, Error> {
     let value = global(call, crate::SONG_LUA_SIDE_EFFECT_COUNT_KEY)?;
     if value == Value::Nil {
         return Ok(0);
+    }
+    if let Value::Number(n) = value
+        && (i64::MIN as f64..-(i64::MIN as f64)).contains(&n)
+    {
+        return Ok(n.trunc() as i64);
     }
     let result = Arc::new(Mutex::new(0_i64));
     let read = call.new_host_function_with_data(

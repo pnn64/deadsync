@@ -437,7 +437,7 @@ fn apply_message(
     active: &mut Option<Active>,
     seconds: f32,
 ) -> Result<(), String> {
-    apply_message_with_pose(runtime, access, row, active, seconds, false)
+    apply_message_with_pose(runtime, access, row, active, seconds, false, None)
 }
 pub(super) fn apply_message_with_pose(
     runtime: &mut SongRuntime,
@@ -446,6 +446,7 @@ pub(super) fn apply_message_with_pose(
     active: &mut Option<Active>,
     seconds: f32,
     chronological: bool,
+    out_state: Option<&mut Option<State>>,
 ) -> Result<(), String> {
     let Some(message) = active.as_mut() else {
         return Ok(());
@@ -495,11 +496,22 @@ pub(super) fn apply_message_with_pose(
         access.motion(&mut runtime.vm, row.actor, epoch, seconds);
     }
     if chronological {
-        access.write_frame(&mut runtime.vm, row.actor, state)
+        if let Some(slot) = out_state {
+            *slot = Some(
+                access
+                    .write_frame_and_read(&mut runtime.vm, row.actor, state, current)
+                    .map_err(|e| e.to_string())?,
+            );
+        } else {
+            access
+                .write_frame(&mut runtime.vm, row.actor, state)
+                .map_err(|e| e.to_string())?;
+        }
     } else {
-        access.write(&mut runtime.vm, row.actor, state)
+        access
+            .write(&mut runtime.vm, row.actor, state)
+            .map_err(|e| e.to_string())?;
     }
-    .map_err(|e| e.to_string())?;
     if elapsed >= message.duration {
         *active = None;
     }

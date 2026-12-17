@@ -13,6 +13,7 @@ pub(in crate::vm) use stack::Body;
 pub use stack::{
     NativeBuiltinBody, NativeCallStatus, NativeDebugFrame, NativeDebugInfo, NativeDebugString,
     NativeHook, NativeHookEvent, NativeHookInfo, NativeLoadStatus, NativeStack, NativeThreadStack,
+    TableSnapshot,
 };
 pub use thread::HostThreadState;
 pub(super) use thread::ThreadData;
@@ -477,7 +478,7 @@ impl Vm {
         callee: Value,
         index: Value,
         numbers: [f64; 3],
-    ) -> Option<(TableId, u32, [f64; 3], bool)> {
+    ) -> Option<(TableId, u32, [f64; 3], Option<TableId>)> {
         let Value::Native(id) = callee else {
             return None;
         };
@@ -495,20 +496,32 @@ impl Vm {
         match binding.triplet_resolver? {
             TripletResolution::Table(resolve) => {
                 let (table, index, numbers) = resolve(&view, index, numbers)?;
-                Some((table, index, numbers, false))
+                Some((table, index, numbers, None))
             }
             TripletResolution::Field(resolve) => {
-                let (owner, key, index, numbers) = resolve(&view, index, numbers)?;
-                let owner = self.tables.get(owner.0)?;
+                let (owner_id, key, index, numbers) = resolve(&view, index, numbers)?;
+                let owner = self.tables.get(owner_id.0)?;
                 if let Some(target) = owner.unpublished_rows(key, NumberRows::Triplets) {
-                    return Some((target, index, numbers, true));
+                    return Some((target, index, numbers, Some(owner_id)));
                 }
                 let Value::Table(target) = owner.get_string(key) else {
                     return None;
                 };
-                Some((target, index, numbers, false))
+                Some((target, index, numbers, None))
             }
         }
+    }
+
+    #[inline]
+    pub(super) fn next_unpublished_version(&mut self) -> u64 {
+        self.unpublished_seq = self.unpublished_seq.wrapping_add(1);
+        self.unpublished_seq
+    }
+
+    #[inline]
+    pub(super) fn bump_unpublished_rows(&mut self, owner: TableId, kind: NumberRows) {
+        let version = self.next_unpublished_version();
+        self.tables[slot_index(owner.0)].set_unpublished_rows_version(kind, version);
     }
 
     pub(super) fn watch_unpublished_rows(
@@ -518,11 +531,12 @@ impl Vm {
         root: TableId,
         kind: NumberRows,
     ) {
+        let version = self.next_unpublished_version();
         let table = &mut self.tables[slot_index(owner.0)];
         let before = table.heap_bytes();
         // The assignment already succeeded. If reserving metadata fails,
         // the field remains valid and uses the ordinary access path.
-        let _ = table.register_unpublished_rows(key, root, kind);
+        let _ = table.register_unpublished_rows(key, root, kind, version);
         let after = table.heap_bytes();
         self.note_table_resize(before, after);
     }
@@ -1321,16 +1335,66 @@ impl HostCall<'_> {
             .raw_set(table, Value::Number(f64::from(index)), value)
     }
 
+    fn unpublished_rows_with_version(
+        &self,
+        owner: TableId,
+        key: Value,
+        kind: NumberRows,
+    ) -> Option<(TableId, u64)> {
+        let Value::String(key) = key else {
+            return None;
+        };
+        self.vm
+            .tables
+            .get(owner.0)?
+            .unpublished_rows_version(key, kind)
+    }
+
     fn unpublished_number_rows(
         &self,
         owner: TableId,
         key: Value,
         kind: NumberRows,
     ) -> Option<TableId> {
-        let Value::String(key) = key else {
-            return None;
-        };
-        self.vm.tables.get(owner.0)?.unpublished_rows(key, kind)
+        self.unpublished_rows_with_version(owner, key, kind)
+            .map(|(root, _)| root)
+    }
+
+    /// Monotonic version token for an unread triplet array. Changes on every
+    /// mutation and returns `None` once Lua or the host reads the field.
+    pub fn unpublished_triplets_version(&self, owner: TableId, key: Value) -> Option<u64> {
+        self.unpublished_rows_with_version(owner, key, NumberRows::Triplets)
+            .map(|(_, version)| version)
+    }
+
+    /// Monotonic version token for an unread nested number-row array. Changes
+    /// on every overwrite and returns `None` once Lua or the host reads the field.
+    pub fn unpublished_number_rows_version(&self, owner: TableId, key: Value) -> Option<u64> {
+        self.unpublished_rows_with_version(owner, key, NumberRows::Nested)
+            .map(|(_, version)| version)
+    }
+
+    /// Snapshot all populated one-based triplet entries without publishing the field.
+    pub fn snapshot_unpublished_triplets(
+        &self,
+        owner: TableId,
+        key: Value,
+    ) -> Option<Vec<(u32, [f64; 3])>> {
+        let root = self.unpublished_number_rows(owner, key, NumberRows::Triplets)?;
+        let table = &self.vm.tables[slot_index(root.0)];
+        let mut entries = Vec::with_capacity(table.array_values().map_or(0, <[Value]>::len));
+        table.visit_live_positive_u32_entries(|index, value| {
+            let Value::Table(row) = value else {
+                unreachable!("private numeric row");
+            };
+            let Some([Value::Number(x), Value::Number(y), Value::Number(z)]) =
+                self.vm.tables[slot_index(row.0)].array_values()
+            else {
+                unreachable!("private numeric triplet");
+            };
+            entries.push((index, [*x, *y, *z]));
+        });
+        Some(entries)
     }
 
     fn writable_number_rows(
@@ -1397,9 +1461,11 @@ impl HostCall<'_> {
                 .vm
                 .overwrite_private_triplet_at(root, index as usize, numbers)
         {
+            self.vm.bump_unpublished_rows(owner, NumberRows::Triplets);
             return Ok(true);
         }
         self.raw_table_set_number_array(root, index, &numbers)?;
+        self.vm.bump_unpublished_rows(owner, NumberRows::Triplets);
         Ok(true)
     }
 
@@ -1413,9 +1479,14 @@ impl HostCall<'_> {
         let Some(root) = self.writable_number_rows(owner, key, NumberRows::Triplets) else {
             return Ok(false);
         };
+        let mut cleared = false;
         for index in indices {
             self.vm
                 .raw_set(root, Value::Number(f64::from(index)), Value::Nil)?;
+            cleared = true;
+        }
+        if cleared {
+            self.vm.bump_unpublished_rows(owner, NumberRows::Triplets);
         }
         Ok(true)
     }
@@ -1512,6 +1583,7 @@ impl HostCall<'_> {
                 self.vm.tables[slot_index(axis.0)].initialize_number_array(&numbers);
             }
         }
+        self.vm.bump_unpublished_rows(owner, NumberRows::Nested);
         true
     }
 

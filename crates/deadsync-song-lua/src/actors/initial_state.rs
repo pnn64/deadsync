@@ -656,10 +656,10 @@ fn read_components<const N: usize>(
     call: &mut HostCall<'_>,
     t: TableId,
 ) -> Result<(Option<[f32; N]>, bool), Error> {
+    let raw = call.raw_table_read_array::<N>(t)?;
     let mut values = [0.; N];
     let mut coerced = false;
-    for (i, dest) in values.iter_mut().enumerate() {
-        let value = call.raw_table_get(t, Value::Number((i + 1) as f64))?;
+    for (dest, value) in values.iter_mut().zip(raw) {
         // Vector conversion ignores malformed components; scalar properties error.
         let converted = if matches!(value, Value::Number(_)) {
             value

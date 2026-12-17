@@ -147,11 +147,26 @@ pub(super) struct Lane {
     reflexive: [Option<bool>; 3],
     has_spline: bool,
 }
+pub(super) enum CachedSplineData {
+    NonFinite,
+    Valid {
+        coefficients: Arc<[PointCoefficients]>,
+        constant: bool,
+    },
+}
+pub(super) struct CachedUnpublishedSpline {
+    pub points_ver: u64,
+    pub coeffs_ver: Option<u64>,
+    pub size: usize,
+    pub looping: bool,
+    pub data: CachedSplineData,
+}
 #[derive(Default)]
 pub(super) struct State {
     pub scratch: [Scratch; 3],
     pub sampled: Vec<(usize, usize, Frame)>,
     pub lanes: BTreeMap<(usize, usize), Lane>,
+    pub cached_unpublished: FxHashMap<deadlib_lua::TableId, CachedUnpublishedSpline>,
     storage: SplineStorage,
     live: bool,
 }

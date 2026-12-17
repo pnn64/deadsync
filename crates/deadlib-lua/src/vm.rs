@@ -65,7 +65,7 @@ pub use host::{
     HostCall, HostFunction, HostThreadState, IndexResolver, IndexView, NativeBuiltinBody,
     NativeCallStatus, NativeDebugFrame, NativeDebugInfo, NativeDebugString, NativeHook,
     NativeHookEvent, NativeHookInfo, NativeLoadStatus, NativeStack, NativeThreadStack,
-    NumberFields, TripletFieldResolver, TripletResolver,
+    NumberFields, TableSnapshot, TripletFieldResolver, TripletResolver,
 };
 pub use memory_limit::MemoryUsage;
 use native::format_number;
@@ -900,6 +900,7 @@ pub struct Vm {
     host_state: Option<Box<dyn std::any::Any + Send + Sync>>,
     static_strings: StaticStrings,
     field_hints: [[u32; 2]; simple::FIELD_HINTS],
+    unpublished_seq: u64,
 }
 
 impl Default for Vm {
@@ -1045,6 +1046,7 @@ impl Vm {
             host_state: None,
             static_strings: StaticStrings::new_in(memory),
             field_hints: [[0; 2]; simple::FIELD_HINTS],
+            unpublished_seq: 0,
         };
         vm.strings.bytes.track_allocations(&vm.allocation_debt);
         vm.tables.track_allocations(&vm.allocation_debt);

@@ -413,6 +413,62 @@ pub(super) struct SyncedGetters {
     vertex_colors: Option<[[f32; 4]; 4]>,
 }
 
+impl SyncedGetters {
+    #[inline]
+    pub(super) fn current_aux(&self) -> f32 {
+        self.scalars[21]
+    }
+    #[inline]
+    pub(super) fn current_xyz(&self) -> [f32; 3] {
+        [self.scalars[22], self.scalars[23], self.scalars[24]]
+    }
+    #[inline]
+    pub(super) fn advance_version(&mut self, ver_before: u32, ver_after: u32) {
+        if self.fields_version == ver_before {
+            self.fields_version = ver_after;
+        }
+    }
+    #[inline]
+    pub(super) fn patch_current_xyz(&mut self, ver_before: u32, ver_after: u32, xyz: [f32; 3]) {
+        if self.fields_version != ver_before {
+            return;
+        }
+        self.scalars[22] = xyz[0];
+        self.scalars[23] = xyz[1];
+        self.scalars[24] = xyz[2];
+        self.fields_version = ver_after;
+    }
+    pub(super) fn patch_perframe_write(
+        &mut self,
+        ver_before: u32,
+        ver_after: u32,
+        s: &crate::SongLuaOverlayState,
+    ) {
+        if self.fields_version != ver_before {
+            return;
+        }
+        self.scalars[0] = s.aux;
+        self.scalars[1] = s.x;
+        self.scalars[2] = s.y;
+        self.scalars[3] = s.z;
+        self.scalars[4] = s.zoom;
+        self.scalars[5] = s.zoom_x;
+        self.scalars[6] = s.zoom_y;
+        self.scalars[7] = s.zoom_z;
+        self.scalars[8] = s.rot_x_deg;
+        self.scalars[9] = s.rot_y_deg;
+        self.scalars[10] = s.rot_z_deg;
+        self.scalars[21] = s.aux;
+        self.scalars[22] = s.x;
+        self.scalars[23] = s.y;
+        self.scalars[24] = s.z;
+        self.diffuse = s.diffuse;
+        self.glow = s.glow;
+        self.quaternion = s.quaternion;
+        self.fields_version = ver_after;
+    }
+}
+
 #[inline]
 fn vec4_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0].to_bits() == b[0].to_bits()
@@ -466,14 +522,51 @@ pub(super) fn scalar_index(key: &str) -> Option<usize> {
     })
 }
 
+const GETTER_SCALAR_FIELDS: [Option<fields::Field>; GETTER_SCALAR_COUNT] = [
+    Some(fields::Field::STATE_AUX),
+    Some(fields::Field::STATE_X),
+    Some(fields::Field::STATE_Y),
+    Some(fields::Field::STATE_Z),
+    Some(fields::Field::STATE_ZOOM),
+    Some(fields::Field::STATE_ZOOM_X),
+    Some(fields::Field::STATE_ZOOM_Y),
+    Some(fields::Field::STATE_ZOOM_Z),
+    Some(fields::Field::STATE_ROT_X_DEG),
+    Some(fields::Field::STATE_ROT_Y_DEG),
+    Some(fields::Field::STATE_ROT_Z_DEG),
+    Some(fields::Field::STATE_SKEW_X),
+    Some(fields::Field::STATE_SKEW_Y),
+    Some(fields::Field::STATE_CROPLEFT),
+    Some(fields::Field::STATE_CROPRIGHT),
+    Some(fields::Field::STATE_CROPTOP),
+    Some(fields::Field::STATE_CROPBOTTOM),
+    Some(fields::Field::STATE_FADELEFT),
+    Some(fields::Field::STATE_FADERIGHT),
+    Some(fields::Field::STATE_FADETOP),
+    Some(fields::Field::STATE_FADEBOTTOM),
+    None,
+    None,
+    None,
+    None,
+];
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn propagate_raw_existing_write(
     actor: &mut Actor,
+    id: TableId,
     ver_before: u32,
     ver_after: u32,
     same_keys_added: bool,
     key: &str,
+    value: Value,
     update: &crate::SongLuaOverlayUpdateValue,
 ) {
+    if actor.known.matches(id, ver_before) {
+        if let Some(field) = fields::Field::from_key(key) {
+            actor.known.patch(id, field, value);
+        }
+        actor.known.advance_version(id, ver_before, ver_after);
+    }
     if same_keys_added
         && let Some(reset) = &mut actor.baked_capture_reset
         && reset.fields == ver_before
@@ -535,23 +628,21 @@ fn write_vertex_colors(
     call: &mut HostCall<'_>,
     id: TableId,
     colors: Option<[[f32; 4]; 4]>,
-) -> Result<(), Error> {
+) -> Result<Value, Error> {
     if let Some(colors) = colors {
         let table = call.try_new_table()?;
-        call.with_roots(&[Value::Table(table)], |call| {
+        let val = Value::Table(table);
+        call.with_roots(&[val], |call| {
             for (i, color) in colors.iter().enumerate() {
                 let value = sprites::vector_value(call, color)?;
                 call.raw_table_set(table, Value::Number((i + 1) as f64), value)?;
             }
-            raw_set(
-                call,
-                id,
-                "__songlua_state_vertex_colors",
-                Value::Table(table),
-            )
-        })
+            raw_set(call, id, "__songlua_state_vertex_colors", val)
+        })?;
+        Ok(val)
     } else {
-        raw_set(call, id, "__songlua_state_vertex_colors", Value::Nil)
+        raw_set(call, id, "__songlua_state_vertex_colors", Value::Nil)?;
+        Ok(Value::Nil)
     }
 }
 
@@ -672,14 +763,15 @@ fn sync_getters_inner(
     if let Some(prev) = prev_synced
         && prev.fields_version == ver_before
     {
+        let mut known_patches: deadlib_collection::SmallVec<[(fields::Field, Value); 8]> =
+            deadlib_collection::SmallVec::new();
         for i in 0..GETTER_SCALAR_COUNT {
             if scalars[i].to_bits() != prev.scalars[i].to_bits() {
-                raw_set(
-                    call,
-                    id,
-                    SCALAR_NAMES[i],
-                    Value::Number(f64::from(scalars[i])),
-                )?;
+                let value = Value::Number(f64::from(scalars[i]));
+                raw_set(call, id, SCALAR_NAMES[i], value)?;
+                if let Some(field) = GETTER_SCALAR_FIELDS[i] {
+                    known_patches.push((field, value));
+                }
             }
         }
         if !vec4_bits_eq(dest.diffuse, prev.diffuse) {
@@ -687,23 +779,33 @@ fn sync_getters_inner(
             raw_set(call, id, "__songlua_diffuse", value)?;
             let value = sprites::vector_value(call, &dest.diffuse)?;
             raw_set(call, id, "__songlua_state_diffuse", value)?;
+            known_patches.push((fields::Field::STATE_DIFFUSE, value));
         }
         if !vec4_bits_eq(dest.glow, prev.glow) {
             let value = sprites::vector_value(call, &dest.glow)?;
             raw_set(call, id, "__songlua_state_glow", value)?;
+            known_patches.push((fields::Field::STATE_GLOW, value));
         }
         if !vec4_bits_eq(dest.quaternion, prev.quaternion) {
             let value = sprites::vector_value(call, &dest.quaternion)?;
             raw_set(call, id, "__songlua_state_quaternion", value)?;
+            known_patches.push((fields::Field::STATE_QUATERNION, value));
         }
         let vc_changed = !vertex_colors_bits_eq(dest.vertex_colors, prev.vertex_colors);
         if vc_changed {
-            write_vertex_colors(call, id, dest.vertex_colors)?;
+            let value = write_vertex_colors(call, id, dest.vertex_colors)?;
+            known_patches.push((fields::Field::STATE_VERTEX_COLORS, value));
         }
         let ver_after = call.raw_fields_version(id)?;
         let same_keys_added =
             added_before < u32::MAX && call.raw_string_keys_added(id)? == added_before;
         let actor = call.store().actors.get_mut(&id).unwrap();
+        if actor.known.matches(id, ver_before) {
+            for (field, value) in known_patches {
+                actor.known.patch(id, field, value);
+            }
+            actor.known.advance_version(id, ver_before, ver_after);
+        }
         let state = SyncedGetters {
             fields_version: ver_after,
             scalars,
@@ -734,6 +836,22 @@ fn sync_getters_inner(
         }
         return Ok(());
     }
+    let known_valid = call
+        .store_ref()
+        .actors
+        .get(&id)
+        .is_some_and(|a| a.known.matches(id, ver_before));
+    let known_vecs = if known_valid {
+        let known = &call.store_ref().actors[&id].known;
+        [
+            None,
+            known.find(fields::Field::STATE_DIFFUSE),
+            known.find(fields::Field::STATE_GLOW),
+            known.find(fields::Field::STATE_QUATERNION),
+        ]
+    } else {
+        [None; 4]
+    };
     let numbers = scalars.map(f64::from);
     let mut fields = call
         .store()
@@ -749,31 +867,82 @@ fn sync_getters_inner(
         ("__songlua_state_glow", dest.glow),
         ("__songlua_state_quaternion", dest.quaternion),
     ];
-    if presize_arrays {
-        // These are final raw publications. All authored assignments have
-        // returned, and each temporary table is popped after publication.
-        let mut stack = call.native_stack()?;
-        let top = stack.top();
-        stack.push(Value::Table(id))?;
-        let actor = stack.top_offset();
-        for (key, values) in vectors {
-            stack.create_number_array(&values.map(f64::from))?;
-            let value = stack.value(-1).unwrap();
-            stack.raw_set_static(actor, key.as_bytes(), value)?;
-            stack.set_top(top + 1)?;
-        }
-        stack.set_top(top)?;
-        stack.finish(0)?;
-    } else {
-        for (key, values) in vectors {
-            let key = call.intern_static(key.as_bytes())?;
-            let value = sprites::vector_value(call, &values)?;
-            call.raw_table_set(id, key, value)?;
+    let mut vec_values = [Value::Nil; 4];
+    let mut need_write = [false; 4];
+    let mut any_write = false;
+    for i in 0..4 {
+        let prior = match known_vecs[i] {
+            Some(v) => v,
+            None => call.raw_table_get_static(id, vectors[i].0.as_bytes())?,
+        };
+        if perframes::existing_vector_matches(call, prior, &vectors[i].1)? {
+            vec_values[i] = prior;
+        } else {
+            need_write[i] = true;
+            any_write = true;
         }
     }
-    write_vertex_colors(call, id, dest.vertex_colors)?;
+    if any_write {
+        if presize_arrays {
+            // These are final raw publications. All authored assignments have
+            // returned, and each temporary table is popped after publication.
+            let mut stack = call.native_stack()?;
+            let top = stack.top();
+            stack.push(Value::Table(id))?;
+            let actor = stack.top_offset();
+            for i in 0..4 {
+                if !need_write[i] {
+                    continue;
+                }
+                let (key, values) = vectors[i];
+                stack.create_number_array(&values.map(f64::from))?;
+                let value = stack.value(-1).unwrap();
+                stack.raw_set_static(actor, key.as_bytes(), value)?;
+                vec_values[i] = value;
+                stack.set_top(top + 1)?;
+            }
+            stack.set_top(top)?;
+            stack.finish(0)?;
+        } else {
+            for i in 0..4 {
+                if !need_write[i] {
+                    continue;
+                }
+                let (key, values) = vectors[i];
+                let key = call.intern_static(key.as_bytes())?;
+                let value = sprites::vector_value(call, &values)?;
+                call.raw_table_set(id, key, value)?;
+                vec_values[i] = value;
+            }
+        }
+    }
+    let vc_val = write_vertex_colors(call, id, dest.vertex_colors)?;
     let ver_after = call.raw_fields_version(id)?;
+    let same_keys_added =
+        added_before < u32::MAX && call.raw_string_keys_added(id)? == added_before;
     let actor = call.store().actors.get_mut(&id).unwrap();
+    if actor.known.matches(id, ver_before) {
+        for i in 0..GETTER_SCALAR_COUNT {
+            if let Some(field) = GETTER_SCALAR_FIELDS[i] {
+                actor
+                    .known
+                    .patch(id, field, Value::Number(f64::from(scalars[i])));
+            }
+        }
+        actor
+            .known
+            .patch(id, fields::Field::STATE_DIFFUSE, vec_values[1]);
+        actor
+            .known
+            .patch(id, fields::Field::STATE_GLOW, vec_values[2]);
+        actor
+            .known
+            .patch(id, fields::Field::STATE_QUATERNION, vec_values[3]);
+        actor
+            .known
+            .patch(id, fields::Field::STATE_VERTEX_COLORS, vc_val);
+        actor.known.advance_version(id, ver_before, ver_after);
+    }
     let state = SyncedGetters {
         fields_version: ver_after,
         scalars,
@@ -794,6 +963,12 @@ fn sync_getters_inner(
         && motion.fields_ver == ver_before
     {
         motion.fields_ver = ver_after;
+    }
+    if same_keys_added
+        && let Some(reset) = &mut actor.baked_capture_reset
+        && reset.fields == ver_before
+    {
+        reset.fields = ver_after;
     }
     Ok(())
 }
@@ -855,12 +1030,18 @@ pub(super) fn publish_scalar(
         "rotationz" | "addrotationz" => &[("__songlua_state_rot_z_deg", 10, dest.rot_z_deg)],
         _ => &[],
     };
+    let mut known_patches: deadlib_collection::SmallVec<[(fields::Field, Value); 6]> =
+        deadlib_collection::SmallVec::new();
     for &(key, idx, value) in keys {
         let unchanged = tracked
             .as_ref()
             .is_some_and(|s| s.scalars[idx].to_bits() == value.to_bits());
         if !unchanged {
-            raw_set(call, id, key, Value::Number(f64::from(value)))?;
+            let v = Value::Number(f64::from(value));
+            raw_set(call, id, key, v)?;
+            if let Some(field) = GETTER_SCALAR_FIELDS[idx] {
+                known_patches.push((field, v));
+            }
             if let Some(s) = &mut tracked {
                 s.scalars[idx] = value;
             }
@@ -889,11 +1070,18 @@ pub(super) fn publish_scalar(
     if matches!(name, "SetWidth" | "SetHeight" | "setsize") {
         let value = sprites::vector_value(call, &size)?;
         raw_set(call, id, "__songlua_state_size", value)?;
+        known_patches.push((fields::Field::STATE_SIZE, value));
     }
     let ver_after = call.raw_fields_version(id)?;
     let same_keys_added =
         added_before < u32::MAX && call.raw_string_keys_added(id)? == added_before;
     let actor = call.store().actors.get_mut(&id).unwrap();
+    if actor.known.matches(id, ver_before) {
+        for (field, value) in known_patches {
+            actor.known.patch(id, field, value);
+        }
+        actor.known.advance_version(id, ver_before, ver_after);
+    }
     if let Some(mut s) = tracked {
         s.fields_version = ver_after;
         if let Some(slot) = &mut actor.synced_getters {

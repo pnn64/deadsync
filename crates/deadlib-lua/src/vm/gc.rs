@@ -1215,13 +1215,39 @@ impl Vm {
         value: Value,
     ) -> Result<(), Error> {
         if self.gc.phase == Phase::Propagate && self.tables.marked(id.0) {
+            let key_unmarked = !self.marked_value(key);
+            let value_unmarked = !self.marked_value(value);
+            if !key_unmarked && !value_unmarked {
+                return Ok(());
+            }
             let (weak_keys, weak_values) = self.table_mode(&self.tables[slot_index(id.0)]);
-            let key_needed =
-                (!weak_keys || matches!(key, Value::String(_))) && !self.marked_value(key);
-            let value_needed = (!weak_values || matches!(value, Value::String(_)))
-                && !self.marked_value(value)
-                && (!key_needed || key != value);
-            self.reserve_gc_work(usize::from(key_needed) + usize::from(value_needed))?;
+            let key_needed = key_unmarked && !weak_keys;
+            let value_needed = value_unmarked && !weak_values && (!key_needed || key != value);
+            if key_needed || value_needed {
+                self.reserve_gc_work(usize::from(key_needed) + usize::from(value_needed))?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn reserve_gc_table_array_values(
+        &mut self,
+        id: TableId,
+        values: &[Value],
+    ) -> Result<(), Error> {
+        if self.gc.phase == Phase::Propagate && self.tables.marked(id.0) {
+            let (_, weak_values) = self.table_mode(&self.tables[slot_index(id.0)]);
+            if weak_values {
+                return Ok(());
+            }
+            let mut needed = 0usize;
+            for &value in values {
+                if !self.marked_value(value) {
+                    needed += 1;
+                }
+            }
+            if needed != 0 {
+                self.reserve_gc_work(needed)?;
+            }
         }
         Ok(())
     }
@@ -1231,16 +1257,44 @@ impl Vm {
 
     pub(super) fn gc_table_write(&mut self, id: TableId, key: Value, value: Value) {
         if self.gc.phase == Phase::Propagate && self.tables.marked(id.0) {
+            if let Value::String(sid) = key {
+                self.strings.bytes.mark(sid.0);
+            }
+            if let Value::String(sid) = value {
+                self.strings.bytes.mark(sid.0);
+            }
+            let key_unmarked = !self.marked_value(key);
+            let value_unmarked = !self.marked_value(value);
+            if !key_unmarked && !value_unmarked {
+                return;
+            }
             let (weak_keys, weak_values) = self.table_mode(&self.tables[slot_index(id.0)]);
-            if (!weak_keys || matches!(key, Value::String(_)))
+            if key_unmarked
+                && !weak_keys
                 && let Some(item) = self.mark_barrier_value(key)
             {
                 self.gc.work.push(item);
             }
-            if (!weak_values || matches!(value, Value::String(_)))
+            if value_unmarked
+                && !weak_values
                 && let Some(item) = self.mark_barrier_value(value)
             {
                 self.gc.work.push(item);
+            }
+        }
+    }
+    pub(super) fn gc_table_write_array_values(&mut self, id: TableId, values: &[Value]) {
+        if self.gc.phase == Phase::Propagate && self.tables.marked(id.0) {
+            let (_, weak_values) = self.table_mode(&self.tables[slot_index(id.0)]);
+            for &value in values {
+                if let Value::String(sid) = value {
+                    self.strings.bytes.mark(sid.0);
+                } else if !weak_values
+                    && !self.marked_value(value)
+                    && let Some(item) = self.mark_barrier_value(value)
+                {
+                    self.gc.work.push(item);
+                }
             }
         }
     }

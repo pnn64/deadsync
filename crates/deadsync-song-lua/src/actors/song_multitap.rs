@@ -8,6 +8,7 @@ enum Job {
     Advance(TableId, usize, bool),
     Recurring(TableId, usize),
     Callback(TableId, usize),
+    Leaf(TableId, Option<TableId>, DeltaSource, usize),
     Texture(TableId),
     PlayerFeedback(TableId),
     Transition(TableId),
@@ -72,6 +73,7 @@ impl Job {
             | Self::Advance(id, ..)
             | Self::Recurring(id, ..)
             | Self::Callback(id, ..)
+            | Self::Leaf(id, ..)
             | Self::Texture(id)
             | Self::PlayerFeedback(id)
             | Self::Transition(id) => id,
@@ -103,6 +105,7 @@ const BIT_UPDATE_RATE: u8 = 1 << 4;
 const BIT_UPDATE_PENDING: u8 = 1 << 5;
 const BIT_UPDATE_FUNCTION: u8 = 1 << 6;
 const BIT_CALLBACK_ABSENT: u8 = BIT_UPDATE_PENDING | BIT_UPDATE_FUNCTION;
+const BIT_LEAF_ALL: u8 = BIT_ENTER_ALL | BIT_UPDATE_RATE | BIT_CALLBACK_ABSENT;
 
 #[derive(Clone)]
 struct Advance {
@@ -498,8 +501,13 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                                 if !entry.registered {
                                     (false, false, false)
                                 } else {
-                                    let need_queue = (d32 > 0.0 && !entry.queue.is_empty())
-                                        || song_pose::mode(guard, actor);
+                                    let need_queue = match song_pose::fallback_status(guard, actor) {
+                                        song_pose::FallbackStatus::None => {
+                                            d32 > 0.0 && !entry.queue.is_empty()
+                                        }
+                                        song_pose::FallbackStatus::Idle => false,
+                                        song_pose::FallbackStatus::Active => true,
+                                    };
                                     // Queue dispatch can make a command ready, and either
                                     // phase can install a recurring command in this frame.
                                     let need_ready = need_queue
@@ -537,6 +545,250 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                     if let Some(d) = deltas[slot].children.0 {
                         phase(call.store(), actor, order, d as f32);
                         recurring::advance_frame(call, actor, d as f32)?;
+                    }
+                }
+                Job::Leaf(_, _, source, order) => {
+                    let (mut incoming, mut span) = parent.map_or_else(
+                        || {
+                            let (delta, span) = call
+                                .store_ref()
+                                .replay_clock
+                                .as_ref()
+                                .and_then(|clock| clock.root_delta(actor))
+                                .unwrap_or((delta, delta as f32));
+                            (Some(delta), Some(span))
+                        },
+                        |p| match source {
+                            DeltaSource::Children => deltas[p].children,
+                            DeltaSource::Wrappers => deltas[p].wrappers,
+                            DeltaSource::Columns => deltas[p].input,
+                        },
+                    );
+                    let cur_added = call.raw_string_keys_added(actor)?;
+                    let fast = {
+                        let guard = call.store();
+                        if let Some(entry) = guard.actors.get_mut(&actor)
+                            && cur_added < u32::MAX
+                            && entry.multitap_controls.absent_added == cur_added
+                            && (entry.multitap_controls.absent_mask & BIT_LEAF_ALL) == BIT_LEAF_ALL
+                            && (entry.hibernate <= 0. || entry.hibernate.is_nan())
+                        {
+                            let awake = incoming.map(|d| f64::from(d as f32));
+                            let d_opt = awake.map(|d| f64::from(d as f32 * entry.update_rate));
+                            let span = match (incoming, awake, span) {
+                                (Some(i), Some(a), Some(s)) if i > 0. => {
+                                    Some(s * (a as f32 / i as f32))
+                                }
+                                (_, Some(_), Some(_)) => Some(0.),
+                                _ => None,
+                            };
+                            if let Some(d) = d_opt {
+                                let d32 = d as f32;
+                                let effects_done = effects::advance_timer_only(entry, d32);
+                                let (registered, has_queue, need_ready, need_recurring) = (
+                                    entry.registered,
+                                    d32 > 0.0 && !entry.queue.is_empty(),
+                                    entry
+                                        .capture
+                                        .as_ref()
+                                        .is_some_and(capture::Capture::has_pending),
+                                    entry
+                                        .capture
+                                        .as_ref()
+                                        .is_some_and(|c| c.recurring.command.is_some()),
+                                );
+                                let (need_queue, need_ready, need_recurring) = if !registered {
+                                    (false, false, false)
+                                } else {
+                                    let need_queue = match song_pose::fallback_status(guard, actor) {
+                                        song_pose::FallbackStatus::None => has_queue,
+                                        song_pose::FallbackStatus::Idle => false,
+                                        song_pose::FallbackStatus::Active => true,
+                                    };
+                                    (need_queue, need_ready, need_recurring)
+                                };
+                                Some((Some((d32, span.unwrap_or(d32))), effects_done, need_queue, need_ready, need_recurring))
+                            } else {
+                                Some((None, true, false, false, false))
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((step, effects_done, need_queue, need_ready, need_recurring)) = fast {
+                        if let Some((d32, child_span)) = step {
+                            if !effects_done || need_queue || need_ready || need_recurring {
+                                phase(call.store(), actor, order, d32);
+                            }
+                            if !effects_done {
+                                effects::advance_cached(call, actor, d32, &mut clock_cache)?;
+                            }
+                            if need_queue {
+                                lifecycle::advance_queue(call, actor, d32, child_span)?;
+                            }
+                            if need_ready {
+                                capture::advance_ready(call, actor)?;
+                            }
+                            if need_recurring {
+                                recurring::advance_frame(call, actor, d32)?;
+                            }
+                            #[cfg(feature = "test-support")]
+                            {
+                                phase(call.store(), actor, order, d32);
+                                live_observation::observe(call, actor)?;
+                            }
+                        }
+                        continue;
+                    }
+                    // Slow/cold path for leaf actors: exact Enter + Advance + Callback.
+                    let cached = call
+                        .store_ref()
+                        .actors
+                        .get(&actor)
+                        .map(|a| (a.multitap_controls, a.hibernate, a.update_rate));
+                    let mut cache = cached.map_or_else(ControlCache::default, |(c, _, _)| c);
+                    let inactive = read_control_field(
+                        call,
+                        actor,
+                        plan.controls.inactive,
+                        BIT_INACTIVE,
+                        cur_added,
+                        &mut cache,
+                    )?;
+                    let own = read_control_field(
+                        call,
+                        actor,
+                        plan.controls.delta,
+                        BIT_DELTA,
+                        cur_added,
+                        &mut cache,
+                    )?;
+                    let hibernating = read_control_field(
+                        call,
+                        actor,
+                        plan.controls.hibernating,
+                        BIT_HIBERNATING,
+                        cur_added,
+                        &mut cache,
+                    )?;
+                    let left = read_control_field(
+                        call,
+                        actor,
+                        plan.controls.hibernate_seconds,
+                        BIT_HIBERNATE_SECONDS,
+                        cur_added,
+                        &mut cache,
+                    )?;
+                    if let Some(entry) = call.store().actors.get_mut(&actor) {
+                        entry.multitap_controls = cache;
+                    }
+                    if truthy(inactive) {
+                        incoming = None;
+                        span = None;
+                    } else if own != Value::Nil {
+                        let own = sprites::number(call, own)?;
+                        incoming = Some(own);
+                        span = Some(own as f32);
+                    }
+                    let awake = incoming
+                        .map(|d| hibernate(call, actor, d, hibernating, left))
+                        .transpose()?
+                        .flatten();
+                    let span = match (incoming, awake, span) {
+                        (Some(i), Some(a), Some(s)) if i > 0. => Some(s * (a as f32 / i as f32)),
+                        (_, Some(_), Some(_)) => Some(0.),
+                        _ => None,
+                    };
+                    let cur_added2 = call.raw_string_keys_added(actor)?;
+                    let rate = {
+                        let cached2 = call
+                            .store_ref()
+                            .actors
+                            .get(&actor)
+                            .map(|a| (a.multitap_controls, a.update_rate));
+                        let mut cache = cached2.map_or_else(ControlCache::default, |(c, _)| c);
+                        let rate_val = read_control_field(
+                            call,
+                            actor,
+                            plan.controls.update_rate,
+                            BIT_UPDATE_RATE,
+                            cur_added2,
+                            &mut cache,
+                        )?;
+                        if let Some(entry) = call.store().actors.get_mut(&actor) {
+                            entry.multitap_controls = cache;
+                        }
+                        if rate_val == Value::Nil {
+                            cached2.map_or(1., |(_, r)| r)
+                        } else {
+                            sprites::number(call, rate_val)? as f32
+                        }
+                    };
+                    if let Some(d) = awake.map(|d| f64::from(d as f32 * rate)) {
+                        let d32 = d as f32;
+                        phase(call.store(), actor, order, d32);
+                        if call.store_ref().actors.contains_key(&actor) {
+                            effects::advance_cached(call, actor, d32, &mut clock_cache)?;
+                            let (need_queue, need_ready, need_recurring) = {
+                                let guard = call.store_ref();
+                                let entry = &guard.actors[&actor];
+                                if !entry.registered {
+                                    (false, false, false)
+                                } else {
+                                    let need_queue = match song_pose::fallback_status(guard, actor) {
+                                        song_pose::FallbackStatus::None => {
+                                            d32 > 0.0 && !entry.queue.is_empty()
+                                        }
+                                        song_pose::FallbackStatus::Idle => false,
+                                        song_pose::FallbackStatus::Active => true,
+                                    };
+                                    let need_ready = entry
+                                        .capture
+                                        .as_ref()
+                                        .is_some_and(capture::Capture::has_pending);
+                                    let need_recurring = entry
+                                        .capture
+                                        .as_ref()
+                                        .is_some_and(|c| c.recurring.command.is_some());
+                                    (need_queue, need_ready, need_recurring)
+                                }
+                            };
+                            if need_queue {
+                                lifecycle::advance_queue(
+                                    call,
+                                    actor,
+                                    d32,
+                                    span.unwrap_or(d32),
+                                )?;
+                            }
+                            if need_ready {
+                                capture::advance_ready(call, actor)?;
+                            }
+                            if need_recurring {
+                                recurring::advance_frame(call, actor, d32)?;
+                            }
+                        }
+                        let cur_added3 = call.raw_string_keys_added(actor)?;
+                        if let Some(cache) = call
+                            .store_ref()
+                            .actors
+                            .get(&actor)
+                            .map(|a| a.multitap_controls)
+                            && cur_added3 < u32::MAX
+                            && cache.absent_added == cur_added3
+                            && (cache.absent_mask & BIT_CALLBACK_ABSENT) == BIT_CALLBACK_ABSENT
+                        {
+                            #[cfg(feature = "test-support")]
+                            {
+                                phase(call.store(), actor, order, d32);
+                                live_observation::observe(call, actor)?;
+                            }
+                            continue;
+                        }
+                        phase(call.store(), actor, order, d32);
+                        callback(call, actor, d, &plan.controls, cur_added3)?;
+                        #[cfg(feature = "test-support")]
+                        live_observation::observe(call, actor)?;
                     }
                 }
                 Job::Callback(_, order) => {
@@ -1002,14 +1254,40 @@ fn build(call: &mut HostCall<'_>, root: TableId, live: bool) -> Result<Arc<Plan>
             plan.jobs
                 .push(Job::Callback(table(call, top)?, plan.counter));
         }
+        if !live {
+            // Fuse consecutive leaf triples (Enter, Advance(_, _, false), Callback)
+            // for the same actor into one job so leaf overlays pay a single lookup.
+            let mut fused = Vec::with_capacity(plan.jobs.len());
+            let mut i = 0;
+            while i < plan.jobs.len() {
+                if i + 2 < plan.jobs.len()
+                    && let (
+                        Job::Enter(a, parent, source),
+                        Job::Advance(b, order, false),
+                        Job::Callback(c, order2),
+                    ) = (plan.jobs[i], plan.jobs[i + 1], plan.jobs[i + 2])
+                    && a == b
+                    && b == c
+                    && order == order2
+                {
+                    fused.push(Job::Leaf(a, parent, source, order));
+                    i += 3;
+                } else {
+                    fused.push(plan.jobs[i]);
+                    i += 1;
+                }
+            }
+            plan.jobs = fused;
+        }
         let mut actors = HashMap::new();
         for &job in &plan.jobs {
             let next = actors.len();
             let slot = *actors.entry(job.actor()).or_insert(next);
-            let parent = if let Job::Enter(_, Some(parent), _) = job {
-                Some(actors[&parent])
-            } else {
-                None
+            let parent = match job {
+                Job::Enter(_, Some(parent), _) | Job::Leaf(_, Some(parent), _, _) => {
+                    Some(actors[&parent])
+                }
+                _ => None,
             };
             plan.slots.push((slot, parent));
         }
@@ -1029,7 +1307,7 @@ fn update_only(call: &mut HostCall<'_>) -> Result<(), Error> {
     let eligible = call.with_roots(&[Value::Table(plan.roots)], |call| {
         // Preserve the native two passes, including errors after extra callbacks.
         for job in &plan.jobs {
-            if let Job::Advance(actor, _, _) = *job {
+            if let Job::Advance(actor, _, _) | Job::Leaf(actor, ..) = *job {
                 let sleep = raw(call, actor, "__songlua_hibernate_seconds")?;
                 if sleep != Value::Nil && sprites::number(call, sleep)? as f32 > 0. {
                     return Ok(false);
@@ -1053,7 +1331,7 @@ fn update_only(call: &mut HostCall<'_>) -> Result<(), Error> {
                 | Job::Transition(_)
                 | Job::PlayerFeedback(_) => (),
                 Job::Recurring(..) => active.push(None),
-                Job::Callback(actor, _) => {
+                Job::Callback(actor, _) | Job::Leaf(actor, ..) => {
                     let current = sprites::field(call, actor, "__songlua_update_function")?;
                     if function(call, current)? {
                         active.push(Some(actor));

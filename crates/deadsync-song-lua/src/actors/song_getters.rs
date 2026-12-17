@@ -91,10 +91,12 @@ fn write_value(
             if let Some(entry) = store.actors.get_mut(&actor) {
                 song_replay::propagate_raw_existing_write(
                     entry,
+                    actor,
                     ver_before,
                     ver_after,
                     same_keys_added,
                     "__songlua_state_quaternion",
+                    vector,
                     &update,
                 );
             }
@@ -172,10 +174,12 @@ fn assign(
             if let Some(entry) = call.store().actors.get_mut(&actor) {
                 song_replay::propagate_raw_existing_write(
                     entry,
+                    actor,
                     ver_before,
                     ver_after,
                     same_keys_added,
                     key,
+                    value,
                     update,
                 );
             }

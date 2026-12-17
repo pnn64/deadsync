@@ -1,7 +1,260 @@
 //! Native table operations share VM lookup, metamethod and collector paths.
 use super::*;
+use crate::table::{NumberRows, same_value_bits};
+
+/// Structural metadata for a table snapshot captured without publishing
+/// unread private spline arrays.
+#[derive(Clone, Copy, Debug)]
+pub struct TableSnapshot {
+    pub fields_version: u32,
+    pub array_len: usize,
+    pub array_entries: usize,
+    pub unpublished_triplets: Option<(StringId, u64)>,
+    pub unpublished_nested: Option<(StringId, u64)>,
+}
 
 impl NativeStack<'_, '_> {
+    /// Direct raw lookup on a live table handle without moving values through the stack.
+    pub fn raw_table_get(&self, table: TableId, key: Value) -> Result<Value, Error> {
+        self.call.raw_table_get(table, key)
+    }
+
+    /// Direct raw assignment on a live table handle without moving values through the stack.
+    pub fn raw_table_set(&mut self, table: TableId, key: Value, value: Value) -> Result<(), Error> {
+        self.check_error()?;
+        self.call.raw_table_set(table, key, value)
+    }
+
+    /// Bulk raw assignment of `values` at contiguous 1-based array indices
+    /// `start_index..start_index + values.len()`.
+    pub fn extend_table_array(
+        &mut self,
+        table: TableId,
+        start_index: usize,
+        values: &[Value],
+    ) -> Result<(), Error> {
+        self.check_error()?;
+        if values.is_empty() {
+            return Ok(());
+        }
+        self.call.vm.validate_value(Value::Table(table))?;
+        for &value in values {
+            self.call.vm.validate_value(value)?;
+        }
+        self.call.vm.reserve_gc_table_array_values(table, values)?;
+        let tbl = &mut self.call.vm.tables[slot_index(table.0)];
+        let before = tbl.heap_bytes();
+        let bulk = tbl.try_extend_dense_array(start_index, values);
+        let after = tbl.heap_bytes();
+        self.call.vm.note_table_resize(before, after);
+        match bulk {
+            Ok(true) => {
+                self.call.vm.gc_table_write_array_values(table, values);
+                Ok(())
+            }
+            Ok(false) => {
+                for (offset, &value) in values.iter().enumerate() {
+                    let index = start_index + offset;
+                    self.call
+                        .vm
+                        .raw_set(table, Value::Number(index as f64), value)?;
+                }
+                Ok(())
+            }
+            Err(error) => Err(if error.kind() == ErrorKind::Memory {
+                self.call.vm.memory_failure()
+            } else {
+                error
+            }),
+        }
+    }
+
+    /// Direct raw lookup of an interned string key without moving values through the stack.
+    pub fn raw_table_get_string(&self, table: TableId, key: StringId) -> Result<Value, Error> {
+        self.call.raw_table_get(table, Value::String(key))
+    }
+
+    /// Snapshot every live entry of `table` into `entries` without publishing
+    /// unread private triplet or nested number-row fields.
+    pub fn snapshot_table_entries(
+        &self,
+        table: TableId,
+        entries: &mut Vec<(Value, Value)>,
+    ) -> Result<TableSnapshot, Error> {
+        let tbl = self.call.vm.table(Value::Table(table))?;
+        let triplets = tbl
+            .unread_unpublished_rows(NumberRows::Triplets)
+            .map(|(k, _, v)| (k, v));
+        let nested = tbl
+            .unread_unpublished_rows(NumberRows::Nested)
+            .map(|(k, _, v)| (k, v));
+        let skip_a = triplets.map(|(k, _)| k);
+        let skip_b = nested.map(|(k, _)| k);
+        let array_entries =
+            tbl.visit_live_entries_skipping(skip_a, skip_b, |k, v| entries.push((k, v)));
+        Ok(TableSnapshot {
+            fields_version: tbl.fields_version(),
+            array_len: tbl.array_len_raw(),
+            array_entries,
+            unpublished_triplets: triplets,
+            unpublished_nested: nested,
+        })
+    }
+
+    /// Snapshot populated one-based triplet entries for an unread field without publishing it.
+    pub fn snapshot_unpublished_triplets(
+        &self,
+        table: TableId,
+        key: StringId,
+    ) -> Option<Vec<(u32, [f64; 3])>> {
+        self.call
+            .snapshot_unpublished_triplets(table, Value::String(key))
+    }
+
+    /// Snapshot nested number rows for an unread field without publishing it.
+    pub fn snapshot_unpublished_nested(
+        &self,
+        table: TableId,
+        key: StringId,
+    ) -> Option<Vec<[[f64; 3]; 3]>> {
+        let tbl = self.call.vm.tables.get(table.0)?;
+        let root = tbl.unpublished_rows(key, NumberRows::Nested)?;
+        let len = self.call.vm.tables[slot_index(root.0)]
+            .array_values()
+            .map_or(0, <[Value]>::len);
+        let mut out = Vec::with_capacity(len);
+        let copied = self.call.copy_unpublished_number_rows(
+            table,
+            Value::String(key),
+            len,
+            |_, row| out.push(row),
+        );
+        copied.then_some(out)
+    }
+
+    /// Restore a table to a previously captured [`TableSnapshot`], skipping
+    /// unmodified tables and keeping unmodified unread spline arrays unpublished.
+    pub fn restore_table_snapshot(
+        &mut self,
+        table: TableId,
+        snapshot: &TableSnapshot,
+        entries: &[(Value, Value)],
+        saved_triplets: Option<&[(u32, [f64; 3])]>,
+        saved_nested: Option<&[[[f64; 3]; 3]]>,
+    ) -> Result<(), Error> {
+        self.check_error()?;
+        let tbl = self.call.vm.table(Value::Table(table))?;
+        let keep_triplets = snapshot.unpublished_triplets.and_then(|(k, v)| {
+            tbl.unpublished_rows_version(k, NumberRows::Triplets)
+                .is_some_and(|(_, cur)| cur == v)
+                .then_some(k)
+        });
+        let keep_nested = snapshot.unpublished_nested.and_then(|(k, v)| {
+            tbl.unpublished_rows_version(k, NumberRows::Nested)
+                .is_some_and(|(_, cur)| cur == v)
+                .then_some(k)
+        });
+        let triplets_unchanged = keep_triplets.is_some() == snapshot.unpublished_triplets.is_some();
+        let nested_unchanged = keep_nested.is_some() == snapshot.unpublished_nested.is_some();
+        if triplets_unchanged
+            && nested_unchanged
+            && tbl.fields_version() == snapshot.fields_version
+            && tbl.array_len_raw() == snapshot.array_len
+            && (snapshot.array_len == 0
+                || tbl.array_matches_prefix(&entries[..snapshot.array_entries]))
+        {
+            return Ok(());
+        }
+        // Check if every saved entry already has the exact bit-identical value
+        // and no extra live keys exist (e.g., _G after matched set/restore pairs).
+        let live_count = tbl.live_entry_count_skipping(keep_triplets, keep_nested);
+        if triplets_unchanged
+            && nested_unchanged
+            && live_count == entries.len()
+            && entries
+                .iter()
+                .all(|&(k, v)| same_value_bits(tbl.get(k), v))
+        {
+            return Ok(());
+        }
+        // Write back any saved entry whose current value differs.
+        for &(k, v) in entries {
+            let cur = self.call.vm.tables[slot_index(table.0)].get(k);
+            if !same_value_bits(cur, v) {
+                self.call.vm.raw_set(table, k, v)?;
+            }
+        }
+        // Delete any keys added during the probe (skipping kept unpublished keys).
+        let after_count = self.call.vm.tables[slot_index(table.0)]
+            .live_entry_count_skipping(keep_triplets, keep_nested);
+        if after_count != entries.len() {
+            let mut all_keys = Vec::with_capacity(after_count);
+            self.call.vm.tables[slot_index(table.0)].visit_live_entries_skipping(
+                keep_triplets,
+                keep_nested,
+                |k, _| all_keys.push(k),
+            );
+            for k in all_keys {
+                self.call.vm.raw_set(table, k, Value::Nil)?;
+            }
+            for &(k, v) in entries {
+                self.call.vm.raw_set(table, k, v)?;
+            }
+        }
+        if !triplets_unchanged
+            && let Some((key, _)) = snapshot.unpublished_triplets
+            && let Some(rows) = saved_triplets
+        {
+            let base = self.top();
+            let root = self.call.vm.try_new_table()?;
+            self.push(Value::Table(root))?;
+            self.call
+                .vm
+                .raw_table_set(table, Value::String(key), Value::Table(root))?;
+            let watch = self.call.vm.tables[slot_index(table.0)]
+                .metatable()
+                .is_none()
+                && self.call.vm.tables.memory().allocator().is_none();
+            if watch {
+                self.call
+                    .vm
+                    .watch_unpublished_rows(table, key, root, NumberRows::Triplets);
+            }
+            for &(index, values) in rows {
+                self.call.raw_table_set_number_array(root, index, &values)?;
+            }
+            if watch {
+                self.call
+                    .vm
+                    .bump_unpublished_rows(table, NumberRows::Triplets);
+            }
+            self.set_top(base)?;
+        }
+        if !nested_unchanged
+            && let Some((key, _)) = snapshot.unpublished_nested
+            && let Some(rows) = saved_nested
+        {
+            let base = self.top();
+            let watch = self.call.vm.tables[slot_index(table.0)]
+                .metatable()
+                .is_none()
+                && self.call.vm.sort_fast_context()
+                && self.call.vm.tables.memory().allocator().is_none();
+            self.create_nested_number_arrays(rows.iter().copied())?;
+            let value = self.indexed_value(-1)?;
+            self.call
+                .vm
+                .raw_table_set(table, Value::String(key), value)?;
+            if watch && let Value::Table(root) = value {
+                self.call
+                    .vm
+                    .watch_unpublished_rows(table, key, root, NumberRows::Nested);
+            }
+            self.set_top(base)?;
+        }
+        Ok(())
+    }
+
     fn indexed_value(&self, index: isize) -> Result<Value, Error> {
         self.value(index)
             .ok_or_else(|| self.error(b"invalid native stack index"))

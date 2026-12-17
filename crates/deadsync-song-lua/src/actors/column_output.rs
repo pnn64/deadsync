@@ -1,5 +1,7 @@
 //! Typed observations for the production column spline and zoom-hide outputs.
-use super::super::song_column_output::{Scratch, State};
+use super::super::song_column_output::{
+    CachedSplineData, CachedUnpublishedSpline, Scratch, State,
+};
 use super::song_columns::{
     Numeric, SplineMode, note_field, numeric, optional_integer, point, raw_numeric_point,
     spline_mode, text, with_table,
@@ -189,6 +191,7 @@ fn read_splines(call: &mut HostCall<'_>, state: &mut State) -> Result<(), Error>
                             "__songlua_pos_handler",
                             last.and_then(|f| f.position.as_ref()),
                             pos_scratch,
+                            &mut state.cached_unpublished,
                         )?;
                         let rotation = read_spline(
                             call,
@@ -196,6 +199,7 @@ fn read_splines(call: &mut HostCall<'_>, state: &mut State) -> Result<(), Error>
                             "__songlua_rot_handler",
                             last.and_then(|f| f.rotation.as_ref()),
                             rot_scratch,
+                            &mut state.cached_unpublished,
                         )?;
                         let zoom = read_spline(
                             call,
@@ -203,6 +207,7 @@ fn read_splines(call: &mut HostCall<'_>, state: &mut State) -> Result<(), Error>
                             "__songlua_zoom_handler",
                             last.and_then(|f| f.zoom.as_ref()),
                             zoom_scratch,
+                            &mut state.cached_unpublished,
                         )?;
                         state.sampled.push((
                             player,
@@ -275,6 +280,7 @@ fn read_spline(
     key: &'static str,
     previous: Option<&Spline>,
     scratch: &mut Scratch,
+    cached_unpublished: &mut FxHashMap<TableId, CachedUnpublishedSpline>,
 ) -> Result<Option<Spline>, Error> {
     let handler = notefields::active_handler(call, column, key)?;
     with_table(call, handler, |call, handler| {
@@ -302,7 +308,64 @@ fn read_spline(
                 return Err(call.error(b"Position spline has an invalid beat conversion"));
             }
             let points_key = call.intern_static(splines::POINTS.as_bytes())?;
-            let points = if call.unpublished_triplets(spline, points_key).is_some() {
+            let coeffs_key = call.intern_static(b"__songlua_spline_coefficients")?;
+            let points_ver = call.unpublished_triplets_version(spline, points_key);
+            let coeffs_ver = call.unpublished_number_rows_version(spline, coeffs_key);
+            let looping = field(call, spline, "__songlua_spline_loop")?.is_truthy();
+            if let Some(pv) = points_ver
+                && let Some(cached) = cached_unpublished.get(&spline)
+                && cached.points_ver == pv
+                && cached.size == size
+                && cached.looping == looping
+            {
+                let hit = matches!(cached.data, CachedSplineData::NonFinite)
+                    || match (cached.coeffs_ver, coeffs_ver) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => {
+                            let encoded = call.raw_table_get(spline, coeffs_key)?;
+                            match encoded {
+                                Value::Nil => true,
+                                Value::Table(t) => {
+                                    call.raw_table_get(t, Value::Number(1.0))? == Value::Nil
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                if hit {
+                    return match &cached.data {
+                        CachedSplineData::NonFinite => {
+                            if !absolute {
+                                Ok(None)
+                            } else {
+                                Err(call.error(b"Position spline contains a nonfinite point"))
+                            }
+                        }
+                        CachedSplineData::Valid {
+                            coefficients,
+                            constant,
+                        } => {
+                            scratch.recent = Some(coefficients.clone());
+                            Ok(Some(Spline {
+                                absolute,
+                                coefficients: Coefficients::Dense(coefficients.clone()),
+                                constant: *constant,
+                                looping,
+                                beats_per_t,
+                                receptor_t,
+                                subtract_song_beat: field(
+                                    call,
+                                    handler,
+                                    "__songlua_subtract_song_beat",
+                                )?
+                                .is_truthy(),
+                            }))
+                        }
+                    };
+                }
+            }
+            let points = if points_ver.is_some() {
                 None
             } else {
                 let points = field(call, spline, splines::POINTS)?;
@@ -311,7 +374,6 @@ fn read_spline(
             call.with_roots(points.map(Value::Table).as_slice(), |call| {
                 scratch.points.clear();
                 scratch.points.reserve_exact(size);
-                let looping = field(call, spline, "__songlua_spline_loop")?.is_truthy();
                 if let Some(points) = points {
                     // Borrow only the plain numeric prefix. The first coercion may
                     // enter Lua, so process the remaining rows in their old order.
@@ -346,17 +408,33 @@ fn read_spline(
                         .flatten()
                         .any(|value| !value.is_finite())
                     {
+                        if let Some(pv) = points_ver {
+                            let cached_cv = if coeffs_ver.is_some() {
+                                coeffs_ver
+                            } else {
+                                None
+                            };
+                            cached_unpublished.insert(
+                                spline,
+                                CachedUnpublishedSpline {
+                                    points_ver: pv,
+                                    coeffs_ver: cached_cv,
+                                    size,
+                                    looping,
+                                    data: CachedSplineData::NonFinite,
+                                },
+                            );
+                        }
                         if !absolute {
                             return Ok(None);
                         }
                         return Err(call.error(b"Position spline contains a nonfinite point"));
                     }
                 }
-                let key = call.intern_static(b"__songlua_spline_coefficients")?;
                 scratch.coefficients.clear();
                 let copied = call.copy_unpublished_number_rows(
                     spline,
-                    key,
+                    coeffs_key,
                     scratch.points.len(),
                     |index, coordinates| {
                         let mut row = scratch.points[index].map(|a| [a, 0., 0., 0.]);
@@ -366,8 +444,9 @@ fn read_spline(
                         scratch.coefficients.push(row);
                     },
                 );
+                let mut used_implicit_solver = false;
                 if !copied {
-                    let encoded = call.raw_table_get(spline, key)?;
+                    let encoded = call.raw_table_get(spline, coeffs_key)?;
                     with_table(call, encoded, |call, encoded| {
                         if let Some(encoded) = encoded
                             && call.raw_table_get(encoded, Value::Number(1.0))? != Value::Nil
@@ -390,13 +469,14 @@ fn read_spline(
                                 .enumerate()
                                 .skip(scratch.coefficients.len())
                             {
-                                let entry =
-                                    call.raw_table_get(encoded, Value::Number((index + 1) as f64))?;
+                                let entry = call
+                                    .raw_table_get(encoded, Value::Number((index + 1) as f64))?;
                                 let coefficients = read_coefficients(call, entry, *values)?;
                                 scratch.coefficients.push(coefficients);
                             }
                         } else {
                             // Keep the implicit fit for legacy curves that never called Solve.
+                            used_implicit_solver = true;
                             scratch.coefficients.extend_from_slice(
                                 scratch.solver.solve_with_loop(&scratch.points, looping),
                             );
@@ -421,6 +501,39 @@ fn read_spline(
                     .find(|data| same_coefficients(data, &scratch.coefficients))
                     .cloned()
                     .unwrap_or_else(|| Arc::from(scratch.coefficients.as_slice()));
+                if let Some(pv) = points_ver {
+                    if copied {
+                        if let Some(cv) = coeffs_ver {
+                            cached_unpublished.insert(
+                                spline,
+                                CachedUnpublishedSpline {
+                                    points_ver: pv,
+                                    coeffs_ver: Some(cv),
+                                    size,
+                                    looping,
+                                    data: CachedSplineData::Valid {
+                                        coefficients: coefficients.clone(),
+                                        constant,
+                                    },
+                                },
+                            );
+                        }
+                    } else if used_implicit_solver {
+                        cached_unpublished.insert(
+                            spline,
+                            CachedUnpublishedSpline {
+                                points_ver: pv,
+                                coeffs_ver: None,
+                                size,
+                                looping,
+                                data: CachedSplineData::Valid {
+                                    coefficients: coefficients.clone(),
+                                    constant,
+                                },
+                            },
+                        );
+                    }
+                }
                 let result = Spline {
                     absolute,
                     coefficients: Coefficients::Dense(coefficients.clone()),

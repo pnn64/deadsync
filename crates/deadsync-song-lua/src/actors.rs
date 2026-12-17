@@ -323,6 +323,8 @@ pub(crate) fn configure_column_turns(
     }));
 }
 
+type SplinePointSnapshot = (u64, Arc<[(u32, [f64; 3])]>);
+
 #[derive(Default)]
 struct Store {
     clock: Arc<super::Clock>,
@@ -353,6 +355,7 @@ struct Store {
     chronological_reader: Option<chronological::CachedRead>,
     column_samples_reader: Option<song_columns::CachedRead>,
     column_splines_reader: Option<column_output::CachedRead>,
+    spline_point_snapshots: FxHashMap<TableId, SplinePointSnapshot>,
     ease_probe_active: bool,
     command_locals: Option<command_locals::Scope>,
     action_capture: Option<action_capture::State>,

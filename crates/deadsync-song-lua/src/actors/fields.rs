@@ -5,7 +5,6 @@
 //! long as the VM reports that the table's keyed entries are unchanged, so a
 //! frame in which nothing wrote to an actor does not read its table again.
 use super::*;
-use deadlib_collection::SmallVec;
 
 /// One of the fields below.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,6 +16,12 @@ macro_rules! fields {
         enum Index { $($ident,)* COUNT }
         impl Field {
             $(pub(super) const $ident: Field = Field(Index::$ident as u8);)*
+            pub(super) fn from_key(key: &str) -> Option<Self> {
+                match key {
+                    $($name => Some(Self::$ident),)*
+                    _ => None,
+                }
+            }
         }
         static NAMES: [&str; Index::COUNT as usize] = [$($name,)*];
         // Properties the live pose owns during playback.
@@ -149,6 +154,16 @@ impl Field {
         }
         mask
     }
+    pub(super) const fn mask_of(fields: &[Self]) -> [u64; WORDS] {
+        let mut mask = [0; WORDS];
+        let mut i = 0;
+        while i < fields.len() {
+            let index = fields[i].0 as usize;
+            mask[index / 64] |= 1 << (index % 64);
+            i += 1;
+        }
+        mask
+    }
     pub(super) fn name(self) -> &'static str {
         NAMES[self.0 as usize]
     }
@@ -171,21 +186,56 @@ pub(super) struct Known {
     version: u32,
     read: [u64; WORDS],
     present: [u64; WORDS],
-    values: SmallVec<[(Field, Value); 4]>,
+    slots: Option<Box<[Value; Index::COUNT as usize]>>,
 }
 impl Known {
+    #[inline]
+    pub(super) fn matches(&self, table: TableId, version: u32) -> bool {
+        self.table == Some(table) && self.version == version
+    }
+    #[inline]
+    pub(super) fn has_present(&self, field: Field) -> bool {
+        let (word, bit) = field.bit();
+        self.present[word] & bit != 0
+    }
+    #[inline]
+    pub(super) fn has_all_present(&self, mask: [u64; WORDS]) -> bool {
+        (0..WORDS).all(|word| self.present[word] & mask[word] == mask[word])
+    }
+    #[inline]
+    pub(super) fn advance_version(&mut self, table: TableId, from: u32, to: u32) {
+        if self.table == Some(table) && self.version == from {
+            self.version = to;
+        }
+    }
+    #[inline]
+    pub(super) fn patch(&mut self, table: TableId, field: Field, value: Value) {
+        if self.table != Some(table) {
+            return;
+        }
+        let (word, bit) = field.bit();
+        self.read[word] |= bit;
+        if value == Value::Nil {
+            self.present[word] &= !bit;
+        } else {
+            self.present[word] |= bit;
+            let slots = self
+                .slots
+                .get_or_insert_with(|| Box::new([Value::Nil; Index::COUNT as usize]));
+            slots[field.0 as usize] = value;
+        }
+    }
     fn at(&mut self, table: TableId, version: u32) -> &mut Self {
         if self.table != Some(table) || self.version != version {
             self.table = Some(table);
             self.version = version;
             self.read = [0; WORDS];
             self.present = [0; WORDS];
-            self.values.clear();
         }
         self
     }
     #[inline]
-    fn find(&self, field: Field) -> Option<Value> {
+    pub(super) fn find(&self, field: Field) -> Option<Value> {
         let (word, bit) = field.bit();
         if self.read[word] & bit == 0 {
             return None;
@@ -193,17 +243,17 @@ impl Known {
         if self.present[word] & bit == 0 {
             return Some(Value::Nil);
         }
-        self.values
-            .iter()
-            .find(|(known, _)| *known == field)
-            .map(|(_, value)| *value)
+        self.slots.as_deref().map(|slots| slots[field.0 as usize])
     }
     fn record(&mut self, field: Field, value: Value) {
         let (word, bit) = field.bit();
         self.read[word] |= bit;
         if value != Value::Nil {
             self.present[word] |= bit;
-            self.values.push((field, value));
+            let slots = self
+                .slots
+                .get_or_insert_with(|| Box::new([Value::Nil; Index::COUNT as usize]));
+            slots[field.0 as usize] = value;
         }
     }
 }
@@ -239,6 +289,8 @@ pub(super) struct Reader {
     known: Option<Known>,
     // The fields known absent at the version established by refresh.
     absent: [u64; WORDS],
+    // The fields known present at the version established by refresh.
+    present: [u64; WORDS],
 }
 impl Reader {
     pub(super) fn new(call: &mut HostCall<'_>, table: TableId) -> Result<Self, Error> {
@@ -251,6 +303,7 @@ impl Reader {
             table,
             known,
             absent: [0; WORDS],
+            present: [0; WORDS],
         };
         reader.refresh(call)?;
         Ok(reader)
@@ -261,6 +314,7 @@ impl Reader {
             let version = call.raw_fields_version(self.table)?;
             known.at(self.table, version);
             self.absent = std::array::from_fn(|word| known.read[word] & !known.present[word]);
+            self.present = known.present;
         }
         Ok(())
     }
@@ -284,8 +338,8 @@ impl Reader {
         }
         Ok(absent)
     }
-    /// A field known to be absent is answered inline; any other is answered
-    /// from what is known or read from the table.
+    /// A field known to be absent or present is answered inline in O(1); only
+    /// an unread field enters `lookup`.
     #[inline(always)]
     pub(super) fn get(&mut self, call: &mut HostCall<'_>, field: Field) -> Result<Value, Error> {
         let (word, bit) = field.bit();
@@ -293,23 +347,27 @@ impl Reader {
             check(call, self.table, field, Value::Nil)?;
             return Ok(Value::Nil);
         }
-        self.lookup(call, field)
-    }
-    #[inline(never)]
-    fn lookup(&mut self, call: &mut HostCall<'_>, field: Field) -> Result<Value, Error> {
-        if let Some(known) = &self.known
-            && let Some(value) = known.find(field)
+        if self.present[word] & bit != 0
+            && let Some(slots) = self.known.as_ref().and_then(|k| k.slots.as_deref())
         {
+            let value = slots[field.0 as usize];
             check(call, self.table, field, value)?;
             return Ok(value);
         }
+        self.lookup(call, field)
+    }
+    #[cold]
+    #[inline(never)]
+    fn lookup(&mut self, call: &mut HostCall<'_>, field: Field) -> Result<Value, Error> {
         let value = call.raw_table_get_static(self.table, field.name().as_bytes())?;
         if let Some(known) = &mut self.known {
             // Raw reads leave the version established by refresh unchanged.
             known.record(field, value);
+            let (word, bit) = field.bit();
             if value == Value::Nil {
-                let (word, bit) = field.bit();
                 self.absent[word] |= bit;
+            } else {
+                self.present[word] |= bit;
             }
         }
         Ok(value)

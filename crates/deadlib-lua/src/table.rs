@@ -666,11 +666,20 @@ impl ArrayStorage {
     }
 }
 
+#[inline]
+pub(crate) fn same_value_bits(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.to_bits() == y.to_bits(),
+        _ => a == b,
+    }
+}
+
 #[derive(Debug)]
 struct UnpublishedRows {
     key: StringId,
     root: TableId,
     observed: AtomicBool,
+    version: u64,
 }
 
 impl UnpublishedRows {
@@ -1414,11 +1423,13 @@ impl Table {
         key: StringId,
         root: TableId,
         kind: NumberRows,
+        version: u64,
     ) -> Result<(), Error> {
         let watch = UnpublishedRows {
             key,
             root,
             observed: AtomicBool::new(false),
+            version,
         };
         let memory = self.array.memory().clone();
         let part = self.ensure_hash_part()?;
@@ -1433,7 +1444,11 @@ impl Table {
         Ok(())
     }
 
-    pub(crate) fn unpublished_rows(&self, key: StringId, kind: NumberRows) -> Option<TableId> {
+    pub(crate) fn unpublished_rows_version(
+        &self,
+        key: StringId,
+        kind: NumberRows,
+    ) -> Option<(TableId, u64)> {
         let fields = self.hash.as_ref()?.unpublished_rows.as_ref()?;
         let watch = match kind {
             NumberRows::Triplets => fields.triplets.as_ref(),
@@ -1444,7 +1459,260 @@ impl Table {
         }
         let (_, index) = self.slot(Key::String(key))?;
         let entry = &self.hash_part().entries[index?];
-        (entry.value == Value::Table(watch.root)).then_some(watch.root)
+        (entry.value == Value::Table(watch.root)).then_some((watch.root, watch.version))
+    }
+
+    pub(crate) fn unpublished_rows(&self, key: StringId, kind: NumberRows) -> Option<TableId> {
+        self.unpublished_rows_version(key, kind)
+            .map(|(root, _)| root)
+    }
+
+    pub(crate) fn set_unpublished_rows_version(&mut self, kind: NumberRows, version: u64) {
+        let Some(fields) = self
+            .hash
+            .as_mut()
+            .and_then(|part| part.unpublished_rows.as_mut())
+        else {
+            return;
+        };
+        let watch = match kind {
+            NumberRows::Triplets => fields.triplets.as_mut(),
+            NumberRows::Nested => fields.nested.as_mut(),
+        };
+        if let Some(watch) = watch {
+            watch.version = version;
+        }
+    }
+
+    pub(crate) fn unread_unpublished_rows(
+        &self,
+        kind: NumberRows,
+    ) -> Option<(StringId, TableId, u64)> {
+        let fields = self.hash.as_ref()?.unpublished_rows.as_ref()?;
+        let watch = match kind {
+            NumberRows::Triplets => fields.triplets.as_ref(),
+            NumberRows::Nested => fields.nested.as_ref(),
+        }?;
+        if !watch.unread() || self.metatable().is_some() {
+            return None;
+        }
+        let (_, index) = self.slot(Key::String(watch.key))?;
+        let entry = &self.hash_part().entries[index?];
+        (entry.value == Value::Table(watch.root)).then_some((watch.key, watch.root, watch.version))
+    }
+
+    #[inline]
+    pub(crate) fn array_len_raw(&self) -> usize {
+        self.array.len()
+    }
+
+    pub(crate) fn visit_live_entries_skipping(
+        &self,
+        skip_a: Option<StringId>,
+        skip_b: Option<StringId>,
+        mut visit: impl FnMut(Value, Value),
+    ) -> usize {
+        let mut array_entries = 0usize;
+        if let ArrayStorage::Record(entry) = &self.array {
+            if let Some(entry) = entry
+                && entry.value != Value::Nil
+            {
+                let key = entry.string_key();
+                if key.is_none() || (key != skip_a && key != skip_b) {
+                    visit(entry.key_value(), entry.value);
+                }
+            }
+        } else if let Some(values) = self.array_values() {
+            for (index, &value) in values.iter().enumerate() {
+                if value != Value::Nil {
+                    array_entries += 1;
+                    visit(Value::Number((index + 1) as f64), value);
+                }
+            }
+        } else {
+            for index in 0..self.array.len() {
+                if let Some(value) = self.array.get(index)
+                    && value != Value::Nil
+                {
+                    array_entries += 1;
+                    visit(Value::Number((index + 1) as f64), value);
+                }
+            }
+        }
+        if let Some(part) = &self.hash {
+            if let Some(range) = part.identity_range() {
+                for (k, v) in range.pairs() {
+                    visit(k, v);
+                }
+            }
+            for entry in part.entries.iter() {
+                if entry.value != Value::Nil {
+                    let key = entry.string_key();
+                    if key.is_some() && (key == skip_a || key == skip_b) {
+                        continue;
+                    }
+                    visit(entry.key_value(), entry.value);
+                }
+            }
+        }
+        array_entries
+    }
+
+    pub(crate) fn live_entry_count_skipping(
+        &self,
+        skip_a: Option<StringId>,
+        skip_b: Option<StringId>,
+    ) -> usize {
+        let mut count = 0usize;
+        if let ArrayStorage::Record(entry) = &self.array {
+            if let Some(entry) = entry
+                && entry.value != Value::Nil
+            {
+                let key = entry.string_key();
+                if key.is_none() || (key != skip_a && key != skip_b) {
+                    count += 1;
+                }
+            }
+        } else if let Some(values) = self.array_values() {
+            for &value in values {
+                if value != Value::Nil {
+                    count += 1;
+                }
+            }
+        } else {
+            for index in 0..self.array.len() {
+                if let Some(value) = self.array.get(index)
+                    && value != Value::Nil
+                {
+                    count += 1;
+                }
+            }
+        }
+        if let Some(part) = &self.hash {
+            if let Some(range) = part.identity_range() {
+                count += range.len();
+            }
+            for entry in part.entries.iter() {
+                if entry.value != Value::Nil {
+                    let key = entry.string_key();
+                    if key.is_some() && (key == skip_a || key == skip_b) {
+                        continue;
+                    }
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    pub(crate) fn array_matches_prefix(&self, expected: &[(Value, Value)]) -> bool {
+        let mut pos = 0usize;
+        if let Some(values) = self.array_values() {
+            for (index, &value) in values.iter().enumerate() {
+                if value == Value::Nil {
+                    continue;
+                }
+                let Some(&(exp_k, exp_v)) = expected.get(pos) else {
+                    return false;
+                };
+                if !same_value_bits(exp_k, Value::Number((index + 1) as f64))
+                    || !same_value_bits(exp_v, value)
+                {
+                    return false;
+                }
+                pos += 1;
+            }
+        } else {
+            for index in 0..self.array.len() {
+                let Some(value) = self.array.get(index) else {
+                    continue;
+                };
+                if value == Value::Nil {
+                    continue;
+                }
+                let Some(&(exp_k, exp_v)) = expected.get(pos) else {
+                    return false;
+                };
+                if !same_value_bits(exp_k, Value::Number((index + 1) as f64))
+                    || !same_value_bits(exp_v, value)
+                {
+                    return false;
+                }
+                pos += 1;
+            }
+        }
+        pos == expected.len()
+    }
+
+    pub(crate) fn try_extend_dense_array(
+        &mut self,
+        start_index: usize,
+        values: &[Value],
+    ) -> Result<bool, Error> {
+        if values.is_empty() {
+            return Ok(true);
+        }
+        if self.hash.is_some() || matches!(self.array, ArrayStorage::Record(_)) {
+            return Ok(false);
+        }
+        let Some(start) = start_index.checked_sub(1) else {
+            return Ok(false);
+        };
+        let Some(end) = start.checked_add(values.len()) else {
+            return Ok(false);
+        };
+        if end > LUA51_MAX_ARRAY {
+            return Ok(false);
+        }
+        if !matches!(self.array, ArrayStorage::Heap { .. }) {
+            self.array.expand(end)?;
+        }
+        let arr = self.array.heap_mut();
+        let grew = arr.len() < end;
+        if grew {
+            if arr.capacity() < end {
+                arr.try_reserve_exact(end - arr.len())
+                    .map_err(|_| Error::memory())?;
+            }
+            arr.resize(end, Value::Nil);
+        }
+        arr[start..end].copy_from_slice(values);
+        self.invalidate_trace();
+        self.touch_array();
+        if grew {
+            self.touch_fields();
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn visit_live_positive_u32_entries(&self, mut visit: impl FnMut(u32, Value)) {
+        if let Some(values) = self.array_values() {
+            for (index, &value) in values.iter().enumerate() {
+                if value != Value::Nil {
+                    visit((index + 1) as u32, value);
+                }
+            }
+        } else {
+            for index in 0..self.array.len() {
+                if let Some(value) = self.array.get(index)
+                    && value != Value::Nil
+                {
+                    visit((index + 1) as u32, value);
+                }
+            }
+        }
+        if let Some(part) = &self.hash {
+            for entry in part.entries.iter() {
+                if entry.value != Value::Nil
+                    && let Value::Number(number) = entry.key_value()
+                {
+                    let index = number as u32;
+                    if f64::from(index) == number && index >= 1 {
+                        visit(index, entry.value);
+                    }
+                }
+            }
+        }
     }
 
     pub fn metatable(&self) -> Option<TableId> {

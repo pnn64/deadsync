@@ -1,8 +1,8 @@
 //! Shared script state around compiler probes. Actor state has its own capture.
-use deadlib_hash::{FxHashMap, FxHashSet};
+use deadlib_hash::FxHashSet;
 use deadlib_lua::{
-    Error, FunctionId, HostCall, NativeStack, ParserPrototypeId, StringId, TableId, ThreadId,
-    UserdataId, Value, Vm,
+    Error, FunctionId, HostCall, NativeStack, ParserPrototypeId, StringId, TableId, TableSnapshot,
+    ThreadId, UserdataId, Value, Vm,
 };
 use std::sync::{Arc, Mutex};
 
@@ -18,8 +18,11 @@ enum KeptKey {
 }
 
 struct SavedTable {
-    table: Value,
+    table: TableId,
+    snapshot: TableSnapshot,
     entries: Vec<(Value, Value)>,
+    triplets: Option<Vec<(u32, [f64; 3])>>,
+    nested: Option<Vec<[[f64; 3]; 3]>>,
 }
 struct SavedCell {
     function: Value,
@@ -198,15 +201,14 @@ impl Snapshot {
         Ok(())
     }
 
-    fn keep(
-        &mut self,
-        stack: &mut NativeStack<'_, '_>,
+    fn keep_buffered(
         kept: &mut FxHashSet<KeptKey>,
+        to_retain: &mut Vec<Value>,
         value: Value,
-    ) -> Result<(), Error> {
+    ) {
         let key = match value {
             Value::Nil | Value::Boolean(_) | Value::Number(_) | Value::LightUserdata(_) => {
-                return Ok(());
+                return;
             }
             Value::String(id) => KeptKey::String(id),
             Value::Table(id) => KeptKey::Table(id),
@@ -216,15 +218,9 @@ impl Snapshot {
             Value::Native(id) => KeptKey::Native(id),
             Value::ParserPrototype(id) => KeptKey::ParserPrototype(id),
         };
-        if !kept.insert(key) {
-            return Ok(());
+        if kept.insert(key) {
+            to_retain.push(value);
         }
-        self.count = self
-            .count
-            .checked_add(1)
-            .ok_or_else(|| stack.error(b"too many saved script values"))?;
-        stack.push(value)?;
-        stack.raw_set_integer(1, self.count)
     }
 
     fn capture_stack(
@@ -234,18 +230,26 @@ impl Snapshot {
         actors: &[TableId],
         bindings: bool,
     ) -> Result<(), Error> {
-        let mut kept = FxHashSet::default();
+        // Intern static lookup keys before buffering unrooted handles so no GC
+        // allocation happens between collecting `to_retain` and publishing it.
+        let actor_type_key = intern_key(stack, b"__songlua_actor_type")?;
+        let env_target_key = intern_key(stack, b"__songlua_env_target")?;
+        let initial_cap = if bindings { 512 } else { 64 };
+        let mut kept = FxHashSet::with_capacity_and_hasher(initial_cap, Default::default());
+        let mut to_retain = Vec::with_capacity(initial_cap);
         // Actor identities belong to this existing startup snapshot as well as
         // their command functions, even when no global or closure references them.
         for &actor in actors {
-            self.keep(stack, &mut kept, Value::Table(actor))?;
+            Self::keep_buffered(&mut kept, &mut to_retain, Value::Table(actor));
         }
         let globals = stack.value(-10002).unwrap();
-        self.keep(stack, &mut kept, globals)?;
+        Self::keep_buffered(&mut kept, &mut to_retain, globals);
+        Self::keep_buffered(&mut kept, &mut to_retain, actor_type_key);
+        Self::keep_buffered(&mut kept, &mut to_retain, env_target_key);
         let mut functions = Vec::new();
         let mut seen_functions = FxHashSet::default();
         for &value in roots {
-            self.keep(stack, &mut kept, value)?;
+            Self::keep_buffered(&mut kept, &mut to_retain, value);
             // Native host closures own binding data, not Lua upvalue cells.
             if let Value::Function(id) = value
                 && seen_functions.insert(id)
@@ -258,76 +262,63 @@ impl Snapshot {
         };
         let mut seen_tables = FxHashSet::default();
         seen_tables.insert(global_id);
-        let mut targets = vec![globals];
+        let mut targets = vec![global_id];
         if bindings {
             // Resolve every root environment before snapshotting shared bindings.
             for &function in &functions {
-                let target = environment(stack, function)?;
+                let target = environment(stack, function, env_target_key)?;
                 let Value::Table(id) = target else {
                     unreachable!()
                 };
                 if seen_tables.insert(id) {
-                    self.keep(stack, &mut kept, target)?;
-                    targets.push(target);
+                    Self::keep_buffered(&mut kept, &mut to_retain, target);
+                    targets.push(id);
                 }
             }
-            for target in targets {
-                self.save_table(stack, &mut kept, target)?;
+            for target_id in targets {
+                self.save_table(stack, &mut kept, &mut to_retain, target_id)?;
             }
         }
-        let mut namespaces: FxHashMap<TableId, NamespaceEntries> = FxHashMap::default();
-        let mut bytes = Vec::new();
+        let mut seen_protos: FxHashSet<(usize, usize, TableId)> = FxHashSet::default();
+        let mut matched = Vec::new();
         let mut pending = functions;
         while let Some(value) = pending.pop() {
             match value {
-                Value::Function(_) => {
-                    let target = environment(stack, value)?;
-                    self.keep(stack, &mut kept, target)?;
-                    stack.push(value)?;
-                    bytes.clear();
-                    stack.dump(|_, part| {
-                        bytes.extend_from_slice(part);
-                        Ok(0)
-                    })?;
-                    stack.set_top(stack.top() - 1)?;
-                    for namespace in [Some(globals), (target != globals).then_some(target)]
-                        .into_iter()
-                        .flatten()
+                Value::Function(fid) => {
+                    let target = environment(stack, value, env_target_key)?;
+                    Self::keep_buffered(&mut kept, &mut to_retain, target);
+                    let Value::Table(target_id) = target else {
+                        unreachable!()
+                    };
+                    if let Some((prog, proto)) = stack.function_prototype_key(fid)
+                        && seen_protos.insert((prog, proto, target_id))
                     {
-                        let Value::Table(ns_id) = namespace else {
-                            unreachable!()
-                        };
-                        let cached = match namespaces.entry(ns_id) {
-                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(slot) => {
-                                let built = self.read_namespace(stack, &mut kept, namespace)?;
-                                slot.insert(built)
-                            }
-                        };
-                        for &(start, len, entry_value) in &cached.items {
-                            let unseen = match entry_value {
-                                Value::Function(fid) => !seen_functions.contains(&fid),
-                                Value::Table(tid) => !seen_tables.contains(&tid),
-                                _ => false,
-                            };
-                            if !unseen {
-                                continue;
-                            }
-                            let name = &cached.names[start..start + len];
-                            if contains_bytes(&bytes, name) {
-                                self.keep(stack, &mut kept, entry_value)?;
-                                match entry_value {
-                                    Value::Function(fid) => {
-                                        seen_functions.insert(fid);
-                                        pending.push(entry_value);
+                        matched.clear();
+                        stack.visit_function_string_constants(fid, |sid| {
+                            for ns_id in [Some(global_id), (target_id != global_id).then_some(target_id)]
+                                .into_iter()
+                                .flatten()
+                            {
+                                if let Ok(entry_value) = stack.raw_table_get_string(ns_id, sid) {
+                                    match entry_value {
+                                        Value::Function(child_fid)
+                                            if seen_functions.insert(child_fid) =>
+                                        {
+                                            matched.push(entry_value);
+                                        }
+                                        Value::Table(child_tid)
+                                            if seen_tables.insert(child_tid) =>
+                                        {
+                                            matched.push(entry_value);
+                                        }
+                                        _ => {}
                                     }
-                                    Value::Table(tid) => {
-                                        seen_tables.insert(tid);
-                                        pending.push(entry_value);
-                                    }
-                                    _ => {}
                                 }
                             }
+                        });
+                        for entry_value in matched.drain(..) {
+                            Self::keep_buffered(&mut kept, &mut to_retain, entry_value);
+                            pending.push(entry_value);
                         }
                     }
                     stack.push(value)?;
@@ -342,7 +333,7 @@ impl Snapshot {
                         }
                         let captured = stack.value(-1).unwrap();
                         if include {
-                            self.keep(stack, &mut kept, captured)?;
+                            Self::keep_buffered(&mut kept, &mut to_retain, captured);
                             match captured {
                                 Value::Function(fid) if seen_functions.insert(fid) => {
                                     pending.push(captured);
@@ -363,16 +354,14 @@ impl Snapshot {
                     }
                     stack.set_top(stack.top() - 1)?;
                 }
-                Value::Table(_)
-                    if raw_field(stack, value, b"__songlua_actor_type")? == Value::Nil =>
-                {
-                    let table_idx = self.save_table(stack, &mut kept, value)?;
+                Value::Table(tid) if stack.raw_table_get(tid, actor_type_key)? == Value::Nil => {
+                    let table_idx = self.save_table(stack, &mut kept, &mut to_retain, tid)?;
                     for &(_, entry_value) in &self.tables[table_idx].entries {
                         match entry_value {
                             Value::Function(fid) if seen_functions.insert(fid) => {
                                 pending.push(entry_value);
                             }
-                            Value::Table(tid) if seen_tables.insert(tid) => {
+                            Value::Table(child_tid) if seen_tables.insert(child_tid) => {
                                 pending.push(entry_value);
                             }
                             _ => {}
@@ -382,76 +371,54 @@ impl Snapshot {
                 _ => {}
             }
         }
+        let start_index = (self.count as usize) + 1;
+        let new_count = i32::try_from(to_retain.len())
+            .ok()
+            .and_then(|added| self.count.checked_add(added))
+            .ok_or_else(|| stack.error(b"too many saved script values"))?;
+        stack.extend_table_array(self.retained, start_index, &to_retain)?;
+        self.count = new_count;
         Ok(())
-    }
-
-    fn read_namespace(
-        &mut self,
-        stack: &mut NativeStack<'_, '_>,
-        kept: &mut FxHashSet<KeptKey>,
-        table: Value,
-    ) -> Result<NamespaceEntries, Error> {
-        self.keep(stack, kept, table)?;
-        stack.push(table)?;
-        let index = stack.top_offset();
-        stack.push(Value::Nil)?;
-        let mut names = Vec::new();
-        let mut items = Vec::new();
-        while stack.next_table(index)? {
-            let key = stack.value(-2).unwrap();
-            let value = stack.value(-1).unwrap();
-            if matches!(key, Value::String(_))
-                && matches!(value, Value::Function(_) | Value::Table(_))
-            {
-                stack.push(key)?;
-                let name = stack.to_bytes(-1)?.unwrap();
-                if !name.is_empty() {
-                    let start = names.len();
-                    names.extend_from_slice(name);
-                    items.push((start, name.len(), value));
-                }
-                stack.set_top(stack.top() - 1)?;
-            }
-            stack.set_top(stack.top() - 1)?;
-        }
-        stack.set_top(stack.top() - 1)?;
-        Ok(NamespaceEntries { names, items })
-    }
-
-    fn entries(
-        &mut self,
-        stack: &mut NativeStack<'_, '_>,
-        kept: &mut FxHashSet<KeptKey>,
-        table: Value,
-    ) -> Result<Vec<(Value, Value)>, Error> {
-        self.keep(stack, kept, table)?;
-        stack.push(table)?;
-        let index = stack.top_offset();
-        stack.push(Value::Nil)?;
-        let mut entries = Vec::new();
-        while stack.next_table(index)? {
-            let key = stack.value(-2).unwrap();
-            let value = stack.value(-1).unwrap();
-            entries.push((key, value));
-            stack.set_top(stack.top() - 1)?;
-        }
-        stack.set_top(stack.top() - 1)?;
-        Ok(entries)
     }
 
     fn save_table(
         &mut self,
         stack: &mut NativeStack<'_, '_>,
         kept: &mut FxHashSet<KeptKey>,
-        table: Value,
+        to_retain: &mut Vec<Value>,
+        table: TableId,
     ) -> Result<usize, Error> {
-        let entries = self.entries(stack, kept, table)?;
+        Self::keep_buffered(kept, to_retain, Value::Table(table));
+        let mut entries = Vec::new();
+        let snapshot = stack.snapshot_table_entries(table, &mut entries)?;
+        if entries.len() > 16 {
+            kept.reserve(entries.len());
+            to_retain.reserve(entries.len());
+        }
         for &(key, value) in &entries {
-            self.keep(stack, kept, key)?;
-            self.keep(stack, kept, value)?;
+            Self::keep_buffered(kept, to_retain, key);
+            Self::keep_buffered(kept, to_retain, value);
+        }
+        let triplets = snapshot
+            .unpublished_triplets
+            .and_then(|(key, _)| stack.snapshot_unpublished_triplets(table, key));
+        let nested = snapshot
+            .unpublished_nested
+            .and_then(|(key, _)| stack.snapshot_unpublished_nested(table, key));
+        if let Some((key, _)) = snapshot.unpublished_triplets {
+            Self::keep_buffered(kept, to_retain, Value::String(key));
+        }
+        if let Some((key, _)) = snapshot.unpublished_nested {
+            Self::keep_buffered(kept, to_retain, Value::String(key));
         }
         let idx = self.tables.len();
-        self.tables.push(SavedTable { table, entries });
+        self.tables.push(SavedTable {
+            table,
+            snapshot,
+            entries,
+            triplets,
+            nested,
+        });
         Ok(idx)
     }
 
@@ -467,30 +434,14 @@ impl Snapshot {
                 stack.set_upvalue(2, cell.index)?;
                 stack.set_top(1)?;
             }
-            let mut keys = Vec::new();
             for saved in &self.tables {
-                stack.push(saved.table)?;
-                // Collect keys before deleting: do not rely on deleted-key
-                // cursor behavior while the table changes shape.
-                stack.push(Value::Nil)?;
-                keys.clear();
-                while stack.next_table(2)? {
-                    keys.push(stack.value(-2).unwrap());
-                    stack.set_top(stack.top() - 1)?;
-                }
-                // Keys remain reachable from the target until removed; these
-                // raw writes do not invoke Lua or perform a GC step.
-                for &key in &keys {
-                    stack.push(key)?;
-                    stack.push(Value::Nil)?;
-                    stack.set_table(2, true)?;
-                }
-                for &(key, value) in &saved.entries {
-                    stack.push(key)?;
-                    stack.push(value)?;
-                    stack.set_table(2, true)?;
-                }
-                stack.set_top(1)?;
+                stack.restore_table_snapshot(
+                    saved.table,
+                    &saved.snapshot,
+                    &saved.entries,
+                    saved.triplets.as_deref(),
+                    saved.nested.as_deref(),
+                )?;
             }
             Ok(())
         });
@@ -524,51 +475,26 @@ impl Snapshot {
     }
 }
 
-struct NamespaceEntries {
-    names: Vec<u8>,
-    items: Vec<(usize, usize, Value)>,
-}
-
-#[inline]
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    let n = needle.len();
-    if n == 0 || n > haystack.len() {
-        return false;
-    }
-    let first = needle[0];
-    if n == 1 {
-        return haystack.contains(&first);
-    }
-    let last = needle[n - 1];
-    let middle = &needle[1..n - 1];
-    let end = haystack.len() - n;
-    let mut i = 0;
-    while i <= end {
-        let Some(rel) = haystack[i..=end].iter().position(|&b| b == first) else {
-            return false;
-        };
-        i += rel;
-        if haystack[i + n - 1] == last && &haystack[i + 1..i + n - 1] == middle {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn raw_field(stack: &mut NativeStack<'_, '_>, target: Value, name: &[u8]) -> Result<Value, Error> {
-    stack.push(target)?;
+fn intern_key(stack: &mut NativeStack<'_, '_>, name: &[u8]) -> Result<Value, Error> {
     stack.push_bytes(name)?;
-    stack.get_table(-2, true)?;
-    let value = stack.value(-1).unwrap();
-    stack.set_top(stack.top() - 2)?;
-    Ok(value)
+    let key = stack.value(-1).unwrap();
+    stack.set_top(stack.top() - 1)?;
+    Ok(key)
 }
-fn environment(stack: &mut NativeStack<'_, '_>, function: Value) -> Result<Value, Error> {
+
+fn environment(
+    stack: &mut NativeStack<'_, '_>,
+    function: Value,
+    env_target_key: Value,
+) -> Result<Value, Error> {
     stack.push(function)?;
     stack.get_environment(-1)?;
     let env = stack.value(-1).unwrap();
-    let target = raw_field(stack, env, b"__songlua_env_target")?;
+    let target = if let Value::Table(env_id) = env {
+        stack.raw_table_get(env_id, env_target_key)?
+    } else {
+        Value::Nil
+    };
     stack.set_top(stack.top() - 2)?;
     match target {
         Value::Nil => Ok(env),

@@ -297,6 +297,7 @@ impl BakedFrameReset {
             {
                 motion.fields_ver = fields;
             }
+            entry.known.advance_version(actor, ver_before, fields);
         }
         Ok(())
     }

@@ -90,6 +90,7 @@ impl<'a> Replay<'a> {
                     commands: &mut row.actor.message_commands,
                 };
                 let was = self.active[i].is_some();
+                let mut updated = None;
                 super::song_perframes::apply_message_with_pose(
                     runtime,
                     &self.access,
@@ -97,8 +98,11 @@ impl<'a> Replay<'a> {
                     &mut self.active[i],
                     event_seconds,
                     true,
+                    was.then_some(&mut updated),
                 )?;
-                if was {
+                if let Some(state) = updated {
+                    states[i] = state;
+                } else if was {
                     states[i] = self
                         .access
                         .state(&mut runtime.vm, values[i])
@@ -119,6 +123,7 @@ impl<'a> Replay<'a> {
                         self.seen[i] = true;
                         self.started.push(i);
                     }
+                    let mut updated = None;
                     super::song_perframes::apply_message_with_pose(
                         runtime,
                         &self.access,
@@ -126,11 +131,15 @@ impl<'a> Replay<'a> {
                         &mut self.active[i],
                         event_seconds,
                         true,
+                        Some(&mut updated),
                     )?;
-                    states[i] = self
-                        .access
-                        .state(&mut runtime.vm, values[i])
-                        .map_err(|e| e.to_string())?;
+                    states[i] = match updated {
+                        Some(state) => state,
+                        None => self
+                            .access
+                            .state(&mut runtime.vm, values[i])
+                            .map_err(|e| e.to_string())?,
+                    };
                 }
             }
             self.next += 1;
@@ -142,6 +151,7 @@ impl<'a> Replay<'a> {
                 actor: values[i],
                 commands: &mut row.actor.message_commands,
             };
+            let mut updated = None;
             super::song_perframes::apply_message_with_pose(
                 runtime,
                 &self.access,
@@ -149,8 +159,11 @@ impl<'a> Replay<'a> {
                 &mut self.active[i],
                 seconds,
                 true,
+                was.then_some(&mut updated),
             )?;
-            if was {
+            if let Some(state) = updated {
+                states[i] = state;
+            } else if was {
                 states[i] = self
                     .access
                     .state(&mut runtime.vm, values[i])
