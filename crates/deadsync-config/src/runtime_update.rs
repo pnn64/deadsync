@@ -179,6 +179,7 @@ update_config_fn!(pub fn update_srpg_shop_folder(folder: SrpgShopFolder) => set_
 update_config_fn!(pub fn update_enable_boogiestats(enabled: bool) => set_enable_boogiestats);
 update_config_fn!(pub fn update_enable_arrowcloud(enabled: bool) => set_enable_arrowcloud);
 update_config_fn!(pub fn update_enable_golf(enabled: bool) => set_enable_golf);
+update_config_fn!(pub fn update_enable_hard_tech_arena(enabled: bool) => set_enable_hard_tech_arena);
 update_config_fn!(pub fn update_submit_arrowcloud_fails(enabled: bool) => set_submit_arrowcloud_fails);
 update_config_fn!(pub fn update_show_arrowcloud_result_dialogs(enabled: bool) => set_show_arrowcloud_result_dialogs);
 update_config_fn!(pub fn update_share_rips(enabled: bool) => set_share_rips);

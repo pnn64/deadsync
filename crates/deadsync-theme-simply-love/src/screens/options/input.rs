@@ -1212,6 +1212,9 @@ pub(super) fn apply_submenu_choice_delta(
             SubRowId::EnableArrowCloud => {
                 crate::SimplyLoveOnlineConfigRequest::EnableArrowCloud(enabled)
             }
+            SubRowId::EnableHardTechArena => {
+                crate::SimplyLoveOnlineConfigRequest::EnableHardTechArena(enabled)
+            }
             SubRowId::EnableGolf => {
                 let select_music = &mut state.sub[SubmenuKind::SelectMusic];
                 for indices in [

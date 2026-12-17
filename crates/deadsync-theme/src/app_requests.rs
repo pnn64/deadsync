@@ -797,6 +797,7 @@ pub enum OnlineConfigRequest {
     GrooveStatsScoreboxBoards(u8),
     EnableArrowCloud(bool),
     EnableGolf(bool),
+    EnableHardTechArena(bool),
     ArrowCloudRegularBoards(bool),
     ArrowCloudEventBoards(bool),
     SubmitArrowCloudFails(bool),

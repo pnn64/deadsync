@@ -200,6 +200,15 @@ impl App {
             return Ok(());
         }
         let current_screen = self.state.screens.current_screen;
+        if matches!(current_screen, CurrentScreen::Evaluation | CurrentScreen::SelectMusic)
+            && let Some(arena) = self.arena.as_mut()
+            && arena.overlay_visible(current_screen)
+        {
+            if ev.pressed && let Some(side) = arena.input(ev.action) {
+                self.state.shell.screenshot.request(Some(side));
+            }
+            return Ok(());
+        }
         if current_screen == CurrentScreen::Evaluation
             && ev.pressed
             && matches!(

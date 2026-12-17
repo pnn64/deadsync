@@ -90,6 +90,7 @@ pub enum Action {
     SwitchToVersus,
     SwitchToRoutine,
     SwitchToCouple,
+    HardTechArena,
     TestInput,
     ConfigurePads,
     SongSearch,
@@ -307,6 +308,11 @@ pub const ITEM_SWITCH_TO_COUPLE: Item = Item {
     top_label: TextContent::Static("Change Style To"),
     bottom_label: TextContent::Static("Half Couple"),
     action: Action::SwitchToCouple,
+};
+pub const ITEM_HARD_TECH_ARENA: Item = Item {
+    top_label: TextContent::Static("Want to see how the event's going?"),
+    bottom_label: TextContent::Static("Hard Tech Arena Stats"),
+    action: Action::HardTechArena,
 };
 pub const ITEM_TEST_INPUT: Item = Item {
     top_label: TextContent::Static("Feeling salty?"),

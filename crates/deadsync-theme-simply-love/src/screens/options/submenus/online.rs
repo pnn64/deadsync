@@ -131,6 +131,15 @@ pub(in crate::screens::options) const ARROWCLOUD_OPTIONS_ROWS: &[SubRow] = &[
         inline: true,
     },
     SubRow {
+        id: SubRowId::EnableHardTechArena,
+        label: lookup_key("OptionsGrooveStats", "EnableHardTechArena"),
+        choices: &[
+            localized_choice("Common", "No"),
+            localized_choice("Common", "Yes"),
+        ],
+        inline: true,
+    },
+    SubRow {
         id: SubRowId::ArrowCloudSubmitFails,
         label: lookup_key("OptionsGrooveStats", "ArrowCloudSubmitFails"),
         choices: &[
@@ -375,6 +384,14 @@ pub(in crate::screens::options) const ARROWCLOUD_OPTIONS_ITEMS: &[Item] = &[
         help: &[HelpEntry::Paragraph(lookup_key(
             "OptionsGrooveStatsHelp",
             "EnableGolfHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcHardTechArena,
+        name: lookup_key("OptionsGrooveStats", "EnableHardTechArena"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsGrooveStatsHelp",
+            "EnableHardTechArenaHelp",
         ))],
     },
     Item {

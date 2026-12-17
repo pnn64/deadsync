@@ -261,6 +261,7 @@ const fn apply_system_opts(loaded: SystemOptions, cfg: &mut Config) {
     cfg.srpg_shop_folder = loaded.srpg_shop_folder;
     cfg.enable_arrowcloud = loaded.enable_arrowcloud;
     cfg.enable_golf = loaded.enable_golf;
+    cfg.enable_hard_tech_arena = loaded.enable_hard_tech_arena;
     cfg.enable_boogiestats = loaded.enable_boogiestats;
     cfg.groovestats_scorebox_itg = loaded.groovestats_scorebox_itg;
     cfg.groovestats_scorebox_ex = loaded.groovestats_scorebox_ex;

@@ -6,6 +6,7 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-os = { path = "../deadlib-os" }
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-serialize = { path = "../deadlib-serialize" }
 deadlib-image-io = { path = "../deadlib-image-io" }

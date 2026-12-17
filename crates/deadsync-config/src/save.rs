@@ -462,6 +462,7 @@ const fn system_options(cfg: &Config) -> SystemOptions {
         srpg_shop_folder: cfg.srpg_shop_folder,
         enable_arrowcloud: cfg.enable_arrowcloud,
         enable_golf: cfg.enable_golf,
+        enable_hard_tech_arena: cfg.enable_hard_tech_arena,
         enable_boogiestats: cfg.enable_boogiestats,
         groovestats_scorebox_itg: cfg.groovestats_scorebox_itg,
         groovestats_scorebox_ex: cfg.groovestats_scorebox_ex,

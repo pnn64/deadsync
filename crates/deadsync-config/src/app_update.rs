@@ -512,6 +512,10 @@ pub fn set_enable_golf(cfg: &mut Config, enabled: bool) -> bool {
     set_if_changed(&mut cfg.enable_golf, enabled)
 }
 
+pub fn set_enable_hard_tech_arena(cfg: &mut Config, enabled: bool) -> bool {
+    set_if_changed(&mut cfg.enable_hard_tech_arena, enabled)
+}
+
 pub fn set_submit_arrowcloud_fails(cfg: &mut Config, enabled: bool) -> bool {
     set_if_changed(&mut cfg.submit_arrowcloud_fails, enabled)
 }

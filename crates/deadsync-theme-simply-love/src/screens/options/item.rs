@@ -267,6 +267,7 @@ pub enum ItemId {
     AcRegularBoards,
     AcEventBoards,
     AcGolf,
+    AcHardTechArena,
     AcSubmitFails,
     AcResultDialogs,
     AcQrLogin,

@@ -300,6 +300,7 @@ pub struct SystemOptions {
     pub srpg_shop_folder: SrpgShopFolder,
     pub enable_arrowcloud: bool,
     pub enable_golf: bool,
+    pub enable_hard_tech_arena: bool,
     pub enable_boogiestats: bool,
     /// Which `GrooveStats` boards the scorebox cycles through.
     pub groovestats_scorebox_itg: bool,
@@ -384,6 +385,7 @@ impl Default for SystemOptions {
             srpg_shop_folder: SrpgShopFolder::default(),
             enable_arrowcloud: DEFAULT_ENABLE_ARROWCLOUD,
             enable_golf: false,
+            enable_hard_tech_arena: false,
             enable_boogiestats: DEFAULT_ENABLE_BOOGIESTATS,
             groovestats_scorebox_itg: DEFAULT_GROOVESTATS_SCOREBOX_ITG,
             groovestats_scorebox_ex: DEFAULT_GROOVESTATS_SCOREBOX_EX,
@@ -672,6 +674,8 @@ pub fn load_system_options(conf: &SimpleIni, default: SystemOptions) -> SystemOp
     let show_stats_legacy = conf.get("Options", "ShowStats");
     let enable_golf =
         parse_u8_bool_or_default(conf.get("Options", "EnableGolf"), default.enable_golf);
+    let enable_hard_tech_arena =
+        parse_u8_bool_or_default(conf.get("Options", "EnableHardTechArena"), default.enable_hard_tech_arena);
     let boards = load_scorebox_boards(conf, default, enable_golf);
 
     SystemOptions {
@@ -709,6 +713,7 @@ pub fn load_system_options(conf: &SimpleIni, default: SystemOptions) -> SystemOp
             default.enable_arrowcloud,
         ),
         enable_golf,
+        enable_hard_tech_arena,
         enable_boogiestats: parse_u8_bool_or_default(
             conf.get("Options", "EnableBoogieStats"),
             default.enable_boogiestats,
@@ -1069,6 +1074,7 @@ fn load_scorebox_boards(
 pub fn push_system_online_option_lines(content: &mut String, options: SystemOptions) {
     push_bool(content, "EnableArrowCloud", options.enable_arrowcloud);
     push_bool(content, "EnableGolf", options.enable_golf);
+    push_bool(content, "EnableHardTechArena", options.enable_hard_tech_arena);
     // Left out until the player picks, so the default keeps following
     // GrooveStats.
     if let Some(enabled) = options.arrowcloud_regular_boards {
@@ -2856,6 +2862,7 @@ mod tests {
             srpg_shop_folder: SrpgShopFolder::Unlocks,
             enable_arrowcloud: false,
             enable_golf: false,
+            enable_hard_tech_arena: false,
             enable_boogiestats: false,
             groovestats_scorebox_itg: true,
             groovestats_scorebox_ex: true,
@@ -3373,6 +3380,7 @@ mod tests {
                 "DefaultFailType=Immediate\n",
                 "EnableArrowCloud=1\n",
                 "EnableGolf=0\n",
+                "EnableHardTechArena=0\n",
                 "ArrowCloudEventBoards=1\n",
                 "EnableBoogieStats=0\n",
                 "EnableGrooveStats=1\n",
@@ -3858,6 +3866,26 @@ mod tests {
             push_system_online_option_lines(&mut text, options);
             assert_eq!(
                 load_system_options(&ini(&text), defaults).enable_golf,
+                enabled
+            );
+        }
+    }
+
+    #[test]
+    fn hard_tech_arena_defaults_off_and_round_trips_independently() {
+        let defaults = SystemOptions::default();
+        assert!(!defaults.enable_hard_tech_arena);
+        let legacy = ini("[Options]\nSelectMusicShowGolfPars=1\nSelectMusicScoreboxCycleGolf=1\n");
+        assert!(!load_system_options(&legacy, defaults).enable_hard_tech_arena);
+        for enabled in [true, false] {
+            let options = SystemOptions {
+                enable_hard_tech_arena: enabled,
+                ..defaults
+            };
+            let mut text = String::from("[Options]\n");
+            push_system_online_option_lines(&mut text, options);
+            assert_eq!(
+                load_system_options(&ini(&text), defaults).enable_hard_tech_arena,
                 enabled
             );
         }

@@ -436,6 +436,9 @@ pub(super) fn execute_online(request: OnlineConfigRequest) -> bool {
             // Requestline is an ArrowCloud feature and stops with it.
             return before != enabled;
         }
+        Request::EnableHardTechArena(enabled) => {
+            config::runtime_update::update_enable_hard_tech_arena(enabled);
+        }
         Request::EnableGolf(enabled) => {
             if config::runtime::get().enable_golf != enabled {
                 config::runtime_update::update_enable_golf(enabled);

@@ -4,6 +4,7 @@ pub mod ffmpeg_overlay;
 pub mod frame_stats_overlay;
 pub use deadsync_simfile::fuzzy;
 pub mod gamepad_overlay;
+pub mod hard_tech_arena;
 pub mod gs_scorebox;
 pub mod heart_rate;
 pub mod loading_bar;

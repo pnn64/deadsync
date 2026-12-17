@@ -41,6 +41,7 @@ use std::time::Instant;
 
 mod read_wire;
 use read_wire::encode_retrieve_request;
+pub mod hard_tech_arena;
 mod submit_wire;
 pub use read_wire::{
     ArrowCloudLeaderboardEntry, ArrowCloudLeaderboardPane, ArrowCloudLeaderboardsApiResponse,

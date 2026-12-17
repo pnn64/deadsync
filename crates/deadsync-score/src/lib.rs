@@ -21,6 +21,7 @@ pub mod column_judgments;
 pub mod event_progress;
 pub mod ghost;
 pub mod import;
+pub mod hard_tech_arena;
 pub mod itl;
 pub mod leaderboard;
 pub mod local_store;

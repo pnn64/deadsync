@@ -221,6 +221,7 @@ pub enum SubRowId {
     ArrowCloudRegularBoards,
     ArrowCloudEventBoards,
     EnableGolf,
+    EnableHardTechArena,
     ArrowCloudSubmitFails,
     ArrowCloudResultDialogs,
     ArrowCloudQrLogin,

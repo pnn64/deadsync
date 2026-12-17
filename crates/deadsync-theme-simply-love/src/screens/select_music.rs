@@ -1714,6 +1714,8 @@ pub struct State {
     lobby_overlay: lobby_overlay::OverlayState,
     sync_overlay: SyncOverlayState,
     pack_sync_overlay: crate::screens::pack_sync::OverlayState,
+    pub hard_tech_arena_enabled: bool,
+    pub hard_tech_arena_requested: bool,
     pub test_input_overlay_visible: bool,
     test_input_overlay: test_input::State,
     pub pad_config_overlay_visible: bool,
@@ -4234,6 +4236,8 @@ pub fn init(init_view: SelectMusicInitView) -> State {
         lobby_overlay: lobby_overlay::OverlayState::Hidden,
         sync_overlay: SyncOverlayState::Hidden,
         pack_sync_overlay: crate::screens::pack_sync::OverlayState::Hidden,
+        hard_tech_arena_enabled: false,
+        hard_tech_arena_requested: false,
         test_input_overlay_visible: false,
         test_input_overlay: test_input::State::default(),
         pad_config_overlay_visible: false,
@@ -4492,6 +4496,8 @@ pub fn init_placeholder() -> State {
         lobby_overlay: lobby_overlay::OverlayState::Hidden,
         sync_overlay: SyncOverlayState::Hidden,
         pack_sync_overlay: crate::screens::pack_sync::OverlayState::Hidden,
+        hard_tech_arena_enabled: false,
+        hard_tech_arena_requested: false,
         test_input_overlay_visible: false,
         test_input_overlay: test_input::State::default(),
         pad_config_overlay_visible: false,
@@ -5568,6 +5574,9 @@ fn build_select_music_menu(state: &State) -> select_music_menu::MenuLists {
         standalone.push(select_music_menu::ITEM_SWITCH_PROFILE);
     }
     standalone.push(select_music_menu::ITEM_SONG_SEARCH);
+    if state.hard_tech_arena_enabled {
+        standalone.push(select_music_menu::ITEM_HARD_TECH_ARENA);
+    }
     if has_song_selected {
         standalone.push(select_music_menu::ITEM_PRACTICE_MODE);
         standalone.push(select_music_menu::ITEM_SHOW_LEADERBOARD);
@@ -7720,12 +7729,46 @@ const fn set_steps_index_for_side(
     }
 }
 
-#[inline(always)]
+pub const fn arena_joined_sides(state: &State) -> [bool; 2] {
+    state.session.joined
+}
+
+pub fn hard_tech_arena_selection(
+    state: &State,
+    cmod: [bool; 2],
+) -> Option<(bool, [Option<u32>; 2])> {
+    use deadsync_score::hard_tech_arena::{PACK, cmod_penalty};
+    if !preview_hotkey_allowed(state) {
+        return None;
+    }
+    let Some(song) = focused_song(state)
+        .filter(|song| deadsync_simfile::event_intro::song_pack_group(song) == Some(PACK))
+    else {
+        return Some((false, [None; 2]));
+    };
+    let penalties = std::array::from_fn(|i| {
+        if !cmod[i] {
+            return None;
+        }
+        let hash = selected_chart_hash(state, song, profile_data::player_side_for_index(i))?;
+        cmod_penalty(hash)
+    });
+    Some((true, penalties))
+}
+
 fn selected_chart_hash_for_side(
     state: &State,
     song: &SongData,
     side: profile_data::PlayerSide,
 ) -> Option<String> {
+    selected_chart_hash(state, song, side).map(str::to_owned)
+}
+
+fn selected_chart_hash<'a>(
+    state: &State,
+    song: &'a SongData,
+    side: profile_data::PlayerSide,
+) -> Option<&'a str> {
     let target_chart_type = state.session.play_style.chart_type();
     let steps_index = steps_index_for_side(
         state.session.play_style,
@@ -7734,7 +7777,7 @@ fn selected_chart_hash_for_side(
         state.p2_selected_steps_index,
     );
     song.chart_for_steps_index(target_chart_type, steps_index)
-        .map(|c| c.short_hash.clone())
+        .map(|c| c.short_hash.as_str())
 }
 
 fn show_leaderboard_overlay(state: &mut State) {
@@ -10111,6 +10154,11 @@ fn dispatch_menu_action(
         }
         select_music_menu::Action::SwitchToCouple => {
             switch_two_player_style(state, profile_data::PlayStyle::Couple);
+            ThemeEffect::None
+        }
+        select_music_menu::Action::HardTechArena => {
+            hide_select_music_menu(state);
+            state.hard_tech_arena_requested = true;
             ThemeEffect::None
         }
         select_music_menu::Action::TestInput => {
@@ -15620,6 +15668,22 @@ mod tests {
                 .iter()
                 .any(|item| item.action == super::select_music_menu::Action::SrpgShop)
         );
+    }
+
+    #[test]
+    fn hard_tech_arena_menu_is_opt_in() {
+        use super::select_music_menu::Action;
+        let mut state = init_placeholder();
+        let has_item = |state: &super::State| {
+            super::build_select_music_menu(state).standalone.iter()
+                .any(|item| matches!(item.action, Action::HardTechArena))
+        };
+        assert!(!has_item(&state));
+        state.hard_tech_arena_enabled = true;
+        assert!(has_item(&state));
+        let _ = super::dispatch_menu_action(&mut state, Action::HardTechArena, profile_data::PlayerSide::P2);
+        assert!(state.hard_tech_arena_requested);
+        assert!(state.select_music_menu.is_hidden());
     }
 
     #[test]

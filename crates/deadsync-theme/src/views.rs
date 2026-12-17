@@ -11,6 +11,18 @@ use deadsync_rules::timing::{
     ArrowTimingStats, HistogramMs, ScatterPoint, TimingStats, WindowCounts,
 };
 pub use deadsync_score::Grade;
+
+/// Presentation data only. Profile identities and ArrowCloud keys stay in the shell.
+pub struct HardTechArenaView<'a> {
+    pub state: &'a deadsync_score::hard_tech_arena::State,
+    pub timer: deadsync_score::hard_tech_arena::Timer,
+    pub error: Option<&'a str>,
+    pub warning: Option<(&'a str, f32)>,
+    pub penalty: Option<u32>,
+    pub page: Option<usize>,
+    pub page_elapsed: f32,
+    pub play: Option<&'a deadsync_score::hard_tech_arena::Play>,
+}
 pub use deadsync_score::stage_stats::StageLifeTimeline;
 use deadsync_score::{
     CachedPlayerLeaderboardData, ColumnJudgmentList, GrooveStatsEvalState, ItlEvalState,

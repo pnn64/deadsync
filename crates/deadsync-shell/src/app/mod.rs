@@ -15,6 +15,7 @@ mod play_route_tests;
 mod evaluation_views;
 mod gameplay_actions;
 mod graphics;
+mod hard_tech_arena;
 mod input_routing;
 mod live_case;
 mod lobby_views;
@@ -1776,6 +1777,7 @@ pub struct App {
     /// The reader's noteskin for the Content Browser's chart preview.
     browser_skin: browser_skin::Service,
     dynamic_media: DynamicMedia,
+    arena: Option<Box<hard_tech_arena::Runtime>>,
     /// Lazily started after the opt-in feature first receives data. The single
     /// bounded worker decodes off the frame thread and fixed texture keys bound
     /// registry growth for the app lifetime.
@@ -3286,6 +3288,9 @@ impl App {
                 song.title, finish.restart, payload_source, finish.payload_ms,
             );
         }
+        if !finish.lua_reload && let Some(arena) = self.arena.as_mut() {
+            arena.start(&gs);
+        }
         if !finish.restart && !finish.lua_reload {
             let side = crate::requestline::requests_side();
             // The requests profile's chart; another player's in versus.
@@ -3626,6 +3631,13 @@ impl App {
             deadsync_profile_gameplay::itl_current_score_hundredths_from_runtime(gameplay, player)
         });
         scores::submit_arrowcloud_payloads_from_gameplay(gameplay, pack_group);
+    }
+
+    fn finalize_gameplay_scores(&mut self, gameplay: &GameplayState) {
+        Self::execute_evaluation_score_runtime(&gameplay.stage, &gameplay.pack_group);
+        if let Some(arena) = self.arena.as_mut() {
+            arena.finish(&gameplay.stage);
+        }
     }
 
     fn retry_evaluation_submissions(&self) -> bool {
@@ -5012,6 +5024,9 @@ impl App {
             self.drive_smx_player_options_lights(delta_time, frame_policy.smx);
         }
         self.state.shell.interaction.update_message(redraw_started);
+        if self.frame_config.enable_hard_tech_arena || self.arena.is_some() {
+            self.sync_hard_tech_arena();
+        }
         if work_caps & frame_work::ONLINE_VIEW != 0 {
             self.sync_active_online_runtime_view(redraw_started);
         }
@@ -5790,6 +5805,7 @@ impl App {
             option_previews: option_previews::Service::default(),
             browser_skin: browser_skin::Service::default(),
             dynamic_media: DynamicMedia::new(),
+            arena: None,
             arrowcloud_result_dialog: None,
             arrowcloud_result_ready_scratch: Vec::with_capacity(MAX_PLAYERS),
             audio,
@@ -8584,6 +8600,13 @@ impl App {
             }
         }
 
+        if let Some(arena) = &self.arena {
+            arena.draw(
+                &mut actors,
+                self.state.screens.current_screen,
+                &self.state.screens.select_music_state,
+            );
+        }
         self.push_frame_stats_overlay(&mut actors);
 
         // Bottom-corner build watermark so videos / screenshots always
@@ -9939,7 +9962,7 @@ impl App {
         {
             crate::gameplay_runtime::exit(&mut gameplay, &mut self.state.screens.gameplay_telemetry);
             self.update_combo_carry_from_gameplay(&gameplay);
-            Self::execute_evaluation_score_runtime(&gameplay.stage, &gameplay.pack_group);
+            self.finalize_gameplay_scores(&gameplay);
             let stage = Self::gameplay_stage_result(&gameplay.stage);
             let failed =
                 stage_stats::all_players_failed(&stage, gameplay.setup.session.joined_sides);
@@ -10244,7 +10267,7 @@ impl App {
                 self.update_combo_carry_from_gameplay(&gameplay_results);
                 course_display_carry = Some(gameplay_results.course_display_carry());
                 let color_idx = gameplay_results.active_color_index();
-                Self::execute_evaluation_score_runtime(&gameplay_results.stage, &gameplay_results.pack_group);
+                self.finalize_gameplay_scores(&gameplay_results);
                 let config = config::runtime::get();
                 let stage = Self::gameplay_stage_result(&gameplay_results.stage);
                 let evaluation_stage = EvaluationStage::from_gameplay_result(&gameplay_results.stage.gameplay, &stage);
@@ -10678,7 +10701,7 @@ impl App {
                 |gs| gs.gameplay.active_color_index(),
             );
             if let Some(gameplay) = gameplay_results.as_ref() {
-                Self::execute_evaluation_score_runtime(&gameplay.stage, &gameplay.pack_group);
+                self.finalize_gameplay_scores(gameplay);
             }
             let in_course_run = self.state.session.course_run.is_some();
             self.state.screens.evaluation_origin = if in_course_run {

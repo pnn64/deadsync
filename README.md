@@ -410,6 +410,27 @@ automatic approval. This result is never saved against the chart hash, since
 the Lua files can change independently of the notes. Other submission rules
 (such as autoplay, disqualifying modifiers, and course eligibility) still apply.
 
+### Hard Tech Arena
+
+Enable **ArrowCloud** and **Enable Hard Tech Arena** in **Options > Online
+Score Services > ArrowCloud Options**. The event switch defaults to off.
+Each player needs a linked, non-guest profile and event registration.
+Starting a chart from the **Hard Tech Arena** pack can start a two-hour set,
+even if you fail or use an ineligible modifier. Check your settings first.
+
+Select Music shows the timer, cooldown, scores and any CMod penalty. Open
+**Hard Tech Arena Stats** in the sort menu to compare sets and overall passes.
+After a counted pass and successful ArrowCloud upload, evaluation opens the
+song breakdown. Each player can use Left/Right to change pages, Select to
+take a screenshot and Start to dismiss their own panel.
+
+Each set keeps the best five distinct chart hashes. Event score adds the
+best set to the five best passes across the event. The EX bonus is up to 20%
+of difficulty after any CMod deduction. GrooveStats eligibility applies.
+Keep Decents and Way Offs enabled and avoid Left, Right and shuffle variants.
+ArrowCloud determines whether an attempt counts and when the next set opens.
+The integration is scheduled through February 9, 2027, local time.
+
 ### Golf extras
 
 Golf features are optional and disabled by default. First enable

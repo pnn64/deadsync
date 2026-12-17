@@ -1687,6 +1687,26 @@ fn online_enable_choice_persists_before_reinitializing_services() {
 }
 
 #[test]
+fn hard_tech_arena_switch_is_independent_of_golf() {
+    let assets = AssetManager::new();
+    let mut state = init_with_config(config::app_config::Config::default());
+    state.view = OptionsView::Submenu(SubmenuKind::ArrowCloud);
+    select_visible_row(&mut state, SubmenuKind::ArrowCloud, SubRowId::EnableHardTechArena);
+    for (delta, expected) in [(1, true), (-1, false)] {
+        let effect = apply_submenu_choice_delta(&mut state, &assets, delta, NavWrap::Clamp).unwrap();
+        assert!(matches!(
+            effect,
+            ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::Config(
+                crate::SimplyLoveConfigRequest::Online(
+                    crate::SimplyLoveOnlineConfigRequest::EnableHardTechArena(value)
+                )
+            )) if value == expected
+        ));
+        assert!(!golf_features_enabled(&state));
+    }
+}
+
+#[test]
 fn golf_master_switch_reveals_options_and_preserves_saved_selections() {
     let assets = AssetManager::new();
     let mut state = init_with_config(config::app_config::Config {
