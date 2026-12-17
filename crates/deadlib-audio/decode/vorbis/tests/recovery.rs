@@ -80,10 +80,16 @@ fn suffix<R: Read + Seek>(reader: &mut OggLinearReader<R>, expected: &[Vec<f32>]
 
 #[test]
 fn vlc_rounded_page_keeps_pcm_and_exact_seek_anchors() {
-    // Reproduce the 63/64/63 timestamps and empty EOS from Mr. Electron
-    // using the bundled stereo packets. Padding forces the sparse path.
+    // Mr. Electron rounds up, Din Don Dan rounds down. Both have an empty EOS.
+    for (origin, rounded) in [(63, 64), (64, 63)] {
+        check_vlc_rounded_page(origin, rounded);
+    }
+}
+
+fn check_vlc_rounded_page(origin: u64, rounded: u64) {
+    // Use the bundled stereo packets. Padding forces the sparse path.
     let (packets, ends) = vectors::raw(vectors::FILES[0]);
-    let make = |encoder: &[u8], extra: u64| {
+    let make = |encoder: &[u8], page_offset: u64| {
         let mut writer = ogg::PacketWriter::with_options(
             Vec::new(),
             947,
@@ -106,14 +112,14 @@ fn vlc_rounded_page_keeps_pcm_and_exact_seek_anchors() {
             if i != 0 {
                 writer.write_packet(&padding, 0, false).unwrap();
             }
-            let gp = end + 63 + if i == 2 { extra } else { 0 };
+            let gp = end + if i == 2 { page_offset } else { origin };
             writer.write_packet(&packets[3 + i], gp, false).unwrap();
             if i != 0 {
                 writer.flush_page().unwrap();
             }
         }
         writer
-            .write_packet(&[], ends.last().unwrap() + 63, true)
+            .write_packet(&[], ends.last().unwrap() + origin, true)
             .unwrap();
         writer.into_inner()
     };
@@ -122,8 +128,12 @@ fn vlc_rounded_page_keeps_pcm_and_exact_seek_anchors() {
         ..SeekOptions::default()
     };
     let vlc = b"ENCODER=VLC media player";
-    let bytes = make(vlc, 1);
-    for bad in [make(vlc, 2), make(b"ENCODER=other", 1)] {
+    let bytes = make(vlc, rounded);
+    for bad in [
+        make(vlc, origin - 2),
+        make(vlc, origin + 2),
+        make(b"ENCODER=other", rounded),
+    ] {
         assert!(VorbisIndex::read(&mut Cursor::new(bad), options).is_err());
     }
     let clean = fixture(0, vectors::Tail::Audio);
@@ -133,7 +143,7 @@ fn vlc_rounded_page_keeps_pcm_and_exact_seek_anchors() {
         .ok()
         .unwrap();
     assert_eq!(indexed.selected().end, linear.selected().end);
-    assert_eq!(linear.selected().end.emitted_start_granule, 63);
+    assert_eq!(linear.selected().end.emitted_start_granule, origin);
     while indexed.read_next(|_| {}).unwrap() {}
     while linear.read_packet_timed(|_| {}).unwrap() {}
     assert_eq!(linear.position(), expected[0].len() as u64);

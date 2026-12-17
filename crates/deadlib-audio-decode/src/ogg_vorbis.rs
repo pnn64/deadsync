@@ -534,7 +534,7 @@ mod tests {
                     previous_preview_start(shifted_file.path(), seconds, rate)
                 );
             }
-            compare_reference_pcm(shifted_file.path(), &expected_pcm, channels, OFFSET, false);
+            compare_reference_pcm(shifted_file.path(), &expected_pcm, channels, OFFSET, 0);
 
             // Missing EOS recovery must keep the same initial origin rather
             // than treating it as extra decoded samples.
@@ -558,7 +558,13 @@ mod tests {
     }
 
     #[cfg(feature = "reference-tests")]
-    fn compare_reference_pcm(path: &Path, pcm: &[i16], channels: usize, offset: u64, vlc: bool) {
+    fn compare_reference_pcm(
+        path: &Path,
+        pcm: &[i16],
+        channels: usize,
+        offset: u64,
+        vlc_shift: i64,
+    ) {
         use symphonia::core::audio::{Audio, GenericAudioBufferRef};
         use symphonia::core::codecs::audio::AudioDecoderOptions;
 
@@ -581,12 +587,11 @@ mod tests {
             }
             let pts = packet.pts.get() + packet.trim_start.get() as i64;
             let expected = (offset + position as u64) as i64;
-            // Symphonia follows a rounded VLC timestamp for one page and
-            // trims a frame when the clock returns. Compare its surviving
-            // samples at their packet offsets. FFmpeg checks every frame.
-            let rounded = vlc && pts == expected + 1;
-            if !rounded {
-                assert_eq!(pts, expected);
+            // Symphonia starts each page at the previous VLC timestamp and
+            // trims a frame whenever the offset drops from 64 to 63. That
+            // can happen on entry to a rounded page or on return from it.
+            if pts != expected {
+                assert_eq!(pts, expected + vlc_shift);
             }
             assert_eq!(frames as u64, packet.dur.get());
             for channel in 0..channels {
@@ -600,7 +605,8 @@ mod tests {
                 }
             }
             position += frames;
-            if rounded && packet.trim_end.get() == 1 {
+            // Skip only the missing interior sample. FFmpeg checks every frame.
+            if vlc_shift != 0 && packet.trim_end.get() == 1 && position * channels < pcm.len() {
                 position += 1;
             }
         }
@@ -639,12 +645,21 @@ mod tests {
             file_length_seconds(&path).unwrap(),
             (frames as f64 / rate) as f32
         );
-        let vlc = index.streams()[0]
+        let stream = &index.streams()[0];
+        let vlc = stream
             .info
             .metadata
             .values(b"ENCODER")
             .any(|value| value.eq_ignore_ascii_case(b"VLC media player"));
-        compare_reference_pcm(&path, &pcm, channels, offset, vlc);
+        let quarter = (stream.info.identification.block_sizes[0] / 4) as u64;
+        let vlc_shift = if vlc && offset == quarter {
+            -1
+        } else if vlc && offset + 1 == quarter {
+            1
+        } else {
+            0
+        };
+        compare_reference_pcm(&path, &pcm, channels, offset, vlc_shift);
 
         let reference = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
@@ -674,10 +689,19 @@ mod tests {
                 pcm[start..end]
             );
             let seconds = target as f64 / rate;
-            assert_eq!(
-                snap_start_forward_to_packet(&path, seconds).unwrap(),
-                previous_preview_start(&path, seconds, rate)
-            );
+            // Sparse previews must match the full packet index exactly.
+            // Symphonia may still report the original rounded page clock.
+            let actual = snap_start_forward_to_packet(&path, seconds).unwrap();
+            let priming = stream.priming_frames();
+            let cut = ((seconds * rate).ceil() as u64).saturating_sub(priming);
+            let indexed = stream.packet_start_at_or_after(cut).unwrap();
+            assert_eq!(actual, indexed.map(|f| (f + priming) as f64 / rate));
+            let previous = previous_preview_start(&path, seconds, rate);
+            if previous != actual {
+                assert_ne!(vlc_shift, 0);
+                let frame = (indexed.unwrap() + priming) as i64;
+                assert_eq!(previous, Some((frame + vlc_shift) as f64 / rate));
+            }
         }
         eprintln!(
             "{}: {frames} PCM frames, offset {offset}, {rate} Hz; max FFmpeg i16 difference {max_difference}",

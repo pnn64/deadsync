@@ -1063,8 +1063,11 @@ impl<R: Read + Seek> OggLinearReader<R> {
         } else {
             let search = self.prefix_end_page.unwrap().offset..self.physical_len;
             let decoder = &mut self.decoder;
+            // Bisection compares stored granules. A rounded-down page at gp
+            // actually ends one frame past the target, so seek from its predecessor.
+            let limit = gp - u64::from(stream.rounded_down(gp));
             let anchor = self.pages.inspect_source(|source| -> Result<_, Error> {
-                let Some(base) = container::find_granule(source, search, serial, gp)? else {
+                let Some(base) = container::find_granule(source, search, serial, limit)? else {
                     return Ok(None);
                 };
                 if base.header.is_eos() {

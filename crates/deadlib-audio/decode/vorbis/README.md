@@ -99,9 +99,9 @@ before emitting PCM; later granules and EOS padding remain validated. By
 default the Appendix A.2 framing requirement remains strict, as it does in the
 incremental streaming decoder.
 With that option, retained playback also handles VLC-tagged streams whose
-origin is one frame below a quarter of the short block size. Interior pages
-can round up by one frame to the quarter-block boundary. Seek anchors and
-preview cuts use the packet overlap clock, and EOS retains its original trim.
+origin is a quarter of the short block size or one frame below it. Interior
+page timestamps can alternate between those two offsets. Playback, seeks and
+preview cuts use the first offset throughout, and EOS retains its original trim.
 
 DeadSync sets `SeekOptions::clamp_eos_seconds` to 105 for R21-patched songs.
 An exact match on the final timestamp triggers a full packet index. The index

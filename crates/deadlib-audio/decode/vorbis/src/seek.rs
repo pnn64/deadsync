@@ -148,6 +148,13 @@ struct SeekMark {
     raw_end: u64,
 }
 
+#[derive(Clone, Copy)]
+enum VlcRounding {
+    None,
+    Up,
+    Down,
+}
+
 pub struct SeekStream {
     pub info: StreamInfo,
     pub end: StreamEnd,
@@ -156,27 +163,34 @@ pub struct SeekStream {
     /// True when the declared endpoint needs the explicit cross-packet policy.
     pub extended_end_trim: bool,
     origin: i128,
-    vlc_rounding: bool,
+    vlc_rounding: VlcRounding,
     setup_packet: Vec<u8>,
     marks: Vec<SeekMark>,
     packet_modes: Vec<u8>,
     first_audio: Option<u64>,
 }
 impl SeekStream {
+    fn rounded_down(&self, gp: u64) -> bool {
+        matches!(self.vlc_rounding, VlcRounding::Down)
+            && gp != UNKNOWN_GRANULE_POSITION
+            && (gp + 1).is_multiple_of((self.info.identification.block_sizes[0] / 4) as u64)
+    }
+
     // Overlaps are sums of quarter blocks, so every untrimmed page ends
     // on the same grid relative to the origin. VLC can mark a page at
-    // the exact quarter-block boundary instead of one frame below it.
+    // either the exact quarter-block boundary or one frame below it.
     // Normalize seek anchors as well as validation, never EOS padding or
     // the original headers used to verify the source.
     fn timing_header(&self, mut header: container::PageHeader) -> container::PageHeader {
-        if self.vlc_rounding
-            && !header.is_eos()
-            && header.granule_position != 0
-            && header
-                .granule_position
-                .is_multiple_of((self.info.identification.block_sizes[0] / 4) as u64)
-        {
+        let gp = header.granule_position;
+        if header.is_eos() || gp == 0 {
+            return header;
+        }
+        let quarter = (self.info.identification.block_sizes[0] / 4) as u64;
+        if matches!(self.vlc_rounding, VlcRounding::Up) && gp.is_multiple_of(quarter) {
             header.granule_position -= 1;
+        } else if self.rounded_down(gp) {
+            header.granule_position += 1;
         }
         header
     }
@@ -514,7 +528,7 @@ impl IndexBuilder {
                 end_padding_frames: 0,
                 extended_end_trim: false,
                 origin: 0,
-                vlc_rounding: false,
+                vlc_rounding: VlcRounding::None,
                 setup_packet: Vec::new(),
                 marks: Vec::new(),
                 packet_modes: Vec::new(),
@@ -634,13 +648,21 @@ impl IndexBuilder {
                     if raw_end != 0 && end > raw_end {
                         let offset = end - raw_end;
                         state.timing.origin = Some(offset as i128);
-                        stream.vlc_rounding = offset + 1 == (block_sizes[0] / 4) as u64
+                        let quarter = (block_sizes[0] / 4) as u64;
+                        if (offset == quarter || offset + 1 == quarter)
                             && options.seek_behavior == SeekBehavior::Retained
                             && stream
                                 .info
                                 .metadata
                                 .values(b"ENCODER")
-                                .any(|value| value.eq_ignore_ascii_case(b"VLC media player"));
+                                .any(|value| value.eq_ignore_ascii_case(b"VLC media player"))
+                        {
+                            stream.vlc_rounding = if offset == quarter {
+                                VlcRounding::Down
+                            } else {
+                                VlcRounding::Up
+                            };
+                        }
                     }
                 }
                 // A patched timestamp must not crop every packet on its
