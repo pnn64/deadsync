@@ -51,7 +51,7 @@ fn stage_plans(song: &Arc<SongData>, count: usize) -> Vec<CourseStagePlan> {
     (0..count)
         .map(|i| CourseStagePlan {
             song: Arc::clone(song),
-            chart_hash: song.charts[0].short_hash.clone(),
+            chart_index: 0,
             modifiers: format!("stage-{i}"),
             gain_seconds: 10.0,
             gain_lives: 1,
@@ -115,12 +115,12 @@ fn startup_uses_resolved_game_stages_and_retains_course_metadata() {
     let modifier_pointer = selection.stages[0].modifiers.as_ptr();
     let score_pointer = selection.score_hash.as_ptr();
     let difficulty_pointer = selection.course_difficulty_name.as_ptr();
-    // Missing hashes remain skippable without changing surviving payloads.
+    // Missing charts remain skippable without changing surviving payloads.
     selection.stages.insert(
         0,
         CourseStagePlan {
             song: song.clone(),
-            chart_hash: "missing".into(),
+            chart_index: usize::MAX,
             modifiers: "unresolved".into(),
             gain_seconds: 1.0,
             gain_lives: 99,
@@ -206,7 +206,7 @@ fn startup_skips_unresolved_stages_and_stops_at_the_first_load_failure() {
     let kind = "dance-routine";
     let (song, parsed) = partner_song(kind);
     let mut unresolved = plan(&song, 1);
-    unresolved.stages[0].chart_hash = "missing".into();
+    unresolved.stages[0].chart_index = usize::MAX;
     for selection in [plan(&song, 0), unresolved] {
         assert!(
             CourseRun::prepare(selection, kind, |_, _, _| panic!(

@@ -197,7 +197,7 @@ fn course_stage_runtime_from_plan(
 ) -> Option<CourseStageRuntime> {
     let steps_idx = plan
         .song
-        .steps_index_for_chart_hash(chart_type, plan.chart_hash.as_str())?;
+        .steps_index_for_chart_index(chart_type, plan.chart_index)?;
     Some(CourseStageRuntime {
         song: plan.song,
         steps_index: [steps_idx; MAX_PLAYERS],

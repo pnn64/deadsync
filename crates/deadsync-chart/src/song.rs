@@ -592,6 +592,30 @@ impl SongData {
             .and_then(|chart| chart.music_path.as_ref())
     }
 
+    /// Translate a catalog index to the standard difficulty slot or sorted edit slot.
+    #[must_use]
+    pub fn steps_index_for_chart_index(&self, chart_type: &str, index: usize) -> Option<usize> {
+        let chart = self.charts.get(index)?;
+        if !chart.chart_type.eq_ignore_ascii_case(chart_type) {
+            return None;
+        }
+        if chart.difficulty.eq_ignore_ascii_case("edit") {
+            return Some(self.edit_steps_index(chart_type, index));
+        }
+        standard_difficulty_index(&chart.difficulty)
+    }
+
+    fn edit_steps_index(&self, chart_type: &str, target_index: usize) -> usize {
+        let rank = self
+            .charts
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| is_edit_chart(candidate, chart_type))
+            .filter(|(index, _)| self.edit_chart_index_cmp(*index, target_index).is_lt())
+            .count();
+        STANDARD_DIFFICULTY_COUNT + rank
+    }
+
     #[must_use]
     pub fn steps_index_for_chart_hash(&self, chart_type: &str, chart_hash: &str) -> Option<usize> {
         let mut matching_type = self
@@ -619,14 +643,7 @@ impl SongData {
                         best
                     }
                 });
-            let rank = self
-                .charts
-                .iter()
-                .enumerate()
-                .filter(|(_, candidate)| is_edit_chart(candidate, chart_type))
-                .filter(|(index, _)| self.edit_chart_index_cmp(*index, target_index).is_lt())
-                .count();
-            return Some(STANDARD_DIFFICULTY_COUNT + rank);
+            return Some(self.edit_steps_index(chart_type, target_index));
         }
         None
     }
@@ -1198,6 +1215,17 @@ mod tests {
             song.steps_index_for_chart_hash("dance-single", "duplicate"),
             Some(STANDARD_DIFFICULTY_COUNT + 1)
         );
+        for (index, chart) in song.charts.iter().enumerate() {
+            let slot = song
+                .steps_index_for_chart_index("dance-single", index)
+                .unwrap();
+            assert!(std::ptr::eq(
+                song.chart_for_steps_index("dance-single", slot).unwrap(),
+                chart
+            ));
+        }
+        assert_eq!(song.steps_index_for_chart_index("dance-double", 0), None);
+        assert_eq!(song.steps_index_for_chart_index("dance-single", 99), None);
     }
 
     #[test]

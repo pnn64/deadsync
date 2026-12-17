@@ -93,7 +93,6 @@ impl CoursePreparation {
 /// Resolved gameplay stages and numeric facts for one retained course rating.
 pub struct PreparedCourseRating {
     pub stages: Vec<CourseStagePlan>,
-    chart_indices: Vec<usize>,
     pub totals: CourseTotals,
     pub rated_entry_count: usize,
     pub course_meter: Option<u32>,
@@ -107,8 +106,7 @@ impl PreparedCourseRating {
     pub fn charts(&self) -> impl Iterator<Item = (&SongData, &ChartData)> {
         self.stages
             .iter()
-            .zip(&self.chart_indices)
-            .map(|(stage, &index)| (stage.song.as_ref(), &stage.song.charts[index]))
+            .map(|stage| (stage.song.as_ref(), &stage.song.charts[stage.chart_index]))
     }
 }
 
@@ -529,7 +527,6 @@ impl CourseResolver {
         mut on_stage: impl FnMut(&SongData, &ChartData, usize),
     ) -> Option<PreparedCourseRating> {
         let mut stages = Vec::with_capacity(course.entries.len());
-        let mut chart_indices = Vec::with_capacity(course.entries.len());
         let mut totals = CourseTotals::default();
         let mut rated_entry_count = 0usize;
         let mut meter_sum = 0u32;
@@ -550,19 +547,12 @@ impl CourseResolver {
             total_length_seconds = total_length_seconds.saturating_add(len.max(0));
             push_song_bpm_range(&mut min_bpm, &mut max_bpm, song_data);
             let entry_index = stages.len();
-            chart_indices.push(stage.chart_index);
-            stages.push(CourseStagePlan {
-                song: song_data.clone(),
-                chart_hash: chart.short_hash.clone(),
-                modifiers: stage.modifiers,
-                gain_seconds: stage.gain_seconds,
-                gain_lives: stage.gain_lives,
-            });
             add_chart_totals(&mut totals, chart);
             rated_entry_count = rated_entry_count.saturating_add(1);
             meter_sum = meter_sum.saturating_add(chart.meter);
             meter_count = meter_count.saturating_add(1);
             on_stage(song_data, chart, entry_index);
+            stages.push(stage);
         }
 
         let explicit_meter = course_meter(course, difficulty)
@@ -580,7 +570,6 @@ impl CourseResolver {
         });
         Some(PreparedCourseRating {
             stages,
-            chart_indices,
             totals,
             rated_entry_count,
             course_meter,
@@ -604,16 +593,7 @@ impl CourseResolver {
         }
         let resolved = self.resolved_stages(path, course, difficulty, seed);
         let mut stages = Vec::with_capacity(course.entries.len());
-        for stage in resolved {
-            let chart = &stage.song.charts[stage.chart_index];
-            stages.push(CourseStagePlan {
-                song: stage.song.clone(),
-                chart_hash: chart.short_hash.clone(),
-                modifiers: stage.modifiers,
-                gain_seconds: stage.gain_seconds,
-                gain_lives: stage.gain_lives,
-            });
-        }
+        stages.extend(resolved);
         (!stages.is_empty()).then_some(stages)
     }
 

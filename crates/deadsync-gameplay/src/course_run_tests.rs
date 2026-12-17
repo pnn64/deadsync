@@ -2,6 +2,36 @@ use super::*;
 use crate::runtime_regression_tests::{regression_payload_with_segments, regression_song};
 
 #[test]
+fn course_entry_keeps_the_selected_difficulty_when_notes_share_a_hash() {
+    let mut song = regression_song();
+    song.charts[0].difficulty = "Easy".into();
+    song.charts[0].meter = 5;
+    let mut medium = song.charts[0].clone();
+    medium.difficulty = "Medium".into();
+    medium.meter = 7;
+    song.charts.push(medium);
+
+    let plan = CourseStagePlan {
+        song: Arc::new(song),
+        chart_index: 1,
+        modifiers: String::new(),
+        gain_seconds: 0.0,
+        gain_lives: 0,
+    };
+    let stage = course_stage_runtime_from_plan(plan, "dance-single").unwrap();
+    let entry = crate::stage_charts::gameplay_chart_entry_plan(
+        &stage.song,
+        stage.steps_index,
+        stage.preferred_difficulty_index,
+        crate::GameplayInputPlayStyle::Single,
+        crate::GameplayInputPlayerSide::P1,
+    );
+    assert_eq!(entry.chart_indices, [1; MAX_PLAYERS]);
+    assert_eq!(entry.charts[0].difficulty, "Medium");
+    assert_eq!(entry.charts[0].meter, 7);
+}
+
+#[test]
 fn reload_borrows_the_active_stage_and_retains_the_canonical_cursor() {
     let song = Arc::new(regression_song());
     let chart = &song.charts[0];
@@ -16,7 +46,7 @@ fn reload_borrows_the_active_stage_and_retains_the_canonical_cursor() {
             stages: [1, 2]
                 .map(|gain_lives| CourseStagePlan {
                     song: Arc::clone(&song),
-                    chart_hash: chart.short_hash.clone(),
+                    chart_index: 0,
                     modifiers: format!("stage-{gain_lives}"),
                     gain_seconds: 0.0,
                     gain_lives,
@@ -64,7 +94,7 @@ fn second_participant_missing_chart_does_not_commit_first_participants_totals() 
     song.charts[0].chart_type = "dance-routine".into();
     let song = Arc::new(song);
     let plan = CourseStagePlan {
-        chart_hash: song.charts[0].short_hash.clone(),
+        chart_index: 0,
         song,
         modifiers: String::new(),
         gain_seconds: 0.0,
