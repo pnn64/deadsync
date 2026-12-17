@@ -7,18 +7,36 @@ use deadlib_platform::input::{KeyCode, RawKeyboardEvent};
 // Longest a window event may trail the evdev read of the same key.
 const SETTLE_NANOS: u64 = 250_000_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyState {
+    Up,
+    Down,
+    // Held when evdev took over, so its release may still be in the window queue.
+    Inherited,
+}
+
 /// evdev drops keys it doesn't own as it reads them, but window events carry
 /// no usable timestamp. A window key from around a switch may have come
 /// through evdev as well, so until window events have moved past the switch
 /// window presses are dropped and only releases of held keys pass.
-#[derive(Default)]
 pub(crate) struct KeyboardHandover {
     owner: UnixKeyboardOwner,
     // Host nanos at which the last two window pumps started, oldest first.
     pumps: [u64; 2],
     // Window events may still hold keys from before the last switch.
     settling: bool,
-    held: Vec<KeyCode>,
+    keys: [KeyState; KeyCode::COUNT],
+}
+
+impl Default for KeyboardHandover {
+    fn default() -> Self {
+        Self {
+            owner: UnixKeyboardOwner::default(),
+            pumps: [0; 2],
+            settling: false,
+            keys: [KeyState::Up; KeyCode::COUNT],
+        }
+    }
 }
 
 impl KeyboardHandover {
@@ -29,6 +47,13 @@ impl KeyboardHandover {
 
     /// After window events are read, before any event of the batch.
     pub(crate) fn begin_batch(&mut self, owner: UnixKeyboardOwner) {
+        if owner.evdev && owner != self.owner {
+            for state in &mut self.keys {
+                if *state == KeyState::Down {
+                    *state = KeyState::Inherited;
+                }
+            }
+        }
         self.owner = owner;
         // A pump starting SETTLE after the switch reads every window key from
         // before it, so batches after that pump's own are clean.
@@ -38,13 +63,9 @@ impl KeyboardHandover {
 
     /// Whether to handle a key from evdev, which only sends keys it owns.
     pub(crate) fn evdev_key(&mut self, key: &RawKeyboardEvent) -> bool {
-        // Window events may have delivered this edge of a key held across the
-        // switch already.
-        if self.settling && !key.repeat && key.pressed == self.held.contains(&key.code) {
-            return false;
-        }
-        self.track(key);
-        true
+        // Even a duplicate down confirms evdev now owns this hold.
+        let changed = self.track(key);
+        !self.settling || key.repeat || changed
     }
 
     /// Whether to handle a key from window events.
@@ -56,30 +77,31 @@ impl KeyboardHandover {
             self.track(key);
             return true;
         }
-        // Losing a press beats doubling it; letting go of held keys keeps
-        // any from sticking.
-        !key.pressed && self.release(key.code)
+        // Native events arrive first. A queued window release must never
+        // cancel a newer evdev press of the same key.
+        !key.pressed
+            && (!self.owner.evdev || self.keys[key.code as usize] == KeyState::Inherited)
+            && self.track(key)
     }
 
     /// When live input is cleared, as releases stop arriving.
     pub(crate) fn clear(&mut self) {
-        self.held.clear();
+        self.keys.fill(KeyState::Up);
     }
 
-    fn track(&mut self, key: &RawKeyboardEvent) {
-        if !key.pressed {
-            self.release(key.code);
-        } else if !key.repeat && !self.held.contains(&key.code) {
-            self.held.push(key.code);
+    /// Returns whether the key changed between up and down.
+    fn track(&mut self, key: &RawKeyboardEvent) -> bool {
+        if key.repeat {
+            return false;
         }
-    }
-
-    fn release(&mut self, code: KeyCode) -> bool {
-        let idx = self.held.iter().position(|held| *held == code);
-        if let Some(idx) = idx {
-            self.held.swap_remove(idx);
-        }
-        idx.is_some()
+        let state = &mut self.keys[key.code as usize];
+        let was_down = *state != KeyState::Up;
+        *state = if key.pressed {
+            KeyState::Down
+        } else {
+            KeyState::Up
+        };
+        key.pressed != was_down
     }
 }
 
@@ -149,6 +171,53 @@ mod tests {
         assert!(!gate.window_key(&key(KeyCode::ControlLeft, false)));
         assert!(!gate.window_key(&key(KeyCode::KeyA, true)));
         assert!(gate.evdev_key(&key(KeyCode::KeyA, true)));
+    }
+
+    #[test]
+    fn queued_window_release_does_not_cancel_a_second_evdev_press() {
+        let mut gate = settled(false);
+        pass(&mut gate, 1010 * MS, owner(true, 1005 * MS));
+        let down = key(KeyCode::ControlLeft, true);
+        let up = key(KeyCode::ControlLeft, false);
+
+        // The desktop loop dispatches the evdev batch before its window copies.
+        for edge in [&down, &up, &down] {
+            assert!(gate.evdev_key(edge));
+        }
+        for edge in [&down, &up, &down] {
+            assert!(!gate.window_key(edge));
+        }
+        assert!(gate.evdev_key(&up));
+    }
+
+    #[test]
+    fn window_release_only_applies_to_the_hold_that_crossed_the_switch() {
+        let mut gate = settled(false);
+        let down = key(KeyCode::ArrowUp, true);
+        let up = key(KeyCode::ArrowUp, false);
+        assert!(gate.window_key(&down));
+        let evdev = owner(true, 1005 * MS);
+        pass(&mut gate, 1010 * MS, evdev);
+        assert!(gate.evdev_key(&up));
+        assert!(gate.evdev_key(&down));
+
+        // A later batch can still contain the window copy of the first release.
+        pass(&mut gate, 1030 * MS, evdev);
+        assert!(!gate.window_key(&up));
+        assert!(gate.evdev_key(&up));
+    }
+
+    #[test]
+    fn evdev_repress_can_arrive_before_the_inherited_window_release() {
+        let mut gate = settled(false);
+        let down = key(KeyCode::ControlLeft, true);
+        let up = key(KeyCode::ControlLeft, false);
+        assert!(gate.window_key(&down));
+        pass(&mut gate, 1010 * MS, owner(true, 1005 * MS));
+        // Released just before takeover and pressed again just after it.
+        assert!(!gate.evdev_key(&down));
+        assert!(!gate.window_key(&up));
+        assert!(gate.evdev_key(&up));
     }
 
     #[test]
