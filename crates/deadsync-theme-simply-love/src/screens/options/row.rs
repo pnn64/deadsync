@@ -230,6 +230,7 @@ pub enum SubRowId {
     RequestlineSound,
     RequestlineSoundTiming,
     RequestlinePopupIcon,
+    RequestlinePopupTiming,
     RequestlinePopupCorner,
     // Online Scoring (launcher)
     GsBsOptions,

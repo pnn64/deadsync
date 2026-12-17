@@ -1,5 +1,5 @@
+﻿use super::*;
 use deadlib_assets::AssetView;
-use super::*;
 use deadsync_profile as profile_data;
 
 // Small helpers to let the app dispatcher manage hold-to-scroll without exposing fields
@@ -1261,11 +1261,15 @@ pub(super) fn apply_submenu_choice_delta(
                 crate::SimplyLoveOnlineConfigRequest::Requestline(state.requestline)
             }
             SubRowId::RequestlineSoundTiming => {
-                state.requestline.sound_timing = requestline_sound_timing_from_index(new_index);
+                state.requestline.sound_timing = requestline_timing_from_index(new_index);
                 crate::SimplyLoveOnlineConfigRequest::Requestline(state.requestline)
             }
             SubRowId::RequestlinePopupIcon => {
                 state.requestline.visual = requestline_popup_icon_from_index(new_index);
+                crate::SimplyLoveOnlineConfigRequest::Requestline(state.requestline)
+            }
+            SubRowId::RequestlinePopupTiming => {
+                state.requestline.popup_timing = requestline_timing_from_index(new_index);
                 crate::SimplyLoveOnlineConfigRequest::Requestline(state.requestline)
             }
             SubRowId::RequestlinePopupCorner => {

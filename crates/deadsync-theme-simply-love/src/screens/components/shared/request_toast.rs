@@ -14,8 +14,9 @@
 //!
 //! One popup at a time: a request while it shows updates it in place (the
 //! newest title, "+N more") and restarts its hold. Auto keeps it off the
-//! notefields; during a song it fades without sliding, and waits for the
-//! song to end when the fields leave no room.
+//! notefields; during a song it fades without sliding. It waits for the
+//! song to end when Popup During Songs is Hold Until Song Ends, or when the
+//! fields leave no room.
 
 use crate::act;
 use crate::screens::components::shared::{requestline_style, twitch_chat};
@@ -23,7 +24,7 @@ use deadlib_assets::AssetView;
 use deadlib_present::actors::{Actor, TextContent};
 use deadlib_present::font;
 use deadlib_present::space::{screen_height, screen_width};
-use deadsync_config::requestline::{RequestlineOptions, RequestlineToastCorner};
+use deadsync_config::requestline::{RequestlineOptions, RequestlineTiming, RequestlineToastCorner};
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_theme::Screen;
 use deadsync_theme::views::{GameplayChatLayout, RequestToastPresentation, RequestToastView};
@@ -323,8 +324,11 @@ impl Popup {
             }
         }
         let toast = self.toast.as_mut()?;
-        let Some(frame) = placement(view, w, h) else {
-            // No room beside the notefields: wait, then show in full.
+        let in_song = matches!(view.screen, Screen::Gameplay | Screen::Practice);
+        let held = in_song && view.options.popup_timing == RequestlineTiming::Hold;
+        let Some(frame) = placement(view, w, h).filter(|_| !held) else {
+            // Held for the song, or no room beside the notefields: wait,
+            // then show in full.
             toast.shown_at = view.now;
             toast.last_arrival = view.now;
             return None;
@@ -445,6 +449,7 @@ mod tests {
             options: RequestlineOptions {
                 enabled: true,
                 visual: RequestlineVisual::Notes,
+                popup_timing: RequestlineTiming::Now,
                 ..Default::default()
             },
         }
@@ -594,6 +599,36 @@ mod tests {
             popup.advance(&after, 640.0, 480.0).is_some(),
             "shown once there is room"
         );
+    }
+
+    #[test]
+    fn hold_until_song_ends_shows_the_popup_after_the_song() {
+        let mut popup = Popup::default();
+        let (w, h) = (854.0, 480.0);
+        let t0 = Instant::now();
+        let game = field(w, false, false, false);
+        for screen in [Screen::Gameplay, Screen::Practice] {
+            let mut song = view(screen, [true, false], Some(game), 1, t0);
+            song.options.popup_timing = RequestlineTiming::Hold;
+            assert!(popup.advance(&song, w, h).is_none(), "{screen:?}: held");
+            song.now = t0 + Duration::from_secs(60);
+            assert!(
+                popup.advance(&song, w, h).is_none(),
+                "{screen:?}: still held"
+            );
+            let mut after = view(Screen::Evaluation, [true, false], None, 1, song.now);
+            after.options.popup_timing = RequestlineTiming::Hold;
+            assert_eq!(
+                popup.advance(&after, w, h).map(|(_, shown)| shown),
+                Some(0.0),
+                "{screen:?}: fades in from the start once the song is over"
+            );
+            assert_eq!(popup.toast.as_ref().unwrap().first, 0, "{screen:?}");
+            popup = Popup::default();
+        }
+        // Play Right Away shows it mid-song where there is room.
+        let song = view(Screen::Gameplay, [true, false], Some(game), 1, t0);
+        assert!(popup.advance(&song, w, h).is_some());
     }
 
     #[test]
