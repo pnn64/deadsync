@@ -1,7 +1,7 @@
 //! Original setter identities and captured targets for existing input snapshots.
 use super::*;
-use deadlib_lua::IndexView;
 use deadlib_collection::SmallVec;
+use deadlib_lua::IndexView;
 use std::sync::Weak;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +35,8 @@ pub(super) enum Method {
 pub(super) struct Methods {
     native: HashMap<u64, Weak<Method>>,
     next_sweep: usize,
+    lookup_fn: Option<Value>,
+    class_keys: Option<[Value; CLASS_KEYS.len()]>,
 }
 impl Methods {
     fn insert(&mut self, function: Value, method: &Arc<Method>) {
@@ -53,6 +55,10 @@ impl Methods {
             _ => None,
         }
     }
+    #[inline]
+    pub(super) fn fast_lookup_info(&self) -> Option<(Value, &[Value; CLASS_KEYS.len()])> {
+        Some((self.lookup_fn?, self.class_keys.as_ref()?))
+    }
 }
 #[derive(Clone)]
 struct Binding {
@@ -60,6 +66,8 @@ struct Binding {
 }
 struct LookupKeys {
     actor_type: Value,
+    quad: Value,
+    wrapper_state: Value,
     classes: [Value; 10],
 }
 struct LookupBinding {
@@ -87,7 +95,7 @@ fn is_frame(kind: &str) -> bool {
             | "WrapperState"
     )
 }
-fn is_core(kind: &str) -> bool {
+pub(super) fn is_core(kind: &str) -> bool {
     matches!(
         kind,
         "Actor"
@@ -259,20 +267,49 @@ fn resolve_lookup(view: &IndexView<'_>, actor: TableId, key: Value) -> Option<Va
     };
     let keys = &view.function_data::<LookupBinding>()?.keys;
     // The handler rejects member names that are not UTF-8.
-    std::str::from_utf8(view.string_bytes(name)?).ok()?;
-    let (public, core) = match view.raw_get(actor, keys.actor_type) {
-        Value::Nil => ("Actor", true),
-        Value::String(kind) => {
-            let kind = std::str::from_utf8(view.string_bytes(kind)?).ok()?;
-            (class_name(kind), is_core(kind))
-        }
-        _ => return None,
+    let name_bytes = view.string_bytes(name)?;
+    if !name_bytes.is_ascii() && std::str::from_utf8(name_bytes).is_err() {
+        return None;
+    }
+    let kind_val = view.raw_get(actor, keys.actor_type);
+    let (class_key, core) = if kind_val == Value::Nil {
+        (keys.classes[0], true)
+    } else if kind_val == keys.classes[2] || kind_val == keys.quad {
+        (keys.classes[2], true)
+    } else if kind_val == keys.classes[1] || kind_val == keys.wrapper_state {
+        (keys.classes[1], true)
+    } else if kind_val == keys.classes[0] {
+        (keys.classes[0], true)
+    } else if kind_val == keys.classes[7] {
+        (keys.classes[7], true)
+    } else if kind_val == keys.classes[6] {
+        (keys.classes[6], true)
+    } else if kind_val == keys.classes[8] {
+        (keys.classes[8], false)
+    } else if kind_val == keys.classes[9] {
+        (keys.classes[9], false)
+    } else if kind_val == keys.classes[4] {
+        (keys.classes[4], true)
+    } else if kind_val == keys.classes[5] {
+        (keys.classes[5], true)
+    } else if kind_val == keys.classes[3] {
+        (keys.classes[3], true)
+    } else if let Value::String(kind) = kind_val {
+        let kind = std::str::from_utf8(view.string_bytes(kind)?).ok()?;
+        (class_key(keys, class_name(kind)), is_core(kind))
+    } else {
+        return None;
     };
     let Value::Table(globals) = view.captures()[0] else {
         return None;
     };
-    let Value::Table(class) = view.get(globals, class_key(keys, public))? else {
-        return None;
+    let class = match view.raw_get(globals, class_key) {
+        Value::Table(class) => class,
+        Value::Nil => match view.get(globals, class_key)? {
+            Value::Table(class) => class,
+            _ => return None,
+        },
+        _ => return None,
     };
     match view.get(class, key)? {
         Value::Nil if !core => None,
@@ -307,6 +344,8 @@ pub(super) fn install_metatable(vm: &mut Vm, methods: TableId) -> Result<(), Err
         vm.raw_table_set(symbols, Value::Number(1.), Value::Table(methods))?;
         let actor_type = vm.intern_static(b"__songlua_actor_type")?;
         vm.raw_table_set(symbols, Value::Number(2.), actor_type)?;
+        let quad = vm.intern_static(b"Quad")?;
+        let wrapper_state = vm.intern_static(b"WrapperState")?;
         let mut classes = [Value::Nil; CLASS_KEYS.len()];
         for (index, class) in CLASS_KEYS.iter().enumerate() {
             let value = vm.try_intern(class.as_bytes())?;
@@ -324,6 +363,8 @@ pub(super) fn install_metatable(vm: &mut Vm, methods: TableId) -> Result<(), Err
                         _identity: identity.clone(),
                         keys: LookupKeys {
                             actor_type,
+                            quad,
+                            wrapper_state,
                             classes,
                         },
                     },
@@ -339,6 +380,9 @@ pub(super) fn install_metatable(vm: &mut Vm, methods: TableId) -> Result<(), Err
             };
             if matches!(method, Method::Lookup) {
                 vm.set_index_resolver(function, resolve_lookup)?;
+                let methods_store = &mut vm.store().scalar_methods;
+                methods_store.lookup_fn = Some(function);
+                methods_store.class_keys = Some(classes);
             }
             vm.store().scalar_methods.insert(function, &identity);
             super::super::put(

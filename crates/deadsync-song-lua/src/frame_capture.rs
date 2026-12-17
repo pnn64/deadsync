@@ -117,50 +117,29 @@ pub(crate) fn push_overlay_gap(
     });
 }
 
-pub(crate) fn push_update_overlay_value(
-    tracks: &mut Vec<SongLuaOverlayUpdateTrack>,
-    track_indices: &mut std::collections::HashMap<
-        (usize, crate::SongLuaOverlayUpdateTarget),
-        usize,
-        impl std::hash::BuildHasher,
-    >,
-    overlay_index: usize,
-    target: crate::SongLuaOverlayUpdateTarget,
+#[inline]
+pub(crate) fn push_existing_track_value(
+    track: &mut SongLuaOverlayUpdateTrack,
     time: f32,
-    current: crate::SongLuaOverlayUpdateValue,
+    current: &SongLuaOverlayState,
     next_time: f32,
-    next: crate::SongLuaOverlayUpdateValue,
-) -> usize {
-    let key = (overlay_index, target);
-    let track_index = match track_indices.get(&key).copied() {
-        Some(index) => index,
-        None => {
-            let index = tracks.len();
-            track_indices.insert(key, index);
-            tracks.push(SongLuaOverlayUpdateTrack {
-                overlay_index,
-                target,
-                // A target enters capture only when UpdateCommand writes it.
-                // Do not invent a ramp from the actor default before that first
-                // write; the runtime applies the first sampled value as a step.
-                samples: vec![SongLuaOverlayUpdateSample {
-                    time: next_time,
-                    value: next,
-                }],
-            });
-            return index;
-        }
-    };
-    if current == next {
-        return track_index;
+    next: &SongLuaOverlayUpdateValue,
+) {
+    if overlay_state_matches_update_value(current, track.target, next)
+        && track
+            .samples
+            .last()
+            .is_some_and(|sample| &sample.value == next)
+    {
+        return;
     }
-    let track = &mut tracks[track_index];
-    push_overlay_gap(&mut track.samples, time, next_time, || current);
+    push_overlay_gap(&mut track.samples, time, next_time, || {
+        overlay_state_update_value(current, track.target)
+    });
     track.samples.push(SongLuaOverlayUpdateSample {
         time: next_time,
-        value: next,
+        value: next.clone(),
     });
-    track_index
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -216,6 +195,7 @@ pub(crate) fn push_captured_overlay_value(
     track_index
 }
 
+#[inline]
 pub(crate) fn overlay_state_update_value(
     state: &SongLuaOverlayState,
     target: crate::SongLuaOverlayUpdateTarget,
@@ -330,6 +310,7 @@ pub(crate) fn overlay_state_update_value(
     }
 }
 
+#[inline]
 pub(crate) fn overlay_state_matches_update_value(
     state: &SongLuaOverlayState,
     target: SongLuaOverlayUpdateTarget,
@@ -349,6 +330,7 @@ pub(crate) fn overlay_state_matches_update_value(
     overlay_state_update_value(state, target) == *value
 }
 
+#[inline]
 pub(crate) fn set_overlay_state_update_value(
     state: &mut SongLuaOverlayState,
     target: crate::SongLuaOverlayUpdateTarget,
@@ -356,126 +338,121 @@ pub(crate) fn set_overlay_state_update_value(
 ) {
     use crate::{SongLuaOverlayUpdateTarget as Target, SongLuaOverlayUpdateValue as Value};
     macro_rules! set_value {
-        ($target:ident, $variant:ident, $field:ident) => {
-            if target == Target::$target {
-                if let Value::$variant(value) = value {
-                    state.$field = *value;
-                }
-                return;
+        ($variant:ident, $field:ident) => {
+            if let Value::$variant(value) = value {
+                state.$field = *value;
             }
         };
     }
     macro_rules! set_option {
-        ($target:ident, $variant:ident, $field:ident) => {
-            if target == Target::$target {
-                state.$field = match value {
-                    Value::$variant(value) => Some(*value),
-                    Value::None => None,
-                    _ => state.$field,
-                };
-                return;
+        ($variant:ident, $field:ident) => {
+            state.$field = match value {
+                Value::$variant(value) => Some(*value),
+                Value::None => None,
+                _ => state.$field,
             }
         };
     }
-    set_value!(Aux, F32, aux);
-    set_value!(X, F32, x);
-    set_value!(Y, F32, y);
-    set_value!(Z, F32, z);
-    set_value!(ZBias, F32, z_bias);
-    set_value!(DrawOrder, I32, draw_order);
-    set_value!(DrawByZPosition, Bool, draw_by_z_position);
-    set_value!(AftCreated, Bool, aft_created);
-    set_value!(AftPreserve, Bool, aft_preserve);
-    set_value!(HAlign, F32, halign);
-    set_value!(VAlign, F32, valign);
-    set_value!(TextAlign, TextAlign, text_align);
-    set_value!(Uppercase, Bool, uppercase);
-    set_value!(ShadowLen, Vec2, shadow_len);
-    set_value!(ShadowColor, Vec4, shadow_color);
-    set_value!(Glow, Vec4, glow);
-    set_option!(Fov, F32, fov);
-    set_option!(Vanishpoint, Vec2, vanishpoint);
-    set_value!(Diffuse, Vec4, diffuse);
-    if target == Target::VertexColors {
-        state.vertex_colors = match value {
-            Value::VertexColors(value) => Some(**value),
-            Value::None => None,
-            _ => state.vertex_colors,
-        };
-        return;
+    match target {
+        Target::Aux => set_value!(F32, aux),
+        Target::X => set_value!(F32, x),
+        Target::Y => set_value!(F32, y),
+        Target::Z => set_value!(F32, z),
+        Target::ZBias => set_value!(F32, z_bias),
+        Target::DrawOrder => set_value!(I32, draw_order),
+        Target::DrawByZPosition => set_value!(Bool, draw_by_z_position),
+        Target::AftCreated => set_value!(Bool, aft_created),
+        Target::AftPreserve => set_value!(Bool, aft_preserve),
+        Target::HAlign => set_value!(F32, halign),
+        Target::VAlign => set_value!(F32, valign),
+        Target::TextAlign => set_value!(TextAlign, text_align),
+        Target::Uppercase => set_value!(Bool, uppercase),
+        Target::ShadowLen => set_value!(Vec2, shadow_len),
+        Target::ShadowColor => set_value!(Vec4, shadow_color),
+        Target::Glow => set_value!(Vec4, glow),
+        Target::Fov => set_option!(F32, fov),
+        Target::Vanishpoint => set_option!(Vec2, vanishpoint),
+        Target::Diffuse => set_value!(Vec4, diffuse),
+        Target::VertexColors => {
+            state.vertex_colors = match value {
+                Value::VertexColors(value) => Some(**value),
+                Value::None => None,
+                _ => state.vertex_colors,
+            };
+        }
+        Target::Visible => set_value!(Bool, visible),
+        Target::Hibernating => set_value!(Bool, hibernating),
+        Target::CropLeft => set_value!(F32, cropleft),
+        Target::CropRight => set_value!(F32, cropright),
+        Target::CropTop => set_value!(F32, croptop),
+        Target::CropBottom => set_value!(F32, cropbottom),
+        Target::FadeLeft => set_value!(F32, fadeleft),
+        Target::FadeRight => set_value!(F32, faderight),
+        Target::FadeTop => set_value!(F32, fadetop),
+        Target::FadeBottom => set_value!(F32, fadebottom),
+        Target::MaskSource => set_value!(Bool, mask_source),
+        Target::MaskDest => set_value!(Bool, mask_dest),
+        Target::DepthTest => set_value!(Bool, depth_test),
+        Target::DepthWrite => set_value!(Bool, depth_write),
+        Target::DepthTestOnFail => set_value!(Bool, depth_test_on_fail),
+        Target::CullMode => set_value!(CullMode, cull_mode),
+        Target::Zoom => set_value!(F32, zoom),
+        Target::ZoomX => set_value!(F32, zoom_x),
+        Target::ZoomY => set_value!(F32, zoom_y),
+        Target::ZoomZ => set_value!(F32, zoom_z),
+        Target::BaseZoom => set_value!(F32, basezoom),
+        Target::BaseZoomX => set_value!(F32, basezoom_x),
+        Target::BaseZoomY => set_value!(F32, basezoom_y),
+        Target::BaseZoomZ => set_value!(F32, basezoom_z),
+        Target::RotationX => set_value!(F32, rot_x_deg),
+        Target::RotationY => set_value!(F32, rot_y_deg),
+        Target::RotationZ => set_value!(F32, rot_z_deg),
+        Target::BaseRotation => set_value!(Vec3, base_rotation),
+        Target::Quaternion => set_value!(Quaternion, quaternion),
+        Target::BaseAlpha => set_value!(F32, base_alpha),
+        Target::SkewX => set_value!(F32, skew_x),
+        Target::SkewY => set_value!(F32, skew_y),
+        Target::Blend => set_value!(Blend, blend),
+        Target::Vibrate => set_value!(Bool, vibrate),
+        Target::EffectMagnitude => set_value!(Vec3, effect_magnitude),
+        Target::EffectClock => set_value!(EffectClock, effect_clock),
+        Target::EffectTimer => set_value!(Bool, effect_timer),
+        Target::EffectNoOffset => set_value!(Bool, effect_no_offset),
+        Target::EffectMode => set_value!(EffectMode, effect_mode),
+        Target::EffectColor1 => set_value!(Vec4, effect_color1),
+        Target::EffectColor2 => set_value!(Vec4, effect_color2),
+        Target::EffectPeriod => set_value!(F32, effect_period),
+        Target::EffectOffset => set_value!(F32, effect_offset),
+        Target::EffectTime => set_option!(Vec2, effect_time),
+        Target::EffectTiming => set_option!(Vec5, effect_timing),
+        Target::Rainbow => set_value!(Bool, rainbow),
+        Target::RainbowScroll => set_value!(Bool, rainbow_scroll),
+        Target::TextJitter => set_value!(Bool, text_jitter),
+        Target::TextDistortion => set_value!(F32, text_distortion),
+        Target::TextGlowMode => set_value!(TextGlowMode, text_glow_mode),
+        Target::MultAttrsWithDiffuse => set_value!(Bool, mult_attrs_with_diffuse),
+        Target::SpriteTexture => set_value!(Bool, sprite_texture),
+        Target::SpriteAnimate => set_value!(Bool, sprite_animate),
+        Target::SpriteLoop => set_value!(Bool, sprite_loop),
+        Target::SpritePlaybackRate => set_value!(F32, sprite_playback_rate),
+        Target::SpriteStateDelay => set_value!(F32, sprite_state_delay),
+        Target::MoviePositionSeconds => set_value!(F32, movie_position_seconds),
+        Target::SpriteStateIndex => set_option!(U32, sprite_state_index),
+        Target::VertSpacing => set_option!(I32, vert_spacing),
+        Target::WrapWidthPixels => set_option!(I32, wrap_width_pixels),
+        Target::MaxWidth => set_option!(F32, max_width),
+        Target::MaxHeight => set_option!(F32, max_height),
+        Target::MaxWPreZoom => set_value!(Bool, max_w_pre_zoom),
+        Target::MaxHPreZoom => set_value!(Bool, max_h_pre_zoom),
+        Target::MaxDimensionUsesZoom => set_value!(Bool, max_dimension_uses_zoom),
+        Target::TextureFiltering => set_value!(Bool, texture_filtering),
+        Target::TextureWrapping => set_value!(Bool, texture_wrapping),
+        Target::TexcoordOffset => set_option!(Vec2, texcoord_offset),
+        Target::CustomTextureRect => set_option!(Vec4, custom_texture_rect),
+        Target::TexcoordVelocity => set_option!(Vec2, texcoord_velocity),
+        Target::Size => set_option!(Vec2, size),
+        Target::StretchRect => set_option!(Vec4, stretch_rect),
     }
-    set_value!(Visible, Bool, visible);
-    set_value!(Hibernating, Bool, hibernating);
-    set_value!(CropLeft, F32, cropleft);
-    set_value!(CropRight, F32, cropright);
-    set_value!(CropTop, F32, croptop);
-    set_value!(CropBottom, F32, cropbottom);
-    set_value!(FadeLeft, F32, fadeleft);
-    set_value!(FadeRight, F32, faderight);
-    set_value!(FadeTop, F32, fadetop);
-    set_value!(FadeBottom, F32, fadebottom);
-    set_value!(MaskSource, Bool, mask_source);
-    set_value!(MaskDest, Bool, mask_dest);
-    set_value!(DepthTest, Bool, depth_test);
-    set_value!(DepthWrite, Bool, depth_write);
-    set_value!(DepthTestOnFail, Bool, depth_test_on_fail);
-    set_value!(CullMode, CullMode, cull_mode);
-    set_value!(Zoom, F32, zoom);
-    set_value!(ZoomX, F32, zoom_x);
-    set_value!(ZoomY, F32, zoom_y);
-    set_value!(ZoomZ, F32, zoom_z);
-    set_value!(BaseZoom, F32, basezoom);
-    set_value!(BaseZoomX, F32, basezoom_x);
-    set_value!(BaseZoomY, F32, basezoom_y);
-    set_value!(BaseZoomZ, F32, basezoom_z);
-    set_value!(RotationX, F32, rot_x_deg);
-    set_value!(RotationY, F32, rot_y_deg);
-    set_value!(RotationZ, F32, rot_z_deg);
-    set_value!(BaseRotation, Vec3, base_rotation);
-    set_value!(Quaternion, Quaternion, quaternion);
-    set_value!(BaseAlpha, F32, base_alpha);
-    set_value!(SkewX, F32, skew_x);
-    set_value!(SkewY, F32, skew_y);
-    set_value!(Blend, Blend, blend);
-    set_value!(Vibrate, Bool, vibrate);
-    set_value!(EffectMagnitude, Vec3, effect_magnitude);
-    set_value!(EffectClock, EffectClock, effect_clock);
-    set_value!(EffectTimer, Bool, effect_timer);
-    set_value!(EffectNoOffset, Bool, effect_no_offset);
-    set_value!(EffectMode, EffectMode, effect_mode);
-    set_value!(EffectColor1, Vec4, effect_color1);
-    set_value!(EffectColor2, Vec4, effect_color2);
-    set_value!(EffectPeriod, F32, effect_period);
-    set_value!(EffectOffset, F32, effect_offset);
-    set_option!(EffectTime, Vec2, effect_time);
-    set_option!(EffectTiming, Vec5, effect_timing);
-    set_value!(Rainbow, Bool, rainbow);
-    set_value!(RainbowScroll, Bool, rainbow_scroll);
-    set_value!(TextJitter, Bool, text_jitter);
-    set_value!(TextDistortion, F32, text_distortion);
-    set_value!(TextGlowMode, TextGlowMode, text_glow_mode);
-    set_value!(MultAttrsWithDiffuse, Bool, mult_attrs_with_diffuse);
-    set_value!(SpriteTexture, Bool, sprite_texture);
-    set_value!(SpriteAnimate, Bool, sprite_animate);
-    set_value!(SpriteLoop, Bool, sprite_loop);
-    set_value!(SpritePlaybackRate, F32, sprite_playback_rate);
-    set_value!(SpriteStateDelay, F32, sprite_state_delay);
-    set_value!(MoviePositionSeconds, F32, movie_position_seconds);
-    set_option!(SpriteStateIndex, U32, sprite_state_index);
-    set_option!(VertSpacing, I32, vert_spacing);
-    set_option!(WrapWidthPixels, I32, wrap_width_pixels);
-    set_option!(MaxWidth, F32, max_width);
-    set_option!(MaxHeight, F32, max_height);
-    set_value!(MaxWPreZoom, Bool, max_w_pre_zoom);
-    set_value!(MaxHPreZoom, Bool, max_h_pre_zoom);
-    set_value!(MaxDimensionUsesZoom, Bool, max_dimension_uses_zoom);
-    set_value!(TextureFiltering, Bool, texture_filtering);
-    set_value!(TextureWrapping, Bool, texture_wrapping);
-    set_option!(TexcoordOffset, Vec2, texcoord_offset);
-    set_option!(CustomTextureRect, Vec4, custom_texture_rect);
-    set_option!(TexcoordVelocity, Vec2, texcoord_velocity);
-    set_option!(Size, Vec2, size);
-    set_option!(StretchRect, Vec4, stretch_rect);
 }
 
 // Scratch belongs to one compilation and retains only its high-water storage.
@@ -488,12 +465,6 @@ pub(crate) struct OverlaySampleScratch {
     pub(crate) reset_indices: Vec<usize>,
     pub(crate) stopped_indices: Vec<usize>,
     pub(crate) captured_tracks: Vec<bool>,
-    pub(crate) message_targets: Vec<(
-        usize,
-        SongLuaOverlayUpdateTarget,
-        SongLuaOverlayUpdateValue,
-        SongLuaOverlayUpdateValue,
-    )>,
     pub(crate) retargeted_states:
         Vec<(usize, SongLuaOverlayUpdateTarget, SongLuaOverlayUpdateValue)>,
 }
@@ -845,14 +816,12 @@ pub(crate) fn capture_update_overlay_samples(
     scratch.stopped_indices.clear();
     scratch.captured_tracks.clear();
     scratch.captured_tracks.resize(tracks.len(), false);
-    scratch.message_targets.clear();
     scratch.retargeted_states.clear();
     let OverlaySampleScratch {
         initialized_updates,
         reset_indices,
         stopped_indices,
         captured_tracks,
-        message_targets,
         retargeted_states,
         ..
     } = scratch;
@@ -976,43 +945,38 @@ pub(crate) fn capture_update_overlay_samples(
             Ok(())
         },
     )?;
-    message_targets.extend(
-        track_indices
-            .iter()
-            .filter(|(_, index)| !captured_tracks[**index])
-            .filter_map(|(&(overlay_index, target), &track_index)| {
-                let current_state = from_states.get(overlay_index)?;
-                let message_state = to_states.get(overlay_index)?;
-                let tracked = tracks
-                    .get(track_index)
-                    .and_then(|track| track.samples.last())
-                    .map(|sample| &sample.value)?;
-                if overlay_state_matches_update_value(message_state, target, tracked) {
-                    return None;
-                }
-                Some((
-                    overlay_index,
-                    target,
-                    overlay_state_update_value(current_state, target),
-                    overlay_state_update_value(message_state, target),
-                ))
-            }),
-    );
     // Runtime update tracks are applied after message commands. Keep an existing
     // track synchronized when a message changes its target, otherwise a stale
     // sampled value can overwrite a later persistent action (notably Player
     // ActorProxy visibility in Step Your Game Up).
-    for (overlay_index, target, current, message) in message_targets.drain(..) {
-        push_update_overlay_value(
-            tracks,
-            track_indices,
-            overlay_index,
-            target,
-            time,
-            current,
-            next_time,
-            message,
-        );
+    for (track_index, track) in tracks.iter_mut().enumerate() {
+        if captured_tracks.get(track_index).copied().unwrap_or(false) {
+            continue;
+        }
+        let overlay_index = track.overlay_index;
+        let target = track.target;
+        let Some(current_state) = from_states.get(overlay_index) else {
+            continue;
+        };
+        let Some(message_state) = to_states.get(overlay_index) else {
+            continue;
+        };
+        let Some(tracked) = track.samples.last().map(|sample| &sample.value) else {
+            continue;
+        };
+        if overlay_state_matches_update_value(message_state, target, tracked) {
+            continue;
+        }
+        let current = overlay_state_update_value(current_state, target);
+        let message = overlay_state_update_value(message_state, target);
+        if current == message {
+            continue;
+        }
+        push_overlay_gap(&mut track.samples, time, next_time, || current);
+        track.samples.push(SongLuaOverlayUpdateSample {
+            time: next_time,
+            value: message,
+        });
     }
     source.reset(reset_indices)
 }

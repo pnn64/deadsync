@@ -10,10 +10,11 @@ pub(super) fn write(call: &mut HostCall<'_>) -> Result<(), Error> {
     write_value(call, actor, target, value)
 }
 
-pub(super) fn write_batch(call: &mut HostCall<'_>) -> Result<(), Error> {
-    let batch = call.function_data::<Mutex<Vec<GetterWrite>>>().unwrap();
-    let writes = std::mem::take(&mut *batch.lock().unwrap());
-    for (actor, target, value) in writes {
+pub(super) fn write_batch_values(
+    call: &mut HostCall<'_>,
+    writes: &mut Vec<GetterWrite>,
+) -> Result<(), Error> {
+    for (actor, target, value) in writes.drain(..) {
         let actor = table(call, actor)?;
         write_value(call, actor, target, value)?;
     }
@@ -78,14 +79,26 @@ fn write_value(
             )
         }
         Update::Quaternion(value) => {
+            let ver_before = call.raw_fields_version(actor)?;
+            let added_before = call.raw_string_keys_added(actor)?;
             let vector = sprites::vector_value(call, &value)?;
             song_replay::raw_set(call, actor, "__songlua_state_quaternion", vector)?;
-            sync(
-                call.store(),
-                actor,
-                Target::Quaternion,
-                &Update::Quaternion(value),
-            );
+            let ver_after = call.raw_fields_version(actor)?;
+            let same_keys_added =
+                added_before < u32::MAX && call.raw_string_keys_added(actor)? == added_before;
+            let update = Update::Quaternion(value);
+            let store = call.store();
+            if let Some(entry) = store.actors.get_mut(&actor) {
+                song_replay::propagate_raw_existing_write(
+                    entry,
+                    ver_before,
+                    ver_after,
+                    same_keys_added,
+                    "__songlua_state_quaternion",
+                    &update,
+                );
+            }
+            sync(store, actor, Target::Quaternion, &update);
             Ok(())
         }
         Update::Vec4(value) if target == Target::Diffuse => {
@@ -144,11 +157,28 @@ fn assign(
                 && guard.actors.get(&actor).is_some_and(|a| !a.raw_live_epoch)
         };
     if !native_base {
+        let ver_before = call.raw_fields_version(actor)?;
+        let added_before = call.raw_string_keys_added(actor)?;
         let set = |call: &mut HostCall<'_>| sprites::set_static(call, actor, key, value);
-        if matches!(value, Value::Boolean(_) | Value::Number(_)) {
-            set(call)?;
+        let raw_existing = if matches!(value, Value::Boolean(_) | Value::Number(_)) {
+            set(call)?
         } else {
-            call.with_roots(&[value], set)?;
+            call.with_roots(&[value], set)?
+        };
+        if raw_existing {
+            let ver_after = call.raw_fields_version(actor)?;
+            let same_keys_added =
+                added_before < u32::MAX && call.raw_string_keys_added(actor)? == added_before;
+            if let Some(entry) = call.store().actors.get_mut(&actor) {
+                song_replay::propagate_raw_existing_write(
+                    entry,
+                    ver_before,
+                    ver_after,
+                    same_keys_added,
+                    key,
+                    update,
+                );
+            }
         }
     }
     sync(call.store(), actor, target, update);

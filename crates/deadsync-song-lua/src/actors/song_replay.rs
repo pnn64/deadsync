@@ -322,6 +322,9 @@ fn restore_getters(
     }
     let store = call.store();
     let actor = store.actors.get_mut(&id).unwrap();
+    actor.synced_getters = None;
+    actor.capture_timing_zero_at = None;
+    actor.motion_default_at = None;
     actor.current.x = state.x;
     actor.current.y = state.y;
     actor.current.z = state.z;
@@ -398,7 +401,159 @@ pub(super) fn sync_frame_getters(call: &mut HostCall<'_>, id: TableId) -> Result
     sync_getters_inner(call, id, true)
 }
 
-pub(super) const GETTER_SCALAR_COUNT: usize = 21;
+pub(super) const GETTER_SCALAR_COUNT: usize = 25;
+
+#[derive(Clone, Copy)]
+pub(super) struct SyncedGetters {
+    pub(super) fields_version: u32,
+    scalars: [f32; GETTER_SCALAR_COUNT],
+    diffuse: [f32; 4],
+    glow: [f32; 4],
+    quaternion: [f32; 4],
+    vertex_colors: Option<[[f32; 4]; 4]>,
+}
+
+#[inline]
+fn vec4_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+        && a[3].to_bits() == b[3].to_bits()
+}
+
+#[inline]
+fn vertex_colors_bits_eq(a: Option<[[f32; 4]; 4]>, b: Option<[[f32; 4]; 4]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            vec4_bits_eq(a[0], b[0])
+                && vec4_bits_eq(a[1], b[1])
+                && vec4_bits_eq(a[2], b[2])
+                && vec4_bits_eq(a[3], b[3])
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn scalar_index(key: &str) -> Option<usize> {
+    Some(match key {
+        "__songlua_state_aux" => 0,
+        "__songlua_state_x" => 1,
+        "__songlua_state_y" => 2,
+        "__songlua_state_z" => 3,
+        "__songlua_state_zoom" => 4,
+        "__songlua_state_zoom_x" => 5,
+        "__songlua_state_zoom_y" => 6,
+        "__songlua_state_zoom_z" => 7,
+        "__songlua_state_rot_x_deg" => 8,
+        "__songlua_state_rot_y_deg" => 9,
+        "__songlua_state_rot_z_deg" => 10,
+        "__songlua_state_skew_x" => 11,
+        "__songlua_state_skew_y" => 12,
+        "__songlua_state_cropleft" => 13,
+        "__songlua_state_cropright" => 14,
+        "__songlua_state_croptop" => 15,
+        "__songlua_state_cropbottom" => 16,
+        "__songlua_state_fadeleft" => 17,
+        "__songlua_state_faderight" => 18,
+        "__songlua_state_fadetop" => 19,
+        "__songlua_state_fadebottom" => 20,
+        "__songlua_aux" => 21,
+        "__songlua_current_x" => 22,
+        "__songlua_current_y" => 23,
+        "__songlua_current_z" => 24,
+        _ => return None,
+    })
+}
+
+pub(super) fn propagate_raw_existing_write(
+    actor: &mut Actor,
+    ver_before: u32,
+    ver_after: u32,
+    same_keys_added: bool,
+    key: &str,
+    update: &crate::SongLuaOverlayUpdateValue,
+) {
+    if same_keys_added
+        && let Some(reset) = &mut actor.baked_capture_reset
+        && reset.fields == ver_before
+    {
+        reset.fields = ver_after;
+    }
+    if actor.capture_timing_zero_at == Some(ver_before) {
+        actor.capture_timing_zero_at = Some(ver_after);
+    }
+    if let Some(motion) = &mut actor.motion_default_at
+        && motion.fields_ver == ver_before
+        && !matches!(
+            key,
+            "__songlua_state_rainbow" | "__songlua_state_effect_mode" | "__songlua_state_spin"
+        )
+    {
+        motion.fields_ver = ver_after;
+    }
+    if let Some(synced) = &mut actor.synced_getters
+        && synced.fields_version == ver_before
+    {
+        let mut valid = true;
+        if let Some(idx) = scalar_index(key) {
+            if let crate::SongLuaOverlayUpdateValue::F32(v) = update {
+                synced.scalars[idx] = *v;
+            } else {
+                valid = false;
+            }
+        } else if matches!(key, "__songlua_state_diffuse" | "__songlua_diffuse") {
+            if let crate::SongLuaOverlayUpdateValue::Vec4(v) = update {
+                synced.diffuse = *v;
+            } else {
+                valid = false;
+            }
+        } else if key == "__songlua_state_quaternion" {
+            if let crate::SongLuaOverlayUpdateValue::Quaternion(v) = update {
+                synced.quaternion = *v;
+            } else {
+                valid = false;
+            }
+        } else if key == "__songlua_state_glow" {
+            if let crate::SongLuaOverlayUpdateValue::Vec4(v) = update {
+                synced.glow = *v;
+            } else {
+                valid = false;
+            }
+        } else if key == "__songlua_state_vertex_colors" {
+            valid = false;
+        }
+        if valid {
+            synced.fields_version = ver_after;
+        } else {
+            actor.synced_getters = None;
+        }
+    }
+}
+
+fn write_vertex_colors(
+    call: &mut HostCall<'_>,
+    id: TableId,
+    colors: Option<[[f32; 4]; 4]>,
+) -> Result<(), Error> {
+    if let Some(colors) = colors {
+        let table = call.try_new_table()?;
+        call.with_roots(&[Value::Table(table)], |call| {
+            for (i, color) in colors.iter().enumerate() {
+                let value = sprites::vector_value(call, color)?;
+                call.raw_table_set(table, Value::Number((i + 1) as f64), value)?;
+            }
+            raw_set(
+                call,
+                id,
+                "__songlua_state_vertex_colors",
+                Value::Table(table),
+            )
+        })
+    } else {
+        raw_set(call, id, "__songlua_state_vertex_colors", Value::Nil)
+    }
+}
 
 fn sync_getters_inner(
     call: &mut HostCall<'_>,
@@ -419,14 +574,45 @@ fn sync_getters_inner(
             if fallback {
                 actor.state.rotation = [dest.rot_x_deg, dest.rot_y_deg, dest.rot_z_deg];
             }
-            Some((actor.current, dest))
+            Some((
+                actor.current,
+                dest,
+                actor.synced_getters.as_deref().copied(),
+            ))
         } else {
             None
         }
     };
-    let Some((current, dest)) = poses else {
+    let Some((current, dest, prev_synced)) = poses else {
         return Ok(());
     };
+    const SCALAR_NAMES: [&str; GETTER_SCALAR_COUNT] = [
+        "__songlua_state_aux",
+        "__songlua_state_x",
+        "__songlua_state_y",
+        "__songlua_state_z",
+        "__songlua_state_zoom",
+        "__songlua_state_zoom_x",
+        "__songlua_state_zoom_y",
+        "__songlua_state_zoom_z",
+        "__songlua_state_rot_x_deg",
+        "__songlua_state_rot_y_deg",
+        "__songlua_state_rot_z_deg",
+        "__songlua_state_skew_x",
+        "__songlua_state_skew_y",
+        "__songlua_state_cropleft",
+        "__songlua_state_cropright",
+        "__songlua_state_croptop",
+        "__songlua_state_cropbottom",
+        "__songlua_state_fadeleft",
+        "__songlua_state_faderight",
+        "__songlua_state_fadetop",
+        "__songlua_state_fadebottom",
+        "__songlua_aux",
+        "__songlua_current_x",
+        "__songlua_current_y",
+        "__songlua_current_z",
+    ];
     const SCALARS: [&[u8]; GETTER_SCALAR_COUNT] = [
         b"__songlua_state_aux",
         b"__songlua_state_x",
@@ -449,8 +635,12 @@ fn sync_getters_inner(
         b"__songlua_state_faderight",
         b"__songlua_state_fadetop",
         b"__songlua_state_fadebottom",
+        b"__songlua_aux",
+        b"__songlua_current_x",
+        b"__songlua_current_y",
+        b"__songlua_current_z",
     ];
-    let numbers = [
+    let scalars = [
         dest.aux,
         dest.x,
         dest.y,
@@ -472,8 +662,79 @@ fn sync_getters_inner(
         dest.faderight,
         dest.fadetop,
         dest.fadebottom,
-    ]
-    .map(f64::from);
+        current.aux,
+        current.x,
+        current.y,
+        current.z,
+    ];
+    let ver_before = call.raw_fields_version(id)?;
+    let added_before = call.raw_string_keys_added(id)?;
+    if let Some(prev) = prev_synced
+        && prev.fields_version == ver_before
+    {
+        for i in 0..GETTER_SCALAR_COUNT {
+            if scalars[i].to_bits() != prev.scalars[i].to_bits() {
+                raw_set(
+                    call,
+                    id,
+                    SCALAR_NAMES[i],
+                    Value::Number(f64::from(scalars[i])),
+                )?;
+            }
+        }
+        if !vec4_bits_eq(dest.diffuse, prev.diffuse) {
+            let value = sprites::vector_value(call, &dest.diffuse)?;
+            raw_set(call, id, "__songlua_diffuse", value)?;
+            let value = sprites::vector_value(call, &dest.diffuse)?;
+            raw_set(call, id, "__songlua_state_diffuse", value)?;
+        }
+        if !vec4_bits_eq(dest.glow, prev.glow) {
+            let value = sprites::vector_value(call, &dest.glow)?;
+            raw_set(call, id, "__songlua_state_glow", value)?;
+        }
+        if !vec4_bits_eq(dest.quaternion, prev.quaternion) {
+            let value = sprites::vector_value(call, &dest.quaternion)?;
+            raw_set(call, id, "__songlua_state_quaternion", value)?;
+        }
+        let vc_changed = !vertex_colors_bits_eq(dest.vertex_colors, prev.vertex_colors);
+        if vc_changed {
+            write_vertex_colors(call, id, dest.vertex_colors)?;
+        }
+        let ver_after = call.raw_fields_version(id)?;
+        let same_keys_added =
+            added_before < u32::MAX && call.raw_string_keys_added(id)? == added_before;
+        let actor = call.store().actors.get_mut(&id).unwrap();
+        let state = SyncedGetters {
+            fields_version: ver_after,
+            scalars,
+            diffuse: dest.diffuse,
+            glow: dest.glow,
+            quaternion: dest.quaternion,
+            vertex_colors: dest.vertex_colors,
+        };
+        if let Some(slot) = &mut actor.synced_getters {
+            **slot = state;
+        } else {
+            actor.synced_getters = Some(Box::new(state));
+        }
+        if actor.capture_timing_zero_at == Some(ver_before) {
+            actor.capture_timing_zero_at = Some(ver_after);
+        }
+        if let Some(motion) = &mut actor.motion_default_at
+            && motion.fields_ver == ver_before
+        {
+            motion.fields_ver = ver_after;
+        }
+        if !vc_changed
+            && same_keys_added
+            && let Some(reset) = &mut actor.baked_capture_reset
+            && reset.fields == ver_before
+        {
+            reset.fields = ver_after;
+        }
+        return Ok(());
+    }
+    let numbers = scalars.map(f64::from);
     let mut fields = call
         .store()
         .replay_getter_fields
@@ -510,34 +771,29 @@ fn sync_getters_inner(
             call.raw_table_set(id, key, value)?;
         }
     }
-    let colors = if let Some(colors) = dest.vertex_colors {
-        let table = call.try_new_table()?;
-        call.with_roots(&[Value::Table(table)], |call| {
-            for (i, color) in colors.iter().enumerate() {
-                let value = sprites::vector_value(call, color)?;
-                call.raw_table_set(table, Value::Number((i + 1) as f64), value)?;
-            }
-            raw_set(
-                call,
-                id,
-                "__songlua_state_vertex_colors",
-                Value::Table(table),
-            )
-        })?;
-        true
-    } else {
-        false
+    write_vertex_colors(call, id, dest.vertex_colors)?;
+    let ver_after = call.raw_fields_version(id)?;
+    let actor = call.store().actors.get_mut(&id).unwrap();
+    let state = SyncedGetters {
+        fields_version: ver_after,
+        scalars,
+        diffuse: dest.diffuse,
+        glow: dest.glow,
+        quaternion: dest.quaternion,
+        vertex_colors: dest.vertex_colors,
     };
-    if !colors {
-        raw_set(call, id, "__songlua_state_vertex_colors", Value::Nil)?;
+    if let Some(slot) = &mut actor.synced_getters {
+        **slot = state;
+    } else {
+        actor.synced_getters = Some(Box::new(state));
     }
-    for (key, value) in [
-        ("__songlua_aux", current.aux),
-        ("__songlua_current_x", current.x),
-        ("__songlua_current_y", current.y),
-        ("__songlua_current_z", current.z),
-    ] {
-        raw_set(call, id, key, Value::Number(f64::from(value)))?;
+    if actor.capture_timing_zero_at == Some(ver_before) {
+        actor.capture_timing_zero_at = Some(ver_after);
+    }
+    if let Some(motion) = &mut actor.motion_default_at
+        && motion.fields_ver == ver_before
+    {
+        motion.fields_ver = ver_after;
     }
     Ok(())
 }
@@ -549,7 +805,7 @@ pub(super) fn publish_scalar(
     id: TableId,
     name: &str,
 ) -> Result<(), Error> {
-    let (poses, initial_live) = {
+    let (poses, initial_live, synced_before) = {
         let store = call.store();
         let actor = &store.actors[&id];
         let initial_live = store.live_sources.is_some() && !store.playback && !actor.raw_live_epoch;
@@ -567,49 +823,98 @@ pub(super) fn publish_scalar(
             (actor.replay.is_some() || actor.raw_live_epoch || initial_live || live_rotation)
                 .then(|| (actor.current, *actor.getter_destination(), actor.state.size)),
             initial_live,
+            actor.synced_getters.as_deref().copied(),
         )
     };
     let Some((current, dest, size)) = poses else {
         return Ok(());
     };
-    let keys: &[(&'static str, f32)] = match name {
-        "x" | "addx" => &[("__songlua_state_x", dest.x)],
-        "y" | "addy" => &[("__songlua_state_y", dest.y)],
-        "z" | "addz" => &[("__songlua_state_z", dest.z)],
-        "xy" => &[("__songlua_state_x", dest.x), ("__songlua_state_y", dest.y)],
-        "aux" => &[("__songlua_state_aux", dest.aux)],
-        "zoom" => &[
-            ("__songlua_state_zoom", dest.zoom),
-            ("__songlua_state_zoom_x", dest.zoom_x),
-            ("__songlua_state_zoom_y", dest.zoom_y),
-            ("__songlua_state_zoom_z", dest.zoom_z),
+    let ver_before = call.raw_fields_version(id)?;
+    let added_before = call.raw_string_keys_added(id)?;
+    let mut tracked = synced_before.filter(|s| s.fields_version == ver_before);
+    let keys: &[(&'static str, usize, f32)] = match name {
+        "x" | "addx" => &[("__songlua_state_x", 1, dest.x)],
+        "y" | "addy" => &[("__songlua_state_y", 2, dest.y)],
+        "z" | "addz" => &[("__songlua_state_z", 3, dest.z)],
+        "xy" => &[
+            ("__songlua_state_x", 1, dest.x),
+            ("__songlua_state_y", 2, dest.y),
         ],
-        "zoomx" => &[("__songlua_state_zoom_x", dest.zoom_x)],
-        "zoomy" => &[("__songlua_state_zoom_y", dest.zoom_y)],
-        "zoomz" => &[("__songlua_state_zoom_z", dest.zoom_z)],
-        "rotationx" | "addrotationx" => &[("__songlua_state_rot_x_deg", dest.rot_x_deg)],
-        "rotationy" | "addrotationy" => &[("__songlua_state_rot_y_deg", dest.rot_y_deg)],
-        "rotationz" | "addrotationz" => &[("__songlua_state_rot_z_deg", dest.rot_z_deg)],
+        "aux" => &[("__songlua_state_aux", 0, dest.aux)],
+        "zoom" => &[
+            ("__songlua_state_zoom", 4, dest.zoom),
+            ("__songlua_state_zoom_x", 5, dest.zoom_x),
+            ("__songlua_state_zoom_y", 6, dest.zoom_y),
+            ("__songlua_state_zoom_z", 7, dest.zoom_z),
+        ],
+        "zoomx" => &[("__songlua_state_zoom_x", 5, dest.zoom_x)],
+        "zoomy" => &[("__songlua_state_zoom_y", 6, dest.zoom_y)],
+        "zoomz" => &[("__songlua_state_zoom_z", 7, dest.zoom_z)],
+        "rotationx" | "addrotationx" => &[("__songlua_state_rot_x_deg", 8, dest.rot_x_deg)],
+        "rotationy" | "addrotationy" => &[("__songlua_state_rot_y_deg", 9, dest.rot_y_deg)],
+        "rotationz" | "addrotationz" => &[("__songlua_state_rot_z_deg", 10, dest.rot_z_deg)],
         _ => &[],
     };
-    for &(key, value) in keys {
-        raw_set(call, id, key, Value::Number(f64::from(value)))?;
-        let current = match key {
-            "__songlua_state_x" => Some(("__songlua_current_x", current.x)),
-            "__songlua_state_y" => Some(("__songlua_current_y", current.y)),
-            "__songlua_state_z" => Some(("__songlua_current_z", current.z)),
-            "__songlua_state_aux" => Some(("__songlua_aux", current.aux)),
+    for &(key, idx, value) in keys {
+        let unchanged = tracked
+            .as_ref()
+            .is_some_and(|s| s.scalars[idx].to_bits() == value.to_bits());
+        if !unchanged {
+            raw_set(call, id, key, Value::Number(f64::from(value)))?;
+            if let Some(s) = &mut tracked {
+                s.scalars[idx] = value;
+            }
+        }
+        let current = match idx {
+            1 => Some(("__songlua_current_x", 22, current.x)),
+            2 => Some(("__songlua_current_y", 23, current.y)),
+            3 => Some(("__songlua_current_z", 24, current.z)),
+            0 => Some(("__songlua_aux", 21, current.aux)),
             _ => None,
         };
-        if let Some((key, value)) = current
+        if let Some((key, cur_idx, value)) = current
             && !initial_live
         {
-            raw_set(call, id, key, Value::Number(f64::from(value)))?;
+            let unchanged = tracked
+                .as_ref()
+                .is_some_and(|s| s.scalars[cur_idx].to_bits() == value.to_bits());
+            if !unchanged {
+                raw_set(call, id, key, Value::Number(f64::from(value)))?;
+                if let Some(s) = &mut tracked {
+                    s.scalars[cur_idx] = value;
+                }
+            }
         }
     }
     if matches!(name, "SetWidth" | "SetHeight" | "setsize") {
         let value = sprites::vector_value(call, &size)?;
         raw_set(call, id, "__songlua_state_size", value)?;
+    }
+    let ver_after = call.raw_fields_version(id)?;
+    let same_keys_added =
+        added_before < u32::MAX && call.raw_string_keys_added(id)? == added_before;
+    let actor = call.store().actors.get_mut(&id).unwrap();
+    if let Some(mut s) = tracked {
+        s.fields_version = ver_after;
+        if let Some(slot) = &mut actor.synced_getters {
+            **slot = s;
+        } else {
+            actor.synced_getters = Some(Box::new(s));
+        }
+    }
+    if actor.capture_timing_zero_at == Some(ver_before) {
+        actor.capture_timing_zero_at = Some(ver_after);
+    }
+    if let Some(motion) = &mut actor.motion_default_at
+        && motion.fields_ver == ver_before
+    {
+        motion.fields_ver = ver_after;
+    }
+    if same_keys_added
+        && let Some(reset) = &mut actor.baked_capture_reset
+        && reset.fields == ver_before
+    {
+        reset.fields = ver_after;
     }
     Ok(())
 }

@@ -79,10 +79,40 @@ impl Job {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ControlCache {
+    absent_added: u32,
+    absent_mask: u8,
+}
+
+impl Default for ControlCache {
+    fn default() -> Self {
+        Self {
+            absent_added: u32::MAX,
+            absent_mask: 0,
+        }
+    }
+}
+
+const BIT_INACTIVE: u8 = 1 << 0;
+const BIT_DELTA: u8 = 1 << 1;
+const BIT_HIBERNATING: u8 = 1 << 2;
+const BIT_HIBERNATE_SECONDS: u8 = 1 << 3;
+const BIT_ENTER_ALL: u8 = BIT_INACTIVE | BIT_DELTA | BIT_HIBERNATING | BIT_HIBERNATE_SECONDS;
+const BIT_UPDATE_RATE: u8 = 1 << 4;
+const BIT_UPDATE_PENDING: u8 = 1 << 5;
+const BIT_UPDATE_FUNCTION: u8 = 1 << 6;
+const BIT_CALLBACK_ABSENT: u8 = BIT_UPDATE_PENDING | BIT_UPDATE_FUNCTION;
+
 #[derive(Clone)]
 struct Advance {
     delta: f64,
     statistics: Option<live_feedback::Statistics>,
+}
+
+pub(super) struct CachedAdvance {
+    callback: Root,
+    pending: Option<Advance>,
 }
 
 impl Actors {
@@ -113,6 +143,22 @@ impl Actors {
             .clone())
     }
 
+    fn cached_advance_callback(&self, vm: &mut Vm) -> Result<Root, Error> {
+        if let Some(cached) = &vm.store_ref().multitap_advance {
+            return Ok(cached.callback);
+        }
+        let function = vm.new_host_function(
+            advance,
+            &[Value::Table(self.registry), Value::Table(self.helpers)],
+        )?;
+        let callback = vm.pin(function)?;
+        vm.store().multitap_advance = Some(CachedAdvance {
+            callback,
+            pending: None,
+        });
+        Ok(callback)
+    }
+
     pub(crate) fn advance_compiler_replay(
         &self,
         vm: &mut Vm,
@@ -132,22 +178,18 @@ impl Actors {
         };
         let previous = std::mem::replace(&mut vm.store().replay_advancing, true);
         let result = (|| {
+            let callback = self.cached_advance_callback(vm)?;
+            let function = vm.rooted(callback)?;
             let catalog = vm.rooted(catalog)?;
-            let function = vm.new_host_function_with_data(
-                advance,
-                &[
-                    Value::Table(self.registry),
-                    Value::Table(self.helpers),
-                    root,
-                    Value::Nil,
-                    catalog,
-                ],
-                Advance {
-                    delta,
-                    statistics: None,
-                },
-            )?;
-            vm.call(function, &[]).map(|_| true)
+            vm.store().multitap_advance.as_mut().unwrap().pending = Some(Advance {
+                delta,
+                statistics: None,
+            });
+            let call_res = vm
+                .call(function, &[root, Value::Nil, catalog])
+                .map(|_| true);
+            vm.store().multitap_advance.as_mut().unwrap().pending = None;
+            call_res
         })();
         vm.store().replay_advancing = previous;
         song_activation::adopt_created(vm.store(), screen.id, first);
@@ -189,35 +231,66 @@ impl Actors {
             });
         }
         let result = (|| {
+            let callback = self.cached_advance_callback(vm)?;
+            let function = vm.rooted(callback)?;
             let catalog = vm.rooted(catalog)?;
-            let callback = vm.new_host_function_with_data(
-                advance,
-                &[
-                    Value::Table(self.registry),
-                    Value::Table(self.helpers),
-                    Value::Table(root),
-                    entry,
-                    catalog,
-                ],
-                Advance {
-                    delta,
-                    statistics: Some(statistics),
-                },
-            )?;
-            vm.call(callback, &[]).map(|_| true)
+            vm.store().multitap_advance.as_mut().unwrap().pending = Some(Advance {
+                delta,
+                statistics: Some(statistics),
+            });
+            let call_res = vm
+                .call(function, &[Value::Table(root), entry, catalog])
+                .map(|_| true);
+            vm.store().multitap_advance.as_mut().unwrap().pending = None;
+            call_res
         })();
         song_activation::adopt_created(vm.store(), screen.id, first);
         result
     }
 }
 
+#[inline]
+fn read_control_field(
+    call: &mut HostCall<'_>,
+    actor: TableId,
+    key: Value,
+    bit: u8,
+    cur_added: u32,
+    cache: &mut ControlCache,
+) -> Result<Value, Error> {
+    if cur_added < u32::MAX && cache.absent_added == cur_added && (cache.absent_mask & bit) != 0 {
+        return Ok(Value::Nil);
+    }
+    let value = call.raw_table_get(actor, key)?;
+    if value == Value::Nil && cur_added < u32::MAX {
+        if cache.absent_added != cur_added {
+            cache.absent_added = cur_added;
+            cache.absent_mask = bit;
+        } else {
+            cache.absent_mask |= bit;
+        }
+    }
+    Ok(value)
+}
+
 fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
-    let Advance { delta, statistics } = call.function_data::<Advance>().unwrap().clone();
-    let root = table(call, call.captures()[2])?;
+    let Advance { delta, statistics } = call
+        .store()
+        .multitap_advance
+        .as_mut()
+        .unwrap()
+        .pending
+        .take()
+        .unwrap();
+    let root_arg = arg(call, 0);
+    let entry_arg = arg(call, 1);
+    let catalog_arg = arg(call, 2);
+    let root = table(call, root_arg)?;
     let plan = build(call, root, statistics.is_some())?;
     let mut deltas = std::mem::take(&mut *plan.scratch.lock().unwrap());
     deltas.resize(plan.actor_count, Deltas::default());
     deltas.fill(Deltas::default());
+    let mut clock_cache = effects::FrameClockCache::default();
     let prior = {
         let guard = call.store();
         guard.replay_clock.as_mut().and_then(|clock| {
@@ -232,13 +305,11 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
             match job {
                 Job::Enter(_, _, source) => {
                     // Only the live traversal captures an entry callback.
-                    if statistics.is_some() {
-                        let entry = call.captures()[3];
-                        if entry != Value::Nil
-                            && live_layers::enters(call.store_ref(), entry, actor)
-                        {
-                            call.call(entry, &[Value::Table(actor)])?;
-                        }
+                    if statistics.is_some()
+                        && entry_arg != Value::Nil
+                        && live_layers::enters(call.store_ref(), entry_arg, actor)
+                    {
+                        call.call(entry_arg, &[Value::Table(actor)])?;
                     }
                     let (mut incoming, mut span) = parent.map_or_else(
                         || {
@@ -256,12 +327,78 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                             DeltaSource::Columns => deltas[p].input,
                         },
                     );
+                    let cur_added = call.raw_string_keys_added(actor)?;
+                    let cached = call
+                        .store_ref()
+                        .actors
+                        .get(&actor)
+                        .map(|a| (a.multitap_controls, a.hibernate));
+                    if let Some((cache, native_hibernate)) = cached
+                        && cur_added < u32::MAX
+                        && cache.absent_added == cur_added
+                        && (cache.absent_mask & BIT_ENTER_ALL) == BIT_ENTER_ALL
+                    {
+                        let input = (incoming, span);
+                        let awake = if native_hibernate <= 0. || native_hibernate.is_nan() {
+                            incoming.map(|d| f64::from(d as f32))
+                        } else {
+                            incoming
+                                .map(|d| hibernate(call, actor, d, Value::Nil, Value::Nil))
+                                .transpose()?
+                                .flatten()
+                        };
+                        let span = match (incoming, awake, span) {
+                            (Some(i), Some(a), Some(s)) if i > 0. => {
+                                Some(s * (a as f32 / i as f32))
+                            }
+                            (_, Some(_), Some(_)) => Some(0.),
+                            _ => None,
+                        };
+                        deltas[slot] = Deltas {
+                            input,
+                            wrappers: (awake, span),
+                            children: (None, None),
+                        };
+                        continue;
+                    }
+                    let mut cache = cached.map_or_else(ControlCache::default, |(c, _)| c);
                     // The keys persist with the plan. The values can change
                     // at any authored callback, so read them on every visit.
-                    let inactive = call.raw_table_get(actor, plan.controls.inactive)?;
-                    let own = call.raw_table_get(actor, plan.controls.delta)?;
-                    let hibernating = call.raw_table_get(actor, plan.controls.hibernating)?;
-                    let left = call.raw_table_get(actor, plan.controls.hibernate_seconds)?;
+                    let inactive = read_control_field(
+                        call,
+                        actor,
+                        plan.controls.inactive,
+                        BIT_INACTIVE,
+                        cur_added,
+                        &mut cache,
+                    )?;
+                    let own = read_control_field(
+                        call,
+                        actor,
+                        plan.controls.delta,
+                        BIT_DELTA,
+                        cur_added,
+                        &mut cache,
+                    )?;
+                    let hibernating = read_control_field(
+                        call,
+                        actor,
+                        plan.controls.hibernating,
+                        BIT_HIBERNATING,
+                        cur_added,
+                        &mut cache,
+                    )?;
+                    let left = read_control_field(
+                        call,
+                        actor,
+                        plan.controls.hibernate_seconds,
+                        BIT_HIBERNATE_SECONDS,
+                        cur_added,
+                        &mut cache,
+                    )?;
+                    if let Some(entry) = call.store().actors.get_mut(&actor) {
+                        entry.multitap_controls = cache;
+                    }
                     if truthy(inactive) {
                         incoming = None;
                         span = None;
@@ -293,7 +430,7 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                     }
                 }
                 Job::PlayerFeedback(_) => {
-                    let catalog = table(call, call.captures()[4])?;
+                    let catalog = table(call, catalog_arg)?;
                     if let Some(statistics) = statistics.as_ref() {
                         live_feedback::update(call, statistics, catalog, actor)?;
                     } else {
@@ -315,32 +452,79 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                     }
                 }
                 Job::Advance(_, order, recurring) => {
-                    let rate = call.raw_table_get(actor, plan.controls.update_rate)?;
-                    let rate = if rate == Value::Nil {
-                        call.store()
-                            .actors
-                            .get(&actor)
-                            .map_or(1., |a| a.update_rate)
+                    let cur_added = call.raw_string_keys_added(actor)?;
+                    let cached = call
+                        .store_ref()
+                        .actors
+                        .get(&actor)
+                        .map(|a| (a.multitap_controls, a.update_rate));
+                    let rate = if let Some((cache, native_rate)) = cached
+                        && cur_added < u32::MAX
+                        && cache.absent_added == cur_added
+                        && (cache.absent_mask & BIT_UPDATE_RATE) != 0
+                    {
+                        native_rate
                     } else {
-                        sprites::number(call, rate)? as f32
+                        let mut cache = cached.map_or_else(ControlCache::default, |(c, _)| c);
+                        let rate = read_control_field(
+                            call,
+                            actor,
+                            plan.controls.update_rate,
+                            BIT_UPDATE_RATE,
+                            cur_added,
+                            &mut cache,
+                        )?;
+                        if let Some(entry) = call.store().actors.get_mut(&actor) {
+                            entry.multitap_controls = cache;
+                        }
+                        if rate == Value::Nil {
+                            cached.map_or(1., |(_, r)| r)
+                        } else {
+                            sprites::number(call, rate)? as f32
+                        }
                     };
                     deltas[slot].children = (
                         deltas[slot].wrappers.0.map(|d| f64::from(d as f32 * rate)),
                         deltas[slot].wrappers.1,
                     );
                     if let Some(d) = deltas[slot].children.0 {
-                        phase(call.store(), actor, order, d as f32);
-                        if call.store().actors.contains_key(&actor) {
-                            effects::advance(call, actor, d as f32)?;
-                            lifecycle::advance_queue(
-                                call,
-                                actor,
-                                d as f32,
-                                deltas[slot].children.1.unwrap_or(d as f32),
-                            )?;
-                            capture::advance_ready(call, actor)?;
-                            if !recurring {
-                                recurring::advance_frame(call, actor, d as f32)?;
+                        let d32 = d as f32;
+                        phase(call.store(), actor, order, d32);
+                        if call.store_ref().actors.contains_key(&actor) {
+                            effects::advance_cached(call, actor, d32, &mut clock_cache)?;
+                            let (need_queue, need_ready, need_recurring) = {
+                                let guard = call.store_ref();
+                                let entry = &guard.actors[&actor];
+                                if !entry.registered {
+                                    (false, false, false)
+                                } else {
+                                    let need_queue = (d32 > 0.0 && !entry.queue.is_empty())
+                                        || song_pose::mode(guard, actor);
+                                    let need_ready = entry
+                                        .capture
+                                        .as_ref()
+                                        .is_some_and(capture::Capture::has_pending);
+                                    let need_recurring = !recurring
+                                        && entry
+                                            .capture
+                                            .as_ref()
+                                            .is_some_and(|c| c.recurring.command.is_some());
+                                    (need_queue, need_ready, need_recurring)
+                                }
+                            };
+                            if need_queue {
+                                lifecycle::advance_queue(
+                                    call,
+                                    actor,
+                                    d32,
+                                    deltas[slot].children.1.unwrap_or(d32),
+                                )?;
+                            }
+                            if need_ready {
+                                capture::advance_ready(call, actor)?;
+                            }
+                            if need_recurring {
+                                recurring::advance_frame(call, actor, d32)?;
                             }
                         }
                     }
@@ -353,8 +537,25 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                 }
                 Job::Callback(_, order) => {
                     if let Some(d) = deltas[slot].children.0 {
+                        let cur_added = call.raw_string_keys_added(actor)?;
+                        if let Some(cache) = call
+                            .store_ref()
+                            .actors
+                            .get(&actor)
+                            .map(|a| a.multitap_controls)
+                            && cur_added < u32::MAX
+                            && cache.absent_added == cur_added
+                            && (cache.absent_mask & BIT_CALLBACK_ABSENT) == BIT_CALLBACK_ABSENT
+                        {
+                            #[cfg(feature = "test-support")]
+                            {
+                                phase(call.store(), actor, order, d as f32);
+                                live_observation::observe(call, actor)?;
+                            }
+                            continue;
+                        }
                         phase(call.store(), actor, order, d as f32);
-                        callback(call, actor, d, &plan.controls)?;
+                        callback(call, actor, d, &plan.controls, cur_added)?;
                         #[cfg(feature = "test-support")]
                         live_observation::observe(call, actor)?;
                     }
@@ -418,14 +619,36 @@ fn callback(
     actor: TableId,
     delta: f64,
     controls: &FrameControls,
+    cur_added: u32,
 ) -> Result<(), Error> {
-    let pending = call.raw_table_get(actor, controls.update_pending)?;
-    let key = if truthy(pending) {
-        controls.update_previous
+    let mut cache = call
+        .store_ref()
+        .actors
+        .get(&actor)
+        .map_or_else(ControlCache::default, |a| a.multitap_controls);
+    let pending = read_control_field(
+        call,
+        actor,
+        controls.update_pending,
+        BIT_UPDATE_PENDING,
+        cur_added,
+        &mut cache,
+    )?;
+    let function = if truthy(pending) {
+        call.raw_table_get(actor, controls.update_previous)?
     } else {
-        controls.update_function
+        read_control_field(
+            call,
+            actor,
+            controls.update_function,
+            BIT_UPDATE_FUNCTION,
+            cur_added,
+            &mut cache,
+        )?
     };
-    let function = call.raw_table_get(actor, key)?;
+    if let Some(entry) = call.store().actors.get_mut(&actor) {
+        entry.multitap_controls = cache;
+    }
     if function == Value::Nil {
         return Ok(());
     }
@@ -647,12 +870,9 @@ fn collect_after_children(
     {
         collect(call, plan, stream, Some(actor), DeltaSource::Children)?;
     }
-    if call
-        .store()
-        .actors
-        .get(&actor)
-        .is_some_and(|a| a.sprite_animation.is_some() || a.model_materials.iter().any(Option::is_some))
-    {
+    if call.store().actors.get(&actor).is_some_and(|a| {
+        a.sprite_animation.is_some() || a.model_materials.iter().any(Option::is_some)
+    }) {
         plan.jobs.push(Job::Texture(actor));
     }
     plan.jobs.push(Job::Callback(actor, plan.counter));

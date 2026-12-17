@@ -6,6 +6,12 @@ pub(super) mod judgment;
 mod probe;
 pub(super) use capture::Deferred;
 
+#[derive(Default)]
+pub(super) struct ActorScanCache {
+    mt: Option<(TableId, u32)>,
+    type_safe: Option<(u32, bool)>,
+}
+
 const ACTIVE: &[u8] = b"__songlua_active_broadcast";
 const MANAGER_HELPER: usize = 8;
 
@@ -170,33 +176,177 @@ pub(super) fn dispatch(
     )
 }
 
+fn classes_lack_key(
+    call: &mut HostCall<'_>,
+    globals: TableId,
+    key: Value,
+) -> Result<Option<Value>, Error> {
+    let Value::String(key_id) = key else {
+        return Ok(None);
+    };
+    if call
+        .string_bytes(key_id)
+        .is_none_or(|bytes| std::str::from_utf8(bytes).is_err())
+    {
+        return Ok(None);
+    }
+    if call.raw_metatable(globals)?.is_some() {
+        return Ok(None);
+    }
+    let Some((lookup_fn, class_keys)) = call.store_ref().scalar_methods.fast_lookup_info() else {
+        return Ok(None);
+    };
+    let class_keys = *class_keys;
+    for class_key in class_keys {
+        let Value::Table(class) = call.raw_table_get(globals, class_key)? else {
+            return Ok(None);
+        };
+        if call.peek_table_get(Value::Table(class), key)? != Some(Value::Nil) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(lookup_fn))
+}
+
 fn deliver(
     call: &mut HostCall<'_>,
     message: &[u8],
     params: Option<Value>,
     normalize: bool,
 ) -> Result<(), Error> {
-    let field = [message, b"MessageCommand"].concat();
-    let key = call.try_intern(&field)?;
+    let mut field_buf = [0u8; 128];
+    let mut field_owned = Vec::new();
+    let suffix = b"MessageCommand";
+    let field_len = message.len() + suffix.len();
+    let field: &[u8] = if field_len <= field_buf.len() {
+        field_buf[..message.len()].copy_from_slice(message);
+        field_buf[message.len()..field_len].copy_from_slice(suffix);
+        &field_buf[..field_len]
+    } else {
+        field_owned.reserve_exact(field_len);
+        field_owned.extend_from_slice(message);
+        field_owned.extend_from_slice(suffix);
+        &field_owned
+    };
+    let key = call.try_intern(field)?;
     call.with_roots(&[key], |call| {
-        let order = call.store().actor_order.clone();
+        let globals = table(call, helper(call, 5)?)?;
+        let fast_lookup = classes_lack_key(call, globals, key)?;
         let mut actors = Vec::new();
-        for actor in order {
-            if !call.store_ref().actors.contains_key(&actor) {
-                continue;
+        if let Some(lookup_fn) = fast_lookup {
+            let index_key = call.intern_static(b"__index")?;
+            let actor_type_key = call.intern_static(b"__songlua_actor_type")?;
+            let bound_methods_key = call.intern_static(b"__songlua_bound_methods")?;
+            let order_len = call.store_ref().actor_order.len();
+            let mut fallback_from = None;
+            for idx in 0..order_len {
+                let actor = call.store_ref().actor_order[idx];
+                if !call.store_ref().actors.contains_key(&actor) {
+                    continue;
+                }
+                let raw = call.raw_table_get(actor, key)?;
+                if raw != Value::Nil {
+                    if matches!(raw, Value::Function(_) | Value::Native(_)) {
+                        let identity = call
+                            .object_pointer(Value::Table(actor))
+                            .expect("registry owns actor");
+                        actors.push((identity, actor));
+                    }
+                    continue;
+                }
+                let Some(mt) = call.raw_metatable(actor)? else {
+                    continue;
+                };
+                let mt_ver = call.raw_fields_version(mt)?;
+                let cached_mt = call.store_ref().actors[&actor].message_scan.mt;
+                let is_std_mt = if cached_mt == Some((mt, mt_ver)) {
+                    true
+                } else if call.raw_table_get(mt, index_key)? == lookup_fn {
+                    call.store().actors.get_mut(&actor).unwrap().message_scan.mt =
+                        Some((mt, mt_ver));
+                    true
+                } else {
+                    false
+                };
+                if is_std_mt {
+                    let actor_ver = call.raw_fields_version(actor)?;
+                    let cached_type = call.store_ref().actors[&actor].message_scan.type_safe;
+                    let safe = if let Some((ver, safe)) = cached_type
+                        && ver == actor_ver
+                    {
+                        safe
+                    } else {
+                        let kind = call.raw_table_get(actor, actor_type_key)?;
+                        let safe = match kind {
+                            Value::Nil => true,
+                            Value::String(sid) => {
+                                if let Some(kind_str) = call
+                                    .string_bytes(sid)
+                                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                                {
+                                    scalar_methods::is_core(kind_str)
+                                        || call.raw_table_get(actor, bound_methods_key)?
+                                            == Value::Nil
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        call.store()
+                            .actors
+                            .get_mut(&actor)
+                            .unwrap()
+                            .message_scan
+                            .type_safe = Some((actor_ver, safe));
+                        safe
+                    };
+                    if safe {
+                        continue;
+                    }
+                }
+                fallback_from = Some(idx);
+                break;
             }
-            let function = call.table_get(Value::Table(actor), key)?;
-            if matches!(function, Value::Function(_) | Value::Native(_)) {
-                let identity = call
-                    .object_pointer(Value::Table(actor))
-                    .expect("registry owns actor");
-                actors.push((identity, actor));
+            if let Some(start) = fallback_from {
+                let remaining = call.store_ref().actor_order[start..].to_vec();
+                for actor in remaining {
+                    if !call.store_ref().actors.contains_key(&actor) {
+                        continue;
+                    }
+                    let function = call.table_get(Value::Table(actor), key)?;
+                    if matches!(function, Value::Function(_) | Value::Native(_)) {
+                        let identity = call
+                            .object_pointer(Value::Table(actor))
+                            .expect("registry owns actor");
+                        actors.push((identity, actor));
+                    }
+                }
+            }
+        } else {
+            let order = call.store().actor_order.clone();
+            for actor in order {
+                if !call.store_ref().actors.contains_key(&actor) {
+                    continue;
+                }
+                let function = call.table_get(Value::Table(actor), key)?;
+                if matches!(function, Value::Function(_) | Value::Native(_)) {
+                    let identity = call
+                        .object_pointer(Value::Table(actor))
+                        .expect("registry owns actor");
+                    actors.push((identity, actor));
+                }
             }
         }
-        actors.sort_unstable_by_key(|&(identity, _)| identity);
+        if actors.len() > 1 {
+            actors.sort_unstable_by_key(|&(identity, _)| identity);
+        }
         // Differential controls import allocator identities, just as the
         // existing production oracle does. Normal delivery uses VM identities.
         #[cfg(feature = "test-support")]
+        if !actors.is_empty()
+            && (!call.store_ref().message_ranks.is_empty()
+                || !call.store_ref().message_paths.is_empty())
         {
             let (ranks, paths) = {
                 let store = call.store();
@@ -235,7 +385,23 @@ fn deliver(
         {
             judgment::normalize(call, params)?;
         }
-        let name = [message, b"Message"].concat();
+        if actors.is_empty() {
+            return Ok(());
+        }
+        let mut name_buf = [0u8; 128];
+        let mut name_owned = Vec::new();
+        let name_suffix = b"Message";
+        let name_len = message.len() + name_suffix.len();
+        let name: &[u8] = if name_len <= name_buf.len() {
+            name_buf[..message.len()].copy_from_slice(message);
+            name_buf[message.len()..name_len].copy_from_slice(name_suffix);
+            &name_buf[..name_len]
+        } else {
+            name_owned.reserve_exact(name_len);
+            name_owned.extend_from_slice(message);
+            name_owned.extend_from_slice(name_suffix);
+            &name_owned
+        };
         for (_, actor) in actors {
             // A broadcast is synchronous even when the same handler is already
             // active. Direct playcommand keeps its separate recursion guard.
@@ -243,10 +409,10 @@ fn deliver(
                 // Earlier subscribers may delete wrappers in this snapshot.
                 continue;
             };
-            let was_active = instance.active_commands.remove(&field);
-            let result = run_named(call, actor, &name, params);
+            let was_active = instance.active_commands.remove(field);
+            let result = run_named(call, actor, name, params);
             if was_active && let Some(instance) = call.store().actors.get_mut(&actor) {
-                instance.active_commands.insert(field.clone());
+                instance.active_commands.insert(field.to_vec());
             }
             result?;
             let guard = call.store();

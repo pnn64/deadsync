@@ -129,19 +129,25 @@ pub(super) fn color(call: &mut HostCall<'_>) -> Result<Option<[f32; 4]>, Error> 
 pub(super) fn color_at(call: &mut HostCall<'_>, offset: usize) -> Result<Option<[f32; 4]>, Error> {
     match arg(call, offset) {
         Value::Table(table) => {
+            let values = call.raw_table_read_array::<4>(table)?;
             let mut out = [1.0; 4];
-            for (i, component) in out.iter_mut().enumerate() {
-                let value = call.raw_table_get(table, Value::Number((i + 1) as f64))?;
-                if i == 3 && value == Value::Nil {
-                    continue;
-                }
-                // The production table reader uses Lua numeric coercion, which
-                // accepts hex strings and nonfinite numbers. It ignores __index.
-                let converted = call.call(helper(call, 6)?, &[value])?[0];
-                let Value::Number(number) = converted else {
+            for (i, (&value, component)) in values.iter().zip(out.iter_mut()).enumerate() {
+                if let Value::Number(number) = value {
+                    *component = number as f32;
+                } else if value == Value::Nil {
+                    if i == 3 {
+                        continue;
+                    }
                     return Ok(None);
-                };
-                *component = number as f32;
+                } else {
+                    // The production table reader uses Lua numeric coercion, which
+                    // accepts hex strings and nonfinite numbers. It ignores __index.
+                    let converted = call.call(helper(call, 6)?, &[value])?[0];
+                    let Value::Number(number) = converted else {
+                        return Ok(None);
+                    };
+                    *component = number as f32;
+                }
             }
             Ok(Some(out))
         }
@@ -168,17 +174,8 @@ pub(super) fn color_at(call: &mut HostCall<'_>, offset: usize) -> Result<Option<
 }
 
 fn push_color(call: &mut HostCall<'_>, color: [f32; 4]) -> Result<(), Error> {
-    let table = call.try_new_table()?;
-    call.with_roots(&[Value::Table(table)], |call| {
-        for (i, component) in color.into_iter().enumerate() {
-            call.raw_table_set(
-                table,
-                Value::Number((i + 1) as f64),
-                Value::Number(component as f64),
-            )?;
-        }
-        call.push(Value::Table(table))
-    })
+    let table = call.try_new_number_array(&color.map(f64::from))?;
+    call.push(Value::Table(table))
 }
 
 fn strict_boolean(call: &HostCall<'_>, name: &str) -> Result<bool, Error> {

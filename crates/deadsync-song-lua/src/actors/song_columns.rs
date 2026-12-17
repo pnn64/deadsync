@@ -94,9 +94,42 @@ pub(super) fn text(call: &mut HostCall<'_>, value: Value, optional: bool) -> Res
         None => Err(call.error(b"column string expected")),
     }
 }
-fn mode(call: &mut HostCall<'_>, handler: TableId, optional: bool) -> Result<String, Error> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplineMode {
+    Disabled,
+    Offset,
+    Position,
+    Other,
+}
+
+#[inline]
+fn classify_mode(bytes: &[u8]) -> SplineMode {
+    if bytes.eq_ignore_ascii_case(DISABLED.as_bytes()) {
+        SplineMode::Disabled
+    } else if bytes.eq_ignore_ascii_case(OFFSET.as_bytes()) {
+        SplineMode::Offset
+    } else if bytes.eq_ignore_ascii_case(POSITION.as_bytes()) {
+        SplineMode::Position
+    } else {
+        SplineMode::Other
+    }
+}
+
+pub(super) fn spline_mode(
+    call: &mut HostCall<'_>,
+    handler: TableId,
+    optional: bool,
+) -> Result<SplineMode, Error> {
     let value = field(call, handler, MODE)?;
-    text(call, value, optional)
+    match value {
+        Value::Nil if optional => Ok(SplineMode::Other),
+        Value::Nil => Err(call.error(b"column string expected")),
+        Value::String(id) => Ok(classify_mode(call.string_bytes(id).expect("live string"))),
+        _ => {
+            let text = text(call, value, optional)?;
+            Ok(classify_mode(text.as_bytes()))
+        }
+    }
 }
 pub(super) fn with_table<T>(
     call: &mut HostCall<'_>,
@@ -146,7 +179,10 @@ pub(super) fn point(
 
 /// A raw row used by spline capture and Solve. No VM reentry is needed for
 /// ordinary numeric coordinates, so the owner already roots the whole row.
-pub(super) fn raw_numeric_point(call: &HostCall<'_>, value: Value) -> Result<Option<[f32; 3]>, Error> {
+pub(super) fn raw_numeric_point(
+    call: &HostCall<'_>,
+    value: Value,
+) -> Result<Option<[f32; 3]>, Error> {
     if value == Value::Nil {
         return Ok(Some([0.; 3]));
     }
@@ -209,6 +245,76 @@ fn uniform_witness(
     Ok(Some(numeric(call, value, Numeric::Unsigned)? as usize))
 }
 
+fn uniform_handler(
+    call: &mut HostCall<'_>,
+    handler: TableId,
+    mode: SplineMode,
+    key: &'static str,
+    component: usize,
+    baseline: f32,
+) -> Result<Option<f32>, Error> {
+    if mode == SplineMode::Disabled {
+        return Ok(Some(baseline));
+    }
+    let offset = mode == SplineMode::Offset;
+    if !offset && mode != SplineMode::Position {
+        return Ok(None);
+    }
+    let spline = field(call, handler, SPLINE)?;
+    with_table(call, spline, |call, spline| {
+        let Some(spline) = spline else {
+            return Ok(None);
+        };
+        let size = spline_size(call, spline)?;
+        if size == 0 {
+            return Ok(Some(baseline));
+        }
+        let witness_key = match component {
+            0 => "__songlua_nonuniform_x",
+            1 => "__songlua_nonuniform_y",
+            _ => "__songlua_nonuniform_z",
+        };
+        let points_key = call.intern_static(POINTS.as_bytes())?;
+        let points = if call.unpublished_triplets(spline, points_key).is_some() {
+            None
+        } else {
+            let value = field(call, spline, POINTS)?;
+            Some(required_table(call, value)?)
+        };
+        call.with_roots(points.map(Value::Table).as_slice(), |call| {
+            if !offset && key == ZOOM {
+                return Ok(Some(baseline));
+            }
+            let witness = if offset {
+                uniform_witness(call, spline, witness_key)?
+            } else {
+                None
+            };
+            let count = if offset { size } else { 1 };
+            let (result, changed) = if let Some(points) = points {
+                uniform_points(count, component, witness, |index| {
+                    point(call, points, index)
+                })?
+            } else {
+                let read = call
+                    .unpublished_triplets(spline, points_key)
+                    .expect("unread spline points");
+                uniform_points(count, component, witness, |index| {
+                    Ok(read(index).map(|n| n as f32))
+                })?
+            };
+            if let Some(index) = changed {
+                sprites::set(call, spline, witness_key, Value::Number(index as f64))?;
+            }
+            Ok(if offset {
+                result.map(|value| baseline + value)
+            } else {
+                result
+            })
+        })
+    })
+}
+
 fn uniform(
     call: &mut HostCall<'_>,
     column: TableId,
@@ -221,82 +327,8 @@ fn uniform(
         let Some(handler) = handler else {
             return Ok(None);
         };
-        let mode = mode(call, handler, true)?;
-        if mode.eq_ignore_ascii_case(DISABLED) {
-            return Ok(Some(baseline));
-        }
-        let offset = mode.eq_ignore_ascii_case(OFFSET);
-        if !offset && !mode.eq_ignore_ascii_case(POSITION) {
-            return Ok(None);
-        }
-        let spline = field(call, handler, SPLINE)?;
-        with_table(call, spline, |call, spline| {
-            let Some(spline) = spline else {
-                return Ok(None);
-            };
-            let size = spline_size(call, spline)?;
-            if size == 0 {
-                return Ok(Some(baseline));
-            }
-            let witness_key = match component {
-                0 => "__songlua_nonuniform_x",
-                1 => "__songlua_nonuniform_y",
-                _ => "__songlua_nonuniform_z",
-            };
-            let points_key = call.intern_static(POINTS.as_bytes())?;
-            let points = if call.unpublished_triplets(spline, points_key).is_some() {
-                None
-            } else {
-                let value = field(call, spline, POINTS)?;
-                Some(required_table(call, value)?)
-            };
-            call.with_roots(points.map(Value::Table).as_slice(), |call| {
-                if !offset && key == ZOOM {
-                    return Ok(Some(baseline));
-                }
-                let witness = if offset {
-                    uniform_witness(call, spline, witness_key)?
-                } else {
-                    None
-                };
-                let count = if offset { size } else { 1 };
-                let (result, changed) = if let Some(points) = points {
-                    uniform_points(count, component, witness, |index| point(call, points, index))?
-                } else {
-                    let read = call
-                        .unpublished_triplets(spline, points_key)
-                        .expect("unread spline points");
-                    uniform_points(count, component, witness, |index| {
-                        Ok(read(index).map(|n| n as f32))
-                    })?
-                };
-                if let Some(index) = changed {
-                    sprites::set(call, spline, witness_key, Value::Number(index as f64))?;
-                }
-                Ok(if offset {
-                    result.map(|value| baseline + value)
-                } else {
-                    result
-                })
-            })
-        })
-    })
-}
-fn x_offset(call: &mut HostCall<'_>, column: TableId) -> Result<Option<f32>, Error> {
-    let handler = notefields::active_handler(call, column, POS)?;
-    with_table(call, handler, |call, handler| {
-        let Some(handler) = handler else {
-            return Ok(None);
-        };
-        let mode = mode(call, handler, false)?;
-        if mode.eq_ignore_ascii_case(OFFSET) {
-            uniform(call, column, POS, 0, 0.)
-        } else {
-            Ok(
-                (mode.eq_ignore_ascii_case(DISABLED) || mode.eq_ignore_ascii_case(POSITION))
-                    .then_some(0.),
-            )
-        }
+        let mode = spline_mode(call, handler, true)?;
+        uniform_handler(call, handler, mode, key, component, baseline)
     })
 }
 fn uniform_y(
@@ -316,102 +348,94 @@ fn uniform_y(
     }
     Ok(if valid { first } else { None })
 }
-fn y_offset(call: &mut HostCall<'_>, column: TableId) -> Result<Option<f32>, Error> {
-    let handler = notefields::active_handler(call, column, POS)?;
-    with_table(call, handler, |call, handler| {
-        let Some(handler) = handler else {
+fn y_offset_handler(
+    call: &mut HostCall<'_>,
+    handler: TableId,
+    mode: SplineMode,
+) -> Result<Option<f32>, Error> {
+    if mode == SplineMode::Disabled {
+        return Ok(Some(0.));
+    }
+    if mode != SplineMode::Offset {
+        return Ok(None);
+    }
+    let spline = field(call, handler, SPLINE)?;
+    with_table(call, spline, |call, spline| {
+        let Some(spline) = spline else {
             return Ok(None);
         };
-        let mode = mode(call, handler, true)?;
-        if mode.eq_ignore_ascii_case(DISABLED) {
+        let size = spline_size(call, spline)?;
+        if size == 0 {
             return Ok(Some(0.));
         }
-        if !mode.eq_ignore_ascii_case(OFFSET) {
-            return Ok(None);
+        let key = call.intern_static(POINTS.as_bytes())?;
+        if let Some(read) = call.unpublished_triplets(spline, key) {
+            return uniform_y(size, |index| Ok(read(index).map(|n| n as f32)));
         }
-        let spline = field(call, handler, SPLINE)?;
-        with_table(call, spline, |call, spline| {
-            let Some(spline) = spline else {
-                return Ok(None);
-            };
-            let size = spline_size(call, spline)?;
-            if size == 0 {
-                return Ok(Some(0.));
-            }
-            let key = call.intern_static(POINTS.as_bytes())?;
-            if let Some(read) = call.unpublished_triplets(spline, key) {
-                return uniform_y(size, |index| Ok(read(index).map(|n| n as f32)));
-            }
-            let points = field(call, spline, POINTS)?;
-            let points = required_table(call, points)?;
-            call.with_roots(&[Value::Table(points)], |call| {
-                uniform_y(size, |index| point(call, points, index))
-            })
+        let points = field(call, spline, POINTS)?;
+        let points = required_table(call, points)?;
+        call.with_roots(&[Value::Table(points)], |call| {
+            uniform_y(size, |index| point(call, points, index))
         })
     })
 }
-fn position(
+fn position_handler(
     call: &mut HostCall<'_>,
-    column: TableId,
+    handler: TableId,
+    mode: SplineMode,
 ) -> Result<Option<[(Target, f32); 10]>, Error> {
-    let handler = notefields::active_handler(call, column, POS)?;
-    with_table(call, handler, |call, handler| {
-        let Some(handler) = handler else {
-            return Ok(None);
-        };
-        if !mode(call, handler, false)?.eq_ignore_ascii_case(OFFSET) {
+    if mode != SplineMode::Offset {
+        return Ok(None);
+    }
+    let spline = field(call, handler, SPLINE)?;
+    let spline = required_table(call, spline)?;
+    call.with_roots(&[Value::Table(spline)], |call| {
+        let size = field(call, spline, SIZE)?;
+        if numeric(call, size, Numeric::Integer)? != 2. {
             return Ok(None);
         }
-        let spline = field(call, handler, SPLINE)?;
-        let spline = required_table(call, spline)?;
-        call.with_roots(&[Value::Table(spline)], |call| {
-            let size = field(call, spline, SIZE)?;
-            if numeric(call, size, Numeric::Integer)? != 2. {
+        let key = call.intern_static(POINTS.as_bytes())?;
+        let numeric_rows = call
+            .unpublished_triplets(spline, key)
+            .map(|read| [read(1), read(2)].map(|row| row.map(|n| n as f32)));
+        let points = if numeric_rows.is_some() {
+            None
+        } else {
+            let value = field(call, spline, POINTS)?;
+            Some(required_table(call, value)?)
+        };
+        call.with_roots(points.map(Value::Table).as_slice(), |call| {
+            let mut out = [(Target::PositionEnabled, 0.); 10];
+            for p in 0..2u8 {
+                let values = if let Some(rows) = numeric_rows {
+                    rows[usize::from(p)]
+                } else {
+                    point(call, points.expect("Lua point rows"), usize::from(p) + 1)?
+                };
+                for axis in 0..3u8 {
+                    let value = values[usize::from(axis)];
+                    if !value.is_finite() {
+                        return Ok(None);
+                    }
+                    out[usize::from(p) * 3 + usize::from(axis)] =
+                        (Target::PositionPoint { point: p, axis }, value);
+                }
+            }
+            let beats = field(call, handler, "__songlua_beats_per_t")?;
+            let beats = numeric(call, beats, Numeric::Float)? as f32;
+            let receptor = field(call, handler, "__songlua_receptor_t")?;
+            let receptor = numeric(call, receptor, Numeric::Float)? as f32;
+            if !beats.is_finite() || beats == 0. || !receptor.is_finite() {
                 return Ok(None);
             }
-            let key = call.intern_static(POINTS.as_bytes())?;
-            let numeric_rows = call
-                .unpublished_triplets(spline, key)
-                .map(|read| [read(1), read(2)].map(|row| row.map(|n| n as f32)));
-            let points = if numeric_rows.is_some() {
-                None
-            } else {
-                let value = field(call, spline, POINTS)?;
-                Some(required_table(call, value)?)
-            };
-            call.with_roots(points.map(Value::Table).as_slice(), |call| {
-                let mut out = [(Target::PositionEnabled, 0.); 10];
-                for p in 0..2u8 {
-                    let values = if let Some(rows) = numeric_rows {
-                        rows[usize::from(p)]
-                    } else {
-                        point(call, points.expect("Lua point rows"), usize::from(p) + 1)?
-                    };
-                    for axis in 0..3u8 {
-                        let value = values[usize::from(axis)];
-                        if !value.is_finite() {
-                            return Ok(None);
-                        }
-                        out[usize::from(p) * 3 + usize::from(axis)] =
-                            (Target::PositionPoint { point: p, axis }, value);
-                    }
-                }
-                let beats = field(call, handler, "__songlua_beats_per_t")?;
-                let beats = numeric(call, beats, Numeric::Float)? as f32;
-                let receptor = field(call, handler, "__songlua_receptor_t")?;
-                let receptor = numeric(call, receptor, Numeric::Float)? as f32;
-                if !beats.is_finite() || beats == 0. || !receptor.is_finite() {
-                    return Ok(None);
-                }
-                let subtract = field(call, handler, "__songlua_subtract_song_beat")?.is_truthy();
-                out[6..].copy_from_slice(&[
-                    (Target::PositionEnabled, 1.),
-                    (Target::PositionBeatsPerT, beats),
-                    (Target::PositionReceptorT, receptor),
-                    (Target::PositionSubtractBeat, if subtract { 1. } else { 0. }),
-                ]);
-                Ok(Some(out))
-            })
+            let subtract = field(call, handler, "__songlua_subtract_song_beat")?.is_truthy();
+            out[6..].copy_from_slice(&[
+                (Target::PositionEnabled, 1.),
+                (Target::PositionBeatsPerT, beats),
+                (Target::PositionReceptorT, receptor),
+                (Target::PositionSubtractBeat, if subtract { 1. } else { 0. }),
+            ]);
+            Ok(Some(out))
         })
     })
 }
@@ -454,20 +478,28 @@ fn read_field(
                         })
                     }
                 };
-                let position = position(call, id)?;
-                let handler = notefields::active_handler(call, id, POS)?;
-                let absolute = with_table(call, handler, |call, handler| {
-                    Ok(handler.is_some_and(|h| {
-                        mode(call, h, false).is_ok_and(|m| m.eq_ignore_ascii_case(POSITION))
-                    }))
-                })?;
-                if position.is_some() || absolute {
-                    push(Target::OffsetX, Some(0.));
-                    push(Target::OffsetY, Some(0.));
-                } else {
-                    push(Target::OffsetX, x_offset(call, id)?);
-                    push(Target::OffsetY, y_offset(call, id)?);
-                }
+                let pos_handler = notefields::active_handler(call, id, POS)?;
+                let (position, offset_x, offset_y) =
+                    with_table(call, pos_handler, |call, handler| {
+                        let Some(handler) = handler else {
+                            return Ok((None, None, None));
+                        };
+                        let mode = spline_mode(call, handler, false)?;
+                        let position = position_handler(call, handler, mode)?;
+                        if position.is_some() || mode == SplineMode::Position {
+                            Ok((position, Some(0.), Some(0.)))
+                        } else if mode == SplineMode::Disabled {
+                            Ok((None, Some(0.), Some(0.)))
+                        } else if mode == SplineMode::Offset {
+                            let ox = uniform_handler(call, handler, mode, POS, 0, 0.)?;
+                            let oy = y_offset_handler(call, handler, mode)?;
+                            Ok((None, ox, oy))
+                        } else {
+                            Ok((None, None, None))
+                        }
+                    })?;
+                push(Target::OffsetX, offset_x);
+                push(Target::OffsetY, offset_y);
                 push(Target::Zoom, uniform(call, id, ZOOM, 0, 1.)?);
                 push(Target::RotationZ, uniform(call, id, ROT, 2, 0.)?);
                 if let Some(position) = position {
@@ -541,18 +573,44 @@ fn read_pending(
     Ok(())
 }
 fn global_fields(call: &mut HostCall<'_>, out: &mut Vec<Sample>) -> Result<(), Error> {
-    let pending = call.try_new_table()?;
-    call.with_roots(&[Value::Table(pending)], |call| {
-        let mut slot = 1;
-        for index in 0..crate::LUA_PLAYERS {
-            if let Some(field) = note_field(call, index)? {
-                call.raw_table_set(pending, Value::Number(slot as f64), Value::Table(field))?;
-                slot += 1;
-            }
+    let mut fields = [Value::Nil; crate::LUA_PLAYERS];
+    let mut count = 0usize;
+    for index in 0..crate::LUA_PLAYERS {
+        if let Some(field) = note_field(call, index)? {
+            fields[count] = Value::Table(field);
+            count += 1;
         }
-        read_pending(call, pending, out)
-    })
+    }
+    for index in 0..count {
+        let Value::Table(field) = fields[index] else {
+            unreachable!()
+        };
+        // Root this field and any unprocessed later fields; already-processed
+        // fields are dropped before getters on the next field can run.
+        call.with_roots(&fields[index..count], |call| read_field(call, field, out))?;
+    }
+    Ok(())
 }
+
+pub(super) struct CachedRead {
+    callback: Root,
+    output: Vec<Sample>,
+}
+
+fn read_samples_cb(call: &mut HostCall<'_>) -> Result<(), Error> {
+    let mut samples =
+        std::mem::take(&mut call.store().column_samples_reader.as_mut().unwrap().output);
+    samples.clear();
+    let input = arg(call, 0);
+    let result = if let Value::Table(input) = input {
+        read_pending(call, input, &mut samples)
+    } else {
+        global_fields(call, &mut samples)
+    };
+    call.store().column_samples_reader.as_mut().unwrap().output = samples;
+    result
+}
+
 impl Actors {
     pub(crate) fn read_column_samples(
         &self,
@@ -561,7 +619,6 @@ impl Actors {
     ) -> Result<Vec<Sample>, Error> {
         let mut pins = Vec::new();
         let mut input_pin = None;
-        let output = Arc::new(Mutex::new(Vec::new()));
         let result = (|| {
             let input = if let Some(fields) = fields {
                 for &field in fields {
@@ -584,30 +641,26 @@ impl Actors {
             } else {
                 Value::Nil
             };
-            let callback = vm.new_host_function_with_data(
-                |call| {
-                    let output = call
-                        .function_data::<Arc<Mutex<Vec<Sample>>>>()
-                        .unwrap()
-                        .clone();
-                    let mut samples = Vec::new();
-                    if let Value::Table(input) = call.captures()[2] {
-                        read_pending(call, input, &mut samples)?;
-                    } else {
-                        global_fields(call, &mut samples)?;
-                    }
-                    *output.lock().unwrap() = samples;
-                    Ok(())
-                },
-                &[
-                    Value::Table(self.registry),
-                    Value::Table(self.helpers),
-                    input,
-                ],
-                output.clone(),
-            )?;
-            vm.call(callback, &[])?;
-            Ok(std::mem::take(&mut *output.lock().unwrap()))
+            let callback = match &vm.store_ref().column_samples_reader {
+                Some(reader) => reader.callback,
+                None => {
+                    let function = vm.new_host_function(
+                        read_samples_cb,
+                        &[Value::Table(self.registry), Value::Table(self.helpers)],
+                    )?;
+                    let callback = vm.pin(function)?;
+                    vm.store().column_samples_reader = Some(CachedRead {
+                        callback,
+                        output: Vec::new(),
+                    });
+                    callback
+                }
+            };
+            let function = vm.rooted(callback)?;
+            vm.call(function, &[input])?;
+            Ok(std::mem::take(
+                &mut vm.store().column_samples_reader.as_mut().unwrap().output,
+            ))
         })();
         for pin in pins {
             vm.unpin(pin)?;

@@ -17,7 +17,7 @@ pub(super) fn method_flags_probe(vm: &mut Vm) -> Result<Value, Error> {
 mod song_activation;
 mod song_capture;
 mod song_clock;
-mod song_getters;
+pub(super) mod song_getters;
 mod song_immediate;
 mod song_layers;
 mod song_messages;
@@ -98,9 +98,9 @@ mod textures;
 pub use text::BitmapText;
 pub(crate) mod chronological;
 mod wrappers;
+use deadlib_hash::{FxHashMap, FxHashSet};
 use deadlib_lua::{Error, ErrorKind, HostCall, Root, TableId, Value, Vm, compile_named};
 use lifecycle::{Lifecycle, TweenStep};
-use deadlib_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -172,8 +172,12 @@ struct Actor {
     raw_instance: bool,
     model_materials: Vec<Option<crate::model_texture::Clock>>,
     known: fields::Known,
-    motion_mirrors_absent_at: Option<u32>,
+    motion_default_at: Option<chronological::MotionDefaultCache>,
     baked_capture_reset: Option<function_capture::ResetVersion>,
+    synced_getters: Option<Box<song_replay::SyncedGetters>>,
+    capture_timing_zero_at: Option<u32>,
+    message_scan: messages::ActorScanCache,
+    multitap_controls: song_multitap::ControlCache,
 }
 struct TemplateState {
     state: ActorSnapshot,
@@ -264,8 +268,12 @@ impl Actor {
             raw_instance: false,
             model_materials: Vec::new(),
             known: fields::Known::default(),
-            motion_mirrors_absent_at: None,
+            motion_default_at: None,
             baked_capture_reset: None,
+            synced_getters: None,
+            capture_timing_zero_at: None,
+            message_scan: messages::ActorScanCache::default(),
+            multitap_controls: song_multitap::ControlCache::default(),
         }
     }
     fn sync_rotation_getters(&mut self) {
@@ -322,7 +330,9 @@ struct Store {
     column_take_from: Option<[[usize; deadsync_core::input::MAX_COLS]; crate::LUA_PLAYERS]>,
     initial_turn_options: Option<[deadsync_gameplay::GameplayTurnOption; crate::LUA_PLAYERS]>,
     spline_workspace: splines::Workspace,
-    replay_getter_fields: Option<Box<deadlib_lua::NumberFields<{ song_replay::GETTER_SCALAR_COUNT }>>>,
+    replay_getter_fields:
+        Option<Box<deadlib_lua::NumberFields<{ song_replay::GETTER_SCALAR_COUNT }>>>,
+    baked_frame_reset: Option<function_capture::BakedFrameReset>,
     playback: bool,
     replay_frame: Option<(u64, f64)>,
     replay_dispatch: Option<song_immediate::Dispatch>,
@@ -336,6 +346,13 @@ struct Store {
     capture_scope: Option<f32>,
     perframe_state_reader: Option<perframes::StateRead>,
     perframe_state_writer: Option<perframes::StateWrite>,
+    perframe_player_reader: Option<perframes::PlayerRead>,
+    perframe_getters_writer: Option<perframes::GettersWrite>,
+    multitap_advance: Option<song_multitap::CachedAdvance>,
+    draw_query_callback: Option<Root>,
+    chronological_reader: Option<chronological::CachedRead>,
+    column_samples_reader: Option<song_columns::CachedRead>,
+    column_splines_reader: Option<column_output::CachedRead>,
     ease_probe_active: bool,
     command_locals: Option<command_locals::Scope>,
     action_capture: Option<action_capture::State>,
@@ -738,7 +755,12 @@ impl Actors {
         for &name in effects::METHODS {
             install_method(vm, actor, name, Op::Effect(name), &captures)?;
         }
-        for name in ["AddWrapperState", "RemoveWrapperState", "GetWrapperState", "GetNumWrapperStates"] {
+        for name in [
+            "AddWrapperState",
+            "RemoveWrapperState",
+            "GetWrapperState",
+            "GetNumWrapperStates",
+        ] {
             install_method(vm, actor, name, Op::Wrapper(name), &captures)?;
         }
         for name in ["play", "pause"] {
@@ -1071,9 +1093,12 @@ impl Actors {
         vm: &mut Vm,
         sources: &[(Value, crate::SongLuaDrawSource)],
     ) -> Result<Vec<crate::SongLuaDrawFrame>, String> {
-        if vm.store().draw_capture.as_ref().is_none_or(|capture| {
-            capture.frames.is_empty() || capture.context.is_some()
-        }) {
+        if vm
+            .store()
+            .draw_capture
+            .as_ref()
+            .is_none_or(|capture| capture.frames.is_empty() || capture.context.is_some())
+        {
             return Ok(Vec::new());
         }
         let bindings = self.draw_sources(vm, sources)?;
@@ -1516,18 +1541,39 @@ fn command(
     actor: TableId,
     name: &[u8],
 ) -> Result<Option<(Value, Vec<u8>)>, Error> {
-    let mut field = [name, b"Command"].concat();
+    let mut stack_buf = [0u8; 128];
     for fallback in [false, true] {
-        if fallback {
+        let suffix: &[u8] = if fallback {
             if name.ends_with(b"Message") {
                 break;
             }
-            field = [name, b"MessageCommand"].concat();
-        }
-        let key = call.try_intern(&field)?;
+            b"MessageCommand"
+        } else {
+            b"Command"
+        };
+        let total = name.len() + suffix.len();
+        let mut owned = Vec::new();
+        let field: &[u8] = if total <= stack_buf.len() {
+            stack_buf[..name.len()].copy_from_slice(name);
+            stack_buf[name.len()..total].copy_from_slice(suffix);
+            &stack_buf[..total]
+        } else {
+            owned.reserve_exact(total);
+            owned.extend_from_slice(name);
+            owned.extend_from_slice(suffix);
+            &owned
+        };
+        let key = call.try_intern(field)?;
         let value = call.table_get(Value::Table(actor), key)?;
         match value {
-            Value::Function(_) | Value::Native(_) => return Ok(Some((value, field))),
+            Value::Function(_) | Value::Native(_) => {
+                let field_vec = if owned.is_empty() {
+                    field.to_vec()
+                } else {
+                    owned
+                };
+                return Ok(Some((value, field_vec)));
+            }
             Value::Nil => {}
             _ => return Err(call.error(b"actor command must be a function")),
         }
@@ -1651,26 +1697,61 @@ fn run_scoped(
     params: Option<Value>,
 ) -> Result<(), Error> {
     let key = call.intern_static(b"__songlua_script_dir")?;
-    let directory = call.table_get(Value::Table(actor), key)?;
+    let mut directory = call.raw_table_get(actor, key)?;
+    if directory == Value::Nil && call.raw_metatable(actor)?.is_some() {
+        directory = call.table_get(Value::Table(actor), key)?;
+    }
     if directory == Value::Nil {
         return run(call, actor, function, params);
     }
-    let directory = bytes(call, directory)?;
-    let text = std::str::from_utf8(&directory)
-        .map_err(|_| call.error(b"actor script directory must be UTF-8"))?;
-    if text.trim().is_empty() {
-        return run(call, actor, function, params);
-    }
-    let directory = call.try_intern(&directory)?;
+    let directory = if let Value::String(id) = directory {
+        let raw = call.string_bytes(id).expect("live string");
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| call.error(b"actor script directory must be UTF-8"))?;
+        if text.trim().is_empty() {
+            return run(call, actor, function, params);
+        }
+        directory
+    } else {
+        let directory = bytes(call, directory)?;
+        let text = std::str::from_utf8(&directory)
+            .map_err(|_| call.error(b"actor script directory must be UTF-8"))?;
+        if text.trim().is_empty() {
+            return run(call, actor, function, params);
+        }
+        call.try_intern(&directory)?
+    };
     call.with_roots(&[directory, key], |call| {
         let globals = helper(call, 5)?;
-        let previous = call.table_get(globals, key)?;
+        let globals_table = table(call, globals)?;
+        let raw_previous = call.raw_table_get(globals_table, key)?;
+        if raw_previous == directory {
+            let result = run(call, actor, function, params);
+            let current = call.raw_table_get(globals_table, key)?;
+            if current != directory {
+                if current != Value::Nil {
+                    call.raw_table_set(globals_table, key, directory)?;
+                } else {
+                    call.table_set(globals, key, directory)?;
+                }
+            }
+            return result;
+        }
+        let previous = if raw_previous != Value::Nil || call.raw_metatable(globals_table)?.is_none()
+        {
+            raw_previous
+        } else {
+            call.table_get(globals, key)?
+        };
         call.with_roots(&[previous], |call| {
-            call.table_set(globals, key, directory)?;
+            if raw_previous != Value::Nil {
+                call.raw_table_set(globals_table, key, directory)?;
+            } else {
+                call.table_set(globals, key, directory)?;
+            }
             let result = run(call, actor, function, params);
             // Restore the caller's directory even when a callback errors or
             // exhausts its instruction budget. This runs outside authored Lua.
-            let globals_table = table(call, globals)?;
             if call.raw_table_get(globals_table, key)? != Value::Nil {
                 // An existing field bypasses __newindex. Restore it without
                 // entering the VM again after an exhausted instruction budget.
@@ -1743,7 +1824,13 @@ fn run_guarded_command_function(
         if call.store().actors[&actor].propagate {
             for child in children(call, actor)? {
                 run_guarded_command_function(
-                    call, child, field.clone(), function, params, drain, observed,
+                    call,
+                    child,
+                    field.clone(),
+                    function,
+                    params,
+                    drain,
+                    observed,
                 )?;
             }
             return Ok(());

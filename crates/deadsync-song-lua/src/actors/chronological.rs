@@ -27,10 +27,10 @@ pub(crate) enum Answer {
     /// empty when the theme still owns the untouched child's placement.
     Hud(Vec<State>),
 }
-#[derive(Clone)]
-struct Read {
-    query: Query,
-    output: Arc<Mutex<Vec<Answer>>>,
+pub(super) struct CachedRead {
+    callback: Root,
+    query: Option<Query>,
+    answers: Vec<Answer>,
 }
 impl Actors {
     pub(crate) fn apply_song_replay_pose(&self, vm: &Vm, value: Value, state: &mut State) -> bool {
@@ -103,6 +103,48 @@ impl Actors {
         self.chronological_read_many(vm, &[actor], query, &mut output)?;
         Ok(output.pop().unwrap())
     }
+    fn read_many_chunks(
+        &self,
+        vm: &mut Vm,
+        actors: &[Value],
+        query: Query,
+        answers: &mut Vec<Answer>,
+    ) -> Result<(), Error> {
+        let callback = match &vm.store_ref().chronological_reader {
+            Some(reader) => reader.callback,
+            None => {
+                let function = vm.new_host_function(
+                    read,
+                    &[Value::Table(self.registry), Value::Table(self.helpers)],
+                )?;
+                let callback = vm.pin(function)?;
+                vm.store().chronological_reader = Some(CachedRead {
+                    callback,
+                    query: None,
+                    answers: Vec::new(),
+                });
+                callback
+            }
+        };
+        let function = vm.rooted(callback)?;
+        let owned = std::mem::take(answers);
+        {
+            let reader = vm.store().chronological_reader.as_mut().unwrap();
+            reader.query = Some(query);
+            reader.answers = owned;
+        }
+        let result = (|| {
+            // Keep each Lua call frame's argument count well within stack bounds.
+            for chunk in actors.chunks(64) {
+                vm.call(function, chunk)?;
+            }
+            Ok(())
+        })();
+        let reader = vm.store().chronological_reader.as_mut().unwrap();
+        reader.query = None;
+        *answers = std::mem::take(&mut reader.answers);
+        result
+    }
     /// Keep actor order and authored getter behavior while sharing rooted host
     /// calls across a frame's observations. Reuse the caller's result buffer.
     pub(crate) fn chronological_read_many(
@@ -113,28 +155,35 @@ impl Actors {
         answers: &mut Vec<Answer>,
     ) -> Result<(), Error> {
         answers.clear();
-        let output = Arc::new(Mutex::new(std::mem::take(answers)));
-        // Lua closures allow 255 captures; the first two belong to the host.
-        let mut captures = Vec::with_capacity(actors.len().min(253) + 2);
-        captures.extend([Value::Table(self.registry), Value::Table(self.helpers)]);
-        let result = (|| {
-            for actors in actors.chunks(253) {
-                captures.truncate(2);
-                captures.extend_from_slice(actors);
-                let function = vm.new_host_function_with_data(
-                    read,
-                    &captures,
-                    Read {
-                        query,
-                        output: output.clone(),
-                    },
-                )?;
-                vm.call(function, &[])?;
+        if actors.is_empty() {
+            return Ok(());
+        }
+        answers.reserve(actors.len());
+        if let Query::Motion(_, include_spin) = query {
+            let mut i = 0;
+            while i < actors.len() {
+                if let Value::Table(id) = actors[i]
+                    && is_default_motion_cached_vm(vm, id, include_spin)?
+                {
+                    answers.push(Answer::Motion(None, None));
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                i += 1;
+                while i < actors.len() && i - start < 64 {
+                    if let Value::Table(id) = actors[i]
+                        && is_default_motion_cached_vm(vm, id, include_spin)?
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                self.read_many_chunks(vm, &actors[start..i], query, answers)?;
             }
-            Ok(())
-        })();
-        *answers = std::mem::take(&mut *output.lock().unwrap());
-        result
+            return Ok(());
+        }
+        self.read_many_chunks(vm, actors, query, answers)
     }
     pub(crate) fn models_active(&self, vm: &mut Vm) -> bool {
         vm.store()
@@ -221,15 +270,20 @@ impl Actors {
     }
 }
 fn read(call: &mut HostCall<'_>) -> Result<(), Error> {
-    let data = call.function_data::<Read>().unwrap().clone();
-    // A getter may call back into Lua; never hold the output lock across it.
-    let mut answers = std::mem::take(&mut *data.output.lock().unwrap());
-    for index in 2..call.captures().len() {
-        let actor = table(call, call.captures()[index])?;
-        answers.push(read_actor(call, actor, data.query)?);
-    }
-    *data.output.lock().unwrap() = answers;
-    Ok(())
+    let (query, mut answers) = {
+        let reader = call.store().chronological_reader.as_mut().unwrap();
+        (reader.query.unwrap(), std::mem::take(&mut reader.answers))
+    };
+    let count = call.arguments().len();
+    let result = (|| {
+        for index in 0..count {
+            let actor = table(call, arg(call, index))?;
+            answers.push(read_actor(call, actor, query)?);
+        }
+        Ok(())
+    })();
+    call.store().chronological_reader.as_mut().unwrap().answers = answers;
+    result
 }
 fn read_actor(call: &mut HostCall<'_>, actor: TableId, query: Query) -> Result<Answer, Error> {
     Ok(match query {
@@ -265,8 +319,51 @@ fn read_actor(call: &mut HostCall<'_>, actor: TableId, query: Query) -> Result<A
         }
     })
 }
-// New raw fields invalidate cached absence. Native effects can change
-// independently of the Lua table.
+#[derive(Clone, Copy)]
+pub(super) struct MotionDefaultCache {
+    pub(super) fields_ver: u32,
+    absent_added: Option<u32>,
+}
+
+#[inline]
+fn is_animated_effect_mode_str(s: &str) -> bool {
+    matches!(
+        s,
+        "bob"
+            | "bounce"
+            | "wag"
+            | "pulse"
+            | "diffuseblink"
+            | "diffuseshift"
+            | "diffuseramp"
+            | "glowblink"
+            | "glowshift"
+            | "glowramp"
+    )
+}
+
+#[inline]
+fn is_default_motion_cached_vm(vm: &Vm, id: TableId, include_spin: bool) -> Result<bool, Error> {
+    use deadlib_present::anim::EffectMode;
+    let store = vm.store_ref();
+    let Some(actor) = store.actors.get(&id) else {
+        return Ok(false);
+    };
+    let render = &actor.state.render;
+    if render.rainbow
+        || !matches!(render.effect_mode, EffectMode::None | EffectMode::Spin)
+        || (include_spin && actor.effects.spin_baked)
+    {
+        return Ok(false);
+    }
+    let Some(cached) = actor.motion_default_at else {
+        return Ok(false);
+    };
+    Ok(vm.raw_fields_version(id)? == cached.fields_ver)
+}
+
+// New raw fields invalidate cached absence; field mutations invalidate cached
+// static-mode values. Native effects can change independently of the Lua table.
 fn has_default_motion(
     call: &mut HostCall<'_>,
     id: TableId,
@@ -284,24 +381,51 @@ fn has_default_motion(
     {
         return Ok(false);
     }
-    let absent_at = actor.motion_mirrors_absent_at;
-    let version = call.raw_string_keys_added(id)?;
-    if version != u32::MAX && absent_at == Some(version) {
-        return Ok(true);
+    let cached = actor.motion_default_at;
+    let fields_ver = call.raw_fields_version(id)?;
+    let added = call.raw_string_keys_added(id)?;
+    if let Some(cache) = cached {
+        if cache.fields_ver == fields_ver {
+            return Ok(true);
+        }
+        if added != u32::MAX && cache.absent_added == Some(added) {
+            call.store().actors.get_mut(&id).unwrap().motion_default_at =
+                Some(MotionDefaultCache {
+                    fields_ver,
+                    absent_added: Some(added),
+                });
+            return Ok(true);
+        }
     }
 
-    let absent = call.raw_table_get_static(id, Field::STATE_RAINBOW.name().as_bytes())?
-        == Value::Nil
-        && call.raw_table_get_static(id, Field::STATE_EFFECT_MODE.name().as_bytes())? == Value::Nil
-        && call.raw_table_get_static(id, Field::STATE_SPIN.name().as_bytes())? == Value::Nil;
-    if absent {
-        call.store()
-            .actors
-            .get_mut(&id)
-            .unwrap()
-            .motion_mirrors_absent_at = Some(version);
+    let rainbow = call.raw_table_get_static(id, Field::STATE_RAINBOW.name().as_bytes())?;
+    let mode = call.raw_table_get_static(id, Field::STATE_EFFECT_MODE.name().as_bytes())?;
+    let spin = call.raw_table_get_static(id, Field::STATE_SPIN.name().as_bytes())?;
+    if rainbow == Value::Nil && mode == Value::Nil && spin == Value::Nil {
+        call.store().actors.get_mut(&id).unwrap().motion_default_at = Some(MotionDefaultCache {
+            fields_ver,
+            absent_added: (added != u32::MAX).then_some(added),
+        });
+        return Ok(true);
     }
-    Ok(absent)
+    let rainbow_inactive = matches!(rainbow, Value::Nil | Value::Boolean(false));
+    let spin_absent = spin == Value::Nil;
+    let mode_inactive = match mode {
+        Value::Nil => true,
+        Value::String(sid) => call
+            .string_bytes(sid)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .is_some_and(|s| !is_animated_effect_mode_str(s)),
+        _ => false,
+    };
+    if rainbow_inactive && spin_absent && mode_inactive {
+        call.store().actors.get_mut(&id).unwrap().motion_default_at = Some(MotionDefaultCache {
+            fields_ver,
+            absent_added: None,
+        });
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn boolean(call: &HostCall<'_>, value: Value) -> Result<Option<bool>, Error> {
@@ -407,10 +531,9 @@ pub(super) fn created(
         .as_mut()
         .unwrap();
     let wrappers = capture.wrappers.as_mut().unwrap();
-    capture
-        .indices
-        .insert(wrapper, wrappers.start + wrappers.rows.len());
+    let index = wrappers.start + wrappers.rows.len();
     wrappers.rows.push((owner, wrapper, initial));
+    capture.insert_index(wrapper, index);
     Ok(())
 }
 fn visit_wrappers(
@@ -724,7 +847,9 @@ fn field_wrappers(
     let Some(field) = optional_table(call, value)? else {
         return Ok(None);
     };
-    call.with_roots(&[value], |call| wrapper_states(call, field, clock).map(Some))
+    call.with_roots(&[value], |call| {
+        wrapper_states(call, field, clock).map(Some)
+    })
 }
 
 /// The current render pose of each wrapper state of `actor`, outermost first.

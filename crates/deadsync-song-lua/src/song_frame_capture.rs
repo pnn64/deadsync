@@ -47,13 +47,21 @@ impl SongOverlayFrameCapture {
         &self.scratch.retargeted_states
     }
     pub fn pending_updates(&self, seconds: f64) -> Vec<(usize, Target, Update)> {
-        self.scheduled
-            .iter()
-            .filter(|sample| {
-                sample.end_seconds > frame_capture::scheduled_overlay_clock(sample, seconds)
-            })
-            .map(|sample| (sample.overlay_index, sample.target, sample.value.clone()))
-            .collect()
+        let mut out = Vec::new();
+        self.fill_pending_updates(seconds, &mut out);
+        out
+    }
+    pub(super) fn fill_pending_updates(
+        &self,
+        seconds: f64,
+        out: &mut Vec<(usize, Target, Update)>,
+    ) {
+        out.clear();
+        for sample in &self.scheduled {
+            if sample.end_seconds > frame_capture::scheduled_overlay_clock(sample, seconds) {
+                out.push((sample.overlay_index, sample.target, sample.value.clone()));
+            }
+        }
     }
     /// Apply the exact scheduled clock and interpolation order. The enclosing
     /// compiler supplies its engine-specific getter handoff for each write.
@@ -210,11 +218,15 @@ impl SongRuntime {
         actors: &RootedValues,
         states: &mut [State],
         seconds: f64,
+        writes: &mut Vec<actors::song_getters::GetterWrite>,
     ) -> Result<(), String> {
         self.actor_scene_root(screen)
             .ok_or("released or foreign song screen")?;
         actors.validate(&self.vm)?;
-        let mut writes = Vec::new();
+        if capture.scheduled.is_empty() {
+            return Ok(());
+        }
+        writes.clear();
         capture.sample_schedule(states, seconds, |index, target, value| {
             if let Some(&actor) = actors.get(index) {
                 writes.push((actor, target, value.clone()));

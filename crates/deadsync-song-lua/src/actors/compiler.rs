@@ -41,6 +41,23 @@ impl Actors {
         actor: Value,
         query: Query,
     ) -> Result<Output, Error> {
+        if matches!(query, Query::Draw) {
+            let callback = match vm.store_ref().draw_query_callback {
+                Some(cb) => cb,
+                None => {
+                    let function = vm.new_host_function(
+                        read_draw,
+                        &[Value::Table(self.registry), Value::Table(self.helpers)],
+                    )?;
+                    let cb = vm.pin(function)?;
+                    vm.store().draw_query_callback = Some(cb);
+                    cb
+                }
+            };
+            let function = vm.rooted(callback)?;
+            vm.call(function, &[actor])?;
+            return Ok(Output::default());
+        }
         let output = Arc::new(Mutex::new(None));
         let read = vm.new_host_function_with_data(
             read,
@@ -57,6 +74,10 @@ impl Actors {
         vm.call(read, &[])?;
         Ok(output.lock().unwrap().take().unwrap())
     }
+}
+fn read_draw(call: &mut HostCall<'_>) -> Result<(), Error> {
+    let root = table(call, arg(call, 0))?;
+    draw::scene(call, root)
 }
 fn read(call: &mut HostCall<'_>) -> Result<(), Error> {
     let read = call.function_data::<Read>().unwrap().clone();

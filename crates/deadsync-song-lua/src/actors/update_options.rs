@@ -6,7 +6,7 @@ use deadlib_hash::FxHashSet;
 pub(crate) const IMMEDIATE_OPTIONS_KEY: &str = "__songlua_options_written_immediately";
 
 #[derive(Clone, Default)]
-pub(crate) struct Snapshot(Box<[(Arc<str>, f32)]>);
+pub(crate) struct Snapshot(Arc<[(Arc<str>, f32)]>);
 impl ModState for Snapshot {
     fn entries(&self) -> impl Iterator<Item = (&str, &f32)> {
         self.0.iter().map(|(name, value)| (name.as_ref(), value))
@@ -62,9 +62,17 @@ impl Entries {
     }
 }
 type SharedEntries = Arc<Mutex<Option<Entries>>>;
+#[derive(Clone)]
+struct CachedSnapshot {
+    owner: TableId,
+    owner_ver: u32,
+    state: Option<(TableId, u32)>,
+    snapshot: Snapshot,
+}
 struct Scratch {
     entries: SharedEntries,
     output: Option<OptionFrame>,
+    cached: [[Option<CachedSnapshot>; 2]; crate::LUA_PLAYERS],
 }
 type SharedScratch = Arc<Mutex<Option<Scratch>>>;
 
@@ -87,6 +95,7 @@ impl Actors {
         let scratch = Arc::new(Mutex::new(Some(Scratch {
             entries: entries.clone(),
             output: None,
+            cached: std::array::from_fn(|_| [None, None]),
         })));
         let result = (|| {
             let catalog = vm.rooted(catalog)?;
@@ -101,8 +110,10 @@ impl Actors {
                         let value = super::super::field(call, globals, key)?;
                         table(call, value)?;
                         call.raw_table_set(owner, Value::Number((index + 1) as f64), value)?;
-                        let levels = call.raw_table_get(players, Value::Number((index + 1) as f64))?;
-                        let current = call.raw_table_get(table(call, levels)?, Value::Number(4.0))?;
+                        let levels =
+                            call.raw_table_get(players, Value::Number((index + 1) as f64))?;
+                        let current =
+                            call.raw_table_get(table(call, levels)?, Value::Number(4.0))?;
                         call.raw_table_set(owner, Value::Number((index + 7) as f64), current)?;
                     }
                     Ok(())
@@ -212,7 +223,7 @@ fn sample(call: &mut HostCall<'_>) -> Result<(), Error> {
                     output.resolved[index] = true;
                 }
             }
-            *output_value = read(call, source, speeds, &mut scratch, pairs)?;
+            *output_value = read(call, index, source, speeds, &mut scratch, pairs)?;
         }
         scratch.output = Some(output);
         Ok(())
@@ -220,25 +231,17 @@ fn sample(call: &mut HostCall<'_>) -> Result<(), Error> {
     *shared.lock().unwrap() = Some(scratch);
     result
 }
-fn raw(call: &mut HostCall<'_>, table: TableId, key: &str) -> Result<Value, Error> {
-    let key = call.try_intern(key.as_bytes())?;
-    call.raw_table_get(table, key)
+fn raw(call: &mut HostCall<'_>, table: TableId, key: &'static str) -> Result<Value, Error> {
+    call.raw_table_get_static(table, key.as_bytes())
 }
 fn read(
     call: &mut HostCall<'_>,
+    player_index: usize,
     owner: TableId,
     speeds: bool,
     scratch: &mut Scratch,
     pairs: Value,
 ) -> Result<Snapshot, Error> {
-    scratch
-        .entries
-        .lock()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .entries
-        .clear();
     let state = raw(
         call,
         owner,
@@ -248,15 +251,42 @@ fn read(
             "__songlua_player_option_state"
         },
     )?;
+    let owner_ver = call.raw_fields_version(owner)?;
+    let state_key = match state {
+        Value::Nil => Some(None),
+        Value::Table(tid) if call.raw_table_array_values(tid)?.is_empty() => {
+            Some(Some((tid, call.raw_fields_version(tid)?)))
+        }
+        _ => None,
+    };
+    let slot = usize::from(speeds);
+    if let Some(state_key) = state_key
+        && let Some(cached) = &scratch.cached[player_index][slot]
+        && cached.owner == owner
+        && cached.owner_ver == owner_ver
+        && cached.state == state_key
+    {
+        return Ok(cached.snapshot.clone());
+    }
+    scratch
+        .entries
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .entries
+        .clear();
     if state != Value::Nil {
         let state = table(call, state)?;
         // Each traversal gets its own host invocation and stack lease. The
         // parent also performs ordinary getters and can call Lua between reads.
         call.call(pairs, &[Value::Table(state)])?;
     }
+    let mut cacheable = state_key.is_some();
     if !speeds {
         let active = raw(call, owner, "__songlua_speedmod_active")?;
         let active = initial_state::value_text(call, active)?;
+        let owner_no_mt = call.raw_metatable(owner)?.is_none();
         for (key, field) in [
             ("xmod", "__songlua_speedmod_xmod"),
             ("cmod", "__songlua_speedmod_cmod"),
@@ -265,7 +295,15 @@ fn read(
             if active.as_deref().is_some_and(|active| active != key) {
                 continue;
             }
-            let value = sprites::field(call, owner, field)?;
+            let raw_value = call.raw_table_get_static(owner, field.as_bytes())?;
+            let value = if raw_value != Value::Nil {
+                raw_value
+            } else {
+                if !owner_no_mt {
+                    cacheable = false;
+                }
+                sprites::field(call, owner, field)?
+            };
             if value != Value::Nil {
                 let value =
                     song_columns::numeric(call, value, song_columns::Numeric::Float)? as f32;
@@ -279,7 +317,18 @@ fn read(
             }
         }
     }
-    Ok(scratch.entries.lock().unwrap().as_mut().unwrap().finish())
+    let snapshot = scratch.entries.lock().unwrap().as_mut().unwrap().finish();
+    if cacheable && let Some(state_key) = state_key {
+        scratch.cached[player_index][slot] = Some(CachedSnapshot {
+            owner,
+            owner_ver,
+            state: state_key,
+            snapshot: snapshot.clone(),
+        });
+    } else {
+        scratch.cached[player_index][slot] = None;
+    }
+    Ok(snapshot)
 }
 fn pairs(call: &mut HostCall<'_>) -> Result<(), Error> {
     let (shared, speeds) = call

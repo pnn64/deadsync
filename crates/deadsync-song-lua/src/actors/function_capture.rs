@@ -77,6 +77,9 @@ impl Saved {
         a.effects = self.effects;
         a.wrappers = wrappers;
         a.capture = self.capture;
+        a.synced_getters = None;
+        a.capture_timing_zero_at = None;
+        a.motion_default_at = None;
         if !retain_capture {
             a.capture
                 .get_or_insert_with(capture::Capture::default)
@@ -230,7 +233,7 @@ enum ResetLayout {
 
 #[derive(Clone, Copy)]
 pub(super) struct ResetVersion {
-    fields: u32,
+    pub(super) fields: u32,
     layout: ResetLayout,
 }
 
@@ -243,6 +246,7 @@ impl BakedFrameReset {
     }
 
     pub(super) fn reset(&mut self, vm: &mut Vm, actor: TableId) -> Result<(), Error> {
+        let ver_before = vm.raw_fields_version(actor)?;
         let owned = vm.store().actors.get_mut(&actor).map(|entry| {
             if let Some(capture) = &mut entry.capture {
                 capture.reset_blocks();
@@ -250,7 +254,7 @@ impl BakedFrameReset {
             entry.baked_capture_reset.take()
         });
         let unchanged = match owned.flatten() {
-            Some(prior) if prior.fields == vm.raw_fields_version(actor)? => Some(prior.layout),
+            Some(prior) if prior.fields == ver_before => Some(prior.layout),
             _ => None,
         };
         let mut layout = unchanged.unwrap_or(ResetLayout::Unchecked);
@@ -280,11 +284,19 @@ impl BakedFrameReset {
                 };
             }
             let fields = vm.raw_fields_version(actor)?;
-            vm.store()
-                .actors
-                .get_mut(&actor)
-                .unwrap()
-                .baked_capture_reset = Some(ResetVersion { fields, layout });
+            let entry = vm.store().actors.get_mut(&actor).unwrap();
+            entry.baked_capture_reset = Some(ResetVersion { fields, layout });
+            if let Some(synced) = &mut entry.synced_getters
+                && synced.fields_version == ver_before
+            {
+                synced.fields_version = fields;
+            }
+            entry.capture_timing_zero_at = Some(fields);
+            if let Some(motion) = &mut entry.motion_default_at
+                && motion.fields_ver == ver_before
+            {
+                motion.fields_ver = fields;
+            }
         }
         Ok(())
     }

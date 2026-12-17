@@ -2,11 +2,24 @@
 use super::*;
 use crate::{SongLuaOverlayUpdateTarget as Target, SongLuaOverlayUpdateValue as Update};
 
+const fn targets_mask(targets: &[Target]) -> u128 {
+    let mut mask = 0u128;
+    let mut i = 0;
+    while i < targets.len() {
+        mask |= 1u128 << (targets[i] as usize);
+        i += 1;
+    }
+    mask
+}
+
+const SUPPORTED_MASK: u128 = targets_mask(&crate::tween_pose::TARGETS)
+    | targets_mask(song_immediate::TARGETS)
+    | targets_mask(song_properties::TARGETS)
+    | targets_mask(song_media::TARGETS);
+
+#[inline]
 pub(super) fn supported(target: Target) -> bool {
-    crate::tween_pose::TARGETS.contains(&target)
-        || song_immediate::TARGETS.contains(&target)
-        || song_properties::TARGETS.contains(&target)
-        || song_media::TARGETS.contains(&target)
+    (SUPPORTED_MASK & (1u128 << (target as usize))) != 0
 }
 pub(super) fn mode(store: &Store, id: TableId) -> bool {
     fallback_context(store, id).is_some()
@@ -34,50 +47,53 @@ pub(super) fn prior_position(store: &Store, id: TableId) -> Option<[f32; 3]> {
         .get(index)
         .copied()
 }
+#[inline]
+pub(super) fn record_single(call: &mut HostCall<'_>, id: TableId, target: Target, value: Update) {
+    let number = match value {
+        Update::F32(number) => Some(number),
+        _ => None,
+    };
+    let scheduled = song_properties::record_inner(call, id, target, value);
+    if let (Some((false, owner, index)), Some(value)) = (scheduled, number) {
+        let axis = match target {
+            Target::X => Some(0),
+            Target::Y => Some(1),
+            Target::Z => Some(2),
+            Target::Aux => Some(3),
+            _ => None,
+        };
+        if let Some(axis) = axis {
+            let guard = call.store();
+            let actor = guard.actors.get_mut(&id).unwrap();
+            actor.current.set(target, &Update::F32(value));
+            let current = actor.current;
+            actor.preparation_getters.get_or_insert([
+                current.x,
+                current.y,
+                current.z,
+                current.aux,
+            ])[axis] = value;
+            if axis < 3
+                && let Some(position) = guard
+                    .scenes
+                    .get_mut(&owner)
+                    .and_then(|scene| scene.song_session.as_mut())
+                    .and_then(|session| session.messages.as_mut())
+                    .and_then(|capture| capture.immediate.prior_positions.get_mut(index))
+            {
+                position[axis] = value;
+            }
+        }
+    }
+}
+
 pub(super) fn record(
     call: &mut HostCall<'_>,
     id: TableId,
     delta: &crate::SongLuaOverlayStateDelta,
 ) {
     crate::tween_pose::visit_updates(delta, |target, value| {
-        let number = match value {
-            Update::F32(number) => Some(number),
-            _ => None,
-        };
-        let scheduled = song_properties::record_inner(call, id, target, value);
-        if let (Some(false), Some(value)) = (scheduled, number) {
-            let axis = match target {
-                Target::X => Some(0),
-                Target::Y => Some(1),
-                Target::Z => Some(2),
-                Target::Aux => Some(3),
-                _ => None,
-            };
-            if let Some(axis) = axis {
-                let guard = call.store();
-                let actor = guard.actors.get_mut(&id).unwrap();
-                actor.current.set(target, &Update::F32(value));
-                let current = actor.current;
-                actor.preparation_getters.get_or_insert([
-                    current.x,
-                    current.y,
-                    current.z,
-                    current.aux,
-                ])[axis] = value;
-                if axis < 3 {
-                    let (owner, index) = song_immediate::context(&guard, id).unwrap();
-                    if let Some(position) = guard
-                        .scenes
-                        .get_mut(&owner)
-                        .and_then(|scene| scene.song_session.as_mut())
-                        .and_then(|session| session.messages.as_mut())
-                        .and_then(|capture| capture.immediate.prior_positions.get_mut(index))
-                    {
-                        position[axis] = value;
-                    }
-                }
-            }
-        }
+        record_single(call, id, target, value);
     });
 }
 

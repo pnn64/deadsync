@@ -19,6 +19,83 @@ pub(super) struct StateWrite {
     pending: Option<(Value, State)>,
 }
 
+pub(super) struct PlayerRead {
+    callback: Root,
+    result: Option<Player>,
+}
+
+pub(super) struct GettersWrite {
+    callback: Root,
+    writes: Vec<super::song_getters::GetterWrite>,
+}
+
+fn read_player_cb(call: &mut HostCall<'_>) -> Result<(), Error> {
+    let actor = table(call, arg(call, 0))?;
+    let number = |call: &mut HostCall<'_>, key: &'static str, index: usize| {
+        let raw = number(call, actor, key)?;
+        let native = call.store().actors.get(&actor).and_then(|a| {
+            let mask = a.capture.as_ref().map_or(0, |c| c.transform_fields);
+            let pose = a.destination();
+            (mask & (1 << index) != 0).then_some(
+                [
+                    pose.x,
+                    pose.y,
+                    pose.z,
+                    pose.rot_x_deg,
+                    pose.rot_z_deg,
+                    pose.rot_y_deg,
+                    pose.zoom,
+                    pose.zoom_x,
+                    pose.zoom_y,
+                    pose.zoom_z,
+                    pose.skew_x,
+                    pose.skew_y,
+                ][index],
+            )
+        });
+        Ok::<_, Error>(raw.or(native))
+    };
+    let zoom = number(call, "__songlua_state_zoom", 6)?;
+    let player = Player {
+        x: number(call, "__songlua_state_x", 0)?,
+        y: number(call, "__songlua_state_y", 1)?,
+        z: number(call, "__songlua_state_z", 2)?,
+        rotation_x: number(call, "__songlua_state_rot_x_deg", 3)?,
+        rotation_z: number(call, "__songlua_state_rot_z_deg", 4)?,
+        rotation_y: number(call, "__songlua_state_rot_y_deg", 5)?,
+        zoom_x: number(call, "__songlua_state_zoom_x", 7)?.or(zoom),
+        zoom_y: number(call, "__songlua_state_zoom_y", 8)?.or(zoom),
+        zoom_z: number(call, "__songlua_state_zoom_z", 9)?.or(zoom),
+        skew_x: number(call, "__songlua_state_skew_x", 10)?,
+        skew_y: number(call, "__songlua_state_skew_y", 11)?,
+    };
+    call.store().perframe_player_reader.as_mut().unwrap().result = Some(player);
+    Ok(())
+}
+
+fn write_getters_batch_cb(call: &mut HostCall<'_>) -> Result<(), Error> {
+    let mut writes = std::mem::take(
+        &mut call
+            .store()
+            .perframe_getters_writer
+            .as_mut()
+            .unwrap()
+            .writes,
+    );
+    let result = super::song_getters::write_batch_values(call, &mut writes);
+    writes.clear();
+    let slot = &mut call
+        .store()
+        .perframe_getters_writer
+        .as_mut()
+        .unwrap()
+        .writes;
+    if slot.capacity() < writes.capacity() {
+        *slot = writes;
+    }
+    result
+}
+
 fn read_state(call: &mut HostCall<'_>) -> Result<(), Error> {
     let actor = table(call, arg(call, 0))?;
     let state = initial_state::read(call, actor)?;
@@ -94,46 +171,32 @@ impl Access {
         Ok(state.expect("state callback completed"))
     }
     pub fn player(&self, vm: &mut Vm, actor: Value) -> Result<Player, Error> {
-        self.read(vm, actor, |call, actor| {
-            let number = |call: &mut HostCall<'_>, key: &'static str, index: usize| {
-                let raw = number(call, actor, key)?;
-                let native = call.store().actors.get(&actor).and_then(|a| {
-                    let mask = a.capture.as_ref().map_or(0, |c| c.transform_fields);
-                    let pose = a.destination();
-                    (mask & (1 << index) != 0).then_some(
-                        [
-                            pose.x,
-                            pose.y,
-                            pose.z,
-                            pose.rot_x_deg,
-                            pose.rot_z_deg,
-                            pose.rot_y_deg,
-                            pose.zoom,
-                            pose.zoom_x,
-                            pose.zoom_y,
-                            pose.zoom_z,
-                            pose.skew_x,
-                            pose.skew_y,
-                        ][index],
-                    )
+        let callback = match &vm.store_ref().perframe_player_reader {
+            Some(reader) => reader.callback,
+            None => {
+                let function = vm.new_host_function(
+                    read_player_cb,
+                    &[Value::Table(self.registry), Value::Table(self.helpers)],
+                )?;
+                let callback = vm.pin(function)?;
+                vm.store().perframe_player_reader = Some(PlayerRead {
+                    callback,
+                    result: None,
                 });
-                Ok::<_, Error>(raw.or(native))
-            };
-            let zoom = number(call, "__songlua_state_zoom", 6)?;
-            Ok(Player {
-                x: number(call, "__songlua_state_x", 0)?,
-                y: number(call, "__songlua_state_y", 1)?,
-                z: number(call, "__songlua_state_z", 2)?,
-                rotation_x: number(call, "__songlua_state_rot_x_deg", 3)?,
-                rotation_z: number(call, "__songlua_state_rot_z_deg", 4)?,
-                rotation_y: number(call, "__songlua_state_rot_y_deg", 5)?,
-                zoom_x: number(call, "__songlua_state_zoom_x", 7)?.or(zoom),
-                zoom_y: number(call, "__songlua_state_zoom_y", 8)?.or(zoom),
-                zoom_z: number(call, "__songlua_state_zoom_z", 9)?.or(zoom),
-                skew_x: number(call, "__songlua_state_skew_x", 10)?,
-                skew_y: number(call, "__songlua_state_skew_y", 11)?,
-            })
-        })
+                callback
+            }
+        };
+        let function = vm.rooted(callback)?;
+        let result = vm.call(function, &[actor]).map(|_| ());
+        let player = vm
+            .store()
+            .perframe_player_reader
+            .as_mut()
+            .unwrap()
+            .result
+            .take();
+        result?;
+        Ok(player.expect("player callback completed"))
     }
     pub fn reset(&self, vm: &mut Vm, actor: Value) -> Result<(), Error> {
         self.read(vm, actor, function_capture::reset)
@@ -149,15 +212,23 @@ impl Access {
             .clock
             .live
             .load(std::sync::atomic::Ordering::Relaxed);
-        let mut reset = function_capture::BakedFrameReset::new();
-        for actor in actors {
-            if baked && let Value::Table(actor) = actor {
-                reset.reset(vm, actor)?;
-            } else {
-                self.read(vm, actor, function_capture::reset_frame)?;
+        let mut reset = vm
+            .store()
+            .baked_frame_reset
+            .take()
+            .unwrap_or_else(function_capture::BakedFrameReset::new);
+        let result = (|| {
+            for actor in actors {
+                if baked && let Value::Table(actor) = actor {
+                    reset.reset(vm, actor)?;
+                } else {
+                    self.read(vm, actor, function_capture::reset_frame)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })();
+        vm.store().baked_frame_reset = Some(reset);
+        result
     }
     pub fn is_player(
         &self,
@@ -165,10 +236,10 @@ impl Access {
         actor: Value,
         player_index_key: Value,
     ) -> Result<bool, Error> {
-        if let Value::Table(id) = actor {
-            if vm.raw_table_get(id, player_index_key)? == Value::Nil {
-                return Ok(false);
-            }
+        if let Value::Table(id) = actor
+            && vm.raw_table_get(id, player_index_key)? == Value::Nil
+        {
+            return Ok(false);
         }
         self.read(vm, actor, is_player)
     }
@@ -196,17 +267,36 @@ impl Access {
     pub fn update_rooted_getters(
         &self,
         vm: &mut Vm,
-        writes: Vec<super::song_getters::GetterWrite>,
+        writes: &mut Vec<super::song_getters::GetterWrite>,
     ) -> Result<(), Error> {
         if writes.is_empty() {
             return Ok(());
         }
-        let callback = vm.new_host_function_with_data(
-            super::song_getters::write_batch,
-            &[Value::Table(self.registry), Value::Table(self.helpers)],
-            Mutex::new(writes),
-        )?;
-        vm.call(callback, &[]).map(|_| ())
+        let callback = match &vm.store_ref().perframe_getters_writer {
+            Some(writer) => writer.callback,
+            None => {
+                let function = vm.new_host_function(
+                    write_getters_batch_cb,
+                    &[Value::Table(self.registry), Value::Table(self.helpers)],
+                )?;
+                let callback = vm.pin(function)?;
+                vm.store().perframe_getters_writer = Some(GettersWrite {
+                    callback,
+                    writes: Vec::new(),
+                });
+                callback
+            }
+        };
+        let function = vm.rooted(callback)?;
+        std::mem::swap(
+            &mut vm.store().perframe_getters_writer.as_mut().unwrap().writes,
+            writes,
+        );
+        let result = vm.call(function, &[]).map(|_| ());
+        let slot = &mut vm.store().perframe_getters_writer.as_mut().unwrap().writes;
+        slot.clear();
+        std::mem::swap(slot, writes);
+        result
     }
     pub fn write(&self, vm: &mut Vm, actor: Value, state: State) -> Result<(), Error> {
         let callback = vm.new_host_function_with_data(

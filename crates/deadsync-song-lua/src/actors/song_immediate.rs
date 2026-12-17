@@ -57,7 +57,8 @@ pub(super) struct Capture {
     // samples of continuous motion. Retain that distinction until frame drain.
     step_player_indices: [Option<usize>; crate::LUA_PLAYERS],
     player_step_targets: [u128; crate::LUA_PLAYERS],
-    pending: HashMap<usize, Vec<(Target, UpdateValue)>>,
+    pending: Vec<Vec<(Target, UpdateValue)>>,
+    pending_dirty: Vec<usize>,
     pub(super) prior_positions: Vec<[f32; 3]>,
 }
 
@@ -90,7 +91,8 @@ impl Capture {
             }
         }
     }
-    pub(super) fn touch(&mut self, index: usize) -> &mut SongReplayImmediateUpdates {
+    #[inline]
+    fn touch_slot(&mut self, index: usize) -> usize {
         if index >= self.row_by_index.len() {
             self.row_by_index.resize(index + 1, UNTOUCHED);
         }
@@ -101,7 +103,12 @@ impl Capture {
             *slot = self.frames.len();
             self.frames.push(row);
         }
-        &mut self.frames[*slot]
+        *slot
+    }
+
+    pub(super) fn touch(&mut self, index: usize) -> &mut SongReplayImmediateUpdates {
+        let slot = self.touch_slot(index);
+        &mut self.frames[slot]
     }
 
     pub(super) fn frame(&self, index: usize) -> Option<&SongReplayImmediateUpdates> {
@@ -115,12 +122,8 @@ impl Capture {
         value: UpdateValue,
         scheduled: Option<SongReplayScheduledUpdate>,
     ) {
-        let pending = self
-            .pending
-            .get(&index)
-            .and_then(|values| values.iter().find(|(key, _)| *key == target))
-            .map(|(_, value)| value.clone());
-        let frame = self.touch(index);
+        let slot = self.touch_slot(index);
+        let frame = &mut self.frames[slot];
         replace(&mut frame.final_values, target, value.clone());
         if let Some(mut update) = scheduled {
             if let Some(previous) = frame.scheduled.iter_mut().find(|prior| {
@@ -134,12 +137,18 @@ impl Capture {
             }) {
                 previous.value = value;
             } else {
+                let pending = &self.pending;
                 update.initial_value = frame
                     .values
                     .iter()
                     .find(|(key, _)| *key == target)
                     .map(|(_, value)| value.clone())
-                    .or(pending);
+                    .or_else(|| {
+                        pending
+                            .get(index)
+                            .and_then(|values| values.iter().find(|(key, _)| *key == target))
+                            .map(|(_, value)| value.clone())
+                    });
                 frame.scheduled.push(update);
             }
         } else {
@@ -249,7 +258,7 @@ impl Actors {
             return false;
         };
         if values.iter().any(|(index, target, _)| {
-            !capture.indices.values().any(|i| i == index)
+            !capture.has_valid_index(*index)
                 || if render_only {
                     !song_properties::TARGETS.contains(target)
                 } else {
@@ -258,13 +267,18 @@ impl Actors {
         }) {
             return false;
         }
-        capture.immediate.pending.clear();
+        for index in capture.immediate.pending_dirty.drain(..) {
+            capture.immediate.pending[index].clear();
+        }
         for (index, target, value) in values {
-            replace(
-                capture.immediate.pending.entry(*index).or_default(),
-                *target,
-                value.clone(),
-            );
+            if *index >= capture.immediate.pending.len() {
+                capture.immediate.pending.resize_with(*index + 1, Vec::new);
+            }
+            let slot = &mut capture.immediate.pending[*index];
+            if slot.is_empty() {
+                capture.immediate.pending_dirty.push(*index);
+            }
+            replace(slot, *target, value.clone());
         }
         true
     }
@@ -491,14 +505,37 @@ pub(super) fn record_frame(
     target: Target,
     value: UpdateValue,
 ) {
-    if context(&call.store(), id).is_none() {
-        return;
-    }
-    let beat = effects::values(call, false).map_or(0., |values| values[0]);
-    let guard = call.store();
-    let Some((owner, index)) = context(&guard, id) else {
-        return;
+    let (mut owner, mut index, need_beat) = {
+        let guard = call.store_ref();
+        let Some((owner, index)) = context(guard, id) else {
+            return;
+        };
+        #[cfg(feature = "test-support")]
+        let observed_eligible = song_messages::observed_eligible(guard);
+        #[cfg(not(feature = "test-support"))]
+        let observed_eligible = false;
+        (
+            owner,
+            index,
+            guard.active_message.is_some() || observed_eligible,
+        )
     };
+    let beat = if need_beat {
+        match effects::beat_fast(call) {
+            Ok(Some(beat)) => beat,
+            _ => {
+                let beat = effects::values(call, false).map_or(0., |values| values[0]);
+                let Some(ctx) = context(call.store_ref(), id) else {
+                    return;
+                };
+                (owner, index) = ctx;
+                beat
+            }
+        }
+    } else {
+        0.
+    };
+    let guard = call.store();
     let dispatch = guard.replay_dispatch;
     let frame_advance = guard
         .replay_clock
@@ -603,7 +640,12 @@ pub(super) fn cancel(call: &mut HostCall<'_>, id: TableId, finish: bool) -> Resu
             .messages
             .as_mut()
             .unwrap();
-        let pending = capture.immediate.pending.remove(&index).unwrap_or_default();
+        let pending = capture
+            .immediate
+            .pending
+            .get_mut(index)
+            .map(std::mem::take)
+            .unwrap_or_default();
         let frame = capture.immediate.touch(index);
         frame.tween_reset = true;
         if !finish {

@@ -1,9 +1,9 @@
 //! Song Lua compilation, host bindings, and playback.
 mod actor_quaternion;
-mod indexed_key;
 pub mod gameplay;
 pub mod gameplay_presentation;
 pub mod gameplay_session;
+mod indexed_key;
 #[cfg(feature = "test-support")]
 pub mod trace_capture;
 // Asset fixtures use the integration crate so the asset dependency and the
@@ -872,7 +872,8 @@ impl SongRuntime {
         // Match legacy helpers: look up the current runtime, while SongPosition
         // closures retain the table they were originally constructed with.
         let runtime = self.vm.get_global(SONG_LUA_RUNTIME_KEY.as_bytes())?;
-        let mut arguments = vec![runtime];
+        let mut arguments = deadlib_collection::SmallVec::<[Value; 4]>::new();
+        arguments.push(runtime);
         arguments.extend_from_slice(args);
         self.vm.call(function, &arguments)
     }
@@ -2139,7 +2140,11 @@ pub fn theme_metric_names(group: &str) -> Vec<String> {
                 .map(str::to_string),
         );
     } else if group.eq_ignore_ascii_case("ArrowEffects") {
-        names.extend(["WaveModHeight", "WaveModMagnitude"].into_iter().map(str::to_string));
+        names.extend(
+            ["WaveModHeight", "WaveModMagnitude"]
+                .into_iter()
+                .map(str::to_string),
+        );
     } else if group.eq_ignore_ascii_case("Combo") {
         names.push("ShowComboAt".to_string());
     } else if group.eq_ignore_ascii_case("GraphDisplay") {
@@ -6284,7 +6289,7 @@ pub enum SongLuaOverlayUpdateTarget {
     MoviePositionSeconds,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum SongLuaOverlayUpdateValue {
     None,
     F32(f32),
@@ -6303,6 +6308,31 @@ pub enum SongLuaOverlayUpdateValue {
     EffectClock(EffectClock),
     EffectMode(EffectMode),
     TextGlowMode(SongLuaTextGlowMode),
+}
+
+impl PartialEq for SongLuaOverlayUpdateValue {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::F32(a), Self::F32(b)) => a == b,
+            (Self::Vec4(a), Self::Vec4(b)) | (Self::Quaternion(a), Self::Quaternion(b)) => a == b,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::None, Self::None) => true,
+            (Self::I32(a), Self::I32(b)) => a == b,
+            (Self::U32(a), Self::U32(b)) => a == b,
+            (Self::Vec2(a), Self::Vec2(b)) => a == b,
+            (Self::Vec3(a), Self::Vec3(b)) => a == b,
+            (Self::Vec5(a), Self::Vec5(b)) => a == b,
+            (Self::CullMode(a), Self::CullMode(b)) => a == b,
+            (Self::VertexColors(a), Self::VertexColors(b)) => a == b,
+            (Self::TextAlign(a), Self::TextAlign(b)) => a == b,
+            (Self::Blend(a), Self::Blend(b)) => a == b,
+            (Self::EffectClock(a), Self::EffectClock(b)) => a == b,
+            (Self::EffectMode(a), Self::EffectMode(b)) => a == b,
+            (Self::TextGlowMode(a), Self::TextGlowMode(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl SongLuaOverlayUpdateValue {

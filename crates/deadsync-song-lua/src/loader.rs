@@ -304,28 +304,20 @@ fn finish_load(call: &mut HostCall<'_>) -> Result<(), Error> {
     let (inner, env, dir, path) = (*inner, *env, *dir, *path);
     let globals = call.captures()[GLOBALS];
     let proxy = call.try_new_table()?;
-    let target = call.try_intern(TARGET.as_bytes())?;
+    let target = call.intern_static(TARGET.as_bytes())?;
     call.raw_table_set(proxy, target, env)?;
     call.with_roots(&[Value::Table(proxy)], |call| {
         let mt = call.try_new_table()?;
+        let captures = [Value::Table(proxy), globals, target];
         for (name, callback) in [
             ("__index", env_index as deadlib_lua::HostFunction),
             ("__newindex", env_newindex),
         ] {
-            let captures = [Value::Table(proxy), globals];
-            let function = if name == "__index" {
-                // A literal's string lives as long as the VM, so the resolver
-                // can hold it without a root.
-                let keys = EnvKeys {
-                    target: call.intern_static(TARGET.as_bytes())?,
-                };
-                let function = call.new_host_function_with_data(callback, &captures, keys)?;
+            let function = call.new_host_function(callback, &captures)?;
+            if name == "__index" {
                 call.set_index_resolver(function, resolve_env_index)?;
-                function
-            } else {
-                call.new_host_function(callback, &captures)?
-            };
-            let key = call.try_intern(name.as_bytes())?;
+            }
+            let key = call.intern_static(name.as_bytes())?;
             call.raw_table_set(mt, key, function)?;
         }
         let setmetatable = call.captures()[SETMETATABLE];
@@ -344,36 +336,57 @@ fn finish_load(call: &mut HostCall<'_>) -> Result<(), Error> {
     })
 }
 
-// What `resolve_env_index` needs and cannot make itself: the key of the
-// proxy's target field.
-struct EnvKeys {
-    target: Value,
-}
-
 /// `env_index` for a read that consults nothing but tables: the proxy holds
 /// a table target, and neither the target nor the globals reach a function
 /// `__index` for this key. Every global read in song code comes through here.
 /// Anything else is left to the handler, including its error for a target
 /// that is not a table.
 fn resolve_env_index(view: &IndexView<'_>, _: TableId, key: Value) -> Option<Value> {
-    let keys = view.function_data::<EnvKeys>()?;
-    let Value::Table(proxy) = view.captures()[0] else {
+    let captures = view.captures();
+    let Value::Table(proxy) = captures[0] else {
         return None;
     };
-    let Value::Table(target) = view.get(proxy, keys.target)? else {
+    let Value::Table(target) = view.raw_get(proxy, captures[2]) else {
         return None;
     };
+    let Value::Table(globals) = captures[1] else {
+        return None;
+    };
+    if view.has_no_metatable(target) {
+        let value = view.raw_get(target, key);
+        if value != Value::Nil || target == globals {
+            return Some(value);
+        }
+        return if view.has_no_metatable(globals) {
+            Some(view.raw_get(globals, key))
+        } else {
+            view.get(globals, key)
+        };
+    }
     match view.get(target, key)? {
-        Value::Nil => match view.captures()[1] {
-            Value::Table(globals) => view.get(globals, key),
-            _ => None,
-        },
+        Value::Nil => {
+            if view.has_no_metatable(globals) {
+                Some(view.raw_get(globals, key))
+            } else {
+                view.get(globals, key)
+            }
+        }
         value => Some(value),
     }
 }
 
+fn env_target(call: &mut HostCall<'_>) -> Result<Value, Error> {
+    if let Value::Table(proxy) = call.captures()[0] {
+        let raw = call.raw_table_get(proxy, call.captures()[2])?;
+        if raw != Value::Nil {
+            return Ok(raw);
+        }
+    }
+    super::field(call, call.captures()[0], TARGET)
+}
+
 fn env_index(call: &mut HostCall<'_>) -> Result<(), Error> {
-    let target = super::field(call, call.captures()[0], TARGET)?;
+    let target = env_target(call)?;
     if !matches!(target, Value::Table(_)) {
         return Err(call.error(b"environment target: table expected"));
     }
@@ -390,7 +403,7 @@ fn env_index(call: &mut HostCall<'_>) -> Result<(), Error> {
 fn env_newindex(call: &mut HostCall<'_>) -> Result<(), Error> {
     let key = call.arguments()[1];
     let value = call.arguments()[2];
-    let target = super::field(call, call.captures()[0], TARGET)?;
+    let target = env_target(call)?;
     if !matches!(target, Value::Table(_)) {
         return Err(call.error(b"environment target: table expected"));
     }

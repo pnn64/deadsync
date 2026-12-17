@@ -81,7 +81,8 @@ fn set_period(render: &mut SongLuaOverlayState, period: f32) {
 }
 
 fn select(actor: &mut Actor, name: &str) -> deadlib_collection::SmallVec<[Target; 8]> {
-    let mut fields = deadlib_collection::smallvec![Target::Vibrate, Target::Rainbow, Target::EffectMode];
+    let mut fields =
+        deadlib_collection::smallvec![Target::Vibrate, Target::Rainbow, Target::EffectMode];
     if name == "spin" {
         super::capture::start_spin(actor);
     }
@@ -200,6 +201,18 @@ fn runtime<T>(
     call.with_roots(&[runtime], |call| read(call, runtime))
 }
 
+pub(super) fn beat_fast(call: &mut HostCall<'_>) -> Result<Option<f32>, Error> {
+    if let Value::Table(globals) = helper(call, 5)?
+        && let Value::Table(runtime) =
+            call.raw_table_get_static(globals, crate::SONG_LUA_RUNTIME_KEY.as_bytes())?
+        && let Value::Number(beat) =
+            call.raw_table_get_static(runtime, crate::SONG_LUA_RUNTIME_BEAT_KEY.as_bytes())?
+    {
+        return Ok(Some(beat as f32));
+    }
+    Ok(None)
+}
+
 pub(super) fn values(call: &mut HostCall<'_>, delta: bool) -> Result<[f32; 2], Error> {
     let (beat, seconds) = if delta {
         (
@@ -230,25 +243,39 @@ pub(super) fn values(call: &mut HostCall<'_>, delta: bool) -> Result<[f32; 2], E
     })
 }
 
+fn music_from_numbers(clock: &Clock, seconds: f64, rate: f32) -> f32 {
+    let seconds = if clock.live.load(Ordering::Relaxed) {
+        seconds as f32
+    } else {
+        (seconds * f64::from(rate)) as f32
+            + clock
+                .timing
+                .as_ref()
+                .map_or(0.0, |clock| clock.get_time_for_beat_exact(0.0))
+    };
+    // Preserve the production integer-valued-float path (notably -0).
+    if seconds.fract() == 0.0 && seconds.abs() < 1e14 {
+        (seconds as i64) as f32
+    } else {
+        seconds
+    }
+}
+
 fn music(call: &mut HostCall<'_>, clock: &Clock) -> Result<f32, Error> {
+    if let Value::Table(globals) = helper(call, 5)?
+        && let Value::Table(runtime) =
+            call.raw_table_get_static(globals, crate::SONG_LUA_RUNTIME_KEY.as_bytes())?
+        && let Value::Number(seconds) =
+            call.raw_table_get_static(runtime, crate::SONG_LUA_RUNTIME_SECONDS_KEY.as_bytes())?
+        && let Value::Number(rate) =
+            call.raw_table_get_static(runtime, crate::SONG_LUA_RUNTIME_RATE_KEY.as_bytes())?
+    {
+        return Ok(music_from_numbers(clock, seconds, rate as f32));
+    }
     runtime(call, |call, runtime| {
         let seconds = field(call, runtime, crate::SONG_LUA_RUNTIME_SECONDS_KEY)?;
         let rate = field(call, runtime, crate::SONG_LUA_RUNTIME_RATE_KEY)? as f32;
-        let seconds = if clock.live.load(Ordering::Relaxed) {
-            seconds as f32
-        } else {
-            (seconds * f64::from(rate)) as f32
-                + clock
-                    .timing
-                    .as_ref()
-                    .map_or(0.0, |clock| clock.get_time_for_beat_exact(0.0))
-        };
-        // Preserve the production integer-valued-float path (notably -0).
-        Ok(if seconds.fract() == 0.0 && seconds.abs() < 1e14 {
-            (seconds as i64) as f32
-        } else {
-            seconds
-        })
+        Ok(music_from_numbers(clock, seconds, rate))
     })
 }
 
@@ -418,7 +445,126 @@ pub(super) fn method(call: &mut HostCall<'_>, actor: TableId, name: &str) -> Res
     call.push(Value::Table(actor))
 }
 
+#[derive(Default)]
+pub(super) struct FrameClockCache {
+    globals_ver: u32,
+    runtime_id: Option<TableId>,
+    runtime_ver: u32,
+    beat: Option<f32>,
+    music: Option<f32>,
+    no_offset_beat: Option<f32>,
+}
+
+impl FrameClockCache {
+    fn sync(&mut self, call: &mut HostCall<'_>) -> Result<Option<TableId>, Error> {
+        let Value::Table(globals) = helper(call, 5)? else {
+            self.runtime_id = None;
+            return Ok(None);
+        };
+        if call.raw_metatable(globals)?.is_some() {
+            self.runtime_id = None;
+            return Ok(None);
+        }
+        let g_ver = call.raw_fields_version(globals)?;
+        if let Some(rt) = self.runtime_id
+            && self.globals_ver == g_ver
+            && call.raw_metatable(rt)?.is_none()
+            && call.raw_fields_version(rt)? == self.runtime_ver
+        {
+            return Ok(Some(rt));
+        }
+        let Value::Table(rt) =
+            call.raw_table_get_static(globals, crate::SONG_LUA_RUNTIME_KEY.as_bytes())?
+        else {
+            self.runtime_id = None;
+            return Ok(None);
+        };
+        if call.raw_metatable(rt)?.is_some() {
+            self.runtime_id = None;
+            return Ok(None);
+        }
+        self.globals_ver = g_ver;
+        self.runtime_id = Some(rt);
+        self.runtime_ver = call.raw_fields_version(rt)?;
+        self.beat = None;
+        self.music = None;
+        self.no_offset_beat = None;
+        Ok(Some(rt))
+    }
+
+    fn beat(&mut self, call: &mut HostCall<'_>) -> Result<f32, Error> {
+        if let Some(rt) = self.sync(call)? {
+            if let Some(beat) = self.beat {
+                return Ok(beat);
+            }
+            if let Value::Number(beat) =
+                call.raw_table_get_static(rt, crate::SONG_LUA_RUNTIME_BEAT_KEY.as_bytes())?
+                && matches!(
+                    call.raw_table_get_static(rt, crate::SONG_LUA_RUNTIME_SECONDS_KEY.as_bytes())?,
+                    Value::Number(_)
+                )
+            {
+                let beat = beat as f32;
+                self.beat = Some(beat);
+                return Ok(beat);
+            }
+        }
+        Ok(values(call, false)?[0])
+    }
+
+    fn music_seconds(&mut self, call: &mut HostCall<'_>) -> Result<f32, Error> {
+        if let Some(rt) = self.sync(call)? {
+            if let Some(secs) = self.music {
+                return Ok(secs);
+            }
+            if let Value::Number(seconds) =
+                call.raw_table_get_static(rt, crate::SONG_LUA_RUNTIME_SECONDS_KEY.as_bytes())?
+                && let Value::Number(rate) =
+                    call.raw_table_get_static(rt, crate::SONG_LUA_RUNTIME_RATE_KEY.as_bytes())?
+            {
+                let secs = music_from_numbers(&call.store_ref().clock, seconds, rate as f32);
+                self.music = Some(secs);
+                return Ok(secs);
+            }
+        }
+        let clock = call.store_ref().clock.clone();
+        music(call, &clock)
+    }
+
+    fn no_offset_beat(&mut self, call: &mut HostCall<'_>) -> Result<f32, Error> {
+        if self.sync(call)?.is_some()
+            && let Some(beat) = self.no_offset_beat
+        {
+            return Ok(beat);
+        }
+        let seconds = self.music_seconds(call)?;
+        let fallback = self.beat(call)?;
+        let beat = call
+            .store_ref()
+            .clock
+            .no_offset
+            .as_ref()
+            .map_or(fallback, |timing| {
+                timing.get_song_position_no_offset(seconds).beat
+            });
+        if self.runtime_id.is_some() {
+            self.no_offset_beat = Some(beat);
+        }
+        Ok(beat)
+    }
+}
+
 pub(super) fn advance(call: &mut HostCall<'_>, actor: TableId, delta: f32) -> Result<(), Error> {
+    let mut cache = FrameClockCache::default();
+    advance_cached(call, actor, delta, &mut cache)
+}
+
+pub(super) fn advance_cached(
+    call: &mut HostCall<'_>,
+    actor: TableId,
+    delta: f32,
+    cache: &mut FrameClockCache,
+) -> Result<(), Error> {
     let (previous, clock, no_offset, visible) = {
         let entry = call.store().actors.get_mut(&actor).unwrap();
         let motion = entry.effects.motion.get_or_insert_with(Motion::default);
@@ -451,20 +597,12 @@ pub(super) fn advance(call: &mut HostCall<'_>, actor: TableId, delta: f32) -> Re
     // Song clock reads can reenter Lua. Hold only the scalar inputs across them.
     let units = if clock == EffectClock::Beat {
         if no_offset {
-            let clock = call.store().clock.clone();
-            let seconds = music(call, &clock)?;
-            // The production fallback evaluates the runtime beat even if
-            // timing data supplies the selected no-offset position.
-            let fallback = values(call, false)?[0];
-            clock.no_offset.as_ref().map_or(fallback, |timing| {
-                timing.get_song_position_no_offset(seconds).beat
-            })
+            cache.no_offset_beat(call)?
         } else {
-            values(call, false)?[0]
+            cache.beat(call)?
         }
     } else {
-        let clock = call.store().clock.clone();
-        music(call, &clock)?
+        cache.music_seconds(call)?
     };
     let elapsed = units - previous;
     let store = call.store();

@@ -1,7 +1,8 @@
 //! Typed observations for the production column spline and zoom-hide outputs.
 use super::super::song_column_output::{Scratch, State};
 use super::song_columns::{
-    Numeric, note_field, numeric, optional_integer, point, raw_numeric_point, text, with_table,
+    Numeric, SplineMode, note_field, numeric, optional_integer, point, raw_numeric_point,
+    spline_mode, text, with_table,
 };
 use super::*;
 use crate::SongLuaNoteHideWindow;
@@ -10,6 +11,29 @@ use deadsync_gameplay::{
     SongLuaSplineData as Spline, SongLuaSplinePointCoefficients as PointCoefficients,
 };
 
+pub(super) struct CachedRead {
+    callback: Root,
+    pending: Option<(Arc<Mutex<Option<State>>>, f32)>,
+}
+
+fn capture_splines_cb(call: &mut HostCall<'_>) -> Result<(), Error> {
+    let (state, second) = call
+        .store()
+        .column_splines_reader
+        .as_mut()
+        .unwrap()
+        .pending
+        .take()
+        .unwrap();
+    // No metadata or capture mutex is held across authored getters.
+    let owned = state.lock().unwrap().take();
+    let mut owned = owned.ok_or_else(|| call.error(b"column spline capture is already active"))?;
+    let result = read_splines(call, &mut owned)
+        .and_then(|()| owned.ingest(second).map_err(|e| call.error(e.as_bytes())));
+    *state.lock().unwrap() = Some(owned);
+    result
+}
+
 impl Actors {
     pub(crate) fn capture_column_splines(
         &self,
@@ -17,26 +41,26 @@ impl Actors {
         state: Arc<Mutex<Option<State>>>,
         second: f32,
     ) -> Result<(), Error> {
-        let callback = vm.new_host_function_with_data(
-            |call| {
-                let (state, second) = call
-                    .function_data::<(Arc<Mutex<Option<State>>>, f32)>()
-                    .unwrap()
-                    .clone();
-                // No metadata or capture mutex is held across authored getters.
-                let owned = state.lock().unwrap().take();
-                let mut owned =
-                    owned.ok_or_else(|| call.error(b"column spline capture is already active"))?;
-                let result = read_splines(call, &mut owned)
-                    .and_then(|()| owned.ingest(second).map_err(|e| call.error(e.as_bytes())));
-                *state.lock().unwrap() = Some(owned);
-                result
-            },
-            &[Value::Table(self.registry), Value::Table(self.helpers)],
-            (state, second),
-        )?;
-        vm.call(callback, &[])?;
-        Ok(())
+        let callback = match &vm.store_ref().column_splines_reader {
+            Some(reader) => reader.callback,
+            None => {
+                let function = vm.new_host_function(
+                    capture_splines_cb,
+                    &[Value::Table(self.registry), Value::Table(self.helpers)],
+                )?;
+                let callback = vm.pin(function)?;
+                vm.store().column_splines_reader = Some(CachedRead {
+                    callback,
+                    pending: None,
+                });
+                callback
+            }
+        };
+        let function = vm.rooted(callback)?;
+        vm.store().column_splines_reader.as_mut().unwrap().pending = Some((state, second));
+        let result = vm.call(function, &[]).map(|_| ());
+        vm.store().column_splines_reader.as_mut().unwrap().pending = None;
+        result
     }
     pub(crate) fn read_column_zoom_hides(
         &self,
@@ -127,80 +151,77 @@ fn unsigned_field(
 }
 fn read_splines(call: &mut HostCall<'_>, state: &mut State) -> Result<(), Error> {
     state.sampled.clear();
-    let pending = call.try_new_table()?;
-    call.with_roots(&[Value::Table(pending)], |call| {
-        let mut slot = 1;
-        for player in 0..crate::LUA_PLAYERS {
-            if let Some(field) = note_field(call, player)? {
-                call.raw_table_set(pending, Value::Number(slot as f64), Value::Table(field))?;
-                slot += 1;
-            }
+    let mut fields = [Value::Nil; crate::LUA_PLAYERS];
+    let mut count = 0usize;
+    for player in 0..crate::LUA_PLAYERS {
+        if let Some(field) = note_field(call, player)? {
+            fields[count] = Value::Table(field);
+            count += 1;
         }
-        for index in 1..slot {
-            let key = Value::Number(index as f64);
-            let value = call.raw_table_get(pending, key)?;
-            let id = table(call, value)?;
-            call.with_roots(&[value], |call| {
-                call.raw_table_set(pending, key, Value::Nil)?;
-                let columns = field(call, id, "__songlua_note_columns")?;
-                with_table(call, columns, |call, columns| {
-                    let Some(columns) = columns else {
-                        return Ok(());
-                    };
-                    for i in 1usize.. {
-                        let value = call.raw_table_get(columns, Value::Number(i as f64))?;
-                        if value == Value::Nil {
-                            break;
-                        }
-                        let column = table(call, value)?;
-                        call.with_roots(&[value], |call| {
-                            let player = unsigned_field(call, column, "__songlua_player_index")?;
-                            let local = unsigned_field(call, column, "__songlua_column_index")?;
-                            let last = state
-                                .lanes
-                                .get(&(player, local))
-                                .and_then(|l| l.last_raw.as_ref().or_else(|| l.frames.last()));
-                            let [pos_scratch, rot_scratch, zoom_scratch] = &mut state.scratch;
-                            let position = read_spline(
-                                call,
-                                column,
-                                "__songlua_pos_handler",
-                                last.and_then(|f| f.position.as_ref()),
-                                pos_scratch,
-                            )?;
-                            let rotation = read_spline(
-                                call,
-                                column,
-                                "__songlua_rot_handler",
-                                last.and_then(|f| f.rotation.as_ref()),
-                                rot_scratch,
-                            )?;
-                            let zoom = read_spline(
-                                call,
-                                column,
-                                "__songlua_zoom_handler",
-                                last.and_then(|f| f.zoom.as_ref()),
-                                zoom_scratch,
-                            )?;
-                            state.sampled.push((
-                                player,
-                                local,
-                                Frame {
-                                    second: 0.,
-                                    position,
-                                    rotation,
-                                    zoom,
-                                },
-                            ));
-                            Ok(())
-                        })?;
+    }
+    for index in 0..count {
+        let Value::Table(id) = fields[index] else {
+            unreachable!()
+        };
+        call.with_roots(&fields[index..count], |call| {
+            let columns = field(call, id, "__songlua_note_columns")?;
+            with_table(call, columns, |call, columns| {
+                let Some(columns) = columns else {
+                    return Ok(());
+                };
+                for i in 1usize.. {
+                    let value = call.raw_table_get(columns, Value::Number(i as f64))?;
+                    if value == Value::Nil {
+                        break;
                     }
-                    Ok(())
-                })
-            })?;
-        }
-        Ok(())
-    })
+                    let column = table(call, value)?;
+                    call.with_roots(&[value], |call| {
+                        let player = unsigned_field(call, column, "__songlua_player_index")?;
+                        let local = unsigned_field(call, column, "__songlua_column_index")?;
+                        let last = state
+                            .lanes
+                            .get(&(player, local))
+                            .and_then(|l| l.last_raw.as_ref().or_else(|| l.frames.last()));
+                        let [pos_scratch, rot_scratch, zoom_scratch] = &mut state.scratch;
+                        let position = read_spline(
+                            call,
+                            column,
+                            "__songlua_pos_handler",
+                            last.and_then(|f| f.position.as_ref()),
+                            pos_scratch,
+                        )?;
+                        let rotation = read_spline(
+                            call,
+                            column,
+                            "__songlua_rot_handler",
+                            last.and_then(|f| f.rotation.as_ref()),
+                            rot_scratch,
+                        )?;
+                        let zoom = read_spline(
+                            call,
+                            column,
+                            "__songlua_zoom_handler",
+                            last.and_then(|f| f.zoom.as_ref()),
+                            zoom_scratch,
+                        )?;
+                        state.sampled.push((
+                            player,
+                            local,
+                            Frame {
+                                second: 0.,
+                                position,
+                                rotation,
+                                zoom,
+                            },
+                        ));
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+        })?;
+    }
+    Ok(())
 }
 fn same_coefficients(a: &[[[f32; 4]; 3]], b: &[[[f32; 4]; 3]]) -> bool {
     a.len() == b.len()
@@ -260,10 +281,9 @@ fn read_spline(
         let Some(handler) = handler else {
             return Ok(None);
         };
-        let value = field(call, handler, "__songlua_spline_mode")?;
-        let mode = text(call, value, false)?;
-        let absolute = mode.eq_ignore_ascii_case("NoteColumnSplineMode_Position");
-        if !absolute && !mode.eq_ignore_ascii_case("NoteColumnSplineMode_Offset") {
+        let mode = spline_mode(call, handler, false)?;
+        let absolute = mode == SplineMode::Position;
+        if !absolute && mode != SplineMode::Offset {
             return Ok(None);
         }
         let spline = field(call, handler, "__songlua_spline")?;

@@ -72,12 +72,13 @@ pub(super) fn set_static(
     actor: TableId,
     key: &'static str,
     value: Value,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let key = call.intern_static(key.as_bytes())?;
     // Lua only dispatches __newindex when the raw slot is empty.
     let prior = call.raw_table_get(actor, key)?;
     if prior == Value::Nil {
-        return call.table_set(Value::Table(actor), key, value);
+        call.table_set(Value::Table(actor), key, value)?;
+        return Ok(false);
     }
     let unchanged = match (prior, value) {
         (Value::Number(prior), Value::Number(value)) => prior.to_bits() == value.to_bits(),
@@ -86,7 +87,7 @@ pub(super) fn set_static(
     if !unchanged {
         call.raw_table_set(actor, key, value)?;
     }
-    Ok(())
+    Ok(true)
 }
 fn raw_set(call: &mut HostCall<'_>, actor: TableId, key: &str, value: Value) -> Result<(), Error> {
     let key = call.try_intern(key.as_bytes())?;
@@ -141,15 +142,31 @@ pub(super) fn vector<const N: usize>(
         return Ok(None);
     }
     let table = table(call, value)?;
-    call.with_roots(&[value], |call| {
-        let mut out = [0.0; N];
-        for (i, item) in out.iter_mut().enumerate() {
-            let value = call.raw_table_get(table, Value::Number((i + 1) as f64))?;
-            let result = call.call(helper(call, 6)?, &[value])?[0];
-            let Value::Number(n) = result else {
-                return Ok(None);
-            };
+    let values = call.raw_table_read_array::<N>(table)?;
+    let mut out = [0.0; N];
+    let mut need_coerce = false;
+    for (item, &raw) in out.iter_mut().zip(&values) {
+        if let Value::Number(n) = raw {
             *item = n as f32;
+        } else {
+            need_coerce = true;
+            break;
+        }
+    }
+    if !need_coerce {
+        return Ok(Some(out));
+    }
+    call.with_roots(&[value], |call| {
+        for (item, &raw) in out.iter_mut().zip(&values) {
+            if let Value::Number(n) = raw {
+                *item = n as f32;
+            } else {
+                let result = call.call(helper(call, 6)?, &[raw])?[0];
+                let Value::Number(n) = result else {
+                    return Ok(None);
+                };
+                *item = n as f32;
+            }
         }
         Ok(Some(out))
     })
@@ -300,10 +317,7 @@ pub(super) fn frame_size(
     let Some(([w, h], dims)) = frame_size_inputs(call, actor)? else {
         return Ok(None);
     };
-    Ok(
-        crate::sprite_image_frame_size(Some((w, h)), false, None, dims)
-            .map(|(w, h)| [w, h]),
-    )
+    Ok(crate::sprite_image_frame_size(Some((w, h)), false, None, dims).map(|(w, h)| [w, h]))
 }
 fn initialize_declared_frame_size(call: &mut HostCall<'_>, actor: TableId) -> Result<(), Error> {
     let key = call.intern_static(b"Frames")?;
@@ -326,8 +340,8 @@ fn initialize_declared_frame_size(call: &mut HostCall<'_>, actor: TableId) -> Re
     };
     let (cols, rows) = dims.unwrap_or((1, 1));
     let declared_size = [w / cols.max(1) as f32, h / rows.max(1) as f32];
-    let default_size = crate::sprite_image_frame_size(Some((w, h)), false, None, dims)
-        .map(|(w, h)| [w, h]);
+    let default_size =
+        crate::sprite_image_frame_size(Some((w, h)), false, None, dims).map(|(w, h)| [w, h]);
     if Some(declared_size) != default_size {
         // LoadFromNode replaces the default size with its declared frame's
         // fractional rectangle. Retain that initial override through clones;

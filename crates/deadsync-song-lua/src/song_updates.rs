@@ -535,6 +535,8 @@ impl SongRuntime {
             let mut masks = self.update_masks(&players)?;
             let mut broadcasts = Vec::new();
             let mut motions = Vec::with_capacity(values.len());
+            let mut pending_updates = Vec::new();
+            let mut getter_writes = Vec::new();
             let mut bake_heap = Some(self.vm.heap_stats());
             #[cfg(feature = "test-support")]
             if context.initial_lua_gc_stopped {
@@ -585,9 +587,10 @@ impl SongRuntime {
                     &values,
                     &mut scheduled,
                     seconds,
+                    &mut getter_writes,
                 )?;
-                if !self.set_song_pending_overlay_updates(screen, &capture.pending_updates(seconds))
-                {
+                capture.fill_pending_updates(seconds, &mut pending_updates);
+                if !self.set_song_pending_overlay_updates(screen, &pending_updates) {
                     return Err("pending song tween destinations were rejected".into());
                 }
                 self.set_song_replay_prior_positions(screen, &current);
@@ -619,13 +622,13 @@ impl SongRuntime {
                     ],
                 )?;
                 for (i, samples) in &mut texts {
-                    let text = self.update_text(values[*i])?;
                     let Kind::BitmapText { text: initial, .. } = &overlays.actors[*i].actor.kind
                     else {
                         unreachable!()
                     };
-                    if samples.last().map_or(initial.as_ref(), |s| s.1.as_ref()) != text {
-                        samples.push((next_time, text.into()));
+                    let current_text = samples.last().map_or(initial.as_ref(), |s| s.1.as_ref());
+                    if let Some(changed) = self.update_text_if_changed(values[*i], current_text)? {
+                        samples.push((next_time, changed.into()));
                     }
                 }
                 self.publish_rooted_song_tween_frame(
@@ -662,6 +665,7 @@ impl SongRuntime {
                     &values,
                     &mut replay_states,
                     seconds,
+                    &mut getter_writes,
                 )?;
                 for (i, t, v) in capture.scratch.retargeted_states.drain(..) {
                     for player in 0..LUA_PLAYERS {
@@ -702,22 +706,32 @@ impl SongRuntime {
                         &value,
                     );
                 }
-                for index in 0..capture.tracks.len() {
-                    let (i, t) = (
-                        capture.tracks[index].overlay_index,
-                        capture.tracks[index].target,
-                    );
+                const REPLAY_TRANSFORM_TRACK_MASK: u128 = {
+                    use Target as T;
+                    (1_u128 << T::Zoom as usize)
+                        | (1_u128 << T::X as usize)
+                        | (1_u128 << T::Y as usize)
+                        | (1_u128 << T::Z as usize)
+                        | (1_u128 << T::RotationX as usize)
+                        | (1_u128 << T::RotationZ as usize)
+                        | (1_u128 << T::RotationY as usize)
+                        | (1_u128 << T::ZoomX as usize)
+                        | (1_u128 << T::ZoomY as usize)
+                        | (1_u128 << T::ZoomZ as usize)
+                        | (1_u128 << T::SkewX as usize)
+                        | (1_u128 << T::SkewY as usize)
+                };
+                for track in &mut capture.tracks {
+                    let i = track.overlay_index;
+                    let t = track.target;
                     if (i >= count && i < wrapper_start)
-                        || (t != Target::Zoom && !PLAYER_TRANSFORM_TARGETS.contains(&t))
+                        || (REPLAY_TRANSFORM_TRACK_MASK & (1_u128 << t as usize)) == 0
                     {
                         continue;
                     }
                     let value = overlay_state_update_value(&replay_states[i], t);
-                    push_captured_overlay_value(
-                        &mut capture.tracks,
-                        &mut capture.indices,
-                        i,
-                        t,
+                    crate::frame_capture::push_existing_track_value(
+                        track,
                         prior_time,
                         &current[i],
                         next_time,
@@ -817,28 +831,29 @@ impl SongRuntime {
                 let mut render_message = None;
                 for &(tracked_index, i) in &render_states {
                     let next = replay_states[i];
-                    let prior = if matches!(tracked.actors[tracked_index].target, Tracked::Player(_)) {
-                        // Player motion is already sampled into modifier eases.
-                        // Capture the remaining actor state without applying that
-                        // motion a second time during baked playback.
-                        State {
-                            x: next.x,
-                            y: next.y,
-                            z: next.z,
-                            rot_x_deg: next.rot_x_deg,
-                            rot_y_deg: next.rot_y_deg,
-                            rot_z_deg: next.rot_z_deg,
-                            zoom: next.zoom,
-                            zoom_x: next.zoom_x,
-                            zoom_y: next.zoom_y,
-                            zoom_z: next.zoom_z,
-                            skew_x: next.skew_x,
-                            skew_y: next.skew_y,
-                            ..current[i]
-                        }
-                    } else {
-                        current[i]
-                    };
+                    let prior =
+                        if matches!(tracked.actors[tracked_index].target, Tracked::Player(_)) {
+                            // Player motion is already sampled into modifier eases.
+                            // Capture the remaining actor state without applying that
+                            // motion a second time during baked playback.
+                            State {
+                                x: next.x,
+                                y: next.y,
+                                z: next.z,
+                                rot_x_deg: next.rot_x_deg,
+                                rot_y_deg: next.rot_y_deg,
+                                rot_z_deg: next.rot_z_deg,
+                                zoom: next.zoom,
+                                zoom_x: next.zoom_x,
+                                zoom_y: next.zoom_y,
+                                zoom_z: next.zoom_z,
+                                skew_x: next.skew_x,
+                                skew_y: next.skew_y,
+                                ..current[i]
+                            }
+                        } else {
+                            current[i]
+                        };
                     if let Some((_, delta)) =
                         crate::overlay_delta_pair_from_states(prior, prior, next)
                     {
@@ -1132,7 +1147,13 @@ impl SongRuntime {
                 unreachable!()
             };
             if let Some(states) = field_states {
-                append_wrapper_frame(&mut row.actor.note_field_frames, states, prior, clock, bytes)?;
+                append_wrapper_frame(
+                    &mut row.actor.note_field_frames,
+                    states,
+                    prior,
+                    clock,
+                    bytes,
+                )?;
             }
             append_wrapper_frame(
                 &mut row.actor.player_wrapper_frames,
@@ -1224,7 +1245,23 @@ impl SongRuntime {
         let _ = values;
         Ok(())
     }
-    fn update_text(&mut self, actor: Value) -> Result<String, String> {
+    fn update_text_if_changed(
+        &mut self,
+        actor: Value,
+        current: &str,
+    ) -> Result<Option<String>, String> {
+        if let Value::Table(tid) = actor {
+            let key = self.vm.intern_static(b"Text").map_err(|e| e.to_string())?;
+            if let Value::String(id) = self.vm.raw_table_get(tid, key).map_err(|e| e.to_string())? {
+                let bytes = self.vm.string_bytes(id).unwrap();
+                if bytes == current.as_bytes() {
+                    return Ok(None);
+                }
+                return String::from_utf8(bytes.to_vec())
+                    .map(Some)
+                    .map_err(|e| e.to_string());
+            }
+        }
         let globals = self.compiler_globals()?;
         let read = self
             .vm
@@ -1242,7 +1279,13 @@ impl SongRuntime {
         let Value::String(id) = self.vm.call(read, &[]).map_err(|e| e.to_string())?[0] else {
             unreachable!()
         };
-        String::from_utf8(self.vm.string_bytes(id).unwrap().to_vec()).map_err(|e| e.to_string())
+        let bytes = self.vm.string_bytes(id).unwrap();
+        if bytes == current.as_bytes() {
+            return Ok(None);
+        }
+        String::from_utf8(bytes.to_vec())
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
     fn update_music_seconds(
         &mut self,
@@ -1268,16 +1311,187 @@ impl SongRuntime {
         option_deltas: Option<[f32; LUA_PLAYERS + 1]>,
     ) -> Result<(), String> {
         let (screen, root) = scene;
-        let prior = self.values().map_err(|e| e.to_string())?;
-        let prior_delta = self.delta_values().map_err(|e| e.to_string())?;
-        self.set_beat(beat as f32).map_err(|e| e.to_string())?;
-        self.set_delta_values(delta_beats, delta as f32)
-            .map_err(|e| e.to_string())?;
         let globals = self.compiler_globals()?;
         let runtime = self.compiler_table_field(globals, SONG_LUA_RUNTIME_KEY)?;
         if !matches!(runtime, Value::Table(_)) {
             return Err("song runtime: table expected".into());
         }
+        if let Value::Table(rt) = runtime
+            && self.clock.timing.is_some()
+        {
+            let k_beat = self
+                .vm
+                .intern_static(BEAT.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let k_sec = self
+                .vm
+                .intern_static(SECONDS.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let k_dbeat = self
+                .vm
+                .intern_static(DELTA_BEAT.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let k_dsec = self
+                .vm
+                .intern_static(DELTA_SECONDS.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let k_rate = self
+                .vm
+                .intern_static(RATE.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let k_bps = self
+                .vm
+                .intern_static(BPS.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let k_freeze = self
+                .vm
+                .intern_static(FREEZE.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let k_delay = self
+                .vm
+                .intern_static(DELAY.as_bytes())
+                .map_err(|e| e.to_string())?;
+            // Existing non-nil fields bypass both __index and __newindex in Lua 5.1.
+            if let (
+                Value::Number(p_beat),
+                Value::Number(p_sec),
+                Value::Number(p_dbeat),
+                Value::Number(p_dsec),
+                Value::Number(rate),
+                Value::Number(_),
+                Value::Boolean(_),
+                Value::Boolean(_),
+            ) = (
+                self.vm
+                    .raw_table_get(rt, k_beat)
+                    .map_err(|e| e.to_string())?,
+                self.vm
+                    .raw_table_get(rt, k_sec)
+                    .map_err(|e| e.to_string())?,
+                self.vm
+                    .raw_table_get(rt, k_dbeat)
+                    .map_err(|e| e.to_string())?,
+                self.vm
+                    .raw_table_get(rt, k_dsec)
+                    .map_err(|e| e.to_string())?,
+                self.vm
+                    .raw_table_get(rt, k_rate)
+                    .map_err(|e| e.to_string())?,
+                self.vm
+                    .raw_table_get(rt, k_bps)
+                    .map_err(|e| e.to_string())?,
+                self.vm
+                    .raw_table_get(rt, k_freeze)
+                    .map_err(|e| e.to_string())?,
+                self.vm
+                    .raw_table_get(rt, k_delay)
+                    .map_err(|e| e.to_string())?,
+            ) {
+                let prior = (p_beat as f32, p_sec as f32);
+                let prior_delta = (p_dbeat as f32, p_dsec as f32);
+                let timing = self.clock.timing.as_ref().unwrap();
+                let position = timing.get_song_position(
+                    (seconds * f64::from(rate as f32)) as f32 + timing.get_time_for_beat_exact(0.),
+                );
+                let pin = self.vm.pin(runtime).map_err(|e| e.to_string())?;
+                let result = (|| {
+                    self.vm
+                        .raw_table_set(rt, k_beat, Value::Number(beat))
+                        .map_err(|e| e.to_string())?;
+                    self.vm
+                        .raw_table_set(rt, k_sec, Value::Number(seconds))
+                        .map_err(|e| e.to_string())?;
+                    self.vm
+                        .raw_table_set(rt, k_dbeat, Value::Number(f64::from(delta_beats)))
+                        .map_err(|e| e.to_string())?;
+                    self.vm
+                        .raw_table_set(rt, k_dsec, Value::Number(f64::from(delta as f32)))
+                        .map_err(|e| e.to_string())?;
+                    self.vm
+                        .raw_table_set(rt, k_bps, Value::Number(f64::from(position.bpm / 60.)))
+                        .map_err(|e| e.to_string())?;
+                    self.vm
+                        .raw_table_set(rt, k_freeze, Value::Boolean(position.is_in_freeze))
+                        .map_err(|e| e.to_string())?;
+                    self.vm
+                        .raw_table_set(rt, k_delay, Value::Boolean(position.is_in_delay))
+                        .map_err(|e| e.to_string())?;
+                    self.advance_options(seconds, option_deltas)
+                        .map_err(|e| e.to_string())?;
+                    let result = self
+                        .actors
+                        .advance_compiler_replay(
+                            &mut self.vm,
+                            screen,
+                            root,
+                            frame,
+                            delta,
+                            self.catalog,
+                        )
+                        .and_then(|_| {
+                            self.actors.compiler_read(
+                                &mut self.vm,
+                                root,
+                                actors::compiler::Query::Draw,
+                            )
+                        })
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    let cur_rt = self
+                        .vm
+                        .get_global(SONG_LUA_RUNTIME_KEY.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                    if cur_rt == Value::Table(rt)
+                        && self
+                            .vm
+                            .raw_table_get(rt, k_beat)
+                            .map_err(|e| e.to_string())?
+                            != Value::Nil
+                        && self
+                            .vm
+                            .raw_table_get(rt, k_sec)
+                            .map_err(|e| e.to_string())?
+                            != Value::Nil
+                        && self
+                            .vm
+                            .raw_table_get(rt, k_dbeat)
+                            .map_err(|e| e.to_string())?
+                            != Value::Nil
+                        && self
+                            .vm
+                            .raw_table_get(rt, k_dsec)
+                            .map_err(|e| e.to_string())?
+                            != Value::Nil
+                    {
+                        self.vm
+                            .raw_table_set(rt, k_beat, Value::Number(f64::from(prior.0)))
+                            .map_err(|e| e.to_string())?;
+                        self.vm
+                            .raw_table_set(rt, k_sec, Value::Number(f64::from(prior.1)))
+                            .map_err(|e| e.to_string())?;
+                        self.vm
+                            .raw_table_set(rt, k_dbeat, Value::Number(f64::from(prior_delta.0)))
+                            .map_err(|e| e.to_string())?;
+                        self.vm
+                            .raw_table_set(rt, k_dsec, Value::Number(f64::from(prior_delta.1)))
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        self.set_values(prior.0, prior.1)
+                            .map_err(|e| e.to_string())?;
+                        self.set_delta_values(prior_delta.0, prior_delta.1)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    result
+                })();
+                self.vm.unpin(pin).map_err(|e| e.to_string())?;
+                return result;
+            }
+        }
+        let prior = self.values().map_err(|e| e.to_string())?;
+        let prior_delta = self.delta_values().map_err(|e| e.to_string())?;
+        self.set_beat(beat as f32).map_err(|e| e.to_string())?;
+        self.set_delta_values(delta_beats, delta as f32)
+            .map_err(|e| e.to_string())?;
         let pin = self.vm.pin(runtime).map_err(|e| e.to_string())?;
         let result = (|| {
             let function =
@@ -1527,7 +1741,9 @@ fn finish_samples<M: crate::perframe::ModState>(
                 continue;
             }
             let following = if resolved_mod_samples[index][player]
-                || resolved_mod_samples.get(index + 1).is_some_and(|resolved| resolved[player])
+                || resolved_mod_samples
+                    .get(index + 1)
+                    .is_some_and(|resolved| resolved[player])
             {
                 speeds[player]
             } else {

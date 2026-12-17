@@ -98,6 +98,11 @@ impl Capture {
         self.steps.len()
     }
 
+    #[inline]
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub(super) fn scheduled(&self) -> bool {
         self.cursor.max(0.) > f32::EPSILON
             || self
@@ -224,6 +229,85 @@ impl Capture {
             block: block(self.cursor, duration, Some(easing.to_owned()), queued),
             tween_step: self.steps.len(),
         });
+    }
+
+    pub(super) fn write_pose_targets(
+        &mut self,
+        targets: &[(
+            crate::SongLuaOverlayUpdateTarget,
+            crate::SongLuaOverlayUpdateValue,
+        )],
+        scope: Option<f32>,
+    ) {
+        use crate::{SongLuaOverlayUpdateTarget as T, SongLuaOverlayUpdateValue as V};
+        let mut tf = 0u16;
+        let target_delta = &mut self.current(scope.is_some()).block.delta;
+        for (target, value) in targets {
+            match (*target, value) {
+                (T::X, V::F32(v)) => {
+                    tf |= 1 << 0;
+                    target_delta.x = Some(*v);
+                }
+                (T::Y, V::F32(v)) => {
+                    tf |= 1 << 1;
+                    target_delta.y = Some(*v);
+                }
+                (T::Z, V::F32(v)) => {
+                    tf |= 1 << 2;
+                    target_delta.z = Some(*v);
+                }
+                (T::RotationX, V::F32(v)) => {
+                    tf |= 1 << 3;
+                    target_delta.rot_x_deg = Some(*v);
+                }
+                (T::RotationZ, V::F32(v)) => {
+                    tf |= 1 << 4;
+                    target_delta.rot_z_deg = Some(*v);
+                }
+                (T::RotationY, V::F32(v)) => {
+                    tf |= 1 << 5;
+                    target_delta.rot_y_deg = Some(*v);
+                }
+                (T::Zoom, V::F32(v)) => {
+                    tf |= 1 << 6;
+                    target_delta.zoom = Some(*v);
+                }
+                (T::ZoomX, V::F32(v)) => {
+                    tf |= 1 << 7;
+                    target_delta.zoom_x = Some(*v);
+                }
+                (T::ZoomY, V::F32(v)) => {
+                    tf |= 1 << 8;
+                    target_delta.zoom_y = Some(*v);
+                }
+                (T::ZoomZ, V::F32(v)) => {
+                    tf |= 1 << 9;
+                    target_delta.zoom_z = Some(*v);
+                }
+                (T::SkewX, V::F32(v)) => {
+                    tf |= 1 << 10;
+                    target_delta.skew_x = Some(*v);
+                }
+                (T::SkewY, V::F32(v)) => {
+                    tf |= 1 << 11;
+                    target_delta.skew_y = Some(*v);
+                }
+                (T::Aux, V::F32(v)) => target_delta.aux = Some(*v),
+                (T::Diffuse, V::Vec4(v)) => target_delta.diffuse = Some(*v),
+                (T::Glow, V::Vec4(v)) => target_delta.glow = Some(*v),
+                (T::Quaternion, V::Quaternion(v)) => target_delta.quaternion = Some(*v),
+                (T::CropLeft, V::F32(v)) => target_delta.cropleft = Some(*v),
+                (T::CropRight, V::F32(v)) => target_delta.cropright = Some(*v),
+                (T::CropTop, V::F32(v)) => target_delta.croptop = Some(*v),
+                (T::CropBottom, V::F32(v)) => target_delta.cropbottom = Some(*v),
+                (T::FadeLeft, V::F32(v)) => target_delta.fadeleft = Some(*v),
+                (T::FadeRight, V::F32(v)) => target_delta.faderight = Some(*v),
+                (T::FadeTop, V::F32(v)) => target_delta.fadetop = Some(*v),
+                (T::FadeBottom, V::F32(v)) => target_delta.fadebottom = Some(*v),
+                _ => {}
+            }
+        }
+        self.transform_fields |= tf;
     }
 
     pub(super) fn write(&mut self, delta: Delta, immediate: bool, scope: Option<f32>) {
@@ -664,7 +748,239 @@ pub(super) fn property(call: &mut HostCall<'_>, id: TableId, name: &str) {
     if actor.authored_transform && actor.capture.is_none() && actor.replay.is_none() {
         return;
     }
-    let pose = actor.destination();
+    let pose = *actor.destination();
+    {
+        use crate::{SongLuaOverlayUpdateTarget as T, SongLuaOverlayUpdateValue as V};
+        let mut buf: [(T, V); 6] = [
+            (T::X, V::None),
+            (T::X, V::None),
+            (T::X, V::None),
+            (T::X, V::None),
+            (T::X, V::None),
+            (T::X, V::None),
+        ];
+        let fast: Option<(usize, bool)> = match name {
+            "x" | "addx" | "CenterX" => {
+                buf[0] = (T::X, V::F32(pose.x));
+                Some((1, true))
+            }
+            "y" | "addy" | "CenterY" => {
+                buf[0] = (T::Y, V::F32(pose.y));
+                Some((1, true))
+            }
+            "z" | "addz" => {
+                buf[0] = (T::Z, V::F32(pose.z));
+                Some((1, true))
+            }
+            "Center" => {
+                buf[0] = (T::X, V::F32(pose.x));
+                buf[1] = (T::Y, V::F32(pose.y));
+                Some((2, true))
+            }
+            "zoom" => {
+                buf[0] = (T::Zoom, V::F32(pose.zoom));
+                buf[1] = (T::ZoomX, V::F32(pose.zoom_x));
+                buf[2] = (T::ZoomY, V::F32(pose.zoom_y));
+                buf[3] = (T::ZoomZ, V::F32(pose.zoom_z));
+                Some((4, true))
+            }
+            "zoomx" | "zoomtowidth" => {
+                buf[0] = (T::ZoomX, V::F32(pose.zoom_x));
+                Some((1, true))
+            }
+            "zoomy" | "zoomtoheight" => {
+                buf[0] = (T::ZoomY, V::F32(pose.zoom_y));
+                Some((1, true))
+            }
+            "zoomz" => {
+                buf[0] = (T::ZoomZ, V::F32(pose.zoom_z));
+                Some((1, true))
+            }
+            "zoomto" => {
+                buf[0] = (T::ZoomX, V::F32(pose.zoom_x));
+                buf[1] = (T::ZoomY, V::F32(pose.zoom_y));
+                Some((2, true))
+            }
+            "scaletofit" | "scaletocover" => {
+                buf[0] = (T::X, V::F32(pose.x));
+                buf[1] = (T::Y, V::F32(pose.y));
+                buf[2] = (T::Zoom, V::F32(pose.zoom));
+                buf[3] = (T::ZoomX, V::F32(pose.zoom_x));
+                buf[4] = (T::ZoomY, V::F32(pose.zoom_y));
+                buf[5] = (T::ZoomZ, V::F32(pose.zoom_z));
+                Some((6, true))
+            }
+            "stretchto" => {
+                buf[0] = (T::X, V::F32(pose.x));
+                buf[1] = (T::Y, V::F32(pose.y));
+                buf[2] = (T::ZoomX, V::F32(pose.zoom_x));
+                buf[3] = (T::ZoomY, V::F32(pose.zoom_y));
+                Some((4, true))
+            }
+            "rotationx" | "addrotationx" => {
+                buf[0] = (T::RotationX, V::F32(pose.rot_x_deg));
+                Some((1, true))
+            }
+            "rotationy" | "addrotationy" => {
+                buf[0] = (T::RotationY, V::F32(pose.rot_y_deg));
+                Some((1, true))
+            }
+            "rotationz" | "addrotationz" => {
+                buf[0] = (T::RotationZ, V::F32(pose.rot_z_deg));
+                Some((1, true))
+            }
+            "aux" => {
+                buf[0] = (T::Aux, V::F32(pose.aux));
+                Some((1, false))
+            }
+            "diffuse" | "diffusecolor" | "diffusealpha" => {
+                buf[0] = (T::Diffuse, V::Vec4(pose.diffuse));
+                Some((1, true))
+            }
+            "glow" => {
+                buf[0] = (T::Glow, V::Vec4(pose.glow));
+                Some((1, false))
+            }
+            "cropleft" => {
+                buf[0] = (T::CropLeft, V::F32(pose.cropleft));
+                Some((1, false))
+            }
+            "cropright" => {
+                buf[0] = (T::CropRight, V::F32(pose.cropright));
+                Some((1, false))
+            }
+            "croptop" => {
+                buf[0] = (T::CropTop, V::F32(pose.croptop));
+                Some((1, false))
+            }
+            "cropbottom" => {
+                buf[0] = (T::CropBottom, V::F32(pose.cropbottom));
+                Some((1, false))
+            }
+            "fadeleft" => {
+                buf[0] = (T::FadeLeft, V::F32(pose.fadeleft));
+                Some((1, false))
+            }
+            "faderight" => {
+                buf[0] = (T::FadeRight, V::F32(pose.faderight));
+                Some((1, false))
+            }
+            "fadetop" => {
+                buf[0] = (T::FadeTop, V::F32(pose.fadetop));
+                Some((1, false))
+            }
+            "fadebottom" => {
+                buf[0] = (T::FadeBottom, V::F32(pose.fadebottom));
+                Some((1, false))
+            }
+            "skewx" => {
+                buf[0] = (T::SkewX, V::F32(pose.skew_x));
+                Some((1, true))
+            }
+            "skewy" => {
+                buf[0] = (T::SkewY, V::F32(pose.skew_y));
+                Some((1, true))
+            }
+            "heading" | "pitch" | "roll" => {
+                buf[0] = (T::Quaternion, V::Quaternion(pose.quaternion));
+                Some((1, true))
+            }
+            _ => None,
+        };
+        if let Some((len, authored)) = fast {
+            if authored {
+                actor.authored_transform = true;
+            }
+            if actor.capture.is_none() && actor.replay.is_none() {
+                return;
+            }
+            let targets = &buf[..len];
+            let mut pose_targets = 0u128;
+            for (target, _) in targets {
+                pose_targets |= 1u128 << (*target as usize);
+            }
+            if let Some(replay) = &mut actor.replay {
+                replay.targets |= pose_targets;
+                if let Some(getter_pose) = replay.getters.as_mut() {
+                    for (target, value) in targets {
+                        getter_pose.set(*target, value);
+                    }
+                }
+            }
+            if actor.replay.is_some()
+                && !fallback
+                && let Some(getters) = &mut actor.preparation_getters
+            {
+                let current = actor.current;
+                for (target, _) in targets {
+                    match target {
+                        T::X => getters[0] = current.x,
+                        T::Y => getters[1] = current.y,
+                        T::Z => getters[2] = current.z,
+                        T::Aux => getters[3] = current.aux,
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(capture) = &mut actor.capture {
+                if let Some(spin) = &mut capture.spin {
+                    let rotation = if let Some(tween) = spin.queue.back_mut() {
+                        &mut tween.to
+                    } else {
+                        &mut spin.current
+                    };
+                    for (target, value) in targets {
+                        if let V::F32(v) = value {
+                            match target {
+                                T::RotationX => rotation[0] = *v,
+                                T::RotationY => rotation[1] = *v,
+                                T::RotationZ => rotation[2] = *v,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if !capture.scheduled() && !fallback {
+                    for (target, value) in targets {
+                        if let V::F32(v) = value {
+                            let axis = match target {
+                                T::X => Some(0),
+                                T::Y => Some(1),
+                                T::Z => Some(2),
+                                T::Aux => Some(3),
+                                _ => None,
+                            };
+                            if let Some(axis) = axis {
+                                let current = actor.current;
+                                actor.preparation_getters.get_or_insert([
+                                    current.x,
+                                    current.y,
+                                    current.z,
+                                    current.aux,
+                                ])[axis] = *v;
+                            }
+                        }
+                    }
+                }
+                capture.write_pose_targets(targets, scope);
+            }
+            song_immediate::record_pose_step(guard, id, pose_targets, fallback);
+            #[cfg(feature = "test-support")]
+            let fallback = if song_messages::pose_write_targets(call, id, targets) {
+                song_pose::mode(call.store_ref(), id)
+            } else {
+                fallback
+            };
+            if fallback {
+                for (target, value) in targets {
+                    song_pose::record_single(call, id, *target, value.clone());
+                }
+            } else {
+                song_messages::record_targets(call, id, targets);
+            }
+            return;
+        }
+    }
     let state = &actor.state;
     let render = &state.render;
     let mut delta = Delta::default();
@@ -931,11 +1247,10 @@ pub(super) fn advance_ready(call: &mut HostCall<'_>, actor: TableId) -> Result<(
                     .capture
                     .as_ref()
                     .is_some_and(|capture| !capture.pending.is_empty())
-        })
-            && guard
-                .replay_clock
-                .as_ref()
-                .is_some_and(|clock| clock.ready(actor))
+        }) && guard
+            .replay_clock
+            .as_ref()
+            .is_some_and(|clock| clock.ready(actor))
     };
     if !ready {
         return Ok(());
