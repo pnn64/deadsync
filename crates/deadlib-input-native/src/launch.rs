@@ -162,16 +162,12 @@ pub fn set_raw_keyboard_capture_enabled(enabled: bool) {
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-#[inline(always)]
-pub fn unix_raw_keyboard_backend_active() -> bool {
-    crate::backend::evdev::keyboard_backend_active()
-}
+pub use crate::backend::evdev::KeyboardOwner as UnixKeyboardOwner;
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[inline(always)]
-#[must_use]
-pub const fn unix_raw_keyboard_backend_active() -> bool {
-    true
+pub fn unix_raw_keyboard_owner() -> UnixKeyboardOwner {
+    crate::backend::evdev::keyboard_owner()
 }
 
 #[cfg(target_os = "macos")]

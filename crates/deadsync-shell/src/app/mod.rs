@@ -1715,6 +1715,8 @@ pub struct App {
     input: logical_input::keymap::InputState,
     pending_inputs: PendingInputs,
     settled_input: InputBoundary,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    keyboard_handover: crate::keyboard_handover::KeyboardHandover,
     window: Option<Arc<Window>>,
     backend: Option<renderer_backend::Backend>,
     backend_type: BackendType,
@@ -3460,6 +3462,8 @@ impl App {
         if plan.clear_live_input {
             self.state.shell.interaction.controls_mut().clear();
             self.input.clear();
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            self.keyboard_handover.clear();
             self.lights.clear_button_pressed();
             self.clear_gameplay_input_events();
         } else if let (Some(reason), Some(w)) = (plan.redraw_reason, window) {
@@ -5774,6 +5778,8 @@ impl App {
             // App construction precedes every input publisher. A first redraw
             // with queued events must retain this boundary, not sample past them.
             settled_input: InputBoundary::capture(),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            keyboard_handover: Default::default(),
             window: None,
             backend: None,
             backend_type,
@@ -9415,20 +9421,13 @@ impl App {
         event_loop: &ActiveEventLoop,
         key_event: &deadlib_window::event::KeyEvent<'_>,
     ) {
-        // Linux always uses window keyboard events. FreeBSD retains its
-        // existing evdev-first fallback.
-        #[cfg(target_os = "freebsd")]
-        if deadlib_input_native::unix_raw_keyboard_backend_active() {
-            return;
-        }
         if !self.accepts_live_input() {
             return;
         }
-        if let Some(raw_key) = crate::input::window_keyboard_event(
-            key_event,
-            Instant::now(),
-            host_time::now_nanos(),
-        ) {
+        if let Some(raw_key) =
+            crate::input::window_keyboard_event(key_event, Instant::now(), host_time::now_nanos())
+            && self.keyboard_handover.window_key(&raw_key)
+        {
             self.handle_live_key_event(event_loop, raw_key);
         }
     }
@@ -11193,6 +11192,9 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        self.keyboard_handover
+            .begin_batch(deadlib_input_native::unix_raw_keyboard_owner());
         self.state
             .shell
             .gameplay_input_trace
@@ -11299,6 +11301,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Key(ev, _delivery) => {
                 if !self.accepts_live_input() {
+                    return;
+                }
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                if !self.keyboard_handover.evdev_key(&ev) {
                     return;
                 }
                 self.handle_live_key_event(event_loop, ev);
@@ -11427,6 +11433,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Taken before the pump starts, so the handover never settles early.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        self.keyboard_handover.pump_starting(host_time::now_nanos());
         let Some(window) = self.window.clone() else {
             return;
         };

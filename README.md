@@ -312,10 +312,11 @@ You can fully customize keyboard and gamepad controls in the `[Keymaps]` section
 
 #### Keyboard
 
-On Linux, keyboard controls use focused window events (X11 or Wayland), so
-access to raw keyboard devices or membership in the `input` group is not
-required. Gamepads continue to use evdev and may need device-specific
-permissions.
+On Linux, keyboards are read through evdev for exact timing when every key
+device in `/dev/input` is readable (e.g. via the `input` group). Otherwise they
+use window events (X11 or Wayland), which need no permissions. Remote desktop
+and on-screen keyboards only work in the latter case. Gamepads use evdev and
+may need device-specific permissions.
 
 Use `KeyCode::<Name>` values, for example:
 
