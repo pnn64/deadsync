@@ -7,7 +7,8 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct CourseStagePlan {
     pub song: Arc<SongData>,
-    pub chart_hash: String,
+    /// Index in this song's chart list. Different difficulties can share a score hash.
+    pub chart_index: usize,
     pub modifiers: String,
     pub gain_seconds: f32,
     pub gain_lives: i32,

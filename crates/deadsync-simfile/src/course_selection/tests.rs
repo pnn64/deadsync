@@ -309,7 +309,7 @@ fn prepare_rating_keeps_exact_charts_dense_callbacks_payloads_and_numeric_totals
     assert_eq!(prepared.stages.len(), 2);
     assert!(Arc::ptr_eq(&prepared.stages[0].song, &alpha));
     assert!(Arc::ptr_eq(&prepared.stages[1].song, &beta));
-    assert_eq!(prepared.stages[0].chart_hash, "alpha");
+    assert_eq!(prepared.stages[0].chart_index, 1);
     assert_eq!(prepared.stages[0].modifiers, "1.5x,Mirror");
     assert_eq!(prepared.stages[0].gain_seconds.to_bits(), 0x7fc0_1234);
     assert_eq!(prepared.stages[0].gain_lives, 0);
@@ -423,10 +423,7 @@ fn seeded_stage_resolution_keeps_authored_indices_after_skipped_entries() {
             .unwrap();
             let actual = &prepared.stages[position];
             assert!(Arc::ptr_eq(&actual.song, &expected.song));
-            assert_eq!(
-                actual.chart_hash,
-                expected.song.charts[expected.chart_index].short_hash
-            );
+            assert_eq!(actual.chart_index, expected.chart_index);
             history.push(song_unique_key(&expected.song));
         }
         assert_eq!(prepared.stages.len(), 2);
@@ -475,8 +472,8 @@ fn endless_rerolls_share_seeded_resolution_and_reset_history_each_time() {
         for ((expected, first), repeated) in expected.stages.iter().zip(&first).zip(&repeated) {
             assert!(Arc::ptr_eq(&expected.song, &first.song));
             assert!(Arc::ptr_eq(&first.song, &repeated.song));
-            assert_eq!(expected.chart_hash, first.chart_hash);
-            assert_eq!(first.chart_hash, repeated.chart_hash);
+            assert_eq!(expected.chart_index, first.chart_index);
+            assert_eq!(first.chart_index, repeated.chart_index);
         }
         for a in 0..first.len() {
             for b in a + 1..first.len() {
@@ -513,7 +510,10 @@ fn catalog_start_retains_rating_and_falls_back_to_the_confirmed_cycle() {
         resolved_song,
         expected.stages[0].song.as_ref()
     ));
-    assert_eq!(resolved_chart.short_hash, expected.stages[0].chart_hash);
+    assert!(std::ptr::eq(
+        resolved_chart,
+        &resolved_song.charts[expected.stages[0].chart_index]
+    ));
 
     catalog.resolver = Arc::new(CourseResolver::new(&[], &[], &[], "dance-single"));
     assert!(catalog.reroll_cycle(choice).is_none());
@@ -521,12 +521,15 @@ fn catalog_start_retains_rating_and_falls_back_to_the_confirmed_cycle() {
     assert_eq!(started.song.title, "Original course title");
     assert_eq!(started.plan.course_difficulty_name, "Hard");
     assert_eq!(
-        started.plan.stages[0].chart_hash,
-        expected.stages[0].chart_hash
+        started.plan.stages[0].chart_index,
+        expected.stages[0].chart_index
     );
     let fallback = started.endless_source.unwrap().next_cycle();
     assert_eq!(fallback.path, expected.path);
-    assert_eq!(fallback.stages[0].chart_hash, expected.stages[0].chart_hash);
+    assert_eq!(
+        fallback.stages[0].chart_index,
+        expected.stages[0].chart_index
+    );
     assert!(Arc::ptr_eq(
         &fallback.stages[0].song,
         &expected.stages[0].song

@@ -81,7 +81,7 @@ fn assert_stages(actual: &[CourseStagePlan], expected: &[CourseStagePlan]) {
     assert_eq!(actual.len(), expected.len());
     for (actual, expected) in actual.iter().zip(expected) {
         assert!(Arc::ptr_eq(&actual.song, &expected.song));
-        assert_eq!(actual.chart_hash, expected.chart_hash);
+        assert_eq!(actual.chart_index, expected.chart_index);
         assert_eq!(actual.modifiers, expected.modifiers);
         assert_eq!(actual.gain_seconds, expected.gain_seconds);
         assert_eq!(actual.gain_lives, expected.gain_lives);

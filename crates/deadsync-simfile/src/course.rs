@@ -63,14 +63,7 @@ pub struct CourseTotals {
     pub rolls: u32,
 }
 
-#[derive(Clone, Debug)]
-pub struct ResolvedCourseStage {
-    pub song: Arc<SongData>,
-    pub chart_index: usize,
-    pub modifiers: String,
-    pub gain_seconds: f32,
-    pub gain_lives: i32,
-}
+pub use deadsync_chart::course::CourseStagePlan as ResolvedCourseStage;
 
 pub type CourseGradeCounts = [u32; 19];
 
