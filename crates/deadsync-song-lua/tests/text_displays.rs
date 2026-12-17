@@ -52,7 +52,7 @@ impl Pair {
         execute(&mut self.rust, source);
         self.compare(source, error);
     }
-    fn compare(&mut self, phase: &str, error: Option<&str>) {
+    fn compare_payloads(&mut self, phase: &str, error: Option<&str>) {
         for name in ["rolling", "bpm", "devices", "inputs"] {
             let actor = self.rust.vm_mut().get_global(name.as_bytes()).unwrap();
             let actual = self.rust.actor_bitmap_text(actor);
@@ -65,6 +65,9 @@ impl Pair {
                 );
             }
         }
+    }
+    fn compare(&mut self, phase: &str, error: Option<&str>) {
+        self.compare_payloads(phase, error);
         let actual = self
             .rust
             .actor_scene_snapshot(self.scene)
@@ -256,9 +259,8 @@ fn load_keeps_rolling_metrics_separate_from_other_display_textures() {
         .save(&file)
         .unwrap();
     let path = deadsync_song_lua::file_path_string(&file);
-    pair.script(
-        &format!(
-            r#"
+    let source = format!(
+        r#"
         path={path:?}
         assert(bpm:Load(path)==bpm);assert(bpm:GetWidth()==12 and bpm:GetHeight()==8)
         assert(devices:Load(path)==devices);assert(inputs:Load(path)==inputs)
@@ -271,9 +273,18 @@ fn load_keeps_rolling_metrics_separate_from_other_display_textures() {
         bpm.__songlua_actor_type='BPMDisplay'
         devices:Load(nil);inputs:Load(nil)
     "#
-        ),
-        None,
     );
+    execute(&mut pair.rust, &source);
+    let actors = pair.rust.actor_scene_snapshot(pair.scene).unwrap();
+    let [_, rolling, bpm, devices, inputs] = actors.as_slice() else {
+        panic!("expected four text displays");
+    };
+    assert!(rolling.render.sprite_texture && bpm.render.sprite_texture);
+    for actor in [bpm, devices, inputs] {
+        assert_eq!(actor.render.size, Some([12., 8.]));
+    }
+    assert!(!devices.render.sprite_texture && !inputs.render.sprite_texture);
+    pair.compare_payloads(&source, None);
 }
 
 #[allow(dead_code)]

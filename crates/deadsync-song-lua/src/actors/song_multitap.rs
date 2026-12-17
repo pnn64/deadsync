@@ -500,15 +500,19 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                                 } else {
                                     let need_queue = (d32 > 0.0 && !entry.queue.is_empty())
                                         || song_pose::mode(guard, actor);
-                                    let need_ready = entry
-                                        .capture
-                                        .as_ref()
-                                        .is_some_and(capture::Capture::has_pending);
-                                    let need_recurring = !recurring
-                                        && entry
+                                    // Queue dispatch can make a command ready, and either
+                                    // phase can install a recurring command in this frame.
+                                    let need_ready = need_queue
+                                        || entry
                                             .capture
                                             .as_ref()
-                                            .is_some_and(|c| c.recurring.command.is_some());
+                                            .is_some_and(capture::Capture::has_pending);
+                                    let need_recurring = !recurring
+                                        && (need_ready
+                                            || entry
+                                                .capture
+                                                .as_ref()
+                                                .is_some_and(|c| c.recurring.command.is_some()));
                                     (need_queue, need_ready, need_recurring)
                                 }
                             };

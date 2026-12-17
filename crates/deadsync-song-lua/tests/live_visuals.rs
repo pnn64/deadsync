@@ -573,6 +573,93 @@ fn peach_sandbox_column_splines_follow_native_wrap_and_reset() {
     }
 }
 
+#[macro_use]
+#[path = "support/snapshot_fields.rs"]
+mod snapshot_fields;
+
+type Layer = deadsync_gameplay::SongLuaVisualLayerRuntime<
+    Actor,
+    song::SongLuaCapturedActor,
+    song::gameplay::SongLuaRuntimeOverlayStateDelta,
+>;
+
+// Both the scene and its nested layers predate foreground scheduling.
+struct LayerSnapshot<'a>(&'a Layer);
+
+impl std::fmt::Debug for LayerSnapshot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let v = self.0;
+        assert!(v.foreground_beats.is_none());
+        let mut snapshot = f.debug_struct("SongLuaVisualLayerRuntime");
+        snapshot_fields!(
+            snapshot,
+            v,
+            start_second,
+            screen_width,
+            screen_height,
+            overlays,
+            overlay_eases,
+            overlay_ease_ranges,
+            overlay_events,
+            song_foreground,
+            song_foreground_events,
+        );
+        snapshot.finish()
+    }
+}
+
+struct VisualSnapshot<'a>(&'a Visuals);
+
+impl std::fmt::Debug for VisualSnapshot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let v = self.0;
+        assert!(v.foreground_beats.is_none());
+        let mut snapshot = f.debug_struct("SongLuaRuntimeVisuals");
+        snapshot_fields!(
+            snapshot,
+            v,
+            overlays,
+            screen_overlay_index,
+            overlay_eases,
+            overlay_ease_ranges,
+            overlay_events,
+        );
+        snapshot.field(
+            "background_visual_layers",
+            &v.background_visual_layers
+                .iter()
+                .map(LayerSnapshot)
+                .collect::<Vec<_>>(),
+        );
+        snapshot.field(
+            "foreground_visual_layers",
+            &v.foreground_visual_layers
+                .iter()
+                .map(LayerSnapshot)
+                .collect::<Vec<_>>(),
+        );
+        snapshot_fields!(
+            snapshot,
+            v,
+            player_actors,
+            player_events,
+            player_judgment_events,
+            player_combo_events,
+            song_foreground,
+            song_foreground_events,
+            hidden_players,
+            screen_layers,
+            screen_layer_events,
+            note_hides,
+            column_offsets,
+            column_splines,
+            screen_width,
+            screen_height,
+        );
+        snapshot.finish()
+    }
+}
+
 struct Pair {
     rust: Option<song::SongLiveScene>,
     r: Visuals,
@@ -650,7 +737,7 @@ impl Pair {
     fn compare(&self, phase: &str) {
         reference_test::assert_debug(
             "song/tests/rust_live_visuals.rs::visuals",
-            &(phase, &self.r),
+            &(phase, VisualSnapshot(&self.r)),
         );
     }
     fn publish(&mut self, success: bool) {
@@ -1000,14 +1087,20 @@ fn immutable_visual_snapshots_survive_gc_and_session_teardown() {
 
     p.script("TXT:settext('new');TXT:ClearAttributes();IMG.Frames={{Frame=7,Delay=1}};collectgarbage('collect')");
     p.publish(true);
-    reference_test::assert_debug("song/tests/rust_live_visuals.rs::retained", &old);
+    reference_test::assert_debug(
+        "song/tests/rust_live_visuals.rs::retained",
+        &VisualSnapshot(&old),
+    );
     assert_eq!(text(&old, t).0.as_ref(), "before");
     assert_eq!(states(&old, s)[0].frame, 0);
 
     p.rust.as_mut().unwrap().end().unwrap();
 
     p.rust.take();
-    reference_test::assert_debug("song/tests/rust_live_visuals.rs::retained", &old);
+    reference_test::assert_debug(
+        "song/tests/rust_live_visuals.rs::retained",
+        &VisualSnapshot(&old),
+    );
     assert!(p.dir.path().exists());
 }
 

@@ -1,3 +1,6 @@
+#[path = "support/draw_snapshot.rs"]
+mod draw_snapshot;
+
 use deadlib_lua::{Value, compile_named};
 use deadsync_song_lua::{
     SongLuaCompileContext, {ActorScene, BitmapText, SongRuntime},
@@ -528,7 +531,14 @@ fn retained_text_updates_during_live_tweens_and_draw_callbacks() {
             .unwrap();
         reference_test::assert_debug(
             "song/tests/rust_bitmap_text.rs::draw_frames",
-            &(seconds, delta, &actual),
+            &(
+                seconds,
+                delta,
+                actual
+                    .iter()
+                    .map(|(owner, frame)| (*owner, draw_snapshot::frame(frame)))
+                    .collect::<Vec<_>>(),
+            ),
         );
     }
 }

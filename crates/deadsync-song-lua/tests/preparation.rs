@@ -884,7 +884,10 @@ fn preparation_loader_saved_callbacks_resolve_their_source_and_restore_failed_sc
         ("loop.redir", "loop.redir"),
         ("multi1.lua", "return 1"),
         ("multi2.lua", "return 2"),
-        ("xml_dir/default.xml", "return 'xml-as-lua'"),
+        (
+            "xml_dir/default.xml",
+            r#"<ActorFrame Name="xml-default" />"#,
+        ),
         ("priority/default.lua", "return 'lua-first'"),
         ("priority/default.xml", "error('wrong default')"),
         ("opaque.txt", "return 'script-text'"),
@@ -910,7 +913,8 @@ fn preparation_loader_saved_callbacks_resolve_their_source_and_restore_failed_sc
         local tail=saved('tail');assert(tail.Token.key=='tail' and tail.Origin==helper_dir)
         local alias=LoadActor(dir..'/alias.REDIR',{{key='redirect'}})
         assert(alias.Token.key=='redirect')
-        assert(LoadActor(dir..'/xml_dir')=='xml-as-lua')
+        assert(LoadActor(dir..'/xml_dir').Name=='xml-default')
+        assert(__songlua_script_dir=='preserved-scope' and __songlua_current_script_path==path and __songlua_current_chunk_env==env)
         assert(LoadActor(dir..'/priority')=='lua-first')
         assert(LoadActor(dir..'/opaque.txt')=='script-text')
         for _,case in ipairs{{{{'/empty.redir','empty redirect'}},{{'/loop.redir','circular redirect'}},{{'/multi','multiple matches'}},{{'/empty_dir','not found'}},{{'/missing.lua','not found'}}}} do

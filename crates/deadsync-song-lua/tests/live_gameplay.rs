@@ -102,6 +102,92 @@ fn slots(_: &Path, _: &Path, _: &Path) -> Result<Arc<[()]>, String> {
 fn layer(_: &()) -> Option<song::SongLuaOverlayModelLayer<()>> {
     None
 }
+#[macro_use]
+#[path = "support/snapshot_fields.rs"]
+mod snapshot_fields;
+
+// The callback fixtures predate combo runs and judgment timestamps.
+struct PlayerSnapshot<'a>(&'a game::PlayerRuntime);
+
+impl std::fmt::Debug for PlayerSnapshot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let player = self.0;
+        let mut snapshot = f.debug_struct("PlayerRuntime");
+        snapshot_fields!(
+            snapshot,
+            player,
+            combo,
+            recorded_max_combo,
+            miss_combo,
+            full_combo_grade,
+            current_combo_grade,
+            current_combo_window_counts,
+            first_fc_attempt_broken,
+            judgment_counts,
+            scoring_counts,
+            last_judgment,
+            last_mine_judgment,
+            life,
+            course_life,
+            combo_after_miss,
+            is_failing,
+            fail_type,
+            fail_time,
+            stage_failed,
+            autoplay_judged,
+            calories_burned,
+            ghost,
+            earned_grade_points,
+            current_possible_points,
+            stage_score,
+            combo_milestones,
+            hands_achieved,
+            holds_held,
+            holds_held_for_score,
+            holds_let_go_for_score,
+            holds_resolved_for_score,
+            rolls_held,
+            rolls_held_for_score,
+            rolls_let_go_for_score,
+            rolls_resolved_for_score,
+            checkpoints_hit,
+            checkpoints_missed,
+            mines_hit,
+            mines_hit_for_score,
+            mines_avoided,
+            hands_holding_count_for_stats,
+            golf_taps,
+            golf_feedback,
+            golf_feedback_total,
+            failed_ex_score_inputs,
+            course_submit_life,
+            life_history,
+            stage_life_record,
+            alive_seconds,
+            life_record_source,
+            error_bar_mono_ticks,
+            error_bar_mono_next,
+            error_bar_color_ticks,
+            error_bar_color_next,
+            error_bar_color_bar_started_at,
+            error_bar_color_flash_early,
+            error_bar_color_flash_late,
+            error_bar_text,
+            offset_indicator_text,
+            error_bar_avg_ticks,
+            error_bar_avg_next,
+            error_bar_avg_bar_started_at,
+            error_bar_avg_samples,
+            error_bar_long_avg_samples,
+            error_bar_long_avg_total,
+            error_bar_long_avg_tick,
+            error_bar_long_avg_visible,
+            live_timing_stats,
+        );
+        snapshot.finish()
+    }
+}
+
 struct Pair {
     rust: Option<song::SongLiveScene>,
     r: Game,
@@ -292,9 +378,11 @@ impl Pair {
     fn game_state(&self) {
         for index in 0..2 {
             let player = &self.r.players_runtime.players[index];
+            assert!(player.combo_runs.is_empty());
+            assert_eq!(player.life_judgment_times, Default::default());
             reference_test::assert_debug(
                 "song/tests/rust_live_gameplay.rs::player_state",
-                &(index, player.life.to_bits(), player),
+                &(index, player.life.to_bits(), PlayerSnapshot(player)),
             );
         }
         reference_test::assert_debug(

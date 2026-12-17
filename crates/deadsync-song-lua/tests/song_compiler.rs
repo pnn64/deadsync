@@ -1,3 +1,6 @@
+#[path = "support/compiled_snapshot.rs"]
+mod compiled_snapshot;
+
 use deadsync_song_lua::{
     self as song, CompiledSongLua, SongLuaCompileContext, SongLuaOverlayActor, SongLuaOverlayKind,
 };
@@ -67,43 +70,10 @@ fn compare_with(
 }
 
 fn compare_output(b: &Output, index: usize) {
-    assert!(b.live_scene.is_none());
-    macro_rules! same {($($field:ident),+)=>{$(assert_field(&b.$field,index,stringify!($field));)+}}
-    same!(
-        live_indices,
-        loaded_steps,
-        loaded_style,
-        startup_reloads,
-        startup,
-        entry_path,
-        screen_width,
-        screen_height,
-        beat_mods,
-        time_mods,
-        eases,
-        messages,
-        sound_paths,
-        overlays,
-        draw_frames,
-        screen_overlay_index,
-        overlay_eases,
-        overlay_update_unit,
-        overlay_updates,
-        stateful_message_captures,
-        player_actors,
-        song_foreground,
-        screen_layers,
-        hidden_players,
-        note_hides,
-        column_offsets,
-        column_splines,
-        column_spline_origin,
-        info
-    );
-    // Every originally compared output field is checked against fixed reference data.
+    compiled_snapshot::compare(b, |field, value| assert_field(value, index, field));
 }
 
-fn assert_field(actual: &impl std::fmt::Debug, index: usize, field: &str) {
+fn assert_field(actual: &dyn std::fmt::Debug, index: usize, field: &str) {
     reference_test::assert_debug(
         "song/tests/rust_song_compiler.rs::fields",
         &(index, field, actual),

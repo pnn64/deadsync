@@ -134,7 +134,7 @@ for i=1,2 do
  for _,name in ipairs{'W1','W2','Miss'}do add(stats.__songlua_tap_scores[name])end
  add(stats.__songlua_life_meter and stats.__songlua_life_meter.__songlua_life)
 end
-add(S.__songlua_gameplay_seconds)
+add(S:GetGameplaySeconds())
 add(table.concat(EVENTS,';'))
 return unpack(out,1,n)
 "#;
@@ -143,6 +143,7 @@ fn frame(seconds: f64) -> SongLuaLiveFrame {
         beat: seconds * 2.,
         music_seconds: seconds,
         screen_seconds: seconds.max(0.),
+        gameplay_seconds: seconds.max(0.),
         delta_seconds: 1. / 60.,
         players: [song::SongLuaLivePlayer {
             possible_points: 100,
@@ -192,7 +193,9 @@ fn frozen_music_keeps_independent_uptime_and_option_clock_deltas() {
     p.run("GAMESTATE:GetPlayerState(0):GetPlayerOptions('ModsLevel_Song'):Mini(1,0.5)");
     for i in 0..4 {
         let mut f = frame(0.);
-        f.screen_seconds = i as f64 / 10.;
+        // The screen started before gameplay. Both advance while the music is frozen.
+        f.gameplay_seconds = i as f64 / 10.;
+        f.screen_seconds = 1.0 + f.gameplay_seconds;
         p.update(&f, Some([0.1, 0.2, 0.3]));
     }
 }

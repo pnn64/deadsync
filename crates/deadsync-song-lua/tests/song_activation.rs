@@ -5687,17 +5687,67 @@ fn message_probe_defaults_match_all_existing_parameter_shapes_and_retained_metho
     reference_test::register_path(dir.path());
     activation_snapshot::register_path(dir.path());
     let mut pair = Pair::new(SongLuaCompileContext::new(dir.path(), "message defaults"));
-    pair.script(
-        r#"
-        function dump_defaults(v)
-            if type(v)~='table' then return type(v)=='function' and 'function' or tostring(v) end
-            local keys={};for k in pairs(v) do keys[#keys+1]=k end
-            table.sort(keys,function(a,b)return tostring(a)<tostring(b)end)
-            local parts={};for _,k in ipairs(keys)do parts[#parts+1]=tostring(k)..'='..dump_defaults(v[k])end
-            return '{'..table.concat(parts,';')..'}'
+    let check = compile_named(
+        br#"
+        local name, p, early_offset = ...
+        collectgarbage(); collectgarbage()
+        local function method(expected)
+            return function(f)
+                assert(type(f) == 'function' and f() == expected and f(false, {}, 'ignored') == expected)
+            end
+        end
+        local function check(actual, expected)
+            for k, v in pairs(expected) do
+                local value = actual[k]
+                if type(v) == 'table' then
+                    check(value, v)
+                elseif type(v) == 'function' then
+                    v(value)
+                else
+                    assert(value == v, k)
+                end
+            end
+            for k in pairs(actual) do assert(expected[k] ~= nil, k) end
+        end
+        local player = 'PlayerNumber_P1'
+        if name == 'JudgmentMessageCommand' then
+            -- A tap has no HoldNoteScore. Even the None enum is truthy in Lua.
+            assert(p.HoldNoteScore == nil)
+            local n = p.Notes[1]
+            local r = n:GetTapNoteResult()
+            assert(r == n:GetHoldNoteResult() and r == n.TapNoteResult and r == n.HoldNoteResult)
+            local result = {
+                GetHeld=method(false), GetHidden=method(false),
+                GetTapNoteOffset=method(0), GetTapNoteScore=method('TapNoteScore_W3')
+            }
+            local note = {
+                GetTapNoteType=method('TapNoteType_Tap'), GetTapNoteSource=method('TapNoteSource_Original'),
+                GetTapNoteSubType=method('TapNoteSubType_Hold'), GetPlayerNumber=method(player),
+                GetAttackModifiers=method(''), GetHoldDuration=method(0), GetAttackDuration=method(0), GetKeysoundIndex=method(0),
+                GetTapNoteResult=method(r), GetHoldNoteResult=method(r),
+                TapNoteResult=result, HoldNoteResult=result,
+            }
+            check(p, {Player=player, FirstTrack=0, TapNoteScore='TapNoteScore_W3', TapNoteOffset=0, Notes={note}})
+            saved.result_method=n.GetTapNoteResult
+        elseif name == 'EarlyHitMessageCommand' then
+            check(p, {Player=player, Early=true, TapNoteScore='TapNoteScore_W3', TapNoteOffset=early_offset})
+        elseif name == 'LifeChangedMessageCommand' then
+            check(p, {Player=player, LifeMeter={GetLife=method(0.5), IsFailing=method(false), IsHot=method(false), IsInDanger=method(false)}})
+            saved.meter=p.LifeMeter.GetLife
+        elseif name == 'HealthStateChangedMessageCommand' then
+            check(p, {Player=player, PlayerNumber=player, HealthState='HealthState_Alive'})
+        elseif name == 'ExCountsChangedMessageCommand' then
+            check(p, {Player=player, ActualPoints=0, ActualPossible=1, CurrentPossible=1, ExScore=0,
+                ExCounts={Held=0,HitMine=0,LetGo=0,Miss=0,W0=0,W1=0,W2=0,W3=0,W4=0,W5=0}})
+        elseif name == 'PlayerOptionsChangedMessageCommand' then
+            check(p, {Player=player, PlayerNumber=player})
+        else
+            assert(p == nil, name)
         end
         "#,
-    );
+        b"=message probe defaults",
+    )
+    .unwrap();
     for name in [
         "JudgmentMessageCommand",
         "EarlyHitMessageCommand",
@@ -5720,38 +5770,31 @@ fn message_probe_defaults_match_all_existing_parameter_shapes_and_retained_metho
         let value = root
             .map(|r| pair.rust.vm_mut().rooted(r).unwrap())
             .unwrap_or(Value::Nil);
-        pair.rust
-            .vm_mut()
-            .set_global(b"probe_params", value)
-            .unwrap();
-        pair.script("collectgarbage();collectgarbage();log(dump_defaults(probe_params))");
-        if name == "JudgmentMessageCommand" {
-            pair.script(
-                r#"
-                local p=probe_params;local n=p.Notes[1];local r=n:GetTapNoteResult()
-                assert(r==n:GetHoldNoteResult() and r==n.TapNoteResult and r==n.HoldNoteResult)
-                assert(n:GetTapNoteType()=='TapNoteType_Tap' and n:GetPlayerNumber()=='PlayerNumber_P1')
-                local names={'GetTapNoteType','GetTapNoteSource','GetTapNoteSubType','GetPlayerNumber',
-                    'GetAttackModifiers','GetHoldDuration','GetAttackDuration','GetKeysoundIndex'}
-                for _,k in ipairs(names)do log(k,n[k](),n[k](false,{},'ignored'))end
-                for _,k in ipairs({'GetHeld','GetHidden','GetTapNoteOffset','GetTapNoteScore'})do log(k,r[k](),r[k](false,{}))end
-                saved.result_method=n.GetTapNoteResult;probe_params=nil;collectgarbage();collectgarbage()
-                assert(saved.result_method()==r);log(saved.result_method():GetTapNoteScore())
-                "#,
-            );
-        } else if name == "LifeChangedMessageCommand" {
-            pair.script(
-                r#"
-                local m=probe_params.LifeMeter
-                for _,k in ipairs({'GetLife','IsFailing','IsHot','IsInDanger'})do log(k,m[k](),m[k](false,{},7))end
-                saved.meter=m.GetLife;probe_params=nil;collectgarbage();log(saved.meter())
-                "#,
-            );
-        }
+        let vm = pair.rust.vm_mut();
+        let command = vm.try_intern(name.as_bytes()).unwrap();
+        vm.execute_with_args(
+            &check,
+            &[command, value, Value::Number(f64::from(-0.02_f32))],
+        )
+        .unwrap();
         if let Some(root) = root {
-            pair.rust.vm_mut().unpin(root).unwrap();
+            vm.unpin(root).unwrap();
         }
     }
+    pair.rust
+        .vm_mut()
+        .execute(
+            &compile_named(
+                br#"
+            collectgarbage(); collectgarbage()
+            assert(saved.result_method():GetTapNoteScore() == 'TapNoteScore_W3')
+            assert(saved.meter() == 0.5)
+            "#,
+                b"=retained probe methods",
+            )
+            .unwrap(),
+        )
+        .unwrap();
 }
 
 fn install_message_probe(pair: &mut Pair, actor: &str, field: &str) -> deadlib_lua::Root {

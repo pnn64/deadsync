@@ -5,25 +5,25 @@ use deadsync_song_lua::{
 };
 use std::sync::Arc;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expected {
+    Static,
+    Replay,
+    ReplayWithRotation,
+    Error,
+}
+
 fn compare(
     source: &str,
     messages: Vec<SongLuaMessageEvent>,
-    expect_error: bool,
+    expected: Expected,
 ) -> Option<SongUpdateOutput> {
-    compare_frames(source, messages, expect_error, 12)
-}
-fn compare_frames(
-    source: &str,
-    messages: Vec<SongLuaMessageEvent>,
-    expect_error: bool,
-    last_frame: usize,
-) -> Option<SongUpdateOutput> {
-    compare_context(source, messages, expect_error, last_frame, |_| {})
+    compare_context(source, messages, expected, 12, |_| {})
 }
 fn compare_context(
     source: &str,
     messages: Vec<SongLuaMessageEvent>,
-    expect_error: bool,
+    expected: Expected,
     last_frame: usize,
     configure: impl FnOnce(&mut SongLuaCompileContext),
 ) -> Option<SongUpdateOutput> {
@@ -99,14 +99,46 @@ fn compare_context(
     );
     assert_eq!(
         b.is_err(),
-        expect_error,
+        expected == Expected::Error,
         "Rust error: {:?}",
         b.as_ref().err()
     );
-    if expect_error {
+    if expected == Expected::Error {
         return None;
     }
     let b = b.unwrap();
+    // The original capture contains authored broadcasts. Ready completes on
+    // the second screen update, at the beat supplied by this replay's clock.
+    let (ready, authored): (Vec<_>, Vec<_>) = b
+        .broadcasts
+        .iter()
+        .partition(|(_, name, _)| name == "GameplayLeadInChanged");
+    if expected == Expected::Static || last_frame < 2 {
+        assert!(ready.is_empty());
+    } else {
+        let beat = context.compile_clock_inputs[2][1] as f32;
+        assert_eq!(ready, [&(beat, "GameplayLeadInChanged".to_owned(), false)]);
+    }
+    // Rotation is now retained alongside the original column transforms.
+    let mut splines = b.column_splines.as_slice();
+    if expected == Expected::ReplayWithRotation {
+        let (rotation, rest) = splines.split_first().expect("rotation track");
+        assert_eq!(
+            (rotation.player, rotation.column, rotation.time_offset),
+            (0, 0, 0.)
+        );
+        assert_eq!(rotation.frames.len(), context.compile_clock_inputs.len());
+        for (frame, clock) in rotation.frames.iter().zip(&context.compile_clock_inputs) {
+            assert_eq!(frame.second, clock[0] as f32);
+            assert!(frame.position.is_none() && frame.zoom.is_none());
+            // GetSongBeat exposes the frame beat at native float precision.
+            let angle = clock[1] as f32 * 9.;
+            let spline = frame.rotation.as_ref().expect("rotation handler");
+            assert!(spline.constant && !spline.absolute);
+            assert_eq!(spline.view().sample(0., 1.).0, [0., 0., angle]);
+        }
+        splines = rest;
+    }
     reference_test::assert_source_debug(
         "song/tests/rust_song_updates.rs::output",
         source,
@@ -115,9 +147,9 @@ fn compare_context(
             &b.overlay_eases,
             &b.overlay_tracks,
             &b.column_transforms,
-            &b.column_splines,
+            splines,
             &b.stateful_messages,
-            &b.broadcasts,
+            &authored,
             &b_sound,
             &b_judgment,
             b_sprite.len(),
@@ -188,7 +220,7 @@ fn complete_driver_captures_parent_child_callbacks_and_getter_feedback() {
             end}}
     "#,
         Vec::new(),
-        false,
+        Expected::Replay,
     )
     .unwrap();
     assert!(!output.overlay_tracks.is_empty());
@@ -209,7 +241,7 @@ fn complete_driver_keeps_startup_queues_cancellation_and_recurrence() {
                     end
                 end)
             end}}
-    "#,Vec::new(),false).unwrap();
+    "#,Vec::new(),Expected::Replay).unwrap();
 }
 
 #[test]
@@ -225,7 +257,7 @@ fn complete_driver_bakes_player_options_and_column_rotation() {
                 local handler=p:GetChild('NoteField'):GetColumnActors()[1]:GetRotHandler();handler:SetSplineMode('NoteColumnSplineMode_Offset');local spline=handler:GetSpline();spline:SetSize(1);spline:SetPoint(1,{0,0,b*9})
             end)
         end}
-    "#,Vec::new(),false).unwrap();
+    "#,Vec::new(),Expected::ReplayWithRotation).unwrap();
     assert!(!output.eases.is_empty());
     assert!(!output.column_transforms.is_empty());
 }
@@ -246,7 +278,7 @@ fn complete_driver_appends_runtime_wrappers_and_remaps_their_tracks() {
         end}
     "#,
         Vec::new(),
-        false,
+        Expected::Replay,
     )
     .unwrap();
     assert!(!output.overlay_tracks.is_empty());
@@ -268,7 +300,7 @@ fn complete_driver_captures_notefield_wrappers_motion_and_hold_frames() {
         end}
     "#,
         Vec::new(),
-        false,
+        Expected::Replay,
     )
     .unwrap();
 }
@@ -283,7 +315,7 @@ fn complete_driver_preserves_message_replay_and_broadcast_provenance() {
             end)end,
             Def.Quad{Name='receiver',InitCommand=function(self)saved.actor=self end,
                 PulseMessageCommand=function(self)events[#events+1]='pulse';self:linear(.03):x(9):diffusealpha(.5)end}}
-    "#,vec![SongLuaMessageEvent{beat:0.1,message:"Pulse".into(),persists:true}],false).unwrap();
+    "#,vec![SongLuaMessageEvent{beat:0.1,message:"Pulse".into(),persists:true}],Expected::Replay).unwrap();
 }
 
 #[test]
@@ -291,7 +323,7 @@ fn complete_driver_preserves_static_tree_output() {
     compare(
         "events={};return Def.Quad{InitCommand=function(self)self:x(4):zoom(1.5)end}",
         Vec::new(),
-        false,
+        Expected::Static,
     )
     .unwrap();
 }
@@ -306,13 +338,13 @@ fn complete_driver_reports_frame_metadata_errors() {
         end)end}
     "#,
         Vec::new(),
-        true,
+        Expected::Error,
     );
 }
 
 #[test]
 fn complete_driver_keeps_field_wrapper_cursor_reads_after_authored_gc() {
-    compare_frames(
+    compare_context(
         r#"
         events={}
         return Def.ActorFrame{InitCommand=function(self)
@@ -331,8 +363,9 @@ fn complete_driver_keeps_field_wrapper_cursor_reads_after_authored_gc() {
         end}
     "#,
         Vec::new(),
-        false,
+        Expected::Replay,
         0,
+        |_| {},
     )
     .unwrap();
 }
@@ -356,7 +389,7 @@ fn complete_driver_uses_exact_song_timing_origin_rate_and_frame_clocks() {
         end}
     "#,
         Vec::new(),
-        false,
+        Expected::Replay,
         8,
         |context| {
             context.song_music_rate = 1.5;

@@ -283,6 +283,25 @@ fn display_bpm_helpers_preserve_dynamic_getter_order_and_fallbacks() {
 #[test]
 fn game_commands_apply_clauses_in_order_with_legacy_one_based_numeric_players() {
     let mut p = Pair::new(&context());
+    // The audit predates the same-frame write marker on Current options.
+    // Verify it for both players without exposing it in the public option comparison.
+    execute(
+        &mut p.rust,
+        r#"
+        local capture=snapshot
+        function snapshot(value)
+            if value==players[1][4] or value==players[2][4] then
+                assert(value.__songlua_options_written_immediately==true)
+                local fields={}
+                for k,v in pairs(value) do
+                    if k~='__songlua_options_written_immediately' then fields[k]=v end
+                end
+                return capture(fields)
+            end
+            return capture(value)
+        end
+        "#,
+    );
     for script in [
         "assert(GAMESTATE:ApplyGameCommand('mod,25% mini;stagemod,75% reverse;mod,50% mini')==GAMESTATE);return all_options(),__songlua_side_effect_count",
         "GAMESTATE:ApplyGameCommand('stagemod,2x, 1.5xMusic',1);return all_options(),__songlua_side_effect_count",

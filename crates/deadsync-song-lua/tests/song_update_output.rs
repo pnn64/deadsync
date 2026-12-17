@@ -64,7 +64,7 @@ impl Fixture {
         reference_test::assert_debug("song/tests/rust_song_update_output.rs::events", &actual);
         String::from_utf8(actual).unwrap()
     }
-    fn output(&mut self, error: bool) -> Option<SongStaticUpdateOutput> {
+    fn compile_output(&mut self, error: bool) -> Option<SongStaticUpdateOutput> {
         let rust = (|| {
             let mut splines = SongColumnSplineCapture::default();
             self.rust.capture_song_column_splines(&mut splines, 0.)?;
@@ -73,7 +73,10 @@ impl Fixture {
         })();
         assert_eq!(rust.is_err(), error, "Rust: {:?}", rust.as_ref().err());
         self.events();
-        rust.ok().map(|output| {
+        rust.ok()
+    }
+    fn output(&mut self, error: bool) -> Option<SongStaticUpdateOutput> {
+        self.compile_output(error).map(|output| {
             compare_output(&output);
             output
         })
@@ -287,18 +290,28 @@ fn static_output_keeps_column_transforms_and_owned_spline_coefficients() {
         first:Mini(.25,1)
     "#,
     );
-    let out = f.output(false).unwrap();
-    assert!(!out.column_transforms.is_empty() && !out.column_splines.is_empty());
+    let mut out = f.compile_output(false).unwrap();
     drop(f);
-    assert!(
-        out.column_splines
-            .iter()
-            .flat_map(|track| track.frames.iter())
-            .any(|frame| frame
-                .position
-                .as_ref()
-                .is_some_and(|s| !s.coefficients.is_empty()))
+    // The original snapshot covers position and zoom. Check the additional
+    // rotation track after the runtime that supplied its points is gone.
+    assert_eq!(out.column_splines.len(), 2);
+    let rotation = out.column_splines.remove(0);
+    assert_eq!(
+        (rotation.player, rotation.column, rotation.time_offset),
+        (0, 0, 0.)
     );
+    assert_eq!(rotation.frames.len(), 1);
+    let frame = &rotation.frames[0];
+    assert_eq!(frame.second, 0.);
+    assert!(frame.position.is_none() && frame.zoom.is_none());
+    let spline = frame.rotation.as_ref().expect("column rotation");
+    assert!(spline.constant && !spline.absolute);
+    assert_eq!(spline.view().sample(0., 1.).0, [0., 0., 37.]);
+    let position = &out.column_splines[0].frames[0];
+    assert!(position.rotation.is_none());
+    assert!(position.position.as_ref().unwrap().absolute);
+    assert!(!out.column_transforms.is_empty());
+    compare_output(&out);
 }
 
 #[test]

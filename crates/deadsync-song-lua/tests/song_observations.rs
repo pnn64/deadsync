@@ -1,3 +1,6 @@
+#[path = "support/compiled_snapshot.rs"]
+mod compiled_snapshot;
+
 use deadsync_song_lua::{
     self as song, CompiledSongLua, SongLuaCompileContext, SongLuaOverlayActor, SongLuaOverlayKind,
 };
@@ -65,47 +68,15 @@ fn compare(sources: &[&str], configure: impl FnOnce(&mut SongLuaCompileContext))
     output
 }
 fn compare_output(b: &Output, index: usize) {
-    assert!(b.live_scene.is_none());
-    macro_rules! same {($($field:ident),+)=>{$(assert_field(&b.$field,index,stringify!($field));)+}}
-    same!(
-        live_indices,
-        loaded_steps,
-        loaded_style,
-        startup_reloads,
-        startup,
-        entry_path,
-        screen_width,
-        screen_height,
-        beat_mods,
-        time_mods,
-        eases,
-        messages,
-        sound_paths,
-        overlays,
-        draw_frames,
-        screen_overlay_index,
-        overlay_eases,
-        overlay_update_unit,
-        overlay_updates,
-        stateful_message_captures,
-        player_actors,
-        song_foreground,
-        screen_layers,
-        hidden_players,
-        note_hides,
-        column_offsets,
-        column_splines,
-        column_spline_origin,
-        info,
-        boolean_writes,
-        speed_writes,
-        noteskin_writes,
-        state_calls,
-        overlay_writes
-    );
+    compiled_snapshot::compare(b, |field, value| assert_field(value, index, field));
+    assert_field(&b.boolean_writes, index, "boolean_writes");
+    assert_field(&b.speed_writes, index, "speed_writes");
+    assert_field(&b.noteskin_writes, index, "noteskin_writes");
+    assert_field(&b.state_calls, index, "state_calls");
+    assert_field(&b.overlay_writes, index, "overlay_writes");
 }
 
-fn assert_field(actual: &impl std::fmt::Debug, index: usize, field: &str) {
+fn assert_field(actual: &dyn std::fmt::Debug, index: usize, field: &str) {
     reference_test::assert_debug(
         "song/tests/rust_song_observations.rs::fields",
         &(index, field, actual),
@@ -157,8 +128,12 @@ fn accepted_rejected_and_parsed_noteskin_writes_match() {
 
 #[test]
 fn nested_manager_calls_and_reload_history_match() {
-    let out = compare(
+    use deadlib_serialize::json::OrderedValue as Json;
+
+    let out = compile_pair(
         &[r#"
+        -- The nested call clears P1's steps. The score actor needs a chart on reload.
+        SL.P1.ActiveModifiers.HideScore=true
         visits=(visits or 0)+1
         return Def.ActorFrame{
             OnCommand=function(self)
@@ -170,9 +145,50 @@ fn nested_manager_calls_and_reload_history_match() {
         }
     "#],
         |_| {},
+    )
+    .unwrap();
+    let [output] = out.as_slice() else {
+        panic!("expected one compiled layer, got {}", out.len());
+    };
+    assert_eq!(output.startup_reloads, 1);
+    assert_eq!(output.loaded_steps, Some([None, None]));
+    assert!(output.live_scene.is_none());
+
+    // Broadcasts arrive in dispatch order. The audit records each call on return.
+    assert_eq!(
+        output
+            .messages
+            .iter()
+            .map(|event| (event.beat, event.message.as_str(), event.persists))
+            .collect::<Vec<_>>(),
+        [
+            (0., "Outer", false),
+            (0., "Inner", false),
+            (0., "CurrentStepsP1Changed", false)
+        ]
+        .repeat(2)
     );
-    assert_eq!(out[0].startup_reloads, 1);
-    assert!(out[0].state_calls.len() >= 4);
+    let steps = (
+        "GameState.SetCurrentSteps",
+        &[Json::from(0usize), Json::Null][..],
+    );
+    let inner = ("MessageManager.Broadcast", &[Json::from("Inner")][..]);
+    let outer = ("MessageManager.Broadcast", &[Json::from("Outer")][..]);
+    let reload = (
+        "ScreenManager.SetNewScreen",
+        &[Json::from("ScreenGameplay")][..],
+    );
+    assert_eq!(
+        output
+            .state_calls
+            .iter()
+            .map(|call| {
+                assert_eq!((call.beat, call.second), (0., 0.));
+                (call.operation, call.args.as_slice())
+            })
+            .collect::<Vec<_>>(),
+        [steps, inner, outer, reload, steps, inner, outer]
+    );
 }
 
 #[test]

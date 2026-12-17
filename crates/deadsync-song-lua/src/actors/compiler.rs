@@ -76,9 +76,18 @@ impl Actors {
     }
 }
 fn read_draw(call: &mut HostCall<'_>) -> Result<(), Error> {
-    let root = table(call, arg(call, 0))?;
-    draw::scene(call, root)
+    draw_with_diagnostics(call, arg(call, 0))
 }
+
+fn draw_with_diagnostics(call: &mut HostCall<'_>, value: Value) -> Result<(), Error> {
+    if let Value::Table(root) = value
+        && let Err(error) = draw::scene(call, root)
+    {
+        diagnostics::report(call, root, diagnostics::Callback::Draw, error)?;
+    }
+    Ok(())
+}
+
 fn read(call: &mut HostCall<'_>) -> Result<(), Error> {
     let read = call.function_data::<Read>().unwrap().clone();
     let value = call.captures()[2];
@@ -193,13 +202,7 @@ fn read(call: &mut HostCall<'_>) -> Result<(), Error> {
                 }
             }
         }
-        Query::Draw => {
-            if let Value::Table(root) = value
-                && let Err(error) = draw::scene(call, root)
-            {
-                diagnostics::report(call, root, diagnostics::Callback::Draw, error)?;
-            }
-        }
+        Query::Draw => draw_with_diagnostics(call, value)?,
         Query::End => {
             if let Value::Table(root) = value {
                 call.store().startup_queues = Some(Vec::new());

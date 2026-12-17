@@ -1,3 +1,6 @@
+#[path = "support/compiled_snapshot.rs"]
+mod compiled_snapshot;
+
 use deadsync_song_lua::{
     self as song, CompiledSongLua, SongLuaCompileContext, SongLuaOverlayActor, SongLuaOverlayKind,
 };
@@ -64,44 +67,11 @@ fn compare(mut b: Output, marker: &str) -> Output {
         .unsupported_perframe_captures
         .iter_mut()
         .for_each(|s| *s = header(s).to_owned());
-    macro_rules! same { ($($field:ident),+) => { $(
-        assert_field(stringify!($field), &b.$field);
-    )+ } }
-    same!(
-        live_indices,
-        loaded_steps,
-        loaded_style,
-        startup_reloads,
-        startup,
-        entry_path,
-        screen_width,
-        screen_height,
-        beat_mods,
-        time_mods,
-        eases,
-        messages,
-        sound_paths,
-        overlays,
-        draw_frames,
-        screen_overlay_index,
-        overlay_eases,
-        overlay_update_unit,
-        overlay_updates,
-        stateful_message_captures,
-        player_actors,
-        song_foreground,
-        screen_layers,
-        hidden_players,
-        note_hides,
-        column_offsets,
-        column_splines,
-        column_spline_origin,
-        info
-    );
+    compiled_snapshot::compare(&b, assert_field);
     b.info.unsupported_perframe_captures = original;
     b
 }
-fn assert_field(field: &str, actual: &impl std::fmt::Debug) {
+fn assert_field(field: &str, actual: &dyn std::fmt::Debug) {
     reference_test::assert_debug(
         "song/tests/rust_song_diagnostics.rs::fields",
         &(field, actual),

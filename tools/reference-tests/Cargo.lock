@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "deadsync"
-version = "0.6.1641"
+version = "0.6.1698"
 dependencies = [
  "deadlib-assets",
  "deadlib-audio",
@@ -948,6 +948,8 @@ name = "deadsync-online"
 version = "0.1.0"
 dependencies = [
  "deadlib-archive",
+ "deadlib-compress",
+ "deadlib-hash",
  "deadlib-log",
  "deadlib-net",
  "deadlib-os",
@@ -1194,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "deadsync-theme-openitg"
-version = "0.6.1641"
+version = "0.6.1698"
 dependencies = [
  "deadlib-assets",
  "deadlib-math",
@@ -1210,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "deadsync-theme-simply-love"
-version = "0.6.1641"
+version = "0.6.1698"
 dependencies = [
  "askama",
  "deadlib-assets",
@@ -1254,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "deadsync-theme-stepmania-395"
-version = "0.6.1641"
+version = "0.6.1698"
 dependencies = [
  "deadlib-assets",
  "deadlib-image-io",
@@ -1294,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "deadsync-version"
-version = "0.6.1641"
+version = "0.6.1698"
 dependencies = [
  "deadlib-log",
  "deadlib-text",

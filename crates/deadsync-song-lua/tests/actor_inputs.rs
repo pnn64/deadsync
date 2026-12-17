@@ -263,14 +263,21 @@ fn exercise_combined(source: &str) {
             .compile_actor_interactions()
             .expect("Rust current cells");
         let cells = scalars(current.scalar_states());
-        let observation = (
-            input,
-            handled,
-            delta,
-            pair.rust.states().to_vec(),
-            tracked_states(pair.rust.tracked_states()),
-            cells,
-        );
+        let states = pair.rust.states().to_vec();
+        // The live player update lays out the HUD after the authored callbacks.
+        // The closed unit only runs those callbacks, so the untouched feedback
+        // actors remain at their original positions in the reference capture.
+        let mut tracked = tracked_states(pair.rust.tracked_states());
+        for (kind, _, state) in &mut tracked {
+            let offset = match *kind {
+                1 => -30.,
+                2 => 30.,
+                _ => continue,
+            };
+            assert_eq!(state.y, offset);
+            state.y = 0.;
+        }
+        let observation = (input, handled, delta, states, tracked, cells);
         reference_test::assert_debug(
             "song/tests/rust_actor_inputs.rs::exercise_combined::live",
             &(index, &observation),

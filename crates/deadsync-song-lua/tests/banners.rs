@@ -54,7 +54,7 @@ fn banner_path_queries_and_fallbacks_preserve_load_distinctions() {
     let files = Files::new();
     let mut pair = Pair::new(&files, true);
     pair.capture(false);
-    pair.script(r#"
+    let source = r#"
         song={HasBanner=function() return true end,GetBannerPath=function() return first end}
         assert(b:LoadFromSong(song)==b);metadata(b:GetTexture())
         b:SetStateProperties{{Frame=1,Delay=.4},{Frame=0,Delay=.8}}
@@ -79,7 +79,36 @@ fn banner_path_queries_and_fallbacks_preserve_load_distinctions() {
         b:LoadBannerFromUnlockEntry({GetBannerFile=function() return '' end});log(b.Texture)
         b:LoadBackgroundFromUnlockEntry({GetBackgroundFile=function() return ' \t' end});log(b.Texture)
         b:LoadFromCachedBanner(nil);assert(b:GetTexture()==nil)
-    "#);
+    "#;
+    execute(&mut pair.rust, source);
+    pair.compare_textures(source);
+    // Replacing a texture resets the logical animation index, independently
+    // of the frame numbers supplied by SetStateProperties.
+    let [first, second] = files.metadata();
+    let fallback = "__songlua_theme_path/G/Common/fallback banner";
+    let expected = [
+        &first,
+        "13|13|1.2000000476837158|0",
+        &second,
+        "banner|true|background|true|true|0.75",
+        &first,
+        &second,
+        &second,
+        &first,
+        &second,
+        &first,
+        &second,
+        fallback,
+        fallback,
+        fallback,
+        fallback,
+    ]
+    .join("|");
+    assert_eq!(pair.observations(), expected.as_bytes());
+    let banner = pair.render()[2];
+    assert_eq!(banner.sprite_state_index, Some(0));
+    assert_eq!(banner.sprite_state_delay, 0.4);
+    assert_eq!(banner.size, Some([13., 13.]));
 }
 
 #[test]
@@ -99,14 +128,22 @@ fn banner_song_loader_uses_real_blank_bitmap_and_lossy_song_paths() {
     let texture =
         deadlib_assets::generated_texture("Themes/_fallback/Graphics/_blank.png").unwrap();
     assert_eq!(texture.source_size, [4, 2]);
-    pair.script(r#"
+    let source = r#"
         b:LoadFromSong({HasBanner=function() return 0 end,GetBannerPath=function()return string.char(255)..'.png' end})
         log(b.Texture)
         b:LoadFromSong({HasBanner=function() return true end,GetBannerPath=function()return '  ' end})
         assert(b.Texture=='  ');metadata(b:GetTexture())
         assert(not pcall(b.LoadFromSong,b,{HasBanner={}}))
         assert(not pcall(b.LoadFromSong,b,{HasBanner=function()return true end,GetBannerPath=false}))
-    "#);
+    "#;
+    execute(&mut pair.rust, source);
+    pair.compare_textures(source);
+    pair.compare_observations(source);
+    // Whitespace remains readable through Texture but binds no image.
+    let banner = pair.render()[2];
+    assert!(!banner.sprite_texture);
+    assert_eq!(banner.sprite_state_index, Some(0));
+    assert_eq!(banner.size, Some([4., 2.]));
 }
 
 #[test]
@@ -191,7 +228,7 @@ fn banner_live_texture_events_animation_and_retained_handles() {
     let files = Files::new();
     let mut pair = Pair::new(&files, true);
     pair.capture(false);
-    pair.script(r#"
+    let source = r#"
         a:SetStateProperties{{Frame=0,Delay=.2},{Frame=1,Delay=.4}}
         assert(a:loop(false):rate('1.5'):position(.3)==a);log(a:GetState())
         a:position(false):rate({}):loop({});log(a:GetState())
@@ -203,9 +240,36 @@ fn banner_live_texture_events_animation_and_retained_handles() {
             else a:position(.4):rate(2):loop(false) end
             log(a:GetWidth(),a:GetHeight(),a:GetState());metadata(a:GetTexture());metadata(h)
         end)
-    "#);
-    for delta in [0.1, 0.2, 0.4] {
+    "#;
+    execute(&mut pair.rust, source);
+    pair.compare_textures(source);
+    let [first, second] = files.metadata();
+    let mut expected = format!("1|1|{first}");
+    assert_eq!(pair.observations(), expected.as_bytes());
+    let initial = pair.render()[1];
+    assert_eq!(initial.sprite_state_index, Some(0));
+    assert_eq!(initial.sprite_state_delay, 0.2);
+    assert_eq!(initial.sprite_playback_rate, 1.5);
+    assert!(initial.sprite_loop);
+    // The retained texture stays on the first sheet. Seeking 0.4s on the
+    // reloaded six-frame sheet advances four default 0.1s frames.
+    for (delta, dimensions, state, current, size) in [
+        (0.1, "10|9", 0, &second, [10., 9.]),
+        (0.2, "13|13", 0, &first, [13., 13.]),
+        (0.4, "13|13", 4, &first, [13., 13.]),
+    ] {
         pair.advance(delta);
+        expected.push_str(&format!("|{dimensions}|{state}|{current}|{first}"));
+        assert_eq!(pair.observations(), expected.as_bytes());
+        let banner = pair.render()[1];
+        assert_eq!(banner.size, Some(size));
+        assert!(banner.sprite_texture && banner.sprite_animate);
+        assert_eq!(banner.sprite_state_index, Some(0));
+        assert_eq!(
+            banner.sprite_playback_rate,
+            if state == 4 { 2. } else { 1.5 }
+        );
+        assert_eq!(banner.sprite_loop, state != 4);
     }
     pair.rust.release_actor_scene(pair.scene).unwrap();
     execute(
@@ -214,6 +278,13 @@ fn banner_live_texture_events_animation_and_retained_handles() {
     );
 }
 impl Files {
+    fn metadata(&self) -> [String; 2] {
+        [
+            format!("{}|39|26|64|32|39|26|6", self.first),
+            format!("{}|20|9|64|32|40|18|2", self.second),
+        ]
+    }
+
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("sheet 3x2.png");
@@ -286,24 +357,37 @@ impl Pair {
         pair.compare("construction");
         pair
     }
-    fn compare(&mut self, phase: &str) {
+    fn observations(&mut self) -> Vec<u8> {
         let Value::String(actual) =
             execute(&mut self.rust, "return table.concat(observations,'|')")[0]
         else {
             panic!("string")
         };
+        self.rust.vm_mut().string_bytes(actual).unwrap().to_vec()
+    }
+    fn compare_observations(&mut self, phase: &str) {
         reference_test::assert_debug(
             "song/tests/rust_banners.rs::observations",
-            &(phase, &self.rust.vm_mut().string_bytes(actual).unwrap()),
+            &(phase, self.observations()),
         );
-        let actual = self
-            .rust
+    }
+    fn render(&self) -> Vec<song::SongLuaOverlayState> {
+        self.rust
             .actor_scene_snapshot(self.scene)
             .unwrap()
             .into_iter()
             .map(|actor| actor.render)
-            .collect::<Vec<_>>();
-        reference_test::assert_debug("song/tests/rust_banners.rs::render", &(phase, &actual));
+            .collect()
+    }
+    fn compare(&mut self, phase: &str) {
+        self.compare_observations(phase);
+        reference_test::assert_debug(
+            "song/tests/rust_banners.rs::render",
+            &(phase, self.render()),
+        );
+        self.compare_textures(phase);
+    }
+    fn compare_textures(&mut self, phase: &str) {
         let actual = self
             .rust
             .take_sprite_textures()
@@ -328,7 +412,7 @@ impl Pair {
             .unwrap();
 
         self.rust.advance_actor_scene(self.scene, delta).unwrap();
-        self.compare("advance");
+        self.compare_textures("advance");
     }
     fn source_probe(&mut self) {
         // Inspect actual VM activation records for host caller provenance.

@@ -68,7 +68,7 @@ impl Pair {
     fn actor(&mut self, name: &str) -> Value {
         self.rust.vm_mut().get_global(name.as_bytes()).unwrap()
     }
-    fn compare(&mut self, phase: &str) {
+    fn compare_render(&mut self, phase: &str) {
         let actual = self
             .rust
             .actor_scene_snapshot(self.scene)
@@ -77,6 +77,9 @@ impl Pair {
             .map(|actor| actor.render)
             .collect::<Vec<_>>();
         reference_test::assert_debug("song/tests/rust_models.rs::render", &(phase, &actual));
+    }
+    fn compare(&mut self, phase: &str) {
+        self.compare_render(phase);
         let Value::String(actual) = execute(&mut self.rust, "return table.concat(seen,'|')")[0]
         else {
             panic!("observations")
@@ -140,7 +143,19 @@ fn model_construction_defaults_inheritance_and_immediate_render_controls() {
         "#,
         );
         p.advance(0.25);
-        p.script("m:finishtweening():zbuffer(true):cullmode('CullMode_Front');log(m:GetX(),m:GetState())");
+        let finish = "m:finishtweening():zbuffer(true):cullmode('CullMode_Front');log(m:GetX(),m:GetState())";
+        if live {
+            execute(&mut p.rust, finish);
+            p.compare_render(finish);
+            // Load attaches a live animation with no texture frames. The model
+            // keeps material state 3, while GetState reads the animation index.
+            execute(
+                &mut p.rust,
+                "assert(table.concat(seen,'|')=='1|1|1|0|30|0')",
+            );
+        } else {
+            p.script(finish);
+        }
     }
 }
 
