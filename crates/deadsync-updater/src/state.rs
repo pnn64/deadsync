@@ -22,8 +22,9 @@ use std::thread;
 
 pub use crate::wire::{CachedAsset, CachedRelease, UpdaterCache};
 use crate::{
-    ENV_RELEASE_URL_OVERRIDE, FetchOutcome, ReleaseAsset, ReleaseInfo, UpdateState, UpdaterError,
-    check_agent, classify, fetch_latest_release,
+    ENV_RELEASE_URL_OVERRIDE, FetchOutcome, HostTarget, ReleaseAsset, ReleaseInfo, UpdateState,
+    UpdaterError, asset_name_matches, check_agent, classify, fetch_latest_release, fetch_releases,
+    host_target, resolve_update,
 };
 
 /// Filename inside `cache_dir` that persists the updater cache.
@@ -147,7 +148,10 @@ pub fn load_persisted_cache() {
     let path = crate::cache_dir().join(CACHE_FILENAME);
     let raw = load_cache_from(&path).unwrap_or_default();
     let override_active = std::env::var(ENV_RELEASE_URL_OVERRIDE).is_ok();
-    let loaded = sanitize_loaded_cache(&path, raw, override_active);
+    let mut loaded = sanitize_loaded_cache(&path, raw, override_active);
+    if let Some(target) = host_target() {
+        discard_incompatible_release(&mut loaded, target);
+    }
 
     let cached_release = loaded.cached_release.clone();
     if let Ok(mut guard) = CACHE.write() {
@@ -160,6 +164,20 @@ pub fn load_persisted_cache() {
         if SNAPSHOT.read().ok().is_none_or(|g| g.is_none()) {
             replace_snapshot(state);
         }
+    }
+}
+
+/// Older clients cached the global latest release even when it had no
+/// build for this host. A 304 would keep that banner indefinitely.
+fn discard_incompatible_release(cache: &mut UpdaterCache, target: HostTarget) {
+    if let Some(release) = &cache.cached_release
+        && !release
+            .assets
+            .iter()
+            .any(|asset| asset_name_matches(&asset.name, &release.tag, target))
+    {
+        cache.cached_release = None;
+        cache.etag = None;
     }
 }
 
@@ -278,7 +296,7 @@ pub fn apply_fresh_to_cache(
     prev
 }
 
-/// Reach out to GitHub once.  Updates the in-memory snapshot and
+/// Check for updates at startup. Updates the in-memory snapshot and
 /// persisted cache on success.  Errors are logged, not returned, so the
 /// caller (a fire-and-forget thread) can stay simple.
 pub fn run_check_once() {
@@ -321,21 +339,32 @@ pub fn run_check_once() {
         FetchOutcome::NotModified => {
             deadlib_log::debug!("Update check: 304 Not Modified");
         }
-        FetchOutcome::Fresh { info, etag } => {
+        FetchOutcome::Fresh { info, mut etag } => {
             let tag = info.tag.clone();
-            let state = classify(info);
-            replace_snapshot(state.clone());
+            let state = match resolve_update(info, || {
+                // A build can be added to an earlier release without
+                // changing the ETag of /releases/latest.
+                etag = None;
+                fetch_releases(&agent)
+            }) {
+                Ok(state) => state,
+                Err(err) => {
+                    deadlib_log::warn!("Update check failed: {err}");
+                    return;
+                }
+            };
             let next = apply_fresh_to_cache(prev_cache, &state, &tag, etag);
-            write_cache(next);
-            match state {
+            match &state {
                 UpdateState::UpToDate => deadlib_log::info!("Update check: up to date"),
-                UpdateState::Available(ref info) => {
+                UpdateState::Available(info) => {
                     deadlib_log::info!("Update available: {} ({})", info.tag, info.html_url);
                 }
                 UpdateState::UnknownLatest => {
                     deadlib_log::info!("Update check: latest release tag did not parse as semver");
                 }
             }
+            replace_snapshot(state);
+            write_cache(next);
         }
     }
 }
@@ -417,6 +446,34 @@ mod tests {
                 digest: None,
             }],
         }
+    }
+
+    #[test]
+    fn legacy_banner_and_etag_are_only_kept_for_a_matching_host() {
+        let release = fresh_release("v9.9.9");
+        let mut cache = UpdaterCache {
+            last_seen_tag: Some(release.tag.clone()),
+            etag: Some("latest".into()),
+            cached_release: Some(CachedRelease::from_release_info(&release)),
+        };
+        let linux = HostTarget {
+            arch: "x86_64",
+            os: "linux",
+            ext: "tar.gz",
+        };
+        discard_incompatible_release(&mut cache, linux);
+        assert!(cache.cached_release.is_some());
+        assert_eq!(cache.etag.as_deref(), Some("latest"));
+
+        discard_incompatible_release(
+            &mut cache,
+            HostTarget {
+                arch: "arm64",
+                ..linux
+            },
+        );
+        assert!(cache.cached_release.is_none());
+        assert!(cache.etag.is_none());
     }
 
     #[test]

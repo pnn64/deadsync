@@ -137,7 +137,7 @@ impl UpdaterCli {
     }
 }
 
-/// Install the latest release synchronously, without starting or relaunching the game.
+/// Install the newest compatible release without starting or relaunching the game.
 ///
 /// The caller initializes the updater cache directory and console first. Completed
 /// installs leave their journal for cleanup on the next launch, since Windows
@@ -150,7 +150,7 @@ pub fn run_update(
     exe_dir: &std::path::Path,
     install_enabled: bool,
 ) -> Result<(), super::UpdaterError> {
-    use super::{FetchOutcome, UpdaterError};
+    use super::{FetchOutcome, UpdateState, UpdaterError};
 
     if !install_enabled {
         return Err(UpdaterError::Io(
@@ -176,25 +176,29 @@ pub fn run_update(
     );
     // An explicit update always fetches fresh metadata, independent of the
     // startup check's ETag and cached release.
-    let FetchOutcome::Fresh { info, .. } =
-        super::fetch_latest_release(&super::check_agent(), None)?
-    else {
+    let agent = super::check_agent();
+    let FetchOutcome::Fresh { info, .. } = super::fetch_latest_release(&agent, None)? else {
         return Err(UpdaterError::HttpStatus(304));
     };
-    if !deadsync_version::is_newer(&info.version, &deadsync_version::current()) {
-        eprintln!(
-            "DeadSync is up to date ({}).",
-            deadsync_version::current_tag()
-        );
-        return Ok(());
-    }
-    let (info, asset) = super::resolve_update_for_host(
-        &super::check_agent(),
-        info,
-        &deadsync_version::current(),
-        target,
-    )?;
-    let (dest, expected) = download_update(&asset)?;
+    let info = match super::resolve_update(info, || super::fetch_releases(&agent))? {
+        UpdateState::Available(info) => info,
+        UpdateState::UpToDate => {
+            eprintln!(
+                "DeadSync is up to date ({}).",
+                deadsync_version::current_tag()
+            );
+            return Ok(());
+        }
+        UpdateState::UnknownLatest => {
+            return Err(UpdaterError::Parse(
+                "latest release tag is not valid semver".into(),
+            ));
+        }
+    };
+    let asset = super::pick_asset_for_host(&info.assets, &info.tag, target).ok_or_else(|| {
+        UpdaterError::AssetNotFound(super::expected_asset_name(&info.tag, target))
+    })?;
+    let (dest, expected) = download_update(asset)?;
     eprintln!("Installing {}...", info.tag);
     apply_archive(&dest, &expected, exe_dir)?;
     eprintln!("Updated to {}.", info.tag);
