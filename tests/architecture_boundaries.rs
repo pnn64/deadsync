@@ -420,9 +420,7 @@ fn gameplay_stage_bootstrap_is_game_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let stage = production_source(&root.join("crates/deadsync-assets/src/gameplay_stage.rs"));
     for startup in [
-        "gameplay_pack_data(&song, None, None)",
         "init_gameplay_runtime(",
-        "self.gameplay.replace_song_background_changes(changes)",
         "gameplay_crossover_annotations_for_player,",
         "SongLuaGameplaySession::for_gameplay(&mut gameplay)",
         "GameplayStage::with_song_playback_and_noteskins(",
@@ -438,6 +436,9 @@ fn gameplay_stage_bootstrap_is_game_owned() {
             .expect("theme gameplay source");
     for implementation in [
         "init_gameplay_runtime(",
+        "gameplay_pack_data(",
+        "stage_background_changes(",
+        "replace_song_background_changes(",
         "fn gameplay_crossover_annotations_for_player(",
         "SongLuaGameplaySession::for_gameplay(",
         "song_lua_data.take_live_scene(",

@@ -4699,6 +4699,95 @@ return root
     }
 
     #[test]
+    fn prepared_stage_resolves_pack_and_authored_backgrounds_at_the_current_beat() {
+        use deadsync_config::theme::RandomBackgroundMode;
+        use deadsync_core::song_time::song_time_ns_from_seconds;
+
+        let dir = test_dir("stage-backgrounds")
+            .join("Fixture Pack")
+            .join("Song");
+        fs::create_dir_all(&dir).unwrap();
+        let still = dir.join("still.png");
+        let movie = dir.join("clip.mp4");
+        fs::write(&still, []).unwrap();
+        fs::write(&movie, []).unwrap();
+        let simfile = dir.join("song.ssc");
+        fs::write(
+            &simfile,
+            generated_sprite_core_simfile().replace(
+                "#BPMS:0.000=120.000;",
+                "#BPMS:0=120,4=60;\n#BACKGROUND:still.png;\n#BGCHANGES:2=still.png,6=clip.mp4;",
+            ),
+        )
+        .unwrap();
+
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                space::set_current_metrics(space::Metrics::centered(640.0, 480.0));
+                space::set_current_window_px(640, 480);
+                let (mut prepared, _, _) = prepare_stage_fixture(
+                    &simfile,
+                    GameplayViewport::new(640.0, 480.0),
+                    GameplaySession::default(),
+                    std::array::from_fn(|_| profile_data::Profile::default()),
+                    "Software",
+                    None,
+                    false,
+                    None,
+                    None,
+                    false,
+                    None,
+                );
+
+                // Discard the initial timeline so resolution must reinstall the cues.
+                // Beat six falls at 4s after the tempo change at beat four.
+                prepared
+                    .gameplay
+                    .replace_song_background_changes(Vec::new());
+                prepared
+                    .gameplay
+                    .set_current_music_time_ns(song_time_ns_from_seconds(4.5));
+                prepared.resolve_song_backgrounds(RandomBackgroundMode::Off);
+                let timeline = prepared.gameplay.song_backgrounds();
+                assert_eq!(timeline.changes().len(), 2);
+                let song = prepared.gameplay.song();
+                assert_eq!(timeline.active_path(song, true), Some(&movie));
+                assert_eq!(timeline.active_path(song, false), Some(&still));
+                assert_eq!(timeline.video_start_second(Some(&movie)), Some(4.0));
+                assert_eq!(timeline.video_start_second(Some(&still)), None);
+
+                // Rebuilding after a backward seek must also reset the cue cursor.
+                prepared
+                    .gameplay
+                    .set_current_music_time_ns(song_time_ns_from_seconds(1.0));
+                prepared.resolve_song_backgrounds(RandomBackgroundMode::Off);
+                let (mut stage, assets) = prepared.into_parts();
+                assert_eq!(assets.pack_group.as_ref(), "Fixture Pack");
+                assert_eq!(assets.score_pack_group(None).as_ref(), "Fixture Pack");
+                let course = Arc::from("Fixture Course");
+                assert_eq!(assets.score_pack_group(Some(&course)), course);
+                assert_eq!(stage.song_backgrounds().active_start_second(), Some(1.0));
+                assert_eq!(
+                    stage.song_backgrounds().active_path(stage.song(), true),
+                    Some(&still)
+                );
+
+                stage.set_current_music_time_ns(song_time_ns_from_seconds(4.0));
+                assert!(stage.advance_song_background());
+                assert!(!stage.advance_song_background());
+                assert_eq!(
+                    stage.song_backgrounds().active_path(stage.song(), true),
+                    Some(&movie)
+                );
+            },
+        );
+    }
+
+    #[test]
     fn stage_startup_respects_lua_music_and_first_step_minimums() {
         let simfile = write_fixture("stage-lead-in", generated_pipeline_song_lua_simfile());
         let folder = simfile.parent().unwrap().join("lua");
