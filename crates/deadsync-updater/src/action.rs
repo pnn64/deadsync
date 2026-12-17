@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 use crate::download::{download_to_file, resolve_expected_digest};
 use crate::{
     FetchOutcome, ReleaseAsset, ReleaseInfo, UpdateState, UpdaterError, apply_supported_for_host,
-    check_agent, classify, download_agent, expected_asset_name, fetch_latest_release,
-    fetch_releases, host_target, pick_asset_for_host, rollback_candidates,
+    check_agent, download_agent, expected_asset_name, fetch_latest_release, fetch_releases,
+    host_target, pick_asset_for_host, resolve_update, rollback_candidates,
 };
 
 /// Subdirectory of `cache_dir` where downloaded archives land.
@@ -443,23 +443,13 @@ fn run_check_now(generation: u64) {
     // We deliberately ignore the persisted ETag so a manual "Check now"
     // always returns Fresh; otherwise the user would be stuck staring at
     // a Checking spinner with nothing happening on a 304.
-    let outcome = match fetch_latest_release(&agent, None) {
-        Ok(o) => o,
-        Err(err) => {
-            if worker_should_stop(generation) {
-                return;
-            }
-            deadlib_log::warn!("Manual update check failed: {err}");
-            set_phase_if_current(generation, classify_error(&err));
-            return;
-        }
-    };
+    let outcome = fetch_latest_release(&agent, None);
     if worker_should_stop(generation) {
         deadlib_log::info!("Manual update check cancelled by user; discarding result");
         return;
     }
-    let info = match outcome {
-        FetchOutcome::NotModified => {
+    let result = match outcome {
+        Ok(FetchOutcome::NotModified) => {
             // We forced etag=None so this branch is unreachable, but
             // surface it as up-to-date if the server returns 304 anyway.
             set_phase_if_current(
@@ -470,15 +460,32 @@ fn run_check_now(generation: u64) {
             );
             return;
         }
-        FetchOutcome::Fresh { info, .. } => info,
+        Ok(FetchOutcome::Fresh { info, .. }) => resolve_update(info, || fetch_releases(&agent)),
+        Err(err) => Err(err),
     };
-    let state = classify(info);
-    // Mirror the passive snapshot used by the menu banner so a manual
-    // check refreshes that too.  This is unconditional: even a
-    // superseded worker's freshly-fetched release info is useful for
-    // the banner, and `replace_snapshot` has its own staleness check.
-    crate::state::replace_snapshot(state.clone());
-    set_phase_if_current(generation, classify_check_result(state));
+    publish_check_result(generation, result);
+}
+
+fn publish_check_result(generation: u64, result: Result<UpdateState, UpdaterError>) {
+    // The fallback request may have outlived a cancellation and retry.
+    // Publish the banner and overlay together under the same generation check.
+    let Ok(mut phase) = PHASE.write() else {
+        return;
+    };
+    if worker_should_stop(generation) {
+        return;
+    }
+    *phase = match result {
+        Ok(state) => {
+            crate::state::replace_snapshot(state.clone());
+            classify_check_result(state)
+        }
+        Err(err) => {
+            deadlib_log::warn!("Manual update check failed: {err}");
+            classify_error(&err)
+        }
+    };
+    PHASE_REVISION.fetch_add(1, Ordering::Release);
 }
 
 /// Pure transition: turn a fetched release list into the rollback
@@ -1295,6 +1302,21 @@ mod tests {
         request_cancel();
         assert_eq!(current(), ActionPhase::Idle);
         assert_eq!(OP_GENERATION.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn cancelled_fallback_cannot_overwrite_retry_banner_or_phase() {
+        let _g = WORKER_LOCK.lock().unwrap();
+        let stale = begin_operation();
+        set_phase(ActionPhase::Checking);
+        request_cancel();
+        let retry = begin_operation();
+        publish_check_result(retry, Ok(UpdateState::UpToDate));
+        let fallback = release_with_tag("v9.9.9", "stale.zip");
+        publish_check_result(stale, Ok(UpdateState::Available(fallback)));
+        assert_eq!(crate::state::available_tag(), None);
+        assert!(matches!(current(), ActionPhase::UpToDate { .. }));
+        dismiss();
     }
 
     #[test]
