@@ -4698,6 +4698,124 @@ return root
         simfile
     }
 
+    fn prepare_crossover_stage(
+        style: profile_data::PlayStyle,
+        notes: &str,
+        profiles: [profile_data::Profile; MAX_PLAYERS],
+    ) -> State {
+        let play_style = deadsync_profile_gameplay::gameplay_play_style_from_profile(style);
+        let versus = style == profile_data::PlayStyle::Versus;
+        with_session(style, profile_data::PlayerSide::P1, true, versus, || {
+            space::set_current_metrics(space::Metrics::centered(640.0, 480.0));
+            space::set_current_window_px(640, 480);
+            let simfile = write_fixture(
+                &format!("crossover-{}", play_style.chart_type()),
+                &format!(
+                    "#VERSION:0.83;\n#TITLE:Crossover;\n#OFFSET:0;\n#BPMS:0=120;\n\
+                     #NOTEDATA:;\n#STEPSTYPE:{};\n#DIFFICULTY:Challenge;\n#METER:5;\n\
+                     #NOTES:\n{notes}\n;\n",
+                    play_style.chart_type(),
+                ),
+            );
+            let session = GameplaySession {
+                play_style,
+                joined_sides: [true, versus],
+                ..Default::default()
+            };
+            let (prepared, _, _) = prepare_stage_fixture(
+                &simfile,
+                GameplayViewport::new(640.0, 480.0),
+                session,
+                profiles,
+                "Software",
+                None,
+                false,
+                None,
+                None,
+                false,
+                None,
+            );
+            prepared.gameplay
+        })
+    }
+
+    fn crossover_cue(
+        start_time: f32,
+        duration: f32,
+        columns: [usize; 2],
+    ) -> deadsync_gameplay::ColumnCue {
+        use deadsync_gameplay::{CROSSOVER_CUE_FADE_SECONDS, ColumnCue, ColumnCueColumn};
+        ColumnCue {
+            start_time,
+            duration: duration + CROSSOVER_CUE_FADE_SECONDS,
+            columns: columns
+                .map(|column| ColumnCueColumn {
+                    column,
+                    is_mine: false,
+                })
+                .into(),
+        }
+    }
+
+    #[test]
+    fn prepared_stage_classifies_crossovers_after_each_players_turn() {
+        // Right, Down, Left, Down, Right in eighth notes starting at beat four.
+        const NOTES: &str = "0000\n,\n0001\n0100\n1000\n0100\n0001\n0000\n0000\n0000";
+        let mut profiles = std::array::from_fn(|_| profile_data::Profile {
+            crossover_cues: true,
+            crossover_cue_duration_ms: 500,
+            crossover_cue_quantization: 8,
+            ..Default::default()
+        });
+        profiles[1].turn_option = profile_data::TurnOption::Mirror;
+        profiles[1].crossover_cue_duration_ms = 1500;
+        let prepare =
+            |profiles| prepare_crossover_stage(profile_data::PlayStyle::Versus, NOTES, profiles);
+
+        // P1 crosses onto Left after Down at 2.25s. Mirroring changes which
+        // step crosses over, so P2's cue follows Up at 2.75s on the second pad.
+        let p1 = [crossover_cue(1.75, 0.5, [0, 1])];
+        let p2 = [crossover_cue(1.25, 1.5, [4, 6])];
+        let stage = prepare(profiles.clone());
+        assert_eq!(stage.crossover_cues(0), p1);
+        assert_eq!(stage.crossover_cues(1), p2);
+
+        // Each filter affects only its own player.
+        let mut disabled = profiles.clone();
+        disabled[0].crossover_cues = false;
+        let stage = prepare(disabled);
+        assert!(stage.crossover_cues(0).is_empty());
+        assert_eq!(stage.crossover_cues(1), p2);
+
+        profiles[1].crossover_cue_quantization = 16;
+        let stage = prepare(profiles);
+        assert_eq!(stage.crossover_cues(0), p1);
+        assert!(stage.crossover_cues(1).is_empty());
+    }
+
+    #[test]
+    fn prepared_stage_keeps_cross_pad_crossover_lanes_in_double() {
+        // Columns 7, 6, 3, 6, 7 cross from the second pad back to the first.
+        let notes = concat!(
+            "00000000\n,\n",
+            "00000001\n00000010\n00010000\n00000010\n",
+            "00000001\n00000000\n00000000\n00000000",
+        );
+        let player = profile_data::Profile {
+            crossover_cues: true,
+            crossover_cue_duration_ms: 1000,
+            crossover_cue_quantization: 8,
+            ..Default::default()
+        };
+        let stage = prepare_crossover_stage(
+            profile_data::PlayStyle::Double,
+            notes,
+            [player, Default::default()],
+        );
+        assert_eq!(stage.cols_per_player(), 8);
+        assert_eq!(stage.crossover_cues(0), [crossover_cue(1.25, 1.0, [3, 6])]);
+    }
+
     #[test]
     fn prepared_stage_resolves_pack_and_authored_backgrounds_at_the_current_beat() {
         use deadsync_config::theme::RandomBackgroundMode;

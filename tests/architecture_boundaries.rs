@@ -421,7 +421,6 @@ fn gameplay_stage_bootstrap_is_game_owned() {
     let stage = production_source(&root.join("crates/deadsync-assets/src/gameplay_stage.rs"));
     for startup in [
         "init_gameplay_runtime(",
-        "gameplay_crossover_annotations_for_player,",
         "SongLuaGameplaySession::for_gameplay(&mut gameplay)",
         "GameplayStage::with_song_playback_and_noteskins(",
         "session.attach(gameplay, scene, warm_dynamic_scene)",
@@ -439,7 +438,6 @@ fn gameplay_stage_bootstrap_is_game_owned() {
         "gameplay_pack_data(",
         "stage_background_changes(",
         "replace_song_background_changes(",
-        "fn gameplay_crossover_annotations_for_player(",
         "SongLuaGameplaySession::for_gameplay(",
         "song_lua_data.take_live_scene(",
         "song_lua_sound_paths(",
@@ -4899,12 +4897,9 @@ fn gameplay_crossover_parity_stays_behind_simfile() {
 
     assert!(!manifest.contains("\nrssp ="));
     assert!(!gameplay.contains("rssp::"));
-    assert!(!gameplay.contains("crossover_annotations::<"));
+    assert!(!gameplay.contains("crossover_annotations"));
     assert!(!adapter.contains("rssp::"));
-    assert!(adapter.contains("deadsync_simfile::timing::crossover_annotations::<4>"));
-    assert!(adapter.contains("deadsync_simfile::timing::crossover_annotations::<8>"));
-    assert!(timing.contains("pub fn crossover_annotations<const LANES: usize>"));
-    assert!(timing.contains("rssp::step_parity::annotate_timing_rows"));
+    assert!(contains_rust(&timing, "pub fn crossover_annotations<const LANES: usize>"));
     assert!(!timing.contains("pub fn rssp_timing_segments_from_deadsync"));
 }
 
