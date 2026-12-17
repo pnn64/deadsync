@@ -23,6 +23,8 @@ mod input_backend;
 mod input_delivery;
 mod input_trace;
 mod interaction;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod keyboard_handover;
 mod latest_worker_value;
 mod twitch;
 mod lighting;

@@ -163,7 +163,6 @@ struct CapabilityBits(Vec<u64>);
 
 static KEYBOARD_WINDOW_FOCUSED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(true);
-static KEYBOARD_BACKEND_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[inline(always)]
 pub fn set_keyboard_window_focused(focused: bool) {
@@ -176,11 +175,6 @@ pub fn set_keyboard_capture_enabled(enabled: bool) {
 }
 
 #[inline(always)]
-pub fn keyboard_backend_active() -> bool {
-    KEYBOARD_BACKEND_ACTIVE.load(Ordering::Relaxed)
-}
-
-#[inline(always)]
 fn keyboard_capture_active() -> bool {
     KEYBOARD_WINDOW_FOCUSED.load(Ordering::Relaxed)
         && KEYBOARD_CAPTURE_ENABLED.load(Ordering::Relaxed)
@@ -188,7 +182,7 @@ fn keyboard_capture_active() -> bool {
 
 #[inline(always)]
 fn publish_keyboard_backend_state(key_devs: &[KeyDev]) {
-    KEYBOARD_BACKEND_ACTIVE.store(!key_devs.is_empty(), Ordering::Relaxed);
+    super::publish_keyboard_owner(!key_devs.is_empty());
 }
 
 impl CapabilityBits {

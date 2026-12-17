@@ -1,6 +1,6 @@
 use super::{
     BackendHost, GpSystemEvent, PadBackend, PadCode, PadEvent, PadId, PadOrderBackend, ReceiptTime,
-    uuid_from_bytes,
+    keyboard_owner, uuid_from_bytes,
 };
 use crate::backend::axis_fix::{AxisRange, DirectionState};
 use crate::backend::poll_registration;
@@ -13,7 +13,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::mem::{MaybeUninit, size_of};
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const POLLIN: i16 = 0x0001;
 const POLLERR: i16 = 0x0008;
@@ -185,7 +185,7 @@ struct KeyDev {
     file: std::fs::File,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum DevClass {
     Pad,
     Keyboard,
@@ -319,8 +319,6 @@ const CAPTURE_ENABLED: u8 = 1 << 0;
 const WINDOW_FOCUSED: u8 = 1 << 1;
 const CAPTURE_ACTIVE: u8 = CAPTURE_ENABLED | WINDOW_FOCUSED;
 static KEYBOARD_CAPTURE_STATE: AtomicU8 = AtomicU8::new(CAPTURE_ENABLED);
-static KEYBOARD_BACKEND_ACTIVE: AtomicBool = AtomicBool::new(false);
-static KEYBOARD_UNREADABLE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct KeyboardStartupStats {
@@ -340,8 +338,8 @@ pub fn set_keyboard_capture_enabled(enabled: bool) {
 }
 
 #[inline(always)]
-pub fn keyboard_backend_active() -> bool {
-    KEYBOARD_BACKEND_ACTIVE.load(Ordering::Relaxed) && !KEYBOARD_UNREADABLE.load(Ordering::Relaxed)
+fn keyboard_backend_active() -> bool {
+    keyboard_owner().evdev
 }
 
 #[inline(always)]
@@ -370,8 +368,7 @@ fn set_keyboard_capture_flag(flag: u8, enabled: bool) {
 
 #[inline(always)]
 fn publish_keyboard_backend_state(key_devs: &[KeyDev], unreadable: &[String]) {
-    KEYBOARD_UNREADABLE.store(!unreadable.is_empty(), Ordering::Relaxed);
-    KEYBOARD_BACKEND_ACTIVE.store(!key_devs.is_empty(), Ordering::Relaxed);
+    super::publish_keyboard_owner(!key_devs.is_empty() && unreadable.is_empty());
 }
 
 fn log_keyboard_startup(stats: &KeyboardStartupStats) {
@@ -616,14 +613,23 @@ impl UdevDevice {
         cstr_matches(unsafe { udev_device_get_action(self.0) }, value)
     }
 
-    // Split and NKRO interfaces are often only ID_INPUT_KEY.
-    fn class(&self, path: &str) -> Option<DevClass> {
-        if self.property_matches(ID_INPUT_JOYSTICK, VALUE_ONE) {
-            return Some(DevClass::Pad);
+    // Split and NKRO interfaces are often only ID_INPUT_KEY. A joystick with
+    // keys is both, as window events get those keys too.
+    fn classes(&self, path: &str) -> [Option<DevClass>; 2] {
+        let pad = self.property_matches(ID_INPUT_JOYSTICK, VALUE_ONE);
+        let keys = (self.property_matches(ID_INPUT_KEYBOARD, VALUE_ONE)
+            || self.property_matches(ID_INPUT_KEY, VALUE_ONE))
+            && node_sends_mapped_keys(path);
+        [
+            pad.then_some(DevClass::Pad),
+            keys.then_some(DevClass::Keyboard),
+        ]
+    }
+
+    fn for_each_spec(&self, push: impl FnMut(DevSpec)) {
+        if let Some(path) = self.devnode() {
+            for_each_spec(&path, self.classes(&path), push);
         }
-        let keys = self.property_matches(ID_INPUT_KEYBOARD, VALUE_ONE)
-            || self.property_matches(ID_INPUT_KEY, VALUE_ONE);
-        (keys && node_sends_mapped_keys(path)).then_some(DevClass::Keyboard)
     }
 
     fn property_matches(&self, key: &[u8], value: &[u8]) -> bool {
@@ -669,12 +675,7 @@ impl UdevMonitor {
             }
             let dev = UdevDevice(ptr);
             if dev.action_matches(ACTION_ADD) {
-                if let Some(path) = dev.devnode()
-                    && let Some(class) = dev.class(&path)
-                    && let Some(spec) = dev_spec_from_event_path(&path, class)
-                {
-                    out.push(HotplugEvent::Add(spec));
-                }
+                dev.for_each_spec(|spec| out.push(HotplugEvent::Add(spec)));
                 continue;
             }
             if dev.action_matches(ACTION_REMOVE)
@@ -718,15 +719,10 @@ impl UdevState {
             let Some(dev) = self._ctx.device_from_syspath(syspath.as_c_str()) else {
                 continue;
             };
-            if let Some(path) = dev.devnode()
-                && let Some(class) = dev.class(&path)
-                && let Some(spec) = dev_spec_from_event_path(&path, class)
-            {
-                out.push(spec);
-            }
+            dev.for_each_spec(|spec| out.push(spec));
         }
-        out.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        out.dedup_by(|a, b| a.path == b.path);
+        out.sort_unstable_by(|a, b| (&a.path, a.class).cmp(&(&b.path, b.class)));
+        out.dedup_by(|a, b| a.path == b.path && a.class == b.class);
         out
     }
 }
@@ -851,6 +847,23 @@ fn dev_spec_from_event_path(path: &str, class: DevClass) -> Option<DevSpec> {
     })
 }
 
+fn for_each_spec(path: &str, classes: [Option<DevClass>; 2], mut push: impl FnMut(DevSpec)) {
+    let mut classes = classes.into_iter().flatten();
+    let Some(first) = classes.next() else {
+        return;
+    };
+    let Some(spec) = dev_spec_from_event_path(path, first) else {
+        return;
+    };
+    for class in classes {
+        push(DevSpec {
+            class,
+            ..spec.clone()
+        });
+    }
+    push(spec);
+}
+
 #[inline(always)]
 fn looks_like_controller(ev: &CapabilityBits, key: &CapabilityBits, abs: &CapabilityBits) -> bool {
     if !ev.has(EV_KEY) {
@@ -887,20 +900,18 @@ fn node_sends_mapped_keys(path: &str) -> bool {
     })
 }
 
-fn fallback_spec_from_event_path(path: &str) -> Option<DevSpec> {
-    let event_name = event_name_from_path(path)?;
+fn fallback_classes(path: &str) -> [Option<DevClass>; 2] {
+    let Some(event_name) = event_name_from_path(path) else {
+        return [None; 2];
+    };
     let sys = format!("/sys/class/input/{event_name}/device");
     let ev = read_capabilities(&sys, "ev");
     let key = read_capabilities(&sys, "key");
     let abs = read_capabilities(&sys, "abs");
-    let class = if looks_like_controller(&ev, &key, &abs) {
-        Some(DevClass::Pad)
-    } else if sends_mapped_keys(&ev, &key) {
-        Some(DevClass::Keyboard)
-    } else {
-        None
-    };
-    class.and_then(|class| dev_spec_from_event_path(path, class))
+    [
+        looks_like_controller(&ev, &key, &abs).then_some(DevClass::Pad),
+        sends_mapped_keys(&ev, &key).then_some(DevClass::Keyboard),
+    ]
 }
 
 #[inline(always)]
@@ -922,21 +933,29 @@ fn scan_fallback(scratch: &mut FallbackScratch, devs: &[Dev], key_devs: &[KeyDev
             }
             let path_buf = entry.path();
             let path = path_buf.to_string_lossy();
-            if let Some(idx) = devs.iter().position(|dev| dev.path == path.as_ref()) {
+            let pad_idx = devs.iter().position(|dev| dev.path == path.as_ref());
+            let key_idx = key_devs.iter().position(|dev| dev.path == path.as_ref());
+            if let Some(idx) = pad_idx {
                 scratch.dev_seen[idx] = true;
-                continue;
             }
-            if let Some(idx) = key_devs.iter().position(|dev| dev.path == path.as_ref()) {
+            if let Some(idx) = key_idx {
                 scratch.key_seen[idx] = true;
+            }
+            if pad_idx.is_some() && key_idx.is_some() {
                 continue;
             }
-            let Some(spec) = fallback_spec_from_event_path(path.as_ref()) else {
-                continue;
-            };
-            scratch.specs.push(spec);
+            // A node can be both, so open whichever side is missing.
+            let [pad, key] = fallback_classes(path.as_ref());
+            let missing = [
+                pad.filter(|_| pad_idx.is_none()),
+                key.filter(|_| key_idx.is_none()),
+            ];
+            for_each_spec(path.as_ref(), missing, |spec| scratch.specs.push(spec));
         }
     }
-    scratch.specs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    scratch
+        .specs
+        .sort_unstable_by(|a, b| (&a.path, a.class).cmp(&(&b.path, b.class)));
 }
 
 fn remove_dev_by_path(
@@ -948,10 +967,10 @@ fn remove_dev_by_path(
     emit_sys: &mut impl FnMut(GpSystemEvent),
     host: BackendHost,
 ) {
+    // A node can be both a pad and a keyboard.
     if let Some(idx) = devs.iter().position(|dev| dev.path == path) {
         let dev = devs.swap_remove(idx);
         disconnect_dev(dev, emit_pad, emit_sys, host);
-        return;
     }
     let unreadable_len = unreadable.len();
     unreadable.retain(|node| node != path);
@@ -1692,8 +1711,9 @@ mod tests {
 
     #[test]
     fn keyboard_removal_publishes_ownership_without_poll_refresh() {
-        let mut devs = Vec::new();
-        let mut key_devs: Vec<_> = ["first", "last"]
+        // The last node is a joystick with keys, so it is in both lists.
+        let mut devs = vec![test_dev(false)];
+        let mut key_devs: Vec<_> = ["first", "/dev/null"]
             .into_iter()
             .map(|path| KeyDev {
                 path: path.to_owned(),
@@ -1706,29 +1726,63 @@ mod tests {
             !keyboard_backend_active(),
             "an unreadable keyboard keeps window events"
         );
+        let mut owner = keyboard_owner();
+        let disconnected = std::cell::Cell::new(false);
         for (path, expected_active) in [
             ("missing", false),
             ("locked", true),
             ("first", true),
-            ("last", false),
+            ("/dev/null", false),
         ] {
             remove_dev_by_path(
                 path,
                 &mut devs,
                 &mut key_devs,
                 &mut unreadable,
-                &mut |_| panic!("keyboard removal must not emit pad input"),
-                &mut |_| panic!("keyboard removal must not emit a pad disconnect"),
+                &mut |_| panic!("removal must not emit pad input"),
+                &mut |event| {
+                    assert_eq!(path, "/dev/null", "only the joystick is a pad");
+                    assert!(matches!(event, GpSystemEvent::Disconnected { .. }));
+                    disconnected.set(true);
+                },
                 test_host(),
             );
-            assert_eq!(
-                keyboard_backend_active(),
-                expected_active,
-                "after removing {path}"
-            );
+            let now = keyboard_owner();
+            assert_eq!(now.evdev, expected_active, "after removing {path}");
+            if now.evdev == owner.evdev {
+                assert_eq!(now.since_nanos, owner.since_nanos, "no switch at {path}");
+            } else {
+                assert!(now.since_nanos > owner.since_nanos, "switch at {path}");
+            }
+            owner = now;
         }
+        assert!(devs.is_empty() && disconnected.get());
         assert!(key_devs.is_empty());
         assert!(unreadable.is_empty());
+    }
+
+    #[test]
+    fn joystick_with_keys_yields_a_pad_and_a_keyboard() {
+        let mut specs = Vec::new();
+        let classes = [Some(DevClass::Pad), Some(DevClass::Keyboard)];
+        for_each_spec("/dev/input/event0", classes, |spec| specs.push(spec));
+        let mut classes: Vec<_> = specs.iter().map(|spec| spec.class).collect();
+        classes.sort();
+        assert_eq!(classes, [DevClass::Pad, DevClass::Keyboard]);
+        assert!(specs.iter().all(|spec| spec.path == "/dev/input/event0"));
+
+        specs.clear();
+        for_each_spec(
+            "/dev/input/event0",
+            [None, Some(DevClass::Keyboard)],
+            |spec| specs.push(spec),
+        );
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].class, DevClass::Keyboard);
+
+        specs.clear();
+        for_each_spec("/dev/input/event0", [None; 2], |spec| specs.push(spec));
+        assert!(specs.is_empty());
     }
 
     fn key_spec(path: &str) -> DevSpec {
