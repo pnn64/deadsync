@@ -38,6 +38,7 @@
             ];
             buildInputs = with pkgs; [
               alsa-lib
+              dbus
               pipewire
               libGL
               libxcursor
