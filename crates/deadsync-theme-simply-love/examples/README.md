@@ -3,11 +3,14 @@
 These commands target `deadsync-theme-simply-love`, not the main DeadSync binary
 or the shell crate. Cargo still builds the theme's dependencies (including the
 renderer). Run commands from the repository root.
+These commands use the dev profile; only PNG encoder dependencies are optimized
+there, so GUI code stays debuggable without a full release/LTO build. Add
+`--release` when maximum export speed matters more than rebuild time.
 
 ## Export gameplay screenshots
 
 ```powershell
-cargo run -p deadsync-theme-simply-love --example export_screenshot -- gameplay
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay
 ```
 
 The exporter generates PNGs of the actual Simply Love gameplay presentation,
@@ -15,6 +18,12 @@ using an isolated synthetic chart and sample gameplay statistics. It does not
 read or modify your saved player settings. No song pack or audio device is
 required. A desktop session and a Vulkan-capable GPU are required; the renderer
 uses a hidden window.
+
+The exporter captures from an offline Vulkan target without acquiring or
+presenting swapchain images. The Rust exporter sets
+`DEADLIB_NATIVE_PREFER_RGBA_SURFACE` for the duration of the screenshot run,
+then restores its previous value. For other native Vulkan runs, set that
+variable to any value to prefer RGBA; without it, BGRA remains preferred.
 
 By default, every resolution preset is exported for P1, P2, versus, and doubles:
 
@@ -24,8 +33,8 @@ filters. Filter preferences persist across refreshes. Select presets to export,
 or use `--reverse` to export reverse-scrolling gameplay:
 
 ```powershell
-cargo run -p deadsync-theme-simply-love --example export_screenshot -- gameplay --preset 720p --preset ultrawide
-cargo run -p deadsync-theme-simply-love --example export_screenshot -- gameplay --reverse
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay --preset 720p --preset ultrawide
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay --reverse
 ```
 
 `--preset` may be repeated. If no preset is specified, all built-in presets are
@@ -73,24 +82,24 @@ tool, not a pixel-golden assertion suite or a replay of a real score.
 ## Export-only snapshot tests
 
 Snapshot exports are opt-in: ordinary `cargo test` runs do not run the exporter.
-Run it explicitly with the command below (or with `cargo run --example` as shown
-above). Selecting all targets with `cargo test --all-targets` also explicitly
-includes examples and can run the exporter.
+Run it explicitly with the command below. Selecting all targets with
+`cargo test --all-targets` also explicitly includes examples and can run the
+exporter.
 
 The snapshot command only exports PNG files and the gallery for manual visual
 inspection. It does not compare actual images against expected images, golden
 files, or left/right values:
 
 ```powershell
-cargo run -p deadsync-theme-simply-love --example export_screenshot -- gameplay
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay
 ```
 
-This runs the same exporter as `cargo run`, including graphics initialization.
+This runs the example through Cargo, including graphics initialization.
 It fails only if exporting fails (for example, invalid arguments, unavailable
 graphics, or a file-write error). Pass exporter options after `--`:
 
 ```powershell
-cargo run -p deadsync-theme-simply-love --example export_screenshot -- gameplay --preset 720p
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay --preset 720p
 ```
 
 ## Separate automated layout checks

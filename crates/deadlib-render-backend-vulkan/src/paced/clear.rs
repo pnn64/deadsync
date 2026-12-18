@@ -8,6 +8,7 @@ use super::{
     queue::QueueSync,
     resources::Image,
     scene::Scene,
+    screenshot::ScreenshotTarget,
     swapchain::{AcquireOutcome, PresentOutcome, Swapchain},
     textures::{PixelData, TextureUpdate, TextureUpload},
 };
@@ -16,7 +17,7 @@ use deadlib_image::RgbaImage;
 use deadlib_render_core::{
     DrawStorageStats, PresentModePolicy, PresentStats, ProjectionMatrix, RenderFrame, SamplerDesc,
 };
-use std::{sync::Arc, time::Instant};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 pub(super) const CLEAR: [f32; 4] = [0.125, 0.375, 0.625, 1.0];
 fn color_range() -> vk::ImageSubresourceRange {
@@ -28,15 +29,15 @@ fn color_range() -> vk::ImageSubresourceRange {
         .layer_count(1)
 }
 
-struct Readback {
+pub(super) struct Readback {
     ctx: Arc<Context>,
-    buffer: vk::Buffer,
+    pub(super) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     bytes: usize,
     coherent: bool,
 }
 impl Readback {
-    fn new(ctx: Arc<Context>, width: u32, height: u32) -> Result<Self> {
+    pub(super) fn new(ctx: Arc<Context>, width: u32, height: u32) -> Result<Self> {
         let bytes = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
@@ -91,12 +92,78 @@ impl Readback {
         unsafe { device.bind_buffer_memory(r.buffer, r.memory, 0)? };
         Ok(r)
     }
-    fn snapshot(
+    pub(super) fn snapshot(
         &self,
         format: vk::Format,
         extent: vk::Extent2D,
         expect_uniform: bool,
     ) -> Result<((u64, [u8; 4]), RgbaImage)> {
+        let bgra = matches!(
+            format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        );
+        self.with_mapped_data(|data| {
+            let mut first = [0; 4];
+            let mut hash = 0xcbf29ce484222325u64;
+            let mut uniform = true;
+            #[cfg(test)]
+            let capture_dir =
+                std::env::var_os("DEADLIB_NATIVE_SCENE_CAPTURE_DIR").filter(|_| !expect_uniform);
+            let mut rgba_bytes = Vec::with_capacity(self.bytes);
+            for (i, pixel) in data.chunks_exact(4).enumerate() {
+                let rgba = if bgra {
+                    [pixel[2], pixel[1], pixel[0], pixel[3]]
+                } else {
+                    [pixel[0], pixel[1], pixel[2], pixel[3]]
+                };
+                if i == 0 {
+                    first = rgba;
+                } else {
+                    uniform &= first == rgba;
+                }
+                for c in rgba {
+                    hash = (hash ^ u64::from(c)).wrapping_mul(0x100000001b3);
+                }
+                rgba_bytes.extend_from_slice(&rgba);
+            }
+            if expect_uniform && !uniform {
+                return Err("native clear readback is not uniform".into());
+            }
+            #[cfg(test)]
+            if let Some(dir) = capture_dir {
+                std::fs::write(
+                    std::path::PathBuf::from(dir).join(format!("{hash:016x}.rgba")),
+                    &rgba_bytes,
+                )?;
+            }
+            let image = RgbaImage::from_raw(extent.width, extent.height, rgba_bytes)
+                .ok_or("native screenshot size mismatch")?;
+            Ok(((hash, first), image))
+        })
+    }
+
+    pub(super) fn snapshot_image(
+        &self,
+        format: vk::Format,
+        extent: vk::Extent2D,
+    ) -> Result<RgbaImage> {
+        let bgra = matches!(
+            format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        );
+        self.with_mapped_data(|data| {
+            let mut rgba_bytes = data.to_vec();
+            if bgra {
+                for pixel in rgba_bytes.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+            }
+            RgbaImage::from_raw(extent.width, extent.height, rgba_bytes)
+                .ok_or("native screenshot size mismatch".into())
+        })
+    }
+
+    fn with_mapped_data<T>(&self, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
         let device = self.ctx.device();
         // Caller has waited for the submission which copied this buffer.
         let address = unsafe {
@@ -113,47 +180,9 @@ impl Readback {
             }
         }
         let data = unsafe { std::slice::from_raw_parts(address.cast::<u8>(), self.bytes) };
-        let bgra = matches!(
-            format,
-            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-        );
-        let mut first = [0; 4];
-        let mut hash = 0xcbf29ce484222325u64;
-        let mut uniform = true;
-        #[cfg(test)]
-        let capture_dir =
-            std::env::var_os("DEADLIB_NATIVE_SCENE_CAPTURE_DIR").filter(|_| !expect_uniform);
-        let mut rgba_bytes = Vec::with_capacity(self.bytes);
-        for (i, pixel) in data.chunks_exact(4).enumerate() {
-            let rgba = if bgra {
-                [pixel[2], pixel[1], pixel[0], pixel[3]]
-            } else {
-                [pixel[0], pixel[1], pixel[2], pixel[3]]
-            };
-            if i == 0 {
-                first = rgba;
-            } else {
-                uniform &= first == rgba;
-            }
-            for c in rgba {
-                hash = (hash ^ u64::from(c)).wrapping_mul(0x100000001b3);
-            }
-            rgba_bytes.extend_from_slice(&rgba);
-        }
+        let result = read(data);
         unsafe { device.unmap_memory(self.memory) };
-        if expect_uniform && !uniform {
-            return Err("native clear readback is not uniform".into());
-        }
-        #[cfg(test)]
-        if let Some(dir) = capture_dir {
-            std::fs::write(
-                std::path::PathBuf::from(dir).join(format!("{hash:016x}.rgba")),
-                &rgba_bytes,
-            )?;
-        }
-        let image = RgbaImage::from_raw(extent.width, extent.height, rgba_bytes)
-            .ok_or("native screenshot size mismatch")?;
-        Ok(((hash, first), image))
+        result
     }
 }
 impl Drop for Readback {
@@ -182,6 +211,7 @@ struct ClearResources {
     commands: Vec<SlotCommands>,
     readback: Option<Readback>,
     depth: Option<Image>,
+    screenshots: Option<Vec<ScreenshotTarget>>,
 }
 impl ClearResources {
     fn new(ctx: Arc<Context>, sc: &Swapchain, with_depth: bool) -> Result<Self> {
@@ -193,6 +223,7 @@ impl ClearResources {
             commands: Vec::new(),
             readback: None,
             depth: None,
+            screenshots: None,
         };
         let device = r.ctx.device();
         let cfg = sc.config;
@@ -338,7 +369,7 @@ impl ClearResources {
         &self,
         cmd: vk::CommandBuffer,
         image: vk::Image,
-        index: usize,
+        framebuffer: vk::Framebuffer,
         slot: usize,
         extent: vk::Extent2D,
         scene: Option<(&Scene, &RenderFrame)>,
@@ -389,7 +420,7 @@ impl ClearResources {
         ];
         let info = vk::RenderPassBeginInfo::default()
             .render_pass(self.pass)
-            .framebuffer(self.framebuffers[index])
+            .framebuffer(framebuffer)
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D::default(),
                 extent,
@@ -491,9 +522,27 @@ impl ClearResources {
         }
         Ok(())
     }
+
+    fn ensure_screenshot_target(&mut self, extent: vk::Extent2D, format: vk::Format) -> Result<()> {
+        if self.screenshots.is_none() {
+            let mut screenshots = Vec::with_capacity(super::screenshot::CAPTURE_QUEUE_DEPTH);
+            for _ in 0..super::screenshot::CAPTURE_QUEUE_DEPTH {
+                screenshots.push(ScreenshotTarget::new(
+                    Arc::clone(&self.ctx),
+                    self.pass,
+                    extent,
+                    format,
+                    self.depth.as_ref().map(|image| image.view),
+                )?);
+            }
+            self.screenshots = Some(screenshots);
+        }
+        Ok(())
+    }
 }
 impl Drop for ClearResources {
     fn drop(&mut self) {
+        self.screenshots.take();
         unsafe {
             let device = self.ctx.device();
             let _ = device.device_wait_idle();
@@ -517,6 +566,7 @@ impl Drop for ClearResources {
 pub(super) struct Stats {
     pub(super) vertices: u32,
     pub(super) present_stats: PresentStats,
+    pub(super) present_deferred: bool,
     pub(super) prepare_ns: u64,
     pub(super) upload_ns: u64,
     pub(super) setup_ns: u64,
@@ -535,6 +585,10 @@ pub(super) struct Stats {
     pub(super) lost: bool,
     pub(super) suboptimal: bool,
 }
+struct PendingScreenshot {
+    target: usize,
+    submission: u64,
+}
 pub(super) struct NativeClear {
     ctx: Arc<Context>,
     resources: Option<ClearResources>,
@@ -544,6 +598,9 @@ pub(super) struct NativeClear {
     suspended: bool,
     completion: Completions,
     captured: Option<RgbaImage>,
+    ready_captures: VecDeque<RgbaImage>,
+    pending_screenshots: VecDeque<PendingScreenshot>,
+    next_screenshot: usize,
 }
 impl NativeClear {
     pub(super) fn new(ctx: Arc<Context>) -> Result<Self> {
@@ -556,6 +613,9 @@ impl NativeClear {
             suspended: true,
             completion: Completions::default(),
             captured: None,
+            ready_captures: VecDeque::new(),
+            pending_screenshots: VecDeque::new(),
+            next_screenshot: 0,
         })
     }
     #[cfg(test)]
@@ -587,6 +647,7 @@ impl NativeClear {
             self.suspended = true;
             return Ok(());
         }
+        self.drain_offline_screenshots()?;
         self.suspended = true;
         self.ctx.wait_idle()?;
         let completed = self.queue.poll_completed()?;
@@ -596,6 +657,7 @@ impl NativeClear {
             scene.collect_retired(completed);
         }
         self.resources.take();
+        self.next_screenshot = 0;
         if !self.ctx.has_surface() {
             self.sc.take();
             self.ctx.recreate_surface()?;
@@ -604,7 +666,13 @@ impl NativeClear {
             .sc
             .as_ref()
             .map_or(vk::SwapchainKHR::null(), |sc| sc.raw);
-        let next = match Swapchain::new(Arc::clone(&self.ctx), extent, vsync, policy, old) {
+        let next = match Swapchain::new(
+            Arc::clone(&self.ctx),
+            extent,
+            vsync,
+            policy,
+            old,
+        ) {
             Ok(Some(next)) => next,
             Ok(None) => return Ok(()),
             Err(error)
@@ -704,7 +772,16 @@ impl NativeClear {
         split: bool,
         offscreen: bool,
     ) -> Result<(Stats, Option<(u64, [u8; 4])>)> {
-        self.draw_inner(pressure, capture, split, offscreen, None, &[], &LocalLookup)
+        self.draw_inner(
+            pressure,
+            capture,
+            split,
+            offscreen,
+            false,
+            None,
+            &[],
+            &LocalLookup,
+        )
     }
     #[cfg(test)]
     pub(super) fn draw_scene(
@@ -720,6 +797,7 @@ impl NativeClear {
             capture,
             split,
             offscreen,
+            false,
             Some(frame),
             &[],
             &LocalLookup,
@@ -740,6 +818,7 @@ impl NativeClear {
             capture,
             split,
             offscreen,
+            false,
             Some(frame),
             updates,
             &LocalLookup,
@@ -771,8 +850,14 @@ impl NativeClear {
             .as_ref()
             .is_some_and(|resources| resources.readback.is_some())
     }
-    pub(super) fn take_capture(&mut self) -> Option<RgbaImage> {
-        self.captured.take()
+    pub(super) fn take_capture(&mut self) -> Result<RgbaImage> {
+        if let Some(image) = self.captured.take() {
+            return Ok(image);
+        }
+        if let Some(image) = self.ready_captures.pop_front() {
+            return Ok(image);
+        }
+        self.capture_pending_screenshot()
     }
     pub(super) fn draw_app(
         &mut self,
@@ -780,12 +865,14 @@ impl NativeClear {
         textures: &(impl TextureLookup + ?Sized),
         pressure: bool,
         capture: bool,
+        offline_capture: bool,
     ) -> Result<Stats> {
         self.draw_inner(
             pressure,
             capture,
             false,
             false,
+            offline_capture,
             Some(frame),
             &[],
             &AppLookup(textures),
@@ -813,6 +900,7 @@ impl NativeClear {
         capture: bool,
         split: bool,
         offscreen: bool,
+        offline_capture: bool,
         scene: Option<&RenderFrame>,
         updates: &[TextureUpdate<'_>],
         lookup: &impl Lookup,
@@ -846,6 +934,10 @@ impl NativeClear {
             if !frame.render_targets.is_empty() {
                 upload_bytes = 0;
             }
+        }
+        if offline_capture {
+            let frame = scene.ok_or("offline screenshot requires a render frame")?;
+            return self.draw_offline(stats, frame, updates, upload_bytes, lookup);
         }
         let sc = self.sc.as_mut().unwrap();
         let resources = self.resources.as_ref().unwrap();
@@ -902,7 +994,7 @@ impl NativeClear {
         stats.vertices = stats.vertices.saturating_add(resources.record(
             cmd,
             image,
-            frame.image,
+            resources.framebuffers[frame.image],
             frame.slot,
             extent,
             scene.map(|frame| (&self.scene.as_ref().expect("configured scene").1, frame)),
@@ -988,6 +1080,168 @@ impl NativeClear {
             None
         };
         Ok((stats, pixels))
+    }
+
+    fn draw_offline(
+        &mut self,
+        mut stats: Stats,
+        frame: &RenderFrame,
+        updates: &[TextureUpdate<'_>],
+        upload_bytes: usize,
+        lookup: &impl Lookup,
+    ) -> Result<(Stats, Option<(u64, [u8; 4])>)> {
+        let sc = self.sc.as_ref().ok_or("Vulkan swapchain unavailable")?;
+        let extent = sc.config.extent;
+        let format = sc.config.format;
+        let target_index = self.next_screenshot;
+        self.resources
+            .as_mut()
+            .ok_or("Vulkan resources unavailable")?
+            .ensure_screenshot_target(extent, format)?;
+        while self
+            .pending_screenshots
+            .iter()
+            .any(|pending| pending.target == target_index)
+        {
+            let image = self.capture_pending_screenshot()?;
+            self.ready_captures.push_back(image);
+        }
+        self.scene
+            .as_mut()
+            .ok_or("Vulkan scene unavailable")?
+            .1
+            .ensure_slots(super::screenshot::CAPTURE_QUEUE_DEPTH)?;
+        let target_last = self
+            .resources
+            .as_ref()
+            .unwrap()
+            .screenshots
+            .as_ref()
+            .unwrap()[target_index]
+            .last_submission();
+        if target_last > self.queue.completed() && !self.queue.wait(target_last, u64::MAX)? {
+            return Err("offline screenshot slot wait timed out".into());
+        }
+        let completed = self.queue.poll_completed()?;
+        self.completion.observe(completed);
+        let (command, image, framebuffer) = {
+            let target = &self
+                .resources
+                .as_mut()
+                .unwrap()
+                .screenshots
+                .as_mut()
+                .unwrap()[target_index];
+            let command = target.begin()?;
+            (command, target.image(), target.framebuffer())
+        };
+        let (prepare, upload, storage) = {
+            let scene = &mut self.scene.as_mut().ok_or("Vulkan scene unavailable")?.1;
+            scene.collect_assets(self.queue.last(), self.queue.completed());
+            scene.prepare(target_index, frame)?
+        };
+        stats.prepare_ns += prepare;
+        stats.upload_ns += upload;
+        stats.storage = storage;
+        if upload_bytes != 0 {
+            self.scene
+                .as_mut()
+                .ok_or("Vulkan scene unavailable")?
+                .1
+                .record_main_updates(command, target_index, updates, upload_bytes)?;
+        }
+        let record_started = Instant::now();
+        stats.vertices = stats
+            .vertices
+            .saturating_add(self.resources.as_ref().unwrap().record(
+                command,
+                image,
+                framebuffer,
+                target_index,
+                extent,
+                Some((
+                    &self.scene.as_ref().ok_or("Vulkan scene unavailable")?.1,
+                    frame,
+                )),
+                lookup,
+            ));
+        self.resources
+            .as_ref()
+            .unwrap()
+            .screenshots
+            .as_ref()
+            .unwrap()[target_index]
+            .finish(command);
+        unsafe {
+            self.ctx.device().end_command_buffer(command)?;
+        }
+        stats.record_ns += record_started.elapsed().as_nanos() as u64;
+
+        let pending = self
+            .scene
+            .as_ref()
+            .ok_or("Vulkan scene unavailable")?
+            .1
+            .finish_pending()?;
+        let commands = [pending.unwrap_or(vk::CommandBuffer::null()), command];
+        let submit_started = Instant::now();
+        let submission = unsafe {
+            self.queue
+                .submit(&commands[usize::from(pending.is_none())..], None, None)?
+        };
+        stats.submit_ns += submit_started.elapsed().as_nanos() as u64;
+        if let Some((_, scene)) = &mut self.scene {
+            scene.submitted_assets(submission);
+            scene.collect_assets(self.queue.last(), self.queue.completed());
+        }
+        self.resources
+            .as_mut()
+            .unwrap()
+            .screenshots
+            .as_mut()
+            .unwrap()[target_index]
+            .set_last_submission(submission);
+        self.pending_screenshots.push_back(PendingScreenshot {
+            target: target_index,
+            submission,
+        });
+        self.next_screenshot = (target_index + 1) % super::screenshot::CAPTURE_QUEUE_DEPTH;
+        let completed = self.queue.completed();
+        self.completion.observe(completed);
+        stats.submission = submission;
+        stats.completed = completed;
+        stats.present_deferred = true;
+        Ok((stats, None))
+    }
+
+    fn capture_pending_screenshot(&mut self) -> Result<RgbaImage> {
+        let pending = self
+            .pending_screenshots
+            .pop_front()
+            .ok_or("no native Vulkan screenshot captured")?;
+        if !self.queue.wait(pending.submission, u64::MAX)? {
+            return Err("offline screenshot readback timed out".into());
+        }
+        let completed = self.queue.poll_completed()?;
+        self.completion.observe(completed);
+        let screenshots = self
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.screenshots.as_ref())
+            .ok_or("offline screenshot resources unavailable")?;
+        let image = screenshots
+            .get(pending.target)
+            .ok_or("offline screenshot target unavailable")?
+            .capture()?;
+        Ok(image)
+    }
+
+    fn drain_offline_screenshots(&mut self) -> Result<()> {
+        while !self.pending_screenshots.is_empty() {
+            let image = self.capture_pending_screenshot()?;
+            self.ready_captures.push_back(image);
+        }
+        Ok(())
     }
     pub(super) fn wait_idle(&mut self) -> Result<()> {
         // Explicit idle/cleanup also flushes pending uploads with no drawable.

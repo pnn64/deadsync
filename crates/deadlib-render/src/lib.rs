@@ -135,18 +135,13 @@ impl Backend {
     pub fn request_screenshot_offline(&mut self) {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => vulkan::request_screenshot(state),
-            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::VulkanWgpu(state) => wgpu_core::request_screenshot_offline(state),
+            BackendImpl::Vulkan(state) => state.request_screenshot_offline(),
+            BackendImpl::OpenGL(state) => state.request_screenshot(),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectX(state) => state.request_screenshot(),
             #[cfg(target_os = "macos")]
-            BackendImpl::Metal(state) => metal::request_screenshot(state),
-            #[cfg(target_os = "macos")]
-            BackendImpl::MetalWgpu(state) => wgpu_core::request_screenshot_offline(state),
-            BackendImpl::OpenGL(state) => opengl::request_screenshot(state),
-            BackendImpl::OpenGLWgpu(state) => wgpu_core::request_screenshot_offline(state),
+            BackendImpl::Metal(state) => state.request_screenshot(),
             BackendImpl::Software(state) => software::request_screenshot(state),
-            #[cfg(target_os = "windows")]
-            BackendImpl::DirectX(state) => wgpu_core::request_screenshot_offline(state),
         }
     }
 

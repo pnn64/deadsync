@@ -32,7 +32,7 @@ const LAYOUTS: &[&str] = &["p1", "p2", "versus", "double"];
 const HELP: &str = "\
 Export Simply Love gameplay PNGs (requires a desktop and Vulkan-capable GPU).
 
-cargo run -p deadsync-theme-simply-love --example export_screenshot -- gameplay [OPTIONS]
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay [OPTIONS]
 
   --preset NAME   Select a preset; repeat to select several (default: all)
   --reverse       Use reverse scrolling
@@ -214,12 +214,12 @@ fn export(
     song: Arc<deadsync_chart::SongData>,
     charts: [Arc<deadsync_chart::ChartData>; 2],
     gameplay_charts: [Arc<deadsync_chart::GameplayChartData>; 2],
-    window: Arc<winit::window::Window>,
+    window: Arc<deadlib_window::window::Window>,
 ) -> Result<()> {
-    let mut backend = export_support::create_backend(window)?;
+    let mut backend = export_support::create_backend(Arc::clone(&window))?;
     let mut assets = RenderAssets::new();
     export_support::load_initial_assets(&mut assets, &mut backend)?;
-    let mut pipeline = export_support::CapturePipeline::new(backend, assets);
+    let mut pipeline = export_support::CapturePipeline::new(backend, assets, window);
     let output = export_support::workspace_root()
         .join("target")
         .join("gameplay-exports");

@@ -1,7 +1,8 @@
 use deadlib_assets::AssetManager;
 use deadlib_present::{compose::TextureContext, space::Metrics, texture::TextureMeta};
 use deadlib_render::{
-    Backend, BackendType, PresentModePolicy, ProjectionMatrix, RenderFrame, TextureHandle,
+    Backend, BackendOptions, BackendType, PresentModePolicy, ProjectionMatrix, RenderFrame,
+    TextureHandle,
 };
 use image::ImageEncoder;
 use std::{
@@ -32,8 +33,8 @@ pub const PRESETS: &[(&str, u32, u32)] = &[
     ("portrait-10-16", 540, 960),
 ];
 
-const CAPTURE_READBACK_DEPTH: usize = 3;
 const PREPARED_FRAME_QUEUE_DEPTH: usize = 10;
+const CAPTURE_READBACK_DEPTH: usize = 10;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Size {
@@ -93,6 +94,7 @@ enum ProducerCommand {
 
 pub struct CapturePipeline {
     backend: Backend,
+    window: Arc<deadlib_window::window::Window>,
     assets: Arc<Mutex<RenderAssets>>,
     pending: VecDeque<PendingCapture>,
     current_dimensions: Option<(u32, u32)>,
@@ -390,9 +392,14 @@ impl Drop for PngWriter {
 }
 
 impl CapturePipeline {
-    pub fn new(backend: Backend, assets: RenderAssets) -> Self {
+    pub fn new(
+        backend: Backend,
+        assets: RenderAssets,
+        window: Arc<deadlib_window::window::Window>,
+    ) -> Self {
         Self {
             backend,
+            window,
             assets: Arc::new(Mutex::new(assets)),
             pending: VecDeque::with_capacity(CAPTURE_READBACK_DEPTH),
             current_dimensions: None,
@@ -409,7 +416,22 @@ impl CapturePipeline {
             return Err("previous capture resolution was not finished".into());
         }
         let started = Instant::now();
-        self.backend.resize(size.width, size.height);
+        let actual_size = deadlib_render::request_window_size(
+            &self.window,
+            BackendType::Vulkan,
+            true,
+            size.width,
+            size.height,
+        )
+        .unwrap_or_else(|| self.window.inner_size());
+        if actual_size.width != size.width || actual_size.height != size.height {
+            return Err(format!(
+                "screenshot window resized to {}x{}, expected {}x{}",
+                actual_size.width, actual_size.height, size.width, size.height
+            )
+            .into());
+        }
+        self.backend.resize(actual_size.width, actual_size.height);
         self.backend.set_default_projection(projection);
         self.current_dimensions = Some((size.width, size.height));
         Ok(started.elapsed())
@@ -435,7 +457,10 @@ impl CapturePipeline {
             return Ok(());
         };
         let started = Instant::now();
-        let image = self.backend.capture_frame()?;
+        let captured = self.backend.capture_frame()?;
+        let image =
+            image::RgbaImage::from_raw(captured.width(), captured.height(), captured.into_raw())
+                .ok_or("renderer returned an invalid RGBA image")?;
         let readback_elapsed = started.elapsed();
         {
             let mut timings = pending
@@ -515,15 +540,26 @@ impl CapturePipeline {
                         let dimensions = self
                             .current_dimensions
                             .ok_or_else(|| "capture resolution was not started".to_owned())?;
-                        self.backend.request_screenshot_offline();
                         let assets = self.assets.lock().map_err(|error| {
                             format!("capture pipeline asset lock failed: {error}")
                         })?;
                         let started = Instant::now();
-                        let stats = self
-                            .backend
-                            .draw(&frame, assets.textures(), false)
-                            .map_err(|error| error.to_string())?;
+                        let mut stats = None;
+                        for _ in 0..3 {
+                            self.backend.request_screenshot_offline();
+                            let submitted = self
+                                .backend
+                                .draw(&frame, assets.textures(), false)
+                                .map_err(|error| error.to_string())?;
+                            if submitted.present_stats.submitted_present_id != 0
+                                || submitted.present_deferred
+                            {
+                                stats = Some(submitted);
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                        let stats = stats.ok_or("screenshot render did not submit a frame")?;
                         drop(assets);
                         timer
                             .record_render(started.elapsed())
@@ -597,6 +633,14 @@ impl CapturePipeline {
             .map_err(|_| "frame producer thread panicked")?;
         if producer_result.is_none() {
             return Err("frame producer stopped without reporting completion".into());
+        }
+        while !self.pending.is_empty() {
+            if let Err(error) = self.capture_next() {
+                if consumer_error.is_none() {
+                    consumer_error = Some(error.to_string());
+                }
+                break;
+            }
         }
         timer.record_texture_load(texture_load);
         self.current_dimensions = None;
@@ -765,25 +809,25 @@ impl TextureContext for CaptureTextures<'_> {
     }
 }
 
-pub struct Logger;
+struct Logger;
 
-impl log::Log for Logger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Warn
+impl deadlib_log::Log for Logger {
+    fn enabled(&self, level: deadlib_log::Level, _: &str) -> bool {
+        level <= deadlib_log::Level::Warn
     }
 
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            eprintln!("{}: {}", record.level(), record.args());
-        }
+    fn log(&self, record: deadlib_log::Record<'_>) {
+        eprintln!("{}: {}", record.level, record.args);
     }
 
     fn flush(&self) {}
 }
 
+static LOGGER: Logger = Logger;
+
 pub fn init_logger() -> Result<()> {
-    log::set_logger(&Logger).map_err(|error| error.to_string())?;
-    log::set_max_level(log::LevelFilter::Warn);
+    deadlib_log::set_logger(&LOGGER)?;
+    deadlib_log::set_max_level(deadlib_log::LevelFilter::Warn);
     Ok(())
 }
 
@@ -819,15 +863,18 @@ pub fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-pub fn create_backend(window: Arc<winit::window::Window>) -> Result<Backend> {
-    Ok(deadlib_render::create_backend(
-        BackendType::VulkanWgpu,
+pub fn create_backend(window: Arc<deadlib_window::window::Window>) -> Result<Backend> {
+    Ok(deadlib_render::create_backend_with_options(
+        BackendType::Vulkan,
         window,
         Metrics::centered(640.0, 480.0).projection(),
-        false,
-        PresentModePolicy::Immediate,
-        false,
-        true,
+        BackendOptions {
+            vsync_enabled: false,
+            present_mode_policy: PresentModePolicy::Immediate,
+            gfx_debug_enabled: false,
+            high_dpi_enabled: true,
+            vulkan_instance_names: Default::default(),
+        },
     )?)
 }
 

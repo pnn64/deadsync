@@ -80,7 +80,7 @@ struct PlayerVariant {
 const HELP: &str = "\
 Export Simply Love menu PNGs (requires a desktop and Vulkan-capable GPU).
 
-cargo run -p deadsync-theme-simply-love --example export_screenshot -- menus [OPTIONS]
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- menus [OPTIONS]
 
   --preset NAME   Select a preset; repeat to select several (default: all)
     --images-only   Export images without writing the gallery index
@@ -185,23 +185,18 @@ fn run_with_args(args: impl IntoIterator<Item = String>) -> Result<()> {
     let preview = MenuPreviewContent::create(isolated.path())?;
     let song = preview.first_song();
 
-    let mut event_loop_builder = winit::event_loop::EventLoop::builder();
+    let mut event_loop_builder = deadlib_window::event_loop::EventLoop::builder();
     #[cfg(target_os = "windows")]
     {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
         event_loop_builder.with_any_thread(true);
     }
     let event_loop = event_loop_builder.build()?;
-    #[expect(
-        deprecated,
-        reason = "batch screenshots use a hidden window without an interactive loop"
-    )]
     let window = Arc::new(
         event_loop.create_window(
-            winit::window::Window::default_attributes()
+            deadlib_window::window::Window::default_attributes()
                 .with_title("Simply Love menu exporter")
                 .with_visible(false)
-                .with_inner_size(winit::dpi::PhysicalSize::new(640, 480)),
+                .with_inner_size(deadlib_window::dpi::PhysicalSize::new(640, 480)),
         )?,
     );
     export(&options, song, preview, window)?;
@@ -216,12 +211,12 @@ fn export(
     options: &Options,
     song: Arc<deadsync_chart::SongData>,
     preview: MenuPreviewContent,
-    window: Arc<winit::window::Window>,
+    window: Arc<deadlib_window::window::Window>,
 ) -> Result<()> {
-    let mut backend = export_support::create_backend(window)?;
+    let mut backend = export_support::create_backend(Arc::clone(&window))?;
     let mut assets = RenderAssets::new();
     export_support::load_initial_assets(&mut assets, &mut backend)?;
-    let mut pipeline = export_support::CapturePipeline::new(backend, assets);
+    let mut pipeline = export_support::CapturePipeline::new(backend, assets, window);
     let preview = Arc::new(preview);
     let output = export_support::workspace_root()
         .join("target")

@@ -21,6 +21,7 @@ pub struct State {
     policy: PresentModePolicy,
     projection: ProjectionMatrix,
     requested: bool,
+    offline_requested: bool,
     configuration_error: Option<String>,
 }
 impl State {
@@ -81,6 +82,7 @@ impl State {
             policy,
             projection,
             requested: false,
+            offline_requested: false,
             configuration_error: None,
         })
     }
@@ -160,11 +162,14 @@ impl State {
     }
     pub fn request_screenshot(&mut self) {
         self.requested = true;
+        self.offline_requested = false;
+    }
+    pub fn request_screenshot_offline(&mut self) {
+        self.requested = true;
+        self.offline_requested = true;
     }
     pub fn capture_frame(&mut self) -> Result<RgbaImage> {
-        self.renderer
-            .take_capture()
-            .ok_or_else(|| std::io::Error::other("no native Vulkan screenshot captured").into())
+        self.renderer.take_capture()
     }
     pub fn draw(
         &mut self,
@@ -178,12 +183,15 @@ impl State {
         if self.renderer.is_suspended() && self.size.width != 0 && self.size.height != 0 {
             self.reconfigure(false)?;
         }
-        let capture = self.requested && self.renderer.can_capture();
-        let stats = self.renderer.draw_app(frame, textures, pressure, capture)?;
+        let offline = self.requested && self.offline_requested;
+        let capture = self.requested && (offline || self.renderer.can_capture());
+        let stats = self
+            .renderer
+            .draw_app(frame, textures, pressure, capture, offline)?;
         if stats.submission != 0 && self.requested {
             self.requested = false;
+            self.offline_requested = false;
             if !capture {
-                self.renderer.take_capture();
                 deadlib_log::warn!("Vulkan surface does not support screenshots");
             }
         }
@@ -230,7 +238,7 @@ fn rgba_data(image: &RgbaImage) -> PixelData<'_> {
 fn draw_stats(s: Stats) -> DrawStats {
     let us = |ns: u64| (ns / 1000).min(u32::MAX as u64) as u32;
     DrawStats {
-        present_deferred: false,
+        present_deferred: s.present_deferred,
         vertices: s.vertices,
         acquire_us: us(s.acquire_ns),
         submit_us: us(s.submit_ns),

@@ -1056,6 +1056,7 @@ dependencies = [
  "deadlib-input-native",
  "deadlib-log",
  "deadlib-net",
+ "deadlib-os",
  "deadlib-platform",
  "deadlib-present",
  "deadlib-random",

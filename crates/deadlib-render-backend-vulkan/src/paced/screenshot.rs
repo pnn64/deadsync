@@ -1,294 +1,183 @@
-use image::RgbaImage;
-use log::{debug, warn};
-use std::{collections::VecDeque, sync::{Arc, mpsc}, time::Instant};
+use super::{
+    clear::Readback,
+    context::{Context, Result},
+    resources::Image,
+};
+use crate::vk;
+use deadlib_image::RgbaImage;
+use std::sync::Arc;
 
-pub(super) struct CaptureTarget {
-    texture: Arc<wgpu::Texture>,
-}
+pub(super) const CAPTURE_QUEUE_DEPTH: usize = 10;
 
-impl CaptureTarget {
-    pub(super) fn texture(&self) -> &wgpu::Texture {
-        &self.texture
-    }
-}
-
-struct CachedCaptureTarget {
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
-    texture: Arc<wgpu::Texture>,
-}
-
-pub(super) struct RenderTarget<'a> {
-    texture: &'a wgpu::Texture,
-    view: wgpu::TextureView,
-}
-
-impl RenderTarget<'_> {
-    pub(super) fn texture(&self) -> &wgpu::Texture {
-        self.texture
-    }
-
-    pub(super) fn view(&self) -> &wgpu::TextureView {
-        &self.view
-    }
-}
-
-pub(super) fn render_target<'a>(
-    capture: Option<&'a CaptureTarget>,
-    surface: Option<&'a wgpu::SurfaceTexture>,
-) -> RenderTarget<'a> {
-    let texture = capture
-        .map(CaptureTarget::texture)
-        .or_else(|| surface.map(|frame| &frame.texture))
-        .expect("surface or screenshot target is available");
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    RenderTarget { texture, view }
-}
-
-pub(super) struct Readback {
-    buffer: wgpu::Buffer,
-    width: usize,
-    height: usize,
-    padded_row_bytes: usize,
-    format: wgpu::TextureFormat,
-}
-
-pub(super) struct PendingReadback {
+pub(super) struct ScreenshotTarget {
+    ctx: Arc<Context>,
+    extent: vk::Extent2D,
+    format: vk::Format,
+    color: Image,
     readback: Readback,
-    receiver: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
-    submission_index: wgpu::SubmissionIndex,
+    framebuffer: vk::Framebuffer,
+    pool: vk::CommandPool,
+    command: vk::CommandBuffer,
+    last_submission: u64,
 }
 
-pub(super) struct OfflineScreenshot {
-    offscreen_requested: bool,
-    pending_readbacks: VecDeque<PendingReadback>,
-    readback_buffers: Vec<wgpu::Buffer>,
-    capture_target: Option<CachedCaptureTarget>,
-    captured_frame: Option<RgbaImage>,
-}
-
-impl OfflineScreenshot {
-    pub(super) fn new() -> Self {
-        Self {
-            offscreen_requested: false,
-            pending_readbacks: VecDeque::with_capacity(2),
-            readback_buffers: Vec::with_capacity(2),
-            capture_target: None,
-            captured_frame: None,
-        }
-    }
-
-    pub(super) fn request(&mut self, offscreen: bool) {
-        self.offscreen_requested = offscreen;
-    }
-
-    pub(super) fn take_target(
-        &mut self,
-        requested: bool,
-        device: &wgpu::Device,
-        config: &wgpu::SurfaceConfiguration,
-    ) -> Option<CaptureTarget> {
-        if !requested {
-            return None;
-        }
-        if !std::mem::take(&mut self.offscreen_requested) {
-            return None;
-        }
-        let width = config.width.max(1);
-        let height = config.height.max(1);
-        let target_is_current = self.capture_target.as_ref().is_some_and(|target| {
-            target.width == width && target.height == height && target.format == config.format
-        });
-        if !target_is_current {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("wgpu screenshot target"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: config.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            self.capture_target = Some(CachedCaptureTarget {
-                width,
-                height,
-                format: config.format,
-                texture: Arc::new(texture),
-            });
-        }
-        Some(CaptureTarget {
-            texture: Arc::clone(&self.capture_target.as_ref()?.texture),
-        })
-    }
-
-    pub(super) fn encode_readback(
-        &mut self,
-        device: &wgpu::Device,
-        config: &wgpu::SurfaceConfiguration,
-        encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::Texture,
-        requested: bool,
-    ) -> Option<Readback> {
-        if !requested {
-            return None;
-        }
-        let format = config.format;
-        debug!(
-            "wgpu screenshot: format={:?} size={}x{}",
-            format, config.width, config.height
-        );
-        let width = config.width.max(1);
-        let height = config.height.max(1);
-        let bytes_per_row = 4 * width;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_row_bytes = bytes_per_row.div_ceil(align) * align;
-        let readback_size = u64::from(padded_row_bytes) * u64::from(height);
-        let buffer = self
-            .readback_buffers
-            .pop()
-            .filter(|buffer| buffer.size() >= readback_size)
-            .unwrap_or_else(|| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("wgpu screenshot readback"),
-                    size: readback_size,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                })
-            });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: source,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_row_bytes),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        Some(Readback {
-            buffer,
-            width: width as usize,
-            height: height as usize,
-            padded_row_bytes: padded_row_bytes as usize,
+impl ScreenshotTarget {
+    pub(super) fn new(
+        ctx: Arc<Context>,
+        pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        depth: Option<vk::ImageView>,
+    ) -> Result<Self> {
+        if !matches!(
             format,
-        })
-    }
-
-    pub(super) fn submit_readback(
-        &mut self,
-        device: &wgpu::Device,
-        readback: Option<Readback>,
-        submission_index: wgpu::SubmissionIndex,
-        offscreen_capture: bool,
-    ) -> (u32, bool) {
-        let Some(readback) = readback else {
-            return (0, false);
-        };
-        let pending_readback = start_readback(readback, submission_index);
-        if offscreen_capture {
-            self.pending_readbacks.push_back(pending_readback);
-            (0, false)
-        } else {
-            self.finish_readback(device, pending_readback)
+            vk::Format::R8G8B8A8_UNORM
+                | vk::Format::R8G8B8A8_SRGB
+                | vk::Format::B8G8R8A8_UNORM
+                | vk::Format::B8G8R8A8_SRGB
+        ) {
+            return Err("offline Vulkan screenshots require an 8-bit RGBA surface format".into());
         }
-    }
-
-    pub(super) fn capture_frame(
-        &mut self,
-        device: &wgpu::Device,
-    ) -> Result<RgbaImage, std::io::Error> {
-        if let Some(readback) = self.pending_readbacks.pop_front() {
-            self.finish_readback(device, readback);
-        }
-        self.captured_frame
-            .take()
-            .ok_or_else(|| std::io::Error::other("No captured screenshot frame available"))
-    }
-
-    fn finish_readback(&mut self, device: &wgpu::Device, pending: PendingReadback) -> (u32, bool) {
-        let PendingReadback {
+        let color = Image::new(
+            Arc::clone(&ctx),
+            extent,
+            format,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        let readback = Readback::new(Arc::clone(&ctx), extent.width, extent.height)?;
+        let mut target = Self {
+            ctx,
+            extent,
+            format,
+            color,
             readback,
-            receiver,
-            submission_index,
-        } = pending;
-        let slice = readback.buffer.slice(..);
-        let wait_started = Instant::now();
-        let _ = device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission_index),
-            timeout: None,
-        });
-        let elapsed = wait_started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
-        let captured_frame = if receiver.recv().is_ok_and(|result| result.is_ok()) {
-            match slice.get_mapped_range() {
-                Ok(data) => {
-                    let row_bytes = readback.width * 4;
-                    let mut rgba = vec![0u8; row_bytes * readback.height];
-                    let swap_rb = matches!(
-                        readback.format,
-                        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
-                    );
-                    for y in 0..readback.height {
-                        let src = y * readback.padded_row_bytes;
-                        // Copy rows are already top-to-bottom.
-                        let dst = y * row_bytes;
-                        if swap_rb {
-                            for x in 0..readback.width {
-                                let s = src + x * 4;
-                                let d = dst + x * 4;
-                                rgba[d] = data[s + 2];
-                                rgba[d + 1] = data[s + 1];
-                                rgba[d + 2] = data[s];
-                                rgba[d + 3] = data[s + 3];
-                            }
-                        } else {
-                            rgba[dst..dst + row_bytes].copy_from_slice(&data[src..src + row_bytes]);
-                        }
-                    }
-                    drop(data);
-                    RgbaImage::from_raw(readback.width as u32, readback.height as u32, rgba)
-                }
-                Err(error) => {
-                    warn!("wgpu screenshot readback failed: {error}");
-                    None
-                }
-            }
-        } else {
-            warn!("wgpu screenshot readback failed: map_async returned error");
-            None
+            framebuffer: vk::Framebuffer::null(),
+            pool: vk::CommandPool::null(),
+            command: vk::CommandBuffer::null(),
+            last_submission: 0,
         };
-        readback.buffer.unmap();
-        self.readback_buffers.push(readback.buffer);
-        self.captured_frame = captured_frame;
-        (elapsed, elapsed != 0)
+        let views = [target.color.view, depth.unwrap_or(vk::ImageView::null())];
+        target.framebuffer = unsafe {
+            target.ctx.device().create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(pass)
+                    .attachments(&views[..1 + usize::from(depth.is_some())])
+                    .width(extent.width)
+                    .height(extent.height)
+                    .layers(1),
+            )?
+        };
+        target.pool = unsafe {
+            target.ctx.device().create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(target.ctx.family)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+            )?
+        };
+        target.command = unsafe {
+            target.ctx.device().allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(target.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?
+        }[0];
+        Ok(target)
+    }
+
+    pub(super) fn begin(&self) -> Result<vk::CommandBuffer> {
+        unsafe {
+            self.ctx
+                .device()
+                .reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())?;
+            self.ctx.device().begin_command_buffer(
+                self.command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+        }
+        Ok(self.command)
+    }
+
+    pub(super) fn framebuffer(&self) -> vk::Framebuffer {
+        self.framebuffer
+    }
+
+    pub(super) fn image(&self) -> vk::Image {
+        self.color.raw
+    }
+
+    pub(super) fn last_submission(&self) -> u64 {
+        self.last_submission
+    }
+
+    pub(super) fn set_last_submission(&mut self, submission: u64) {
+        self.last_submission = submission;
+    }
+
+    pub(super) fn finish(&self, command: vk::CommandBuffer) {
+        self.color.barrier(
+            command,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::TRANSFER_READ,
+        );
+        let copy = vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: self.extent.width,
+                height: self.extent.height,
+                depth: 1,
+            });
+        unsafe {
+            self.ctx.device().cmd_copy_image_to_buffer(
+                command,
+                self.color.raw,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                self.readback.buffer,
+                &[copy],
+            );
+            self.ctx.device().cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[vk::BufferMemoryBarrier::default()
+                    .buffer(self.readback.buffer)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)],
+                &[],
+            );
+        }
+    }
+
+    pub(super) fn capture(&self) -> Result<RgbaImage> {
+        self.readback.snapshot_image(self.format, self.extent)
     }
 }
 
-fn start_readback(readback: Readback, submission_index: wgpu::SubmissionIndex) -> PendingReadback {
-    let slice = readback.buffer.slice(..);
-    let (tx, rx) = mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
-    PendingReadback {
-        readback,
-        receiver: rx,
-        submission_index,
+impl Drop for ScreenshotTarget {
+    fn drop(&mut self) {
+        unsafe {
+            if self.pool != vk::CommandPool::null() {
+                self.ctx.device().destroy_command_pool(self.pool);
+            }
+            if self.framebuffer != vk::Framebuffer::null() {
+                self.ctx.device().destroy_framebuffer(self.framebuffer);
+            }
+        }
     }
 }
