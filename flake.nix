@@ -57,6 +57,10 @@
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             VK_LAYER_PATH = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
             postInstall = ''
+              # craneLib's source filter drops non-Rust files, so bundle assets
+              # from the flake source next to the binary (exe_dir is a search root).
+              cp -r ${./assets} $out/bin/assets
+
               wrapProgram \
                 "$out/bin/deadsync" \
                 --set LD_LIBRARY_PATH ${LD_LIBRARY_PATH} \
