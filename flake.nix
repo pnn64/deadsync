@@ -5,6 +5,7 @@
     nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     crane.url = "github:ipetkov/crane";
+    rust-overlay.url = "github:oxalica/rust-overlay";
     self.submodules = true;
   };
 
@@ -14,13 +15,15 @@
       nixpkgs,
       flake-utils,
       crane,
+      rust-overlay,
     }:
     with flake-utils.lib;
     eachSystem allSystems (
       system:
       let
-        pkgs = nixpkgs.legacyPackages.${system};
-        craneLib = crane.mkLib pkgs;
+        pkgs = nixpkgs.legacyPackages.${system}.extend (import rust-overlay);
+        rustToolchain = pkgs.rust-bin.nightly.latest.default;
+        craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
       in
       {
         packages = rec {
