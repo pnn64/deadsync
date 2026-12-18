@@ -311,7 +311,25 @@ impl Instance {
         let Some(f) = self.timing else {
             return Ok(None);
         };
-        crate::interop::surface_caps(f.surface, physical, self.surface)
+        let mut timing = VkPresentTimingSurfaceCapabilitiesEXT::new();
+        let mut id = VkSurfaceCapabilitiesPresentId2KHR {
+            pNext: (&mut timing as *mut VkPresentTimingSurfaceCapabilitiesEXT).cast(),
+            ..VkSurfaceCapabilitiesPresentId2KHR::new()
+        };
+        let mut caps = VkSurfaceCapabilities2KHR {
+            pNext: (&mut id as *mut VkSurfaceCapabilitiesPresentId2KHR).cast(),
+            ..VkSurfaceCapabilities2KHR::new()
+        };
+        let info = VkPhysicalDeviceSurfaceInfo2KHR {
+            surface: self.surface,
+            ..VkPhysicalDeviceSurfaceInfo2KHR::new()
+        };
+        check(
+            unsafe { (f.surface)(physical, &info, &mut caps) },
+            "vkGetPhysicalDeviceSurfaceCapabilities2KHR",
+        )?;
+        timing.pNext = ptr::null_mut();
+        Ok((id.presentId2Supported != 0 && timing.presentTimingSupported != 0).then_some(timing))
     }
     unsafe fn proc<F: Copy>(&self, name: &CStr, label: &'static str) -> Result<F> {
         unsafe { dispatch::function((self.get)(self.raw, name.as_ptr()), label) }

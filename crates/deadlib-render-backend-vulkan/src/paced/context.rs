@@ -8,7 +8,6 @@ use crate::{
     api::{DebugUtils, Device, Entry, Instance, Timeline},
     vk,
 };
-use deadlib_vulkan_wsi::interop::{self, ModernPresentation};
 use deadlib_render_core::VulkanInstanceNames;
 use deadlib_window::{
     raw_window_handle::{HasDisplayHandle, HasWindowHandle},
@@ -84,21 +83,12 @@ pub(super) struct Context {
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     memory: Mutex<Allocator>,
     pub(super) completion: CompletionApi,
-    modern_present: Option<ModernPresentation>,
     #[cfg(test)]
     pub(super) validation_enabled: bool,
     debug: Option<(DebugUtils, vk::DebugUtilsMessengerEXT)>,
     _window: Arc<Window>,
 }
 
-fn modern_error(error: deadlib_vulkan_wsi::Error) -> Box<dyn Error> {
-    match error {
-        deadlib_vulkan_wsi::Error::Vulkan { code, .. } => {
-            vk::Result::from_raw(code).into()
-        }
-        other => other.into(),
-    }
-}
 impl Context {
     #[cfg(test)]
     pub(super) fn new(
@@ -164,17 +154,6 @@ impl Context {
                 .into());
             }
         }
-        // Older validation layers do not
-        // understand the rev-3 extension and continue validating legacy WSI.
-        let probe_modern = instance_has(interop::SURFACE_CAPABILITIES_EXTENSION)
-            && (!validation_enabled
-                || instance_layers.iter().any(|l| {
-                    l.layer_name_as_c_str().is_ok_and(|n| n == layer)
-                        && l.spec_version >= interop::MIN_VALIDATION_VERSION
-                }));
-        if probe_modern {
-            extensions.push(interop::SURFACE_CAPABILITIES_EXTENSION.as_ptr());
-        }
         // Match the reference's optional surface color-space exposure.
         if instance_has(c"VK_EXT_swapchain_colorspace") {
             extensions.push(c"VK_EXT_swapchain_colorspace".as_ptr());
@@ -228,7 +207,6 @@ impl Context {
             memory_properties: vk::PhysicalDeviceMemoryProperties::default(),
             memory: Mutex::new(Allocator::default()),
             completion: CompletionApi::Fences,
-            modern_present: None,
             #[cfg(test)]
             validation_enabled,
             debug: None,
@@ -270,36 +248,8 @@ impl Context {
         context.physical = physical;
         context.properties = props;
         context.memory_properties = selected.memory;
-        if probe_modern {
-            let available = unsafe {
-                context
-                    .instance
-                    .enumerate_device_extension_properties(physical)?
-            };
-            if interop::supports_device_extensions(|name| {
-                available
-                    .iter()
-                    .find(|ext| ext.extension_name_as_c_str().is_ok_and(|n| n == name))
-                    .map_or(0, |ext| ext.spec_version)
-            }) {
-                // Both caller handles belong to the instance retained by Context.
-                context.modern_present = unsafe {
-                    ModernPresentation::probe(
-                        physical.as_raw() as *mut c_void,
-                        context.surface().as_raw(),
-                        |name| context._entry.proc_addr(&context.instance, name),
-                    )
-                }
-                .map_err(modern_error)?;
-            }
-        }
-        if context.modern_present.is_some() {
-            deadlib_log::info!("Vulkan: modern presentation enabled");
-        } else {
-            deadlib_log::info!("Vulkan: using standard swapchain presentation");
-        }
         let enable_timeline = selected.completion != CompletionKind::Fences;
-        let mut device_exts = [c"VK_KHR_swapchain".as_ptr(); 6];
+        let mut device_exts = [c"VK_KHR_swapchain".as_ptr(); 3];
         let mut extension_count = 1;
         if selected.portability_subset {
             device_exts[extension_count] = c"VK_KHR_portability_subset".as_ptr();
@@ -308,12 +258,6 @@ impl Context {
         if selected.completion == CompletionKind::Extension {
             device_exts[extension_count] = c"VK_KHR_timeline_semaphore".as_ptr();
             extension_count += 1;
-        }
-        if context.modern_present.is_some() {
-            for name in interop::DEVICE_EXTENSIONS {
-                device_exts[extension_count] = name.as_ptr();
-                extension_count += 1;
-            }
         }
         let priorities = [1.0];
         let queue_info = [vk::DeviceQueueCreateInfo::default()
@@ -327,19 +271,7 @@ impl Context {
         if enable_timeline {
             create = create.push_next(&mut timeline_feature);
         }
-        let device = if let Some(modern) = context.modern_present {
-            // The stack feature chain is consumed synchronously; the
-            // existing timeline feature remains chained as its tail.
-            unsafe {
-                modern.with_device_features(create.p_next, |head| {
-                    let mut info = create;
-                    info.p_next = head;
-                    context.instance.create_device(physical, &info)
-                })?
-            }
-        } else {
-            unsafe { context.instance.create_device(physical, &create)? }
-        };
+        let device = unsafe { context.instance.create_device(physical, &create)? };
         context.queue = unsafe { device.get_device_queue(0, 0) };
         context.device = Some(device);
         if enable_timeline {
@@ -429,19 +361,6 @@ impl Context {
     }
     pub(super) fn has_surface(&self) -> bool {
         self.surface.lock().unwrap().is_some()
-    }
-    pub(super) fn modern_swapchain_flags(&self) -> Result<vk::SwapchainCreateFlagsKHR> {
-        let Some(modern) = self.modern_present else {
-            return Ok(vk::SwapchainCreateFlagsKHR::empty());
-        };
-        let flags = unsafe {
-            modern.swapchain_flags(
-                self.physical.as_raw() as *mut c_void,
-                self.surface().as_raw(),
-            )
-        }
-        .map_err(modern_error)?;
-        Ok(vk::SwapchainCreateFlagsKHR::from_raw(flags))
     }
     pub(super) fn window_extent(&self) -> vk::Extent2D {
         let size = self._window.inner_size();

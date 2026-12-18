@@ -105,9 +105,9 @@ graphics API has one entry. Existing `VideoRenderer` values including
   `VideoRenderer=Software` under `[Options]` in `deadsync.ini`.
 - **DirectX** uses Direct3D 11 on Windows builds other than Windows 7.
 - **Metal** is available on macOS.
-- **Vulkan** automatically uses modern presentation features when the driver
-  supports them. It keeps standard swapchain presentation available on older
-  drivers. On Windows 7 and 32-bit builds, saved Vulkan choices use OpenGL.
+- **Vulkan** uses the standard swapchain policy from v0.6.1641 on all
+  supported drivers. Saved Vulkan (Preview) settings select the same backend.
+  On Windows 7 and 32-bit builds, saved Vulkan choices use OpenGL.
 
 ### macOS build dependencies (Homebrew)
 

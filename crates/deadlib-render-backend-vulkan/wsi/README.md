@@ -1,11 +1,9 @@
 # Vulkan presentation and standalone sprite renderer
 
-DeadSync's **Vulkan** backend uses `interop` to negotiate modern presentation
-features automatically. The complete scene renderer in
-`deadlib-render-backend-vulkan` uses standard swapchain presentation on
-drivers without those features. The raw Vulkan sprite renderer and its
-scanout-aware clock experiments require the opt-in `standalone` feature,
-which the game leaves disabled.
+DeadSync uses this crate to load the system Vulkan library. The game owns
+its standard swapchain in [the scene renderer](../). The sprite renderer,
+optional presentation extensions and scanout clock experiments below
+require the opt-in `standalone` feature, which the game leaves disabled.
 
 Zero Cargo dependencies. The library dynamically loads the system Vulkan
 loader and uses Vulkan 1.0 core plus the appropriate WSI and swapchain
@@ -144,7 +142,7 @@ Timing collection is deliberately separate:
   Host outcomes: 1 accepted, 2 slot deferred, 3 acquisition deferred,
   4 suspended, 5 rebuild.
 
-See the [presentation-path performance report](../../../docs/performance/2026-12-09-vulkan-deadline-preview-presentation.md)
+See the [presentation-path performance report](../../../../docs/performance/2026-12-09-vulkan-deadline-preview-presentation.md)
 for the repeated A/B results, visible display-engine measurements and
 limitations.
 ## Host/audio clock and scanout-aware experiment (third pass)
@@ -201,7 +199,7 @@ not a physical measured photon. Confidence is empirical; a presentation
 queue can still change suddenly. Scanout-aware mode remains opt-in until
 it is validated against wider drivers/refresh rates and actual game traces.
 
-See [the calibrated timing results](../../../docs/performance/2026-12-09-vulkan-deadline-preview-clock.md).
+See [the calibrated timing results](../../../../docs/performance/2026-12-09-vulkan-deadline-preview-clock.md).
 
 ## Standalone sprite experiments
 
@@ -223,7 +221,7 @@ See [the calibrated timing results](../../../docs/performance/2026-12-09-vulkan-
 
 The game already supports the full scene through its
 [native Vulkan bindings](../README.md).
-The [integration report](../../../docs/performance/2026-12-09-vulkan-preview-integration.md)
+The [integration report](../../../../docs/performance/2026-12-09-vulkan-preview-integration.md)
 documents the earlier presentation comparison.
 
 ## Developer verification
@@ -274,4 +272,4 @@ The A/B arguments are backend, measured attempts, Hz (0 uncapped),
 standalone frame slots, sprite count and optional capture file. Set
 `DEADLIB_PREVIEW_IMAGES` to force a particular requested WSI image count;
 the surface limits and actual WSI image count still apply.
-See [the measured performance report](../../../docs/performance/2026-12-09-vulkan-deadline-preview.md).
+See [the measured performance report](../../../../docs/performance/2026-12-09-vulkan-deadline-preview.md).

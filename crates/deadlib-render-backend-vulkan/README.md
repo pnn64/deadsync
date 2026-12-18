@@ -2,20 +2,26 @@
 
 The game uses this renderer for sprites, meshes, video, offscreen passes and
 presentation. It requires a Vulkan 1.1 driver and the system Vulkan loader.
-The crate depends directly on local DeadSync libraries only. Platform and
-window libraries can still have their own external dependencies.
+The renderer uses only local DeadSync libraries and loads Vulkan directly
+through the [dependency-free system loader](wsi/).
 
-In v0.6.1641, **Vulkan (Preview)** used this scene renderer with modern
-presentation enabled. The single **Vulkan** option now probes for that path
-automatically. Drivers that lack the required extensions or surface support
-use standard swapchain presentation. Older validation layers also use this
-fallback.
+**Vulkan** follows the original v0.6.1641 swapchain policy, including when
+loading a saved **Vulkan (Preview)** setting. It requests the minimum image
+count the surface supports. Each image the driver actually returns adds a
+rotating acquisition slot and a command pool. Acquisition order can differ
+from slot order, so render-finished semaphores are allocated on demand and
+reused only after reacquiring the corresponding image.
 
-The [WSI helper](wsi/) supplies the Vulkan loader and presentation logic.
-Its standalone sprite benchmark is excluded from game builds. The scene
-renderer uses the same drawing code on both presentation paths. It resolves
-the enabled instance and device functions once and selects core timeline
-semaphores, the KHR extension or fences according to device capabilities.
+The renderer resolves instance and device functions once and selects core
+timeline semaphores, the KHR extension or fences according to device
+capabilities. The standalone benchmark is the only renderer that experiments
+with present ID 2 and present timing. To check a game run, set
+`LogLevel=Info` and look for `Vulkan: using standard swapchain presentation`
+in `deadsync.log`. The line includes the resolved mode, requested and
+actual image counts, and number of slots.
+
+See the [Windows frame timing comparison](../../docs/performance/2026-12-18-vulkan-standard-swapchain.md)
+for measurements against both tagged builds.
 
 ## Updating the Vulkan bindings
 
@@ -57,4 +63,3 @@ The last two commands require a Vulkan-capable desktop. Set
 `DEADLIB_NATIVE_SCENE_CAPTURE_DIR` to an existing directory to save the
 627 application captures for byte comparison. Set `DEADLIB_VULKAN_VALIDATE=1`
 with the Khronos validation layers installed to check synchronization.
-Older validation layers exercise standard swapchain presentation.

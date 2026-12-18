@@ -262,8 +262,6 @@ impl ClearResources {
                 .layers(1);
             r.framebuffers
                 .push(unsafe { device.create_framebuffer(&framebuffer)? });
-        }
-        for _ in 0..sc.slot_count() {
             let pool_info = vk::CommandPoolCreateInfo::default()
                 .queue_family_index(r.ctx.family)
                 .flags(vk::CommandPoolCreateFlags::TRANSIENT);
@@ -637,7 +635,7 @@ impl NativeClear {
                     scene.rebuild_main(self.resources.as_ref().unwrap().pass)?;
                     *format = sc.config.format;
                 }
-                scene.ensure_slots(sc.slot_count())?;
+                scene.ensure_slots(sc.images.len())?;
             } else {
                 self.scene = Some((
                     sc.config.format,
@@ -645,7 +643,7 @@ impl NativeClear {
                         Arc::clone(&self.ctx),
                         self.resources.as_ref().unwrap().pass,
                         &mut self.queue,
-                        sc.slot_count(),
+                        sc.images.len(),
                         uploads,
                     )?,
                 ));
@@ -689,8 +687,8 @@ impl NativeClear {
     }
 
     #[cfg(test)]
-    pub(super) fn format(&self) -> vk::Format {
-        self.sc.as_ref().expect("configured surface").config.format
+    pub(super) fn swapchain(&self) -> &Swapchain {
+        self.sc.as_ref().expect("configured surface")
     }
 
     /// Exercise optional offscreen/non-surface submission and multiple
