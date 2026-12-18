@@ -9,7 +9,7 @@ license = "GPL-3.0"
 [features]
 test-support = ["deadsync-song-lua/test-support"]
 
-[[example]]
+[[package.metadata.reference.example]]
 name = "export_screenshot"
 path = "examples/export_screenshot.rs"
 harness = false

@@ -30,7 +30,6 @@ pub const PRESETS: &[(&str, u32, u32)] = &[
     ("ultrawide", 1280, 540),
     ("uwqhd", 1720, 720),
     ("portrait-9-16", 540, 960),
-    ("portrait-10-16", 540, 960),
 ];
 
 const PREPARED_FRAME_QUEUE_DEPTH: usize = 10;
