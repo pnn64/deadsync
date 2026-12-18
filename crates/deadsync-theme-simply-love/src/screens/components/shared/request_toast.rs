@@ -14,9 +14,10 @@
 //!
 //! One popup at a time: a request while it shows updates it in place (the
 //! newest title, "+N more") and restarts its hold. Auto keeps it off the
-//! notefields; during a song it fades without sliding. It waits for the
-//! song to end when Popup During Songs is Hold Until Song Ends, or when the
-//! fields leave no room.
+//! notefields; during a song it fades without sliding. Requests that come
+//! in mid-song wait for the song to end when Popup During Songs is Hold
+//! Until Song Ends, or when the fields leave no room; a popup already
+//! showing then goes, and the held requests get a fresh one afterwards.
 
 use crate::act;
 use crate::screens::components::shared::{requestline_style, twitch_chat};
@@ -298,6 +299,9 @@ pub struct Popup {
     /// Arrivals already counted.
     seen: u64,
     toast: Option<Toast>,
+    /// Arrivals before the first request held for the song to end, while
+    /// any are held.
+    held_first: Option<u64>,
     lines: Option<Lines>,
 }
 
@@ -309,7 +313,27 @@ impl Popup {
         self.seen = view.arrivals;
         if requestline_style::popup_icon(view.options.visual).is_none() {
             self.toast = None;
+            self.held_first = None;
             return None;
+        }
+        let in_song = matches!(view.screen, Screen::Gameplay | Screen::Practice);
+        let held = in_song && view.options.popup_timing == RequestlineTiming::Hold;
+        let Some(frame) = placement(view, w, h).filter(|_| !held) else {
+            // Held for the song, or no room beside the notefields: new
+            // requests wait, and a popup from before the song goes.
+            self.toast = None;
+            if fresh > 0 {
+                self.held_first.get_or_insert(view.arrivals - fresh);
+            }
+            return None;
+        };
+        if let Some(first) = self.held_first.take() {
+            // The song is over: the held requests show, timed from now.
+            self.toast = Some(Toast {
+                first,
+                shown_at: view.now,
+                last_arrival: view.now,
+            });
         }
         if fresh > 0 {
             match self.toast.as_mut() {
@@ -323,16 +347,7 @@ impl Popup {
                 }
             }
         }
-        let toast = self.toast.as_mut()?;
-        let in_song = matches!(view.screen, Screen::Gameplay | Screen::Practice);
-        let held = in_song && view.options.popup_timing == RequestlineTiming::Hold;
-        let Some(frame) = placement(view, w, h).filter(|_| !held) else {
-            // Held for the song, or no room beside the notefields: wait,
-            // then show in full.
-            toast.shown_at = view.now;
-            toast.last_arrival = view.now;
-            return None;
-        };
+        let toast = self.toast.as_ref()?;
         match toast.visibility(view.now) {
             Some(shown) => Some((frame, shown)),
             None => {
@@ -629,6 +644,80 @@ mod tests {
         // Play Right Away shows it mid-song where there is room.
         let song = view(Screen::Gameplay, [true, false], Some(game), 1, t0);
         assert!(popup.advance(&song, w, h).is_some());
+    }
+
+    #[test]
+    fn a_popup_shown_before_the_song_does_not_come_back_after_it() {
+        let (w, h) = (854.0, 480.0);
+        let t0 = Instant::now();
+        let game = field(w, false, false, false);
+        let held = |screen, arrivals, secs| {
+            let mut view = view(
+                screen,
+                [true, false],
+                (screen == Screen::Gameplay).then_some(game),
+                arrivals,
+                t0 + Duration::from_secs(secs),
+            );
+            view.options.popup_timing = RequestlineTiming::Hold;
+            view
+        };
+        let mut popup = Popup::default();
+        assert!(popup.advance(&held(Screen::SelectMusic, 1, 0), w, h).is_some());
+        assert!(popup.advance(&held(Screen::Gameplay, 1, 1), w, h).is_none());
+        assert!(
+            popup.advance(&held(Screen::Evaluation, 1, 60), w, h).is_none(),
+            "nothing new came in during the song"
+        );
+
+        let mut popup = Popup::default();
+        popup.advance(&held(Screen::SelectMusic, 1, 0), w, h);
+        popup.advance(&held(Screen::Gameplay, 1, 1), w, h);
+        popup.advance(&held(Screen::Gameplay, 2, 30), w, h);
+        assert!(popup.advance(&held(Screen::Evaluation, 2, 60), w, h).is_some());
+        assert_eq!(
+            popup.toast.as_ref().unwrap().first,
+            1,
+            "no +1 more for the request shown before the song"
+        );
+    }
+
+    #[test]
+    fn a_held_popup_survives_a_slow_trip_to_evaluation() {
+        let (w, h) = (854.0, 480.0);
+        let t0 = Instant::now();
+        let game = field(w, false, false, false);
+        let mut song = view(Screen::Gameplay, [true, false], Some(game), 1, t0);
+        song.options.popup_timing = RequestlineTiming::Hold;
+        let mut popup = Popup::default();
+        assert!(popup.advance(&song, w, h).is_none());
+        // No frames drawn for ten seconds, then Evaluation.
+        let mut after = view(
+            Screen::Evaluation,
+            [true, false],
+            None,
+            1,
+            t0 + Duration::from_secs(10),
+        );
+        after.options.popup_timing = RequestlineTiming::Hold;
+        assert_eq!(
+            popup.advance(&after, w, h).map(|(_, shown)| shown),
+            Some(0.0)
+        );
+
+        // The same when the fields leave no room.
+        let game = field(640.0, true, false, false);
+        let mut popup = Popup::default();
+        let song = view(Screen::Gameplay, [true, true], Some(game), 1, t0);
+        assert!(popup.advance(&song, 640.0, 480.0).is_none());
+        let after = view(
+            Screen::Evaluation,
+            [true, true],
+            None,
+            1,
+            t0 + Duration::from_secs(10),
+        );
+        assert!(popup.advance(&after, 640.0, 480.0).is_some());
     }
 
     #[test]
