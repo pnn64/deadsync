@@ -13,13 +13,13 @@ use deadlib_render_core::{
 use std::sync::Arc;
 
 const ACQUIRE_TIMEOUT_NS: u64 = 1_000_000_000;
-pub(super) const BGRA_SURFACE_PREFERENCES: [vk::Format; 4] = [
+const BGRA_SURFACE_PREFERENCES: [vk::Format; 4] = [
     vk::Format::B8G8R8A8_UNORM,
     vk::Format::R8G8B8A8_UNORM,
     vk::Format::B8G8R8A8_SRGB,
     vk::Format::R8G8B8A8_SRGB,
 ];
-pub(super) const RGBA_SURFACE_PREFERENCES: [vk::Format; 4] = [
+const RGBA_SURFACE_PREFERENCES: [vk::Format; 4] = [
     vk::Format::R8G8B8A8_UNORM,
     vk::Format::B8G8R8A8_UNORM,
     vk::Format::R8G8B8A8_SRGB,
@@ -232,7 +232,7 @@ pub(super) fn surface_contract(
     caps: vk::SurfaceCapabilitiesKHR,
     pairs: &[vk::SurfaceFormatKHR],
     modes: &[vk::PresentModeKHR],
-    preferences: &[vk::Format; 4],
+    prefer_rgba: bool,
 ) -> Result<(vk::Format, vk::ColorSpaceKHR, vk::CompositeAlphaFlagsKHR)> {
     if caps.min_image_count == 0
         || (caps.max_image_count != 0 && caps.max_image_count < caps.min_image_count)
@@ -266,6 +266,11 @@ pub(super) fn surface_contract(
     if formats.is_empty() {
         return Err("no reference-compatible surface format/color space".into());
     }
+    let preferences = if prefer_rgba {
+        &RGBA_SURFACE_PREFERENCES
+    } else {
+        &BGRA_SURFACE_PREFERENCES
+    };
     let format = surface_policy::choose_format(&formats, preferences, |f| {
         matches!(f, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB)
     });
@@ -297,7 +302,7 @@ fn choose_config(
     size: vk::Extent2D,
     vsync: bool,
     policy: PresentModePolicy,
-    preferences: &[vk::Format; 4],
+    prefer_rgba: bool,
 ) -> Result<Config> {
     if size.width == 0 || size.height == 0 {
         return Err("zero native WSI extent".into());
@@ -315,7 +320,7 @@ fn choose_config(
     {
         return Err("native WSI surface extent changed before configuration".into());
     }
-    let (format, color_space, alpha) = surface_contract(caps, pairs, modes, preferences)?;
+    let (format, color_space, alpha) = surface_contract(caps, pairs, modes, prefer_rgba)?;
     let modes = modes
         .iter()
         .copied()
@@ -436,12 +441,8 @@ impl Swapchain {
             ctx.instance
                 .get_physical_device_surface_present_modes(ctx.physical, ctx.surface())?
         };
-        let preferences = if std::env::var_os("DEADLIB_NATIVE_PREFER_RGBA_SURFACE").is_some() {
-            &RGBA_SURFACE_PREFERENCES
-        } else {
-            &BGRA_SURFACE_PREFERENCES
-        };
-        let mut config = choose_config(caps, &pairs, &modes, size, vsync, policy, preferences)?;
+        let prefer_rgba = std::env::var_os("DEADLIB_NATIVE_PREFER_RGBA_SURFACE").is_some();
+        let mut config = choose_config(caps, &pairs, &modes, size, vsync, policy, prefer_rgba)?;
         let flags = ctx.modern_swapchain_flags()?;
         config.modern_present = !flags.is_empty();
         if config.modern_present {
@@ -791,7 +792,7 @@ mod tests {
                 caps.current_extent,
                 vsync,
                 policy,
-                &BGRA_SURFACE_PREFERENCES,
+                false,
             )
             .unwrap();
             assert_eq!(cfg.requested_images, 2);
@@ -807,7 +808,7 @@ mod tests {
             caps.current_extent,
             true,
             PresentModePolicy::Mailbox,
-            &BGRA_SURFACE_PREFERENCES,
+            false,
         )
         .unwrap();
         assert_eq!(bgra_fallback.format, vk::Format::B8G8R8A8_UNORM);
@@ -818,7 +819,7 @@ mod tests {
             caps.current_extent,
             false,
             PresentModePolicy::Immediate,
-            &RGBA_SURFACE_PREFERENCES,
+            true,
         )
         .unwrap();
         assert_eq!(rgba_screenshot.format, vk::Format::R8G8B8A8_UNORM);
@@ -829,7 +830,7 @@ mod tests {
             caps.current_extent,
             true,
             PresentModePolicy::Mailbox,
-            &BGRA_SURFACE_PREFERENCES,
+            false,
         )
         .unwrap();
         assert_eq!(rgba_fallback.format, vk::Format::R8G8B8A8_UNORM);
@@ -840,7 +841,7 @@ mod tests {
             caps.current_extent,
             false,
             PresentModePolicy::Immediate,
-            &BGRA_SURFACE_PREFERENCES,
+            false,
         )
         .unwrap();
         assert_eq!(cfg.mode, vk::PresentModeKHR::FIFO);
@@ -851,18 +852,18 @@ mod tests {
             width: 0,
             height: 0,
         };
-        assert!(surface_contract(suspended, &pairs, &modes, &BGRA_SURFACE_PREFERENCES).is_ok());
-        assert!(surface_contract(caps, &[], &modes, &BGRA_SURFACE_PREFERENCES).is_err());
-        assert!(surface_contract(caps, &pairs, &[], &BGRA_SURFACE_PREFERENCES).is_err());
+        assert!(surface_contract(suspended, &pairs, &modes, false).is_ok());
+        assert!(surface_contract(caps, &[], &modes, false).is_err());
+        assert!(surface_contract(caps, &pairs, &[], false).is_err());
         let mut invalid = caps;
         invalid.supported_usage_flags = vk::ImageUsageFlags::TRANSFER_SRC;
         assert!(
-            surface_contract(invalid, &pairs, &modes, &BGRA_SURFACE_PREFERENCES).is_err()
+            surface_contract(invalid, &pairs, &modes, false).is_err()
         );
         invalid = caps;
         invalid.supported_transforms = vk::SurfaceTransformFlagsKHR::ROTATE_90;
         assert!(
-            surface_contract(invalid, &pairs, &modes, &BGRA_SURFACE_PREFERENCES).is_err()
+            surface_contract(invalid, &pairs, &modes, false).is_err()
         );
     }
 
@@ -911,7 +912,7 @@ mod tests {
             caps.current_extent,
             true,
             PresentModePolicy::Mailbox,
-            &BGRA_SURFACE_PREFERENCES,
+            false,
         )
         .unwrap();
         assert_eq!(cfg.format, vk::Format::R16G16B16A16_SFLOAT);
@@ -929,7 +930,7 @@ mod tests {
                 caps.current_extent,
                 true,
                 PresentModePolicy::Mailbox,
-                &BGRA_SURFACE_PREFERENCES,
+                false,
             )
             .is_err()
         );
@@ -941,7 +942,7 @@ mod tests {
                 vk::Extent2D::default(),
                 false,
                 PresentModePolicy::Mailbox,
-                &BGRA_SURFACE_PREFERENCES,
+                false,
             )
             .is_err()
         );
