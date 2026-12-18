@@ -811,13 +811,7 @@ unsafe fn fold_in_place_and_stats_avx2_inner(
                 i += 8;
             }
         }
-        let sum_v = _mm256_add_epi64(sum_lo, sum_hi);
-        let sum128 = _mm_add_epi64(
-            _mm256_castsi256_si128(sum_v),
-            _mm256_extracti128_si256::<1>(sum_v),
-        );
-        let mut sum = (_mm_cvtsi128_si64(sum128) as u64)
-            + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(sum128)) as u64);
+        let mut sum = hsum_u64x4(_mm256_add_epi64(sum_lo, sum_hi));
         let or128 = _mm_or_si128(
             _mm256_castsi256_si128(or_v),
             _mm256_extracti128_si256::<1>(or_v),
@@ -1031,14 +1025,24 @@ unsafe fn sum_shifted_1_inline(folded: &[i32], combined: u32, k: u8) -> u64 {
 
 #[inline]
 #[target_feature(enable = "avx2")]
+fn hsum_u64x4(v: __m256i) -> u64 {
+    let pair = _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    // Store both lanes because 32-bit x86 lacks _mm_cvtsi128_si64.
+    let mut lanes = [0u64; 2];
+    // SAFETY: the unaligned store writes exactly the 16 bytes of `lanes`.
+    unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast(), pair) };
+    lanes[0] + lanes[1]
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
 unsafe fn hsum_u32x8(v: __m256i) -> u64 {
     let zero = _mm256_setzero_si256();
     let s = _mm256_add_epi64(
         _mm256_unpacklo_epi32(v, zero),
         _mm256_unpackhi_epi32(v, zero),
     );
-    let s128 = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
-    (_mm_cvtsi128_si64(s128) as u64) + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(s128)) as u64)
+    hsum_u64x4(s)
 }
 
 #[inline]
@@ -1119,13 +1123,9 @@ unsafe fn sum_shifted_3_u64_avx2(folded: &[i32], k0: u8, k1: u8, k2: u8) -> (u64
             i += 8;
         }
     }
-    let hsum64 = |v: __m256i| -> u64 {
-        let s128 = _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-        (_mm_cvtsi128_si64(s128) as u64) + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(s128)) as u64)
-    };
-    let mut s0 = hsum64(a0);
-    let mut s1 = hsum64(a1);
-    let mut s2 = hsum64(a2);
+    let mut s0 = hsum_u64x4(a0);
+    let mut s1 = hsum_u64x4(a1);
+    let mut s2 = hsum_u64x4(a2);
     while i < n {
         let v = folded[i] as u32;
         s0 += u64::from(v >> k0);
@@ -1182,12 +1182,7 @@ unsafe fn sum_shifted_1_u64_avx2(folded: &[i32], k: u8) -> u64 {
             i += 8;
         }
     }
-    let s128 = _mm_add_epi64(
-        _mm256_castsi256_si128(a0),
-        _mm256_extracti128_si256::<1>(a0),
-    );
-    let mut s =
-        (_mm_cvtsi128_si64(s128) as u64) + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(s128)) as u64);
+    let mut s = hsum_u64x4(a0);
     while i < n {
         s += u64::from((folded[i] as u32) >> k);
         i += 1;
