@@ -227,6 +227,15 @@ pub(in crate::screens::options) const ARROWCLOUD_OPTIONS_ROWS: &[SubRow] = &[
         inline: false,
     },
     SubRow {
+        id: SubRowId::RequestlinePopupTiming,
+        label: lookup_key("OptionsRequestline", "PopupTiming"),
+        choices: &[
+            localized_choice("OptionsRequestline", "TimingHold"),
+            localized_choice("OptionsRequestline", "TimingNow"),
+        ],
+        inline: true,
+    },
+    SubRow {
         id: SubRowId::RequestlinePopupCorner,
         label: lookup_key("OptionsRequestline", "PopupCorner"),
         choices: &[
@@ -464,6 +473,14 @@ pub(in crate::screens::options) const ARROWCLOUD_OPTIONS_ITEMS: &[Item] = &[
         help: &[HelpEntry::Paragraph(lookup_key(
             "OptionsRequestlineHelp",
             "PopupIconHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcRequestlinePopupTiming,
+        name: lookup_key("OptionsRequestline", "PopupTiming"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsRequestlineHelp",
+            "PopupTimingHelp",
         ))],
     },
     Item {

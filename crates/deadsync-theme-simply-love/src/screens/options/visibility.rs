@@ -34,6 +34,7 @@ pub(super) fn is_submenu_row_disabled(state: &State, kind: SubmenuKind, id: SubR
             | SubRowId::RequestlineSound
             | SubRowId::RequestlineSoundTiming
             | SubRowId::RequestlinePopupIcon
+            | SubRowId::RequestlinePopupTiming
             | SubRowId::RequestlinePopupCorner,
         ) => !arrowcloud_enabled(state),
         (SubmenuKind::SelectMusic, SubRowId::WheelScoreType) => {
@@ -232,7 +233,11 @@ pub(super) fn submenu_visible_row_indices(
                         None
                     }
                     SubRowId::RequestlineSoundTiming if !requestline || !sound => None,
-                    SubRowId::RequestlinePopupCorner if !requestline || !popup => None,
+                    SubRowId::RequestlinePopupTiming | SubRowId::RequestlinePopupCorner
+                        if !requestline || !popup =>
+                    {
+                        None
+                    }
                     _ => Some(idx),
                 })
                 .collect()

@@ -1,12 +1,11 @@
 //! Requestline rows inside ArrowCloud Options: the on/off switch, which
 //! player's ArrowCloud profile to use, a read-only status line, the
 //! new-request sound and when it plays during songs, and the new-request
-//! popup's icon and corner.
+//! popup's icon, when it shows during songs, and its corner.
 use super::*;
 use crate::screens::components::shared::requestline_style;
 use deadsync_config::requestline::{
-    RequestlineSide, RequestlineSound, RequestlineSoundTiming, RequestlineToastCorner,
-    RequestlineVisual,
+    RequestlineSide, RequestlineSound, RequestlineTiming, RequestlineToastCorner, RequestlineVisual,
 };
 use deadsync_online::requestline::Status;
 
@@ -46,17 +45,17 @@ pub(super) const fn requestline_sound_from_index(index: usize) -> RequestlineSou
     }
 }
 
-pub(super) const fn requestline_sound_timing_choice_index(timing: RequestlineSoundTiming) -> usize {
+pub(super) const fn requestline_timing_choice_index(timing: RequestlineTiming) -> usize {
     match timing {
-        RequestlineSoundTiming::Hold => 0,
-        RequestlineSoundTiming::Now => 1,
+        RequestlineTiming::Hold => 0,
+        RequestlineTiming::Now => 1,
     }
 }
 
-pub(super) const fn requestline_sound_timing_from_index(index: usize) -> RequestlineSoundTiming {
+pub(super) const fn requestline_timing_from_index(index: usize) -> RequestlineTiming {
     match index {
-        1 => RequestlineSoundTiming::Now,
-        _ => RequestlineSoundTiming::Hold,
+        1 => RequestlineTiming::Now,
+        _ => RequestlineTiming::Hold,
     }
 }
 
@@ -199,11 +198,15 @@ mod tests {
         );
         assert_eq!(
             choices(SubRowId::RequestlineSoundTiming),
-            RequestlineSoundTiming::ALL.len()
+            RequestlineTiming::ALL.len()
         );
         assert_eq!(
             choices(SubRowId::RequestlinePopupIcon),
             RequestlineVisual::ALL.len()
+        );
+        assert_eq!(
+            choices(SubRowId::RequestlinePopupTiming),
+            RequestlineTiming::ALL.len()
         );
         assert_eq!(
             choices(SubRowId::RequestlinePopupCorner),
@@ -221,9 +224,9 @@ mod tests {
                 sound
             );
         }
-        for timing in RequestlineSoundTiming::ALL {
-            let index = requestline_sound_timing_choice_index(timing);
-            assert_eq!(requestline_sound_timing_from_index(index), timing);
+        for timing in RequestlineTiming::ALL {
+            let index = requestline_timing_choice_index(timing);
+            assert_eq!(requestline_timing_from_index(index), timing);
         }
         for visual in RequestlineVisual::ALL {
             let index = requestline_popup_icon_choice_index(visual);
@@ -271,6 +274,7 @@ mod tests {
             SubRowId::RequestlineSound,
             SubRowId::RequestlineSoundTiming,
             SubRowId::RequestlinePopupIcon,
+            SubRowId::RequestlinePopupTiming,
             SubRowId::RequestlinePopupCorner,
         ];
         set_requestline(&mut state, false);
@@ -301,6 +305,7 @@ mod tests {
         state.view = OptionsView::Submenu(SubmenuKind::ArrowCloud);
         // Off by default, so the rows that refine them stay out of the way.
         assert!(!visible(&state).contains(&SubRowId::RequestlineSoundTiming));
+        assert!(!visible(&state).contains(&SubRowId::RequestlinePopupTiming));
         assert!(!visible(&state).contains(&SubRowId::RequestlinePopupCorner));
 
         select(&mut state, SubRowId::RequestlineSound);
@@ -326,7 +331,14 @@ mod tests {
         select(&mut state, SubRowId::RequestlinePopupIcon);
         apply_submenu_choice_delta(&mut state, &AssetManager::<()>::new(), 1, NavWrap::Wrap);
         assert_eq!(state.requestline.visual, RequestlineVisual::Notes);
+        assert!(visible(&state).contains(&SubRowId::RequestlinePopupTiming));
         assert!(visible(&state).contains(&SubRowId::RequestlinePopupCorner));
+
+        select(&mut state, SubRowId::RequestlinePopupTiming);
+        let effect =
+            apply_submenu_choice_delta(&mut state, &AssetManager::<()>::new(), 1, NavWrap::Wrap);
+        assert!(effect.is_some(), "persisted");
+        assert_eq!(state.requestline.popup_timing, RequestlineTiming::Now);
     }
 
     #[test]
