@@ -5,6 +5,7 @@
     nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     crane.url = "github:ipetkov/crane";
+    rust-overlay.url = "github:oxalica/rust-overlay";
     self.submodules = true;
   };
 
@@ -14,13 +15,15 @@
       nixpkgs,
       flake-utils,
       crane,
+      rust-overlay,
     }:
     with flake-utils.lib;
     eachSystem allSystems (
       system:
       let
-        pkgs = nixpkgs.legacyPackages.${system};
-        craneLib = crane.mkLib pkgs;
+        pkgs = nixpkgs.legacyPackages.${system}.extend (import rust-overlay);
+        rustToolchain = pkgs.rust-bin.nightly.latest.default;
+        craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
       in
       {
         packages = rec {
@@ -35,6 +38,7 @@
             ];
             buildInputs = with pkgs; [
               alsa-lib
+              dbus
               pipewire
               libGL
               libxcursor
@@ -53,6 +57,10 @@
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             VK_LAYER_PATH = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
             postInstall = ''
+              # craneLib's source filter drops non-Rust files, so bundle assets
+              # from the flake source next to the binary (exe_dir is a search root).
+              cp -r ${./assets} $out/bin/assets
+
               wrapProgram \
                 "$out/bin/deadsync" \
                 --set LD_LIBRARY_PATH ${LD_LIBRARY_PATH} \
