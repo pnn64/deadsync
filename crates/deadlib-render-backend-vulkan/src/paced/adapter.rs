@@ -311,7 +311,7 @@ fn probe(
     let caps = unsafe { instance.get_physical_device_surface_capabilities(physical, surface)? };
     let formats = unsafe { instance.get_physical_device_surface_formats(physical, surface)? };
     let modes = unsafe { instance.get_physical_device_surface_present_modes(physical, surface)? };
-    let (format, _, _) = surface_contract(caps, &formats, &modes, false)?;
+    let (format, _, _) = surface_contract(caps, &formats, &modes)?;
     require_formats(format, caps.supported_usage_flags, |format| unsafe {
         instance.get_physical_device_format_properties(physical, format)
     }.optimal_tiling_features)?;
