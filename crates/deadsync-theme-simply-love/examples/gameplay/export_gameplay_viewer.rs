@@ -56,8 +56,7 @@ struct GalleryImage {
     variant: &'static str,
 }
 
-pub(super) fn write_index(output: &Path, sizes: &[Size], reverse: bool) -> Result<()> {
-    let reverse_caption = if reverse { " (reverse)" } else { "" };
+pub(super) fn write_index(output: &Path, sizes: &[Size]) -> Result<()> {
     let mut seen_resolutions = BTreeSet::new();
     let mut resolutions = Vec::new();
     let mut sections = Vec::new();
@@ -82,12 +81,9 @@ pub(super) fn write_index(output: &Path, sizes: &[Size], reverse: bool) -> Resul
                     ("gameplay-hmr", "Gameplay HMR", "hmr"),
                 ]
                 .map(|(stem, mode, variant)| {
-                    let src = format!(
-                        "{resolution}/{export_layout}/{stem}{}.png",
-                        if reverse { "-reverse" } else { "" }
-                    );
+                    let src = format!("{resolution}/{export_layout}/{stem}.png");
                     let caption = format!(
-                        "{resolution} - {}:{} - {export_layout} - {mode}{reverse_caption}",
+                        "{resolution} - {}:{} - {export_layout} - {mode}",
                         size.aspect.0, size.aspect.1
                     );
                     GalleryImage {

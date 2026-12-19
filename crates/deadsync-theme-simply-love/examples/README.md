@@ -29,12 +29,10 @@ By default, every resolution preset is exported for P1, P2, versus, and doubles:
 
 P1 and P2 also get centered-playfield variants. The viewer has separate Single,
 Versus, P1, and P2 filters, plus Center 1P, HMR, Leaderboard, and resolution
-filters. Filter preferences persist across refreshes. Select presets to export,
-or use `--reverse` to export reverse-scrolling gameplay:
+filters. Filter preferences persist across refreshes. Select presets to export:
 
 ```powershell
 python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features offline-screenshot --example export_screenshot -- gameplay --preset 720p --preset ultrawide
-python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features offline-screenshot --example export_screenshot -- gameplay --reverse
 ```
 
 `--preset` may be repeated. If no preset is specified, all built-in presets are
@@ -59,9 +57,8 @@ target\gameplay-exports\
 ```
 
 Open `index.html` for a gallery, or inspect individual PNGs at full resolution.
-Reverse exports use `gameplay-reverse.png`. Rerunning overwrites matching PNGs
-and regenerates the gallery for that run; unrelated or older exports are not
-deleted.
+Rerunning overwrites matching PNGs and regenerates the gallery for that run;
+unrelated or older exports are not deleted.
 
 ### Enabled HUD
 

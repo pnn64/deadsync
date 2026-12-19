@@ -35,7 +35,6 @@ Export Simply Love gameplay PNGs (requires a desktop and Vulkan-capable GPU).
 python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features offline-screenshot --example export_screenshot -- gameplay [OPTIONS]
 
   --preset NAME   Select a preset; repeat to select several (default: all)
-  --reverse       Use reverse scrolling
     --images-only   Export images without writing the gallery index
     --index-only    Write the gallery index without exporting images
   --help          Show this help
@@ -45,7 +44,6 @@ uwqhd, and portrait-9-16.";
 
 struct Options {
     sizes: Vec<Size>,
-    reverse: bool,
     images_only: bool,
     index_only: bool,
 }
@@ -53,7 +51,6 @@ struct Options {
 fn options(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
     let mut args = args.into_iter();
     let mut sizes = Vec::new();
-    let mut reverse = false;
     let mut images_only = false;
     let mut index_only = false;
     while let Some(arg) = args.next() {
@@ -62,7 +59,6 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
                 println!("{HELP}");
                 return Ok(None);
             }
-            "--reverse" => reverse = true,
             "--images-only" => images_only = true,
             "--index-only" => index_only = true,
             "--preset" => {
@@ -92,7 +88,6 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
     }
     Ok(Some(Options {
         sizes,
-        reverse,
         images_only,
         index_only,
     }))
@@ -122,7 +117,7 @@ fn run_with_args(args: impl IntoIterator<Item = String>) -> Result<()> {
         .join("gameplay-exports");
     if options.index_only {
         std::fs::create_dir_all(&output)?;
-        export_gameplay_viewer::write_index(&output, &options.sizes, options.reverse)?;
+        export_gameplay_viewer::write_index(&output, &options.sizes)?;
         return Ok(());
     }
     let started = Instant::now();
@@ -225,7 +220,7 @@ fn export(
         .join("gameplay-exports");
     std::fs::create_dir_all(&output)?;
     if !options.images_only {
-        export_gameplay_viewer::write_index(&output, &options.sizes, options.reverse)?;
+        export_gameplay_viewer::write_index(&output, &options.sizes)?;
     }
     let mut reports = Vec::with_capacity(options.sizes.len());
     for size in &options.sizes {
@@ -240,7 +235,6 @@ fn export(
         let song = Arc::clone(&song);
         let charts = charts.clone();
         let gameplay_charts = gameplay_charts.clone();
-        let reverse = options.reverse;
         let backend_timings = pipeline.run_producer(&mut timer, move |producer| {
             space::set_current_metrics(metrics);
             space::set_current_window_px(resolution_size.width, resolution_size.height);
@@ -254,13 +248,11 @@ fn export(
                     let folder = output.join(resolution_size.name()).join(&export_layout);
                     std::fs::create_dir_all(&folder)?;
                     for (show_scorebox, stem) in [(true, "gameplay"), (false, "gameplay-hmr")] {
-                        let filename =
-                            format!("{stem}{}.png", if reverse { "-reverse" } else { "" });
                         captures.push(CaptureSpec {
                             layout,
                             show_scorebox,
                             center_single_notefield,
-                            path: folder.join(filename),
+                            path: folder.join(format!("{stem}.png")),
                         });
                     }
                 }
@@ -280,7 +272,6 @@ fn export(
                         &gameplay_charts,
                         logical_width,
                         logical_height,
-                        reverse,
                         metrics,
                         resolution_size.width,
                         resolution_size.height,
@@ -397,7 +388,7 @@ fn pack_banner() -> deadlib_image::RgbaImage {
     })
 }
 
-fn sample_profile(reverse: bool, show_scorebox: bool) -> profile::Profile {
+fn sample_profile(show_scorebox: bool) -> profile::Profile {
     profile::Profile {
         step_statistics: profile::StepStatisticsMask::all_widgets(),
         step_stats_extra: profile::StepStatsExtra::ErrorStats,
@@ -424,7 +415,6 @@ fn sample_profile(reverse: bool, show_scorebox: bool) -> profile::Profile {
         mini_indicator: profile::MiniIndicator::SubtractiveScoring,
         measure_counter: profile::MeasureCounter::Sixteenth,
         measure_lines: profile::MeasureLines::Measure,
-        reverse_scroll: reverse,
         ..Default::default()
     }
 }
@@ -436,7 +426,6 @@ fn sample_state(
     width: f32,
     height: f32,
     layout: &str,
-    reverse: bool,
     show_scorebox: bool,
     center_single_notefield: bool,
     profiling: &ExportProfiling,
@@ -464,8 +453,8 @@ fn sample_state(
         ..Default::default()
     };
     let profiles = [
-        sample_profile(reverse, show_scorebox),
-        sample_profile(reverse, show_scorebox),
+        sample_profile(show_scorebox),
+        sample_profile(show_scorebox),
     ];
     let scroll = profiles.each_ref().map(|p| p.scroll_speed);
     let theme_style = match layout {
