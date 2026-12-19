@@ -242,10 +242,25 @@ impl Readback {
         format: vk::Format,
         extent: vk::Extent2D,
     ) -> Result<RgbaImage> {
-        self.with_mapped_data(|data| {
-            RgbaImage::from_raw(extent.width, extent.height, rgba_bytes(format, data))
-                .ok_or("native screenshot size mismatch".into())
-        })
+        let device = self.ctx.device();
+        let address = unsafe {
+            device.map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
+        };
+        if !self.coherent {
+            let range = vk::MappedMemoryRange::default()
+                .memory(self.memory)
+                .offset(0)
+                .size(vk::WHOLE_SIZE);
+            if let Err(error) = unsafe { device.invalidate_mapped_memory_ranges(&[range]) } {
+                unsafe { device.unmap_memory(self.memory) };
+                return Err(error.into());
+            }
+        }
+        let data = unsafe { std::slice::from_raw_parts(address.cast::<u8>(), self.bytes) };
+        let bytes = rgba_bytes(format, data);
+        unsafe { device.unmap_memory(self.memory) };
+        RgbaImage::from_raw(extent.width, extent.height, bytes)
+            .ok_or("native screenshot size mismatch".into())
     }
 }
 

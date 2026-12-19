@@ -104,47 +104,6 @@ impl Readback {
             format,
             vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
         );
-        self.with_mapped_data(|data| {
-            let mut first = [0; 4];
-            let mut hash = 0xcbf29ce484222325u64;
-            let mut uniform = true;
-            #[cfg(test)]
-            let capture_dir =
-                std::env::var_os("DEADLIB_NATIVE_SCENE_CAPTURE_DIR").filter(|_| !expect_uniform);
-            let mut rgba_bytes = Vec::with_capacity(self.bytes);
-            for (i, pixel) in data.chunks_exact(4).enumerate() {
-                let rgba = if bgra {
-                    [pixel[2], pixel[1], pixel[0], pixel[3]]
-                } else {
-                    [pixel[0], pixel[1], pixel[2], pixel[3]]
-                };
-                if i == 0 {
-                    first = rgba;
-                } else {
-                    uniform &= first == rgba;
-                }
-                for c in rgba {
-                    hash = (hash ^ u64::from(c)).wrapping_mul(0x100000001b3);
-                }
-                rgba_bytes.extend_from_slice(&rgba);
-            }
-            if expect_uniform && !uniform {
-                return Err("native clear readback is not uniform".into());
-            }
-            #[cfg(test)]
-            if let Some(dir) = capture_dir {
-                std::fs::write(
-                    std::path::PathBuf::from(dir).join(format!("{hash:016x}.rgba")),
-                    &rgba_bytes,
-                )?;
-            }
-            let image = RgbaImage::from_raw(extent.width, extent.height, rgba_bytes)
-                .ok_or("native screenshot size mismatch")?;
-            Ok(((hash, first), image))
-        })
-    }
-
-    fn with_mapped_data<T>(&self, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
         let device = self.ctx.device();
         // Caller has waited for the submission which copied this buffer.
         let address = unsafe {
@@ -161,9 +120,43 @@ impl Readback {
             }
         }
         let data = unsafe { std::slice::from_raw_parts(address.cast::<u8>(), self.bytes) };
-        let result = read(data);
+        let mut first = [0; 4];
+        let mut hash = 0xcbf29ce484222325u64;
+        let mut uniform = true;
+        #[cfg(test)]
+        let capture_dir =
+            std::env::var_os("DEADLIB_NATIVE_SCENE_CAPTURE_DIR").filter(|_| !expect_uniform);
+        let mut rgba_bytes = Vec::with_capacity(self.bytes);
+        for (i, pixel) in data.chunks_exact(4).enumerate() {
+            let rgba = if bgra {
+                [pixel[2], pixel[1], pixel[0], pixel[3]]
+            } else {
+                [pixel[0], pixel[1], pixel[2], pixel[3]]
+            };
+            if i == 0 {
+                first = rgba;
+            } else {
+                uniform &= first == rgba;
+            }
+            for c in rgba {
+                hash = (hash ^ u64::from(c)).wrapping_mul(0x100000001b3);
+            }
+            rgba_bytes.extend_from_slice(&rgba);
+        }
         unsafe { device.unmap_memory(self.memory) };
-        result
+        if expect_uniform && !uniform {
+            return Err("native clear readback is not uniform".into());
+        }
+        #[cfg(test)]
+        if let Some(dir) = capture_dir {
+            std::fs::write(
+                std::path::PathBuf::from(dir).join(format!("{hash:016x}.rgba")),
+                &rgba_bytes,
+            )?;
+        }
+        let image = RgbaImage::from_raw(extent.width, extent.height, rgba_bytes)
+            .ok_or("native screenshot size mismatch")?;
+        Ok(((hash, first), image))
     }
 }
 impl Drop for Readback {
