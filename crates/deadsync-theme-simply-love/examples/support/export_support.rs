@@ -456,7 +456,7 @@ impl CapturePipeline {
             return Ok(());
         };
         let started = Instant::now();
-        let captured = self.backend.capture_frame()?;
+        let captured = self.backend.capture_screenshot_offline()?;
         let image =
             image::RgbaImage::from_raw(captured.width(), captured.height(), captured.into_raw())
                 .ok_or("renderer returned an invalid RGBA image")?;
@@ -545,10 +545,9 @@ impl CapturePipeline {
                         let started = Instant::now();
                         let mut stats = None;
                         for _ in 0..3 {
-                            self.backend.request_screenshot_offline();
                             let submitted = self
                                 .backend
-                                .draw(&frame, assets.textures(), false)
+                                .draw_screenshot_offline(&frame, assets.textures())
                                 .map_err(|error| error.to_string())?;
                             if submitted.present_stats.submitted_present_id != 0
                                 || submitted.present_deferred

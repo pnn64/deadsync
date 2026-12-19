@@ -10,7 +10,7 @@ there, so GUI code stays debuggable without a full release/LTO build. Add
 ## Export gameplay screenshots
 
 ```powershell
-python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features offline-screenshot --example export_screenshot -- gameplay
 ```
 
 The exporter generates PNGs of the actual Simply Love gameplay presentation,
@@ -20,10 +20,10 @@ required. A desktop session and a Vulkan-capable GPU are required; the renderer
 uses a hidden window.
 
 The exporter captures from an offline Vulkan target without acquiring or
-presenting swapchain images. The Rust exporter sets
+presenting swapchain images. The feature-gated exporter sets
 `DEADLIB_NATIVE_PREFER_RGBA_SURFACE` for the duration of the screenshot run,
-then restores its previous value. For other native Vulkan runs, set that
-variable to any value to prefer RGBA; without it, BGRA remains preferred.
+then restores its previous value. The RGBA preference is only compiled with
+`offline-screenshot`; regular Vulkan builds retain their BGRA-first behavior.
 
 By default, every resolution preset is exported for P1, P2, versus, and doubles:
 
@@ -33,8 +33,8 @@ filters. Filter preferences persist across refreshes. Select presets to export,
 or use `--reverse` to export reverse-scrolling gameplay:
 
 ```powershell
-python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay --preset 720p --preset ultrawide
-python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay --reverse
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features offline-screenshot --example export_screenshot -- gameplay --preset 720p --preset ultrawide
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features offline-screenshot --example export_screenshot -- gameplay --reverse
 ```
 
 `--preset` may be repeated. If no preset is specified, all built-in presets are
@@ -81,17 +81,17 @@ tool, not a pixel-golden assertion suite or a replay of a real score.
 
 ## Export-only snapshot tests
 
-Snapshot exports are opt-in: ordinary `cargo test` runs do not run the exporter.
-Run it explicitly with the command below. Selecting all targets with
-`cargo test --all-targets` also explicitly includes examples and can run the
-exporter.
+The offline Vulkan exporter is an opt-in Cargo example, gated by the
+`offline-screenshot` feature. Ordinary builds and `cargo test --all-targets`
+without that feature skip it. The feature makes the exporter available to
+explicit test/export commands; it does not change the normal screenshot path.
 
 The snapshot command only exports PNG files and the gallery for manual visual
 inspection. It does not compare actual images against expected images, golden
 files, or left/right values:
 
 ```powershell
-python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features offline-screenshot --example export_screenshot -- gameplay
 ```
 
 This runs the example through Cargo, including graphics initialization.
@@ -99,7 +99,7 @@ It fails only if exporting fails (for example, invalid arguments, unavailable
 graphics, or a file-write error). Pass exporter options after `--`:
 
 ```powershell
-python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay --preset 720p
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features offline-screenshot --example export_screenshot -- gameplay --preset 720p
 ```
 
 ## Separate automated layout checks

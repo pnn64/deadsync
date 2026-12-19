@@ -132,16 +132,33 @@ impl Backend {
         }
     }
 
-    pub fn request_screenshot_offline(&mut self) {
+    #[cfg(feature = "offline-screenshot")]
+    pub fn draw_screenshot_offline(
+        &mut self,
+        frame: &RenderFrame,
+        textures: &TextureHandleMap<Texture>,
+    ) -> Result<DrawStats, Box<dyn Error>> {
         match &mut self.0 {
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendImpl::Vulkan(state) => state.request_screenshot_offline(),
-            BackendImpl::OpenGL(state) => state.request_screenshot(),
-            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
-            BackendImpl::DirectX(state) => state.request_screenshot(),
-            #[cfg(target_os = "macos")]
-            BackendImpl::Metal(state) => state.request_screenshot(),
-            BackendImpl::Software(state) => software::request_screenshot(state),
+            BackendImpl::Vulkan(state) => {
+                state.draw_screenshot_offline(frame, &VulkanTextureLookup(textures))
+            }
+            _ => Err(std::io::Error::other(
+                "Offline screenshot capture requires the Vulkan renderer",
+            )
+            .into()),
+        }
+    }
+
+    #[cfg(feature = "offline-screenshot")]
+    pub fn capture_screenshot_offline(&mut self) -> Result<RgbaImage, Box<dyn Error>> {
+        match &mut self.0 {
+            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+            BackendImpl::Vulkan(state) => state.capture_screenshot_offline(),
+            _ => Err(std::io::Error::other(
+                "Offline screenshot capture requires the Vulkan renderer",
+            )
+            .into()),
         }
     }
 

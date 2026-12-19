@@ -32,7 +32,7 @@ const LAYOUTS: &[&str] = &["p1", "p2", "versus", "double"];
 const HELP: &str = "\
 Export Simply Love gameplay PNGs (requires a desktop and Vulkan-capable GPU).
 
-python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- gameplay [OPTIONS]
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features offline-screenshot --example export_screenshot -- gameplay [OPTIONS]
 
   --preset NAME   Select a preset; repeat to select several (default: all)
   --reverse       Use reverse scrolling

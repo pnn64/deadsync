@@ -14,6 +14,10 @@ use deadlib_render_core::{
 use deadlib_window::window::Window;
 use std::sync::Arc;
 
+#[cfg(feature = "offline-screenshot")]
+#[path = "backend/offline_screenshot.rs"]
+mod offline_screenshot;
+
 pub struct State {
     renderer: NativeClear,
     size: vk::Extent2D,
@@ -21,7 +25,6 @@ pub struct State {
     policy: PresentModePolicy,
     projection: ProjectionMatrix,
     requested: bool,
-    offline_requested: bool,
     configuration_error: Option<String>,
 }
 impl State {
@@ -82,7 +85,6 @@ impl State {
             policy,
             projection,
             requested: false,
-            offline_requested: false,
             configuration_error: None,
         })
     }
@@ -162,11 +164,6 @@ impl State {
     }
     pub fn request_screenshot(&mut self) {
         self.requested = true;
-        self.offline_requested = false;
-    }
-    pub fn request_screenshot_offline(&mut self) {
-        self.requested = true;
-        self.offline_requested = true;
     }
     pub fn capture_frame(&mut self) -> Result<RgbaImage> {
         self.renderer.take_capture()
@@ -183,14 +180,10 @@ impl State {
         if self.renderer.is_suspended() && self.size.width != 0 && self.size.height != 0 {
             self.reconfigure(false)?;
         }
-        let offline = self.requested && self.offline_requested;
-        let capture = self.requested && (offline || self.renderer.can_capture());
-        let stats = self
-            .renderer
-            .draw_app(frame, textures, pressure, capture, offline)?;
+        let capture = self.requested && self.renderer.can_capture();
+        let stats = self.renderer.draw_app(frame, textures, pressure, capture)?;
         if stats.submission != 0 && self.requested {
             self.requested = false;
-            self.offline_requested = false;
             if !capture {
                 deadlib_log::warn!("Vulkan surface does not support screenshots");
             }

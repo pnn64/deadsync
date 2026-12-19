@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0"
 
+[features]
+offline-screenshot = ["deadlib-render-backend-vulkan/offline-screenshot"]
+
 [dependencies]
 deadlib-log = { path = "../deadlib-log" }
 deadlib-render-backend-gl = { path = "../deadlib-render-backend-gl" }

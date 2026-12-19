@@ -15,7 +15,6 @@ mod queue;
 mod resources;
 mod retire;
 mod scene;
-mod screenshot;
 mod swapchain;
 mod textures;
 pub use assets::{Texture, TextureLookup};

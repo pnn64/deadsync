@@ -80,7 +80,7 @@ struct PlayerVariant {
 const HELP: &str = "\
 Export Simply Love menu PNGs (requires a desktop and Vulkan-capable GPU).
 
-python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- menus [OPTIONS]
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features offline-screenshot --example export_screenshot -- menus [OPTIONS]
 
   --preset NAME   Select a preset; repeat to select several (default: all)
     --images-only   Export images without writing the gallery index

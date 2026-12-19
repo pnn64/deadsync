@@ -13,17 +13,19 @@ use deadlib_render_core::{
 use std::sync::Arc;
 
 const ACQUIRE_TIMEOUT_NS: u64 = 1_000_000_000;
-const BGRA_SURFACE_PREFERENCES: [vk::Format; 4] = [
-    vk::Format::B8G8R8A8_UNORM,
+#[cfg(feature = "offline-screenshot")]
+const SURFACE_PREFERENCES: [vk::Format; 4] = [
     vk::Format::R8G8B8A8_UNORM,
-    vk::Format::B8G8R8A8_SRGB,
+    vk::Format::B8G8R8A8_UNORM,
     vk::Format::R8G8B8A8_SRGB,
+    vk::Format::B8G8R8A8_SRGB,
 ];
-const RGBA_SURFACE_PREFERENCES: [vk::Format; 4] = [
-    vk::Format::R8G8B8A8_UNORM,
+#[cfg(not(feature = "offline-screenshot"))]
+const SURFACE_PREFERENCES: [vk::Format; 4] = [
     vk::Format::B8G8R8A8_UNORM,
-    vk::Format::R8G8B8A8_SRGB,
+    vk::Format::R8G8B8A8_UNORM,
     vk::Format::B8G8R8A8_SRGB,
+    vk::Format::R8G8B8A8_SRGB,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,12 +234,7 @@ pub(super) fn surface_contract(
     if formats.is_empty() {
         return Err("no reference-compatible surface format/color space".into());
     }
-    let preferences = if std::env::var_os("DEADLIB_NATIVE_PREFER_RGBA_SURFACE").is_some() {
-        &RGBA_SURFACE_PREFERENCES
-    } else {
-        &BGRA_SURFACE_PREFERENCES
-    };
-    let format = surface_policy::choose_format(&formats, preferences, |f| {
+    let format = surface_policy::choose_format(&formats, &SURFACE_PREFERENCES, |f| {
         matches!(f, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB)
     });
     let color_space = auto_color_space(format, pairs).unwrap();
@@ -727,11 +724,10 @@ mod tests {
             vk::PresentModeKHR::MAILBOX,
             vk::PresentModeKHR::IMMEDIATE,
         ];
-        let expected_format = if std::env::var_os("DEADLIB_NATIVE_PREFER_RGBA_SURFACE").is_some() {
-            vk::Format::R8G8B8A8_UNORM
-        } else {
-            vk::Format::B8G8R8A8_UNORM
-        };
+        #[cfg(feature = "offline-screenshot")]
+        let expected_format = vk::Format::R8G8B8A8_UNORM;
+        #[cfg(not(feature = "offline-screenshot"))]
+        let expected_format = vk::Format::B8G8R8A8_UNORM;
         for (vsync, policy, expected) in [
             (true, PresentModePolicy::Mailbox, vk::PresentModeKHR::FIFO),
             (
@@ -856,21 +852,6 @@ mod tests {
                 PresentModePolicy::Mailbox,
             )
             .is_err()
-        );
-    }
-
-    #[test]
-    fn rgba_surface_environment_preference_selects_rgba() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("native_choices_match_reference_order_and_latency")
-            .env("DEADLIB_NATIVE_PREFER_RGBA_SURFACE", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

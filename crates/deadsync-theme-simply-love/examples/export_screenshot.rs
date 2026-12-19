@@ -12,7 +12,7 @@ use std::{collections::HashSet, ffi::OsString, path::Path, process::Command, tim
 const HELP: &str = "\
 Export Simply Love screenshots from one executable.
 
-python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example export_screenshot -- [MODE] [OPTIONS]
+python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features offline-screenshot --example export_screenshot -- [MODE] [OPTIONS]
 
     MODE              all (default), menus/export_menus, or gameplay/export_gameplay
 
