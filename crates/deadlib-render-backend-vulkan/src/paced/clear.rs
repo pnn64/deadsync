@@ -11,6 +11,9 @@ use super::{
     swapchain::{AcquireOutcome, PresentOutcome, Swapchain},
     textures::{PixelData, TextureUpdate, TextureUpload},
 };
+#[cfg(feature = "offline-screenshot")]
+#[path = "clear/offline_screenshot.rs"]
+pub(super) mod offline_screenshot;
 use crate::vk;
 use deadlib_image::RgbaImage;
 use deadlib_render_core::{
@@ -28,15 +31,15 @@ fn color_range() -> vk::ImageSubresourceRange {
         .layer_count(1)
 }
 
-struct Readback {
+pub(super) struct Readback {
     ctx: Arc<Context>,
-    buffer: vk::Buffer,
+    pub(super) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     bytes: usize,
     coherent: bool,
 }
 impl Readback {
-    fn new(ctx: Arc<Context>, width: u32, height: u32) -> Result<Self> {
+    pub(super) fn new(ctx: Arc<Context>, width: u32, height: u32) -> Result<Self> {
         let bytes = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
@@ -91,7 +94,7 @@ impl Readback {
         unsafe { device.bind_buffer_memory(r.buffer, r.memory, 0)? };
         Ok(r)
     }
-    fn snapshot(
+    pub(super) fn snapshot(
         &self,
         format: vk::Format,
         extent: vk::Extent2D,
@@ -336,7 +339,7 @@ impl ClearResources {
         &self,
         cmd: vk::CommandBuffer,
         image: vk::Image,
-        index: usize,
+        framebuffer: vk::Framebuffer,
         slot: usize,
         extent: vk::Extent2D,
         scene: Option<(&Scene, &RenderFrame)>,
@@ -387,7 +390,7 @@ impl ClearResources {
         ];
         let info = vk::RenderPassBeginInfo::default()
             .render_pass(self.pass)
-            .framebuffer(self.framebuffers[index])
+            .framebuffer(framebuffer)
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D::default(),
                 extent,
@@ -515,6 +518,7 @@ impl Drop for ClearResources {
 pub(super) struct Stats {
     pub(super) vertices: u32,
     pub(super) present_stats: PresentStats,
+    pub(super) present_deferred: bool,
     pub(super) prepare_ns: u64,
     pub(super) upload_ns: u64,
     pub(super) setup_ns: u64,
@@ -542,6 +546,8 @@ pub(super) struct NativeClear {
     suspended: bool,
     completion: Completions,
     captured: Option<RgbaImage>,
+    #[cfg(feature = "offline-screenshot")]
+    offline_screenshots: offline_screenshot::CaptureState,
 }
 impl NativeClear {
     pub(super) fn new(ctx: Arc<Context>) -> Result<Self> {
@@ -554,6 +560,8 @@ impl NativeClear {
             suspended: true,
             completion: Completions::default(),
             captured: None,
+            #[cfg(feature = "offline-screenshot")]
+            offline_screenshots: offline_screenshot::CaptureState::default(),
         })
     }
     #[cfg(test)]
@@ -585,6 +593,7 @@ impl NativeClear {
             self.suspended = true;
             return Ok(());
         }
+        self.drain_before_resource_clear()?;
         self.suspended = true;
         self.ctx.wait_idle()?;
         let completed = self.queue.poll_completed()?;
@@ -593,7 +602,7 @@ impl NativeClear {
             scene.collect_assets(self.queue.last(), completed);
             scene.collect_retired(completed);
         }
-        self.resources.take();
+        self.clear_resources();
         if !self.ctx.has_surface() {
             self.sc.take();
             self.ctx.recreate_surface()?;
@@ -669,12 +678,23 @@ impl NativeClear {
         vsync: bool,
         policy: PresentModePolicy,
     ) -> Result<()> {
+        self.drain_before_resource_clear()?;
         self.suspended = true;
         self.ctx.wait_idle()?;
-        self.resources.take();
+        self.clear_resources();
         self.sc.take();
         self.ctx.recreate_surface()?;
         self.configure_scene(extent, vsync, policy, &[])
+    }
+    fn drain_before_resource_clear(&mut self) -> Result<()> {
+        #[cfg(feature = "offline-screenshot")]
+        self.drain_offline_screenshots()?;
+        Ok(())
+    }
+    fn clear_resources(&mut self) {
+        #[cfg(feature = "offline-screenshot")]
+        self.offline_screenshots.clear_targets();
+        self.resources.take();
     }
     pub(super) fn window_extent(&self) -> vk::Extent2D {
         self.ctx.window_extent()
@@ -900,7 +920,7 @@ impl NativeClear {
         stats.vertices = stats.vertices.saturating_add(resources.record(
             cmd,
             image,
-            frame.image,
+            resources.framebuffers[frame.image],
             frame.slot,
             extent,
             scene.map(|frame| (&self.scene.as_ref().expect("configured scene").1, frame)),
@@ -987,6 +1007,7 @@ impl NativeClear {
         };
         Ok((stats, pixels))
     }
+
     pub(super) fn wait_idle(&mut self) -> Result<()> {
         // Explicit idle/cleanup also flushes pending uploads with no drawable.
         if let Some((_, scene)) = &mut self.scene {
@@ -1016,7 +1037,7 @@ impl NativeClear {
 impl Drop for NativeClear {
     fn drop(&mut self) {
         let _ = self.ctx.wait_idle();
-        self.resources.take();
+        self.clear_resources();
         self.sc.take();
         self.scene.take();
     }
