@@ -755,13 +755,7 @@ fn feedback_stats(records: &[PresentationFeedback]) {
         ("GOOGLE actual interval", 3),
     ] {
         let mut intervals = Vec::with_capacity(records.len());
-        let mut prior = None::<(
-            deadlib_vulkan_wsi::TimeDomain,
-            u64,
-            u64,
-            u64,
-            u64,
-        )>;
+        let mut prior = None::<(deadlib_vulkan_wsi::TimeDomain, u64, u64, u64, u64)>;
         let mut reset = 0;
         for r in records {
             let t = match stage {

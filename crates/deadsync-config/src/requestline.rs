@@ -94,16 +94,16 @@ impl FromStr for RequestlineSound {
     }
 }
 
-/// When a request arrives mid-song: hold its sound until the song ends, or
-/// play it at once. The popup shows either way.
+/// When a request arrives mid-song: hold its alert until the song ends, or
+/// give it at once. The sound and the popup each have their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RequestlineSoundTiming {
+pub enum RequestlineTiming {
     #[default]
     Hold,
     Now,
 }
 
-impl RequestlineSoundTiming {
+impl RequestlineTiming {
     pub const ALL: [Self; 2] = [Self::Hold, Self::Now];
 
     #[must_use]
@@ -115,7 +115,7 @@ impl RequestlineSoundTiming {
     }
 }
 
-impl FromStr for RequestlineSoundTiming {
+impl FromStr for RequestlineTiming {
     type Err = ();
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -241,8 +241,9 @@ pub struct RequestlineOptions {
     pub enabled: bool,
     pub side: RequestlineSide,
     pub sound: RequestlineSound,
-    pub sound_timing: RequestlineSoundTiming,
+    pub sound_timing: RequestlineTiming,
     pub visual: RequestlineVisual,
+    pub popup_timing: RequestlineTiming,
     pub corner: RequestlineToastCorner,
 }
 
@@ -261,6 +262,7 @@ pub fn load(conf: &SimpleIni, default: RequestlineOptions) -> RequestlineOptions
         sound: load_choice(conf, "NotifySound", default.sound),
         sound_timing: load_choice(conf, "SoundTiming", default.sound_timing),
         visual: load_choice(conf, "NotifyVisual", default.visual),
+        popup_timing: load_choice(conf, "PopupTiming", default.popup_timing),
         corner: load_choice(conf, "ToastCorner", default.corner),
     }
 }
@@ -272,6 +274,7 @@ pub fn push_options(content: &mut String, options: RequestlineOptions) {
     push_line(content, "NotifySound", options.sound.as_str());
     push_line(content, "SoundTiming", options.sound_timing.as_str());
     push_line(content, "NotifyVisual", options.visual.as_str());
+    push_line(content, "PopupTiming", options.popup_timing.as_str());
     push_line(content, "ToastCorner", options.corner.as_str());
     content.push('\n');
 }
@@ -291,14 +294,20 @@ mod tests {
         assert!(!defaults.enabled);
         assert_eq!(defaults.sound, RequestlineSound::Off, "alerts are opt-in");
         assert_eq!(defaults.visual, RequestlineVisual::Off);
-        assert_eq!(defaults.sound_timing, RequestlineSoundTiming::Hold);
+        assert_eq!(defaults.sound_timing, RequestlineTiming::Hold);
+        assert_eq!(
+            defaults.popup_timing,
+            RequestlineTiming::Hold,
+            "no popup mid-song unless asked for"
+        );
         assert_eq!(defaults.corner, RequestlineToastCorner::Auto);
         let options = RequestlineOptions {
             enabled: true,
             side: RequestlineSide::P2,
             sound: RequestlineSound::Pop,
-            sound_timing: RequestlineSoundTiming::Now,
+            sound_timing: RequestlineTiming::Now,
             visual: RequestlineVisual::Bell,
+            popup_timing: RequestlineTiming::Now,
             corner: RequestlineToastCorner::TopLeft,
         };
         let cfg = crate::app_config::Config {
@@ -317,6 +326,7 @@ mod tests {
             "",
         );
         assert!(saved.contains("Side=P2\n") && saved.contains("SoundTiming=Now\n"));
+        assert!(saved.contains("PopupTiming=Now\n"));
         ini.load_str(&saved);
         assert_eq!(
             crate::load::load_app_config(&ini, Default::default()).requestline,
@@ -332,7 +342,7 @@ mod tests {
         for sound in RequestlineSound::ALL {
             assert_eq!(sound.as_str().parse(), Ok(sound));
         }
-        for timing in RequestlineSoundTiming::ALL {
+        for timing in RequestlineTiming::ALL {
             assert_eq!(timing.as_str().parse(), Ok(timing));
         }
         for visual in RequestlineVisual::ALL {

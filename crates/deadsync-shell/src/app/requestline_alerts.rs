@@ -9,7 +9,7 @@
 
 use super::{App, CurrentScreen};
 use deadlib_present::actors::Actor;
-use deadsync_config::requestline::{RequestlineOptions, RequestlineSound, RequestlineSoundTiming};
+use deadsync_config::requestline::{RequestlineOptions, RequestlineSound, RequestlineTiming};
 use deadsync_online::requestline::QueueEntry;
 use std::time::{Duration, Instant};
 
@@ -62,7 +62,7 @@ impl RequestAlerts {
         if grouped || options.sound == RequestlineSound::Off {
             return false;
         }
-        if in_song && options.sound_timing == RequestlineSoundTiming::Hold {
+        if in_song && options.sound_timing == RequestlineTiming::Hold {
             self.sound_held = true;
             return false;
         }
@@ -233,7 +233,7 @@ mod tests {
         assert!(!alerts.release(&on(), false));
 
         let now = RequestlineOptions {
-            sound_timing: RequestlineSoundTiming::Now,
+            sound_timing: RequestlineTiming::Now,
             ..on()
         };
         assert!(alerts.arrive(vec![entry("c")], &now, true, t0 + Duration::from_secs(60)));

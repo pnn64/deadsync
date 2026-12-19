@@ -105,9 +105,9 @@ graphics API has one entry. Existing `VideoRenderer` values including
   `VideoRenderer=Software` under `[Options]` in `deadsync.ini`.
 - **DirectX** uses Direct3D 11 on Windows builds other than Windows 7.
 - **Metal** is available on macOS.
-- **Vulkan** automatically uses modern presentation features when the driver
-  supports them. It keeps standard swapchain presentation available on older
-  drivers. On Windows 7 and 32-bit builds, saved Vulkan choices use OpenGL.
+- **Vulkan** uses the standard swapchain policy from v0.6.1641 on all
+  supported drivers. Saved Vulkan (Preview) settings select the same backend.
+  On Windows 7 and 32-bit builds, saved Vulkan choices use OpenGL.
 
 ### macOS build dependencies (Homebrew)
 
@@ -288,10 +288,11 @@ Run this from your DeadSync installation directory:
 
 On Linux, FreeBSD, and macOS, use `./deadsync --update`.
 
-The command checks for the latest release, downloads and verifies the matching
-build, installs it, and exits. It prints progress without opening a game window,
-loading songs, or starting audio, and leaves the game closed after the update.
-If your version is already current or newer, it exits without downloading.
+The command checks for the latest release. If it lacks a build for your platform,
+DeadSync checks the 30 most recent releases for the newest compatible build.
+It prints progress as it downloads, verifies, and installs the update, then exits
+without opening a game window, loading songs, or starting audio.
+If you already have that version or a newer one, it exits without downloading.
 
 Exit status is `0` on success (including already up to date), or `1` on failure.
 In PowerShell scripts, use `Start-Process .\deadsync.exe -ArgumentList '--update'

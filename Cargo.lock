@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "deadsync"
-version = "0.6.1698"
+version = "0.6.1743"
 dependencies = [
  "deadlib-assets",
  "deadlib-audio",
@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "deadsync-theme-openitg"
-version = "0.6.1698"
+version = "0.6.1743"
 dependencies = [
  "deadlib-assets",
  "deadlib-math",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "deadsync-theme-simply-love"
-version = "0.6.1698"
+version = "0.6.1743"
 dependencies = [
  "deadlib-assets",
  "deadlib-collection",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "deadsync-theme-stepmania-395"
-version = "0.6.1698"
+version = "0.6.1743"
 dependencies = [
  "deadlib-assets",
  "deadlib-image-io",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "deadsync-version"
-version = "0.6.1698"
+version = "0.6.1743"
 dependencies = [
  "deadlib-log",
  "deadlib-text",

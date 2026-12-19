@@ -5821,7 +5821,7 @@ fn render_backend_names_are_canonical() {
 }
 
 #[test]
-fn vulkan_has_one_choice_with_capability_based_presentation() {
+fn vulkan_has_one_choice_with_standard_swapchain_presentation() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let backend = root.join("crates/deadlib-render-backend-vulkan");
     let owner = read_source(backend.join("src/lib.rs")).unwrap();
@@ -5848,10 +5848,16 @@ fn vulkan_has_one_choice_with_capability_based_presentation() {
             assert!(!source.contains(removed), "{removed}");
         }
     }
-    let context = read_source(backend.join("src/paced/context.rs")).unwrap();
-    assert!(context.contains("interop::SURFACE_CAPABILITIES_EXTENSION"));
-    assert!(context.contains("ModernPresentation::probe("));
-    assert!(!context.contains("preview_requested"));
+    for file in ["context.rs", "swapchain.rs"] {
+        let source = read_source(backend.join("src/paced").join(file)).unwrap();
+        for preview in [
+            "deadlib_vulkan_wsi",
+            "VK_KHR_present_id2",
+            "VK_EXT_present_timing",
+        ] {
+            assert!(!source.contains(preview), "{file} uses {preview}");
+        }
+    }
     assert!(facade.contains("options.vulkan_instance_names"));
 }
 
@@ -5860,7 +5866,9 @@ fn vulkan_wsi_is_dependency_free_and_explicitly_bridged() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let backend = root.join("crates/deadlib-render-backend-vulkan/wsi");
     let manifest = read_source(backend.join("Cargo.toml")).unwrap();
-    assert!(backend.join("src/interop.rs").is_file());
+    let loader = read_source(backend.join("src/lib.rs")).unwrap();
+    assert!(!loader.contains("mod interop;"));
+    assert!(loader.contains("Library as VulkanLoader"));
     assert!(!backend.join("build.rs").exists());
     let mut dependencies = false;
     for line in manifest.lines().map(str::trim) {

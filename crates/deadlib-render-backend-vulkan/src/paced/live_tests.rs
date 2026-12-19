@@ -329,6 +329,13 @@ impl ApplicationHandler for App {
         if self.samples.len() < self.count {
             return;
         }
+        let sc = renderer.swapchain();
+        assert_eq!(sc.config.requested_images, sc.config.minimum_images);
+        let count = sc.images.len();
+        let first = self.samples[0].stats.slot;
+        for (i, sample) in self.samples.iter().enumerate() {
+            assert_eq!(sample.stats.slot, (first + i) % count);
+        }
         let (captured, readback) = draw(
             renderer,
             self.scene.as_ref(),
@@ -347,7 +354,7 @@ impl ApplicationHandler for App {
         // GPU capture additionally compares the entire byte stream hash.
         if self.scene.is_none()
             && matches!(
-                renderer.format(),
+                renderer.swapchain().config.format,
                 vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM
             )
         {

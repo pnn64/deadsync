@@ -1,5 +1,10 @@
-use crate::{Error, Result, vk::*};
+#[cfg(any(test, feature = "standalone"))]
+use crate::vk::*;
+use crate::{Error, Result};
 use std::ffi::{CStr, c_char, c_void};
+
+pub type GetInstanceProcAddr =
+    unsafe extern "system" fn(*mut c_void, *const c_char) -> *const c_void;
 
 /// Keeps the system loader and its function addresses live until drop.
 pub struct Library(*mut c_void);
@@ -80,7 +85,7 @@ impl Library {
     }
     /// Only call the returned function and addresses it resolves while this
     /// library and the corresponding Vulkan objects are alive.
-    pub fn get_instance_proc_addr(&self) -> Result<PFN_vkGetInstanceProcAddr> {
+    pub fn get_instance_proc_addr(&self) -> Result<GetInstanceProcAddr> {
         unsafe {
             function(
                 self.symbol(c"vkGetInstanceProcAddr"),

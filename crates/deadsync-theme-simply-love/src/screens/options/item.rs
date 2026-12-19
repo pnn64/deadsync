@@ -277,6 +277,7 @@ pub enum ItemId {
     AcRequestlineSound,
     AcRequestlineSoundTiming,
     AcRequestlinePopupIcon,
+    AcRequestlinePopupTiming,
     AcRequestlinePopupCorner,
 
     // Online Scoring submenu (launcher)

@@ -1,6 +1,7 @@
-//! System Vulkan loader and presentation negotiation for the game renderer.
+//! System Vulkan loader for the game renderer.
 //! The optional standalone feature adds the sprite benchmark and clock tools.
 #![deny(unsafe_op_in_unsafe_fn)]
+#[cfg(any(test, feature = "standalone"))]
 #[rustfmt::skip]
 mod vk;
 #[cfg(any(test, feature = "standalone"))]
@@ -10,7 +11,6 @@ mod context;
 mod dispatch;
 #[cfg(any(test, feature = "standalone"))]
 pub mod host_clock;
-pub mod interop;
 #[cfg(any(test, feature = "standalone"))]
 mod presentation;
 #[cfg(any(test, feature = "standalone"))]
@@ -21,7 +21,7 @@ mod resources;
 pub mod scanout;
 #[cfg(any(test, feature = "standalone"))]
 pub use context::SurfaceTarget;
-pub use dispatch::Library as VulkanLoader;
+pub use dispatch::{GetInstanceProcAddr, Library as VulkanLoader};
 #[cfg(any(test, feature = "standalone"))]
 pub use presentation::{FeedbackBackend, FeedbackStatus, PresentationFeedback, TimeDomain};
 #[cfg(any(test, feature = "standalone"))]
@@ -48,6 +48,7 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+#[cfg(any(test, feature = "standalone"))]
 #[inline]
 pub(crate) fn check(code: i32, operation: &'static str) -> Result<()> {
     if code == vk::VK_SUCCESS {

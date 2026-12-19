@@ -1755,11 +1755,15 @@ pub fn init(view: OptionsInitView) -> State {
         ),
         (
             SubRowId::RequestlineSoundTiming,
-            requestline_sound_timing_choice_index(requestline.sound_timing),
+            requestline_timing_choice_index(requestline.sound_timing),
         ),
         (
             SubRowId::RequestlinePopupIcon,
             requestline_popup_icon_choice_index(requestline.visual),
+        ),
+        (
+            SubRowId::RequestlinePopupTiming,
+            requestline_timing_choice_index(requestline.popup_timing),
         ),
         (
             SubRowId::RequestlinePopupCorner,

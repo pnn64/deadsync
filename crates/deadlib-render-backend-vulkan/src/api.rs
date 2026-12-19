@@ -1,9 +1,9 @@
 //! Scene dispatch over the same system loader as the standalone renderer.
 //! Function tables are resolved once per owner, never during a draw.
 use crate::vk::{self, *};
-use deadlib_vulkan_wsi::VulkanLoader;
+use deadlib_vulkan_wsi::{GetInstanceProcAddr, VulkanLoader};
 use std::{
-    ffi::{CStr, c_char, c_void},
+    ffi::{CStr, c_void},
     ptr,
 };
 
@@ -13,7 +13,7 @@ mod calls;
 
 pub(crate) struct Entry {
     _library: VulkanLoader,
-    resolve: unsafe extern "system" fn(*mut c_void, *const c_char) -> *const c_void,
+    resolve: GetInstanceProcAddr,
     fns: GlobalFns,
 }
 pub(crate) struct Instance {
