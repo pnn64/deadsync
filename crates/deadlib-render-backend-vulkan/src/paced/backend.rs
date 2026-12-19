@@ -166,7 +166,9 @@ impl State {
         self.requested = true;
     }
     pub fn capture_frame(&mut self) -> Result<RgbaImage> {
-        self.renderer.take_capture()
+        self.renderer
+            .take_capture()
+            .ok_or_else(|| std::io::Error::other("no native Vulkan screenshot captured").into())
     }
     pub fn draw(
         &mut self,
@@ -185,6 +187,7 @@ impl State {
         if stats.submission != 0 && self.requested {
             self.requested = false;
             if !capture {
+                self.renderer.take_capture();
                 deadlib_log::warn!("Vulkan surface does not support screenshots");
             }
         }

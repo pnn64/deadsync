@@ -185,8 +185,6 @@ struct ClearResources {
     commands: Vec<SlotCommands>,
     readback: Option<Readback>,
     depth: Option<Image>,
-    #[cfg(feature = "offline-screenshot")]
-    offline_targets: Option<Vec<offline_screenshot::ScreenshotTarget>>,
 }
 impl ClearResources {
     fn new(ctx: Arc<Context>, sc: &Swapchain, with_depth: bool) -> Result<Self> {
@@ -198,8 +196,6 @@ impl ClearResources {
             commands: Vec::new(),
             readback: None,
             depth: None,
-            #[cfg(feature = "offline-screenshot")]
-            offline_targets: None,
         };
         let device = r.ctx.device();
         let cfg = sc.config;
@@ -499,8 +495,6 @@ impl ClearResources {
 }
 impl Drop for ClearResources {
     fn drop(&mut self) {
-        #[cfg(feature = "offline-screenshot")]
-        self.offline_targets.take();
         unsafe {
             let device = self.ctx.device();
             let _ = device.device_wait_idle();
@@ -599,8 +593,7 @@ impl NativeClear {
             self.suspended = true;
             return Ok(());
         }
-        #[cfg(feature = "offline-screenshot")]
-        self.drain_offline_screenshots()?;
+        self.drain_before_resource_clear()?;
         self.suspended = true;
         self.ctx.wait_idle()?;
         let completed = self.queue.poll_completed()?;
@@ -609,9 +602,7 @@ impl NativeClear {
             scene.collect_assets(self.queue.last(), completed);
             scene.collect_retired(completed);
         }
-        self.resources.take();
-        #[cfg(feature = "offline-screenshot")]
-        self.reset_offline_screenshots();
+        self.clear_resources();
         if !self.ctx.has_surface() {
             self.sc.take();
             self.ctx.recreate_surface()?;
@@ -687,12 +678,23 @@ impl NativeClear {
         vsync: bool,
         policy: PresentModePolicy,
     ) -> Result<()> {
+        self.drain_before_resource_clear()?;
         self.suspended = true;
         self.ctx.wait_idle()?;
-        self.resources.take();
+        self.clear_resources();
         self.sc.take();
         self.ctx.recreate_surface()?;
         self.configure_scene(extent, vsync, policy, &[])
+    }
+    fn drain_before_resource_clear(&mut self) -> Result<()> {
+        #[cfg(feature = "offline-screenshot")]
+        self.drain_offline_screenshots()?;
+        Ok(())
+    }
+    fn clear_resources(&mut self) {
+        #[cfg(feature = "offline-screenshot")]
+        self.offline_screenshots.clear_targets();
+        self.resources.take();
     }
     pub(super) fn window_extent(&self) -> vk::Extent2D {
         self.ctx.window_extent()
@@ -787,11 +789,8 @@ impl NativeClear {
             .as_ref()
             .is_some_and(|resources| resources.readback.is_some())
     }
-    pub(super) fn take_capture(&mut self) -> Result<RgbaImage> {
-        if let Some(image) = self.captured.take() {
-            return Ok(image);
-        }
-        Err("no native Vulkan screenshot captured".into())
+    pub(super) fn take_capture(&mut self) -> Option<RgbaImage> {
+        self.captured.take()
     }
     pub(super) fn draw_app(
         &mut self,
@@ -1038,7 +1037,7 @@ impl NativeClear {
 impl Drop for NativeClear {
     fn drop(&mut self) {
         let _ = self.ctx.wait_idle();
-        self.resources.take();
+        self.clear_resources();
         self.sc.take();
         self.scene.take();
     }

@@ -1,7 +1,6 @@
 use super::Image;
 use super::{
-    AppLookup, ClearResources, Context, Lookup, NativeClear, Readback, Result, Stats,
-    TextureLookup, TextureUpdate,
+    AppLookup, Context, Lookup, NativeClear, Readback, Result, Stats, TextureLookup, TextureUpdate,
 };
 use crate::vk;
 use deadlib_image::RgbaImage;
@@ -226,9 +225,41 @@ impl Drop for ScreenshotTarget {
 
 #[derive(Default)]
 pub(super) struct CaptureState {
+    targets: Option<Vec<ScreenshotTarget>>,
     ready: VecDeque<RgbaImage>,
     pending: VecDeque<PendingScreenshot>,
     next_target: usize,
+}
+
+impl CaptureState {
+    fn ensure_targets(
+        &mut self,
+        ctx: Arc<Context>,
+        pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        depth: Option<vk::ImageView>,
+    ) -> Result<()> {
+        if self.targets.is_none() {
+            let mut targets = Vec::with_capacity(CAPTURE_QUEUE_DEPTH);
+            for _ in 0..CAPTURE_QUEUE_DEPTH {
+                targets.push(ScreenshotTarget::new(
+                    Arc::clone(&ctx),
+                    pass,
+                    extent,
+                    format,
+                    depth,
+                )?);
+            }
+            self.targets = Some(targets);
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_targets(&mut self) {
+        self.targets.take();
+        self.next_target = 0;
+    }
 }
 
 struct PendingScreenshot {
@@ -264,34 +295,7 @@ impl Readback {
     }
 }
 
-impl ClearResources {
-    pub(super) fn ensure_offline_targets(
-        &mut self,
-        extent: vk::Extent2D,
-        format: vk::Format,
-    ) -> Result<()> {
-        if self.offline_targets.is_none() {
-            let mut targets = Vec::with_capacity(CAPTURE_QUEUE_DEPTH);
-            for _ in 0..CAPTURE_QUEUE_DEPTH {
-                targets.push(ScreenshotTarget::new(
-                    Arc::clone(&self.ctx),
-                    self.pass,
-                    extent,
-                    format,
-                    self.depth.as_ref().map(|image| image.view),
-                )?);
-            }
-            self.offline_targets = Some(targets);
-        }
-        Ok(())
-    }
-}
-
 impl NativeClear {
-    pub(super) fn reset_offline_screenshots(&mut self) {
-        self.offline_screenshots.next_target = 0;
-    }
-
     pub(in crate::paced) fn take_offline_capture(&mut self) -> Result<RgbaImage> {
         if let Some(image) = self.offline_screenshots.ready.pop_front() {
             return Ok(image);
@@ -348,10 +352,17 @@ impl NativeClear {
         let extent = sc.config.extent;
         let format = sc.config.format;
         let target_index = self.offline_screenshots.next_target;
-        self.resources
-            .as_mut()
-            .ok_or("Vulkan resources unavailable")?
-            .ensure_offline_targets(extent, format)?;
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or("Vulkan resources unavailable")?;
+        self.offline_screenshots.ensure_targets(
+            Arc::clone(&resources.ctx),
+            resources.pass,
+            extent,
+            format,
+            resources.depth.as_ref().map(|image| image.view),
+        )?;
         while self
             .offline_screenshots
             .pending
@@ -367,12 +378,11 @@ impl NativeClear {
             .1
             .ensure_slots(CAPTURE_QUEUE_DEPTH)?;
         let target_last = self
-            .resources
+            .offline_screenshots
+            .targets
             .as_ref()
-            .unwrap()
-            .offline_targets
-            .as_ref()
-            .unwrap()[target_index]
+            .and_then(|targets| targets.get(target_index))
+            .ok_or("offline screenshot target unavailable")?
             .last_submission();
         if target_last > self.queue.completed() && !self.queue.wait(target_last, u64::MAX)? {
             return Err("offline screenshot slot wait timed out".into());
@@ -381,12 +391,11 @@ impl NativeClear {
         self.completion.observe(completed);
         let (command, image, framebuffer) = {
             let target = &self
-                .resources
-                .as_mut()
-                .unwrap()
-                .offline_targets
-                .as_mut()
-                .unwrap()[target_index];
+                .offline_screenshots
+                .targets
+                .as_ref()
+                .and_then(|targets| targets.get(target_index))
+                .ok_or("offline screenshot target unavailable")?;
             let command = target.begin()?;
             (command, target.image(), target.framebuffer())
         };
@@ -420,12 +429,11 @@ impl NativeClear {
                 )),
                 lookup,
             ));
-        self.resources
+        self.offline_screenshots
+            .targets
             .as_ref()
-            .unwrap()
-            .offline_targets
-            .as_ref()
-            .unwrap()[target_index]
+            .and_then(|targets| targets.get(target_index))
+            .ok_or("offline screenshot target unavailable")?
             .finish(command)?;
         unsafe {
             self.ctx.device().end_command_buffer(command)?;
@@ -449,12 +457,11 @@ impl NativeClear {
             scene.submitted_assets(submission);
             scene.collect_assets(self.queue.last(), self.queue.completed());
         }
-        self.resources
+        self.offline_screenshots
+            .targets
             .as_mut()
-            .unwrap()
-            .offline_targets
-            .as_mut()
-            .unwrap()[target_index]
+            .and_then(|targets| targets.get_mut(target_index))
+            .ok_or("offline screenshot target unavailable")?
             .set_last_submission(submission);
         self.offline_screenshots
             .pending
@@ -491,9 +498,9 @@ impl NativeClear {
         let completed = self.queue.poll_completed()?;
         self.completion.observe(completed);
         let targets = self
-            .resources
+            .offline_screenshots
+            .targets
             .as_ref()
-            .and_then(|resources| resources.offline_targets.as_ref())
             .ok_or("offline screenshot resources unavailable")?;
         let image = targets
             .get(pending.target)
