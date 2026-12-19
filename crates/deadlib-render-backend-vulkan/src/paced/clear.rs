@@ -100,10 +100,6 @@ impl Readback {
         extent: vk::Extent2D,
         expect_uniform: bool,
     ) -> Result<((u64, [u8; 4]), RgbaImage)> {
-        let bgra = matches!(
-            format,
-            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-        );
         let device = self.ctx.device();
         // Caller has waited for the submission which copied this buffer.
         let address = unsafe {
@@ -120,6 +116,10 @@ impl Readback {
             }
         }
         let data = unsafe { std::slice::from_raw_parts(address.cast::<u8>(), self.bytes) };
+        let bgra = matches!(
+            format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        );
         let mut first = [0; 4];
         let mut hash = 0xcbf29ce484222325u64;
         let mut uniform = true;
