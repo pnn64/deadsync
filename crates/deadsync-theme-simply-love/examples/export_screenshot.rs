@@ -7,13 +7,7 @@ mod export_menus;
 mod export_support;
 
 use export_support::{PRESETS, Result};
-use std::{
-    collections::HashSet,
-    ffi::OsString,
-    path::Path,
-    process::Command,
-    time::Instant,
-};
+use std::{collections::HashSet, ffi::OsString, path::Path, process::Command, time::Instant};
 
 const HELP: &str = "\
 Export Simply Love screenshots from one executable.
@@ -27,7 +21,7 @@ python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example 
   --help          Show this help
 
 Available presets: vga, svga, xga, 5-4, square, 16-10, 720p, ultrawide,
-uwqhd, portrait-9-16, portrait-10-16.";
+uwqhd, and portrait-9-16";
 
 struct RgbaSurfacePreference(Option<OsString>);
 

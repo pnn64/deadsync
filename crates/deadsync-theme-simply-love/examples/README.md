@@ -39,7 +39,7 @@ python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example 
 
 `--preset` may be repeated. If no preset is specified, all built-in presets are
 used. Available presets: `vga`, `svga`, `xga`, `5-4`, `square`, `16-10`,
-`720p`, `ultrawide`, `uwqhd`, `portrait-9-16`, and `portrait-10-16`. The viewer
+`720p`, `ultrawide`, `uwqhd`, and `portrait-9-16`. The viewer
 includes every expected image link; a missing PNG appears as a broken image.
 
 ### Output

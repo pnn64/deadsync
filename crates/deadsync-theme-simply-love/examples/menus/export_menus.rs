@@ -88,7 +88,7 @@ python tools/reference-tests/run.py run -p deadsync-theme-simply-love --example 
   --help          Show this help
 
 Available presets: vga, svga, xga, 5-4, square, 16-10, 720p, ultrawide,
-uwqhd, portrait-9-16, portrait-10-16.";
+uwqhd, and portrait-9-16.";
 
 struct Options {
     sizes: Vec<Size>,
