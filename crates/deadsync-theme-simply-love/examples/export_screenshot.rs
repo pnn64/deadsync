@@ -3,7 +3,7 @@
 mod export_gameplay;
 #[path = "menus/export_menus.rs"]
 mod export_menus;
-#[path = "export_support.rs"]
+#[path = "support/export_support.rs"]
 mod export_support;
 
 use export_support::{PRESETS, Result};
