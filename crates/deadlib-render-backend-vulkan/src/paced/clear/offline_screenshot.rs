@@ -268,11 +268,7 @@ struct PendingScreenshot {
 }
 
 impl Readback {
-    pub(super) fn snapshot_image(
-        &self,
-        format: vk::Format,
-        extent: vk::Extent2D,
-    ) -> Result<RgbaImage> {
+    fn snapshot_image(&self, format: vk::Format, extent: vk::Extent2D) -> Result<RgbaImage> {
         let device = self.ctx.device();
         let address = unsafe {
             device.map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?

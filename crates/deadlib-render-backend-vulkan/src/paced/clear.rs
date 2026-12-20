@@ -31,15 +31,15 @@ fn color_range() -> vk::ImageSubresourceRange {
         .layer_count(1)
 }
 
-pub(super) struct Readback {
+struct Readback {
     ctx: Arc<Context>,
-    pub(super) buffer: vk::Buffer,
+    buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     bytes: usize,
     coherent: bool,
 }
 impl Readback {
-    pub(super) fn new(ctx: Arc<Context>, width: u32, height: u32) -> Result<Self> {
+    fn new(ctx: Arc<Context>, width: u32, height: u32) -> Result<Self> {
         let bytes = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
@@ -94,7 +94,7 @@ impl Readback {
         unsafe { device.bind_buffer_memory(r.buffer, r.memory, 0)? };
         Ok(r)
     }
-    pub(super) fn snapshot(
+    fn snapshot(
         &self,
         format: vk::Format,
         extent: vk::Extent2D,
