@@ -145,6 +145,8 @@ pub use update::{
     sync_refresh_rate, sync_show_stats_mode, sync_song_packs, sync_translated_titles,
     sync_video_renderer, sync_vsync, update,
 };
+#[cfg(feature = "reference-tests")]
+pub use self::{state::SubmenuKind, update::open_submenu};
 
 #[inline(always)]
 fn queue_sfx(state: &mut State, path: &'static str) {

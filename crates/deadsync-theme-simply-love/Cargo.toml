@@ -8,12 +8,14 @@ license = "GPL-3.0"
 
 [features]
 test-support = ["deadsync-song-lua/test-support"]
+offline-screenshot = ["deadlib-render/offline-screenshot"]
 
 [[package.metadata.reference.example]]
-name = "export_gameplay"
-path = "examples/gameplay/export_gameplay.rs"
+name = "export_screenshot"
+path = "examples/export_screenshot.rs"
 harness = false
 test = false
+required-features = ["offline-screenshot", "reference-tests"]
 
 [dependencies]
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }

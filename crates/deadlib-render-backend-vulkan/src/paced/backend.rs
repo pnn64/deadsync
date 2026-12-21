@@ -14,6 +14,10 @@ use deadlib_render_core::{
 use deadlib_window::window::Window;
 use std::sync::Arc;
 
+#[cfg(feature = "offline-screenshot")]
+#[path = "backend/offline_screenshot.rs"]
+mod offline_screenshot;
+
 pub struct State {
     renderer: NativeClear,
     size: vk::Extent2D,
@@ -230,7 +234,7 @@ fn rgba_data(image: &RgbaImage) -> PixelData<'_> {
 fn draw_stats(s: Stats) -> DrawStats {
     let us = |ns: u64| (ns / 1000).min(u32::MAX as u64) as u32;
     DrawStats {
-        present_deferred: false,
+        present_deferred: s.present_deferred,
         vertices: s.vertices,
         acquire_us: us(s.acquire_ns),
         submit_us: us(s.submit_ns),

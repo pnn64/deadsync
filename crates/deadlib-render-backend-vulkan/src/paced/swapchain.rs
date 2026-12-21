@@ -13,6 +13,20 @@ use deadlib_render_core::{
 use std::sync::Arc;
 
 const ACQUIRE_TIMEOUT_NS: u64 = 1_000_000_000;
+#[cfg(feature = "offline-screenshot")]
+const SURFACE_PREFERENCES: [vk::Format; 4] = [
+    vk::Format::R8G8B8A8_UNORM,
+    vk::Format::B8G8R8A8_UNORM,
+    vk::Format::R8G8B8A8_SRGB,
+    vk::Format::B8G8R8A8_SRGB,
+];
+#[cfg(not(feature = "offline-screenshot"))]
+const SURFACE_PREFERENCES: [vk::Format; 4] = [
+    vk::Format::B8G8R8A8_UNORM,
+    vk::Format::R8G8B8A8_UNORM,
+    vk::Format::B8G8R8A8_SRGB,
+    vk::Format::R8G8B8A8_SRGB,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Acquired {
@@ -220,13 +234,7 @@ pub(super) fn surface_contract(
     if formats.is_empty() {
         return Err("no reference-compatible surface format/color space".into());
     }
-    let preferred = [
-        vk::Format::B8G8R8A8_UNORM,
-        vk::Format::R8G8B8A8_UNORM,
-        vk::Format::B8G8R8A8_SRGB,
-        vk::Format::R8G8B8A8_SRGB,
-    ];
-    let format = surface_policy::choose_format(&formats, &preferred, |f| {
+    let format = surface_policy::choose_format(&formats, &SURFACE_PREFERENCES, |f| {
         matches!(f, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB)
     });
     let color_space = auto_color_space(format, pairs).unwrap();
@@ -716,6 +724,10 @@ mod tests {
             vk::PresentModeKHR::MAILBOX,
             vk::PresentModeKHR::IMMEDIATE,
         ];
+        #[cfg(feature = "offline-screenshot")]
+        let expected_format = vk::Format::R8G8B8A8_UNORM;
+        #[cfg(not(feature = "offline-screenshot"))]
+        let expected_format = vk::Format::B8G8R8A8_UNORM;
         for (vsync, policy, expected) in [
             (true, PresentModePolicy::Mailbox, vk::PresentModeKHR::FIFO),
             (
@@ -732,7 +744,7 @@ mod tests {
             let cfg =
                 choose_config(caps, &pairs, &modes, caps.current_extent, vsync, policy).unwrap();
             assert_eq!(cfg.requested_images, 2);
-            assert_eq!(cfg.format, vk::Format::B8G8R8A8_UNORM);
+            assert_eq!(cfg.format, expected_format);
             assert_eq!(cfg.mode, expected);
             assert_eq!(cfg.alpha, vk::CompositeAlphaFlagsKHR::OPAQUE);
             assert_eq!(cfg.acquire_fence, cfg!(target_os = "windows") && vsync);
