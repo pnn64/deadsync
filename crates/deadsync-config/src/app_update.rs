@@ -637,6 +637,10 @@ pub fn set_global_offset_seconds(cfg: &mut Config, offset: f32) -> bool {
     set_f32_if_changed(&mut cfg.global_offset_seconds, offset)
 }
 
+pub fn set_fast_note_rendering(cfg: &mut Config, enabled: bool) -> bool {
+    set_if_changed(&mut cfg.fast_note_rendering, enabled)
+}
+
 pub fn set_vsync(cfg: &mut Config, enabled: bool) -> bool {
     set_if_changed(&mut cfg.vsync, enabled)
 }

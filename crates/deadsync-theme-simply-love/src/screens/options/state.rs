@@ -771,6 +771,12 @@ pub fn init(view: OptionsInitView) -> State {
     set_choice_by_id(
         &mut state.sub[SubmenuKind::Graphics].choice_indices,
         GRAPHICS_OPTIONS_ROWS,
+        SubRowId::FastNoteRendering,
+        yes_no_choice_index(cfg.fast_note_rendering),
+    );
+    set_choice_by_id(
+        &mut state.sub[SubmenuKind::Graphics].choice_indices,
+        GRAPHICS_OPTIONS_ROWS,
         SubRowId::ShowStats,
         cfg.show_stats_mode.min(3) as usize,
     );

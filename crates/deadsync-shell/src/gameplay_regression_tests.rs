@@ -11349,6 +11349,11 @@ return Def.ActorFrame{}
             if !(34.6..42.9).contains(&beat) {
                 continue;
             }
+            let update = sample["update_sequence"].as_u64().unwrap();
+            assert!(
+                state["native_draw_sequence"].as_u64().unwrap() < native_pad_order[&update],
+                "native taps draw before the foreground pad at beat {beat}"
+            );
             let clip: Vec<f64> = serde_json::from_value(state["anchors_clip"][0].clone()).unwrap();
             let point = [
                 ((1.0 + clip[0] / clip[3]) * 427.0) as f32,
@@ -11475,6 +11480,17 @@ return Def.ActorFrame{}
                     }).unwrap_or_else(|| panic!("foreground pad model is drawn at beat {beat}"));
                     assert!(last_receptor < first_pad,
                         "Player Z must not raise receptors above the pad at beat {beat}: receptor op {last_receptor}, pad op {first_pad}");
+                    // The pad draws last. Only depth written by nearer tap Models
+                    // can keep them visible when the platform covers their pixels.
+                    let first_tap = frame.ops.iter().position(|op| {
+                        matches!(op, DrawOp::TexturedMesh(run) if tap_handles.contains(&run.texture_handle))
+                    }).expect("tap mesh in native tap frame");
+                    assert!(first_tap < first_pad, "taps must precede the pad at beat {beat}");
+                    assert!(matches!(frame.ops[first_pad], DrawOp::TexturedMesh(run) if run.depth_test),
+                        "pad must test tap depth at beat {beat}");
+                    assert!(!frame.ops[first_tap + 1..=first_pad].iter().any(|op| {
+                        matches!(op, DrawOp::TexturedMesh(run) if run.clear_depth)
+                    }), "tap depth was cleared before the pad at beat {beat}");
                     let mut receptor_points: Vec<[f32; 3]> = Vec::new();
                     for op in &frame.ops {
                         let DrawOp::Sprite(run) = op else { continue };
@@ -11510,6 +11526,7 @@ return Def.ActorFrame{}
                         if !tap_handles.contains(&run.texture_handle) {
                             continue;
                         }
+                        assert!(run.depth_write, "tap must write depth at beat {beat}");
                         let camera = frame.cameras.get(run.camera as usize).copied()
                             .unwrap_or_else(|| metrics.projection());
                         for instance in &frame.tmesh_instances[run.instance_start as usize
@@ -11546,6 +11563,13 @@ return Def.ActorFrame{}
                         // With the captured FastNoteRendering setting, Model depth
                         // survives until the pad draw and keeps nearer taps visible.
                         assert!(pixels > 100, "thrown notes must remain visible at beat {beat}");
+                        // Repeat the same frame with ITGmania's per-tap clear.
+                        // The platform should now cover the landing arrows.
+                        state.stage.gameplay.setup.config.fast_note_rendering = false;
+                        let isolated = capture.capture_named(&mut state, &metrics, *beat, "dyscontrolled-off");
+                        state.stage.gameplay.setup.config.fast_note_rendering = true;
+                        assert!(pixels > isolated + 100,
+                            "expected more visible tap pixels with shared depth at beat {beat}, on {pixels}, off {isolated}");
                         next_capture += 1;
                     }
                     compared += 1;

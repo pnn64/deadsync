@@ -41,6 +41,9 @@ pub(super) fn execute_options(
         }
         Request::LogLevel(level) => config::runtime_update::update_log_level(level),
         Request::LogToFile(enabled) => config::runtime_update::update_log_to_file(enabled),
+        Request::FastNoteRendering(enabled) => {
+            config::runtime_update::update_fast_note_rendering(enabled)
+        }
         Request::GfxDebug(enabled) => config::runtime_update::update_gfx_debug(enabled),
         #[cfg(target_os = "windows")]
         Request::WindowsPadBackend(backend) => {

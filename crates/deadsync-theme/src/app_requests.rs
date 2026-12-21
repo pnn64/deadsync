@@ -679,6 +679,7 @@ pub enum OptionsConfigRequest {
     Language(LanguageFlag),
     LogLevel(LogLevel),
     LogToFile(bool),
+    FastNoteRendering(bool),
     GfxDebug(bool),
     #[cfg(target_os = "windows")]
     WindowsPadBackend(WindowsPadBackend),

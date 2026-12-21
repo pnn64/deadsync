@@ -2818,6 +2818,32 @@ fn lights_items_match_rows() {
 }
 
 #[test]
+fn graphics_fast_note_rendering_uses_saved_value_and_updates_both_ways() {
+    let assets = AssetManager::new();
+    let kind = SubmenuKind::Graphics;
+    for initial in [false, true] {
+        let mut state = init_with_config(config::app_config::Config {
+            fast_note_rendering: initial,
+            ..Default::default()
+        });
+        state.view = OptionsView::Submenu(kind);
+        let row = select_visible_row(&mut state, kind, SubRowId::FastNoteRendering);
+        assert_eq!(GRAPHICS_OPTIONS_ITEMS[row].id, ItemId::GfxFastNoteRendering);
+        assert_eq!(state.sub[kind].cursor_indices[row], usize::from(initial));
+        let effect = apply_submenu_choice_delta(&mut state, &assets, 1, NavWrap::Wrap);
+        assert!(matches!(
+            effect,
+            Some(ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::Config(
+                crate::SimplyLoveConfigRequest::Options(
+                    crate::SimplyLoveOptionsConfigRequest::FastNoteRendering(enabled)
+                )
+            ))) if enabled != initial
+        ));
+        assert_eq!(state.sub[kind].cursor_indices[row], usize::from(!initial));
+    }
+}
+
+#[test]
 fn graphics_hide_cursor_item_matches_row() {
     let row_idx = row_position(GRAPHICS_OPTIONS_ROWS, SubRowId::HideMouseCursor)
         .expect("hide cursor row should exist");

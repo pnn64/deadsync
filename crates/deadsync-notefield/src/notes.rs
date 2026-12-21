@@ -49,6 +49,7 @@ pub(crate) struct NoteLayerRequest<'a, S> {
 /// Renderer-neutral inputs for one mine's authored layers and optional fallback gradient.
 /// Slot lookup and size calculation remain owned by the concrete theme adapter.
 pub(crate) struct MineLayerRequest<'a, S> {
+    pub fast_note_rendering: bool,
     pub layers: &'a [S],
     pub bindings: Option<CachedLayerSlice<'a>>,
     pub bindings_after_gradient: Option<CachedLayerSlice<'a>>,
@@ -279,7 +280,10 @@ pub(crate) fn compose_flat_mine_layers<S, F, Z>(
             sprite_source,
         );
     });
-    isolate_note_depth(&mut draws[mine_start..]);
+    // ITGmania draws mines through DrawTap, with the same conditional Z clear.
+    if !request.fast_note_rendering {
+        isolate_note_depth(&mut draws[mine_start..]);
+    }
 }
 
 /// Keep the depth of all materials and glow passes within a single note,
@@ -1991,6 +1995,7 @@ mod tests {
         gradient_slot: Option<&'a GlowSlot>,
     ) -> MineLayerRequest<'a, GlowSlot> {
         MineLayerRequest {
+            fast_note_rendering: false,
             layers,
             bindings: None,
             bindings_after_gradient: None,
@@ -2312,6 +2317,28 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fast_note_rendering_preserves_depth_across_mine_models() {
+        let layers = [GlowSlot::model()];
+        let mut request = mine_request(&layers, None);
+        request.fast_note_rendering = true;
+        let mut draws = Vec::new();
+        compose_flat_mine_layers(
+            &mut draws,
+            &mut ModelMeshCache::default(),
+            request,
+            &|_| [64.0; 2],
+            &|slot| SpriteSource::Texture(slot.texture.clone()),
+        );
+        assert!(!draws.is_empty());
+        for draw in draws {
+            let FlatDraw::TexturedMesh(mesh) = draw else {
+                panic!("mine mesh")
+            };
+            assert!(mesh.depth_test && !mesh.clear_depth && !mesh.clear_depth_after);
         }
     }
 

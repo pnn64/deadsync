@@ -46,6 +46,7 @@ pub enum SubRowId {
     PresentMode,
     MaxFps,
     MaxFpsValue,
+    FastNoteRendering,
     ShowStats,
     ValidationLayers,
     HighDpi,

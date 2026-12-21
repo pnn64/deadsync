@@ -461,6 +461,13 @@ pub(super) fn apply_submenu_choice_delta(
         {
             seed_max_fps_value_choice(state, 0);
         }
+        if row.id == SubRowId::FastNoteRendering {
+            action = Some(options_config_effect(
+                crate::SimplyLoveOptionsConfigRequest::FastNoteRendering(yes_no_from_choice(
+                    new_index,
+                )),
+            ));
+        }
         if row.id == SubRowId::ShowStats {
             let mode = new_index.min(3) as u8;
             action = Some(ThemeEffect::Runtime(

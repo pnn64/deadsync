@@ -1453,6 +1453,7 @@ fn compose_visible_notes<S, F>(
                     flat_draws,
                     model_cache,
                     MineLayerRequest {
+                        fast_note_rendering: request.fast_note_rendering,
                         layers: mine_layers,
                         bindings: mine_bindings,
                         bindings_after_gradient: mine_bindings_after_gradient,

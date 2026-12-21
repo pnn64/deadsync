@@ -100,6 +100,15 @@ pub(in crate::screens::options) const GRAPHICS_OPTIONS_ROWS: &[SubRow] = &[
         inline: false,
     },
     SubRow {
+        id: SubRowId::FastNoteRendering,
+        label: lookup_key("OptionsGraphics", "FastNoteRendering"),
+        choices: &[
+            localized_choice("Common", "Off"),
+            localized_choice("Common", "On"),
+        ],
+        inline: true,
+    },
+    SubRow {
         id: SubRowId::ShowStats,
         label: lookup_key("OptionsGraphics", "ShowStats"),
         choices: &[
@@ -236,6 +245,14 @@ pub(in crate::screens::options) const GRAPHICS_OPTIONS_ITEMS: &[Item] = &[
         help: &[HelpEntry::Paragraph(lookup_key(
             "OptionsGraphicsHelp",
             "MaxFpsValueHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::GfxFastNoteRendering,
+        name: lookup_key("OptionsGraphics", "FastNoteRendering"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsGraphicsHelp",
+            "FastNoteRenderingHelp",
         ))],
     },
     Item {

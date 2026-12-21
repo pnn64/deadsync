@@ -111,6 +111,7 @@ update_config_fn!(pub fn update_global_offset(offset: f32) => set_global_offset_
 update_config_fn!(pub fn update_visual_delay_seconds(delay: f32) => set_visual_delay_seconds);
 update_config_fn!(pub fn update_note_scroll_clock(clock: NoteScrollClock) => set_note_scroll_clock);
 update_config_fn!(pub fn update_song_lua_mode(mode: SongLuaMode) => set_song_lua_mode);
+update_config_fn!(pub fn update_fast_note_rendering(enabled: bool) => set_fast_note_rendering);
 update_config_fn!(pub fn update_vsync(enabled: bool) => set_vsync);
 update_config_fn!(pub fn update_max_fps(max_fps: u16) => set_max_fps);
 update_config_fn!(pub fn update_present_mode_policy(mode: PresentModePolicy) => set_present_mode_policy);
