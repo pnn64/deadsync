@@ -15,7 +15,7 @@ name = "export_screenshot"
 path = "examples/export_screenshot.rs"
 harness = false
 test = false
-required-features = ["offline-screenshot"]
+required-features = ["offline-screenshot", "reference-tests"]
 
 [dependencies]
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }

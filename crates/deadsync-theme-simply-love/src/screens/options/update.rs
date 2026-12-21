@@ -248,6 +248,7 @@ fn open_submenu_now(state: &mut State, kind: SubmenuKind) {
     clear_render_cache(state);
 }
 
+#[cfg(feature = "reference-tests")]
 pub fn open_submenu(state: &mut State, kind: SubmenuKind) {
     open_submenu_now(state, kind);
 }

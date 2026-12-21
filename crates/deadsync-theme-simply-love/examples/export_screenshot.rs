@@ -7,7 +7,7 @@ mod export_menus;
 mod export_support;
 
 use export_support::{PRESETS, Result};
-use std::{collections::HashSet, ffi::OsString, path::Path, process::Command, time::Instant};
+use std::{collections::HashSet, path::Path, process::Command, time::Instant};
 
 const HELP: &str = "\
 Export Simply Love screenshots from one executable.
@@ -22,32 +22,6 @@ python tools/reference-tests/run.py run -p deadsync-theme-simply-love --features
 Available presets: vga, svga, xga, 5-4, square, 16-10, 720p, ultrawide,
 uwqhd, and portrait-9-16";
 
-struct RgbaSurfacePreference(Option<OsString>);
-
-impl RgbaSurfacePreference {
-    fn enable() -> Self {
-        let previous = std::env::var_os("DEADLIB_NATIVE_PREFER_RGBA_SURFACE");
-        // SAFETY: the exporter sets this before starting worker threads and
-        // restores it after all export work, including child processes, finishes.
-        unsafe {
-            std::env::set_var("DEADLIB_NATIVE_PREFER_RGBA_SURFACE", "1");
-        }
-        Self(previous)
-    }
-}
-
-impl Drop for RgbaSurfacePreference {
-    fn drop(&mut self) {
-        // SAFETY: the exporter has joined its worker threads before this guard drops.
-        unsafe {
-            match &self.0 {
-                Some(value) => std::env::set_var("DEADLIB_NATIVE_PREFER_RGBA_SURFACE", value),
-                None => std::env::remove_var("DEADLIB_NATIVE_PREFER_RGBA_SURFACE"),
-            }
-        }
-    }
-}
-
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     let mode = match args.first().map(String::as_str) {
@@ -61,7 +35,6 @@ fn main() -> Result<()> {
         }
         _ => "all".to_owned(),
     };
-    let _rgba_surface_preference = RgbaSurfacePreference::enable();
     match mode.as_str() {
         "menus" | "export_menus" => export_menus::run(args),
         "gameplay" | "export_gameplay" => export_gameplay::run(args),

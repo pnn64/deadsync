@@ -348,6 +348,10 @@ impl NativeClear {
         let extent = sc.config.extent;
         let format = sc.config.format;
         let target_index = self.offline_screenshots.next_target;
+        // Swapchain frames and captures track completion independently. Keep their
+        // mapped uploads disjoint until the swapchain is rebuilt at device idle.
+        let first_capture_slot = sc.images.len();
+        let scene_slot = first_capture_slot + target_index;
         let resources = self
             .resources
             .as_ref()
@@ -372,7 +376,7 @@ impl NativeClear {
             .as_mut()
             .ok_or("Vulkan scene unavailable")?
             .1
-            .ensure_slots(CAPTURE_QUEUE_DEPTH)?;
+            .ensure_slots(first_capture_slot + CAPTURE_QUEUE_DEPTH)?;
         let target_last = self
             .offline_screenshots
             .targets
@@ -398,7 +402,7 @@ impl NativeClear {
         let (prepare, upload, storage) = {
             let scene = &mut self.scene.as_mut().ok_or("Vulkan scene unavailable")?.1;
             scene.collect_assets(self.queue.last(), self.queue.completed());
-            scene.prepare(target_index, frame)?
+            scene.prepare(scene_slot, frame)?
         };
         stats.prepare_ns += prepare;
         stats.upload_ns += upload;
@@ -408,7 +412,7 @@ impl NativeClear {
                 .as_mut()
                 .ok_or("Vulkan scene unavailable")?
                 .1
-                .record_main_updates(command, target_index, updates, upload_bytes)?;
+                .record_main_updates(command, scene_slot, updates, upload_bytes)?;
         }
         let record_started = Instant::now();
         stats.vertices = stats
@@ -417,7 +421,7 @@ impl NativeClear {
                 command,
                 image,
                 framebuffer,
-                target_index,
+                scene_slot,
                 extent,
                 Some((
                     &self.scene.as_ref().ok_or("Vulkan scene unavailable")?.1,

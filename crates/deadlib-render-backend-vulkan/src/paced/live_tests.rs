@@ -772,6 +772,20 @@ fn native_application_texture_lifecycle() {
     assert_eq!((live, retired, batches), (2, 1, 1));
     state.resize(96, 96);
     let before = capture(&mut state, &textures);
+    #[cfg(feature = "offline-screenshot")]
+    {
+        // Wrap the capture queue while presenting different sprite data on the same backend.
+        const CAPTURES: usize = 12;
+        let mut other = frame.clone();
+        other.sprite_instances[0].tint = [0.0; 4];
+        for _ in 0..CAPTURES {
+            state.draw_screenshot_offline(&frame, &textures).unwrap();
+            state.draw(&other, &textures, false).unwrap();
+        }
+        for _ in 0..CAPTURES {
+            assert_eq!(state.capture_screenshot_offline().unwrap(), before);
+        }
+    }
     // Recreate the actual platform VkSurfaceKHR on the same device. Existing
     // texture tokens, pending updates, AFT storage and fallback remain valid.
     state

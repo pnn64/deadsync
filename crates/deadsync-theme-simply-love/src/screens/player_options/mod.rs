@@ -37,7 +37,6 @@ mod mount;
 mod noteskins;
 mod pack_options;
 mod pane;
-pub use pane::OptionsPane;
 mod panes;
 mod profile;
 mod render;
@@ -86,6 +85,8 @@ pub use profile::{
     effective_scroll_speed_with_alt, no_cmod_alt_speed_mod_type, scroll_speed_for_mod,
 };
 pub use layout::set_viewport;
+#[cfg(feature = "reference-tests")]
+pub use pane::OptionsPane;
 pub use render::{get_actors, push_actors, push_actors_with_layout};
 pub use row::{FixedStepchart, RowId};
 pub use state::State;
