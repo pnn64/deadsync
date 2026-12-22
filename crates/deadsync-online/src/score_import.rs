@@ -1,10 +1,10 @@
 use crate::{arrowcloud, groovestats};
 use deadsync_profile::Profile;
 use deadsync_score::{
-    ArrowCloudScores, CachedScore, CachedScoreImportResult, GsLampChartStats, ImportedPlayerScore,
-    ScoreBulkImportSummary, ScoreFetchAndCacheInput, ScoreImportEndpoint, ScoreImportProgress,
-    ValidatedScoreImportInput, cached_score_import_result_from_imported, fetch_and_cache_score,
-    log_score_import_event, run_validated_score_import,
+    ArrowCloudScores, CachedScore, CachedScoreImportResult, GsExEvidence, GsLampChartStats,
+    ImportedPlayerScore, ScoreBulkImportSummary, ScoreFetchAndCacheInput, ScoreImportEndpoint,
+    ScoreImportProgress, ValidatedScoreImportInput, cached_score_import_result_from_imported,
+    fetch_and_cache_score, log_score_import_event, run_validated_score_import,
 };
 use std::collections::HashMap;
 use std::error::Error;
@@ -37,7 +37,7 @@ pub fn fetch_and_store_profile_grade<Stats, StoreScore, StoreMissing>(
 ) -> Result<(), Box<dyn Error + Send + Sync>>
 where
     Stats: Fn(&ImportedPlayerScore) -> Option<GsLampChartStats>,
-    StoreScore: FnMut(CachedScore, &str, bool),
+    StoreScore: FnMut(CachedScore, &str, GsExEvidence),
     StoreMissing: FnOnce(CachedScore),
 {
     let username = profile.score_import_username(endpoint);
@@ -53,8 +53,8 @@ where
                 chart_stats(score)
             })
         },
-        |score, score_proves_nonquint_ex| {
-            store_score(score, username, score_proves_nonquint_ex);
+        |score, score_evidence| {
+            store_score(score, username, score_evidence);
         },
         store_missing,
     )
@@ -75,7 +75,7 @@ pub fn run_profile_score_import_pack_groups<F, C, GsStore, ItlStore, AcStore, St
 where
     F: FnMut(ScoreImportProgress),
     C: Fn() -> bool,
-    GsStore: FnMut(&str, CachedScore, &str, bool),
+    GsStore: FnMut(&str, CachedScore, &str, GsExEvidence),
     ItlStore: FnMut(&str, Option<u32>, Option<u32>),
     AcStore: FnMut(HashMap<String, ArrowCloudScores>),
     Stats: FnMut(&str, &ImportedPlayerScore) -> Option<GsLampChartStats>,
@@ -110,8 +110,8 @@ where
             })
             .map_err(|error| error.to_string())
         },
-        |chart_hash, score, score_proves_nonquint_ex| {
-            store_gs_score(chart_hash, score, username, score_proves_nonquint_ex);
+        |chart_hash, score, score_evidence| {
+            store_gs_score(chart_hash, score, username, score_evidence);
         },
         store_itl_score,
         &mut on_progress,
@@ -138,7 +138,7 @@ where
     F: FnMut(ScoreImportProgress),
     C: Fn() -> bool,
     Collect: FnOnce(ScoreImportEndpoint, &[String], &str, bool) -> Vec<(String, Vec<String>)>,
-    GsStore: FnMut(&str, CachedScore, &str, bool),
+    GsStore: FnMut(&str, CachedScore, &str, GsExEvidence),
     ItlStore: FnMut(&str, Option<u32>, Option<u32>),
     AcStore: FnMut(HashMap<String, ArrowCloudScores>),
     Stats: FnMut(&str, &ImportedPlayerScore) -> Option<GsLampChartStats>,
@@ -172,7 +172,7 @@ pub fn fetch_and_store_active_service_grade<Stats, StoreScore, StoreMissing>(
 ) -> Result<(), Box<dyn Error + Send + Sync>>
 where
     Stats: Fn(&ImportedPlayerScore) -> Option<GsLampChartStats>,
-    StoreScore: FnMut(CachedScore, &str, bool),
+    StoreScore: FnMut(CachedScore, &str, GsExEvidence),
     StoreMissing: FnOnce(CachedScore),
 {
     let endpoint = crate::runtime::active_groovestats_service().score_import_endpoint();
@@ -216,13 +216,13 @@ where
                 only_missing_scores,
             )
         },
-        |chart_hash, score, username, score_proves_nonquint_ex| {
+        |chart_hash, score, username, score_evidence| {
             deadsync_profile::app_runtime::cache_logged_gs_score_for_id(
                 &profile_id,
                 chart_hash,
                 score,
                 username,
-                score_proves_nonquint_ex,
+                score_evidence,
             );
         },
         |chart_hash, itl_self_score, itl_self_rank| {
@@ -266,13 +266,13 @@ pub fn fetch_and_store_grade_from_app_runtime(
             let song_cache = deadsync_simfile::runtime_cache::get_song_cache();
             deadsync_score::imported_score_chart_stats(score, &song_cache, &chart_hash)
         },
-        |score, username, score_proves_nonquint_ex| {
+        |score, username, score_evidence| {
             deadsync_profile::app_runtime::cache_logged_gs_score_for_id(
                 &profile_id,
                 &chart_hash,
                 score,
                 username,
-                score_proves_nonquint_ex,
+                score_evidence,
             );
         },
         |missing_score| {

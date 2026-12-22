@@ -890,7 +890,7 @@ pub fn player_score_import_result_from_api(
             })
             .and_then(leaderboard_entry_score_10000);
         let ex_evidence = GsExEvidence::from_sources(ex_score, entry.comments.as_deref());
-        result.score_proves_nonquint_ex = ex_evidence.proves_nonquint();
+        result.score_evidence = ex_evidence;
         result.score = Some(ImportedPlayerScore {
             score_10000: entry.score,
             comments: entry.comments.take(),
@@ -1671,7 +1671,7 @@ fn cache_submit_success_from_app_runtime(
             update.chart_hash.as_str(),
             update.score,
             update.username.as_str(),
-            update.score_proves_nonquint_ex,
+            update.score_evidence,
         );
     }
 }
@@ -2792,7 +2792,7 @@ pub struct GrooveStatsSubmitCacheUpdate {
     pub chart_hash: String,
     pub username: String,
     pub score: deadsync_score::CachedScore,
-    pub score_proves_nonquint_ex: bool,
+    pub score_evidence: GsExEvidence,
 }
 
 pub fn cache_update_from_submit_success<F>(
@@ -2810,14 +2810,14 @@ where
         f64::from(player.score_10000),
         player.comment.as_str(),
     );
-    let score_proves_nonquint_ex = imported.ex_evidence.proves_nonquint();
+    let score_evidence = imported.ex_evidence;
     let stats = chart_stats(&imported);
     Some(GrooveStatsSubmitCacheUpdate {
         profile_id: profile_id.to_string(),
         chart_hash: player.chart_hash.clone(),
         username: player.username.clone(),
         score: cached_score_from_imported_player_score(imported, stats),
-        score_proves_nonquint_ex,
+        score_evidence,
     })
 }
 
@@ -4596,7 +4596,7 @@ mod tests {
 
         let score = result.score.expect("score");
         assert_eq!(score.ex_evidence.leaderboard_score_10000, Some(9_978.0));
-        assert!(result.score_proves_nonquint_ex);
+        assert!(result.score_evidence.proves_nonquint());
     }
 
     #[cfg(feature = "reference-tests")]

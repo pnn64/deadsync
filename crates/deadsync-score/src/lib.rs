@@ -1027,7 +1027,7 @@ pub fn runtime_cache_gs_score_for_profile(
     chart_hash: &str,
     score: CachedScore,
     username: &str,
-    proves_nonquint_ex: bool,
+    evidence: GsExEvidence,
     fetched_at_ms: i64,
     score_paths: ProfilePathsFn,
 ) -> RuntimeGsScoreCacheResult {
@@ -1035,7 +1035,7 @@ pub fn runtime_cache_gs_score_for_profile(
     let (existing, mut cache_result) =
         runtime_get_gs_score_for_profile(profile_id, chart_hash, score_paths);
     if let Some(existing) = existing
-        && !should_replace_cached_gs_score(&score, &existing, proves_nonquint_ex)
+        && !should_replace_cached_gs_score(&score, &existing, evidence)
     {
         return RuntimeGsScoreCacheResult {
             cache_result,
@@ -1080,7 +1080,7 @@ pub fn runtime_cache_logged_gs_score_for_profile(
     chart_hash: &str,
     score: CachedScore,
     username: &str,
-    proves_nonquint_ex: bool,
+    evidence: GsExEvidence,
     score_paths: ProfilePathsFn,
 ) {
     let result = runtime_cache_gs_score_for_profile(
@@ -1088,7 +1088,7 @@ pub fn runtime_cache_logged_gs_score_for_profile(
         chart_hash,
         score,
         username,
-        proves_nonquint_ex,
+        evidence,
         unix_time_ms_now(),
         score_paths,
     );
@@ -3344,6 +3344,15 @@ pub struct GsCommentCounts {
     pub m: u32,
 }
 
+impl GsCommentCounts {
+    /// Whether the comment lists a judgment that a quad cannot contain.
+    #[inline(always)]
+    #[must_use]
+    pub const fn rules_out_quad(self) -> bool {
+        self.e != 0 || self.g != 0 || self.d != 0 || self.wo != 0 || self.m != 0
+    }
+}
+
 #[must_use]
 pub fn parse_gs_comment_counts(comment: &str) -> GsCommentCounts {
     let mut counts = GsCommentCounts::default();
@@ -3468,6 +3477,8 @@ pub fn gs_ex_scoreboard_is_quint(score_10000: f64) -> bool {
 pub struct GsExEvidence {
     pub leaderboard_score_10000: Option<f64>,
     pub comment_percent: Option<f64>,
+    /// Single-digit white count from a comment that describes a non-quad play.
+    pub non_quad_whites: Option<u8>,
 }
 
 impl GsExEvidence {
@@ -3475,6 +3486,10 @@ impl GsExEvidence {
         Self {
             leaderboard_score_10000,
             comment_percent: comment.and_then(parse_gs_comment_ex_percent),
+            non_quad_whites: comment
+                .map(parse_gs_comment_counts)
+                .filter(|counts| counts.rules_out_quad())
+                .and_then(|counts| single_digit_count(counts.w)),
         }
     }
 
@@ -3504,17 +3519,16 @@ pub fn gs_lamp_judge_count(lamp_index: Option<u8>, comment: Option<&str>) -> Opt
     // - lamp 1 shows #white fantastics
     // - lamp 2 shows #W2
     // - lamp 3 shows #W3
+    // A 100% score can carry the comment of a different play with a better EX
+    // score, so whites only count when the comment can describe a quad.
     let count = match lamp_index {
+        1 if counts.rules_out_quad() => return None,
         1 => counts.w,
         2 => counts.e,
         3 => counts.g,
         _ => return None,
     };
-    if (1..=9).contains(&count) {
-        Some(count as u8)
-    } else {
-        None
-    }
+    single_digit_count(count)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4307,13 +4321,30 @@ pub fn failed_score_override(a: &CachedScore, b: &CachedScore) -> Option<CachedS
 pub fn replaces_stale_quint(
     score: &CachedScore,
     existing: &CachedScore,
-    proves_nonquint_ex: bool,
+    evidence: GsExEvidence,
 ) -> bool {
-    proves_nonquint_ex
+    evidence.proves_nonquint()
         && existing.grade == Grade::Quint
         && existing.lamp_index == Some(0)
         && score.grade == Grade::Tier01
         && score.lamp_index == Some(1)
+        && same_score_10000(cached_score_10000(score), cached_score_10000(existing))
+}
+
+/// Older versions saved the whites of a non-quad comment on the quad lamp.
+/// Only clear a saved count that matches the comment it came from.
+#[inline(always)]
+#[must_use]
+pub fn replaces_stale_quad_count(
+    score: &CachedScore,
+    existing: &CachedScore,
+    evidence: GsExEvidence,
+) -> bool {
+    evidence.non_quad_whites.is_some()
+        && existing.lamp_judge_count == evidence.non_quad_whites
+        && existing.lamp_index == Some(1)
+        && score.lamp_index == Some(1)
+        && score.lamp_judge_count.is_none()
         && same_score_10000(cached_score_10000(score), cached_score_10000(existing))
 }
 
@@ -4322,9 +4353,10 @@ pub fn replaces_stale_quint(
 pub fn should_replace_cached_gs_score(
     score: &CachedScore,
     existing: &CachedScore,
-    proves_nonquint_ex: bool,
+    evidence: GsExEvidence,
 ) -> bool {
-    replaces_stale_quint(score, existing, proves_nonquint_ex)
+    replaces_stale_quint(score, existing, evidence)
+        || replaces_stale_quad_count(score, existing, evidence)
         || failed_score_override(score, existing) == Some(*score)
         || is_better_itg(score, existing)
 }
@@ -4916,7 +4948,7 @@ pub fn local_score_entry_from_stage_summary(
 }
 
 #[inline(always)]
-fn local_lamp_judge_count(count: u32) -> Option<u8> {
+fn single_digit_count(count: u32) -> Option<u8> {
     if (1..=9).contains(&count) {
         Some(count as u8)
     } else {
@@ -4945,16 +4977,16 @@ pub fn compute_local_lamp(
     let miss = counts[5];
 
     if miss == 0 && wayoff == 0 && decent == 0 && great == 0 && excellent == 0 {
-        return (Some(1), white_fantastics.and_then(local_lamp_judge_count));
+        return (Some(1), white_fantastics.and_then(single_digit_count));
     }
     if miss == 0 && wayoff == 0 && decent == 0 && great == 0 {
-        return (Some(2), local_lamp_judge_count(excellent));
+        return (Some(2), single_digit_count(excellent));
     }
     if miss == 0 && wayoff == 0 && decent == 0 {
-        return (Some(3), local_lamp_judge_count(great));
+        return (Some(3), single_digit_count(great));
     }
     if miss == 0 && wayoff == 0 {
-        return (Some(4), local_lamp_judge_count(decent));
+        return (Some(4), single_digit_count(decent));
     }
     (None, None)
 }
@@ -5371,7 +5403,7 @@ pub fn fetch_and_cache_score<F, C, M>(
 ) -> Result<(), Box<dyn Error + Send + Sync>>
 where
     F: FnOnce(&str) -> Result<CachedScoreImportResult, Box<dyn Error + Send + Sync>>,
-    C: FnOnce(CachedScore, bool),
+    C: FnOnce(CachedScore, GsExEvidence),
     M: FnOnce(CachedScore),
 {
     if !input.credentials_ready {
@@ -5385,7 +5417,7 @@ where
 
     let result = fetch_score(input.chart_hash)?;
     if let Some(cached_score) = result.score {
-        cache_score(cached_score, result.score_proves_nonquint_ex);
+        cache_score(cached_score, result.score_evidence);
     } else {
         warn!(
             "No score found for player '{}' on chart '{}'. Caching as Failed.",
@@ -5457,7 +5489,7 @@ pub fn merge_local_fail(
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlayerScoreImportResult {
     pub score: Option<ImportedPlayerScore>,
-    pub score_proves_nonquint_ex: bool,
+    pub score_evidence: GsExEvidence,
     pub itl_self_score: Option<u32>,
     pub itl_self_rank: Option<u32>,
     pub itl_self_found: bool,
@@ -5469,7 +5501,11 @@ impl PlayerScoreImportResult {
     pub const fn empty() -> Self {
         Self {
             score: None,
-            score_proves_nonquint_ex: false,
+            score_evidence: GsExEvidence {
+                leaderboard_score_10000: None,
+                comment_percent: None,
+                non_quad_whites: None,
+            },
             itl_self_score: None,
             itl_self_rank: None,
             itl_self_found: false,
@@ -5480,7 +5516,7 @@ impl PlayerScoreImportResult {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CachedScoreImportResult {
     pub score: Option<CachedScore>,
-    pub score_proves_nonquint_ex: bool,
+    pub score_evidence: GsExEvidence,
     pub itl_self_score: Option<u32>,
     pub itl_self_rank: Option<u32>,
     pub itl_self_found: bool,
@@ -5520,7 +5556,7 @@ pub fn cached_score_import_result_from_imported(
         score: imported
             .score
             .map(|score| cached_score_from_imported_player_score(score, stats)),
-        score_proves_nonquint_ex: imported.score_proves_nonquint_ex,
+        score_evidence: imported.score_evidence,
         itl_self_score: imported.itl_self_score,
         itl_self_rank: imported.itl_self_rank,
         itl_self_found: imported.itl_self_found,
@@ -5530,7 +5566,7 @@ pub fn cached_score_import_result_from_imported(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LeaderboardCachedScore {
     pub score: CachedScore,
-    pub score_proves_nonquint_ex: bool,
+    pub score_evidence: GsExEvidence,
 }
 
 #[must_use]
@@ -5540,11 +5576,11 @@ pub fn cached_score_from_leaderboard_import(
     stats: Option<GsLampChartStats>,
 ) -> Option<LeaderboardCachedScore> {
     let imported = merge_local_fail(imported?, local_score);
-    let score_proves_nonquint_ex = imported.ex_evidence.proves_nonquint();
+    let score_evidence = imported.ex_evidence;
     let score = cached_score_from_imported_player_score(imported, stats);
     Some(LeaderboardCachedScore {
         score,
-        score_proves_nonquint_ex,
+        score_evidence,
     })
 }
 
@@ -6080,7 +6116,7 @@ pub fn run_validated_score_import<F, S, I, P, C, E>(
 ) -> Result<ScoreBulkImportSummary, Box<dyn Error + Send + Sync>>
 where
     F: FnMut(&str) -> Result<CachedScoreImportResult, String>,
-    S: FnMut(&str, CachedScore, bool),
+    S: FnMut(&str, CachedScore, GsExEvidence),
     I: FnMut(&str, Option<u32>, Option<u32>),
     P: FnMut(ScoreImportProgress),
     C: Fn() -> bool,
@@ -6099,7 +6135,7 @@ where
                 store_itl(chart_hash, result.itl_self_score, result.itl_self_rank);
             }
             if let Some(score) = result.score {
-                store_score(chart_hash, score, result.score_proves_nonquint_ex);
+                store_score(chart_hash, score, result.score_evidence);
             }
         },
         on_progress,
@@ -7790,8 +7826,16 @@ mod tests {
             lamp_judge_count: None,
         };
 
-        assert!(replaces_stale_quint(&corrected_quad, &stale_quint, true));
-        assert!(!replaces_stale_quint(&corrected_quad, &stale_quint, false));
+        assert!(replaces_stale_quint(
+            &corrected_quad,
+            &stale_quint,
+            GsExEvidence::from_sources(Some(9_978.0), None)
+        ));
+        assert!(!replaces_stale_quint(
+            &corrected_quad,
+            &stale_quint,
+            GsExEvidence::default()
+        ));
         assert!(!is_better_itg(&corrected_quad, &stale_quint));
     }
 
@@ -7831,12 +7875,12 @@ mod tests {
         assert!(should_replace_cached_gs_score(
             &corrected_quad,
             &stale_quint,
-            true
+            GsExEvidence::from_sources(Some(9_978.0), None)
         ));
         assert!(!should_replace_cached_gs_score(
             &corrected_quad,
             &stale_quint,
-            false
+            GsExEvidence::default()
         ));
 
         let passed = CachedScore {
@@ -7851,7 +7895,11 @@ mod tests {
             lamp_index: None,
             lamp_judge_count: None,
         };
-        assert!(should_replace_cached_gs_score(&failed, &passed, false));
+        assert!(should_replace_cached_gs_score(
+            &failed,
+            &passed,
+            GsExEvidence::default()
+        ));
 
         let better_existing = CachedScore {
             grade: Grade::Tier10,
@@ -7868,8 +7916,92 @@ mod tests {
         assert!(!should_replace_cached_gs_score(
             &worse,
             &better_existing,
-            false
+            GsExEvidence::default()
         ));
+    }
+
+    #[test]
+    fn stale_quad_count_only_clears_when_its_comment_was_not_a_quad() {
+        let quad = |count| cached_score(Grade::Tier01, 1.0, Some(1), count);
+        let import = |comment| {
+            let evidence = GsExEvidence::from_sources(Some(9_964.0), comment);
+            let score = cached_gs_score_from_chart_stats(10_000.0, false, comment, evidence, None);
+            (score, evidence)
+        };
+        let replaces = |comment, existing| {
+            let (score, evidence) = import(comment);
+            should_replace_cached_gs_score(&score, &existing, evidence)
+        };
+
+        let non_quad = Some("[DS], FA+, 99.64EX, 9w, 1e");
+        assert_eq!(import(non_quad).0, quad(None));
+        assert!(replaces(non_quad, quad(Some(9))));
+        assert!(!replaces(non_quad, quad(None)));
+        // A different count did not come from this comment.
+        assert!(!replaces(non_quad, quad(Some(4))));
+        // Later quads that show no digit keep an earlier single-digit count.
+        assert!(!replaces(Some("[DS], FA+, 99.50EX, 17w"), quad(Some(9))));
+        assert!(!replaces(None, quad(Some(9))));
+        assert!(!replaces(Some("[DS], FA+, 99.64EX"), quad(Some(9))));
+        // Two-digit whites were never saved, so they cannot clear anything.
+        assert!(!replaces(Some("99.00EX, 12w, 1e"), quad(Some(9))));
+        // A real quad with fewer whites still improves the count.
+        assert!(replaces(Some("[DS], FA+, 99.80EX, 4w"), quad(Some(9))));
+    }
+
+    #[test]
+    fn importing_a_non_quad_comment_repairs_the_saved_quad_count() {
+        fn paths(profile_id: &str) -> ScoreProfilePaths {
+            ScoreProfilePaths::new(std::env::temp_dir().join(format!(
+                "deadsync-score-{profile_id}-{}",
+                std::process::id()
+            )))
+        }
+        let profile_id = "stale-quad-count";
+        let root = paths(profile_id);
+        let saved = || {
+            load_gs_score_index_file(&root.gs_index_path())
+                .expect("index should load")
+                .0["chart"]
+        };
+        let import = |comment: &str, fetched_at_ms| {
+            let cached = cached_score_from_leaderboard_import(
+                Some(ImportedPlayerScore {
+                    score_10000: 10_000.0,
+                    comments: Some(comment.to_string()),
+                    is_fail: false,
+                    ex_evidence: GsExEvidence::from_sources(Some(9_964.0), Some(comment)),
+                }),
+                None,
+                None,
+            )
+            .unwrap();
+            runtime_cache_gs_score_for_profile(
+                profile_id,
+                "chart",
+                cached.score,
+                "player",
+                cached.score_evidence,
+                fetched_at_ms,
+                paths,
+            )
+            .replaced
+        };
+
+        let stale = cached_score(Grade::Tier01, 1.0, Some(1), Some(9));
+        runtime_set_gs_score_for_profile(profile_id, "chart".to_string(), stale, paths);
+        assert_eq!(saved(), stale);
+
+        let non_quad = "[DS], FA+, 99.64EX, 9w, 1e";
+        assert!(import(non_quad, 1));
+        assert_eq!(saved().lamp_index, Some(1));
+        assert_eq!(saved().lamp_judge_count, None);
+        // Fetching the same row again must not rewrite the score.
+        assert!(!import(non_quad, 2));
+
+        assert!(import("[DS], FA+, 99.74EX, 9w", 3));
+        assert_eq!(saved().lamp_judge_count, Some(9));
+        std::fs::remove_dir_all(root.scores_dir().parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -8414,6 +8546,62 @@ mod tests {
             );
             let bytes = encode_local_score_index(&index).expect("index should encode");
             assert_eq!(decode_local_score_index(&bytes), Some(index));
+        }
+    }
+
+    #[test]
+    fn wheel_quad_lamp_only_counts_whites_from_quads() {
+        let play = |whites, excellents| {
+            let quad = excellents == 0;
+            import::local_score_from_itg(&import::ImportedHighScore {
+                grade: if quad { "Tier01" } else { "Tier02" }.into(),
+                percent_dp: if quad { 1.0 } else { 0.9996 },
+                score: Some(whites),
+                w1: 475 - excellents,
+                w2: excellents,
+                held: 40,
+                ..Default::default()
+            })
+            .unwrap()
+            .header()
+        };
+        let wheel_lamp = |local: &LocalScoreIndex| {
+            HeldProfileScores {
+                profile_id: "player",
+                local: Some(local),
+                gs: None,
+                ac: None,
+            }
+            .wheel_scores("chart")
+            .lamp
+            .unwrap()
+        };
+        let quad = play(17, 0);
+        let one_excellent = play(9, 1);
+        assert_eq!(
+            (one_excellent.lamp_index, one_excellent.lamp_judge_count),
+            (Some(2), Some(1))
+        );
+        for plays in [[&quad, &one_excellent], [&one_excellent, &quad]] {
+            let mut local = LocalScoreIndex::default();
+            for header in plays {
+                update_local_score_index(&mut local, "chart", header);
+            }
+            assert_eq!(
+                wheel_lamp(&local),
+                CachedLamp {
+                    index: 1,
+                    judge_count: None
+                }
+            );
+            update_local_score_index(&mut local, "chart", &play(9, 0));
+            assert_eq!(
+                wheel_lamp(&local),
+                CachedLamp {
+                    index: 1,
+                    judge_count: Some(9)
+                }
+            );
         }
     }
 
@@ -10482,6 +10670,25 @@ mod tests {
         assert_eq!(gs_lamp_judge_count(Some(2), Some("[DS], 5e")), Some(5));
         assert_eq!(gs_lamp_judge_count(Some(3), Some("[DS], 2g")), Some(2));
         assert_eq!(gs_lamp_judge_count(Some(1), Some("[DS], 10w")), None);
+        for worse in ["1e", "1g", "1d", "1wo", "1m"] {
+            let comment = format!("[DS], 4w, {worse}");
+            assert_eq!(gs_lamp_judge_count(Some(1), Some(&comment)), None);
+        }
+    }
+
+    #[test]
+    fn groovestats_quad_lamp_ignores_whites_from_a_non_quad_comment() {
+        let comment = Some("[DS], FA+, 99.64EX, 9w, 1e");
+        let score = cached_gs_score_from_chart_stats(
+            10_000.0,
+            false,
+            comment,
+            GsExEvidence::from_sources(Some(9_964.0), comment),
+            None,
+        );
+        assert_eq!(score.lamp_index, Some(1));
+        assert_eq!(score.lamp_judge_count, None);
+        assert_eq!(gs_lamp_judge_count(Some(2), comment), Some(1));
     }
 
     #[test]
@@ -10743,7 +10950,7 @@ mod tests {
         let cached = cached_score_from_leaderboard_import(Some(imported), Some(local_fail), None)
             .expect("leaderboard score should cache");
         assert_eq!(cached.score.grade, Grade::Failed);
-        assert!(!cached.score_proves_nonquint_ex);
+        assert!(!cached.score_evidence.proves_nonquint());
     }
 
     #[test]
@@ -11132,7 +11339,7 @@ mod tests {
                     is_fail: false,
                     ex_evidence: GsExEvidence::from_sources(None, Some("[DS], 2e")),
                 }),
-                score_proves_nonquint_ex: false,
+                score_evidence: GsExEvidence::default(),
                 itl_self_score: Some(9912),
                 itl_self_rank: Some(42),
                 itl_self_found: true,
@@ -11159,7 +11366,7 @@ mod tests {
                         Some("[DS], FA+, 99.78EX"),
                     ),
                 }),
-                score_proves_nonquint_ex: false,
+                score_evidence: GsExEvidence::default(),
                 itl_self_score: None,
                 itl_self_rank: None,
                 itl_self_found: false,
@@ -11185,7 +11392,10 @@ mod tests {
                         Some("[DS], FA+, 100.00EX, C875"),
                     ),
                 }),
-                score_proves_nonquint_ex: true,
+                score_evidence: GsExEvidence::from_sources(
+                    Some(9_978.0),
+                    Some("[DS], FA+, 100.00EX, C875"),
+                ),
                 itl_self_score: None,
                 itl_self_rank: None,
                 itl_self_found: false,
@@ -11196,7 +11406,7 @@ mod tests {
         let score = result.score.expect("score cached");
         assert_eq!(score.grade, Grade::Tier01);
         assert_eq!(score.lamp_index, Some(1));
-        assert!(result.score_proves_nonquint_ex);
+        assert!(result.score_evidence.proves_nonquint());
     }
 
     #[test]
@@ -11220,14 +11430,14 @@ mod tests {
             |chart_hash| match chart_hash {
                 "hit" => Ok(CachedScoreImportResult {
                     score: Some(cached_score(Grade::Tier03, 0.9876, Some(1), None)),
-                    score_proves_nonquint_ex: true,
+                    score_evidence: GsExEvidence::from_sources(Some(9_978.0), None),
                     itl_self_score: Some(9876),
                     itl_self_rank: Some(4),
                     itl_self_found: true,
                 }),
                 "missing" => Ok(CachedScoreImportResult {
                     score: None,
-                    score_proves_nonquint_ex: false,
+                    score_evidence: GsExEvidence::default(),
                     itl_self_score: None,
                     itl_self_rank: None,
                     itl_self_found: false,
@@ -11306,14 +11516,18 @@ mod tests {
             |_| {
                 Ok(CachedScoreImportResult {
                     score: Some(cached_score(Grade::Tier03, 0.9876, Some(1), None)),
-                    score_proves_nonquint_ex: true,
+                    score_evidence: GsExEvidence::from_sources(Some(9_978.0), None),
                     itl_self_score: Some(9876),
                     itl_self_rank: Some(4),
                     itl_self_found: true,
                 })
             },
-            |chart_hash, score, proves_nonquint| {
-                stored_scores.push((chart_hash.to_string(), score.grade, proves_nonquint));
+            |chart_hash, score, evidence| {
+                stored_scores.push((
+                    chart_hash.to_string(),
+                    score.grade,
+                    evidence.proves_nonquint(),
+                ));
             },
             |chart_hash, score, rank| {
                 stored_itl.push((chart_hash.to_string(), score, rank));

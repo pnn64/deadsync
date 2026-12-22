@@ -150,14 +150,14 @@ pub fn cache_logged_gs_score_for_id(
     chart_hash: &str,
     score: deadsync_score::CachedScore,
     username: &str,
-    proves_nonquint_ex: bool,
+    evidence: deadsync_score::GsExEvidence,
 ) {
     deadsync_score::runtime_cache_logged_gs_score_for_profile(
         profile_id,
         chart_hash,
         score,
         username,
-        proves_nonquint_ex,
+        evidence,
         score_profile_paths_for_id,
     );
 }
@@ -184,7 +184,7 @@ pub fn cache_gs_score_from_leaderboard_import<F>(
         chart_hash,
         cached.score,
         username,
-        cached.score_proves_nonquint_ex,
+        cached.score_evidence,
     );
 }
 
