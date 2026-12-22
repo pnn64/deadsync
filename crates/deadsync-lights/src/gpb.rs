@@ -1,4 +1,4 @@
-use super::{ButtonLight, Player, State};
+use super::{ButtonLight, Player, State, lamp_bytes, light_bytes};
 use deadlib_hid::{HidApi, HidDevice};
 use deadlib_log::{debug, warn};
 use std::time::{Duration, Instant};
@@ -11,22 +11,15 @@ const REOPEN_INTERVAL: Duration = Duration::from_millis(1500);
 const REPORT_ID: u8 = 0x01;
 const REPORT_SIZE: usize = 17;
 
-const BTN01: usize = 1;
-const BTN02: usize = 2;
-const BTN03: usize = 3;
-const BTN04: usize = 4;
-const BTN05: usize = 5;
-const BTN06: usize = 6;
-const BTN07: usize = 7;
-const BTN08: usize = 8;
-const BTN09: usize = 9;
-const BTN10: usize = 10;
-const BTN11: usize = 11;
-const BTN12: usize = 12;
-const BTN13: usize = 13;
-const BTN14: usize = 14;
-const BTN15: usize = 15;
-const BTN16: usize = 16;
+/// Select, Left, Right, Start, then Up and Down.
+const MENU_LAMPS: u64 = lamp_bytes(&[
+    ButtonLight::Select.bit(),
+    ButtonLight::Left.bit(),
+    ButtonLight::Right.bit(),
+    ButtonLight::Start.bit(),
+    ButtonLight::Up.bit(),
+    ButtonLight::Down.bit(),
+]);
 
 pub struct Driver {
     api: Option<HidApi>,
@@ -144,84 +137,36 @@ impl Driver {
 }
 
 fn build_report(state: &State) -> [u8; REPORT_SIZE] {
+    let p1 = light_bytes(state.menu_button_bits(Player::P1), MENU_LAMPS);
+    let p2 = light_bytes(state.menu_button_bits(Player::P2), MENU_LAMPS);
+    // Buttons 1-4 and 5-8 are each player's first four lamps, 9-12 the rest.
+    let low = (p1 & 0xffff_ffff) | (p2 << 32);
+    let high = (p1 >> 32) | ((p2 >> 32) << 16);
+    let lit = (u128::from(low) << 8) | (u128::from(high) << 72);
     let mut report = [0u8; REPORT_SIZE];
-    report[0] = REPORT_ID;
-
-    set(
-        &mut report,
-        BTN01,
-        state.menu_button(Player::P1, ButtonLight::Select),
-    );
-    set(
-        &mut report,
-        BTN02,
-        state.menu_button(Player::P1, ButtonLight::Left),
-    );
-    set(
-        &mut report,
-        BTN03,
-        state.menu_button(Player::P1, ButtonLight::Right),
-    );
-    set(
-        &mut report,
-        BTN04,
-        state.menu_button(Player::P1, ButtonLight::Start),
-    );
-
-    set(
-        &mut report,
-        BTN05,
-        state.menu_button(Player::P2, ButtonLight::Select),
-    );
-    set(
-        &mut report,
-        BTN06,
-        state.menu_button(Player::P2, ButtonLight::Left),
-    );
-    set(
-        &mut report,
-        BTN07,
-        state.menu_button(Player::P2, ButtonLight::Right),
-    );
-    set(
-        &mut report,
-        BTN08,
-        state.menu_button(Player::P2, ButtonLight::Start),
-    );
-
-    set(
-        &mut report,
-        BTN09,
-        state.menu_button(Player::P1, ButtonLight::Up),
-    );
-    set(
-        &mut report,
-        BTN10,
-        state.menu_button(Player::P1, ButtonLight::Down),
-    );
-    set(
-        &mut report,
-        BTN11,
-        state.menu_button(Player::P2, ButtonLight::Up),
-    );
-    set(
-        &mut report,
-        BTN12,
-        state.menu_button(Player::P2, ButtonLight::Down),
-    );
-    for light in [BTN13, BTN14, BTN15, BTN16] {
-        set(&mut report, light, false);
-    }
+    report[..16].copy_from_slice(&(lit | u128::from(REPORT_ID)).to_le_bytes());
     report
-}
-
-fn set(report: &mut [u8; REPORT_SIZE], light_index: usize, on: bool) {
-    report[light_index] = u8::from(on);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BTN01: usize = 1;
+    const BTN02: usize = 2;
+    const BTN03: usize = 3;
+    const BTN04: usize = 4;
+    const BTN05: usize = 5;
+    const BTN06: usize = 6;
+    const BTN08: usize = 8;
+    const BTN09: usize = 9;
+    const BTN10: usize = 10;
+    const BTN11: usize = 11;
+    const BTN12: usize = 12;
+    const BTN13: usize = 13;
+    const BTN14: usize = 14;
+    const BTN15: usize = 15;
+    const BTN16: usize = 16;
 
     #[test]
     fn report_maps_buttons_to_gpb_order() {

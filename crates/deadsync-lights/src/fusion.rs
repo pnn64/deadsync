@@ -1,4 +1,4 @@
-use super::{ButtonLight, CabinetLight, Player, State};
+use super::{ButtonLight, CabinetLight, Player, State, lamp_bytes, light_bytes};
 use deadlib_hid::{HidApi, HidDevice};
 use deadlib_log::{debug, warn};
 use std::time::{Duration, Instant};
@@ -11,23 +11,27 @@ const REPORT_ID: u8 = 0x02;
 const REPORT_SIZE: usize = 18;
 const ON: u8 = 0xff;
 
-const P1_UL: usize = 1;
-const P1_UR: usize = 2;
-const P1_CN: usize = 3;
-const P1_LL: usize = 4;
-const P1_LR: usize = 5;
-const P2_UL: usize = 6;
-const P2_UR: usize = 7;
-const P2_CN: usize = 8;
-const P2_LL: usize = 9;
-const P2_LR: usize = 10;
+const P1_PANELS: usize = 1;
+const P2_PANELS: usize = 6;
 const NEON: usize = 11;
-const MARQUEE_UPPER_LEFT: usize = 12;
-const MARQUEE_UPPER_RIGHT: usize = 13;
-const MARQUEE_LOWER_LEFT: usize = 14;
-const MARQUEE_LOWER_RIGHT: usize = 15;
-const COIN_PULSE: usize = 16;
 const LED: usize = 17;
+
+/// Upper left, upper right, center, lower left and lower right panels.
+const PANEL_LAMPS: u64 = lamp_bytes(&[
+    ButtonLight::Up.bit(),
+    ButtonLight::Down.bit(),
+    ButtonLight::Left.bit(),
+    ButtonLight::Right.bit(),
+    ButtonLight::Select.bit(),
+]);
+/// Neon and the four marquee lamps.
+const CABINET_LAMPS: u64 = lamp_bytes(&[
+    CabinetLight::BassLeft.bit() | CabinetLight::BassRight.bit(),
+    CabinetLight::MarqueeUpperLeft.bit(),
+    CabinetLight::MarqueeUpperRight.bit(),
+    CabinetLight::MarqueeLowerLeft.bit(),
+    CabinetLight::MarqueeLowerRight.bit(),
+]);
 
 pub struct Driver {
     api: Option<HidApi>,
@@ -133,87 +137,34 @@ impl Driver {
     }
 }
 
-const fn build_report(state: &State) -> [u8; REPORT_SIZE] {
+fn build_report(state: &State) -> [u8; REPORT_SIZE] {
+    let p1 = light_bytes(state.button_bits(Player::P1), PANEL_LAMPS);
+    let p2 = light_bytes(state.button_bits(Player::P2), PANEL_LAMPS);
+    let cabinet = light_bytes(state.cabinet_bits(), CABINET_LAMPS);
+    let lit = (u128::from(p1) << (8 * P1_PANELS))
+        | (u128::from(p2) << (8 * P2_PANELS))
+        | (u128::from(cabinet) << (8 * NEON));
     let mut report = [0u8; REPORT_SIZE];
-    report[0] = REPORT_ID;
-
-    set(
-        &mut report,
-        MARQUEE_UPPER_LEFT,
-        state.cabinet(CabinetLight::MarqueeUpperLeft),
-    );
-    set(
-        &mut report,
-        MARQUEE_UPPER_RIGHT,
-        state.cabinet(CabinetLight::MarqueeUpperRight),
-    );
-    set(
-        &mut report,
-        MARQUEE_LOWER_LEFT,
-        state.cabinet(CabinetLight::MarqueeLowerLeft),
-    );
-    set(
-        &mut report,
-        MARQUEE_LOWER_RIGHT,
-        state.cabinet(CabinetLight::MarqueeLowerRight),
-    );
-
-    let neon = state.cabinet(CabinetLight::BassLeft) || state.cabinet(CabinetLight::BassRight);
-    set(&mut report, NEON, neon);
-    set(&mut report, LED, neon);
-    set(&mut report, COIN_PULSE, false);
-
-    set_player(
-        &mut report,
-        Player::P1,
-        P1_UL,
-        P1_UR,
-        P1_CN,
-        P1_LL,
-        P1_LR,
-        state,
-    );
-    set_player(
-        &mut report,
-        Player::P2,
-        P2_UL,
-        P2_UR,
-        P2_CN,
-        P2_LL,
-        P2_LR,
-        state,
-    );
+    report[..16].copy_from_slice(&((lit * u128::from(ON)) | u128::from(REPORT_ID)).to_le_bytes());
+    // The coin pulse before the LED stays off.
+    report[LED] = cabinet as u8 * ON;
     report
-}
-
-const fn set_player(
-    report: &mut [u8; REPORT_SIZE],
-    player: Player,
-    up_left: usize,
-    up_right: usize,
-    center: usize,
-    lower_left: usize,
-    lower_right: usize,
-    state: &State,
-) {
-    set(report, up_left, state.button(player, ButtonLight::Up));
-    set(report, up_right, state.button(player, ButtonLight::Down));
-    set(report, center, state.button(player, ButtonLight::Left));
-    set(report, lower_left, state.button(player, ButtonLight::Right));
-    set(
-        report,
-        lower_right,
-        state.button(player, ButtonLight::Select),
-    );
-}
-
-const fn set(report: &mut [u8; REPORT_SIZE], light_index: usize, on: bool) {
-    report[light_index] = if on { ON } else { 0 };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const P1_UL: usize = 1;
+    const P1_CN: usize = 3;
+    const P1_LL: usize = 4;
+    const P1_LR: usize = 5;
+    const P2_UR: usize = 7;
+    const P2_LL: usize = 9;
+    const P2_LR: usize = 10;
+    const MARQUEE_UPPER_LEFT: usize = 12;
+    const MARQUEE_LOWER_RIGHT: usize = 15;
+    const COIN_PULSE: usize = 16;
 
     #[test]
     fn report_maps_dance_lights_to_fusion_order() {

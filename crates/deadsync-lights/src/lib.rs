@@ -15,19 +15,48 @@ pub use deadsync_core::lights::{
     DEFAULT_LITBOARD_PORT, DEFAULT_WIN32_SERIAL_PORT, DriverKind, GameplayPadLightMode,
     PacDriveLightOrdering, SerialPortName,
 };
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
 const PLAYER_COUNT: usize = 2;
 const CABINET_COUNT: usize = 6;
 const BUTTON_COUNT: usize = 6;
-const CABINET_MASK: u8 = (1 << CABINET_COUNT) - 1;
-const BUTTON_MASK: u8 = (1 << BUTTON_COUNT) - 1;
-const MARQUEE_MASK: u8 = (1 << 4) - 1;
-const BASS_MASK: u8 = CABINET_MASK & !MARQUEE_MASK;
-const DIRECTION_BUTTON_MASK: u8 = (1 << 4) - 1;
+// `State` bits: cabinet, P1 and P2 buttons, then P1 and P2 menu buttons.
+const BUTTON_SHIFT: usize = CABINET_COUNT;
+const MENU_BUTTON_SHIFT: usize = BUTTON_SHIFT + PLAYER_COUNT * BUTTON_COUNT;
+const STATE_BITS: usize = MENU_BUTTON_SHIFT + PLAYER_COUNT * BUTTON_COUNT;
+const CABINET_MASK: u32 = (1 << CABINET_COUNT) - 1;
+const MARQUEE_MASK: u32 = (1 << 4) - 1;
+const BASS_MASK: u32 = CABINET_MASK & !MARQUEE_MASK;
+const DIRECTION_BUTTON_MASK: u32 = (1 << 4) - 1;
+const PAD_DIRECTIONS_MASK: u32 =
+    (DIRECTION_BUTTON_MASK | (DIRECTION_BUTTON_MASK << BUTTON_COUNT)) << BUTTON_SHIFT;
+/// Cabinet lights and pad buttons blink; menu buttons do not.
+const BLINK_COUNT: usize = MENU_BUTTON_SHIFT;
 const BLINK_SECONDS: f32 = 0.1;
 const TEST_AUTO_CYCLE_SECONDS: f32 = 1.0;
+
+/// Report bytes in lamp order: byte `i` holds the source bits that light it.
+const fn lamp_bytes(lamps: &[u32]) -> u64 {
+    let mut bytes = 0;
+    let mut ix = 0;
+    while ix < lamps.len() {
+        assert!(lamps[ix] < 0x80);
+        bytes |= (lamps[ix] as u64) << (8 * ix);
+        ix += 1;
+    }
+    bytes
+}
+
+const BYTE_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// Sets each byte to 1 if `bits` contains any of that byte's source bits.
+const fn light_bytes(bits: u8, lamps: u64) -> u64 {
+    // Lamp bytes stay below 0x80, so adding 0x7f sets the top bit of every
+    // nonzero byte and never carries into the next one.
+    (((bits as u64 * BYTE_ONES) & lamps) + BYTE_ONES * 0x7f) >> 7 & BYTE_ONES
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -143,19 +172,11 @@ impl CabinetLight {
         }
     }
 
-    const fn bit(self) -> u8 {
+    const fn bit(self) -> u32 {
         1 << self.ix()
     }
 }
 
-const MARQUEE_LIGHTS: [CabinetLight; 4] = [
-    CabinetLight::MarqueeUpperLeft,
-    CabinetLight::MarqueeUpperRight,
-    CabinetLight::MarqueeLowerLeft,
-    CabinetLight::MarqueeLowerRight,
-];
-
-const BASS_LIGHTS: [CabinetLight; 2] = [CabinetLight::BassLeft, CabinetLight::BassRight];
 const TEST_CABINET_LIGHTS: [CabinetLight; CABINET_COUNT] = [
     CabinetLight::MarqueeUpperLeft,
     CabinetLight::MarqueeUpperRight,
@@ -187,17 +208,10 @@ impl ButtonLight {
         }
     }
 
-    const fn bit(self) -> u8 {
+    const fn bit(self) -> u32 {
         1 << self.ix()
     }
 }
-
-const DIRECTION_BUTTONS: [ButtonLight; 4] = [
-    ButtonLight::Left,
-    ButtonLight::Down,
-    ButtonLight::Up,
-    ButtonLight::Right,
-];
 
 /// Full-saturation, full-value rainbow colour for a hue phase in `0.0..1.0`
 /// (wraps). Callers apply any separate luminance/brightness scale.
@@ -240,59 +254,94 @@ pub struct HideFlags {
     pub bass: bool,
 }
 
-const fn hidden_cabinet_mask(joined: [bool; PLAYER_COUNT], hide: [HideFlags; PLAYER_COUNT]) -> u8 {
+const fn hidden_cabinet_mask(joined: [bool; PLAYER_COUNT], hide: [HideFlags; PLAYER_COUNT]) -> u32 {
     let mut mask = 0;
     let mut player = 0;
     while player < PLAYER_COUNT {
-        if joined[player] {
-            if hide[player].all {
-                return CABINET_MASK;
-            }
-            if hide[player].marquee {
-                mask |= MARQUEE_MASK;
-            }
-            if hide[player].bass {
-                mask |= BASS_MASK;
-            }
-        }
+        let hide = hide[player];
+        mask |= (joined[player] & (hide.all | hide.marquee)) as u32 * MARQUEE_MASK;
+        mask |= (joined[player] & (hide.all | hide.bass)) as u32 * BASS_MASK;
         player += 1;
     }
     mask
 }
 
+/// Every output light, packed into the low `STATE_BITS` bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct State {
-    cabinet: u8,
-    buttons: [u8; PLAYER_COUNT],
-    menu_buttons: [u8; PLAYER_COUNT],
-}
+pub struct State(u32);
 
 impl State {
     #[must_use]
     pub const fn cabinet(self, light: CabinetLight) -> bool {
-        self.cabinet & light.bit() != 0
+        self.0 & light.bit() != 0
     }
 
     #[must_use]
     pub const fn button(self, player: Player, button: ButtonLight) -> bool {
-        self.buttons[player.ix()] & button.bit() != 0
+        self.0 & button_bit(player, button) != 0
     }
 
     #[must_use]
     pub const fn menu_button(self, player: Player, button: ButtonLight) -> bool {
-        self.menu_buttons[player.ix()] & button.bit() != 0
+        self.0 & menu_button_bit(player, button) != 0
+    }
+
+    /// Cabinet lights in `CabinetLight` order.
+    const fn cabinet_bits(self) -> u8 {
+        (self.0 & CABINET_MASK) as u8
+    }
+
+    /// One player's buttons in `ButtonLight` order.
+    const fn button_bits(self, player: Player) -> u8 {
+        self.group(BUTTON_SHIFT + player.ix() * BUTTON_COUNT)
+    }
+
+    /// One player's menu buttons in `ButtonLight` order.
+    const fn menu_button_bits(self, player: Player) -> u8 {
+        self.group(MENU_BUTTON_SHIFT + player.ix() * BUTTON_COUNT)
+    }
+
+    // The pads are bits 6-9 and 12-15, each as Left, Down, Up, Right. Menu Start
+    // is bit 22 for P1 and 28 for P2.
+
+    /// Both pads as Up, Down, Left, Right, with P1 in the low nibble.
+    const fn pads_udlr(self) -> u8 {
+        let lights = self.0;
+        ((lights >> 8 & 0xa1) | (lights >> 6 & 0x4a) | (lights >> 4 & 0x04) | (lights >> 10 & 0x10))
+            as u8
+    }
+
+    /// Both pads as Left, Right, Up, Down, with P1 in the low nibble.
+    const fn pads_lrud(self) -> u8 {
+        let lights = self.0;
+        ((lights >> 6 & 0x85) | (lights >> 8 & 0x52) | (lights >> 4 & 0x08) | (lights >> 10 & 0x20))
+            as u8
+    }
+
+    /// The four marquee lamps, then P1 and P2 menu Start.
+    const fn marquee_and_starts(self) -> u8 {
+        ((self.0 & MARQUEE_MASK) | (self.0 >> 18 & 0x10) | (self.0 >> 23 & 0x20)) as u8
+    }
+
+    /// Bit 4 if either bass light is on.
+    const fn bass_bit(self) -> u8 {
+        ((self.0 | self.0 >> 1) & 0x10) as u8
+    }
+
+    const fn group(self, shift: usize) -> u8 {
+        (self.0 >> shift) as u8 & ((1 << BUTTON_COUNT) - 1)
     }
 
     const fn set_cabinet(&mut self, light: CabinetLight, on: bool) {
-        set_flag(&mut self.cabinet, light.bit(), on);
+        set_flag(&mut self.0, light.bit(), on);
     }
 
     const fn set_button(&mut self, player: Player, button: ButtonLight, on: bool) {
-        set_flag(&mut self.buttons[player.ix()], button.bit(), on);
+        set_flag(&mut self.0, button_bit(player, button), on);
     }
 
     const fn set_menu_button(&mut self, player: Player, button: ButtonLight, on: bool) {
-        set_flag(&mut self.menu_buttons[player.ix()], button.bit(), on);
+        set_flag(&mut self.0, menu_button_bit(player, button), on);
     }
 
     const fn set_any_button(&mut self, player: Player, button: ButtonLight, on: bool) {
@@ -301,7 +350,15 @@ impl State {
     }
 }
 
-const fn set_flag(bits: &mut u8, flag: u8, on: bool) {
+const fn button_bit(player: Player, button: ButtonLight) -> u32 {
+    button.bit() << (BUTTON_SHIFT + player.ix() * BUTTON_COUNT)
+}
+
+const fn menu_button_bit(player: Player, button: ButtonLight) -> u32 {
+    button.bit() << (MENU_BUTTON_SHIFT + player.ix() * BUTTON_COUNT)
+}
+
+const fn set_flag(bits: &mut u32, flag: u32, on: bool) {
     if on {
         *bits |= flag;
     } else {
@@ -309,32 +366,13 @@ const fn set_flag(bits: &mut u8, flag: u8, on: bool) {
     }
 }
 
-const fn merge_pressed(
-    state: &mut State,
-    buttons: [u8; PLAYER_COUNT],
-    menu_buttons: [u8; PLAYER_COUNT],
-    chart_drives_directions: bool,
-) {
-    let button_mask = if chart_drives_directions {
-        BUTTON_MASK & !DIRECTION_BUTTON_MASK
-    } else {
-        BUTTON_MASK
-    };
-    let mut player = 0;
-    while player < PLAYER_COUNT {
-        state.buttons[player] |= buttons[player] & button_mask;
-        state.menu_buttons[player] |= menu_buttons[player] & BUTTON_MASK;
-        player += 1;
-    }
-}
-
 /// Main-thread lights state owner.
 ///
 /// Owner: app/game logic thread. Thread-safety: single-threaded manager with a
-/// bounded-size state snapshot sent to one driver worker by channel. Lifetime:
+/// state snapshot posted to one driver worker's mailbox. Lifetime:
 /// process/session. Capacity: latest `State`; the driver only writes changed
 /// snapshots. Warmup: constructed at app startup. Gameplay miss behavior: no
-/// disk or GPU work, only timer math and channel send. Eviction/pruning:
+/// disk or GPU work, only timer math and a mailbox post. Eviction/pruning:
 /// none. Destruction: `Drop` sends all-off and joins the worker. Worst-case
 /// frame cost is O(1) over fixed two-player cabinet/button/menu-button arrays.
 pub struct Manager {
@@ -346,11 +384,12 @@ pub struct Manager {
     mode: Mode,
     joined: [bool; PLAYER_COUNT],
     hide: [HideFlags; PLAYER_COUNT],
-    hidden_cabinet: u8,
-    button_pressed: [u8; PLAYER_COUNT],
-    menu_button_pressed: [u8; PLAYER_COUNT],
-    button_blink: [[f32; BUTTON_COUNT]; PLAYER_COUNT],
-    cabinet_blink: [f32; CABINET_COUNT],
+    /// Held buttons and menu buttons, in `State` bit order.
+    pressed: u32,
+    /// Seconds left per blinking light, in `State` bit order.
+    blink_seconds: [f32; BLINK_COUNT],
+    /// Lights whose `blink_seconds` is above zero.
+    blinking: u32,
     test_auto_seconds: f32,
     test_cabinet_ix: usize,
     test_button_ix: usize,
@@ -373,11 +412,9 @@ impl Manager {
             mode: Mode::Attract,
             joined: [false; PLAYER_COUNT],
             hide: [HideFlags::default(); PLAYER_COUNT],
-            hidden_cabinet: 0,
-            button_pressed: [0; PLAYER_COUNT],
-            menu_button_pressed: [0; PLAYER_COUNT],
-            button_blink: [[0.0; BUTTON_COUNT]; PLAYER_COUNT],
-            cabinet_blink: [0.0; CABINET_COUNT],
+            pressed: 0,
+            blink_seconds: [0.0; BLINK_COUNT],
+            blinking: 0,
             test_auto_seconds: 0.0,
             test_cabinet_ix: 0,
             test_button_ix: 0,
@@ -428,7 +465,11 @@ impl Manager {
     /// Chart pulses before physical input is merged into the cabinet state.
     /// Native pad lighting can select chart mode independently of the cabinet.
     pub fn chart_directions(&self) -> [[bool; 4]; PLAYER_COUNT] {
-        std::array::from_fn(|p| std::array::from_fn(|b| self.button_blink[p][b] > 0.0))
+        std::array::from_fn(|p| {
+            std::array::from_fn(|b| {
+                self.blinking & (1 << (BUTTON_SHIFT + p * BUTTON_COUNT + b)) != 0
+            })
+        })
     }
 
     pub const fn set_test_auto_cycle(&mut self) {
@@ -452,16 +493,14 @@ impl Manager {
 
     pub const fn set_joined(&mut self, joined: [bool; PLAYER_COUNT]) {
         self.joined = joined;
-        self.hidden_cabinet = hidden_cabinet_mask(self.joined, self.hide);
     }
 
     pub const fn set_hide_flags(&mut self, hide: [HideFlags; PLAYER_COUNT]) {
         self.hide = hide;
-        self.hidden_cabinet = hidden_cabinet_mask(self.joined, self.hide);
     }
 
     pub const fn set_button_pressed(&mut self, player: Player, button: ButtonLight, pressed: bool) {
-        set_flag(&mut self.button_pressed[player.ix()], button.bit(), pressed);
+        set_flag(&mut self.pressed, button_bit(player, button), pressed);
     }
 
     pub const fn set_menu_button_pressed(
@@ -470,36 +509,35 @@ impl Manager {
         button: ButtonLight,
         pressed: bool,
     ) {
-        set_flag(
-            &mut self.menu_button_pressed[player.ix()],
-            button.bit(),
-            pressed,
-        );
+        set_flag(&mut self.pressed, menu_button_bit(player, button), pressed);
     }
 
     pub const fn clear_button_pressed(&mut self) {
-        self.button_pressed = [0; PLAYER_COUNT];
-        self.menu_button_pressed = [0; PLAYER_COUNT];
+        self.pressed = 0;
     }
 
     pub const fn clear_blinks(&mut self) {
-        self.button_blink = [[0.0; BUTTON_COUNT]; PLAYER_COUNT];
-        self.cabinet_blink = [0.0; CABINET_COUNT];
+        self.blink_seconds = [0.0; BLINK_COUNT];
+        self.blinking = 0;
     }
 
     pub const fn blink_cabinet(&mut self, light: CabinetLight) {
-        self.cabinet_blink[light.ix()] = BLINK_SECONDS;
+        self.blink(light.ix());
     }
 
     pub const fn blink_button(&mut self, player: Player, button: ButtonLight) {
-        self.button_blink[player.ix()][button.ix()] = BLINK_SECONDS;
+        self.blink(BUTTON_SHIFT + player.ix() * BUTTON_COUNT + button.ix());
+    }
+
+    const fn blink(&mut self, ix: usize) {
+        self.blink_seconds[ix] = BLINK_SECONDS;
+        self.blinking |= 1 << ix;
     }
 
     pub fn tick(&mut self, delta_seconds: f32, elapsed_seconds: f32) {
         let delta = delta_seconds.max(0.0);
-        fade_timers(&mut self.cabinet_blink, delta);
-        for timers in &mut self.button_blink {
-            fade_timers(timers, delta);
+        if self.blinking != 0 {
+            self.blinking = fade_blinks(&mut self.blink_seconds, delta);
         }
         if self.mode == Mode::TestAutoCycle {
             self.test_auto_seconds = (self.test_auto_seconds + delta)
@@ -516,7 +554,7 @@ impl Manager {
             Mode::MenuStartOnly => self.build_menu(&mut state, elapsed_seconds, false),
             Mode::MenuStartAndDirections => self.build_menu(&mut state, elapsed_seconds, true),
             Mode::Gameplay => self.build_gameplay(&mut state),
-            Mode::Stage | Mode::Cleared => self.build_stage(&mut state, elapsed_seconds),
+            Mode::Stage | Mode::Cleared => self.build_stage(&mut state),
             Mode::TestAutoCycle => self.build_test_auto(&mut state),
             Mode::TestManualCycle => self.build_test_manual(&mut state),
         }
@@ -525,63 +563,41 @@ impl Manager {
     }
 
     fn build_attract(&self, state: &mut State, elapsed_seconds: f32) {
-        let ix = ((elapsed_seconds.max(0.0) as usize) % MARQUEE_LIGHTS.len())
-            .min(MARQUEE_LIGHTS.len() - 1);
-        state.set_cabinet(MARQUEE_LIGHTS[ix], true);
-        state.set_cabinet(CabinetLight::BassLeft, true);
-        state.set_cabinet(CabinetLight::BassRight, true);
+        state.0 |= marquee_chase(elapsed_seconds.max(0.0) as usize) | BASS_MASK;
     }
 
     fn build_menu(&self, state: &mut State, elapsed_seconds: f32, directions: bool) {
-        let step = (elapsed_seconds.max(0.0) * 2.0) as usize;
-        let marquee = MARQUEE_LIGHTS[step % MARQUEE_LIGHTS.len()];
-        let pulse = ((elapsed_seconds.max(0.0) * 2.0).fract()) < 0.5;
-        state.set_cabinet(marquee, true);
-        for player in [Player::P1, Player::P2] {
-            state.set_menu_button(player, ButtonLight::Start, pulse);
-            if directions && self.joined[player.ix()] {
-                for button in DIRECTION_BUTTONS {
-                    state.set_menu_button(player, button, pulse);
+        let half_seconds = elapsed_seconds.max(0.0) * 2.0;
+        state.0 |= marquee_chase(half_seconds as usize);
+        // Above 2^23 every float is whole, and `fract` handles the rest.
+        let fraction = if half_seconds < 8_388_608.0 {
+            half_seconds - half_seconds as i32 as f32
+        } else {
+            half_seconds.fract()
+        };
+        if fraction < 0.5 {
+            for player in [Player::P1, Player::P2] {
+                state.0 |= menu_button_bit(player, ButtonLight::Start);
+                if directions && self.joined[player.ix()] {
+                    state.0 |=
+                        DIRECTION_BUTTON_MASK << (MENU_BUTTON_SHIFT + player.ix() * BUTTON_COUNT);
                 }
             }
         }
     }
 
-    fn build_gameplay(&self, state: &mut State) {
-        for light in MARQUEE_LIGHTS {
-            if self.cabinet_blink[light.ix()] > 0.0 && self.hidden_cabinet & light.bit() == 0 {
-                state.set_cabinet(light, true);
-            }
+    const fn build_gameplay(&self, state: &mut State) {
+        let mut visible = CABINET_MASK & !hidden_cabinet_mask(self.joined, self.hide);
+        if matches!(self.gameplay_pad_lights, GameplayPadLightMode::Chart) {
+            visible |= PAD_DIRECTIONS_MASK;
         }
-        for light in BASS_LIGHTS {
-            if self.cabinet_blink[light.ix()] > 0.0 && self.hidden_cabinet & light.bit() == 0 {
-                state.set_cabinet(light, true);
-            }
-        }
-        if self.gameplay_pad_lights != GameplayPadLightMode::Chart {
-            return;
-        }
-        for player in [Player::P1, Player::P2] {
-            for button in DIRECTION_BUTTONS {
-                if self.button_blink[player.ix()][button.ix()] > 0.0 {
-                    state.set_button(player, button, true);
-                }
-            }
-        }
+        state.0 |= self.blinking & visible;
     }
 
-    fn build_stage(&self, state: &mut State, _elapsed_seconds: f32) {
-        for light in MARQUEE_LIGHTS {
-            state.set_cabinet(light, true);
-        }
-        for light in BASS_LIGHTS {
-            state.set_cabinet(light, true);
-        }
-        for player in [Player::P1, Player::P2] {
-            if self.joined[player.ix()] {
-                state.set_menu_button(player, ButtonLight::Start, true);
-            }
-        }
+    const fn build_stage(&self, state: &mut State) {
+        state.0 |= CABINET_MASK;
+        state.set_menu_button(Player::P1, ButtonLight::Start, self.joined[0]);
+        state.set_menu_button(Player::P2, ButtonLight::Start, self.joined[1]);
     }
 
     fn build_test_auto(&self, state: &mut State) {
@@ -605,12 +621,11 @@ impl Manager {
         }
         let chart_pad_lights =
             self.mode == Mode::Gameplay && self.gameplay_pad_lights == GameplayPadLightMode::Chart;
-        merge_pressed(
-            state,
-            self.button_pressed,
-            self.menu_button_pressed,
-            chart_pad_lights,
-        );
+        state.0 |= if chart_pad_lights {
+            self.pressed & !PAD_DIRECTIONS_MASK
+        } else {
+            self.pressed
+        };
     }
 
     fn push_state(&mut self, state: State) {
@@ -618,7 +633,7 @@ impl Manager {
             return;
         }
         if let Some(worker) = &self.worker {
-            worker.send(Command::Set(state));
+            worker.send(state);
         }
         self.last_sent = Some(state);
     }
@@ -632,18 +647,58 @@ impl Drop for Manager {
     }
 }
 
-fn fade_timers<const N: usize>(timers: &mut [f32; N], delta: f32) {
-    for timer in timers {
-        *timer = (*timer - delta).max(0.0);
+/// Counts every timer down to zero and returns the ones still running.
+fn fade_blinks(timers: &mut [f32; BLINK_COUNT], delta: f32) -> u32 {
+    let mut running = 0;
+    for (ix, timer) in timers.iter_mut().enumerate() {
+        let left = *timer - delta;
+        *timer = if left > 0.0 { left } else { 0.0 };
+        running |= u32::from(left > 0.0) << ix;
     }
+    running
+}
+
+/// Lights one marquee lamp per step, in `CabinetLight` order.
+const fn marquee_chase(step: usize) -> u32 {
+    1 << (step % 4)
 }
 
 const fn step_index(index: usize, delta: i8, len: usize) -> usize {
     ((index as isize + delta as isize).rem_euclid(len as isize)) as usize
 }
 
+/// Single-sender slot that holds only the newest undelivered `State`.
+#[derive(Default)]
+struct Mailbox(AtomicU32);
+
+const MAIL_PENDING: u32 = 1 << STATE_BITS;
+const MAIL_SHUTDOWN: u32 = 1 << (STATE_BITS + 1);
+
+impl Mailbox {
+    /// Replaces any undelivered state. Returns whether the slot was empty, in
+    /// which case the receiver may be parked and must be woken.
+    fn post(&self, state: State, flags: u32) -> bool {
+        self.0
+            .swap(state.0 | MAIL_PENDING | flags, Ordering::AcqRel)
+            == 0
+    }
+
+    /// Waits for a state. The flag tells whether it is the last one.
+    fn take(&self) -> (State, bool) {
+        loop {
+            // The slot is always checked before parking, so a wake-up token
+            // used up by the driver's own blocking calls cannot lose a state.
+            let mail = self.0.swap(0, Ordering::AcqRel);
+            if mail != 0 {
+                return (State(mail & (MAIL_PENDING - 1)), mail & MAIL_SHUTDOWN != 0);
+            }
+            thread::park();
+        }
+    }
+}
+
 struct Worker {
-    tx: Sender<Command>,
+    mailbox: Arc<Mailbox>,
     join: JoinHandle<()>,
 }
 
@@ -656,54 +711,49 @@ impl Worker {
         if kind == DriverKind::Off {
             return None;
         }
-        let (tx, rx) = mpsc::channel();
+        let mailbox = Arc::new(Mailbox::default());
+        let worker_mailbox = Arc::clone(&mailbox);
         let litboard_port = litboard_port.to_owned();
         let join = thread::Builder::new()
             .name("deadsync-lights".to_owned())
-            .spawn(move || run_worker(kind, litboard_port, pac_drive_light_ordering, rx))
+            .spawn(move || {
+                run_worker(
+                    kind,
+                    litboard_port,
+                    pac_drive_light_ordering,
+                    &worker_mailbox,
+                )
+            })
             .ok()?;
-        Some(Self { tx, join })
+        Some(Self { mailbox, join })
     }
 
-    fn send(&self, cmd: Command) {
-        let _ = self.tx.send(cmd);
+    fn send(&self, state: State) {
+        if self.mailbox.post(state, 0) {
+            self.join.thread().unpark();
+        }
     }
 
     fn shutdown(self) {
-        let _ = self.tx.send(Command::Set(State::default()));
-        let _ = self.tx.send(Command::Shutdown);
+        if self.mailbox.post(State::default(), MAIL_SHUTDOWN) {
+            self.join.thread().unpark();
+        }
         let _ = self.join.join();
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Command {
-    Set(State),
-    Shutdown,
 }
 
 fn run_worker(
     kind: DriverKind,
     litboard_port: String,
     pac_drive_light_ordering: PacDriveLightOrdering,
-    rx: Receiver<Command>,
+    mailbox: &Mailbox,
 ) {
     let Some(mut driver) = Driver::new(kind, litboard_port, pac_drive_light_ordering) else {
         return;
     };
-    while let Ok(cmd) = rx.recv() {
-        let mut latest = match cmd {
-            Command::Set(state) => state,
-            Command::Shutdown => break,
-        };
-        let mut shutdown = false;
-        for queued in rx.try_iter() {
-            match queued {
-                Command::Set(state) => latest = state,
-                Command::Shutdown => shutdown = true,
-            }
-        }
-        driver.set(&latest);
+    loop {
+        let (state, shutdown) = mailbox.take();
+        driver.set(&state);
         if shutdown {
             break;
         }
@@ -882,8 +932,83 @@ mod tests {
     }
 
     #[test]
+    fn light_bytes_marks_each_byte_with_a_lit_source() {
+        let sources = [0x01, 0x30, 0, 0x20, 0x3f, 0x02, 0x0c, 0x10];
+        for bits in 0..1 << CABINET_COUNT {
+            let expected = sources.map(|source| u8::from(u32::from(bits) & source != 0));
+            assert_eq!(
+                light_bytes(bits, lamp_bytes(&sources)).to_le_bytes(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn mailbox_keeps_only_the_newest_state() {
+        let mut first = State::default();
+        first.set_cabinet(CabinetLight::BassLeft, true);
+        let mut second = State::default();
+        second.set_menu_button(Player::P2, ButtonLight::Select, true);
+
+        let mailbox = Mailbox::default();
+        assert!(mailbox.post(first, 0));
+        assert!(!mailbox.post(second, 0));
+        assert_eq!(mailbox.take(), (second, false));
+
+        // An all-off state still counts as mail.
+        assert!(mailbox.post(State::default(), 0));
+        assert!(!mailbox.post(State::default(), MAIL_SHUTDOWN));
+        assert_eq!(mailbox.take(), (State::default(), true));
+    }
+
+    #[test]
+    fn mailbox_wakes_a_receiver_that_loses_wake_up_tokens() {
+        const ROUNDS: u32 = 20_000;
+        let mailbox = Arc::new(Mailbox::default());
+        let inbox = Arc::clone(&mailbox);
+        let (seen, progress) = std::sync::mpsc::channel();
+        let receiver = thread::spawn(move || {
+            loop {
+                let (state, shutdown) = inbox.take();
+                // A driver may use up a pending token while it writes.
+                thread::park_timeout(std::time::Duration::ZERO);
+                seen.send(state.0).expect("the test outlives the receiver");
+                if shutdown {
+                    break;
+                }
+            }
+        });
+        let send = |state, flags| {
+            if mailbox.post(State(state), flags) {
+                receiver.thread().unpark();
+            }
+        };
+        let wait_for = |state| {
+            let mut last = 0;
+            while last != state {
+                let next = progress
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the receiver should not miss a state");
+                assert!(next > last, "states arrive in order");
+                last = next;
+            }
+        };
+        for round in 0..ROUNDS {
+            // Vary the burst so posts land before, during and after parking.
+            let burst = round % 4 + 1;
+            for state in 1..=burst {
+                send(state, 0);
+            }
+            wait_for(burst);
+        }
+        send(1, MAIL_SHUTDOWN);
+        wait_for(1);
+        receiver.join().expect("the receiver should stop");
+    }
+
+    #[test]
     fn compact_state_keeps_light_domains_independent() {
-        assert_eq!(std::mem::size_of::<State>(), 5);
+        assert_eq!(std::mem::size_of::<State>(), 4);
 
         let mut state = State::default();
         state.set_cabinet(CabinetLight::BassRight, true);

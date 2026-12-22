@@ -128,24 +128,23 @@ impl Driver {
 }
 
 fn build_report(state: &State) -> [u8; REPORT_SIZE] {
-    let cabinet = state.cabinet;
-    let neons = cabinet & 0x30 != 0;
-    // Cabinet order is P2 lower, P2 upper, P1 lower, P1 upper in bits 4..7.
-    let marquee = ((cabinet & 0x06) << 4) | ((cabinet & 0x01) << 7) | ((cabinet & 0x08) << 1);
-    let menus = ((state.menu_buttons[0] & 0x10) >> 2) | ((state.menu_buttons[1] & 0x10) >> 1);
-    let pads = u16::from_le_bytes(state.buttons);
-    let pads = (pads & 0x0a0a) | ((pads & 0x0101) << 2) | ((pads & 0x0404) >> 2);
-    [
-        REPORT_ID,
-        0,
-        marquee | menus,
-        (pads as u8) | 0x10,
-        ((pads >> 8) as u8) | 0x10,
-        neons as u8,
-        if neons { ON } else { 0 },
-        1,
-        0,
-    ]
+    let cabinet = state.marquee_and_starts();
+    // P1 and P2 menu, then P2 lower, P2 upper, P1 lower, P1 upper in bits 2..7.
+    let lights = ((cabinet & 0x30) >> 2)
+        | ((cabinet & 0x08) << 1)
+        | ((cabinet & 0x06) << 4)
+        | ((cabinet & 0x01) << 7);
+    let pads = u64::from(state.pads_udlr());
+    let neons = u64::from(state.bass_bit() >> 4);
+    let report = (u64::from(lights) << 16)
+        | ((pads & 0x0f | 0x10) << 24)
+        | ((pads >> 4 | 0x10) << 32)
+        | (neons << 40)
+        | ((neons * u64::from(ON)) << 48)
+        | (1 << 56);
+    let mut bytes = [REPORT_ID; REPORT_SIZE];
+    bytes[..8].copy_from_slice(&report.to_le_bytes());
+    bytes
 }
 
 #[cfg(test)]

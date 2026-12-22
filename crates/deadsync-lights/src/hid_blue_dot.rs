@@ -1,4 +1,4 @@
-use super::{ButtonLight, CabinetLight, Player, State};
+use super::State;
 use deadlib_hid::{HidApi, HidDevice};
 use deadlib_log::{debug, warn};
 use std::time::{Duration, Instant};
@@ -12,20 +12,12 @@ const REPORT_ID: u8 = 0x00;
 const CABINET_REPORT: u8 = 0x01;
 const PAD_REPORT: u8 = 0x02;
 
-const CAB_MARQUEE_UPPER_LEFT: u8 = 0;
-const CAB_MARQUEE_UPPER_RIGHT: u8 = 1;
-const CAB_MARQUEE_LOWER_LEFT: u8 = 2;
-const CAB_MARQUEE_LOWER_RIGHT: u8 = 3;
-const CAB_P1_START: u8 = 4;
-const CAB_P2_START: u8 = 5;
-const CAB_BASS: u8 = 6;
-
 pub struct Driver {
     api: Option<HidApi>,
     device: Option<HidDevice>,
     last_open_attempt: Option<Instant>,
-    last_cabinet_report: [u8; REPORT_SIZE],
-    last_pad_report: [u8; REPORT_SIZE],
+    /// Light bytes of the last written cabinet and pad reports.
+    last_lights: Option<[u8; 2]>,
     warned_missing: bool,
 }
 
@@ -35,8 +27,7 @@ impl Driver {
             api: None,
             device: None,
             last_open_attempt: None,
-            last_cabinet_report: [u8::MAX; REPORT_SIZE],
-            last_pad_report: [u8::MAX; REPORT_SIZE],
+            last_lights: None,
             warned_missing: false,
         }
     }
@@ -44,7 +35,9 @@ impl Driver {
     pub fn set(&mut self, state: &State) {
         let cabinet = build_cabinet_report(state);
         let pad = build_pad_report(state);
-        if cabinet == self.last_cabinet_report && pad == self.last_pad_report {
+        // Only the last byte of each report varies.
+        let lights = Some([cabinet[2], pad[2]]);
+        if lights == self.last_lights {
             return;
         }
         self.ensure_device();
@@ -61,8 +54,7 @@ impl Driver {
             self.drop_device();
             return;
         }
-        self.last_cabinet_report = cabinet;
-        self.last_pad_report = pad;
+        self.last_lights = lights;
     }
 
     fn ensure_device(&mut self) {
@@ -127,62 +119,25 @@ impl Driver {
 }
 
 const fn build_cabinet_report(state: &State) -> [u8; REPORT_SIZE] {
-    let mut bits = 0u8;
-    set_bit(
-        &mut bits,
-        CAB_MARQUEE_UPPER_LEFT,
-        state.cabinet(CabinetLight::MarqueeUpperLeft),
-    );
-    set_bit(
-        &mut bits,
-        CAB_MARQUEE_UPPER_RIGHT,
-        state.cabinet(CabinetLight::MarqueeUpperRight),
-    );
-    set_bit(
-        &mut bits,
-        CAB_MARQUEE_LOWER_LEFT,
-        state.cabinet(CabinetLight::MarqueeLowerLeft),
-    );
-    set_bit(
-        &mut bits,
-        CAB_MARQUEE_LOWER_RIGHT,
-        state.cabinet(CabinetLight::MarqueeLowerRight),
-    );
-    set_bit(
-        &mut bits,
-        CAB_P1_START,
-        state.menu_button(Player::P1, ButtonLight::Start),
-    );
-    set_bit(
-        &mut bits,
-        CAB_P2_START,
-        state.menu_button(Player::P2, ButtonLight::Start),
-    );
-    set_bit(
-        &mut bits,
-        CAB_BASS,
-        state.cabinet(CabinetLight::BassLeft) || state.cabinet(CabinetLight::BassRight),
-    );
-    [REPORT_ID, CABINET_REPORT, bits]
+    [
+        REPORT_ID,
+        CABINET_REPORT,
+        state.marquee_and_starts() | (state.bass_bit() << 2),
+    ]
 }
 
 const fn build_pad_report(state: &State) -> [u8; REPORT_SIZE] {
-    // Both player bytes change L,D,U,R into U,D,L,R; only four bits participate.
-    let pads = u16::from_le_bytes(state.buttons);
-    let pads = (pads & 0x0a0a) | ((pads & 0x0101) << 2) | ((pads & 0x0404) >> 2);
-    [REPORT_ID, PAD_REPORT, (pads | (pads >> 4)) as u8]
-}
-
-const fn set_bit(bits: &mut u8, bit: u8, on: bool) {
-    if on {
-        *bits |= 1u8 << bit;
-    }
+    [REPORT_ID, PAD_REPORT, state.pads_udlr()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ButtonLight, CabinetLight, Player};
 
+    const CAB_MARQUEE_UPPER_LEFT: u8 = 0;
+    const CAB_P1_START: u8 = 4;
+    const CAB_BASS: u8 = 6;
     const PAD_P1_LEFT: u8 = 2;
     const PAD_P2_DOWN: u8 = 5;
 

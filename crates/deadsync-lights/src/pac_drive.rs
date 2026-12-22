@@ -1,4 +1,4 @@
-use super::{ButtonLight, CabinetLight, PacDriveLightOrdering, Player, State};
+use super::{PacDriveLightOrdering, State};
 use deadlib_hid::{HidApi, HidDevice};
 use deadlib_log::{debug, warn};
 use std::time::{Duration, Instant};
@@ -13,23 +13,6 @@ const REPORT_ID: u8 = 0x00;
 const REPORT_SIZE: usize = 5;
 const LED_LOW_BYTE: usize = 3;
 const LED_HIGH_BYTE: usize = 4;
-
-const LED01: u8 = 1;
-const LED02: u8 = 2;
-const LED03: u8 = 3;
-const LED04: u8 = 4;
-const LED05: u8 = 5;
-const LED06: u8 = 6;
-const LED07: u8 = 7;
-const LED08: u8 = 8;
-const LED09: u8 = 9;
-const LED10: u8 = 10;
-const LED11: u8 = 11;
-const LED12: u8 = 12;
-const LED13: u8 = 13;
-const LED14: u8 = 14;
-const LED15: u8 = 15;
-const LED16: u8 = 16;
 
 pub struct Driver {
     api: Option<HidApi>,
@@ -160,103 +143,73 @@ const fn product_range_text() -> &'static str {
 }
 
 const fn build_report(state: &State, ordering: PacDriveLightOrdering) -> [u8; REPORT_SIZE] {
+    let (leds_1_to_8, leds_9_to_16) = match ordering {
+        PacDriveLightOrdering::OpenItg => openitg_leds(state),
+        PacDriveLightOrdering::Sm5 => sm5_leds(state),
+    };
     let mut report = [0u8; REPORT_SIZE];
     report[0] = REPORT_ID;
-
-    match ordering {
-        PacDriveLightOrdering::OpenItg => build_openitg_report(state, &mut report),
-        PacDriveLightOrdering::Sm5 => build_sm5_report(state, &mut report),
-    }
+    report[LED_HIGH_BYTE] = leds_1_to_8;
+    report[LED_LOW_BYTE] = leds_9_to_16;
     report
 }
 
-const fn build_openitg_report(state: &State, report: &mut [u8; REPORT_SIZE]) {
-    set_led(report, LED01, state.button(Player::P1, ButtonLight::Left));
-    set_led(report, LED02, state.button(Player::P1, ButtonLight::Right));
-    set_led(report, LED03, state.button(Player::P1, ButtonLight::Up));
-    set_led(report, LED04, state.button(Player::P1, ButtonLight::Down));
-    set_led(report, LED05, state.button(Player::P2, ButtonLight::Left));
-    set_led(report, LED06, state.button(Player::P2, ButtonLight::Right));
-    set_led(report, LED07, state.button(Player::P2, ButtonLight::Up));
-    set_led(report, LED08, state.button(Player::P2, ButtonLight::Down));
-    set_led(report, LED09, state.cabinet(CabinetLight::MarqueeUpperLeft));
-    set_led(
-        report,
-        LED10,
-        state.cabinet(CabinetLight::MarqueeUpperRight),
-    );
-    set_led(report, LED11, state.cabinet(CabinetLight::MarqueeLowerLeft));
-    set_led(
-        report,
-        LED12,
-        state.cabinet(CabinetLight::MarqueeLowerRight),
-    );
-    set_led(
-        report,
-        LED13,
-        state.menu_button(Player::P1, ButtonLight::Start),
-    );
-    set_led(
-        report,
-        LED14,
-        state.menu_button(Player::P2, ButtonLight::Start),
-    );
-    let bass = state.cabinet(CabinetLight::BassLeft) || state.cabinet(CabinetLight::BassRight);
-    set_led(report, LED15, bass);
-    set_led(report, LED16, bass);
+/// Pads, then marquee, P1 start, P2 start and bass on the last two LEDs.
+const fn openitg_leds(state: &State) -> (u8, u8) {
+    let bass = state.bass_bit();
+    (
+        state.pads_lrud(),
+        state.marquee_and_starts() | (bass << 2) | (bass << 3),
+    )
 }
 
-const fn build_sm5_report(state: &State, report: &mut [u8; REPORT_SIZE]) {
-    set_led(report, LED01, state.cabinet(CabinetLight::MarqueeUpperLeft));
-    set_led(
-        report,
-        LED02,
-        state.cabinet(CabinetLight::MarqueeUpperRight),
-    );
-    set_led(report, LED03, state.cabinet(CabinetLight::MarqueeLowerLeft));
-    set_led(
-        report,
-        LED04,
-        state.cabinet(CabinetLight::MarqueeLowerRight),
-    );
-    let bass = state.cabinet(CabinetLight::BassLeft) || state.cabinet(CabinetLight::BassRight);
-    set_led(report, LED05, bass);
-
-    set_led(report, LED06, state.button(Player::P1, ButtonLight::Left));
-    set_led(report, LED07, state.button(Player::P1, ButtonLight::Right));
-    set_led(report, LED08, state.button(Player::P1, ButtonLight::Up));
-    set_led(report, LED09, state.button(Player::P1, ButtonLight::Down));
-    set_led(
-        report,
-        LED10,
-        state.menu_button(Player::P1, ButtonLight::Start),
-    );
-
-    set_led(report, LED11, state.button(Player::P2, ButtonLight::Left));
-    set_led(report, LED12, state.button(Player::P2, ButtonLight::Right));
-    set_led(report, LED13, state.button(Player::P2, ButtonLight::Up));
-    set_led(report, LED14, state.button(Player::P2, ButtonLight::Down));
-    set_led(
-        report,
-        LED15,
-        state.menu_button(Player::P2, ButtonLight::Start),
-    );
-}
-
-const fn set_led(report: &mut [u8; REPORT_SIZE], led: u8, on: bool) {
-    if !on {
-        return;
-    }
-    if led >= LED09 {
-        report[LED_LOW_BYTE] |= 1u8 << (led - LED09);
-    } else {
-        report[LED_HIGH_BYTE] |= 1u8 << (led - LED01);
-    }
+/// Marquee, bass, P1 left, right, up; then P1 down, P1 start, P2 left, right,
+/// up, down, P2 start. LED 16 is unused.
+const fn sm5_leds(state: &State) -> (u8, u8) {
+    let lights = state.0;
+    (
+        ((lights & 0x1f) | (lights >> 1 & 0xb0) | (lights >> 3 & 0x40)) as u8,
+        ((lights >> 7 & 0x01)
+            | (lights >> 21 & 0x02)
+            | (lights >> 10 & 0x14)
+            | (lights >> 12 & 0x08)
+            | (lights >> 8 & 0x20)
+            | (lights >> 22 & 0x40)) as u8,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ButtonLight, CabinetLight, Player};
+
+    const LED01: u8 = 1;
+    const LED02: u8 = 2;
+    const LED03: u8 = 3;
+    const LED04: u8 = 4;
+    const LED05: u8 = 5;
+    const LED06: u8 = 6;
+    const LED07: u8 = 7;
+    const LED08: u8 = 8;
+    const LED09: u8 = 9;
+    const LED10: u8 = 10;
+    const LED11: u8 = 11;
+    const LED12: u8 = 12;
+    const LED13: u8 = 13;
+    const LED14: u8 = 14;
+    const LED15: u8 = 15;
+    const LED16: u8 = 16;
+
+    const fn set_led(report: &mut [u8; REPORT_SIZE], led: u8, on: bool) {
+        if !on {
+            return;
+        }
+        if led >= LED09 {
+            report[LED_LOW_BYTE] |= 1u8 << (led - LED09);
+        } else {
+            report[LED_HIGH_BYTE] |= 1u8 << (led - LED01);
+        }
+    }
 
     fn expected_report(leds: &[u8]) -> [u8; REPORT_SIZE] {
         let mut report = [0; REPORT_SIZE];

@@ -1,4 +1,4 @@
-use super::{ButtonLight, CabinetLight, Player, State};
+use super::{ButtonLight, CabinetLight, Player, State, lamp_bytes, light_bytes};
 use deadlib_hid::{HidApi, HidDevice};
 use deadlib_log::{debug, warn};
 use std::time::{Duration, Instant};
@@ -13,21 +13,27 @@ const LIGHT_COUNT: usize = 32;
 const REPORT_SIZE: usize = LIGHT_COUNT + 1;
 const ON: u8 = 0xff;
 
-const P1_START: usize = 2;
-const P2_START: usize = 3;
-const MARQUEE_LOWER_RIGHT: usize = 4;
-const MARQUEE_UPPER_RIGHT: usize = 5;
-const MARQUEE_LOWER_LEFT: usize = 6;
-const MARQUEE_UPPER_LEFT: usize = 7;
-const NEON: usize = 8;
-const P1_UP: usize = 16;
-const P1_DOWN: usize = 17;
-const P1_LEFT: usize = 18;
-const P1_RIGHT: usize = 19;
-const P2_UP: usize = 24;
-const P2_DOWN: usize = 25;
-const P2_LEFT: usize = 26;
-const P2_RIGHT: usize = 27;
+// One past each light index because the report ID comes first.
+const P1_START_BYTE: usize = 3;
+const P2_START_BYTE: usize = 4;
+const CABINET_BYTE: usize = 5;
+const P1_PANELS_BYTE: usize = 17;
+const P2_PANELS_BYTE: usize = 25;
+
+/// Marquee lamps from lower right to upper left, then neon.
+const CABINET_LAMPS: u64 = lamp_bytes(&[
+    CabinetLight::MarqueeLowerRight.bit(),
+    CabinetLight::MarqueeUpperRight.bit(),
+    CabinetLight::MarqueeLowerLeft.bit(),
+    CabinetLight::MarqueeUpperLeft.bit(),
+    CabinetLight::BassLeft.bit() | CabinetLight::BassRight.bit(),
+]);
+const PANEL_LAMPS: u64 = lamp_bytes(&[
+    ButtonLight::Up.bit(),
+    ButtonLight::Down.bit(),
+    ButtonLight::Left.bit(),
+    ButtonLight::Right.bit(),
+]);
 
 pub struct Driver {
     api: Option<HidApi>,
@@ -135,95 +141,33 @@ impl Driver {
     }
 }
 
-const fn build_report(state: &State) -> [u8; REPORT_SIZE] {
+fn build_report(state: &State) -> [u8; REPORT_SIZE] {
+    let start = |player, byte: usize| {
+        u128::from(state.menu_button(player, ButtonLight::Start)) << (8 * byte)
+    };
+    let cabinet = light_bytes(state.cabinet_bits(), CABINET_LAMPS);
+    let low = start(Player::P1, P1_START_BYTE)
+        | start(Player::P2, P2_START_BYTE)
+        | (u128::from(cabinet) << (8 * CABINET_BYTE));
+    let p1 = light_bytes(state.button_bits(Player::P1), PANEL_LAMPS);
+    let p2 = light_bytes(state.button_bits(Player::P2), PANEL_LAMPS);
+    let high = (u128::from(p1) << (8 * (P1_PANELS_BYTE - 16)))
+        | (u128::from(p2) << (8 * (P2_PANELS_BYTE - 16)));
     let mut report = [0u8; REPORT_SIZE];
-    report[0] = REPORT_ID;
-    set(
-        &mut report,
-        MARQUEE_UPPER_LEFT,
-        state.cabinet(CabinetLight::MarqueeUpperLeft),
-    );
-    set(
-        &mut report,
-        MARQUEE_UPPER_RIGHT,
-        state.cabinet(CabinetLight::MarqueeUpperRight),
-    );
-    set(
-        &mut report,
-        MARQUEE_LOWER_LEFT,
-        state.cabinet(CabinetLight::MarqueeLowerLeft),
-    );
-    set(
-        &mut report,
-        MARQUEE_LOWER_RIGHT,
-        state.cabinet(CabinetLight::MarqueeLowerRight),
-    );
-    set(
-        &mut report,
-        NEON,
-        state.cabinet(CabinetLight::BassLeft) || state.cabinet(CabinetLight::BassRight),
-    );
-
-    set(
-        &mut report,
-        P1_START,
-        state.menu_button(Player::P1, ButtonLight::Start),
-    );
-    set(
-        &mut report,
-        P2_START,
-        state.menu_button(Player::P2, ButtonLight::Start),
-    );
-    set(
-        &mut report,
-        P1_UP,
-        state.button(Player::P1, ButtonLight::Up),
-    );
-    set(
-        &mut report,
-        P1_DOWN,
-        state.button(Player::P1, ButtonLight::Down),
-    );
-    set(
-        &mut report,
-        P1_LEFT,
-        state.button(Player::P1, ButtonLight::Left),
-    );
-    set(
-        &mut report,
-        P1_RIGHT,
-        state.button(Player::P1, ButtonLight::Right),
-    );
-    set(
-        &mut report,
-        P2_UP,
-        state.button(Player::P2, ButtonLight::Up),
-    );
-    set(
-        &mut report,
-        P2_DOWN,
-        state.button(Player::P2, ButtonLight::Down),
-    );
-    set(
-        &mut report,
-        P2_LEFT,
-        state.button(Player::P2, ButtonLight::Left),
-    );
-    set(
-        &mut report,
-        P2_RIGHT,
-        state.button(Player::P2, ButtonLight::Right),
-    );
+    report[..16].copy_from_slice(&((low * u128::from(ON)) | u128::from(REPORT_ID)).to_le_bytes());
+    report[16..32].copy_from_slice(&(high * u128::from(ON)).to_le_bytes());
     report
-}
-
-const fn set(report: &mut [u8; REPORT_SIZE], light_index: usize, on: bool) {
-    report[light_index + 1] = if on { ON } else { 0 };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const P2_START: usize = 3;
+    const MARQUEE_UPPER_LEFT: usize = 7;
+    const NEON: usize = 8;
+    const P1_LEFT: usize = 18;
+    const P1_RIGHT: usize = 19;
 
     #[test]
     fn report_maps_dance_lights_to_snek_connectors() {

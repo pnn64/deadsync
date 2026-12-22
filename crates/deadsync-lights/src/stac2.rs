@@ -1,4 +1,4 @@
-use super::{ButtonLight, Player, State};
+use super::{ButtonLight, Player, State, lamp_bytes, light_bytes};
 use deadlib_hid::{HidApi, HidDevice};
 use deadlib_log::{debug, warn};
 use std::time::{Duration, Instant};
@@ -15,10 +15,14 @@ const LIGHT_COUNT: usize = 8;
 const REPORT_SIZE: usize = LIGHT_COUNT + 1;
 const ON: u8 = 0xff;
 
-const BTN1: usize = 0;
-const BTN2: usize = 1;
-const BTN3: usize = 2;
-const BTN4: usize = 3;
+/// Up, Down, Left, Right, one byte after the report ID.
+const PANEL_LAMPS: u64 = lamp_bytes(&[
+    0,
+    ButtonLight::Up.bit(),
+    ButtonLight::Down.bit(),
+    ButtonLight::Left.bit(),
+    ButtonLight::Right.bit(),
+]);
 
 pub struct Driver {
     api: Option<HidApi>,
@@ -184,23 +188,21 @@ impl DeviceSlot {
     }
 }
 
-const fn build_player_report(state: &State, player: Player) -> [u8; REPORT_SIZE] {
+fn build_player_report(state: &State, player: Player) -> [u8; REPORT_SIZE] {
+    let panels = light_bytes(state.button_bits(player), PANEL_LAMPS) * u64::from(ON);
     let mut report = [0u8; REPORT_SIZE];
-    report[0] = REPORT_ID;
-    set(&mut report, BTN1, state.button(player, ButtonLight::Up));
-    set(&mut report, BTN2, state.button(player, ButtonLight::Down));
-    set(&mut report, BTN3, state.button(player, ButtonLight::Left));
-    set(&mut report, BTN4, state.button(player, ButtonLight::Right));
+    report[..8].copy_from_slice(&(panels | u64::from(REPORT_ID)).to_le_bytes());
     report
-}
-
-const fn set(report: &mut [u8; REPORT_SIZE], light_index: usize, on: bool) {
-    report[light_index + 1] = if on { ON } else { 0 };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BTN1: usize = 0;
+    const BTN2: usize = 1;
+    const BTN3: usize = 2;
+    const BTN4: usize = 3;
 
     #[test]
     fn report_maps_dance_buttons_to_stac2_order() {

@@ -1,4 +1,4 @@
-use super::{ButtonLight, CabinetLight, Player, State};
+use super::{ButtonLight, Player, State, button_bit};
 use deadlib_log::{info, warn};
 use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
@@ -9,13 +9,19 @@ const REOPEN_INTERVAL: Duration = Duration::from_millis(1500);
 const PLAYER_SEXTETS: usize = 6;
 const REPORT_SIZE: usize = 1 + PLAYER_SEXTETS * 2 + 1;
 const LINE_FEED: u8 = b'\n';
+/// `State` bits that have no place in the report.
+const UNREPORTED_LIGHTS: u32 = button_bit(Player::P1, ButtonLight::Start)
+    | button_bit(Player::P1, ButtonLight::Select)
+    | button_bit(Player::P2, ButtonLight::Start)
+    | button_bit(Player::P2, ButtonLight::Select);
 
 pub struct Driver {
     name: &'static str,
     port: String,
     file: Option<File>,
     last_open_attempt: Option<Instant>,
-    last_report: [u8; REPORT_SIZE],
+    /// The reported lights in the last written report.
+    last_lights: Option<u32>,
     warned_missing: bool,
 }
 
@@ -34,26 +40,28 @@ impl Driver {
             port,
             file: None,
             last_open_attempt: None,
-            last_report: [0; REPORT_SIZE],
+            last_lights: None,
             warned_missing: false,
         }
     }
 
     pub fn set(&mut self, state: &State) {
-        let report = build_report(state);
-        if report == self.last_report {
+        // Each remaining bit has its own place in the report, so equal bits mean
+        // an equal report.
+        let lights = Some(state.0 & !UNREPORTED_LIGHTS);
+        if lights == self.last_lights {
             return;
         }
         self.ensure_file();
         let Some(file) = self.file.as_mut() else {
             return;
         };
-        if let Err(e) = file.write_all(&report) {
+        if let Err(e) = file.write_all(&build_report(state)) {
             warn!("{} lights write failed: {e}", self.name);
             self.drop_file();
             return;
         }
-        self.last_report = report;
+        self.last_lights = lights;
     }
 
     fn ensure_file(&mut self) {
@@ -128,53 +136,24 @@ fn platform_port_path(port: &str) -> Cow<'_, str> {
 }
 
 fn build_report(state: &State) -> [u8; REPORT_SIZE] {
-    let mut report = [0u8; REPORT_SIZE];
-    report[0] = pack_cabinet(state);
-    pack_controller(state, Player::P1, &mut report[1..7]);
-    pack_controller(state, Player::P2, &mut report[7..13]);
+    // Each player sends menu buttons, an unused sextet, pads, three unused.
+    let mut report = [printable(0); REPORT_SIZE];
+    report[0] = printable(state.cabinet_bits());
+    report[1] = printable(controller_order(state.menu_button_bits(Player::P1)));
+    report[3] = printable(controller_order(state.button_bits(Player::P1) & 0x0f));
+    report[7] = printable(controller_order(state.menu_button_bits(Player::P2)));
+    report[9] = printable(controller_order(state.button_bits(Player::P2) & 0x0f));
     report[13] = LINE_FEED;
     report
 }
 
-fn pack_cabinet(state: &State) -> u8 {
-    pack_printable(
-        state.cabinet(CabinetLight::MarqueeUpperLeft),
-        state.cabinet(CabinetLight::MarqueeUpperRight),
-        state.cabinet(CabinetLight::MarqueeLowerLeft),
-        state.cabinet(CabinetLight::MarqueeLowerRight),
-        state.cabinet(CabinetLight::BassLeft),
-        state.cabinet(CabinetLight::BassRight),
-    )
+/// Changes L,D,U,R,Start,Select into L,R,U,D,Start,Select.
+const fn controller_order(buttons: u8) -> u8 {
+    (buttons & 0x35) | ((buttons & 0x08) >> 2) | ((buttons & 0x02) << 2)
 }
 
-fn pack_controller(state: &State, player: Player, out: &mut [u8]) {
-    let menu_left = state.menu_button(player, ButtonLight::Left);
-    let menu_right = state.menu_button(player, ButtonLight::Right);
-    let menu_up = state.menu_button(player, ButtonLight::Up);
-    let menu_down = state.menu_button(player, ButtonLight::Down);
-    let start = state.menu_button(player, ButtonLight::Start);
-    let select = state.menu_button(player, ButtonLight::Select);
-    let left = state.button(player, ButtonLight::Left);
-    let right = state.button(player, ButtonLight::Right);
-    let up = state.button(player, ButtonLight::Up);
-    let down = state.button(player, ButtonLight::Down);
-
-    out[0] = pack_printable(menu_left, menu_right, menu_up, menu_down, start, select);
-    out[1] = pack_printable(false, false, false, false, false, false);
-    out[2] = pack_printable(left, right, up, down, false, false);
-    out[3] = pack_printable(false, false, false, false, false, false);
-    out[4] = pack_printable(false, false, false, false, false, false);
-    out[5] = pack_printable(false, false, false, false, false, false);
-}
-
-fn pack_printable(b0: bool, b1: bool, b2: bool, b3: bool, b4: bool, b5: bool) -> u8 {
-    let plain = u8::from(b0)
-        | (u8::from(b1) << 1)
-        | (u8::from(b2) << 2)
-        | (u8::from(b3) << 3)
-        | (u8::from(b4) << 4)
-        | (u8::from(b5) << 5);
-    ((plain + 0x10) & 0x3f) + 0x30
+const fn printable(sextet: u8) -> u8 {
+    ((sextet + 0x10) & 0x3f) + 0x30
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
@@ -265,6 +244,7 @@ fn configure_serial(_file: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CabinetLight, STATE_BITS};
 
     #[cfg(windows)]
     #[test]
@@ -290,6 +270,18 @@ mod tests {
 
         drop(first);
         std::fs::remove_file(path).expect("exclusive test file should be removable after close");
+    }
+
+    #[test]
+    fn only_reported_lights_change_the_report() {
+        for base in [0, (1 << STATE_BITS) - 1] {
+            let report = build_report(&State(base));
+            for bit in 0..STATE_BITS {
+                let light = 1 << bit;
+                let changed = build_report(&State(base ^ light)) != report;
+                assert_eq!(changed, light & UNREPORTED_LIGHTS == 0, "bit {bit}");
+            }
+        }
     }
 
     #[test]
