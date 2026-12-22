@@ -5,6 +5,7 @@
 //! into plain Rust structs. Mapping into `DeadSync` types happens in the
 //! root import orchestration layer and in `deadsync_score::import`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -464,7 +465,9 @@ fn read_stats(dir: &Path) -> Result<ItgStatsData, ItgReadError> {
         return Ok(ItgStatsData::default());
     };
 
-    let root = xml::parse(&content).map_err(ItgReadError::Xml)?;
+    // A third of the elements in a typical profile are per-score radar values,
+    // which the import does not use.
+    let root = xml::parse_without(&content, "RadarValues").map_err(ItgReadError::Xml)?;
     let (current_combo, guid) = parse_general_data(&root);
     Ok(ItgStatsData {
         songs: parse_song_scores_owned(root),
@@ -613,7 +616,7 @@ fn parse_tap_judgments_once(node: &XmlNode, score: &mut ImportedHighScore) {
     let mut seen = 0u16;
     for child in &node.children {
         let value = || child.text.trim().parse().unwrap_or(0);
-        match child.tag.as_str() {
+        match child.tag {
             "W1" if seen & W1 == 0 => {
                 seen |= W1;
                 score.w1 = value();
@@ -659,7 +662,7 @@ fn parse_hold_judgments_once(node: &XmlNode, score: &mut ImportedHighScore) {
     let mut seen = 0u8;
     for child in &node.children {
         let value = || child.text.trim().parse().unwrap_or(0);
-        match child.tag.as_str() {
+        match child.tag {
             "Held" if seen & HELD == 0 => {
                 seen |= HELD;
                 score.held = value();
@@ -748,19 +751,19 @@ fn parse_song_scores_owned(root: XmlNode) -> Vec<ItgSongScores> {
     out
 }
 
-fn take_first_attr(attrs: Vec<(String, String)>, name: &str) -> String {
+fn take_first_attr(attrs: Box<[(&str, Cow<'_, str>)]>, name: &str) -> String {
     attrs
         .into_iter()
-        .find_map(|(key, value)| (key == name).then_some(value))
+        .find_map(|(key, value)| (key == name).then(|| value.into_owned()))
         .unwrap_or_default()
 }
 
-fn take_steps_attrs(attrs: Vec<(String, String)>) -> (String, String, String) {
+fn take_steps_attrs(attrs: Box<[(&str, Cow<'_, str>)]>) -> (String, String, String) {
     let mut steps_type = None;
     let mut difficulty = None;
     let mut description = None;
     for (key, value) in attrs {
-        match key.as_str() {
+        match key {
             "StepsType" if steps_type.is_none() => steps_type = Some(value),
             "Difficulty" if difficulty.is_none() => difficulty = Some(value),
             "Description" if description.is_none() => description = Some(value),
@@ -768,9 +771,9 @@ fn take_steps_attrs(attrs: Vec<(String, String)>) -> (String, String, String) {
         }
     }
     (
-        steps_type.unwrap_or_default(),
-        difficulty.unwrap_or_default(),
-        description.unwrap_or_default(),
+        steps_type.map(Cow::into_owned).unwrap_or_default(),
+        difficulty.map(Cow::into_owned).unwrap_or_default(),
+        description.map(Cow::into_owned).unwrap_or_default(),
     )
 }
 
@@ -787,10 +790,10 @@ fn parse_high_score_owned(node: XmlNode) -> ImportedHighScore {
     let mut score = ImportedHighScore::default();
     let mut seen = 0u8;
     for child in node.children {
-        match child.tag.as_str() {
+        match child.tag {
             "Grade" if seen & GRADE == 0 => {
                 seen |= GRADE;
-                score.grade = child.text;
+                score.grade = child.text.into_owned();
             }
             "PercentDP" if seen & PERCENT_DP == 0 => {
                 seen |= PERCENT_DP;
@@ -802,7 +805,7 @@ fn parse_high_score_owned(node: XmlNode) -> ImportedHighScore {
             }
             "DateTime" if seen & DATE_TIME == 0 => {
                 seen |= DATE_TIME;
-                score.date_time = child.text;
+                score.date_time = child.text.into_owned();
             }
             "SurviveSeconds" if seen & SURVIVE_SECONDS == 0 => {
                 seen |= SURVIVE_SECONDS;
@@ -810,7 +813,7 @@ fn parse_high_score_owned(node: XmlNode) -> ImportedHighScore {
             }
             "Modifiers" if seen & MODIFIERS == 0 => {
                 seen |= MODIFIERS;
-                score.modifiers = child.text;
+                score.modifiers = child.text.into_owned();
             }
             "TapNoteScores" if seen & TAP == 0 => {
                 seen |= TAP;
@@ -992,8 +995,8 @@ mod tests {
             ("<Score>0</Score><Score>9</Score>", Some(0)),
             ("<Score>invalid</Score><Score>0</Score>", None),
         ] {
-            let root =
-                xml::parse(&format!("<HighScore>{field}</HighScore>")).expect("high score XML");
+            let document = format!("<HighScore>{field}</HighScore>");
+            let root = xml::parse(&document).expect("high score XML");
             let borrowed = parse_high_score(&root);
             let owned = parse_high_score_owned(root);
             assert_eq!(borrowed.score, expected, "{field}");

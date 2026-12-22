@@ -7,24 +7,25 @@ use std::borrow::Cow;
 mod actor;
 pub use actor::{AttributeNode, parse_attribute_tree};
 
-/// A parsed XML element node.
+/// A parsed XML element node. Names, and any value that appears verbatim in the
+/// document, borrow from the input; only decoded or joined text is owned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct XmlNode {
-    pub tag: String,
-    pub attrs: Vec<(String, String)>,
-    pub children: Vec<Self>,
+pub struct XmlNode<'a> {
+    pub tag: &'a str,
+    pub attrs: Box<[(&'a str, Cow<'a, str>)]>,
+    pub children: Box<[Self]>,
     /// Concatenated direct text content (whitespace-trimmed at the edges).
-    pub text: String,
+    pub text: Cow<'a, str>,
 }
 
-impl XmlNode {
+impl XmlNode<'_> {
     /// Returns the value of an attribute by name, if present.
     #[must_use]
     pub fn attr(&self, name: &str) -> Option<&str> {
         self.attrs
             .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.as_ref())
     }
 
     /// Returns the first direct child element with the given tag.
@@ -34,14 +35,14 @@ impl XmlNode {
     }
 
     /// Iterates direct child elements with the given tag.
-    pub fn children_named<'a>(&'a self, tag: &'a str) -> impl Iterator<Item = &'a Self> + 'a {
+    pub fn children_named<'b>(&'b self, tag: &'b str) -> impl Iterator<Item = &'b Self> + 'b {
         self.children.iter().filter(move |c| c.tag == tag)
     }
 
     /// Trimmed text of the first direct child with the given tag, or `""`.
     #[must_use]
     pub fn child_text(&self, tag: &str) -> &str {
-        self.child(tag).map(|c| c.text.as_str()).unwrap_or("")
+        self.child(tag).map(|c| c.text.as_ref()).unwrap_or("")
     }
 
     /// Parses the text of a direct child into `T`, returning `None` when the
@@ -77,20 +78,42 @@ impl std::fmt::Display for XmlError {
 impl std::error::Error for XmlError {}
 
 /// Parses an XML document and returns its single root element.
-pub fn parse(input: &str) -> Result<XmlNode, XmlError> {
-    let mut p = Parser { input, i: 0 };
-    p.skip_prolog()?;
-    let root = p.parse_element()?;
-    Ok(root)
+pub fn parse(input: &str) -> Result<XmlNode<'_>, XmlError> {
+    parse_without(input, "")
 }
 
-struct Parser<'a> {
+/// Parses like [`parse`], but leaves elements named `skipped` below the root,
+/// and everything inside them, out of the tree. They must still be well formed.
+pub fn parse_without<'a>(input: &'a str, skipped: &str) -> Result<XmlNode<'a>, XmlError> {
+    let mut p = Parser {
+        input,
+        i: 0,
+        skipped,
+        nodes: Vec::new(),
+        attrs: Vec::new(),
+    };
+    p.skip_prolog()?;
+    if p.peek() != Some(b'<') {
+        return Err(XmlError::NoRoot);
+    }
+    let tag = p.read_tag()?;
+    p.parse_element::<true>(tag)?;
+    p.nodes.pop().ok_or(XmlError::NoRoot)
+}
+
+struct Parser<'a, 's> {
     // ASCII XML delimiters bound spans in this already-validated UTF-8 input.
     input: &'a str,
     i: usize,
+    skipped: &'s str,
+    // Finished elements whose parent is still open, in document order. A
+    // closing parent moves its children out into one exactly sized list.
+    nodes: Vec<XmlNode<'a>>,
+    // Attributes of the start tag being read.
+    attrs: Vec<(&'a str, Cow<'a, str>)>,
 }
 
-impl<'a> Parser<'a> {
+impl<'a> Parser<'a, '_> {
     #[inline]
     fn peek(&self) -> Option<u8> {
         self.input.as_bytes().get(self.i).copied()
@@ -134,23 +157,54 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parses one element starting at a `<` that introduces a normal tag.
-    fn parse_element(&mut self) -> Result<XmlNode, XmlError> {
-        if self.peek() != Some(b'<') {
-            return Err(XmlError::NoRoot);
-        }
+    /// Reads the '<' and name that open an element.
+    #[inline]
+    fn read_tag(&mut self) -> Result<&'a str, XmlError> {
         self.i += 1; // consume '<'
-
         let tag = self.read_name();
         if tag.is_empty() {
             return Err(XmlError::Malformed("tag name"));
         }
-        let mut node = XmlNode {
-            tag,
-            ..Default::default()
-        };
+        Ok(tag)
+    }
 
-        // Attributes.
+    /// Parses the rest of an element after its name, and leaves it on top of
+    /// `nodes` if `KEEP`.
+    fn parse_element<const KEEP: bool>(&mut self, tag: &'a str) -> Result<(), XmlError> {
+        let mut closed = false;
+        let mut attrs = Box::default();
+        if self.peek() == Some(b'>') {
+            self.i += 1;
+        } else {
+            closed = self.parse_attrs()?;
+            if KEEP {
+                attrs = take_from(&mut self.attrs, 0);
+            } else {
+                self.attrs.clear();
+            }
+        }
+
+        let first_child = self.nodes.len();
+        let text = if closed {
+            Cow::Borrowed("")
+        } else {
+            self.parse_content::<KEEP>()?
+        };
+        if KEEP {
+            let children = take_from(&mut self.nodes, first_child);
+            self.nodes.push(XmlNode {
+                tag,
+                attrs,
+                children,
+                text,
+            });
+        }
+        Ok(())
+    }
+
+    /// Reads attributes through the end of the start tag. Returns whether the
+    /// element closed itself.
+    fn parse_attrs(&mut self) -> Result<bool, XmlError> {
         loop {
             self.skip_ws();
             match self.peek() {
@@ -159,13 +213,13 @@ impl<'a> Parser<'a> {
                     self.i += 1;
                     if self.peek() == Some(b'>') {
                         self.i += 1;
-                        return Ok(node);
+                        return Ok(true);
                     }
                     return Err(XmlError::Malformed("self-closing tag"));
                 }
                 Some(b'>') => {
                     self.i += 1;
-                    break;
+                    return Ok(false);
                 }
                 Some(_) => {
                     let name = self.read_name();
@@ -175,89 +229,73 @@ impl<'a> Parser<'a> {
                     self.skip_ws();
                     if self.peek() != Some(b'=') {
                         // Valueless attribute; record empty and continue.
-                        node.attrs.push((name, String::new()));
+                        self.attrs.push((name, Cow::Borrowed("")));
                         continue;
                     }
                     self.i += 1; // '='
                     self.skip_ws();
                     let value = self.read_attr_value()?;
-                    node.attrs.push((name, value));
+                    self.attrs.push((name, value));
                 }
                 None => return Err(XmlError::Unterminated("start tag")),
             }
         }
+    }
 
-        // Content until matching end tag.
+    /// Parses content through the matching end tag, leaving child elements on
+    /// `nodes`, and returns the element's trimmed text.
+    fn parse_content<const KEEP: bool>(&mut self) -> Result<Cow<'a, str>, XmlError> {
         let mut text = Cow::Borrowed("");
         loop {
-            match self.peek() {
-                None => return Err(XmlError::Unterminated("element")),
-                Some(b'<') => {
-                    if self.starts_with("</") {
-                        self.close_element()?;
-                        node.text = match text {
-                            Cow::Borrowed(text) => trim_text_end(text).to_owned(),
-                            Cow::Owned(mut text) => {
-                                trim_string_in_place(&mut text);
-                                text
-                            }
-                        };
-                        return Ok(node);
-                    } else if self.starts_with("<!--") {
-                        self.skip_until("-->", "comment")?;
-                    } else if self.starts_with("<![CDATA[") {
-                        self.i += "<![CDATA[".len();
-                        let start = self.i;
-                        if let Some(pos) = self.input[self.i..].find("]]>") {
-                            append_text(&mut text, &self.input[start..start + pos]);
-                            self.i += pos + 3;
-                        } else {
-                            return Err(XmlError::Unterminated("CDATA"));
-                        }
-                    } else {
-                        let child = self.parse_element()?;
-                        node.children.push(child);
-                    }
+            // Text run up to the next '<'.
+            let (run, has_entities) = self.read_text();
+            let after_open = self.input.as_bytes().get(self.i + 1).copied();
+            if after_open == Some(b'/') {
+                self.close_element()?;
+                if !KEEP {
+                    return Ok(text);
                 }
-                Some(_) => {
-                    // Text run up to the next '<'.
+                // A leaf or an indentation-only parent commonly has a single
+                // direct text run immediately before the close. In that case
+                // no joined buffer is necessary.
+                if text.is_empty() && !has_entities {
+                    return Ok(Cow::Borrowed(trim_text_end(trim_text_start(run))));
+                }
+                append_run(&mut text, run, has_entities);
+                return Ok(match text {
+                    Cow::Borrowed(text) => Cow::Borrowed(trim_text_end(text)),
+                    Cow::Owned(mut text) => {
+                        trim_string_in_place(&mut text);
+                        Cow::Owned(text)
+                    }
+                });
+            }
+            if KEEP {
+                append_run(&mut text, run, has_entities);
+            }
+            if self.i == self.input.len() {
+                return Err(XmlError::Unterminated("element"));
+            }
+            if after_open == Some(b'!') {
+                if self.starts_with("<!--") {
+                    self.skip_until("-->", "comment")?;
+                    continue;
+                }
+                if self.starts_with("<![CDATA[") {
+                    self.i += "<![CDATA[".len();
                     let start = self.i;
-                    self.i += self.input[start..]
-                        .find('<')
-                        .unwrap_or(self.input.len() - start);
-                    let run = &self.input[start..self.i];
-                    let has_entities = run.contains('&');
-                    // A leaf or an indentation-only parent commonly has a
-                    // single direct text run immediately before the close. In
-                    // that case no Cow state or second content iteration is
-                    // necessary.
-                    if text.is_empty() && self.starts_with("</") {
-                        self.close_element()?;
-                        node.text = if has_entities {
-                            let mut decoded = String::with_capacity(run.len());
-                            append_decoded_entities(&mut decoded, run);
-                            trim_string_in_place(&mut decoded);
-                            decoded
-                        } else {
-                            trim_text_end(trim_text_start(run)).to_owned()
-                        };
-                        return Ok(node);
+                    self.skip_until("]]>", "CDATA")?;
+                    if KEEP {
+                        append_text(&mut text, &self.input[start..self.i - "]]>".len()]);
                     }
-                    if has_entities {
-                        let mut decoded = match text {
-                            Cow::Borrowed(prefix) => {
-                                let mut joined = String::with_capacity(prefix.len() + run.len());
-                                joined.push_str(prefix);
-                                joined
-                            }
-                            Cow::Owned(text) => text,
-                        };
-                        append_decoded_entities(&mut decoded, run);
-                        text = Cow::Owned(decoded);
-                    } else {
-                        append_text(&mut text, run);
-                    }
+                    continue;
                 }
+            }
+            let tag = self.read_tag()?;
+            if KEEP && tag != self.skipped {
+                self.parse_element::<true>(tag)?;
+            } else {
+                self.parse_element::<false>(tag)?;
             }
         }
     }
@@ -266,30 +304,75 @@ impl<'a> Parser<'a> {
     fn close_element(&mut self) -> Result<(), XmlError> {
         self.i += 2;
         self.skip_name();
-        self.skip_ws();
         if self.peek() != Some(b'>') {
-            return Err(XmlError::Malformed("end tag"));
+            self.skip_ws();
+            if self.peek() != Some(b'>') {
+                return Err(XmlError::Malformed("end tag"));
+            }
         }
         self.i += 1;
         Ok(())
     }
 
-    fn read_name(&mut self) -> String {
+    #[inline]
+    fn read_name(&mut self) -> &'a str {
         let start = self.i;
         self.skip_name();
-        self.input[start..self.i].to_owned()
+        &self.input[start..self.i]
     }
 
     #[inline]
     fn skip_name(&mut self) {
-        let bytes = &self.input.as_bytes()[self.i..];
-        self.i += bytes
-            .iter()
-            .position(|&c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/' | b'='))
-            .unwrap_or(bytes.len());
+        let bytes = self.input.as_bytes();
+        while let Some(word) = word_at(bytes, self.i) {
+            // Whitespace is below '!'; the other control bytes there are
+            // ordinary name bytes, so confirm the first candidate.
+            let ends =
+                below(word, b'!') | equal(word, b'>') | equal(word, b'/') | equal(word, b'=');
+            if ends == 0 {
+                self.i += 8;
+                continue;
+            }
+            self.i += first_lane(ends);
+            if ends_name(bytes[self.i]) {
+                return;
+            }
+            self.i += 1;
+        }
+        while self.peek().is_some_and(|c| !ends_name(c)) {
+            self.i += 1;
+        }
     }
 
-    fn read_attr_value(&mut self) -> Result<String, XmlError> {
+    /// Takes the text before the next '<' (or the end of input), and reports
+    /// whether it contains an ampersand.
+    #[inline]
+    fn read_text(&mut self) -> (&'a str, bool) {
+        let bytes = self.input.as_bytes();
+        let start = self.i;
+        let mut has_entities = false;
+        while let Some(word) = word_at(bytes, self.i) {
+            let open = equal(word, b'<');
+            let ampersands = equal(word, b'&');
+            if open != 0 {
+                // Only lanes before the '<' belong to this run.
+                has_entities |= ampersands.trailing_zeros() < open.trailing_zeros();
+                self.i += first_lane(open);
+                return (&self.input[start..self.i], has_entities);
+            }
+            has_entities |= ampersands != 0;
+            self.i += 8;
+        }
+        while let Some(c) = self.peek()
+            && c != b'<'
+        {
+            has_entities |= c == b'&';
+            self.i += 1;
+        }
+        (&self.input[start..self.i], has_entities)
+    }
+
+    fn read_attr_value(&mut self) -> Result<Cow<'a, str>, XmlError> {
         let quote = match self.peek() {
             Some(q @ (b'"' | b'\'')) => q,
             _ => return Err(XmlError::Malformed("attribute value")),
@@ -302,6 +385,66 @@ impl<'a> Parser<'a> {
         self.i = start + len + 1; // closing quote
         Ok(decode_entities(&self.input[start..start + len]))
     }
+}
+
+#[inline(always)]
+const fn ends_name(c: u8) -> bool {
+    c.is_ascii_whitespace() || matches!(c, b'>' | b'/' | b'=')
+}
+
+/// Moves the items from `start` onwards into an exactly sized list.
+#[inline]
+fn take_from<T>(items: &mut Vec<T>, start: usize) -> Box<[T]> {
+    if items.len() == start {
+        return Box::default();
+    }
+    items.drain(start..).collect()
+}
+
+// Names and values in these documents average under eight bytes, so test one
+// little-endian word at a time. Each test sets the high bit of matching lanes.
+// A borrow can also flag lanes above a true match, never below the first one.
+const LANES: u64 = 0x0101_0101_0101_0101;
+
+#[inline(always)]
+fn word_at(bytes: &[u8], at: usize) -> Option<u64> {
+    bytes
+        .get(at..)?
+        .first_chunk()
+        .map(|&lanes| u64::from_le_bytes(lanes))
+}
+
+/// Lanes holding a value below `limit`, which must be at most 128.
+#[inline(always)]
+const fn below(word: u64, limit: u8) -> u64 {
+    word.wrapping_sub(LANES * limit as u64) & !word & (LANES << 7)
+}
+
+#[inline(always)]
+const fn equal(word: u64, byte: u8) -> u64 {
+    below(word ^ (LANES * byte as u64), 1)
+}
+
+#[inline(always)]
+const fn first_lane(matches: u64) -> usize {
+    matches.trailing_zeros() as usize / 8
+}
+
+#[inline]
+fn append_run<'a>(text: &mut Cow<'a, str>, run: &'a str, has_entities: bool) {
+    if !has_entities {
+        return append_text(text, run);
+    }
+    let mut decoded = match std::mem::take(text) {
+        Cow::Borrowed(prefix) => {
+            let mut joined = String::with_capacity(prefix.len() + run.len());
+            joined.push_str(prefix);
+            joined
+        }
+        Cow::Owned(text) => text,
+    };
+    append_decoded_entities(&mut decoded, run);
+    *text = Cow::Owned(decoded);
 }
 
 #[inline]
@@ -368,13 +511,13 @@ fn trim_string_in_place(text: &mut String) {
 }
 
 /// Decodes the five predefined XML entities and numeric character references.
-fn decode_entities(s: &str) -> String {
+fn decode_entities(s: &str) -> Cow<'_, str> {
     if !s.contains('&') {
-        return s.to_owned();
+        return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len());
     append_decoded_entities(&mut out, s);
-    out
+    Cow::Owned(out)
 }
 
 fn append_decoded_entities(out: &mut String, s: &str) {
@@ -557,6 +700,73 @@ mod tests {
         assert_eq!(root.children[1].text, "café ☕");
         assert_eq!(root.children[2].attr("id"), Some("2"));
         assert_eq!(root.children[2].text, "raw & text");
+    }
+
+    #[test]
+    fn values_borrow_from_the_document_unless_decoded_or_joined() {
+        let xml = "<Song Dir='Songs/A/' Alt='B &amp; C' Flag> plain <W1> 5 </W1> joined </Song>";
+        let root = parse(xml).unwrap();
+        assert!(matches!(root.attrs[0], ("Dir", Cow::Borrowed("Songs/A/"))));
+        assert!(matches!(&root.attrs[1], ("Alt", Cow::Owned(value)) if value == "B & C"));
+        assert!(matches!(root.attrs[2], ("Flag", Cow::Borrowed(""))));
+        assert!(matches!(root.children[0].text, Cow::Borrowed("5")));
+        assert!(matches!(&root.text, Cow::Owned(text) if text == "plain  joined"));
+    }
+
+    #[test]
+    fn skipped_elements_are_checked_but_left_out() {
+        let xml = "<S>a<R x='1'><R>b</R><V>c</V><![CDATA[</R>]]><!-- </R> --></R>\
+            <Rx>d</Rx><T><R/>e</T>f</S>";
+        let mut expected = parse(xml).unwrap();
+        fn remove(node: &mut XmlNode<'_>) {
+            let mut children = std::mem::take(&mut node.children).into_vec();
+            children.retain(|child| child.tag != "R");
+            children.iter_mut().for_each(remove);
+            node.children = children.into();
+        }
+        remove(&mut expected);
+        let actual = parse_without(xml, "R").unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.text, "af");
+        assert_eq!(actual.children.len(), 2);
+
+        // The root is always returned, and errors inside skipped elements count.
+        assert_eq!(parse_without("<R>x</R>", "R").unwrap().text, "x");
+        for end in 0..xml.len() {
+            let whole = parse(&xml[..end]).unwrap_err();
+            let skipping = parse_without(&xml[..end], "R").unwrap_err();
+            assert_eq!(format!("{skipping:?}"), format!("{whole:?}"), "{end}");
+        }
+    }
+
+    #[test]
+    fn word_scans_stop_where_byte_scans_do() {
+        for length in 0..20 {
+            for at in 0..=length {
+                for byte in 0..128u8 {
+                    // A second delimiter right after the first exercises the
+                    // lanes a borrow can reach.
+                    let mut bytes = vec![b'x'; length + 9];
+                    bytes[at] = byte;
+                    bytes[at + 1] = b'=';
+                    bytes[length + 2] = b'<';
+                    bytes[length + 3] = b'&';
+                    let input = std::str::from_utf8(&bytes).unwrap();
+                    let parser = || Parser {
+                        input,
+                        i: 0,
+                        skipped: "",
+                        nodes: Vec::new(),
+                        attrs: Vec::new(),
+                    };
+                    let name_end = bytes.iter().position(|&c| ends_name(c)).unwrap();
+                    assert_eq!(parser().read_name(), &input[..name_end]);
+                    let text_end = bytes.iter().position(|&c| c == b'<').unwrap();
+                    let text = &input[..text_end];
+                    assert_eq!(parser().read_text(), (text, text.contains('&')));
+                }
+            }
+        }
     }
 
     #[test]

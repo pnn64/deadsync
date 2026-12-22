@@ -306,7 +306,7 @@ fn zmod_lamps_survive_import_and_cache_round_trips() {
         ("<Score>3</Score>", Grade::Tier01, 1, Some(3)),
         ("<Score>0</Score>", Grade::Quint, 0, None),
     ] {
-        let root = xml::parse(&format!(
+        let document = format!(
             r#"<SongScores><Song Dir="Songs/My Pack/Cool Song/">
                 <Steps StepsType="dance-single" Difficulty="Hard"><HighScoreList>
                     <HighScore><Grade>Tier01</Grade><PercentDP>1.000000</PercentDP>
@@ -315,8 +315,8 @@ fn zmod_lamps_survive_import_and_cache_round_trips() {
                     </HighScore>
                 </HighScoreList></Steps>
             </Song></SongScores>"#
-        ))
-        .expect("zmod Stats.xml");
+        );
+        let root = xml::parse(&document).expect("zmod Stats.xml");
         let source = ItgSource {
             songs: parse_song_scores(&root),
             ..Default::default()
