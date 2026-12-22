@@ -481,13 +481,24 @@ impl SongData {
 
     #[must_use]
     pub fn has_standard_difficulty(&self, chart_type: &str, difficulty_index: usize) -> bool {
-        let Some(target) = STANDARD_DIFFICULTY_NAMES.get(difficulty_index) else {
-            return false;
-        };
-        self.charts.iter().any(|chart| {
+        self.standard_chart(chart_type, difficulty_index).is_some()
+    }
+
+    #[inline]
+    fn standard_chart(&self, chart_type: &str, difficulty_index: usize) -> Option<&ChartData> {
+        // Keep the full comparisons out of the scan for matching lengths.
+        #[inline(never)]
+        fn matches(chart: &ChartData, chart_type: &str, difficulty_index: usize) -> bool {
+            standard_difficulty_index(&chart.difficulty) == Some(difficulty_index)
+                && (chart.chart_type == chart_type
+                    || chart.chart_type.eq_ignore_ascii_case(chart_type))
+        }
+
+        let target = STANDARD_DIFFICULTY_NAMES.get(difficulty_index)?;
+        self.charts.iter().find(|chart| {
             chart.chart_type.len() == chart_type.len()
-                && chart.difficulty.eq_ignore_ascii_case(target)
-                && chart.chart_type.eq_ignore_ascii_case(chart_type)
+                && chart.difficulty.len() == target.len()
+                && matches(chart, chart_type, difficulty_index)
         })
     }
 
@@ -574,14 +585,15 @@ impl SongData {
         chart_type: &str,
         steps_index: usize,
     ) -> Option<&ChartData> {
-        if let Some(diff_name) = STANDARD_DIFFICULTY_NAMES.get(steps_index) {
-            return self.charts.iter().find(|chart| {
-                chart.chart_type.eq_ignore_ascii_case(chart_type)
-                    && chart.difficulty.eq_ignore_ascii_case(diff_name)
-            });
+        if steps_index < STANDARD_DIFFICULTY_COUNT {
+            return self.standard_chart(chart_type, steps_index);
         }
 
-        let edit_index = steps_index.checked_sub(STANDARD_DIFFICULTY_COUNT)?;
+        self.edit_chart_for_index(chart_type, steps_index - STANDARD_DIFFICULTY_COUNT)
+    }
+
+    // Keep the edit selection scratch space out of standard slot lookups.
+    fn edit_chart_for_index(&self, chart_type: &str, edit_index: usize) -> Option<&ChartData> {
         if edit_index == 0 {
             return self.first_edit_chart(chart_type);
         }
@@ -1234,6 +1246,24 @@ mod tests {
 
         let expected = [Some(2), Some(1), Some(3), Some(4), Some(5)];
         assert_eq!(song.standard_chart_indices("dance-single"), expected);
+        for chart_type in ["Dance-Single", "pump-single", "dance-double"] {
+            for (slot, name) in STANDARD_DIFFICULTY_NAMES.iter().enumerate() {
+                let first = song.charts.iter().find(|chart| {
+                    chart.chart_type.eq_ignore_ascii_case(chart_type)
+                        && chart.difficulty.eq_ignore_ascii_case(name)
+                });
+                assert_eq!(
+                    song.chart_for_steps_index(chart_type, slot)
+                        .map(std::ptr::from_ref),
+                    first.map(std::ptr::from_ref)
+                );
+                assert_eq!(
+                    song.has_standard_difficulty(chart_type, slot),
+                    first.is_some()
+                );
+            }
+            assert!(!song.has_standard_difficulty(chart_type, STANDARD_DIFFICULTY_COUNT));
+        }
     }
 
     #[test]
