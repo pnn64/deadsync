@@ -7,7 +7,7 @@ mod png;
 pub use error::{ImageError, ImageResult};
 pub use gif::GifFrames;
 
-use deadlib_image::{ColorType, Image, RgbaImage, Samples};
+use deadlib_image::{RgbaImage, Samples};
 use deadlib_image_bmp as bmp;
 use deadlib_image_jpeg as jpeg;
 use std::fs::File;
@@ -267,7 +267,7 @@ fn decode_jpeg(bytes: &[u8]) -> ImageResult<RgbaImage> {
 }
 
 fn decode_jpeg_with_limits(bytes: &[u8], limits: jpeg::Limits) -> ImageResult<RgbaImage> {
-    let decoded = jpeg::decode_with_options(
+    let image = jpeg::decode_rgba8(
         bytes,
         jpeg::DecodeOptions {
             strict: false,
@@ -276,46 +276,10 @@ fn decode_jpeg_with_limits(bytes: &[u8], limits: jpeg::Limits) -> ImageResult<Rg
         jpeg::Upsampling::Linear,
     )
     .map_err(|error| decode_error(Format::Jpeg, error))?;
-    let Image {
-        width,
-        height,
-        color_type,
-        bit_depth,
-        samples,
-    } = decoded;
-    let mut output = output_buffer(width, height)?;
-    match samples {
-        Samples::U8(samples) => match color_type {
-            ColorType::Grayscale => output.extend(samples.into_iter().flat_map(|v| [v, v, v, 255])),
-            ColorType::Rgb => output.extend(
-                samples
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .flat_map(|&[r, g, b]| [r, g, b, 255]),
-            ),
-            _ => return Err(decode_error(Format::Jpeg, "unsupported JPEG channels")),
-        },
-        Samples::U16(samples) => {
-            let max = (1u32 << bit_depth) - 1;
-            let scale = |v| ((u32::from(v) * 255 + max / 2) / max) as u8;
-            match color_type {
-                ColorType::Grayscale => output.extend(samples.into_iter().flat_map(|v| {
-                    let v = scale(v);
-                    [v, v, v, 255]
-                })),
-                ColorType::Rgb => output.extend(
-                    samples
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .flat_map(|&[r, g, b]| [scale(r), scale(g), scale(b), 255]),
-                ),
-                _ => return Err(decode_error(Format::Jpeg, "unsupported JPEG channels")),
-            }
-        }
-    }
-    rgba(width, height, output)
+    let Samples::U8(samples) = image.samples else {
+        unreachable!("RGBA8 samples are bytes")
+    };
+    rgba(image.width, image.height, samples)
 }
 
 fn read_bounded(reader: impl Read, limit: usize, input_size: Option<u64>) -> ImageResult<Vec<u8>> {

@@ -36,6 +36,11 @@ incomplete marker payloads and wrong/missing restart markers remain errors.
 The coefficient, lossless and hierarchical decoders expose matching
 `*_with_options` functions. These policies do not change interpolation or IDCT.
 
+`decode_rgba8(jpeg, options, Upsampling::Linear)` returns the same pixels as opaque
+RGBA8, with deeper samples rounded to 8 bits. It accepts the same inputs under
+the same limits. Color rows from the window are widened in the output buffer,
+without a second full-size raster.
+
 Empty DHT/DQT segments define no tables and are ignored in both modes. They
 cannot supply a missing destination or erase an existing definition. Known
 Adobe transforms with inconsistent component counts follow the `image`/zune

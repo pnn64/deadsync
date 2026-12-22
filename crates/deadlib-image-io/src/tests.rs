@@ -1,4 +1,6 @@
 use super::*;
+use deadlib_image::{ColorType, Image};
+use deadlib_image_png::{Png, Transparency};
 
 #[test]
 fn default_png_decodes_from_a_nonseekable_reader() {
@@ -70,5 +72,116 @@ fn key_preserves_edges_alpha_and_trailing_storage() {
                 assert_eq!(image.into_raw(), expected);
             }
         }
+    }
+}
+
+#[test]
+fn png_layouts_expand_to_rgba8() {
+    use ColorType::{Grayscale, GrayscaleAlpha, Rgb};
+    for (color_type, bit_depth) in [
+        (Grayscale, 1),
+        (Grayscale, 2),
+        (Grayscale, 4),
+        (Grayscale, 8),
+        (GrayscaleAlpha, 8),
+        (Rgb, 8),
+    ] {
+        let channels = color_type.channels();
+        // Sizes around the in-place steps, and rows long enough for the
+        // decoder to keep its filtered data in the image allocation.
+        for (width, height) in [
+            (1, 1),
+            (5, 3),
+            (16, 1),
+            (17, 1),
+            (23, 9),
+            (90, 7),
+            (700, 60),
+        ] {
+            for (interlaced, keyed) in [(false, false), (false, true), (true, true)] {
+                let samples: Vec<u8> = (0..width * height * channels)
+                    .map(|i| ((i * 37 + i / 97) % 251) as u8 & (0xff >> (8 - bit_depth)))
+                    .collect();
+                let key = &samples[(width * height / 2) * channels..][..channels];
+                let transparency = match color_type {
+                    Grayscale if keyed => Some(Transparency::Grayscale(key[0].into())),
+                    Rgb if keyed => {
+                        Some(Transparency::Rgb([key[0], key[1], key[2]].map(u16::from)))
+                    }
+                    _ => None,
+                };
+                let expected: Vec<u8> = samples
+                    .chunks_exact(channels)
+                    .flat_map(|pixel| {
+                        let alpha = if transparency.is_some() && pixel == key {
+                            0
+                        } else {
+                            255
+                        };
+                        let full = |v: u8| (u32::from(v) * 255 / ((1 << bit_depth) - 1)) as u8;
+                        match *pixel {
+                            [v] => [full(v), full(v), full(v), alpha],
+                            [v, a] => [v, v, v, a],
+                            [r, g, b] => [r, g, b, alpha],
+                            _ => unreachable!(),
+                        }
+                    })
+                    .collect();
+                let mut png = Png::new(Image {
+                    width: width as u32,
+                    height: height as u32,
+                    color_type,
+                    bit_depth,
+                    samples: Samples::U8(samples),
+                });
+                png.transparency = transparency;
+                let options = deadlib_image_png::EncodeOptions {
+                    interlaced,
+                    ..Default::default()
+                };
+                let encoded = deadlib_image_png::encode(&png, &options).unwrap();
+                let decoded = load_png(&encoded).unwrap();
+                let context = format!("{color_type:?} {bit_depth} {width}x{height} {interlaced}");
+                assert_eq!(decoded.dimensions(), (width as u32, height as u32));
+                assert!(decoded.as_raw() == &expected, "{context}");
+                if channels > 1 {
+                    let native = deadlib_image_png::decode_default_reader(
+                        encoded.as_slice(),
+                        &Default::default(),
+                        usize::MAX,
+                    )
+                    .unwrap();
+                    let Samples::U8(samples) = native.image.samples else {
+                        panic!("{context}")
+                    };
+                    assert_eq!(samples.capacity(), expected.len(), "{context}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn jpeg_pixels_match_the_native_decoder() {
+    for (color_type, channels) in [(ColorType::Grayscale, 1), (ColorType::Rgb, 3)] {
+        let image = Image {
+            width: 97,
+            height: 61,
+            color_type,
+            bit_depth: 8,
+            samples: Samples::U8((0..97 * 61 * channels).map(|i| (i * 71) as u8).collect()),
+        };
+        let encoded = jpeg::encode(&image, jpeg::EncodeOptions::default()).unwrap();
+        let native = jpeg::decode(&encoded, jpeg::Limits::default()).unwrap();
+        let Samples::U8(samples) = native.samples else {
+            panic!("8-bit JPEG")
+        };
+        let expected: Vec<u8> = samples
+            .chunks_exact(channels)
+            .flat_map(|pixel| [pixel[0], pixel[channels / 2], pixel[channels - 1], 255])
+            .collect();
+        let decoded = load(&encoded).unwrap();
+        assert_eq!(decoded.dimensions(), (97, 61));
+        assert!(decoded.as_raw() == &expected);
     }
 }

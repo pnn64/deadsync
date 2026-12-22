@@ -2,7 +2,7 @@ use super::{DecodeEvent, DecodeStatus, ImageInfo, ImageKind, StreamDecoder};
 use crate::{Animation, DecodeOptions, Error, Frame, Image, Png, Samples, reserve};
 use std::io::Read;
 
-fn allocate(info: ImageInfo, filtered_limit: usize) -> Result<Image, Error> {
+fn allocate(info: ImageInfo, filtered_limit: usize, rgba_room: bool) -> Result<Image, Error> {
     let count = (info.width as usize)
         .checked_mul(info.height as usize)
         .and_then(|n| n.checked_mul(info.color_type.channels()))
@@ -27,7 +27,15 @@ fn allocate(info: ImageInfo, filtered_limit: usize) -> Result<Image, Error> {
         } else {
             count
         };
-        reserve(&mut v, capacity)?;
+        // The room only saves the caller an allocation: do without it when
+        // there is not enough memory for more than the native samples. One
+        // byte per pixel is cheaper to widen into a second raster.
+        let room = (info.width as usize * info.height as usize)
+            .checked_mul(4)
+            .filter(|_| rgba_room && matches!(info.color_type.channels(), 2 | 3));
+        if room.is_none_or(|room| v.try_reserve_exact(room).is_err()) {
+            reserve(&mut v, capacity)?;
+        }
         if info.interlaced {
             v.resize(count, 0);
         }
@@ -58,12 +66,13 @@ fn collect(
     png: &mut Option<Png>,
     decoder: &mut StreamDecoder,
     filtered_limit: usize,
+    rgba_room: bool,
 ) -> Result<(), Error> {
     let event = decoder
         .event()
         .ok_or(Error::Invalid("missing decode event"))?;
     if let DecodeEvent::Header(info) = event {
-        let mut out = Png::new(allocate(info, filtered_limit)?);
+        let mut out = Png::new(allocate(info, filtered_limit, rgba_room)?);
         out.interlaced = info.interlaced;
         *png = Some(out);
         return Ok(());
@@ -105,7 +114,7 @@ fn collect(
             let image = if uses_default_image {
                 None
             } else {
-                Some(allocate(info, 0)?)
+                Some(allocate(info, 0, false)?)
             };
             let animation = png
                 .animation
@@ -149,6 +158,8 @@ pub fn decode_reader(mut reader: impl Read, options: &DecodeOptions) -> Result<P
 /// Decode the default image, without retaining ancillary data or reading APNG frames.
 /// The default image's complete IDAT stream and chunk checksums are verified.
 /// `max_pixels` bounds the raster before allocating native samples.
+/// 8-bit RGB and gray-alpha samples come with capacity for four bytes per
+/// pixel, so that a caller can widen them to RGBA8 in place.
 pub fn decode_default_reader(
     mut reader: impl Read,
     options: &DecodeOptions,
@@ -180,10 +191,21 @@ fn decode_from(
                     }) {
                         return Err(Error::LimitExceeded);
                     }
-                    collect(&mut png, &mut decoder, options.limits.max_output_bytes)?;
+                    let rgba_room = default_limit.is_some();
+                    collect(
+                        &mut png,
+                        &mut decoder,
+                        options.limits.max_output_bytes,
+                        rgba_room,
+                    )?;
                 }
                 _ if default_limit.is_none() => {
-                    collect(&mut png, &mut decoder, options.limits.max_output_bytes)?;
+                    collect(
+                        &mut png,
+                        &mut decoder,
+                        options.limits.max_output_bytes,
+                        false,
+                    )?;
                 }
                 _ => (),
             },

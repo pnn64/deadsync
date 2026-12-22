@@ -1,8 +1,9 @@
 use deadlib_image::{ColorType, Image, Samples};
 use deadlib_image_jpeg::{
-    CodingOptions, ColorSpace, EncodeInput, EncodeOptions, Error, Event, Limits, MarkerReader,
-    Process, SampleData, ScanSpec, Subsampling, Upsampling, decode, decode_coefficients,
-    decode_hierarchical, decode_lossless, decode_with_upsampling, encode_samples,
+    CodingOptions, ColorSpace, DecodeOptions, EncodeInput, EncodeOptions, Error, Event, Limits,
+    MarkerReader, Process, SampleData, ScanSpec, Subsampling, Upsampling, decode,
+    decode_coefficients, decode_hierarchical, decode_lossless, decode_rgba8,
+    decode_with_upsampling, encode_samples,
 };
 use std::path::{Path, PathBuf};
 
@@ -27,6 +28,46 @@ fn reference(bytes: &[u8], limits: Limits, method: Upsampling) -> Result<Image, 
     decode_coefficients(bytes, limits)?
         .reconstruct()?
         .to_image(method)
+}
+
+/// RGBA8 output is the native result with 8-bit samples and opaque alpha.
+fn check_rgba8(bytes: &[u8], limits: Limits, method: Upsampling, native: &Result<Image, Error>) {
+    let options = DecodeOptions {
+        limits,
+        ..Default::default()
+    };
+    let expected = native.as_ref().map(|image| {
+        let samples: Vec<u8> = match &image.samples {
+            Samples::U8(samples) => samples.clone(),
+            Samples::U16(samples) => samples
+                .iter()
+                .map(|&v| ((u32::from(v) * 255 + 32767) / 65535) as u8)
+                .collect(),
+        };
+        let pixels = match image.color_type {
+            ColorType::Grayscale => samples.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+            ColorType::Rgb => samples
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b]| [r, g, b, 255])
+                .collect(),
+            other => panic!("native output is {other:?}"),
+        };
+        Image {
+            width: image.width,
+            height: image.height,
+            color_type: ColorType::Rgba,
+            bit_depth: 8,
+            samples: Samples::U8(pixels),
+        }
+    });
+    let actual = decode_rgba8(bytes, options, method);
+    // Not assert_eq: a failure would print whole rasters.
+    assert!(
+        actual.as_ref() == expected.as_ref().map_err(|e| *e),
+        "RGBA8 differs"
+    );
 }
 
 fn jpeg_files(root: &Path, files: &mut Vec<PathBuf>) {
@@ -73,6 +114,7 @@ fn pinned_processes_match_the_existing_pixel_reconstruction() {
         for method in [Upsampling::Nearest, Upsampling::Linear] {
             let expected = reference(&bytes, Limits::default(), method);
             let actual = decode_with_upsampling(&bytes, Limits::default(), method);
+            check_rgba8(&bytes, Limits::default(), method, &actual);
             match expected {
                 Ok(expected) => {
                     assert_eq!(actual.unwrap(), expected, "{}: {method:?}", path.display());
@@ -171,6 +213,7 @@ fn row_windows_match_all_sampling_ratios_and_odd_boundaries() {
                             actual, expected,
                             "{width}x{height} {space:?} {subsampling:?} r{restart_interval} {method:?}"
                         );
+                        check_rgba8(&bytes, Limits::default(), method, &Ok(actual));
                     }
                 }
             }
@@ -199,6 +242,7 @@ fn storage_limits_allow_pixels_without_full_image_intermediates() {
         };
         assert!(reference(&bytes, limits, Upsampling::Linear).is_err());
         assert_eq!(decode(&bytes, limits).unwrap(), expected);
+        check_rgba8(&bytes, limits, Upsampling::Linear, &Ok(expected));
         for limits in [
             Limits {
                 max_pixels: 1,
@@ -217,7 +261,9 @@ fn storage_limits_allow_pixels_without_full_image_intermediates() {
                 ..Default::default()
             },
         ] {
-            assert!(decode(&bytes, limits).is_err());
+            let native = decode(&bytes, limits);
+            assert!(native.is_err());
+            check_rgba8(&bytes, limits, Upsampling::Linear, &native);
         }
     }
 }
@@ -238,6 +284,7 @@ fn truncations_and_mutations_preserve_strict_acceptance() {
             let expected = reference(&changed, Limits::default(), Upsampling::Linear);
             let actual = decode(&changed, Limits::default());
             assert_eq!(actual.is_ok(), expected.is_ok(), "offset {at}");
+            check_rgba8(&changed, Limits::default(), Upsampling::Linear, &actual);
             if let Ok(expected) = expected {
                 assert_eq!(actual.unwrap(), expected, "offset {at}");
             }

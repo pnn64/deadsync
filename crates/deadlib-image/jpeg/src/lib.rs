@@ -73,7 +73,7 @@ pub use pyramid::{
     encode_hierarchical_planes, encode_hierarchical_planes_with_metadata,
     encode_hierarchical_samples, encode_hierarchical_samples_with_metadata,
 };
-pub use raster::{decode, decode_with_options, decode_with_upsampling};
+pub use raster::{decode, decode_rgba8, decode_with_options, decode_with_upsampling};
 pub use reconstruct::{
     CmykImage, CmykPolarity, ColorSpace, ComponentPlane, PlanarImage, Upsampling,
 };

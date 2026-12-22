@@ -11,7 +11,7 @@ use crate::{
     CmykPolarity, CoefficientImage, ColorSpace, DecodeOptions, Error, Event, FrameHeader, Limits,
     MarkerReader, MetadataSegment, Process, Result, Tables, Upsampling,
 };
-use deadlib_image::{ColorType, Image, Samples};
+use deadlib_image::{ColorType, Image, Samples, expand_in_place, rgb_to_rgba};
 
 /// Decode gray/RGB pixels with centered linear chroma interpolation. Native
 /// coefficient, planar, and metadata-preserving APIs remain available separately.
@@ -38,10 +38,79 @@ pub fn decode_with_options(
     options: DecodeOptions,
     method: Upsampling,
 ) -> Result<Image> {
+    decode_pixels(input, options, method, false)
+}
+
+/// Decode to opaque RGBA8, rounding samples deeper than 8 bits.
+///
+/// Accepts and rejects the same inputs as `decode_with_options`: limits count
+/// the gray/RGB samples, not the alpha that is added to them.
+pub fn decode_rgba8(input: &[u8], options: DecodeOptions, method: Upsampling) -> Result<Image> {
+    let mut image = decode_pixels(input, options, method, true)?;
+    let bytes = (image.width as usize * image.height as usize)
+        .checked_mul(4)
+        .ok_or(Error::LimitExceeded("output storage"))?;
+    let mut output = Vec::new();
+    match &mut image.samples {
+        Samples::U8(samples) if image.color_type == ColorType::Grayscale => {
+            output
+                .try_reserve_exact(bytes)
+                .map_err(|_| Error::Allocation)?;
+            let colors: [_; 256] = core::array::from_fn(|v| [v as u8, v as u8, v as u8, 255]);
+            output.extend(samples.iter().flat_map(|&v| colors[usize::from(v)]));
+        }
+        Samples::U8(samples) => {
+            output = core::mem::take(samples);
+            // Rows from the pixel window are widened already.
+            if image.color_type == ColorType::Rgb {
+                output
+                    .try_reserve_exact(bytes - output.len())
+                    .map_err(|_| Error::Allocation)?;
+                expand_in_place::<3>(&mut output, 0, rgb_to_rgba);
+            }
+        }
+        Samples::U16(samples) => {
+            output
+                .try_reserve_exact(bytes)
+                .map_err(|_| Error::Allocation)?;
+            let max = (1u32 << image.bit_depth) - 1;
+            let scale = |v| ((u32::from(v) * 255 + max / 2) / max) as u8;
+            if image.color_type == ColorType::Grayscale {
+                output.extend(samples.iter().flat_map(|&v| {
+                    let v = scale(v);
+                    [v, v, v, 255]
+                }));
+            } else {
+                output.extend(
+                    samples
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .flat_map(|&[r, g, b]| [scale(r), scale(g), scale(b), 255]),
+                );
+            }
+        }
+    }
+    Ok(Image {
+        color_type: ColorType::Rgba,
+        bit_depth: 8,
+        samples: Samples::U8(output),
+        ..image
+    })
+}
+
+/// With `rgba`, 8-bit color images that fit the pixel window are widened row
+/// by row. Every other image keeps its gray/RGB samples.
+fn decode_pixels(
+    input: &[u8],
+    options: DecodeOptions,
+    method: Upsampling,
+    rgba: bool,
+) -> Result<Image> {
     let limits = options.limits;
     let mut tables = Tables::new();
     if let Some(plan) = prepare(input, options, &mut tables)? {
-        return plan.decode(limits, method);
+        return plan.decode(limits, method, rgba);
     }
     // Choose the existing process decoder without changing its validation or
     // numerical model. This also handles DCT/lossless hierarchical mixtures.
@@ -73,7 +142,7 @@ pub fn decode_with_options(
     )?;
     let color = hints.color(&image.frame.components);
     if image.frame.precision == 8 && color != ColorSpace::Unknown {
-        return from_coefficients(&image, color, hints.polarity(), limits, method);
+        return from_coefficients(&image, color, hints.polarity(), limits, method, rgba);
     }
     let mut planes = image.reconstruct()?;
     planes.color_space = color;
@@ -269,6 +338,7 @@ struct Window {
     color: ColorSpace,
     polarity: CmykPolarity,
     gray: bool,
+    rgba: bool,
     count: usize,
     cols: usize,
     rows: usize,
@@ -286,6 +356,7 @@ impl Window {
         polarity: CmykPolarity,
         limits: Limits,
         method: Upsampling,
+        rgba: bool,
     ) -> Result<Self> {
         let width = usize::from(frame.width);
         let height = usize::from(frame.height);
@@ -356,6 +427,7 @@ impl Window {
             color,
             polarity,
             gray,
+            rgba,
             count,
             cols,
             rows,
@@ -378,9 +450,16 @@ impl Window {
         if storage > limits.max_memory_bytes {
             return Err(Error::LimitExceeded("pixel decoding storage"));
         }
+        let room = if self.rgba && !self.gray {
+            (self.width * self.height)
+                .checked_mul(4)
+                .ok_or(Error::LimitExceeded("output storage"))?
+        } else {
+            self.count
+        };
         let mut output = Vec::new();
         output
-            .try_reserve_exact(self.count)
+            .try_reserve_exact(room)
             .map_err(|_| Error::Allocation)?;
         if self.gray {
             output.resize(self.count, 0);
@@ -447,15 +526,21 @@ impl Window {
     }
 
     fn finish(&self, output: Vec<u8>) -> Image {
-        debug_assert_eq!(output.len(), self.count);
+        let color_type = if self.gray {
+            ColorType::Grayscale
+        } else if self.rgba {
+            ColorType::Rgba
+        } else {
+            ColorType::Rgb
+        };
+        debug_assert_eq!(
+            output.len(),
+            self.width * self.height * color_type.channels()
+        );
         Image {
             width: self.width as u32,
             height: self.height as u32,
-            color_type: if self.gray {
-                ColorType::Grayscale
-            } else {
-                ColorType::Rgb
-            },
+            color_type,
             bit_depth: 8,
             samples: Samples::U8(output),
         }
@@ -560,17 +645,18 @@ impl Window {
 }
 
 impl Plan<'_> {
-    fn decode(&self, limits: Limits, method: Upsampling) -> Result<Image> {
+    fn decode(&self, limits: Limits, method: Upsampling, rgba: bool) -> Result<Image> {
         crate::simd::dispatch(SequentialKernel {
             plan: self,
             limits,
             method,
+            rgba,
         })
     }
 
     #[inline(always)]
-    fn decode_body(&self, limits: Limits, method: Upsampling) -> Result<Image> {
-        let window = Window::new(&self.frame, self.color, self.polarity, limits, method)?;
+    fn decode_body(&self, limits: Limits, method: Upsampling, rgba: bool) -> Result<Image> {
+        let window = Window::new(&self.frame, self.color, self.polarity, limits, method, rgba)?;
         let retained = self.metadata_bytes
             + self.frame.components.capacity() * core::mem::size_of::<crate::ComponentSpec>();
         let (mut output, mut cache) = window.allocate(retained, limits)?;
@@ -651,6 +737,7 @@ fn from_coefficients(
     polarity: CmykPolarity,
     limits: Limits,
     method: Upsampling,
+    rgba: bool,
 ) -> Result<Image> {
     crate::simd::dispatch(CoefficientKernel {
         image,
@@ -658,6 +745,7 @@ fn from_coefficients(
         polarity,
         limits,
         method,
+        rgba,
     })
 }
 
@@ -665,13 +753,14 @@ struct SequentialKernel<'p, 'a> {
     plan: &'p Plan<'a>,
     limits: Limits,
     method: Upsampling,
+    rgba: bool,
 }
 
 impl Kernel for SequentialKernel<'_, '_> {
     type Output = Result<Image>;
     #[inline(always)]
     fn run(self) -> Result<Image> {
-        self.plan.decode_body(self.limits, self.method)
+        self.plan.decode_body(self.limits, self.method, self.rgba)
     }
 }
 
@@ -681,6 +770,7 @@ struct CoefficientKernel<'i, 'a> {
     polarity: CmykPolarity,
     limits: Limits,
     method: Upsampling,
+    rgba: bool,
 }
 
 impl Kernel for CoefficientKernel<'_, '_> {
@@ -693,6 +783,7 @@ impl Kernel for CoefficientKernel<'_, '_> {
             self.polarity,
             self.limits,
             self.method,
+            self.rgba,
         )
     }
 }
@@ -718,7 +809,15 @@ impl Kernel for EmitKernel<'_, '_, '_> {
             method,
             out,
         } = self;
-        window.emit_body(cache, start, rows, method, out);
+        // Widen each row while it is still in the L1 cache.
+        let step = if window.rgba { 1 } else { rows };
+        for y in (start..(start + rows).min(window.height)).step_by(step) {
+            let row = out.len();
+            window.emit_body(cache, y, step, method, out);
+            if window.rgba {
+                expand_in_place::<3>(out, row, rgb_to_rgba);
+            }
+        }
     }
 }
 
@@ -729,9 +828,10 @@ fn from_coefficients_body(
     polarity: CmykPolarity,
     limits: Limits,
     method: Upsampling,
+    rgba: bool,
 ) -> Result<Image> {
     image.validate_grid()?;
-    let window = Window::new(&image.frame, color, polarity, limits, method)?;
+    let window = Window::new(&image.frame, color, polarity, limits, method, rgba)?;
     let (mut output, mut cache) = window.allocate(image.memory_bytes, limits)?;
     let quants: [FloatQuant; 4] = core::array::from_fn(|i| {
         FloatQuant::new(

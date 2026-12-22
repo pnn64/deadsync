@@ -5,10 +5,12 @@
 //! Indexed images retain palette indices. No implicit color conversion occurs.
 #![forbid(unsafe_code)]
 
+mod expand;
 pub mod imageops;
 pub mod qr;
 mod rgba;
 
+pub use expand::{expand_in_place, rgb_to_rgba};
 pub use rgba::{Rgba, RgbaImage};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
