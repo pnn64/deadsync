@@ -80,6 +80,23 @@ trait Kernel {
             )
         }
     }
+    /// Both dots of each channel, as `[left, left, right, right]`.
+    #[inline(always)]
+    unsafe fn dot_stereo(
+        left: &[f32],
+        right: &[f32],
+        base: usize,
+        shift: usize,
+        first: &Row,
+        second: &Row,
+    ) -> [f32; 4] {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            let (a, b) = Self::dot_pair(left, base, shift, first, second);
+            let (c, d) = Self::dot_pair(right, base, shift, first, second);
+            [a, b, c, d]
+        }
+    }
     unsafe fn accumulate(out: &mut Row, scale: f32, sinc: &Row);
 }
 
@@ -90,7 +107,8 @@ struct Combined([f32; SINC_LEN + 1]);
 fn position(index: f64) -> (usize, usize, usize, usize, f32) {
     let floor = index.floor();
     let base = (floor as isize + HISTORY as isize) as usize;
-    let phase = ((index - floor) * OVERSAMPLING_FACTOR as f64).floor() as usize;
+    // The fraction lies in [0, 1), so the phase always fits.
+    let phase = ((index - floor) * OVERSAMPLING_FACTOR as f64) as i32 as usize;
     let next_phase = (phase + 1) % OVERSAMPLING_FACTOR;
     let shift = usize::from(next_phase == 0);
     let scaled = index * OVERSAMPLING_FACTOR as f64;
@@ -118,21 +136,39 @@ unsafe fn process_frames<K: Kernel>(
     output: &mut [Vec<f32>],
 ) -> f64 {
     // Keep channel-count dispatch outside the loop. Linear interpolation uses
-    // two independent dot products for mono/stereo, and the combined sinc
-    // (with a scalar spillover sample) for wider channel layouts.
-    if input.len() <= 2 {
+    // two independent dot products per channel for mono/stereo, and the combined
+    // sinc (with a scalar spillover sample) for wider channel layouts.
+    if let ([left, right], [left_out, right_out]) = (input, &mut *output) {
+        let left_out = &mut left_out[..OUTPUT_FRAMES];
+        let right_out = &mut right_out[..OUTPUT_FRAMES];
         for frame in 0..OUTPUT_FRAMES {
             step += increment;
             index += step;
             let (base, phase, next_phase, shift, fraction) = position(index);
-            let first = &sincs[phase].0;
-            let second = &sincs[next_phase].0;
-            for (wave, dst) in input.iter().zip(output.iter_mut()) {
-                // SAFETY: backend selected at construction. row_at bounds
-                // checks each full 256-sample window before entering SIMD.
-                let (a, b) = unsafe { K::dot_pair(wave, base, shift, first, second) };
-                dst[frame] = a + fraction * (b - a);
-            }
+            // SAFETY: backend selected at construction. row_at bounds checks
+            // each full 256-sample window before entering SIMD.
+            let [a, b, c, d] = unsafe {
+                K::dot_stereo(
+                    left,
+                    right,
+                    base,
+                    shift,
+                    &sincs[phase].0,
+                    &sincs[next_phase].0,
+                )
+            };
+            left_out[frame] = a + fraction * (b - a);
+            right_out[frame] = c + fraction * (d - c);
+        }
+    } else if let ([wave], [out]) = (input, &mut *output) {
+        for dst in &mut out[..OUTPUT_FRAMES] {
+            step += increment;
+            index += step;
+            let (base, phase, next_phase, shift, fraction) = position(index);
+            // SAFETY: as above.
+            let (a, b) =
+                unsafe { K::dot_pair(wave, base, shift, &sincs[phase].0, &sincs[next_phase].0) };
+            *dst = a + fraction * (b - a);
         }
     } else {
         let mut combined = Combined([0.0; SINC_LEN + 1]);
@@ -265,6 +301,28 @@ mod x86 {
 
         #[inline]
         #[target_feature(enable = "avx,fma")]
+        unsafe fn dot_stereo(
+            left: &[f32],
+            right: &[f32],
+            base: usize,
+            shift: usize,
+            first: &Row,
+            second: &Row,
+        ) -> [f32; 4] {
+            // SAFETY: CPU features were established by the caller.
+            unsafe {
+                if shift == 0 {
+                    dot_stereo_same(row_at(left, base), row_at(right, base), first, second)
+                } else {
+                    let (a, b) = Self::dot_pair(left, base, shift, first, second);
+                    let (c, d) = Self::dot_pair(right, base, shift, first, second);
+                    [a, b, c, d]
+                }
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx,fma")]
         unsafe fn accumulate(out: &mut Row, scale: f32, sinc: &Row) {
             let scale = _mm256_set1_ps(scale);
             // SAFETY: both arrays have SINC_LEN elements, a multiple of eight.
@@ -318,6 +376,73 @@ mod x86 {
             _mm_cvtss_f32(ab),
             _mm_cvtss_f32(_mm_shuffle_ps::<0x55>(ab, ab)),
         )
+    }
+
+    /// Four dots over one window of both channels, so that each sinc vector is
+    /// loaded once for the two channels rather than once per channel.
+    #[inline]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn dot_stereo_same(left: &Row, right: &Row, first: &Row, second: &Row) -> [f32; 4] {
+        // All sixteen accumulation streams do not fit in the registers beside
+        // the inputs. The streams are independent, so take two of each dot's
+        // four streams at a time and add them in the original order.
+        // SAFETY: OFFSET is 0 or 16; every load ends within SINC_LEN floats.
+        unsafe {
+            let ab = stereo_streams::<0>(left, right, first, second);
+            let cd = stereo_streams::<16>(left, right, first, second);
+            let fold = |k: usize| {
+                let sum = _mm256_add_ps(ab[k], cd[k]);
+                _mm_add_ps(_mm256_extractf128_ps::<1>(sum), _mm256_castps256_ps128(sum))
+            };
+            let left = _mm_hadd_ps(fold(0), fold(1));
+            let right = _mm_hadd_ps(fold(2), fold(3));
+            let mut dots = [0.0; 4];
+            _mm_storeu_ps(dots.as_mut_ptr(), _mm_hadd_ps(left, right));
+            dots
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn stereo_streams<const OFFSET: usize>(
+        left: &Row,
+        right: &Row,
+        first: &Row,
+        second: &Row,
+    ) -> [__m256; 4] {
+        let z = _mm256_setzero_ps();
+        let (mut la0, mut la1, mut lb0, mut lb1) = (z, z, z, z);
+        let (mut ra0, mut ra1, mut rb0, mut rb1) = (z, z, z, z);
+        // SAFETY: the largest load starts at SINC_LEN - 32 + OFFSET + 8.
+        unsafe {
+            // As in dot_pair_same, an opaque bound keeps LLVM from unrolling the
+            // loop and regrouping it by stream, which leaves only four
+            // accumulators in flight. The bound is still exactly SINC_LEN.
+            for i in (OFFSET..std::hint::black_box(SINC_LEN)).step_by(32) {
+                let l = _mm256_loadu_ps(left.as_ptr().add(i));
+                let r = _mm256_loadu_ps(right.as_ptr().add(i));
+                let a = _mm256_loadu_ps(first.as_ptr().add(i));
+                let b = _mm256_loadu_ps(second.as_ptr().add(i));
+                la0 = _mm256_fmadd_ps(l, a, la0);
+                lb0 = _mm256_fmadd_ps(l, b, lb0);
+                ra0 = _mm256_fmadd_ps(r, a, ra0);
+                rb0 = _mm256_fmadd_ps(r, b, rb0);
+                let l = _mm256_loadu_ps(left.as_ptr().add(i + 8));
+                let r = _mm256_loadu_ps(right.as_ptr().add(i + 8));
+                let a = _mm256_loadu_ps(first.as_ptr().add(i + 8));
+                let b = _mm256_loadu_ps(second.as_ptr().add(i + 8));
+                la1 = _mm256_fmadd_ps(l, a, la1);
+                lb1 = _mm256_fmadd_ps(l, b, lb1);
+                ra1 = _mm256_fmadd_ps(r, a, ra1);
+                rb1 = _mm256_fmadd_ps(r, b, rb1);
+            }
+        }
+        [
+            _mm256_add_ps(la0, la1),
+            _mm256_add_ps(lb0, lb1),
+            _mm256_add_ps(ra0, ra1),
+            _mm256_add_ps(rb0, rb1),
+        ]
     }
 
     impl Kernel for Sse {

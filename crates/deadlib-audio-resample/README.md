@@ -9,9 +9,13 @@ reference block scheduling and history semantics.
 
 The scalar, SSE3, AVX/FMA and AArch64 NEON kernels preserve the corresponding
 Rubato accumulation and rounding order. AVX/FMA shares waveform loads between
-the two adjacent-phase dot products when they address the same input window.
-The coefficient table uses a single aligned allocation; channel history is
-allocated once at construction. Processing and ratio adjustment do not allocate.
+the two adjacent-phase dot products when they address the same input window, and
+shares the coefficient loads between the two channels of a stereo stream.
+The coefficient table uses a single aligned allocation. All ratios of at least
+one have the same table, which is built on first use (128 KiB) and then shared
+for the life of the process; each downsampling resampler owns its table.
+Channel history is allocated once at construction. Processing and ratio
+adjustment do not allocate.
 The implementation retains MIT notices for the adapted portions.
 
 Rubato is pinned as a **dev dependency only**, for differential tests and

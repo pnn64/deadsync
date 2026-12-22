@@ -6,6 +6,7 @@
 mod kernel;
 
 use std::fmt;
+use std::sync::LazyLock;
 
 pub const SINC_LEN: usize = 256;
 pub const OVERSAMPLING_FACTOR: usize = 128;
@@ -116,7 +117,7 @@ pub struct Resampler {
     needed_input: usize,
     current_buffer_fill: usize,
     buffer: Vec<Vec<f32>>,
-    sincs: Vec<AlignedRow>,
+    sincs: Sincs,
     backend: kernel::Backend,
 }
 
@@ -164,7 +165,7 @@ impl Resampler {
             needed_input,
             current_buffer_fill: needed_input,
             buffer,
-            sincs: make_sincs(ratio),
+            sincs: Sincs::new(ratio),
             backend: kernel::Backend::detect(),
         })
     }
@@ -264,7 +265,7 @@ impl Resampler {
             self.last_index,
             step,
             increment,
-            &self.sincs,
+            self.sincs.rows(),
             &self.buffer,
             output,
         );
@@ -294,25 +295,59 @@ fn input_size(ratio: f64, target: f64, last_index: f64) -> usize {
     )
 }
 
-fn make_sincs(ratio: f64) -> Vec<AlignedRow> {
+/// Every ratio of at least one uses the same cutoff, and so the same filter.
+/// It is built on first use and shared by all of those resamplers.
+static UPSAMPLING_SINCS: LazyLock<Vec<AlignedRow>> = LazyLock::new(|| make_sincs(CUTOFF));
+
+enum Sincs {
+    Shared(&'static [AlignedRow]),
+    Owned(Vec<AlignedRow>),
+}
+
+impl Sincs {
+    fn new(ratio: f64) -> Self {
+        if ratio >= 1.0 {
+            Self::Shared(&UPSAMPLING_SINCS)
+        } else {
+            Self::Owned(make_sincs(CUTOFF * ratio as f32))
+        }
+    }
+
+    #[inline]
+    fn rows(&self) -> &[AlignedRow] {
+        match self {
+            Self::Shared(rows) => rows,
+            Self::Owned(rows) => rows,
+        }
+    }
+}
+
+fn make_sincs(cutoff: f32) -> Vec<AlignedRow> {
     const TOTAL: usize = SINC_LEN * OVERSAMPLING_FACTOR;
-    const PI: f64 = std::f64::consts::PI;
-    let cutoff = if ratio >= 1.0 {
-        CUTOFF
-    } else {
-        CUTOFF * ratio as f32
-    };
+    const HALF: usize = SINC_LEN / 2;
+    const LAST: usize = OVERSAMPLING_FACTOR - 1;
+    const STEP: f64 = 2.0 * std::f64::consts::PI / TOTAL as f64;
+    // The reference squares a periodic Blackman-Harris window, evaluated in f64
+    // and rounded to f32:
+    //   0.35875 - 0.48829 cos(t) + 0.14128 cos(2t) - 0.01168 cos(3t)
+    // As a cubic in cos(t) it needs one cosine per sample, which comes from the
+    // angle-addition identity. The f64 rounding differs, but at every index the
+    // exact value is further from an f32 rounding boundary than the error of
+    // either form, so the f32 window is identical and exactly symmetric.
+    const C0: f64 = 0.35875 - 0.14128;
+    const C1: f64 = 3.0 * 0.01168 - 0.48829;
+    const C2: f64 = 2.0 * 0.14128;
+    const C3: f64 = -4.0 * 0.01168;
+    let fine: [(f64, f64); OVERSAMPLING_FACTOR] =
+        std::array::from_fn(|phase| (phase as f64 * STEP).sin_cos());
+
     let mut rows: Vec<AlignedRow> = (0..OVERSAMPLING_FACTOR)
         .map(|_| AlignedRow([0.0; SINC_LEN]))
         .collect();
-    let mut sum = 0.0f32;
-    for x in 0..TOTAL {
-        // The periodic Blackman-Harris window is evaluated in f64, rounded
-        // to f32, then squared. Preserve each reference rounding step.
-        let t = x as f64;
-        let window = (0.35875 - 0.48829 * (2.0 * PI * t / TOTAL as f64).cos()
-            + 0.14128 * (4.0 * PI * t / TOTAL as f64).cos()
-            - 0.01168 * (6.0 * PI * t / TOTAL as f64).cos()) as f32;
+    let sample = |x: usize, sin: f64, cos: f64| {
+        let (fine_sin, fine_cos) = fine[x % OVERSAMPLING_FACTOR];
+        let c = cos * fine_cos - sin * fine_sin;
+        let window = (C0 + c * (C1 + c * (C2 + c * C3))) as f32;
         let pos = (x as f32 - (TOTAL / 2) as f32) * cutoff / OVERSAMPLING_FACTOR as f32;
         let sinc = if pos == 0.0 {
             1.0
@@ -320,9 +355,30 @@ fn make_sincs(ratio: f64) -> Vec<AlignedRow> {
             let radians = pos * std::f32::consts::PI;
             radians.sin() / radians
         };
-        let value = (window * window) * sinc;
-        sum += value;
-        rows[OVERSAMPLING_FACTOR - 1 - x % OVERSAMPLING_FACTOR].0[x / OVERSAMPLING_FACTOR] = value;
+        (window * window) * sinc
+    };
+    // The window and the sinc are both even around TOTAL / 2, so each sample
+    // also provides the one at TOTAL - x.
+    let mut sum = 0.0f32;
+    for tap in 0..HALF {
+        let (sin, cos) = ((tap * OVERSAMPLING_FACTOR) as f64 * STEP).sin_cos();
+        for phase in 0..OVERSAMPLING_FACTOR {
+            let value = sample(tap * OVERSAMPLING_FACTOR + phase, sin, cos);
+            sum += value;
+            rows[LAST - phase].0[tap] = value;
+            if phase != 0 {
+                rows[phase - 1].0[SINC_LEN - 1 - tap] = value;
+            } else if tap != 0 {
+                rows[LAST].0[SINC_LEN - tap] = value;
+            }
+        }
+    }
+    rows[LAST].0[HALF] = sample(TOTAL / 2, 0.0, -1.0);
+    // The f32 sum depends on its order: continue through the mirrored half.
+    for tap in HALF..SINC_LEN {
+        for row in rows.iter().rev() {
+            sum += row.0[tap];
+        }
     }
     sum /= OVERSAMPLING_FACTOR as f32;
     for row in &mut rows {
@@ -335,3 +391,99 @@ fn make_sincs(ratio: f64) -> Vec<AlignedRow> {
 
 #[cfg(all(test, feature = "reference-tests"))]
 mod backend_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reference filter as Rubato computes it, one sample at a time.
+    fn direct_sincs(cutoff: f32) -> Vec<Row> {
+        const TOTAL: usize = SINC_LEN * OVERSAMPLING_FACTOR;
+        const PI: f64 = std::f64::consts::PI;
+        let mut rows = vec![[0.0; SINC_LEN]; OVERSAMPLING_FACTOR];
+        let mut sum = 0.0f32;
+        for x in 0..TOTAL {
+            let t = x as f64;
+            let window = (0.35875 - 0.48829 * (2.0 * PI * t / TOTAL as f64).cos()
+                + 0.14128 * (4.0 * PI * t / TOTAL as f64).cos()
+                - 0.01168 * (6.0 * PI * t / TOTAL as f64).cos()) as f32;
+            let pos = (x as f32 - (TOTAL / 2) as f32) * cutoff / OVERSAMPLING_FACTOR as f32;
+            let radians = pos * std::f32::consts::PI;
+            let sinc = if pos == 0.0 {
+                1.0
+            } else {
+                radians.sin() / radians
+            };
+            let value = (window * window) * sinc;
+            sum += value;
+            rows[OVERSAMPLING_FACTOR - 1 - x % OVERSAMPLING_FACTOR][x / OVERSAMPLING_FACTOR] =
+                value;
+        }
+        sum /= OVERSAMPLING_FACTOR as f32;
+        for value in rows.iter_mut().flatten() {
+            *value /= sum;
+        }
+        rows
+    }
+
+    #[test]
+    fn filter_matches_the_direct_formula_bit_for_bit() {
+        for ratio in [
+            0.02,
+            0.125,
+            1.0 / 3.0,
+            0.5,
+            2.0 / 3.0,
+            44100.0 / 48000.0,
+            0.999,
+            1.0,
+            6.0,
+        ] {
+            let cutoff = if ratio >= 1.0 {
+                CUTOFF
+            } else {
+                CUTOFF * ratio as f32
+            };
+            let sincs = Sincs::new(ratio);
+            let expected = direct_sincs(cutoff);
+            assert_eq!(sincs.rows().len(), expected.len());
+            for (phase, (actual, expected)) in sincs.rows().iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    actual.0.map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "ratio {ratio}, phase {phase}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stereo_matches_two_mono_streams_bit_for_bit() {
+        let input: Vec<Vec<f32>> = [0.047f32, 0.331]
+            .iter()
+            .map(|step| (0..65536).map(|i| (i as f32 * step).sin()).collect())
+            .collect();
+        for ratio in [0.5, 44100.0 / 48000.0, 1.0, 48000.0 / 44100.0, 6.0] {
+            let mut stereo = Resampler::new(ratio, 64.0, 2).unwrap();
+            let mut mono = [(); 2].map(|()| Resampler::new(ratio, 64.0, 1).unwrap());
+            let mut actual = vec![vec![0.0; OUTPUT_FRAMES]; 2];
+            let mut offset = 0;
+            for _ in 0..64 {
+                let used = stereo.process(&input, offset, &mut actual).unwrap();
+                for (channel, resampler) in mono.iter_mut().enumerate() {
+                    let mut expected = vec![vec![0.0; OUTPUT_FRAMES]];
+                    let source = std::slice::from_ref(&input[channel]);
+                    assert_eq!(resampler.process(source, offset, &mut expected), Ok(used));
+                    assert!(
+                        actual[channel]
+                            .iter()
+                            .zip(&expected[0])
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "ratio {ratio}, channel {channel}"
+                    );
+                }
+                offset += used.0;
+            }
+        }
+    }
+}
