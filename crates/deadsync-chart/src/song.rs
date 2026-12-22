@@ -49,25 +49,47 @@ pub fn format_display_bpm_range_into(range: Option<(f64, f64)>, music_rate: f32,
     let use_decimals = (rate - 1.0).abs() > 0.001;
     let equal = (lo - hi).abs() < 1.0e-6;
     out.reserve(if equal { 8 } else { 19 });
-    let write_one = |out: &mut String, value: f64| {
-        if use_decimals {
-            write!(out, "{value:.1}").expect("writing to a String cannot fail");
-            if out.ends_with('0') {
-                out.pop();
-                if out.ends_with('.') {
-                    out.pop();
-                }
-            }
-        } else {
-            write!(out, "{value:.0}").expect("writing to a String cannot fail");
-        }
-    };
     if equal {
-        write_one(out, lo);
+        write_display_bpm(out, lo, use_decimals);
     } else {
-        write_one(out, lo.min(hi));
+        write_display_bpm(out, lo.min(hi), use_decimals);
         out.push_str(" - ");
-        write_one(out, lo.max(hi));
+        write_display_bpm(out, lo.max(hi), use_decimals);
+    }
+}
+
+fn write_display_bpm(out: &mut String, value: f64, use_decimals: bool) {
+    // Even a carry to six digits plus ".0" fits the eight reserved bytes.
+    if value > 0.0 && value < 100_000.0 {
+        let mut decimal = deadlib_text::Decimal::new();
+        if !use_decimals {
+            out.push_str(decimal.unsigned(u64::from(value.round_ties_even() as u32)));
+            return;
+        }
+
+        let scaled = value * 10.0;
+        let rounded = scaled.round_ties_even();
+        // Multiplication can round onto a half-integer from either side.
+        // In that case format the original value to avoid double rounding.
+        if (scaled - rounded).abs() != 0.5 {
+            let tenths = rounded as u32;
+            out.push_str(decimal.unsigned(u64::from(tenths / 10)));
+            let digit = (tenths % 10) as u8;
+            if digit != 0 {
+                out.push('.');
+                out.push(char::from(b'0' + digit));
+            }
+            return;
+        }
+    }
+
+    if use_decimals {
+        write!(out, "{value:.1}").expect("writing to a String cannot fail");
+        if out.ends_with(".0") {
+            out.truncate(out.len() - 2);
+        }
+    } else {
+        write!(out, "{value:.0}").expect("writing to a String cannot fail");
     }
 }
 
@@ -1066,6 +1088,26 @@ mod tests {
             "100 - 200"
         );
         assert_eq!(format_display_bpm_range(None, 1.0), "");
+    }
+
+    #[test]
+    fn display_bpm_matches_float_formatting_around_rounding_boundaries() {
+        let mut out = String::from("previous label");
+        for boundary in [
+            0.0_f64, 0.05, 0.5, 44.5, 121.05, 121.15, 121.25, 121.5, 121.75, 999.95, 99_999.95,
+            100_000.0,
+        ] {
+            for value in [boundary.next_down(), boundary, boundary.next_up()] {
+                format_display_bpm_range_into(Some((value, value)), 1.0, &mut out);
+                assert_eq!(out, format!("{value:.0}"));
+
+                // Scale by a power of two to hit the exact neighboring floats.
+                let bpm = value / 2.0;
+                format_display_bpm_range_into(Some((bpm, bpm)), 2.0, &mut out);
+                let expected = format!("{:.1}", bpm * 2.0);
+                assert_eq!(out, expected.trim_end_matches(".0"));
+            }
+        }
     }
 
     #[test]
