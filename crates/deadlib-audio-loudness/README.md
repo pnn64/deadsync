@@ -7,14 +7,21 @@ The pinned `ebur128 0.1.11` reference is a dev dependency only.
 ## Compatibility
 
 The analyzer implements the production `Mode::I | Mode::TRUE_PEAK` contract
-with the default channel layout, 1–8 interleaved channels and rates
-16–2,822,400 Hz. It retains the reference's fourth-order K-weighting,
+with the default channel layout, 1â€“8 interleaved channels and rates
+16â€“2,822,400 Hz. It retains the reference's fourth-order K-weighting,
 400 ms gates at 100 ms intervals, absolute and relative gating, channel
 weights, sample peak, and 4x/2x true-peak FIR (sample peak only at 192 kHz
 and above). Queries do not flush or pad the stream. The original filter
 and accumulation order is retained, including the wrapped gate order.
 The scalar, SSE2 and AVX peak paths keep the same f32 coefficient rounding
 and separate multiply/add order; dispatch does not raise the CPU baseline.
+For mono and stereo, the K-weighting loop also adds up the four overlapping
+gates as it reads and overwrites the ring, each in the reference's order. A
+gate that wraps is completed later in the same pass, and queries complete
+pending gates on a copy. Rates whose ring is longer than a gate, and wider
+layouts, still sum every gate separately. The peak filter skips the phase that
+only reproduces input samples, and groups of 16 output frames whose samples
+cannot exceed the current peak.
 At 16 and 17 Hz, the reference's rounded ring is shorter than its first
 gate and panics; this implementation ensures enough space for the gate.
 The ReplayGain wrapper retains its original decode, gain and cache semantics.
@@ -62,9 +69,9 @@ Rust 1.100.0, workspace release profile (opt-level 3, fat LTO),
 0.1.11 with its production default features. All 11 streaming and
 11 setup gates passed; zero streaming allocations for both engines at
 these lengths, and construction fell from nine allocations to two.
-Median construction throughput improved 1.08–1.94x. Across individual
+Median construction throughput improved 1.08â€“1.94x. Across individual
 paired streaming trials the speedup ranged from 2.35x to 4.25x.
-An earlier seven-trial run also passed all 22 median gates (2.52–4.26x
+An earlier seven-trial run also passed all 22 median gates (2.52â€“4.26x
 median streaming speedup).
 
 | Sample rate | Channels | Input | Throughput speedup | Candidate / baseline cycles |

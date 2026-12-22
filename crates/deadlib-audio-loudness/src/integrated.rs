@@ -1,6 +1,6 @@
 // K-weighting coefficients and gating behavior adapted from ebur128 0.1.11.
-// Copyright (c) 2011 Jan Kokemüller
-// Copyright (c) 2020 Sebastian Dröge <sebastian@centricular.com>
+// Copyright (c) 2011 Jan KokemÃ¼ller
+// Copyright (c) 2020 Sebastian DrÃ¶ge <sebastian@centricular.com>
 // MIT license: see THIRD_PARTY_LICENSES.txt.
 
 use std::mem::MaybeUninit;
@@ -45,6 +45,62 @@ impl Kernel {
     }
 }
 
+/// Running energy sums of the 400 ms gates that end within one pass over the
+/// audio ring, for mono and stereo.
+///
+/// The ring holds four 100 ms segments, and the reference adds every gate in
+/// ring order, starting at slot 0 even when the gate wraps. The gate that ends
+/// with segment k therefore adds the new segments 0..=k and then the previous
+/// pass's segments k + 1..4. The first part is shared by all later gates of the
+/// pass. The second part is added as the slots are read and overwritten, so the
+/// filter loop computes all four sums at once, each in the reference's order.
+#[derive(Clone, Copy)]
+struct Gates {
+    /// Sum of this pass's slots so far.
+    current: [f64; 2],
+    /// Gates 0..pending have ended and still lack the slots from `index` on.
+    ended: [[f64; 2]; 3],
+    pending: usize,
+}
+
+impl Gates {
+    const EMPTY: Self = Self {
+        current: [0.0; 2],
+        ended: [[0.0; 2]; 3],
+        pending: 0,
+    };
+
+    /// Pass the old value of a slot about to be overwritten to the ended gates.
+    #[inline(always)]
+    fn read<const PENDING: usize, const C: usize>(&mut self, old: [f64; C]) {
+        for sum in &mut self.ended[..PENDING] {
+            for (sum, old) in sum.iter_mut().zip(old) {
+                *sum += old;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn write<const C: usize>(&mut self, new: [f64; C]) {
+        for (sum, new) in self.current.iter_mut().zip(new) {
+            *sum += new;
+        }
+    }
+}
+
+/// Call a filter kernel specialized for the number of pending gates.
+macro_rules! with_pending {
+    ($pending:expr, $($path:ident)::+ ($($arg:expr),* $(,)?)) => {
+        match $pending {
+            0 => $($path)::+::<0>($($arg),*),
+            1 => $($path)::+::<1>($($arg),*),
+            2 => $($path)::+::<2>($($arg),*),
+            3 => $($path)::+::<3>($($arg),*),
+            _ => unreachable!("a pass over the ring has three earlier gates"),
+        }
+    };
+}
+
 pub(crate) struct Integrated {
     channels: usize,
     active: usize,
@@ -76,6 +132,8 @@ pub(crate) struct Integrated {
     index: usize,
     needed: usize,
     zero_frames: usize,
+    // Present for mono and stereo when the ring is exactly one gate long.
+    gates: Option<Gates>,
     history_len: usize,
     history_overflow: Vec<f64>,
 }
@@ -226,42 +284,63 @@ fn filter_one_scalar(sample: i16, state: &mut [f64; 4], a: &[f64; 5], b: &[f64; 
     v * v
 }
 
-fn filter_1ch_scalar(
+/// # Safety
+/// `dst` must have `pcm.len()` writable elements, initialized if PENDING > 0.
+unsafe fn filter_1ch_scalar<const PENDING: usize>(
     pcm: &[i16],
     dst: *mut f64,
     state: &mut [[f64; 4]; 5],
     a: &[f64; 5],
     b: &[f64; 5],
+    gates: &mut Gates,
 ) {
     let mut s = state[0];
+    let mut g = *gates;
     for (i, &sample) in pcm.iter().enumerate() {
         let v2 = filter_one_scalar(sample, &mut s, a, b);
-        // SAFETY: caller guarantees `dst` has at least `pcm.len()` writable elements.
-        unsafe { dst.add(i).write(v2) };
+        // SAFETY: i < pcm.len(), and the caller guarantees the slots.
+        unsafe {
+            let slot = dst.add(i);
+            if PENDING > 0 {
+                g.read::<PENDING, 1>([slot.read()]);
+            }
+            slot.write(v2);
+        }
+        g.write([v2]);
     }
     state[0] = s;
+    *gates = g;
 }
 
-fn filter_2ch_scalar(
+/// # Safety
+/// `dst` must have `pcm.len()` writable elements, initialized if PENDING > 0.
+unsafe fn filter_2ch_scalar<const PENDING: usize>(
     pcm: &[i16],
     dst: *mut f64,
     state: &mut [[f64; 4]; 5],
     a: &[f64; 5],
     b: &[f64; 5],
+    gates: &mut Gates,
 ) {
     let mut sl = state[0];
     let mut sr = state[1];
+    let mut g = *gates;
     for (i, frame) in pcm.as_chunks::<2>().0.iter().enumerate() {
         let vl = filter_one_scalar(frame[0], &mut sl, a, b);
         let vr = filter_one_scalar(frame[1], &mut sr, a, b);
-        // SAFETY: caller guarantees `dst` has at least `frames * 2` writable elements.
+        // SAFETY: i < frames, and the caller guarantees the slots.
         unsafe {
-            dst.add(i * 2).write(vl);
-            dst.add(i * 2 + 1).write(vr);
+            let slot = dst.add(i * 2).cast::<[f64; 2]>();
+            if PENDING > 0 {
+                g.read::<PENDING, 2>(slot.read());
+            }
+            slot.write([vl, vr]);
         }
+        g.write([vl, vr]);
     }
     state[0] = sl;
     state[1] = sr;
+    *gates = g;
 }
 
 fn filter_3ch_scalar(
@@ -382,7 +461,7 @@ unsafe fn sum_4ch_range_scalar(ptr: *const f64, len: usize, mut sum: [f64; 4]) -
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86 {
-    use super::SCALE;
+    use super::{Gates, SCALE};
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -484,16 +563,27 @@ mod x86 {
     // 1ch AVX kernel: 3-operand VEX scalar FP eliminates SSE2 register copies
     // and 4x unrolling eliminates state-rotation moves.
     #[target_feature(enable = "avx")]
-    pub(super) unsafe fn filter_1ch_avx(
+    pub(super) unsafe fn filter_1ch_avx<const PENDING: usize>(
         pcm: &[i16],
         dst: *mut f64,
         state: &mut [[f64; 4]; 5],
         a: &[f64; 5],
         b: &[f64; 5],
+        gates: &mut Gates,
     ) {
         let [mut s1, mut s2, mut s3, mut s4] = state[0];
         let [_, a1, a2, a3, a4] = *a;
         let [b0, b1, b2, b3, b4] = *b;
+        let mut g = *gates;
+        // SAFETY (each call): the slot is within the len elements of dst, which
+        // the caller has initialized if PENDING > 0.
+        let mut store = |slot: *mut f64, v: f64| unsafe {
+            if PENDING > 0 {
+                g.read::<PENDING, 1>([slot.read()]);
+            }
+            slot.write(v);
+            g.write([v]);
+        };
         let len = pcm.len();
         let src = pcm.as_ptr();
         let mut i = 0;
@@ -516,7 +606,7 @@ mod x86 {
                     b3,
                     b4,
                 );
-                dst.add(i).write(v0);
+                store(dst.add(i), v0);
                 let (n1, v1) = step_1ch_scalar(
                     *src.add(i + 1),
                     n0,
@@ -533,7 +623,7 @@ mod x86 {
                     b3,
                     b4,
                 );
-                dst.add(i + 1).write(v1);
+                store(dst.add(i + 1), v1);
                 let (n2, v2) = step_1ch_scalar(
                     *src.add(i + 2),
                     n1,
@@ -550,7 +640,7 @@ mod x86 {
                     b3,
                     b4,
                 );
-                dst.add(i + 2).write(v2);
+                store(dst.add(i + 2), v2);
                 let (n3, v3) = step_1ch_scalar(
                     *src.add(i + 3),
                     n2,
@@ -567,7 +657,7 @@ mod x86 {
                     b3,
                     b4,
                 );
-                dst.add(i + 3).write(v3);
+                store(dst.add(i + 3), v3);
                 s1 = n3;
                 s2 = n2;
                 s3 = n1;
@@ -594,7 +684,7 @@ mod x86 {
                     b3,
                     b4,
                 );
-                dst.add(i).write(v2);
+                store(dst.add(i), v2);
                 s4 = s3;
                 s3 = s2;
                 s2 = s1;
@@ -603,17 +693,19 @@ mod x86 {
             i += 1;
         }
         state[0] = [s1, s2, s3, s4];
+        *gates = g;
     }
 
     macro_rules! def_filter_2ch {
         ($name:ident, $feature:literal) => {
             #[target_feature(enable = $feature)]
-            pub(super) unsafe fn $name(
+            pub(super) unsafe fn $name<const PENDING: usize>(
                 pcm: &[i16],
                 dst: *mut f64,
                 state: &mut [[f64; 4]; 5],
                 a: &[f64; 5],
                 b: &[f64; 5],
+                gates: &mut Gates,
             ) {
                 // SAFETY: target feature is enabled by attribute; dst has frames*2 elements.
                 unsafe {
@@ -632,6 +724,22 @@ mod x86 {
                     let b4 = _mm_set1_pd(b[4]);
                     let scale = _mm_set1_pd(SCALE);
 
+                    let mut current = _mm_loadu_pd(gates.current.as_ptr());
+                    let mut ended = [_mm_setzero_pd(); PENDING];
+                    for (sum, ended) in ended.iter_mut().zip(&gates.ended) {
+                        *sum = _mm_loadu_pd(ended.as_ptr());
+                    }
+                    let mut store = |slot: *mut f64, v: __m128d| {
+                        if PENDING > 0 {
+                            let old = _mm_loadu_pd(slot);
+                            for sum in &mut ended {
+                                *sum = _mm_add_pd(*sum, old);
+                            }
+                        }
+                        _mm_storeu_pd(slot, v);
+                        current = _mm_add_pd(current, v);
+                    };
+
                     let frames = pcm.len() / 2;
                     let src = pcm.as_ptr();
                     let mut i = 0;
@@ -648,19 +756,19 @@ mod x86 {
                         let (n0, v0) = step_2ch_sse2(
                             x0, s1, s2, s3, s4, a1, a2, a3, a4, b0, b1, b2, b3, b4, scale,
                         );
-                        _mm_storeu_pd(dst.add(i * 2), v0);
+                        store(dst.add(i * 2), v0);
                         let (n1, v1) = step_2ch_sse2(
                             x1, n0, s1, s2, s3, a1, a2, a3, a4, b0, b1, b2, b3, b4, scale,
                         );
-                        _mm_storeu_pd(dst.add(i * 2 + 2), v1);
+                        store(dst.add(i * 2 + 2), v1);
                         let (n2, v2) = step_2ch_sse2(
                             x2, n1, n0, s1, s2, a1, a2, a3, a4, b0, b1, b2, b3, b4, scale,
                         );
-                        _mm_storeu_pd(dst.add(i * 2 + 4), v2);
+                        store(dst.add(i * 2 + 4), v2);
                         let (n3, v3) = step_2ch_sse2(
                             x3, n2, n1, n0, s1, a1, a2, a3, a4, b0, b1, b2, b3, b4, scale,
                         );
-                        _mm_storeu_pd(dst.add(i * 2 + 6), v3);
+                        store(dst.add(i * 2 + 6), v3);
 
                         s1 = n3;
                         s2 = n2;
@@ -674,12 +782,16 @@ mod x86 {
                         let (s0, v2) = step_2ch_sse2(
                             x, s1, s2, s3, s4, a1, a2, a3, a4, b0, b1, b2, b3, b4, scale,
                         );
-                        _mm_storeu_pd(dst.add(i * 2), v2);
+                        store(dst.add(i * 2), v2);
                         s4 = s3;
                         s3 = s2;
                         s2 = s1;
                         s1 = s0;
                         i += 1;
+                    }
+                    _mm_storeu_pd(gates.current.as_mut_ptr(), current);
+                    for (sum, ended) in ended.iter().zip(&mut gates.ended) {
+                        _mm_storeu_pd(ended.as_mut_ptr(), *sum);
                     }
                     let mut tmp = [[0.0f64; 2]; 4];
                     _mm_storeu_pd(tmp[0].as_mut_ptr(), s1);
@@ -1328,6 +1440,13 @@ mod x86 {
     }
 }
 
+/// The reference retains NaN blocks (unordered with the absolute gate) and
+/// returns NaN for their relative gate.
+#[inline]
+fn passes_absolute_gate(energy: f64) -> bool {
+    energy >= ABSOLUTE_GATE || energy.is_nan()
+}
+
 impl Integrated {
     pub(crate) fn new(channels: usize, rate: u32) -> Self {
         let (a, b) = coefficients(rate as f64);
@@ -1352,9 +1471,69 @@ impl Integrated {
             index: 0,
             needed: step * 4,
             zero_frames: 0,
+            gates: (channels <= 2 && stride == step * 4).then_some(Gates::EMPTY),
             history_len: 0,
             history_overflow: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn push_gate(&mut self, energy: f64) {
+        if passes_absolute_gate(energy) {
+            self.push_history(energy);
+        }
+    }
+
+    /// Add the next `frames` ring slots to the pending gates before the slots
+    /// are overwritten without running a filter kernel.
+    fn read_gate_slots(&mut self, frames: usize) {
+        if let Some(mut gates) = self.gates
+            && gates.pending != 0
+        {
+            self.add_slots(&mut gates, frames);
+            self.gates = Some(gates);
+        }
+    }
+
+    /// Add ring slots `index..index + frames` to the pending gates.
+    fn add_slots(&self, gates: &mut Gates, frames: usize) {
+        debug_assert!(gates.pending != 0 && self.index + frames <= self.stride);
+        let base = self.storage.as_ptr().cast::<f64>();
+        let ended = &mut gates.ended[..gates.pending];
+        for i in self.index..self.index + frames {
+            for sum in ended.iter_mut() {
+                // SAFETY: i < stride, and a gate is pending only after the first
+                // pass has written the whole ring.
+                unsafe {
+                    if self.active == 1 {
+                        sum[0] += *base.add(i);
+                    } else {
+                        sum[0] += *base.add(i * 2);
+                        sum[1] += *base.add(i * 2 + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The energies of gates that have ended but are not in the history yet.
+    fn pending_energies(&self) -> ([f64; 3], usize) {
+        let mut energies = [0.0; 3];
+        let mut count = 0;
+        if let Some(mut gates) = self.gates
+            && gates.pending != 0
+        {
+            let _guard = ftz::Guard::new();
+            self.add_slots(&mut gates, self.stride - self.index);
+            for sum in &gates.ended[..gates.pending] {
+                let energy = (sum[0] + sum[1]) / self.stride as f64;
+                if passes_absolute_gate(energy) {
+                    energies[count] = energy;
+                    count += 1;
+                }
+            }
+        }
+        (energies, count)
     }
 
     #[inline]
@@ -1413,7 +1592,11 @@ impl Integrated {
             debug_assert!(self.index + frames <= self.stride);
 
             if state_is_exact_zero(&self.state, self.active) && pcm_is_all_zero(current) {
-                self.zero_audio_range(self.index, frames);
+                // After a silent gate, a ring of one gate holds only zeros.
+                if self.gates.is_none() || self.zero_frames < block {
+                    self.read_gate_slots(frames);
+                    self.zero_audio_range(self.index, frames);
+                }
                 self.zero_frames = (self.zero_frames + frames).min(block);
             } else {
                 self.zero_frames = 0;
@@ -1424,13 +1607,20 @@ impl Integrated {
             self.index += frames;
             self.needed -= frames;
             if self.needed == 0 {
-                if self.zero_frames < block {
-                    let energy = self.block_energy::<C>(block);
-                    // The reference retains NaN blocks (unordered with the
-                    // absolute gate) and returns NaN for their relative gate.
-                    if energy >= ABSOLUTE_GATE || energy.is_nan() {
-                        self.push_history(energy);
+                if let Some(gates) = &mut self.gates {
+                    if self.index < self.stride {
+                        gates.ended[gates.pending] = gates.current;
+                        gates.pending += 1;
+                    } else {
+                        let done = std::mem::replace(gates, Gates::EMPTY);
+                        for &sum in &done.ended[..done.pending] {
+                            self.push_gate((sum[0] + sum[1]) / block as f64);
+                        }
+                        self.push_gate((done.current[0] + done.current[1]) / block as f64);
                     }
+                } else if self.zero_frames < block {
+                    let energy = self.block_energy::<C>(block);
+                    self.push_gate(energy);
                 }
                 if self.index == self.stride {
                     self.index = 0;
@@ -1446,32 +1636,42 @@ impl Integrated {
         let idx = self.index;
         let stride = self.stride;
         match C {
-            1 => {
-                // SAFETY: idx + frames <= stride == audio_len.
-                let dst = unsafe { base.add(idx) };
-                match self.kernel {
-                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                    Kernel::Avx => unsafe {
-                        x86::filter_1ch_avx(current, dst, &mut self.state, &self.a, &self.b)
-                    },
-                    _ => filter_1ch_scalar(current, dst, &mut self.state, &self.a, &self.b),
-                }
-            }
-            2 => {
-                // SAFETY: (idx + frames) * 2 <= stride * 2 == audio_len.
-                let dst = unsafe { base.add(idx * 2) };
-                match self.kernel {
-                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                    Kernel::Avx => unsafe {
-                        x86::filter_2ch_avx(current, dst, &mut self.state, &self.a, &self.b)
-                    },
-                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                    Kernel::Sse2 => unsafe {
-                        x86::filter_2ch_sse2(current, dst, &mut self.state, &self.a, &self.b)
-                    },
-                    Kernel::Scalar => {
-                        filter_2ch_scalar(current, dst, &mut self.state, &self.a, &self.b)
+            1 | 2 => {
+                // Rings longer than a gate discard these sums.
+                let mut gates = self.gates.unwrap_or(Gates::EMPTY);
+                let (state, a, b) = (&mut self.state, &self.a, &self.b);
+                // SAFETY: (idx + frames) * C <= stride * C == audio_len. Gates are
+                // pending only after the first pass has initialized the ring.
+                unsafe {
+                    let dst = base.add(idx * C);
+                    match (C, self.kernel) {
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        (1, Kernel::Avx) => with_pending!(
+                            gates.pending,
+                            x86::filter_1ch_avx(current, dst, state, a, b, &mut gates)
+                        ),
+                        (1, _) => with_pending!(
+                            gates.pending,
+                            filter_1ch_scalar(current, dst, state, a, b, &mut gates)
+                        ),
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        (_, Kernel::Avx) => with_pending!(
+                            gates.pending,
+                            x86::filter_2ch_avx(current, dst, state, a, b, &mut gates)
+                        ),
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        (_, Kernel::Sse2) => with_pending!(
+                            gates.pending,
+                            x86::filter_2ch_sse2(current, dst, state, a, b, &mut gates)
+                        ),
+                        (_, Kernel::Scalar) => with_pending!(
+                            gates.pending,
+                            filter_2ch_scalar(current, dst, state, a, b, &mut gates)
+                        ),
                     }
+                }
+                if self.gates.is_some() {
+                    self.gates = Some(gates);
                 }
             }
             3 => {
@@ -1819,7 +2019,9 @@ impl Integrated {
     }
 
     pub(crate) fn loudness(&self) -> f64 {
-        if self.history_len == 0 {
+        let (pending, pending_len) = self.pending_energies();
+        let len = self.history_len + pending_len;
+        if len == 0 {
             return f64::NEG_INFINITY;
         }
         let inline_len = self.history_len.min(INLINE_HISTORY);
@@ -1830,29 +2032,25 @@ impl Integrated {
                 inline_len,
             )
         };
+        let energies = [inline, &self.history_overflow, &pending[..pending_len]];
         let mut sum = 0.0;
-        for &energy in inline {
-            sum += energy;
-        }
-        for &energy in &self.history_overflow {
-            sum += energy;
+        for part in energies {
+            for &energy in part {
+                sum += energy;
+            }
         }
         if sum.is_nan() {
             return f64::NAN;
         }
-        let threshold = (sum / self.history_len as f64) * 0.1;
+        let threshold = (sum / len as f64) * 0.1;
         let mut count = 0usize;
         let mut gated = 0.0;
-        for &energy in inline {
-            if energy >= threshold {
-                count += 1;
-                gated += energy;
-            }
-        }
-        for &energy in &self.history_overflow {
-            if energy >= threshold {
-                count += 1;
-                gated += energy;
+        for part in energies {
+            for &energy in part {
+                if energy >= threshold {
+                    count += 1;
+                    gated += energy;
+                }
             }
         }
         if count == 0 {
@@ -1931,6 +2129,65 @@ mod tests {
     fn avx_matches_reference() {
         if std::is_x86_feature_detected!("avx") {
             check_kernel(Kernel::Avx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// Summing each gate from the ring is the reference's own procedure, and is
+    /// still used for rings longer than a gate. Compare the running sums with it.
+    #[test]
+    fn running_gate_sums_match_whole_gate_sums() {
+        let mut kernels = vec![Kernel::Scalar];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::is_x86_feature_detected!("sse2") {
+                kernels.push(Kernel::Sse2);
+            }
+            if std::is_x86_feature_detected!("avx") {
+                kernels.push(Kernel::Avx);
+            }
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for kernel in kernels {
+            for channels in [1, 2] {
+                let mut running = Integrated::new(channels, 8000);
+                let mut whole = Integrated::new(channels, 8000);
+                assert!(running.gates.is_some());
+                whole.gates = None;
+                running.kernel = kernel;
+                whole.kernel = kernel;
+                for packet in 0..400 {
+                    // Silence long enough to clear the ring, quiet and loud noise.
+                    let (frames, shift) = match packet % 50 {
+                        20 => (9000, 16),
+                        n if n % 7 == 0 => (next(2500) + 1, 16),
+                        n => (next(900) + 1, n % 13),
+                    };
+                    let pcm: Vec<i16> = (0..frames * channels)
+                        .map(|_| ((next(65536) as i32 - 32768) >> shift) as i16)
+                        .map(|sample| if shift == 16 { 0 } else { sample })
+                        .collect();
+                    running.add(&pcm);
+                    whole.add(&pcm);
+                    // A query in the middle of a pass must not disturb it.
+                    assert_eq!(
+                        running.loudness().to_bits(),
+                        whole.loudness().to_bits(),
+                        "channels={channels} packet={packet}"
+                    );
+                }
+                assert!(whole.history_len > 100);
+            }
         }
     }
 }

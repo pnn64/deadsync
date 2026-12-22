@@ -1,5 +1,5 @@
 //! PCM16 true peak measurement, adapted from ebur128 0.1.11's MIT-licensed
-//! `interp.rs` and `true_peak.rs` (Jan Kokemüller, Sebastian Dröge).
+//! `interp.rs` and `true_peak.rs` (Jan KokemÃ¼ller, Sebastian DrÃ¶ge).
 //! See THIRD_PARTY_LICENSES.txt for the copyright and license notice.
 
 use std::f64::consts::PI;
@@ -9,12 +9,17 @@ use std::sync::OnceLock;
 const BLOCK: usize = 256;
 const HISTORY: usize = 23;
 const SCALE: f32 = 1.0 / 32768.0;
+// Output frames per bound check inside a block. Loud music defeats the bound
+// of most whole blocks, but not of most groups.
+const GROUP: usize = 16;
 
 struct FilterData<const N: usize, const F: usize> {
     coeffs: [[f32; F]; N],
     // Strict upper bound on max_p sum_t |coeffs[t][p]| including f32 rounding
     // slack so `max_abs * l1_bound <= peak` proves no output can exceed `peak`.
     l1_bound: f32,
+    // Strict lower bound on 1 / l1_bound.
+    inverse_l1: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -53,7 +58,11 @@ fn coefficients<const N: usize, const F: usize>() -> FilterData<N, F> {
     }
     // 1.0001x safely covers worst-case 24-term f32 mul/add rounding ((1+2^-24)^24 < 1.000002).
     let l1_bound = (l1_max * 1.0001) as f32;
-    FilterData { coeffs, l1_bound }
+    FilterData {
+        coeffs,
+        l1_bound,
+        inverse_l1: (1.0 / (l1_max * 1.0002)) as f32,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -83,11 +92,12 @@ impl Kernel {
     fn scan<const N: usize, const F: usize>(
         self,
         data: &[f32],
-        filter: &[[f32; F]; N],
+        filter: &FilterData<N, F>,
         peak: f32,
     ) -> f32 {
         match self {
-            Self::Scalar => scan_scalar(data, filter, peak),
+            // SAFETY: the portable lanes need no CPU features.
+            Self::Scalar => unsafe { scan_groups::<Portable, N, F>(data, filter, peak) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             // SAFETY: the variant is selected only after runtime detection.
             Self::Sse2 => unsafe { scan_sse2(data, filter, peak) },
@@ -329,7 +339,6 @@ impl TruePeak {
         // No heap allocations, per-frame rolling writes or output buffer.
         let mut raw = [MaybeUninit::<f32>::uninit(); HISTORY + BLOCK];
         let l1_bound = filter.l1_bound;
-        let coeffs = &filter.coeffs;
         let hlen = N - 1;
 
         if C == 2 {
@@ -337,9 +346,11 @@ impl TruePeak {
             for block in pcm.chunks(BLOCK * 2) {
                 let frames = block.len() / 2;
                 let len = hlen + frames;
-                let maxes = max_abs_i16_2ch(self.kernel, block);
-                let bound0 = (maxes[0] as f32 * SCALE).max(self.history_max[0]) * l1_bound;
-                let bound1 = (maxes[1] as f32 * SCALE).max(self.history_max[1]) * l1_bound;
+                let maxes = max_abs_i16_2ch(self.kernel, block).map(|m| m as f32 * SCALE);
+                self.peaks[0] = self.peaks[0].max(maxes[0]);
+                self.peaks[1] = self.peaks[1].max(maxes[1]);
+                let bound0 = maxes[0].max(self.history_max[0]) * l1_bound;
+                let bound1 = maxes[1].max(self.history_max[1]) * l1_bound;
                 let run0 = bound0 > self.peaks[0];
                 let run1 = bound1 > self.peaks[1];
 
@@ -370,8 +381,8 @@ impl TruePeak {
                         convert_2ch_i16_to_f32(self.kernel, block, ptr0.add(hlen), ptr1.add(hlen));
                         let s0 = std::slice::from_raw_parts(ptr0, len);
                         let s1 = std::slice::from_raw_parts(ptr1, len);
-                        self.peaks[0] = self.kernel.scan(s0, coeffs, self.peaks[0]);
-                        self.peaks[1] = self.kernel.scan(s1, coeffs, self.peaks[1]);
+                        self.peaks[0] = self.kernel.scan(s0, filter, self.peaks[0]);
+                        self.peaks[1] = self.kernel.scan(s1, filter, self.peaks[1]);
                         self.history[0][..hlen].copy_from_slice(&s0[frames..len]);
                         self.history[1][..hlen].copy_from_slice(&s1[frames..len]);
                         self.history_max[0] = slice_max_abs(&self.history[0][..hlen]);
@@ -398,7 +409,7 @@ impl TruePeak {
                             ptr.add(hlen + i).write(frame[ch] as f32 * SCALE);
                         }
                         let slice = std::slice::from_raw_parts(ptr, len);
-                        self.peaks[ch] = self.kernel.scan(slice, coeffs, self.peaks[ch]);
+                        self.peaks[ch] = self.kernel.scan(slice, filter, self.peaks[ch]);
                         self.history[ch][..hlen].copy_from_slice(&slice[frames..len]);
                         self.history_max[ch] = slice_max_abs(&self.history[ch][..hlen]);
                     }
@@ -412,8 +423,9 @@ impl TruePeak {
             let len = hlen + frames;
             let maxes = max_abs_i16_all::<C>(self.kernel, block);
             for channel in 0..C {
-                let bound =
-                    (maxes[channel] as f32 * SCALE).max(self.history_max[channel]) * l1_bound;
+                let max = maxes[channel] as f32 * SCALE;
+                self.peaks[channel] = self.peaks[channel].max(max);
+                let bound = max.max(self.history_max[channel]) * l1_bound;
                 if bound <= self.peaks[channel] {
                     update_history_only::<C, N>(
                         &mut self.history[channel],
@@ -435,7 +447,7 @@ impl TruePeak {
                         }
                     }
                     let slice = std::slice::from_raw_parts(ptr, len);
-                    self.peaks[channel] = self.kernel.scan(slice, coeffs, self.peaks[channel]);
+                    self.peaks[channel] = self.kernel.scan(slice, filter, self.peaks[channel]);
                     self.history[channel][..hlen].copy_from_slice(&slice[frames..len]);
                     self.history_max[channel] = slice_max_abs(&self.history[channel][..hlen]);
                 }
@@ -481,27 +493,139 @@ unsafe fn convert_2ch_i16_to_f32(kernel: Kernel, src: &[i16], dst_l: *mut f32, d
     }
 }
 
-#[inline(never)]
-fn scan_scalar<const N: usize, const F: usize>(
+/// One group of `GROUP` consecutive interpolator output frames.
+///
+/// Phase 0 is never evaluated. Its center tap is exactly 1.0 and its other taps
+/// are below 1e-16, so for PCM16 input (zero, or at least 2^-15) its f32 sum
+/// rounds to the center sample. That sample's magnitude is already part of
+/// `peak`. If the center sample is zero, the sum is below any other sample of
+/// the window, and the largest of those is part of `peak` as well.
+trait Lanes {
+    /// A bit for each whole group of the `frames` newest samples at `first`
+    /// whose windows could exceed `limit`: some sample of the group, or of the
+    /// two groups before it, is larger. `before` is the largest magnitude of
+    /// the samples preceding `first`.
+    /// Caller must ensure CPU support and `frames <= BLOCK` readable samples.
+    unsafe fn active(first: *const f32, frames: usize, before: f32, limit: f32) -> u32;
+    /// `peak`, raised to the group's interpolated magnitudes.
+    /// Caller must ensure CPU support, `GROUP` readable samples at `newest`
+    /// and N - 1 before it.
+    unsafe fn peak<const N: usize, const F: usize>(
+        newest: *const f32,
+        coeffs: &[[f32; F]; N],
+        peak: f32,
+    ) -> f32;
+}
+
+/// `peak`, raised to the interpolated magnitudes of every output frame whose
+/// window ends after the first N - 1 samples. The caller has already included
+/// the magnitudes of the samples themselves.
+#[inline(always)]
+unsafe fn scan_groups<L: Lanes, const N: usize, const F: usize>(
     data: &[f32],
-    filter: &[[f32; F]; N],
+    filter: &FilterData<N, F>,
+    mut peak: f32,
+) -> f32 {
+    const { assert!(N - 1 <= 2 * GROUP && BLOCK / GROUP <= 32) };
+    let frames = data.len() - (N - 1);
+    if frames < GROUP {
+        return scan_windows(data, &filter.coeffs, peak);
+    }
+    // SAFETY: the caller ensures CPU support for L. Every group has its GROUP
+    // newest samples and the N - 1 samples before them within `data`.
+    unsafe {
+        let first = data.as_ptr().add(N - 1);
+        // A sample magnitude m bounds the outputs by m * l1_bound. Collect the
+        // groups before visiting them: which groups are active is irregular, and
+        // one branch per group would often be mispredicted.
+        let before = slice_max_abs(&data[..N - 1]);
+        let mut active = L::active(first, frames, before, peak * filter.inverse_l1);
+        while active != 0 {
+            let group = active.trailing_zeros() as usize;
+            active &= active - 1;
+            peak = L::peak(first.add(group * GROUP), &filter.coeffs, peak);
+        }
+        if !frames.is_multiple_of(GROUP) {
+            // Repeating outputs of the previous group cannot change the peak.
+            peak = L::peak(first.add(frames - GROUP), &filter.coeffs, peak);
+        }
+    }
+    peak
+}
+
+/// Bit g is set if group g, or one of the two before it, exceeded the limit.
+#[inline(always)]
+fn with_followers(over: u32, before_over: bool, groups: usize) -> u32 {
+    let over = u64::from(over) << 2 | if before_over { 0b11 } else { 0 };
+    ((over | over >> 1 | over >> 2) & ((1 << groups) - 1)) as u32
+}
+
+/// Fewer than `GROUP` output frames, as for a very short packet.
+#[cold]
+fn scan_windows<const N: usize, const F: usize>(
+    data: &[f32],
+    coeffs: &[[f32; F]; N],
     mut peak: f32,
 ) -> f32 {
     for window in data.windows(N) {
-        peak = peak.max(window[N - 1].abs());
         let mut sums = [0.0; F];
-        // The reference scans the newest sample first, and accumulates with
-        // separate f32 multiplication and addition (never fused/reassociated).
-        for (&sample, coefficients) in window.iter().rev().zip(filter) {
+        for (&sample, coefficients) in window.iter().rev().zip(coeffs) {
             for (sum, &coeff) in sums.iter_mut().zip(coefficients) {
                 *sum += sample * coeff;
             }
         }
-        for sum in sums {
+        for sum in &sums[1..] {
             peak = peak.max(sum.abs());
         }
     }
     peak
+}
+
+struct Portable;
+
+impl Lanes for Portable {
+    #[inline(always)]
+    unsafe fn active(first: *const f32, frames: usize, before: f32, limit: f32) -> u32 {
+        // SAFETY: the caller provides `frames` readable samples.
+        let samples = unsafe { std::slice::from_raw_parts(first, frames) };
+        let groups = samples.as_chunks::<GROUP>().0;
+        let mut over = 0;
+        for (g, group) in groups.iter().enumerate() {
+            let any = group
+                .iter()
+                .fold(0, |any, s| any | u32::from(s.abs() > limit));
+            over |= any << g;
+        }
+        with_followers(over, before > limit, groups.len())
+    }
+
+    #[inline(always)]
+    unsafe fn peak<const N: usize, const F: usize>(
+        newest: *const f32,
+        coeffs: &[[f32; F]; N],
+        peak: f32,
+    ) -> f32 {
+        let mut max = [peak; 4];
+        for phase in 1..F {
+            // The reference scans the newest sample first, and accumulates with
+            // separate f32 multiplication and addition (never fused/reassociated).
+            let mut sums = [0.0f32; GROUP];
+            for (tap, coefficients) in coeffs.iter().enumerate() {
+                // SAFETY: the caller provides N - 1 samples before the group.
+                let samples = unsafe { &*newest.sub(tap).cast::<[f32; GROUP]>() };
+                for (sum, &sample) in sums.iter_mut().zip(samples) {
+                    *sum += sample * coefficients[phase];
+                }
+            }
+            for lanes in sums.as_chunks::<4>().0 {
+                for (max, &sum) in max.iter_mut().zip(lanes) {
+                    let sum = sum.abs();
+                    *max = if sum > *max { sum } else { *max };
+                }
+            }
+        }
+        max[0].max(max[1]).max(max[2].max(max[3]))
+    }
 }
 
 #[cfg(target_arch = "x86")]
@@ -575,7 +699,7 @@ unsafe fn max_abs_1ch_sse2_inline(pcm: &[i16]) -> u16 {
 unsafe fn max_abs_2ch_sse2_inline(pcm: &[i16]) -> [u16; 2] {
     // SAFETY: caller enables SSE2 or AVX; pcm has even length.
     unsafe {
-        // Even lanes hold L, odd lanes hold R — min/max preserve lane parity!
+        // Even lanes hold L, odd lanes hold R â€” min/max preserve lane parity!
         let mut min0 = _mm_setzero_si128();
         let mut max0 = _mm_setzero_si128();
         let mut min1 = _mm_setzero_si128();
@@ -879,130 +1003,143 @@ unsafe fn hmax_ps_avx(v: __m256) -> f32 {
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse2")]
-#[inline(never)]
-unsafe fn scan_sse2<const N: usize, const F: usize>(
-    data: &[f32],
-    filter: &[[f32; F]; N],
-    peak: f32,
-) -> f32 {
-    let frames = data.len() - (N - 1);
-    let mut offset = 0;
-    // SAFETY: SSE2 enabled; every offset + 4 <= frames keeps all N taps in bounds.
-    unsafe {
-        let sign = _mm_set1_ps(-0.0);
-        let mut peaks = _mm_set1_ps(peak);
-        while offset + 4 <= frames {
-            let newest = data.as_ptr().add(offset + N - 1);
-            peaks = _mm_max_ps(peaks, _mm_andnot_ps(sign, _mm_loadu_ps(newest)));
-            let mut sums = [_mm_setzero_ps(); F];
-            for (tap, coefficients) in filter.iter().enumerate() {
-                let samples = _mm_loadu_ps(newest.sub(tap));
-                for (sum, &coeff) in sums.iter_mut().zip(coefficients) {
-                    *sum = _mm_add_ps(*sum, _mm_mul_ps(samples, _mm_set1_ps(coeff)));
+struct Sse2;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl Lanes for Sse2 {
+    #[inline(always)]
+    unsafe fn active(first: *const f32, frames: usize, before: f32, limit: f32) -> u32 {
+        // SAFETY: caller enables SSE2 and provides `frames` readable samples.
+        unsafe {
+            let sign = _mm_set1_ps(-0.0);
+            let limits = _mm_set1_ps(limit);
+            let groups = frames / GROUP;
+            let mut over = 0;
+            for g in 0..groups {
+                let ptr = first.add(g * GROUP);
+                let abs = |i: usize| _mm_andnot_ps(sign, _mm_loadu_ps(ptr.add(i)));
+                let max = _mm_max_ps(_mm_max_ps(abs(0), abs(4)), _mm_max_ps(abs(8), abs(12)));
+                let any = _mm_movemask_ps(_mm_cmpgt_ps(max, limits)) != 0;
+                over |= u32::from(any) << g;
+            }
+            with_followers(over, before > limit, groups)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn peak<const N: usize, const F: usize>(
+        newest: *const f32,
+        coeffs: &[[f32; F]; N],
+        peak: f32,
+    ) -> f32 {
+        // SAFETY: caller enables SSE2 and provides the group and N - 1 samples
+        // before it.
+        unsafe {
+            let sign = _mm_set1_ps(-0.0);
+            let mut peaks = _mm_set1_ps(peak);
+            for half in [newest, newest.add(GROUP / 2)] {
+                let mut lo = [_mm_setzero_ps(); F];
+                let mut hi = [_mm_setzero_ps(); F];
+                for (tap, coefficients) in coeffs.iter().enumerate() {
+                    let s0 = _mm_loadu_ps(half.sub(tap));
+                    let s1 = _mm_loadu_ps(half.sub(tap).add(4));
+                    for p in 1..F {
+                        let c = _mm_set1_ps(coefficients[p]);
+                        let (a, b) = (_mm_mul_ps(s0, c), _mm_mul_ps(s1, c));
+                        // Starting from the product instead of 0.0 + product can
+                        // only change the sign of a zero, which abs() removes.
+                        lo[p] = if tap == 0 { a } else { _mm_add_ps(lo[p], a) };
+                        hi[p] = if tap == 0 { b } else { _mm_add_ps(hi[p], b) };
+                    }
+                }
+                for p in 1..F {
+                    peaks = _mm_max_ps(peaks, _mm_andnot_ps(sign, lo[p]));
+                    peaks = _mm_max_ps(peaks, _mm_andnot_ps(sign, hi[p]));
                 }
             }
-            for sum in sums {
-                peaks = _mm_max_ps(peaks, _mm_andnot_ps(sign, sum));
-            }
-            offset += 4;
-        }
-        let peak = hmax_ps_sse2(peaks);
-        if offset < frames {
-            scan_scalar(&data[offset..], filter, peak)
-        } else {
-            peak
+            hmax_ps_sse2(peaks)
         }
     }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx")]
-#[inline(never)]
-unsafe fn scan_avx<const N: usize, const F: usize>(
-    data: &[f32],
-    filter: &[[f32; F]; N],
-    peak: f32,
-) -> f32 {
-    let frames = data.len() - (N - 1);
-    let mut offset = 0;
-    debug_assert_eq!(filter[0][0], 0.0);
-    // SAFETY: AVX enabled (no FMA); every window offset + 16/8 <= frames stays in bounds.
-    unsafe {
-        let sign = _mm256_set1_ps(-0.0);
-        let mut peaks0 = _mm256_set1_ps(peak);
-        let mut peaks1 = peaks0;
+struct Avx;
 
-        // Process 2x8 = 16 output frames per outer iteration so each coefficient
-        // broadcast is shared across two independent 8-wide vectors.
-        while offset + 16 <= frames {
-            let newest0 = data.as_ptr().add(offset + N - 1);
-            let newest1 = newest0.add(8);
-            peaks0 = _mm256_max_ps(peaks0, _mm256_andnot_ps(sign, _mm256_loadu_ps(newest0)));
-            peaks1 = _mm256_max_ps(peaks1, _mm256_andnot_ps(sign, _mm256_loadu_ps(newest1)));
-
-            // Initialize directly from tap 0 (eliminates 0.0 + x adds; coeff[0][0] == 0.0).
-            let s0 = _mm256_loadu_ps(newest0);
-            let s1 = _mm256_loadu_ps(newest1);
-            let mut sums0 = [_mm256_setzero_ps(); F];
-            let mut sums1 = [_mm256_setzero_ps(); F];
-            for p in 1..F {
-                let c = _mm256_set1_ps(filter[0][p]);
-                sums0[p] = _mm256_mul_ps(s0, c);
-                sums1[p] = _mm256_mul_ps(s1, c);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl Lanes for Avx {
+    #[inline(always)]
+    unsafe fn active(first: *const f32, frames: usize, before: f32, limit: f32) -> u32 {
+        // SAFETY: caller enables AVX and provides `frames` readable samples.
+        unsafe {
+            let sign = _mm256_set1_ps(-0.0);
+            let limits = _mm256_set1_ps(limit);
+            let groups = frames / GROUP;
+            let mut over = 0;
+            for g in 0..groups {
+                let ptr = first.add(g * GROUP);
+                let a = _mm256_andnot_ps(sign, _mm256_loadu_ps(ptr));
+                let b = _mm256_andnot_ps(sign, _mm256_loadu_ps(ptr.add(8)));
+                let any = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_max_ps(a, b), limits);
+                over |= u32::from(_mm256_movemask_ps(any) != 0) << g;
             }
-            // Tap 1 initializes phase 0 directly too (since filter[0][0] == 0.0).
-            {
-                let s0 = _mm256_loadu_ps(newest0.sub(1));
-                let s1 = _mm256_loadu_ps(newest1.sub(1));
-                let c0 = _mm256_set1_ps(filter[1][0]);
-                sums0[0] = _mm256_mul_ps(s0, c0);
-                sums1[0] = _mm256_mul_ps(s1, c0);
-                for p in 1..F {
-                    let c = _mm256_set1_ps(filter[1][p]);
-                    sums0[p] = _mm256_add_ps(sums0[p], _mm256_mul_ps(s0, c));
-                    sums1[p] = _mm256_add_ps(sums1[p], _mm256_mul_ps(s1, c));
-                }
-            }
-            for (tap, coefficients) in filter.iter().enumerate().skip(2) {
-                let s0 = _mm256_loadu_ps(newest0.sub(tap));
-                let s1 = _mm256_loadu_ps(newest1.sub(tap));
-                for p in 0..F {
-                    let c = _mm256_set1_ps(coefficients[p]);
-                    sums0[p] = _mm256_add_ps(sums0[p], _mm256_mul_ps(s0, c));
-                    sums1[p] = _mm256_add_ps(sums1[p], _mm256_mul_ps(s1, c));
-                }
-            }
-            for p in 0..F {
-                peaks0 = _mm256_max_ps(peaks0, _mm256_andnot_ps(sign, sums0[p]));
-                peaks1 = _mm256_max_ps(peaks1, _mm256_andnot_ps(sign, sums1[p]));
-            }
-            offset += 16;
-        }
-
-        let mut peaks = _mm256_max_ps(peaks0, peaks1);
-        while offset + 8 <= frames {
-            let newest = data.as_ptr().add(offset + N - 1);
-            peaks = _mm256_max_ps(peaks, _mm256_andnot_ps(sign, _mm256_loadu_ps(newest)));
-            let mut sums = [_mm256_setzero_ps(); F];
-            for (tap, coefficients) in filter.iter().enumerate() {
-                let samples = _mm256_loadu_ps(newest.sub(tap));
-                for (sum, &coeff) in sums.iter_mut().zip(coefficients) {
-                    *sum = _mm256_add_ps(*sum, _mm256_mul_ps(samples, _mm256_set1_ps(coeff)));
-                }
-            }
-            for sum in sums {
-                peaks = _mm256_max_ps(peaks, _mm256_andnot_ps(sign, sum));
-            }
-            offset += 8;
-        }
-        let peak = hmax_ps_avx(peaks);
-        if offset < frames {
-            scan_scalar(&data[offset..], filter, peak)
-        } else {
-            peak
+            with_followers(over, before > limit, groups)
         }
     }
+
+    #[inline(always)]
+    unsafe fn peak<const N: usize, const F: usize>(
+        newest: *const f32,
+        coeffs: &[[f32; F]; N],
+        peak: f32,
+    ) -> f32 {
+        // SAFETY: caller enables AVX (no FMA) and provides the group and N - 1
+        // samples before it.
+        unsafe {
+            let sign = _mm256_set1_ps(-0.0);
+            let mut lo = [_mm256_setzero_ps(); F];
+            let mut hi = [_mm256_setzero_ps(); F];
+            for (tap, coefficients) in coeffs.iter().enumerate() {
+                let s0 = _mm256_loadu_ps(newest.sub(tap));
+                let s1 = _mm256_loadu_ps(newest.sub(tap).add(8));
+                for p in 1..F {
+                    let c = _mm256_set1_ps(coefficients[p]);
+                    let (a, b) = (_mm256_mul_ps(s0, c), _mm256_mul_ps(s1, c));
+                    // As in the SSE2 kernel, start from the first product.
+                    lo[p] = if tap == 0 { a } else { _mm256_add_ps(lo[p], a) };
+                    hi[p] = if tap == 0 { b } else { _mm256_add_ps(hi[p], b) };
+                }
+            }
+            let mut peaks = _mm256_set1_ps(peak);
+            for p in 1..F {
+                let max =
+                    _mm256_max_ps(_mm256_andnot_ps(sign, lo[p]), _mm256_andnot_ps(sign, hi[p]));
+                peaks = _mm256_max_ps(peaks, max);
+            }
+            hmax_ps_avx(peaks)
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn scan_sse2<const N: usize, const F: usize>(
+    data: &[f32],
+    filter: &FilterData<N, F>,
+    peak: f32,
+) -> f32 {
+    // SAFETY: SSE2 enabled.
+    unsafe { scan_groups::<Sse2, N, F>(data, filter, peak) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn scan_avx<const N: usize, const F: usize>(
+    data: &[f32],
+    filter: &FilterData<N, F>,
+    peak: f32,
+) -> f32 {
+    // SAFETY: AVX enabled.
+    unsafe { scan_groups::<Avx, N, F>(data, filter, peak) }
 }
 
 #[cfg(feature = "reference-tests")]
@@ -1068,6 +1205,89 @@ mod tests {
     fn avx_matches_reference() {
         if std::is_x86_feature_detected!("avx") {
             check_kernel(Kernel::Avx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    /// The kernels skip phase 0 because it only reproduces input samples.
+    #[test]
+    fn phase_zero_reproduces_the_center_sample() {
+        fn check<const N: usize, const F: usize>() {
+            let filter = coefficients::<N, F>();
+            let mut rest = 0.0;
+            for (tap, coefficients) in filter.coeffs.iter().enumerate() {
+                if tap == N / 2 {
+                    assert_eq!(coefficients[0], 1.0);
+                } else {
+                    rest += coefficients[0].abs();
+                }
+            }
+            // Far below half an ulp of the smallest nonzero PCM16 magnitude.
+            assert!(rest < SCALE * f32::EPSILON / 1024.0, "{rest}");
+        }
+        check::<24, 2>();
+        check::<12, 4>();
+    }
+
+    #[test]
+    fn grouped_scan_matches_every_window_and_phase() {
+        fn direct<const N: usize, const F: usize>(samples: &[f32], mut peak: f32) -> f32 {
+            let filter = coefficients::<N, F>();
+            for window in samples.windows(N) {
+                peak = peak.max(window[N - 1].abs());
+                for phase in 0..F {
+                    let mut sum = 0.0f32;
+                    for (sample, tap) in window.iter().rev().zip(&filter.coeffs) {
+                        sum += sample * tap[phase];
+                    }
+                    peak = peak.max(sum.abs());
+                }
+            }
+            peak
+        }
+        let mut state = 0x5197_cc44_8de3_716bu64;
+        for rate in [44_100, 96_000] {
+            let mut analyzer = TruePeak::new(1, rate);
+            let history = if rate < 96_000 { 11 } else { 23 };
+            let mut samples = vec![0.0f32; history];
+            let mut peak = 0.0;
+            for packet in 0..600usize {
+                let frames = [1, 5, 15, 16, 17, 31, 64, 100, 256, 300][packet % 10];
+                // Levels rise slowly, so that later packets still raise the peak,
+                // with isolated impulses among mostly quiet groups.
+                let pcm: Vec<i16> = (0..frames)
+                    .map(|i| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        let noise = state as i16 as i32;
+                        let level = 200 + packet as i32 * 50;
+                        let level = if i % 37 == packet % 37 {
+                            level
+                        } else {
+                            level / 3
+                        };
+                        (noise * level / 32768) as i16
+                    })
+                    .collect();
+                analyzer.add(&pcm);
+                samples.extend(pcm.iter().map(|&s| f32::from(s) * SCALE));
+                peak = if rate < 96_000 {
+                    direct::<12, 4>(&samples, peak)
+                } else {
+                    direct::<24, 2>(&samples, peak)
+                };
+                samples.drain(..samples.len() - history);
+                assert_eq!(
+                    analyzer.peak(0),
+                    f64::from(peak),
+                    "rate={rate} packet={packet}"
+                );
+            }
         }
     }
 }
