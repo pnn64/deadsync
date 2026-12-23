@@ -7,6 +7,10 @@ use crate::{
 
 const LEAF: u32 = 1 << 31;
 const MISSING: u32 = u32::MAX;
+/// Widest root table. The width also has to fit the four tag bits of a leaf.
+const MAX_PREFIX_BITS: u32 = 11;
+/// Root table lookups that one refill of the bit reader covers.
+pub(crate) const BUFFERED_CODES: usize = (BitReader::WORD_BITS / MAX_PREFIX_BITS) as usize;
 
 /// Flat decode tree with an optional bounded prefix table in the same buffer.
 /// Single-entry books consume one bit (both values accepted), as required by
@@ -37,7 +41,12 @@ impl Huffman {
         if lengths.len() >= LEAF as usize {
             return Err(Error::LimitExceeded("Huffman entries"));
         }
-        let used = lengths.iter().filter(|&&n| n != 0).count();
+        let mut used = 0usize;
+        let mut span = 0u64;
+        for &length in lengths {
+            used += usize::from(length != 0);
+            span += (1u64 << 32) >> length.min(63) & ((1 << 32) - 1);
+        }
         if used == 0 {
             if allow_empty {
                 return Ok(Self {
@@ -64,11 +73,18 @@ impl Huffman {
             });
         }
         let mut nodes = Vec::new();
+        if span == 1u64 << 32 && used - 1 <= max_nodes {
+            // Most likely a complete tree, which has one node less than leaves.
+            // Reserve what growing the vector node by node would end up with.
+            reserve(&mut nodes, (used - 1).next_power_of_two().max(4))?;
+        }
         add_node(&mut nodes, max_nodes, budget)?;
         // Free prefixes are MSB-aligned. Splitting the lowest eligible
         // prefix leaves its leftmost code assigned and its right siblings
         // free. This keeps free prefixes ordered from lowest at the
-        // deepest level to highest at the shallowest level.
+        // deepest level to highest at the shallowest level. A free prefix is
+        // the vacant child slot that it leads to: twice its parent's index,
+        // plus the branch.
         let mut free = [0u32; 33];
         let mut available = 1u64;
         for (entry, &length) in lengths.iter().enumerate() {
@@ -85,31 +101,22 @@ impl Huffman {
                 return Err(Error::Invalid("overspecified Huffman tree"));
             }
             let depth = eligible.ilog2() as usize;
-            let code = free[depth];
             available ^= 1u64 << depth;
             available |= through_length & (u64::MAX << (depth + 1));
-            for (d, slot) in free.iter_mut().enumerate().take(length + 1).skip(depth + 1) {
-                *slot = code | (1u32 << (32 - d));
-            }
-            let mut node = 0usize;
-            for d in 0..length {
-                let branch = ((code >> (31 - d)) & 1) as usize;
-                if d + 1 == length {
-                    if nodes[node][branch] != MISSING {
-                        return Err(Error::Invalid("Huffman leaf collision"));
-                    }
-                    nodes[node][branch] = LEAF | entry as u32;
+            // The root exists before any codeword needs it.
+            let mut slot = free[depth];
+            for (level, sibling) in free.iter_mut().enumerate().take(length + 1).skip(depth + 1) {
+                let node = if level == 1 {
+                    0
                 } else {
-                    if nodes[node][branch] == MISSING {
-                        let next = add_node(&mut nodes, max_nodes, budget)?;
-                        nodes[node][branch] = next;
-                    }
-                    if nodes[node][branch] & LEAF != 0 {
-                        return Err(Error::Invalid("Huffman prefix collision"));
-                    }
-                    node = nodes[node][branch] as usize;
-                }
+                    let node = add_node(&mut nodes, max_nodes, budget)?;
+                    nodes.as_flattened_mut()[slot as usize] = node;
+                    node
+                };
+                slot = node * 2;
+                *sibling = slot + 1;
             }
+            nodes.as_flattened_mut()[slot as usize] = LEAF | entry as u32;
         }
         if available != 0 {
             return Err(Error::Invalid("underspecified Huffman tree"));
@@ -179,7 +186,7 @@ impl Huffman {
         // The wider table costs at most 8 KiB per book. Keep the compact
         // table when setup and synthesis are sharing a tight memory limit.
         let (max_width, extra_bits) = if budget.remaining >= 64 << 20 {
-            (11, 2)
+            (MAX_PREFIX_BITS as u8, 2)
         } else {
             (8, 0)
         };
@@ -198,8 +205,7 @@ impl Huffman {
             return Ok(());
         }
         budget.charge(pairs * 8)?;
-        self.nodes.resize(start + pairs, [MISSING; 2]);
-        fill_prefix(&mut self.nodes, 0, 0, 0, width, start);
+        append_prefix_table(&mut self.nodes, width);
         self.prefix_start = (start * 2) as u32;
         self.prefix_mask = (1u16 << width) - 1;
         self.prefix_bits = width;
@@ -263,33 +269,44 @@ impl Huffman {
         self.nodes.capacity() * core::mem::size_of::<[u32; 2]>()
     }
 }
-// Traverse only the prefix levels. Short leaves fill all suffix aliases;
-// each table slot is written once, without walking every prefix from the root.
-fn fill_prefix(
-    nodes: &mut [[u32; 2]],
-    node: usize,
-    depth: u8,
-    prefix: usize,
-    width: u8,
-    start: usize,
-) {
-    for branch in 0..2 {
-        let next = nodes[node][branch];
-        if next == MISSING {
-            continue;
-        }
-        let word = prefix | branch << depth;
-        let bits = depth + 1;
-        if next & LEAF != 0 {
-            let entry = ((next & !LEAF) << 4) | bits as u32;
-            for word in (word..1usize << width).step_by(1usize << bits) {
-                nodes[start + word / 2][word & 1] = entry;
-            }
-        } else if bits == width {
-            nodes[start + word / 2][word & 1] = next << 4;
+// Append the root table of a complete tree. Each level doubles the table. The
+// copied half already holds the suffix aliases of every shorter leaf, so only
+// slots that lead to interior nodes are left to replace by their children.
+fn append_prefix_table(nodes: &mut Vec<[u32; 2]>, width: u8) {
+    let slot = |child: u32, bits: u8| {
+        if child & LEAF != 0 {
+            (child & !LEAF) << 4 | u32::from(bits)
         } else {
-            fill_prefix(nodes, next as usize, bits, word, width, start);
+            child << 4
         }
+    };
+    let start = nodes.len();
+    nodes.push([0; 2]);
+    // The words whose slots lead to interior nodes, starting with the root.
+    let mut words = [0u16; 1 << (MAX_PREFIX_BITS - 1)];
+    let mut next_words = words;
+    let mut count = 1;
+    for bits in 1..=width {
+        let half = 1usize << (bits - 1);
+        if bits > 1 {
+            nodes.extend_from_within(start..start + half / 2);
+        }
+        let (tree, table) = nodes.split_at_mut(start);
+        let (low, high) = table.as_flattened_mut().split_at_mut(half);
+        let mut next = 0;
+        for &word in &words[..count] {
+            let index = usize::from(word);
+            let children = tree[(low[index] >> 4) as usize].map(|child| slot(child, bits));
+            [low[index], high[index]] = children;
+            if bits < width {
+                next_words[next] = word;
+                next += usize::from(children[0] & 15 == 0);
+                next_words[next] = word | half as u16;
+                next += usize::from(children[1] & 15 == 0);
+            }
+        }
+        core::mem::swap(&mut words, &mut next_words);
+        count = next;
     }
 }
 fn add_node(nodes: &mut Vec<[u32; 2]>, limit: usize, budget: &mut Budget) -> Result<u32, Error> {
@@ -310,57 +327,63 @@ pub(crate) struct PrefixVectorDecoder<'a, const DIM: usize> {
     huffman: &'a Huffman,
     prefix: &'a [u32],
     vectors: &'a [[f32; DIM]],
-    width: u32,
     mask: u16,
 }
 impl<const DIM: usize> PrefixVectorDecoder<'_, DIM> {
-    // Keep cache/available local across all root-leaf hits already buffered.
-    // Each vector is committed immediately, and the reader is flushed before
-    // a refill, continuation, exhausted-reader check or other fallible decode.
+    // Decode from a local reader, refilled once for every few codewords. Each
+    // vector is committed immediately. The caller's reader is published before
+    // returning, including after an error.
+    #[inline(always)]
     pub(crate) fn add_vectors(
         &self,
         bits: &mut BitReader<'_>,
-        mut dest: &mut [[f32; DIM]],
+        dest: &mut [[f32; DIM]],
     ) -> Result<(), Error> {
-        while !dest.is_empty() {
-            let decoded = bits
-                .with_cached_word(|mut cache, mut available| {
-                    let mut decoded = 0;
-                    for samples in dest.iter_mut() {
-                        if available < self.width {
-                            break;
-                        }
-                        // build() rejects incomplete playback trees; fill_prefix()
-                        // writes every root slot as a leaf or continuation, never MISSING.
-                        let entry = self.prefix[(cache as u16 & self.mask) as usize];
-                        let consumed = entry & 15;
-                        if consumed == 0 {
-                            break;
-                        }
-                        let vector = &self.vectors[(entry >> 4) as usize];
-                        cache >>= consumed;
-                        available -= consumed;
-                        for i in 0..DIM {
-                            samples[i] += vector[i];
-                        }
-                        decoded += 1;
+        let mut reader = bits.word_reader();
+        let mut next = 0;
+        while next < dest.len() {
+            if reader.fill_word() {
+                let end = (next + BUFFERED_CODES).min(dest.len());
+                while next < end {
+                    // build() rejects incomplete playback trees, so every root
+                    // slot is a leaf or a continuation, never MISSING.
+                    let entry = self.prefix[(reader.buffered() as u16 & self.mask) as usize];
+                    let consumed = entry & 15;
+                    if consumed == 0 {
+                        break;
                     }
-                    (cache, available, decoded)
-                })
-                .unwrap_or(0);
-            dest = &mut dest[decoded..];
-            let Some((samples, remaining)) = dest.split_first_mut() else {
-                break;
-            };
-            // No bits of a continuation were consumed by the cached loop.
-            // A short remaining cache may still contain a complete short code.
-            let vector = &self.vectors[self.huffman.decode(bits)? as usize];
-            for i in 0..DIM {
-                samples[i] += vector[i];
+                    reader.consume(consumed);
+                    add_vector(&mut dest[next], &self.vectors[(entry >> 4) as usize]);
+                    next += 1;
+                }
+                if next == end {
+                    continue;
+                }
             }
-            dest = remaining;
+            // A long code, or one near the end of the packet. Its reader is
+            // separate so that the loop above can keep its own in registers.
+            let mut slow = reader.clone();
+            let entry = self.huffman.decode(&mut slow);
+            reader = slow.word_reader();
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    *bits = reader;
+                    return Err(error);
+                }
+            };
+            add_vector(&mut dest[next], &self.vectors[entry as usize]);
+            next += 1;
         }
+        *bits = reader;
         Ok(())
+    }
+}
+
+#[inline(always)]
+fn add_vector<const DIM: usize>(samples: &mut [f32; DIM], vector: &[f32; DIM]) {
+    for (sample, &value) in samples.iter_mut().zip(vector) {
+        *sample += value;
     }
 }
 
@@ -535,15 +558,8 @@ impl Codebook {
                         .checked_mul(2)
                         .ok_or(Error::LimitExceeded("setup memory"))?,
                 )?;
-                let mut multiplicands = Vec::new();
-                if playback_tables {
-                    reserve(&mut multiplicands, lookup_count)?;
-                    for _ in 0..lookup_count {
-                        multiplicands.push(bits.read(value_bits)? as u16);
-                    }
-                } else {
-                    bits.skip(lookup_count * value_bits as usize)?;
-                }
+                let mut packed = bits.clone();
+                bits.skip(lookup_count * value_bits as usize)?;
                 budget.charge(
                     value_count
                         .checked_mul(4)
@@ -553,21 +569,35 @@ impl Codebook {
                 // The index validates the same bound but only consumes the
                 // packed values. Synthesis prepares the vectors when it opens.
                 if playback_tables {
-                    for entry in 0..entries {
-                        let mut last = 0.0;
-                        let mut quotient = entry;
-                        for dimension in 0..dimensions as usize {
-                            let offset = if lookup_type == 1 {
-                                let offset = quotient % lookup_count;
-                                quotient /= lookup_count;
-                                offset
-                            } else {
-                                entry * dimensions as usize + dimension
-                            };
-                            let value = multiplicands[offset] as f64 * delta + minimum + last;
-                            vectors.push(value as f32);
-                            if sequence {
-                                last = (value as f32) as f64;
+                    let mut scaled = || -> Result<f64, Error> {
+                        Ok(packed.read(value_bits)? as f64 * delta + minimum)
+                    };
+                    if lookup_type == 1 {
+                        vectors.resize(value_count, 0.0);
+                        let dimensions = dimensions as usize;
+                        let mut table = Vec::new();
+                        if sequence {
+                            reserve(&mut table, lookup_count)?;
+                            for _ in 0..lookup_count {
+                                table.push(scaled()?);
+                            }
+                            expand_sequences(&mut vectors, dimensions, &table);
+                        } else {
+                            // The first entries vary in their first scalar only.
+                            for vector in vectors.chunks_exact_mut(dimensions).take(lookup_count) {
+                                vector[0] = (scaled()? + 0.0) as f32;
+                            }
+                            expand_lattice(&mut vectors, dimensions, lookup_count);
+                        }
+                    } else {
+                        for _ in 0..entries {
+                            let mut last = 0.0;
+                            for _ in 0..dimensions {
+                                let value = (scaled()? + last) as f32;
+                                vectors.push(value);
+                                if sequence {
+                                    last = f64::from(value);
+                                }
                             }
                         }
                     }
@@ -586,6 +616,25 @@ impl Codebook {
     #[inline]
     pub fn decode_scalar(&self, bits: &mut BitReader<'_>) -> Result<u32, Error> {
         self.huffman.decode(bits)
+    }
+    /// Decode a short code from bits that `fill_word` already buffered, at most
+    /// `BUFFERED_CODES` times per refill. None leaves the reader unchanged, and
+    /// `decode_scalar` then handles the code.
+    #[inline(always)]
+    pub(crate) fn decode_buffered(&self, reader: &mut BitReader<'_>) -> Option<u32> {
+        let huffman = &self.huffman;
+        let word = reader.buffered() as u16 & huffman.prefix_mask;
+        let entry = *huffman
+            .nodes
+            .as_flattened()
+            .get(huffman.prefix_start as usize + word as usize)?;
+        let consumed = entry & 15;
+        if huffman.prefix_bits == 0 || consumed == 0 {
+            return None;
+        }
+        // Playback trees are complete, so no root slot is MISSING.
+        reader.consume(consumed);
+        Some(entry >> 4)
     }
     pub fn vector(&self, entry: u32) -> Result<&[f32], Error> {
         if self.lookup_type == 0 {
@@ -623,7 +672,6 @@ impl Codebook {
             huffman: &self.huffman,
             prefix,
             vectors,
-            width,
             mask: self.huffman.prefix_mask,
         })
     }
@@ -637,6 +685,50 @@ impl Codebook {
         let dimensions = self.dimensions();
         let start = entry * dimensions;
         Ok(&self.vectors[start..start + dimensions])
+    }
+}
+
+/// Fill in the vectors of a lookup whose scalars are the digits of the entry
+/// number, lowest first. The first scalars of the first `count` entries hold
+/// the digit values. Every other scalar repeats one of an earlier entry.
+fn expand_lattice(vectors: &mut [f32], dimensions: usize, count: usize) {
+    let (first, rest) = vectors.split_at_mut(dimensions);
+    let zero = first[0];
+    first.fill(zero);
+    if count == 1 {
+        return rest.fill(zero);
+    }
+    let entries = vectors.len() / dimensions;
+    for quotient in 0..entries.div_ceil(count) {
+        for digit in 0..count.min(entries - quotient * count) {
+            let entry = quotient * count + digit;
+            if entry == 0 {
+                continue;
+            }
+            let (earlier, vector) = vectors.split_at_mut(entry * dimensions);
+            vector[0] = if quotient == 0 {
+                vector[0]
+            } else {
+                earlier[digit * dimensions]
+            };
+            let higher = &earlier[quotient * dimensions..][..dimensions - 1];
+            for (value, &higher) in vector[1..].iter_mut().zip(higher) {
+                *value = higher;
+            }
+        }
+    }
+}
+
+/// The same lookup for books that accumulate the scalars of a vector.
+fn expand_sequences(vectors: &mut [f32], dimensions: usize, table: &[f64]) {
+    for (entry, vector) in vectors.chunks_exact_mut(dimensions).enumerate() {
+        let mut last = 0.0;
+        let mut quotient = entry;
+        for scalar in vector {
+            *scalar = (table[quotient % table.len()] + last) as f32;
+            quotient /= table.len();
+            last = f64::from(*scalar);
+        }
     }
 }
 
@@ -847,6 +939,84 @@ mod prefix_tests {
         }
     }
     #[test]
+    fn complete_trees_reserve_their_final_size_up_front() {
+        for entries in [2usize, 3, 4, 5, 9, 100, 128, 129, 2000] {
+            // A balanced tree has codewords of two adjacent lengths.
+            let depth = entries.ilog2() as u8;
+            let deeper = 2 * (entries - (1 << depth));
+            let mut lengths = vec![depth + 1; deeper];
+            lengths.resize(entries, depth);
+            let mut budget = Budget {
+                remaining: usize::MAX,
+            };
+            let mut tree = Huffman::build(&lengths, entries, &mut budget, false).unwrap();
+            assert_eq!(tree.nodes.len(), entries - 1);
+            let grown = (entries - 1).next_power_of_two().max(4);
+            assert_eq!(tree.nodes.capacity(), grown);
+            tree.accelerate(&lengths, &mut budget).unwrap();
+            assert_eq!(tree.nodes.capacity(), grown.max(tree.nodes.len()));
+
+            // Each root slot is where the same bits lead in the tree.
+            for word in 0..usize::from(tree.prefix_mask) {
+                let slot = tree.nodes.as_flattened()[tree.prefix_start as usize + word];
+                let mut node = 0;
+                let mut expected = None;
+                for bits in 1..=u32::from(tree.prefix_bits) {
+                    let next = tree.nodes[node as usize][word >> (bits - 1) & 1];
+                    if next & LEAF != 0 {
+                        expected = Some((next & !LEAF) << 4 | bits);
+                        break;
+                    }
+                    node = next;
+                }
+                assert_eq!(slot, expected.unwrap_or(node << 4));
+            }
+        }
+    }
+    #[test]
+    fn expanded_vectors_match_the_lookup_definition() {
+        for (entries, dimensions) in [
+            (1, 1),
+            (1, 3),
+            (7, 3),
+            (8, 3),
+            (9, 1),
+            (81, 4),
+            (100, 2),
+            (625, 4),
+            (6561, 8),
+        ] {
+            let count = lookup1_values(entries, dimensions) as usize;
+            let (entries, dimensions) = (entries as usize, dimensions as usize);
+            let table: Vec<f64> = (0..count).map(|i| i as f64 * 0.7 - 2.3).collect();
+            for sequence in [false, true] {
+                let mut expected = Vec::new();
+                for entry in 0..entries {
+                    let mut last = 0.0;
+                    let mut quotient = entry;
+                    for _ in 0..dimensions {
+                        let value = (table[quotient % count] + last) as f32;
+                        quotient /= count;
+                        expected.push(value);
+                        if sequence {
+                            last = f64::from(value);
+                        }
+                    }
+                }
+                let mut actual = vec![0.0; entries * dimensions];
+                if sequence {
+                    expand_sequences(&mut actual, dimensions, &table);
+                } else {
+                    for (vector, &value) in actual.chunks_exact_mut(dimensions).zip(&table) {
+                        vector[0] = value as f32;
+                    }
+                    expand_lattice(&mut actual, dimensions, count);
+                }
+                assert_eq!(actual, expected, "{entries} entries of {dimensions}");
+            }
+        }
+    }
+    #[test]
     fn prefix_memory_is_optional_and_logical_node_limits_are_unchanged() {
         let lengths = [3; 8];
         let mut budget = Budget { remaining: 7 * 8 };
@@ -934,9 +1104,12 @@ mod prefix_vector_tests {
                         let mut successes = 0;
                         for _ in 0..=64 {
                             if !actual.is_exhausted() {
-                                saw_short_tail |= actual.remaining() < view.width as usize;
+                                saw_short_tail |=
+                                    actual.remaining() < usize::from(book.huffman.prefix_bits);
                                 let mut probe = actual.clone();
-                                if let Some(word) = probe.peek_prefix(view.width, view.mask) {
+                                if let Some(word) =
+                                    probe.peek_prefix(book.huffman.prefix_bits.into(), view.mask)
+                                {
                                     saw_continuation |= view.prefix[word as usize] & 15 == 0;
                                 }
                             }

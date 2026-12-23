@@ -1,6 +1,8 @@
+#[cfg(target_arch = "x86_64")]
+use crate::transform_reference::WideImdct;
 use crate::{
-    AudioHeader, Error, Floor0Behavior, Floor1Behavior, Imdct, Limits, Residue2Layout, Setup,
-    bitpack::BitReader, floor, residue, transform_reference::ReferenceImdct,
+    AudioHeader, Error, Floor, Floor0Behavior, Floor1Behavior, Imdct, Limits, Residue2Layout,
+    Setup, bitpack::BitReader, floor, reserve, residue, transform_reference::ReferenceImdct,
 };
 use core::f64::consts::FRAC_PI_2;
 
@@ -32,13 +34,21 @@ pub enum ImdctBehavior {
 enum Inverse {
     Vorbis(Imdct),
     Libvorbis(ReferenceImdct),
+    #[cfg(target_arch = "x86_64")]
+    LibvorbisWide(WideImdct),
 }
 
 impl Inverse {
     fn new(size: usize, behavior: ImdctBehavior) -> Result<Self, Error> {
         match behavior {
             ImdctBehavior::Vorbis => Imdct::new(size).map(Self::Vorbis),
-            ImdctBehavior::Libvorbis => ReferenceImdct::new(size).map(Self::Libvorbis),
+            ImdctBehavior::Libvorbis => {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(transform) = WideImdct::new(size)? {
+                    return Ok(Self::LibvorbisWide(transform));
+                }
+                ReferenceImdct::new(size).map(Self::Libvorbis)
+            }
         }
     }
 
@@ -46,6 +56,8 @@ impl Inverse {
         match self {
             Self::Vorbis(transform) => transform.inverse(spectrum, output),
             Self::Libvorbis(transform) => transform.inverse(spectrum, output),
+            #[cfg(target_arch = "x86_64")]
+            Self::LibvorbisWide(transform) => transform.inverse(spectrum, output),
         }
     }
 }
@@ -103,6 +115,10 @@ pub struct PacketDecoder {
     floor1_behavior: Floor1Behavior,
     allow_nonfinite: bool,
     bounded_synthesis: bool,
+    /// Whether `decode_in_place` handles every mapping of the stream.
+    scales_in_place: bool,
+    floor_slopes: Vec<floor::Slopes>,
+    residue_plans: Vec<residue::Plan>,
     short: Inverse,
     long: Option<Inverse>,
     short_slope: Vec<f32>,
@@ -172,11 +188,28 @@ impl PacketDecoder {
             && setup
                 .floors()
                 .iter()
-                .all(|floor| matches!(floor, crate::Floor::Type1(_)))
+                .all(|floor| matches!(floor, Floor::Type1(_)))
             && setup
                 .mappings()
                 .iter()
                 .all(|mapping| mapping.coupling.len() <= 16);
+        // Nearly every mono and stereo stream qualifies under the libvorbis
+        // policies.
+        let scales_in_place = bounded_synthesis
+            && floor1_behavior == Floor1Behavior::Libvorbis
+            && channels <= 2
+            && setup
+                .mappings()
+                .iter()
+                .all(|mapping| mapping.submaps.len() == 1 && mapping.coupling.len() <= 1);
+        let mut floor_slopes = Vec::new();
+        reserve(&mut floor_slopes, setup.floors().len())?;
+        floor_slopes.extend(setup.floors().iter().map(floor::Slopes::new));
+        let mut residue_plans = Vec::new();
+        reserve(&mut residue_plans, setup.residues().len())?;
+        for config in setup.residues() {
+            residue_plans.push(residue::Plan::new(config, setup.codebooks())?);
+        }
         Ok(Self {
             setup,
             limits,
@@ -185,16 +218,19 @@ impl PacketDecoder {
             floor1_behavior,
             allow_nonfinite,
             bounded_synthesis,
+            scales_in_place,
+            floor_slopes,
+            residue_plans,
             short,
             long,
             short_slope,
             long_slope,
             spectrum: zeroed(channels * half)?,
-            floors: zeroed(channels * half)?,
+            floors: zeroed(if scales_in_place { 0 } else { channels * half })?,
             current: zeroed(channels * large)?,
             previous: zeroed(channels * half)?,
             pcm: zeroed(channels * half)?,
-            classes: zeroed(channels * half)?,
+            classes: zeroed(channels * half + floor::BLOCK)?,
             previous_size: 0,
             position: 0,
             storage,
@@ -309,8 +345,17 @@ impl PacketDecoder {
         let stride = large / 2;
         let n = header.block_size;
         let bins = n / 2;
-        let mapping =
-            &self.setup.mappings()[self.setup.modes()[header.mode as usize].mapping as usize];
+        let mapping_number = self.setup.modes()[header.mode as usize].mapping as usize;
+        let mapping = &self.setup.mappings()[mapping_number];
+        if self.scales_in_place {
+            let truncated = self.decode_in_place(mapping_number, n, &mut bits)?;
+            return Ok(Some(DecodedTime { header, truncated }));
+        }
+        let policy = floor::Policy {
+            allow_nonfinite: self.allow_nonfinite,
+            floor0: self.floor0_behavior,
+            floor1: self.floor1_behavior,
+        };
         let mut nonzero = [false; 255];
         let mut truncated = false;
         for (ch, nonzero) in nonzero.iter_mut().enumerate().take(channels) {
@@ -318,12 +363,12 @@ impl PacketDecoder {
             let output = &mut self.floors[ch * stride..ch * stride + bins];
             match floor::decode(
                 &self.setup.floors()[floor_number],
+                &self.floor_slopes[floor_number],
                 self.setup.codebooks(),
                 &mut bits,
                 output,
-                self.allow_nonfinite,
-                self.floor0_behavior,
-                self.floor1_behavior,
+                &mut self.classes,
+                policy,
             ) {
                 Ok(true) => *nonzero = true,
                 Ok(false) => output.fill(0.0),
@@ -377,6 +422,7 @@ impl PacketDecoder {
                     }
                 }
                 let config = &self.setup.residues()[submap.residue as usize];
+                let plan = &self.residue_plans[submap.residue as usize];
                 let stereo = stereo_submap == Some(submap_number);
                 if stereo {
                     // The time-domain scratch is unused until inverse MDCT.
@@ -398,7 +444,7 @@ impl PacketDecoder {
                 };
                 let result = if stereo {
                     let result =
-                        residue::decode_stereo(config, self.setup.codebooks(), &mut bits, &mut out);
+                        plan.decode_stereo(config, self.setup.codebooks(), &mut bits, &mut out);
                     let (left, right) = self.spectrum.split_at_mut(stride);
                     for ((left, right), &[a, b]) in left[..bins]
                         .iter_mut()
@@ -410,7 +456,7 @@ impl PacketDecoder {
                     }
                     result
                 } else {
-                    residue::decode(config, self.setup.codebooks(), &mut bits, &mut out)
+                    plan.decode(config, self.setup.codebooks(), &mut bits, &mut out)
                 };
                 match result {
                     Ok(()) => {}
@@ -468,6 +514,119 @@ impl PacketDecoder {
             }
         }
         Ok(Some(DecodedTime { header, truncated }))
+    }
+
+    /// Synthesize one or two channels without expanding their floors first:
+    /// drawing a floor curve scales the spectrum. Libvorbis floors conceal a
+    /// truncated packet per channel, so only residue reports the truncation.
+    fn decode_in_place(
+        &mut self,
+        mapping: usize,
+        n: usize,
+        bits: &mut BitReader<'_>,
+    ) -> Result<bool, Error> {
+        let mapping = &self.setup.mappings()[mapping];
+        let books = self.setup.codebooks();
+        let submap = &mapping.submaps[0];
+        let floor = submap.floor as usize;
+        let Floor::Type1(config) = &self.setup.floors()[floor] else {
+            unreachable!("bounded synthesis has type-one floors only");
+        };
+        let channels = self.setup.channels() as usize;
+        let [small, large] = self.setup.block_sizes();
+        let stride = large / 2;
+        let bins = n / 2;
+
+        let mut curves = [const { floor::Curve::new() }; 2];
+        let mut used = [false; 2];
+        for (curve, used) in curves.iter_mut().zip(&mut used).take(channels) {
+            let slopes = &self.floor_slopes[floor];
+            *used = floor::read_curve(config, slopes, books, bits, curve, self.floor1_behavior)?;
+        }
+        let mut nonzero = used;
+        if !mapping.coupling.is_empty() {
+            nonzero = [used[0] | used[1]; 2];
+        }
+
+        let residue = &self.setup.residues()[submap.residue as usize];
+        let plan = &self.residue_plans[submap.residue as usize];
+        let stereo = channels == 2 && residue.kind == 2;
+        // Bins above the last filled one are positive zeros. Neither coupling
+        // nor a floor changes those.
+        let mut filled = [0; 2];
+        let (left, right) = self.spectrum.split_at_mut(stride);
+        let mut output = residue::Output {
+            behavior: self.setup.residue_behavior(),
+            layout: self.residue2_layout,
+            spectrum: &mut [],
+            stride,
+            bins,
+            bundle: &[0, 1][..channels],
+            nonzero: &nonzero,
+            classes: &mut self.classes,
+        };
+        let result = if stereo {
+            // The time-domain scratch is unused until inverse MDCT.
+            let interleaved = &mut self.current[..n];
+            interleaved.fill(0.0);
+            output.spectrum = interleaved;
+            let result = plan.decode_stereo(residue, books, bits, &mut output);
+            let pairs = self.current[..n].as_chunks::<2>().0;
+            filled = [filled_length(pairs.as_flattened()).div_ceil(2); 2];
+            let (pairs, _) = pairs.split_at(filled[0]);
+            let (left, left_rest) = left[..bins].split_at_mut(filled[0]);
+            let (right, right_rest) = right[..bins].split_at_mut(filled[0]);
+            left_rest.fill(0.0);
+            right_rest.fill(0.0);
+            match mapping.coupling.first() {
+                None => split_channels::<false>(pairs, left, right),
+                Some([0, _]) => split_channels::<true>(pairs, left, right),
+                // The first scalar of each pair is the angle.
+                Some(_) => {
+                    split_channels::<false>(pairs, left, right);
+                    couple(right, left);
+                }
+            }
+            result
+        } else {
+            for plane in self.spectrum.chunks_exact_mut(stride) {
+                plane[..bins].fill(0.0);
+            }
+            output.spectrum = &mut self.spectrum;
+            let result = plan.decode(residue, books, bits, &mut output);
+            for &[magnitude, angle] in &mapping.coupling {
+                let (magnitude, angle) = (magnitude as usize, angle as usize);
+                inverse_coupling(&mut self.spectrum, stride, bins, magnitude, angle);
+            }
+            for (filled, plane) in filled.iter_mut().zip(self.spectrum.chunks_exact(stride)) {
+                *filled = filled_length(&plane[..bins]);
+            }
+            result
+        };
+        let truncated = match result {
+            Ok(()) => false,
+            Err(Error::EndOfPacket) => true,
+            Err(error) => return Err(error),
+        };
+
+        let transform = if n == small {
+            &mut self.short
+        } else {
+            self.long.as_mut().unwrap()
+        };
+        for ch in 0..channels {
+            let spectrum = &mut self.spectrum[ch * stride..ch * stride + bins];
+            let filled = &mut spectrum[..filled[ch]];
+            if used[ch] {
+                // The residue classes are decoded, so their buffer is free.
+                curves[ch].scale(filled, &mut self.classes);
+            } else {
+                // Keep the signs of the zeros, which reach the output.
+                filled.iter_mut().for_each(|value| *value *= 0.0);
+            }
+            transform.inverse(spectrum, &mut self.current[ch * large..ch * large + n])?;
+        }
+        Ok(truncated)
     }
 }
 pub(crate) fn packet_header<'a>(
@@ -689,19 +848,72 @@ fn inverse_coupling(
             &mut left[angle * stride..angle * stride + bins],
         )
     };
-    for (m, a) in m.iter_mut().zip(a) {
-        let (magnitude, angle) = (*m, *a);
-        let angle_positive = angle > 0.0;
-        let reconstructed = if (magnitude > 0.0) == angle_positive {
-            magnitude - angle
-        } else {
-            magnitude + angle
-        };
-        (*m, *a) = if angle_positive {
-            (magnitude, reconstructed)
-        } else {
-            (reconstructed, magnitude)
-        };
+    couple(m, a);
+}
+
+fn couple(magnitudes: &mut [f32], angles: &mut [f32]) {
+    for (m, a) in magnitudes.iter_mut().zip(angles) {
+        [*m, *a] = couple_pair([*m, *a]);
+    }
+}
+
+/// The length without the positive zeros at the end, give or take a few.
+fn filled_length(values: &[f32]) -> usize {
+    let (blocks, rest) = values.as_chunks::<16>();
+    if rest.iter().any(|value| value.to_bits() != 0) {
+        return values.len();
+    }
+    let empty = blocks
+        .iter()
+        .rev()
+        .take_while(|block| block.iter().fold(0, |bits, value| bits | value.to_bits()) == 0)
+        .count();
+    (blocks.len() - empty) * 16
+}
+
+/// Undo square polar coupling of a magnitude and an angle.
+#[inline(always)]
+fn couple_pair([magnitude, angle]: [f32; 2]) -> [f32; 2] {
+    let angle_positive = angle > 0.0;
+    let reconstructed = if (magnitude > 0.0) == angle_positive {
+        magnitude - angle
+    } else {
+        magnitude + angle
+    };
+    if angle_positive {
+        [magnitude, reconstructed]
+    } else {
+        [reconstructed, magnitude]
+    }
+}
+
+/// Split interleaved stereo residue into planes. When `COUPLED`, its pairs are
+/// a magnitude and an angle.
+#[allow(unsafe_code)]
+fn split_channels<const COUPLED: bool>(pairs: &[[f32; 2]], left: &mut [f32], right: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support is checked once for this block.
+        return unsafe { split_channels_avx2::<COUPLED>(pairs, left, right) };
+    }
+    split_pairs::<COUPLED>(pairs, left, right);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn split_channels_avx2<const COUPLED: bool>(
+    pairs: &[[f32; 2]],
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    split_pairs::<COUPLED>(pairs, left, right);
+}
+
+#[inline(always)]
+fn split_pairs<const COUPLED: bool>(pairs: &[[f32; 2]], left: &mut [f32], right: &mut [f32]) {
+    for ((left, right), &pair) in left.iter_mut().zip(right).zip(pairs) {
+        [*left, *right] = if COUPLED { couple_pair(pair) } else { pair };
     }
 }
 
@@ -795,6 +1007,71 @@ mod tests {
             &[1.0; 32],
         ));
         assert!(output.iter().all(|&value| value == f32::INFINITY));
+    }
+    #[test]
+    fn in_place_synthesis_matches_the_general_path() {
+        use deadlib_audio_decode_ogg::{Demuxer, PageReader};
+        let mono = include_bytes!("../tests/fixtures/mono.ogg").as_slice();
+        let stereo = include_bytes!("../tests/fixtures/stereo.ogg").as_slice();
+        for (input, channels) in [(mono, 1), (stereo, 2)] {
+            let mut packets = Vec::new();
+            let mut pages = PageReader::new(input);
+            let mut demuxer = Demuxer::default();
+            while let Some(located) = pages.next_page().unwrap() {
+                demuxer
+                    .push_page(located.page, located.offset, |packet| {
+                        packets.push(packet.data.to_vec());
+                    })
+                    .unwrap();
+            }
+            let id = crate::Identification::parse(&packets[0]).unwrap();
+            let options = crate::ParseOptions {
+                codebook_behavior: crate::CodebookBehavior::Libvorbis,
+                residue_behavior: crate::ResidueBehavior::Libvorbis,
+                ..Default::default()
+            };
+            let decoder = || {
+                let setup = Setup::parse_with_options(&packets[2], &id, options).unwrap();
+                let options = DecodeOptions {
+                    residue2_layout: Residue2Layout::Libvorbis,
+                    floor1_behavior: Floor1Behavior::Libvorbis,
+                    imdct_behavior: ImdctBehavior::Libvorbis,
+                    ..Default::default()
+                };
+                PacketDecoder::with_options(setup, options).unwrap()
+            };
+            let mut direct = decoder();
+            assert!(direct.scales_in_place && direct.floors.is_empty());
+            let mut general = decoder();
+            general.scales_in_place = false;
+            general.floors = vec![0.0; general.spectrum.len()];
+            let mut generic = decoder();
+            for plan in &mut generic.residue_plans {
+                plan.forget_words();
+            }
+            for (i, packet) in packets[3..].iter().take(60).enumerate() {
+                // Cut some packets short, and damage others.
+                let mut packet = packet.clone();
+                if i % 3 == 1 {
+                    packet.truncate(packet.len() * (i % 7) / 7);
+                } else if i % 3 == 2 {
+                    let at = i * 7 % packet.len();
+                    packet[at] ^= 0x5a;
+                }
+                let pcm = |decoder: &mut PacketDecoder| {
+                    decoder.decode(&packet).unwrap().map(|block| {
+                        let planes = block.planes();
+                        assert_eq!(planes.len(), channels);
+                        let samples: Vec<_> = planes.flatten().map(|v| v.to_bits()).collect();
+                        (block.start_frame, block.truncated, samples)
+                    })
+                };
+                let expected = pcm(&mut general);
+                assert!(pcm(&mut direct) == expected, "packet {i}");
+                assert!(pcm(&mut generic) == expected, "packet {i}, generic residue");
+            }
+            assert!(direct.position() > 0);
+        }
     }
     #[test]
     fn inverse_coupling_covers_all_signs_and_channel_orders() {

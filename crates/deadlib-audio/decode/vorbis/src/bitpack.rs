@@ -10,6 +10,9 @@ pub struct BitReader<'a> {
     exhausted: bool,
 }
 impl<'a> BitReader<'a> {
+    /// Bits available after a successful `fill_word`.
+    pub(crate) const WORD_BITS: u32 = 56;
+
     pub fn new(input: &'a [u8]) -> Self {
         Self {
             input,
@@ -108,28 +111,45 @@ impl<'a> BitReader<'a> {
         self.available -= bits;
     }
 
-    /// Run a private kernel on a local copy of the currently buffered bits.
-    /// The closure may only consume low bits; it cannot refill or change EOF.
-    /// State is published once before the caller can enter a fallible fallback.
+    /// Prepare a local copy of the reader for `fill_word`, which cannot top up
+    /// a full cache. The returned byte stays in the cache as lookahead.
     #[inline(always)]
-    pub(crate) fn with_cached_word<T>(
-        &mut self,
-        action: impl FnOnce(u64, u32) -> (u64, u32, T),
-    ) -> Option<T> {
-        if self.exhausted {
-            return None;
+    pub(crate) fn word_reader(&self) -> Self {
+        let mut reader = self.clone();
+        if reader.available == 64 {
+            reader.available = 56;
+            reader.offset -= 1;
         }
-        let (cache, available, result) = action(self.cache, self.available);
-        debug_assert!(available <= self.available);
-        debug_assert_eq!(
-            cache,
-            self.cache
-                .checked_shr(self.available - available)
-                .unwrap_or(0),
-        );
-        self.cache = cache;
-        self.available = available;
-        Some(result)
+        reader
+    }
+
+    /// Top up to at least `WORD_BITS` bits without a loop. Returns false in the
+    /// last bytes of the packet or after its end, where the ordinary reads apply.
+    #[inline(always)]
+    pub(crate) fn fill_word(&mut self) -> bool {
+        debug_assert!(self.available < 64);
+        let Some(bytes) = self
+            .input
+            .get(self.offset..)
+            .and_then(<[u8]>::first_chunk::<8>)
+        else {
+            return false;
+        };
+        if self.exhausted {
+            return false;
+        }
+        // Repeats the lookahead already above `available`, as in `refill`.
+        self.cache |= u64::from_le_bytes(*bytes) << self.available;
+        let room = (63 - self.available) / 8;
+        self.offset += room as usize;
+        self.available += room * 8;
+        true
+    }
+
+    /// The buffered bits, for a table lookup within `fill_word`'s guarantee.
+    #[inline(always)]
+    pub(crate) fn buffered(&self) -> u64 {
+        self.cache
     }
 
     pub(crate) fn skip(&mut self, bits: usize) -> Result<(), Error> {
@@ -252,6 +272,38 @@ mod tests {
                     assert_eq!(reader.read(width as u32), Ok(expected));
                     position += width;
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn word_reader_matches_ordinary_reads_up_to_the_packet_tail() {
+        let bytes = std::array::from_fn::<_, 41, _>(|i| (i * 157 + 93) as u8);
+        for len in 0..=bytes.len() {
+            for offset in 0..=(len * 8).min(70) {
+                let mut expected = BitReader::new(&bytes[..len]);
+                expected.skip(offset).unwrap();
+                // Fill the cache in every way the ordinary reads can leave it.
+                let _ = expected.peek(offset as u32 % 33);
+                let mut actual = expected.word_reader();
+                assert_eq!(actual.position(), offset);
+                while actual.fill_word() {
+                    assert!(actual.remaining() >= BitReader::WORD_BITS as usize);
+                    for width in [11, 1, 32, 12] {
+                        let mask = (1u64 << width) - 1;
+                        let value = (actual.buffered() & mask) as u32;
+                        actual.consume(width);
+                        assert_eq!(Ok(value), expected.read(width));
+                        assert_eq!(actual.position(), expected.position());
+                    }
+                }
+                assert!(actual.remaining() < 56 + 64);
+                while let Ok(value) = expected.read(7) {
+                    assert_eq!(actual.read(7), Ok(value));
+                }
+                assert_eq!(actual.remaining(), expected.remaining());
+                expected.mark_exhausted();
+                assert!(!expected.word_reader().fill_word());
             }
         }
     }

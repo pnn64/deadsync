@@ -1,7 +1,7 @@
 use crate::{
     Error, Floor, Floor0, Floor0Behavior, Floor1, Floor1Behavior,
     bitpack::{BitReader, ilog},
-    codebook::Codebook,
+    codebook::{BUFFERED_CODES, Codebook},
     floor_table::INVERSE_DB,
 };
 use core::f64::consts::PI;
@@ -13,23 +13,154 @@ mod reference_tests;
 #[path = "floor1_reference.rs"]
 mod floor_one_tests;
 
+/// The points of a decoded type-one floor from left to right, kept until the
+/// spectrum they shape is ready.
+pub(crate) struct Curve {
+    x: [u16; MAX_POINTS],
+    y: [u8; MAX_POINTS],
+    len: usize,
+}
+
+const MAX_POINTS: usize = 65;
+
+impl Curve {
+    pub(crate) const fn new() -> Self {
+        Self {
+            x: [0; MAX_POINTS],
+            y: [0; MAX_POINTS],
+            len: 0,
+        }
+    }
+
+    /// Write the ordinate of every bin. `ordinates` has `BLOCK` elements to spare.
+    #[inline(always)]
+    fn trace(&self, bins: usize, ordinates: &mut [u8]) {
+        let points = self.x[..self.len].iter().zip(&self.y[..self.len]);
+        let mut points = points.map(|(&x, &y)| (usize::from(x), y));
+        let Some((mut x, mut y)) = points.next() else {
+            return;
+        };
+        for (next_x, next_y) in points {
+            if x >= bins {
+                return;
+            }
+            trace_line(x, y, next_x, next_y, bins, ordinates);
+            (x, y) = (next_x, next_y);
+        }
+        if x < bins {
+            ordinates[x..bins].fill(y);
+        }
+    }
+
+    /// Overwrite `output` with the gains of the curve.
+    fn draw(&self, output: &mut [f32], ordinates: &mut [u8]) {
+        self.trace(output.len(), ordinates);
+        for (value, &y) in output.iter_mut().zip(ordinates.iter()) {
+            *value = INVERSE_DB[usize::from(y)];
+        }
+    }
+
+    /// Multiply `spectrum` by the gains of the curve.
+    #[allow(unsafe_code)]
+    pub(crate) fn scale(&self, spectrum: &mut [f32], ordinates: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support is checked once for this spectrum.
+            unsafe { self.trace_avx2(spectrum.len(), ordinates) };
+            return scale_bins(spectrum, ordinates);
+        }
+        self.trace(spectrum.len(), ordinates);
+        scale_bins(spectrum, ordinates);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_code)]
+    fn trace_avx2(&self, bins: usize, ordinates: &mut [u8]) {
+        self.trace(bins, ordinates);
+    }
+}
+
+fn scale_bins(spectrum: &mut [f32], ordinates: &[u8]) {
+    for (value, &y) in spectrum.iter_mut().zip(ordinates) {
+        *value *= INVERSE_DB[usize::from(y)];
+    }
+}
+
+/// Bins that `trace_line` writes at a time, also past the end of a line.
+pub(crate) const BLOCK: usize = 16;
+
+/// The relative position of each point between its neighbors, rounded up to a
+/// multiple of 2^-31.
+pub(crate) struct Slopes([u32; MAX_POINTS]);
+
+impl Slopes {
+    pub(crate) fn new(floor: &Floor) -> Self {
+        match floor {
+            Floor::Type0(_) => Self([0; MAX_POINTS]),
+            Floor::Type1(config) => Self::for_points(config),
+        }
+    }
+
+    fn for_points(config: &Floor1) -> Self {
+        let mut slopes = [0; MAX_POINTS];
+        for ((slope, &x), neighbors) in slopes.iter_mut().zip(&config.x).zip(&config.neighbors) {
+            let [low, high] = neighbors.map(|n| u64::from(config.x[n as usize]));
+            // The first two points are the ends of the curve.
+            if (low + 1..high).contains(&u64::from(x)) {
+                *slope = ((u64::from(x) - low) << 31).div_ceil(high - low) as u32;
+            }
+        }
+        Self(slopes)
+    }
+
+    /// `low + (high - low) * (x - x0) / (x1 - x0)`, rounded toward `low`. For
+    /// 15-bit ordinates and u16 positions, the error of the product stays below
+    /// the distance to the next multiple of `1 / (x1 - x0)`.
+    #[inline(always)]
+    fn predict(&self, point: usize, low: i32, high: i32) -> i32 {
+        let rise = high - low;
+        let offset = ((u64::from(rise.unsigned_abs()) * u64::from(self.0[point])) >> 31) as i32;
+        if rise < 0 { low - offset } else { low + offset }
+    }
+}
+
+/// How `decode` treats damaged or ambiguous floors.
+#[derive(Clone, Copy)]
+pub(crate) struct Policy {
+    pub allow_nonfinite: bool,
+    pub floor0: Floor0Behavior,
+    pub floor1: Floor1Behavior,
+}
+
 /// Published floor EOF is returned for the packet's all-channel concealment
 /// rule. Explicit reference policies preserve their backend's channel-local
 /// concealment and nominal reconstruction, including reader EOF state.
 pub(crate) fn decode(
     config: &Floor,
+    slopes: &Slopes,
     books: &[Codebook],
     bits: &mut BitReader<'_>,
     output: &mut [f32],
-    allow_nonfinite: bool,
-    behavior: Floor0Behavior,
-    floor1_behavior: Floor1Behavior,
+    ordinates: &mut [u8],
+    policy: Policy,
 ) -> Result<bool, Error> {
     match config {
-        Floor::Type0(config) => decode0(config, books, bits, output, allow_nonfinite, behavior),
-        Floor::Type1(config) => decode1(config, books, bits, output, floor1_behavior),
+        Floor::Type0(config) => {
+            let nonfinite = policy.allow_nonfinite;
+            decode0(config, books, bits, output, nonfinite, policy.floor0)
+        }
+        Floor::Type1(config) => {
+            let mut curve = Curve::new();
+            let decoded = read_curve(config, slopes, books, bits, &mut curve, policy.floor1)?;
+            if decoded {
+                curve.draw(output, ordinates);
+            }
+            Ok(decoded)
+        }
     }
 }
+#[cfg(test)]
 fn decode1(
     config: &Floor1,
     books: &[Codebook],
@@ -37,12 +168,31 @@ fn decode1(
     output: &mut [f32],
     behavior: Floor1Behavior,
 ) -> Result<bool, Error> {
+    let mut curve = Curve::new();
+    let slopes = Slopes::for_points(config);
+    let decoded = read_curve(config, &slopes, books, bits, &mut curve, behavior)?;
+    if decoded {
+        curve.draw(output, &mut vec![0; output.len() + BLOCK]);
+    }
+    Ok(decoded)
+}
+/// Read a type-one floor without drawing it. False means an unused floor.
+pub(crate) fn read_curve(
+    config: &Floor1,
+    slopes: &Slopes,
+    books: &[Codebook],
+    bits: &mut BitReader<'_>,
+    curve: &mut Curve,
+    behavior: Floor1Behavior,
+) -> Result<bool, Error> {
     match behavior {
-        Floor1Behavior::Vorbis => decode1_inner::<false>(config, books, bits, output),
-        Floor1Behavior::Libvorbis => match decode1_inner::<true>(config, books, bits, output) {
-            Err(Error::EndOfPacket) => Ok(false),
-            result => result,
-        },
+        Floor1Behavior::Vorbis => read_curve_inner::<false>(config, slopes, books, bits, curve),
+        Floor1Behavior::Libvorbis => {
+            match read_curve_inner::<true>(config, slopes, books, bits, curve) {
+                Err(Error::EndOfPacket) => Ok(false),
+                result => result,
+            }
+        }
     }
 }
 fn scalar1<const LIBVORBIS: bool>(book: &Codebook, bits: &mut BitReader<'_>) -> Result<u32, Error> {
@@ -53,187 +203,215 @@ fn scalar1<const LIBVORBIS: bool>(book: &Codebook, bits: &mut BitReader<'_>) -> 
     }
     result
 }
-fn decode1_inner<const LIBVORBIS: bool>(
+
+/// Reads codewords from a local bit reader, refilled once for every few.
+struct PointReader<'a> {
+    bits: BitReader<'a>,
+    buffered: usize,
+}
+impl PointReader<'_> {
+    /// None means an empty book.
+    #[inline(always)]
+    fn read<const LIBVORBIS: bool>(&mut self, book: &Codebook) -> Result<Option<u32>, Error> {
+        if self.buffered == 0 && self.bits.fill_word() {
+            self.buffered = BUFFERED_CODES;
+        }
+        if self.buffered != 0 {
+            self.buffered -= 1;
+            if let Some(entry) = book.decode_buffered(&mut self.bits) {
+                return Ok(Some(entry));
+            }
+        }
+        if book.is_empty() {
+            return Ok(None);
+        }
+        let mut slow = self.bits.clone();
+        let entry = scalar1::<LIBVORBIS>(book, &mut slow);
+        self.bits = slow.word_reader();
+        self.buffered = 0;
+        entry.map(Some)
+    }
+}
+
+#[inline(always)]
+fn read_points<const LIBVORBIS: bool>(
     config: &Floor1,
     books: &[Codebook],
-    bits: &mut BitReader<'_>,
-    output: &mut [f32],
+    bits: &mut PointReader<'_>,
+    y: &mut [i32; MAX_POINTS],
 ) -> Result<bool, Error> {
-    if !bits.flag()? {
-        return Ok(false);
-    }
-    let range = [256i64, 128, 86, 64][config.multiplier as usize - 1];
-    let mut y = [0i64; 65];
-    let mut active = [false; 65];
-    let width = ilog(range as u32 - 1);
-    for value in &mut y[..2] {
-        *value = match bits.read(width) {
-            Ok(value) => value as i64,
-            Err(Error::EndOfPacket) if LIBVORBIS => -1,
-            Err(error) => return Err(error),
-        };
-    }
     let mut offset = 2;
     for &class in &config.partition_classes {
         let class = &config.classes[class as usize];
-        let mut selection = match class.masterbook {
-            Some(book) => {
-                let book = &books[book as usize];
-                if book.is_empty() {
-                    return Ok(false);
-                }
-                scalar1::<LIBVORBIS>(book, bits)?
-            }
-            None => 0,
-        };
+        let mut selection = 0;
+        if let Some(book) = class.masterbook {
+            let Some(entry) = bits.read::<LIBVORBIS>(&books[book as usize])? else {
+                return Ok(false);
+            };
+            selection = entry;
+        }
         let mask = (1 << class.subclasses) - 1;
         for value in &mut y[offset..offset + class.dimensions as usize] {
-            *value = match class.books[(selection & mask) as usize] {
-                Some(book) => {
-                    let book = &books[book as usize];
-                    if book.is_empty() {
-                        return Ok(false);
-                    }
-                    scalar1::<LIBVORBIS>(book, bits)? as i64
-                }
-                None => 0,
-            };
+            *value = 0;
+            if let Some(book) = class.books[(selection & mask) as usize] {
+                let Some(entry) = bits.read::<LIBVORBIS>(&books[book as usize])? else {
+                    return Ok(false);
+                };
+                *value = entry as i32;
+            }
             selection >>= class.subclasses;
         }
         offset += class.dimensions as usize;
     }
+    Ok(true)
+}
+
+fn read_curve_inner<const LIBVORBIS: bool>(
+    config: &Floor1,
+    slopes: &Slopes,
+    books: &[Codebook],
+    bits: &mut BitReader<'_>,
+    curve: &mut Curve,
+) -> Result<bool, Error> {
+    if !bits.flag()? {
+        return Ok(false);
+    }
+    let range = [256i32, 128, 86, 64][config.multiplier as usize - 1];
+    // Codebook entries fit in 24 bits, which leaves room for every step below.
+    let mut y = [0i32; MAX_POINTS];
+    let mut active = [false; MAX_POINTS];
+    let width = ilog(range as u32 - 1);
+    for value in &mut y[..2] {
+        *value = match bits.read(width) {
+            Ok(value) => value as i32,
+            Err(Error::EndOfPacket) if LIBVORBIS => -1,
+            Err(error) => return Err(error),
+        };
+    }
+    let mut reader = PointReader {
+        bits: bits.word_reader(),
+        buffered: 0,
+    };
+    let complete = read_points::<LIBVORBIS>(config, books, &mut reader, &mut y);
+    *bits = reader.bits;
+    if !complete? {
+        return Ok(false);
+    }
     active[0] = true;
     active[1] = !LIBVORBIS || y[1] >= 0;
-    for i in 2..config.x.len() {
-        let [low, high] = config.neighbors[i].map(|n| n as usize);
+    for (i, neighbors) in config.neighbors.iter().enumerate().skip(2) {
+        let [low, high] = neighbors.map(|n| n as usize);
         let predicted = if LIBVORBIS {
-            // The reference masks the endpoints to 15 bits. Even multiplied
-            // by the entire u16 X range, the difference fits in i32.
-            let low_y = (y[low] & 0x7fff) as i32;
-            let high_y = (y[high] & 0x7fff) as i32;
-            let x0 = i32::from(config.x[low]);
-            let x1 = i32::from(config.x[high]);
-            let x = i32::from(config.x[i]);
-            i64::from(low_y + (high_y - low_y) * (x - x0) / (x1 - x0))
+            // The reference masks the endpoints to 15 bits.
+            slopes.predict(i, y[low] & 0x7fff, y[high] & 0x7fff)
         } else {
             render_point(
                 config.x[low].into(),
-                y[low],
+                y[low].into(),
                 config.x[high].into(),
-                y[high],
+                y[high].into(),
                 config.x[i].into(),
-            )
+            ) as i32
         };
         let value = y[i];
-        let high_room = range - predicted;
-        let low_room = predicted;
-        let room = high_room.min(low_room) * 2;
-        y[i] = if value == 0 {
-            predicted
-        } else {
-            active[low] = true;
-            active[high] = true;
-            active[i] = true;
-            if value >= room {
-                if high_room > low_room {
-                    value - low_room + predicted
-                } else {
-                    predicted - value + high_room - 1
-                }
-            } else if value & 1 != 0 {
-                predicted - (value + 1) / 2
-            } else {
-                predicted + value / 2
-            }
-        };
-        if LIBVORBIS && value != 0 {
-            y[i] &= 0x7fff;
-            y[low] &= 0x7fff;
-            y[high] &= 0x7fff;
-        }
-    }
-    // The spec explicitly recommends guarding abused setup/codebook values.
-    if !LIBVORBIS {
-        for value in &mut y[..config.x.len()] {
-            *value = (*value).clamp(0, range - 1);
-        }
-    }
-    let ordinate = |value: i64| {
-        let value = value * config.multiplier as i64;
-        if LIBVORBIS {
-            value.clamp(0, 255)
-        } else {
-            value
-        }
-    };
-    let mut lx = 0;
-    let mut ly = ordinate(y[0]);
-    for &index in &config.sorted_order[1..] {
-        let index = index as usize;
-        if !active[index] {
+        if value == 0 {
+            y[i] = predicted;
             continue;
         }
-        let hx = config.x[index] as usize;
-        let hy = ordinate(y[index]);
-        render_line(lx, ly, hx, hy, output);
-        lx = hx;
-        ly = hy;
-        if lx >= output.len() {
-            break;
-        }
+        active[low] = true;
+        active[high] = true;
+        active[i] = true;
+        let high_room = range - predicted;
+        let room = high_room.min(predicted) * 2;
+        let point = if value < room {
+            // Odd values lie below the prediction. Their parity is random, so
+            // avoid branching on it.
+            predicted + ((value >> 1) ^ -(value & 1))
+        } else if high_room > predicted {
+            value
+        } else {
+            range - 1 - value
+        };
+        // The reference also masks the neighbors of a used point. Only an
+        // endpoint past the end of the packet has other bits to clear, and no
+        // point after it can be used.
+        y[i] = if LIBVORBIS { point & 0x7fff } else { point };
     }
-    if lx < output.len() {
-        output[lx..].fill(INVERSE_DB[ly as usize]);
+    let multiplier = i32::from(config.multiplier);
+    let mut len = 0;
+    for &index in &config.sorted_order {
+        let index = index as usize;
+        let ordinate = if LIBVORBIS {
+            (y[index] * multiplier).clamp(0, 255)
+        } else {
+            // The spec explicitly recommends guarding abused setup/codebook values.
+            y[index].clamp(0, range - 1) * multiplier
+        };
+        // Write every point, but only step past the active ones.
+        curve.x[len] = config.x[index];
+        curve.y[len] = ordinate as u8;
+        len += usize::from(active[index]);
     }
+    curve.len = len;
     Ok(true)
 }
+#[inline]
 fn render_point(x0: i64, y0: i64, x1: i64, y1: i64, x: i64) -> i64 {
     let dy = y1 - y0;
     let offset = dy.abs() * (x - x0) / (x1 - x0);
     if dy < 0 { y0 - offset } else { y0 + offset }
 }
+#[cfg(test)]
 fn render_line(x0: usize, y0: i64, x1: usize, y1: i64, output: &mut [f32]) {
-    if x0 >= output.len() {
-        return;
+    if x0 < output.len() {
+        let end = x1.min(output.len());
+        let mut ordinates = vec![0; output.len() + BLOCK];
+        trace_line(x0, y0 as u8, x1, y1 as u8, output.len(), &mut ordinates);
+        for (value, &y) in output[x0..end].iter_mut().zip(&ordinates[x0..]) {
+            *value = INVERSE_DB[usize::from(y)];
+        }
     }
-    let dx = (x1 - x0) as i32;
-    let y0 = y0 as i32;
-    let dy = y1 as i32 - y0;
-    let end = x1.min(output.len());
-    if dy == 0 {
-        output[x0..end].fill(INVERSE_DB[y0 as usize]);
-        return;
-    }
-    let rise = dy.abs();
-    let direction = if dy < 0 { -1 } else { 1 };
-    if rise <= dx / 4 {
-        let run = (dx / rise) as usize;
-        let remainder = dx % rise;
-        // The dB value changes at ceil(step * dx / rise).
-        let mut error = rise - 1;
-        let mut start = x0;
-        let mut y = y0;
-        while start < end {
-            error += remainder;
-            let carry = usize::from(error >= rise);
-            error -= rise * carry as i32;
-            let next = (start + run + carry).min(end);
-            output[start..next].fill(INVERSE_DB[y as usize]);
-            start = next;
-            y += direction;
+}
+
+/// Write the ordinates of the bins from `x0` to `x1` or `bins`, in whole blocks.
+///
+/// Bin i has the ordinate y0 -/+ floor(i * rise / dx). Accumulate that in units
+/// of 2^-24 with a step rounded up by at most one unit. The error after i bins
+/// is at most i units, which stays below the distance 2^24 / dx to the next
+/// integer while i * dx < 2^24. Starting a falling line just below y0 + 1 turns
+/// its rounding from down into up.
+#[inline(always)]
+fn trace_line(x0: usize, y0: u8, x1: usize, y1: u8, bins: usize, ordinates: &mut [u8]) {
+    const ONE: u32 = 1 << 24;
+    let dx = (x1 - x0) as u32;
+    let count = x1.min(bins) - x0;
+    if dx > 4096 {
+        // Such a line leaves the longest block, so it is drawn only once.
+        for (i, ordinate) in ordinates[x0..x0 + count].iter_mut().enumerate() {
+            let offset = i as u32 * u32::from(y0.abs_diff(y1)) / dx;
+            *ordinate = (if y1 < y0 {
+                u32::from(y0) - offset
+            } else {
+                u32::from(y0) + offset
+            }) as u8;
         }
         return;
     }
-    let base = dy / dx;
-    let remainder = rise - base.abs() * dx;
-    let mut error = 0;
-    let mut y = y0;
-    for value in &mut output[x0..end] {
-        *value = INVERSE_DB[y as usize];
-        error += remainder;
-        let carry = i32::from(error >= dx);
-        error -= dx * carry;
-        y += base + direction * carry;
+    let step = u32::from(y0.abs_diff(y1)) * ONE / dx + 1;
+    let (start, step) = if y1 < y0 {
+        (u32::from(y0) * ONE + (ONE - 1), step.wrapping_neg())
+    } else {
+        (u32::from(y0) * ONE, step)
+    };
+    let mut lanes: [u32; BLOCK] =
+        core::array::from_fn(|lane| start.wrapping_add(step.wrapping_mul(lane as u32)));
+    let advance = step.wrapping_mul(BLOCK as u32);
+    let blocks = ordinates[x0..].as_chunks_mut::<BLOCK>().0;
+    for block in &mut blocks[..count.div_ceil(BLOCK)] {
+        for (ordinate, lane) in block.iter_mut().zip(&mut lanes) {
+            *ordinate = (*lane >> 24) as u8;
+            *lane = lane.wrapping_add(advance);
+        }
     }
 }
 fn decode0(
@@ -704,6 +882,64 @@ mod tests {
         render_line(0, 10, 7, 0, &mut output);
         assert_eq!(output, [10, 9, 8, 6, 5, 3, 2].map(|n| INVERSE_DB[n]));
         assert_eq!(render_point(0, 10, 7, 0, 2), 8);
+    }
+    #[test]
+    fn block_lines_match_the_integer_rule() {
+        let mut ordinates = [0u8; 4096 + BLOCK];
+        let lengths = (1..=130).chain([255, 256, 1000, 2047, 2048, 4095, 4096, 4097, 32768]);
+        for dx in lengths {
+            for rise in (0..=255u8).step_by(if dx > 130 { 5 } else { 1 }) {
+                let low = (255 - rise) / 2;
+                for (y0, y1) in [(low, low + rise), (low + rise, low)] {
+                    for x0 in [0, 3] {
+                        let bins = (x0 + dx).min(4096);
+                        trace_line(x0, y0, x0 + dx, y1, bins, &mut ordinates);
+                        for (i, &actual) in ordinates[x0..bins].iter().enumerate() {
+                            let offset = i * usize::from(rise) / dx;
+                            let expected = if y1 < y0 {
+                                usize::from(y0) - offset
+                            } else {
+                                usize::from(y0) + offset
+                            };
+                            assert_eq!(usize::from(actual), expected, "{y0} to {y1} in {dx}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn prepared_slopes_predict_like_a_rendered_point() {
+        let mut seed = 7u32;
+        let mut next = |bound: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % bound
+        };
+        for round in 0..20_000 {
+            let limit = if round % 2 == 0 { 65535 } else { 40 };
+            let x0 = next(limit - 2);
+            let x1 = x0 + 2 + next(limit - x0 - 1);
+            let x = x0 + 1 + next(x1 - x0 - 1);
+            let config = Floor1 {
+                partition_classes: Vec::new(),
+                classes: Vec::new(),
+                multiplier: 1,
+                x: vec![x0 as u16, x1 as u16, x as u16],
+                neighbors: vec![[0, 1]; 3],
+                sorted_order: vec![0, 2, 1],
+            };
+            let slopes = Slopes::for_points(&config);
+            for (y0, y1) in [
+                (0, 32767),
+                (32767, 0),
+                (next(256), next(256)),
+                (next(32768), next(32768)),
+            ] {
+                let expected = render_point(x0.into(), y0.into(), x1.into(), y1.into(), x.into());
+                let actual = slopes.predict(2, y0 as i32, y1 as i32);
+                assert_eq!(i64::from(actual), expected, "{x0} {x} {x1}: {y0} {y1}");
+            }
+        }
     }
     #[test]
     fn shallow_floor_lines_keep_exact_run_boundaries_when_clipped() {

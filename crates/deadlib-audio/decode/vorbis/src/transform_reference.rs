@@ -4,10 +4,30 @@
 //! (Copyright 1994–2009 Xiph.Org Foundation). See COPYING.Xiph.
 
 use crate::{Error, reserve};
+use core::ops::{Add, Mul, Neg, Sub};
+
+#[cfg(target_arch = "x86_64")]
+#[path = "transform_wide.rs"]
+mod wide;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use wide::WideImdct;
 
 const COS_PI_8: f32 = 0.923_879_5;
 const COS_PI_4: f32 = core::f32::consts::FRAC_1_SQRT_2;
 const SIN_PI_8: f32 = 0.382_683_43;
+
+/// One sample, or several that take part in separate butterflies.
+trait Sample:
+    Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Neg<Output = Self>
+{
+    fn splat(value: f32) -> Self;
+}
+impl Sample for f32 {
+    #[inline(always)]
+    fn splat(value: f32) -> Self {
+        value
+    }
+}
 
 pub(crate) struct ReferenceImdct {
     size: usize,
@@ -103,27 +123,43 @@ fn apply_scalar_rotations(
         starts.zip(rights).zip(weights)
     {
         let [left, right] = weights.pairs.map(usize::from);
-        let [left_real, left_imag] = pairs[left];
-        let [right_real, right_imag] = pairs[right];
-        let [cos, sin] = weights.reverse;
-        let real = left_real + right_real;
-        let imag = left_imag - right_imag;
-        let even = real * cos + imag * sin;
-        let odd = real * sin - imag * cos;
-        let real = (left_imag + right_imag) * 0.5;
-        let imag = (left_real - right_real) * 0.5;
-
-        // Rotate the pair before storing it. Only two quarters are
-        // independent, so mirror those once all butterflies are read.
-        let (a, b) = (real + even, imag + odd);
-        let [cos, sin] = weights.forward;
-        *high_start = a * sin - b * cos;
-        *low_right = -(a * cos + b * sin);
-        let (a, b) = (real - even, odd - imag);
-        let [cos, sin] = weights.backward;
-        *low_start = a * sin - b * cos;
-        *high_right = -(a * cos + b * sin);
+        // Only two quarters are independent, so mirror those once all
+        // butterflies are read.
+        [*high_start, *low_right, *low_start, *high_right] = rotate_pair(
+            pairs[left],
+            pairs[right],
+            weights.reverse,
+            weights.forward,
+            weights.backward,
+        );
     }
+}
+
+/// Combine two mirrored pairs and rotate the results for the outer quarters.
+#[inline(always)]
+fn rotate_pair<T: Sample>(
+    [left_real, left_imag]: [T; 2],
+    [right_real, right_imag]: [T; 2],
+    reverse: [T; 2],
+    forward: [T; 2],
+    backward: [T; 2],
+) -> [T; 4] {
+    let half = T::splat(0.5);
+    let [cos, sin] = reverse;
+    let real = left_real + right_real;
+    let imag = left_imag - right_imag;
+    let even = real * cos + imag * sin;
+    let odd = real * sin - imag * cos;
+    let real = (left_imag + right_imag) * half;
+    let imag = (left_real - right_real) * half;
+
+    let (a, b) = (real + even, imag + odd);
+    let [cos, sin] = forward;
+    let first = a * sin - b * cos;
+    let second = -(a * cos + b * sin);
+    let (a, b) = (real - even, odd - imag);
+    let [cos, sin] = backward;
+    [first, second, a * sin - b * cos, -(a * cos + b * sin)]
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -423,8 +459,8 @@ fn reference_angle(divisor: usize, multiple: usize) -> f64 {
     (core::f64::consts::PI / divisor as f64) * multiple as f64
 }
 
-#[inline]
-fn butterfly8(values: &mut [f32; 8]) {
+#[inline(always)]
+fn butterfly8<T: Sample>(values: &mut [T; 8]) {
     let [a, b, c, d, e, f, g, h] = *values;
     let even_sum = g + c;
     let even_delta = g - c;
@@ -446,8 +482,9 @@ fn butterfly8(values: &mut [f32; 8]) {
     ];
 }
 
-#[inline]
-fn butterfly16(values: &mut [f32; 16]) {
+#[inline(always)]
+fn butterfly16<T: Sample>(values: &mut [T; 16]) {
+    let cos_pi_4 = T::splat(COS_PI_4);
     let (low, high) = values.split_at_mut(8);
     for (index, (a, b)) in low
         .as_chunks_mut::<2>()
@@ -458,15 +495,15 @@ fn butterfly16(values: &mut [f32; 16]) {
     {
         let (x, y) = (b[0] - a[0], b[1] - a[1]);
         let (reverse_x, reverse_y) = (a[0] - b[0], a[1] - b[1]);
-        b[0] += a[0];
-        b[1] += a[1];
+        b[0] = b[0] + a[0];
+        b[1] = b[1] + a[1];
         *a = match index {
             0 => [
-                (reverse_y + reverse_x) * COS_PI_4,
-                (reverse_y - reverse_x) * COS_PI_4,
+                (reverse_y + reverse_x) * cos_pi_4,
+                (reverse_y - reverse_x) * cos_pi_4,
             ],
             1 => [reverse_y, x],
-            2 => [(x - y) * COS_PI_4, (x + y) * COS_PI_4],
+            2 => [(x - y) * cos_pi_4, (x + y) * cos_pi_4],
             _ => [x, y],
         };
     }
@@ -474,8 +511,11 @@ fn butterfly16(values: &mut [f32; 16]) {
     butterfly8(high.try_into().unwrap());
 }
 
-#[inline]
-fn butterfly32(values: &mut [f32; 32]) {
+#[inline(always)]
+fn butterfly32<T: Sample>(values: &mut [T; 32]) {
+    let cos_pi_4 = T::splat(COS_PI_4);
+    let cos_pi_8 = T::splat(COS_PI_8);
+    let sin_pi_8 = T::splat(SIN_PI_8);
     let (low, high) = values.split_at_mut(16);
     for (i, (a, b)) in low
         .as_chunks_mut::<2>()
@@ -486,25 +526,25 @@ fn butterfly32(values: &mut [f32; 32]) {
     {
         let (x, y) = (b[0] - a[0], b[1] - a[1]);
         let (reverse_x, reverse_y) = (a[0] - b[0], a[1] - b[1]);
-        b[0] += a[0];
-        b[1] += a[1];
+        b[0] = b[0] + a[0];
+        b[1] = b[1] + a[1];
         *a = match i {
             0 => [
-                reverse_y * SIN_PI_8 + reverse_x * COS_PI_8,
-                reverse_y * COS_PI_8 - reverse_x * SIN_PI_8,
+                reverse_y * sin_pi_8 + reverse_x * cos_pi_8,
+                reverse_y * cos_pi_8 - reverse_x * sin_pi_8,
             ],
             1 => [
-                (reverse_y + reverse_x) * COS_PI_4,
-                (reverse_y - reverse_x) * COS_PI_4,
+                (reverse_y + reverse_x) * cos_pi_4,
+                (reverse_y - reverse_x) * cos_pi_4,
             ],
             2 => [
-                reverse_y * COS_PI_8 + reverse_x * SIN_PI_8,
-                reverse_y * SIN_PI_8 - reverse_x * COS_PI_8,
+                reverse_y * cos_pi_8 + reverse_x * sin_pi_8,
+                reverse_y * sin_pi_8 - reverse_x * cos_pi_8,
             ],
             3 => [reverse_y, x],
-            4 => [x * SIN_PI_8 - y * COS_PI_8, y * SIN_PI_8 + x * COS_PI_8],
-            5 => [(x - y) * COS_PI_4, (x + y) * COS_PI_4],
-            6 => [x * COS_PI_8 - y * SIN_PI_8, x * SIN_PI_8 + y * COS_PI_8],
+            4 => [x * sin_pi_8 - y * cos_pi_8, y * sin_pi_8 + x * cos_pi_8],
+            5 => [(x - y) * cos_pi_4, (x + y) * cos_pi_4],
+            6 => [x * cos_pi_8 - y * sin_pi_8, x * sin_pi_8 + y * cos_pi_8],
             _ => [x, y],
         };
     }
@@ -669,6 +709,58 @@ mod tests {
             for (&expected, &actual) in expected.iter().zip(&actual) {
                 assert_eq!(expected.to_bits(), actual.to_bits(), "block size {size}");
             }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn wide_transform_matches_the_stepwise_one_bit_for_bit() {
+        use super::WideImdct;
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        assert!(WideImdct::new(512).unwrap().is_none());
+        for size in [1024, 2048, 4096, 8192] {
+            let reference = ReferenceImdct::new(size).unwrap();
+            let wide = WideImdct::new(size).unwrap().unwrap();
+            let bins = size / 2;
+            let zero = |negative| if negative { -0.0f32 } else { 0.0 };
+            let mut spectra = vec![
+                (0..bins)
+                    .map(|i| ((i as f64 * 0.734).sin() + (i as f64 * 0.307).cos()) as f32)
+                    .collect::<Vec<_>>(),
+                (0..bins).map(|i| zero((i ^ (i >> 3)) & 1 == 0)).collect(),
+                (0..bins).map(|i| zero(i % 3 == 0)).collect(),
+                vec![0.0; bins],
+                vec![-0.0; bins],
+                // Equal magnitudes cancel to zero all over the butterflies.
+                (0..bins).map(|i| 1.0 - (i / 2 % 2 * 2) as f32).collect(),
+                (0..bins)
+                    .map(|i| f32::from_bits(1 + i as u32 * 77))
+                    .collect(),
+            ];
+            for i in [0, 1, 2, 3, 6, 7, bins / 2 - 1, bins / 2, bins - 8, bins - 1] {
+                let mut impulse = vec![0.0; bins];
+                impulse[i] = 0.75;
+                spectra.push(impulse);
+            }
+            for (case, spectrum) in spectra.iter().enumerate() {
+                let mut expected = vec![0.0; size];
+                let mut actual = vec![f32::NAN; size];
+                reference.inverse(spectrum, &mut expected).unwrap();
+                wide.inverse(spectrum, &mut actual).unwrap();
+                for (i, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
+                    assert_eq!(
+                        expected.to_bits(),
+                        actual.to_bits(),
+                        "block size {size}, spectrum {case}, sample {i}"
+                    );
+                }
+            }
+            assert!(
+                wide.inverse(&spectra[0][1..], &mut vec![0.0; size])
+                    .is_err()
+            );
         }
     }
 
