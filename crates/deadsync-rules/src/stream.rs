@@ -92,15 +92,24 @@ pub fn stream_run_progress(
 
 #[must_use]
 pub fn stream_sequences_threshold(measures: &[u8], threshold: usize) -> Vec<StreamSegment> {
-    if measures.is_empty() {
-        return Vec::new();
+    collect_stream_segments(measures, threshold, |_| {})
+}
+
+/// Collects the segments in one exact allocation, or none without a stream.
+fn collect_stream_segments(
+    measures: &[u8],
+    threshold: usize,
+    mut visit: impl FnMut(StreamSegment),
+) -> Vec<StreamSegment> {
+    let count = count_stream_segments(measures, threshold);
+    let mut segments = Vec::with_capacity(count);
+    if count != 0 {
+        for_each_stream_segment(measures, threshold, |segment| {
+            visit(segment);
+            segments.push(segment);
+        });
     }
-    let mut segs = None;
-    for_each_stream_segment(measures, threshold, |segment| {
-        segs.get_or_insert_with(|| Vec::with_capacity(measures.len().min(64)))
-            .push(segment);
-    });
-    segs.unwrap_or_default()
+    segments
 }
 
 /// Builds optional measure-counter and `ZMod` output in one density traversal.
@@ -119,20 +128,50 @@ pub fn stream_outputs_full_measures(
         };
     }
 
-    let Some(counter_threshold) = counter_threshold else {
-        let (zmod_segments, total_stream, total_break) =
-            zmod_stream_totals_full_measures(measures, constant_bpm);
-        return StreamOutputs {
-            zmod_segments,
-            total_stream,
-            total_break,
-            ..StreamOutputs::default()
-        };
+    let (threshold, multiplier) = zmod_params(measures, constant_bpm);
+    let (zmod_segments, total_stream, total_break) =
+        build_zmod_totals(measures, threshold, multiplier);
+    let counter_segments = match counter_threshold {
+        None => Vec::new(),
+        Some(counter) if counter == threshold => zmod_segments.clone(),
+        Some(counter) => stream_sequences_threshold(measures, counter),
     };
+    StreamOutputs {
+        counter_segments,
+        zmod_segments,
+        total_stream,
+        total_break,
+    }
+}
 
-    let (zmod_params, counter_capacity) =
-        zmod_params_with_count(measures, constant_bpm, counter_threshold);
-    build_stream_outputs(measures, counter_threshold, counter_capacity, zmod_params)
+/// The number of segments that [`for_each_stream_segment`] visits.
+fn count_stream_segments(measures: &[u8], threshold: usize) -> usize {
+    let Ok(threshold) = u8::try_from(threshold) else {
+        return 0;
+    };
+    let in_stream = |density: u8| density >= threshold;
+    let [first, rest @ ..] = measures else {
+        return 0;
+    };
+    // A run starts after a measure below the threshold, and follows a break if
+    // the measure before that is below it too.
+    let mut count = usize::from(in_stream(*first));
+    if let Some(&second) = rest.first() {
+        count += usize::from(in_stream(second) & !in_stream(*first));
+    }
+    // Three equally long views let the compiler compare many measures at once.
+    let len = measures.len().saturating_sub(2);
+    count += measures[..len]
+        .iter()
+        .zip(&measures[1..][..len])
+        .zip(&measures[measures.len() - len..])
+        .map(|((&two_before, &before), &density)| {
+            let starts = in_stream(density) & !in_stream(before);
+            u32::from(starts) + u32::from(starts & !in_stream(two_before))
+        })
+        .sum::<u32>() as usize;
+    let ends_in_break = matches!(measures, [.., a, b] if !in_stream(*a) && !in_stream(*b));
+    count + usize::from(count != 0 && ends_in_break)
 }
 
 fn for_each_stream_segment(
@@ -217,112 +256,16 @@ fn stream_segment(start: usize, end: usize, is_break: bool) -> StreamSegment {
     }
 }
 
-struct StreamDensityFold {
-    runs: StreamRuns,
-    threshold: usize,
-    multiplier: f32,
-    total_stream: f32,
-    total_measures: f32,
-    segment_count: usize,
-}
-
-#[derive(Clone, Copy)]
-struct StreamDensity {
-    ratio: f32,
-    segment_count: usize,
-}
-
-impl StreamDensityFold {
-    fn new(threshold: usize, multiplier: f32) -> Self {
-        Self {
-            runs: StreamRuns::default(),
-            threshold,
-            multiplier,
-            total_stream: 0.0,
-            total_measures: 0.0,
-            segment_count: 0,
-        }
-    }
-
-    fn record(&mut self, idx: usize, density: u8) {
-        if usize::from(density) < self.threshold {
-            return;
-        }
-        self.record_qualified(idx);
-    }
-
-    fn record_qualified(&mut self, idx: usize) {
-        let multiplier = self.multiplier;
-        let total_stream = &mut self.total_stream;
-        let total_measures = &mut self.total_measures;
-        let segment_count = &mut self.segment_count;
-        self.runs.record(idx, |segment| {
-            *segment_count += 1;
-            add_density_segment(segment, multiplier, total_stream, total_measures);
-        });
-    }
-
-    fn finish(self, measure_count: usize) -> StreamDensity {
-        let Self {
-            runs,
-            multiplier,
-            mut total_stream,
-            mut total_measures,
-            mut segment_count,
-            ..
-        } = self;
-        runs.finish(measure_count, |segment| {
-            segment_count += 1;
-            add_density_segment(segment, multiplier, &mut total_stream, &mut total_measures);
-        });
-        let ratio = if total_measures <= 0.0 {
-            0.0
-        } else {
-            total_stream / total_measures
-        };
-        StreamDensity {
-            ratio,
-            segment_count,
-        }
-    }
-}
-
-#[derive(Default)]
-struct StreamCountFold {
-    runs: StreamRuns,
-    segment_count: usize,
-}
-
-impl StreamCountFold {
-    fn record(&mut self, idx: usize, density: u8, threshold: usize) {
-        if usize::from(density) < threshold {
-            return;
-        }
-        self.record_qualified(idx);
-    }
-
-    fn record_qualified(&mut self, idx: usize) {
-        let segment_count = &mut self.segment_count;
-        self.runs.record(idx, |_| *segment_count += 1);
-    }
-
-    fn finish(self, measure_count: usize) -> usize {
-        let Self {
-            runs,
-            mut segment_count,
-        } = self;
-        runs.finish(measure_count, |_| segment_count += 1);
-        segment_count
-    }
-}
-
 fn add_density_segment(
     segment: StreamSegment,
     multiplier: f32,
     total_stream: &mut f32,
     total_measures: &mut f32,
 ) {
-    let len = ((segment.end().saturating_sub(segment.start())) as f32 * multiplier).floor();
+    // The product is not negative, so truncating it rounds down. `floor` is a
+    // library call on x86-64.
+    let len = (segment.end().saturating_sub(segment.start())) as f32 * multiplier;
+    let len = len as i64 as f32;
     if len <= 0.0 {
         return;
     }
@@ -332,97 +275,30 @@ fn add_density_segment(
     *total_measures += len;
 }
 
-#[inline(always)]
-fn zmod_stream_density(measures: &[u8], threshold: usize, multiplier: f32) -> StreamDensity {
-    let mut fold = StreamDensityFold::new(threshold, multiplier);
-    for (idx, &density) in measures.iter().enumerate() {
-        fold.record(idx, density);
+/// The share of the chart's scaled measures that are in streams.
+fn zmod_stream_density(measures: &[u8], threshold: usize, multiplier: f32) -> f32 {
+    let mut total_stream = 0.0_f32;
+    let mut total_measures = 0.0_f32;
+    for_each_stream_segment(measures, threshold, |segment| {
+        add_density_segment(segment, multiplier, &mut total_stream, &mut total_measures);
+    });
+    if total_measures <= 0.0 {
+        0.0
+    } else {
+        total_stream / total_measures
     }
-    fold.finish(measures.len())
 }
 
-fn zmod_density_pair(measures: &[u8]) -> ([StreamDensity; 2], usize) {
-    let mut folds = [
-        StreamDensityFold::new(24, 1.5),
-        StreamDensityFold::new(20, 1.25),
-    ];
-    let mut count_fold = StreamCountFold::default();
-    for (idx, &density) in measures.iter().enumerate() {
-        if density >= 24 {
-            folds[0].record_qualified(idx);
-            folds[1].record_qualified(idx);
-            count_fold.record_qualified(idx);
-        } else if density >= 20 {
-            folds[1].record_qualified(idx);
-            count_fold.record_qualified(idx);
-        } else if density >= 16 {
-            count_fold.record_qualified(idx);
+/// The density threshold that counts as a stream, and its measure multiplier.
+fn zmod_params(measures: &[u8], constant_bpm: bool) -> (usize, f32) {
+    if constant_bpm {
+        for (threshold, multiplier) in [(32, 2.0), (24, 1.5), (20, 1.25)] {
+            if zmod_stream_density(measures, threshold, multiplier) >= 0.2 {
+                return (threshold, multiplier);
+            }
         }
     }
-    let [first, second] = folds;
-    (
-        [first.finish(measures.len()), second.finish(measures.len())],
-        count_fold.finish(measures.len()),
-    )
-}
-
-fn zmod_params(measures: &[u8], constant_bpm: bool) -> (usize, f32, usize) {
-    let addition = 2usize;
-    if !constant_bpm {
-        return (14 + addition, 1.0, 0);
-    }
-
-    let d32 = zmod_stream_density(measures, 30 + addition, 2.0);
-    if d32.ratio >= 0.2 {
-        return (30 + addition, 2.0, d32.segment_count);
-    }
-
-    let ([d24, d20], count16) = zmod_density_pair(measures);
-    if d24.ratio >= 0.2 {
-        (22 + addition, 1.5, d24.segment_count)
-    } else if d20.ratio >= 0.2 {
-        (18 + addition, 1.25, d20.segment_count)
-    } else {
-        (14 + addition, 1.0, count16)
-    }
-}
-
-fn zmod_params_with_count(
-    measures: &[u8],
-    constant_bpm: bool,
-    count_threshold: usize,
-) -> ((usize, f32, usize), usize) {
-    if !constant_bpm {
-        return ((16, 1.0, 0), 0);
-    }
-
-    let mut d32 = StreamDensityFold::new(32, 2.0);
-    let mut count_fold = StreamCountFold::default();
-    for (idx, &density) in measures.iter().enumerate() {
-        d32.record(idx, density);
-        if count_threshold != 32 {
-            count_fold.record(idx, density, count_threshold);
-        }
-    }
-    let d32 = d32.finish(measures.len());
-    let counter_capacity = if count_threshold == 32 {
-        d32.segment_count
-    } else {
-        count_fold.finish(measures.len())
-    };
-    if d32.ratio >= 0.2 {
-        return ((32, 2.0, d32.segment_count), counter_capacity);
-    }
-
-    let ([d24, d20], count16) = zmod_density_pair(measures);
-    let params = if d24.ratio >= 0.2 {
-        (24, 1.5, d24.segment_count)
-    } else if d20.ratio >= 0.2 {
-        (20, 1.25, d20.segment_count)
-    } else {
-        (16, 1.0, count16)
-    };
-    (params, counter_capacity)
+    (16, 1.0)
 }
 
 #[derive(Default)]
@@ -480,90 +356,11 @@ fn build_zmod_totals(
     measures: &[u8],
     threshold: usize,
     multiplier: f32,
-    segment_capacity: usize,
 ) -> (Vec<StreamSegment>, f32, f32) {
-    let mut segs = Vec::with_capacity(segment_capacity);
     let mut totals = StreamTotals::default();
-    for_each_stream_segment(measures, threshold, |segment| {
-        totals.record(segment);
-        segs.push(segment);
-    });
+    let segments = collect_stream_segments(measures, threshold, |segment| totals.record(segment));
     let (total_stream, total_break) = totals.finish(multiplier);
-    (segs, total_stream, total_break)
-}
-
-fn build_stream_outputs(
-    measures: &[u8],
-    counter_threshold: usize,
-    counter_capacity: usize,
-    (zmod_threshold, multiplier, zmod_capacity): (usize, f32, usize),
-) -> StreamOutputs {
-    let mut counter_segments = Vec::with_capacity(counter_capacity);
-    let mut zmod_segments = Vec::with_capacity(zmod_capacity);
-    let mut totals = StreamTotals::default();
-
-    if counter_threshold == zmod_threshold {
-        if counter_capacity == zmod_capacity {
-            for_each_stream_segment(measures, zmod_threshold, |segment| {
-                zmod_segments.push(segment);
-                totals.record(segment);
-            });
-            // Identical initial capacities and pushes grow to the same final
-            // capacity. Preserve that shape while copying the segments in bulk.
-            counter_segments.reserve_exact(zmod_segments.capacity());
-            counter_segments.extend_from_slice(&zmod_segments);
-        } else {
-            for_each_stream_segment(measures, zmod_threshold, |segment| {
-                counter_segments.push(segment);
-                zmod_segments.push(segment);
-                totals.record(segment);
-            });
-        }
-    } else {
-        let mut counter_runs = StreamRuns::default();
-        let mut zmod_runs = StreamRuns::default();
-        if counter_threshold < zmod_threshold {
-            for (idx, &density) in measures.iter().enumerate() {
-                if usize::from(density) >= zmod_threshold {
-                    counter_runs.record(idx, |segment| counter_segments.push(segment));
-                    zmod_runs.record(idx, |segment| {
-                        totals.record(segment);
-                        zmod_segments.push(segment);
-                    });
-                } else if usize::from(density) >= counter_threshold {
-                    counter_runs.record(idx, |segment| counter_segments.push(segment));
-                }
-            }
-        } else {
-            for (idx, &density) in measures.iter().enumerate() {
-                if usize::from(density) >= counter_threshold {
-                    counter_runs.record(idx, |segment| counter_segments.push(segment));
-                    zmod_runs.record(idx, |segment| {
-                        totals.record(segment);
-                        zmod_segments.push(segment);
-                    });
-                } else if usize::from(density) >= zmod_threshold {
-                    zmod_runs.record(idx, |segment| {
-                        totals.record(segment);
-                        zmod_segments.push(segment);
-                    });
-                }
-            }
-        }
-        counter_runs.finish(measures.len(), |segment| counter_segments.push(segment));
-        zmod_runs.finish(measures.len(), |segment| {
-            totals.record(segment);
-            zmod_segments.push(segment);
-        });
-    }
-
-    let (total_stream, total_break) = totals.finish(multiplier);
-    StreamOutputs {
-        counter_segments,
-        zmod_segments,
-        total_stream,
-        total_break,
-    }
+    (segments, total_stream, total_break)
 }
 
 #[inline(always)]
@@ -572,13 +369,18 @@ pub fn zmod_stream_totals_full_measures(
     measures: &[u8],
     constant_bpm: bool,
 ) -> (Vec<StreamSegment>, f32, f32) {
-    let (threshold, multiplier, segment_capacity) = zmod_params(measures, constant_bpm);
-    build_zmod_totals(measures, threshold, multiplier, segment_capacity)
+    let (threshold, multiplier) = zmod_params(measures, constant_bpm);
+    build_zmod_totals(measures, threshold, multiplier)
+}
+
+/// The most measures that note data can hold. Every measure but the last ends
+/// in a comma.
+fn measure_capacity(data: &[u8]) -> usize {
+    deadlib_text::bytes::count(b',', data) + 1
 }
 
 fn measure_densities_impl<const LANES: usize>(data: &[u8]) -> Vec<usize> {
-    const ROWS_PER_MEASURE_HINT: usize = 16;
-    let mut densities = Vec::with_capacity(data.len() / ((LANES + 1) * ROWS_PER_MEASURE_HINT) + 1);
+    let mut densities = Vec::with_capacity(measure_capacity(data));
     for_each_measure_density::<LANES, false>(data, None, |density| {
         densities.push(density);
         true
@@ -587,8 +389,7 @@ fn measure_densities_impl<const LANES: usize>(data: &[u8]) -> Vec<usize> {
 }
 
 fn stream_measure_densities_impl<const LANES: usize>(data: &[u8]) -> Vec<u8> {
-    const ROWS_PER_MEASURE_HINT: usize = 16;
-    let mut densities = Vec::with_capacity(data.len() / ((LANES + 1) * ROWS_PER_MEASURE_HINT) + 1);
+    let mut densities = Vec::with_capacity(measure_capacity(data));
     for_each_measure_density::<LANES, false>(data, Some(32), |density| {
         densities.push(density as u8);
         true
@@ -676,6 +477,26 @@ fn for_each_measure_density<const LANES: usize, const SKIP_CAPPED_ROWS: bool>(
                 break;
             }
         }
+        // Minimized charts consist of fixed-width rows and comma lines.
+        #[cfg(target_arch = "x86_64")]
+        {
+            if let [b',', b'\n', rest @ ..] = data {
+                data = rest;
+                if !visit(std::mem::take(&mut measure_steps)) {
+                    return;
+                }
+                continue;
+            }
+            if data.get(LANES) == Some(&b'\n') {
+                let block = row_block::scan::<LANES>(data);
+                if block.rows != 0 {
+                    measure_steps += block.steps;
+                    measure_steps = cap.map_or(measure_steps, |limit| measure_steps.min(limit));
+                    data = &data[block.rows * (LANES + 1)..];
+                    continue;
+                }
+            }
+        }
         if data[0].is_ascii_whitespace() {
             data = skip_ws(data);
             continue;
@@ -721,6 +542,121 @@ fn for_each_measure_density<const LANES: usize, const SKIP_CAPPED_ROWS: bool>(
         }
     }
     visit(measure_steps);
+}
+
+#[cfg(target_arch = "x86_64")]
+mod row_block {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8,
+    };
+
+    const BLOCK: usize = 64;
+
+    /// The leading plain rows of a block and how many of them have a step.
+    pub struct RowBlock {
+        pub rows: usize,
+        pub steps: usize,
+    }
+
+    /// Scans up to 64 bytes of `LANES` cells and a newline per row. Stops at
+    /// the first row with anything else, such as a comment or a carriage return.
+    #[inline]
+    pub fn scan<const LANES: usize>(data: &[u8]) -> RowBlock {
+        const { assert!(LANES < 32) };
+        let stride = LANES + 1;
+        let rows_per_block = BLOCK / stride;
+        let row_starts = const {
+            let mut starts = 0_u64;
+            let mut row = 0;
+            while row < BLOCK / (LANES + 1) {
+                starts |= 1 << (row * (LANES + 1));
+                row += 1;
+            }
+            starts
+        };
+        let row_ends = row_starts << LANES;
+        let padded;
+        let block = if let Some(block) = data.first_chunk() {
+            block
+        } else {
+            // The zero padding is not a row.
+            let mut tail = [0; BLOCK];
+            tail[..data.len()].copy_from_slice(data);
+            padded = tail;
+            &padded
+        };
+        // SAFETY: every x86-64 CPU supports SSE2.
+        let masks = unsafe { classify(block) };
+
+        // Bytes that end the run: a newline in a cell, or none after the cells.
+        let used = row_ends | (row_ends - row_starts);
+        let mismatch = ((masks.newline ^ row_ends) | (masks.special ^ row_ends)) & used;
+        let rows = if mismatch == 0 {
+            rows_per_block
+        } else {
+            mismatch.trailing_zeros() as usize / stride
+        };
+
+        // Gather each row's steps at its first bit.
+        let mut steps = masks.step;
+        let mut width = 1;
+        while width * 2 <= LANES {
+            steps |= steps >> width;
+            width *= 2;
+        }
+        steps |= steps >> (LANES - width);
+        // A block holds fewer than 64 bytes of rows, so the shift is in range.
+        let scanned = (1_u64 << (rows * stride)) - 1;
+        RowBlock {
+            rows,
+            steps: (steps & row_starts & scanned).count_ones() as usize,
+        }
+    }
+
+    struct Masks {
+        newline: u64,
+        /// Cells that start a note.
+        step: u64,
+        /// Bytes that need the general parser, including newlines.
+        special: u64,
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn classify(block: &[u8; BLOCK]) -> Masks {
+        let mut masks = Masks {
+            newline: 0,
+            step: 0,
+            special: 0,
+        };
+        for (index, bytes) in block.as_chunks::<16>().0.iter().enumerate() {
+            // SAFETY: the array is 16 readable bytes.
+            let bytes = unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) };
+            let newline = equal(bytes, b'\n');
+            let step = _mm_or_si128(
+                equal(bytes, b'1'),
+                _mm_or_si128(equal(bytes, b'2'), equal(bytes, b'4')),
+            );
+            // Whitespace, commas and slashes are below the digits. The signed
+            // comparison adds every byte that is not ASCII.
+            let special = _mm_or_si128(
+                _mm_cmplt_epi8(bytes, _mm_set1_epi8(b'0' as i8)),
+                equal(bytes, b';'),
+            );
+            let bits = |mask: __m128i| u64::from(_mm_movemask_epi8(mask) as u32) << (index * 16);
+            masks.newline |= bits(newline);
+            masks.step |= bits(step);
+            masks.special |= bits(special);
+        }
+        masks
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn equal(bytes: __m128i, byte: u8) -> __m128i {
+        _mm_cmpeq_epi8(bytes, _mm_set1_epi8(byte as i8))
+    }
 }
 
 fn next_measure_delimiter(mut data: &[u8]) -> &[u8] {
@@ -881,6 +817,111 @@ mod tests {
         assert_eq!(exact, [300]);
         assert_eq!(densities, [32]);
         assert_eq!(stream_sequences_threshold(&densities, 32).len(), 1);
+    }
+
+    #[test]
+    fn block_scan_matches_the_line_parser() {
+        fn check<const LANES: usize>() {
+            let mut state = 0x2545_f491_u32;
+            let mut next = |limit: u32| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 8) % limit
+            };
+            for case in 0..120 {
+                let mut plain = Vec::new();
+                for _ in 0..next(6) {
+                    let steps = next(5);
+                    for _ in 0..next(70) {
+                        for _ in 0..LANES {
+                            plain.push(if next(5) < steps {
+                                b"1234MKLF\xff:"[next(10) as usize]
+                            } else {
+                                b'0'
+                            });
+                        }
+                        plain.push(b'\n');
+                        match next(60) {
+                            0 => plain.extend(b"// 1111 comment\n"),
+                            1 => plain.push(b'\n'),
+                            2 => plain.extend(b" \t"),
+                            3 => plain.extend(b"1\n"),
+                            4 => plain.extend(b"0000000000001\n"),
+                            _ => {}
+                        }
+                    }
+                    plain.extend(b",\n");
+                }
+                plain.truncate(plain.len() - next(plain.len() as u32 / 3 + 1) as usize);
+                match next(4) {
+                    0 => plain.extend(b"\n;\n1111111111\n"),
+                    1 => {
+                        // The end where a block would expect a row.
+                        plain.push(b'\n');
+                        for first in *b"0;1" {
+                            plain.push(first);
+                            plain.extend([b'1'; LANES].iter().skip(1));
+                            plain.push(b'\n');
+                        }
+                    }
+                    _ => {}
+                }
+                // Carriage returns take every row through the line parser.
+                let lines: Vec<u8> = plain
+                    .iter()
+                    .flat_map(|&byte| [b'\r', byte].into_iter().skip(usize::from(byte != b'\n')))
+                    .collect();
+                let text = || String::from_utf8_lossy(&plain);
+                assert_eq!(
+                    measure_densities(&plain, LANES),
+                    measure_densities(&lines, LANES),
+                    "{LANES} lanes, case {case}: {}",
+                    text()
+                );
+                let densities = stream_measure_densities(&plain, LANES);
+                assert_eq!(
+                    densities,
+                    stream_measure_densities(&lines, LANES),
+                    "{LANES} lanes, case {case}: {}",
+                    text()
+                );
+                assert_eq!(densities.len(), measure_densities(&plain, LANES).len());
+                for measure in 0..densities.len() + 1 {
+                    for threshold in [0, 1, 16, 32] {
+                        assert_eq!(
+                            stream_run_progress(&plain, LANES, threshold, measure),
+                            stream_run_progress(&lines, LANES, threshold, measure),
+                            "{LANES} lanes, case {case}, measure {measure}: {}",
+                            text()
+                        );
+                    }
+                }
+            }
+        }
+        check::<4>();
+        check::<5>();
+        check::<8>();
+        check::<10>();
+    }
+
+    #[test]
+    fn segment_count_matches_every_visit() {
+        for len in 0..=12_u32 {
+            for pattern in 0..1_u32 << len {
+                let measures: Vec<u8> = (0..len)
+                    .map(|index| if pattern >> index & 1 == 1 { 20 } else { 19 })
+                    .collect();
+                let mut visits = 0;
+                for_each_stream_segment(&measures, 20, |_| visits += 1);
+                // A chart without a stream has no segments.
+                assert_eq!(count_stream_segments(&measures, 20), visits, "{measures:?}");
+                let segments = stream_sequences_threshold(&measures, 20);
+                assert_eq!((segments.len(), segments.capacity()), (visits, visits));
+            }
+        }
+        assert_eq!(count_stream_segments(&[255, 255], 256), 0);
+        assert_eq!(count_stream_segments(&[0, 0, 0], 0), 1);
     }
 
     #[test]

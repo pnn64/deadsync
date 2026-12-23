@@ -3,6 +3,7 @@ use crate::timing::{TIMING_WINDOW_ADD_S, TimingData};
 use deadsync_core::input::MAX_COLS;
 use deadsync_core::note::NoteType;
 use deadsync_core::song_time::{SongTimeNs, song_time_ns_delta_seconds, song_time_ns_from_seconds};
+use std::hint::select_unpredictable;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HoldResult {
@@ -161,16 +162,39 @@ pub struct PlayerTotals {
     pub hands: u32,
 }
 
-fn carried_holds_for_row(active_hold_ends: &mut [usize; MAX_COLS], row: usize) -> u32 {
-    let mut count = 0u32;
-    for end in active_hold_ends {
-        if *end == usize::MAX || *end < row {
-            *end = usize::MAX;
-        } else {
-            count += 1;
+/// Unfinished holds by column, for the lane domain of gameplay.
+#[derive(Default)]
+struct ActiveHolds {
+    columns: u32,
+    ends: [usize; MAX_COLS],
+}
+
+impl ActiveHolds {
+    /// Drops the holds that end before `row`.
+    fn expire(&mut self, row: usize) {
+        let mut remaining = self.columns;
+        while remaining != 0 {
+            let column = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            if self.ends[column] < row {
+                self.columns &= !(1 << column);
+            }
         }
     }
-    count
+
+    fn start(&mut self, column: usize, row: usize, end_row: usize) {
+        let Some(end) = self.ends.get_mut(column) else {
+            return;
+        };
+        debug_assert!(
+            self.columns >> column & 1 == 0 || *end <= row,
+            "overlapping holds"
+        );
+        *end = end_row;
+        // A hold without an end is never carried.
+        let has_end = u32::from(end_row != usize::MAX);
+        self.columns = self.columns & !(1 << column) | has_end << column;
+    }
 }
 
 /// Recompute post-transform chart totals from notes sorted by row.
@@ -194,49 +218,62 @@ pub fn recompute_player_totals(notes: &[Note], note_range: (usize, usize)) -> Pl
     );
 
     let mut totals = PlayerTotals::default();
-    let mut active_hold_ends = [usize::MAX; MAX_COLS];
-    let mut note_ix = 0usize;
-    while note_ix < notes.len() {
-        let row = notes[note_ix].row_index;
-        let carried_holds = carried_holds_for_row(&mut active_hold_ends, row);
-        let mut has_step = false;
-        let mut row_mask = 0u32;
-        while note_ix < notes.len() && notes[note_ix].row_index == row {
-            let note = &notes[note_ix];
-            note_ix += 1;
-            if !note.can_be_judged {
-                continue;
-            }
-            has_step |= note.note_type != NoteType::Mine;
+    let mut active = ActiveHolds::default();
+    let mut row = notes[0].row_index;
+    let mut carried = 0_u64;
+    let mut row_mask = 0_u32;
+    let mut has_step = false;
+    let mut is_hand = false;
+    // Row sizes and note types are as irregular as the chart. Every note
+    // updates its row's state, and a row counts when its state first qualifies.
+    for note in notes {
+        let same_row = note.row_index == row;
+        if !same_row && active.columns != 0 {
+            active.expire(note.row_index);
+        }
+        row = note.row_index;
+        row_mask = select_unpredictable(same_row, row_mask, 0);
+        carried = select_unpredictable(same_row, carried, u64::from(active.columns) << 32);
+        has_step &= same_row;
+        is_hand &= same_row;
+
+        let is_step = note.can_be_judged & (note.note_type != NoteType::Mine);
+        let is_arrow = is_step & !matches!(note.note_type, NoteType::Lift | NoteType::Fake);
+        row_mask |= u32::from(is_arrow) << note.column.min(31);
+        totals.steps += u32::from(is_step & !has_step);
+        has_step |= is_step;
+
+        // At least three notes and carried holds, one of them a note.
+        let two_fewer = without_lowest_bit(without_lowest_bit(carried | u64::from(row_mask)));
+        let now_hand = (row_mask != 0) & (two_fewer != 0);
+        totals.hands += u32::from(now_hand & !is_hand);
+        is_hand |= now_hand;
+
+        if note.can_be_judged
+            && matches!(
+                note.note_type,
+                NoteType::Hold | NoteType::Roll | NoteType::Mine
+            )
+        {
             match note.note_type {
-                NoteType::Tap => row_mask |= 1u32 << note.column.min(31),
-                NoteType::Hold | NoteType::Roll => {
-                    if note.note_type == NoteType::Hold {
-                        totals.holds = totals.holds.saturating_add(1);
-                    } else {
-                        totals.rolls = totals.rolls.saturating_add(1);
-                    }
-                    row_mask |= 1u32 << note.column.min(31);
-                    if let Some(hold) = note.hold.as_ref()
-                        && let Some(end) = active_hold_ends.get_mut(note.column)
-                    {
-                        debug_assert!(*end == usize::MAX || *end <= row, "overlapping holds");
-                        *end = hold.end_row_index;
-                    }
-                }
-                NoteType::Mine => totals.mines = totals.mines.saturating_add(1),
-                NoteType::Lift | NoteType::Fake => {}
+                NoteType::Hold => totals.holds += 1,
+                NoteType::Roll => totals.rolls += 1,
+                _ => totals.mines += 1,
             }
-        }
-        if has_step {
-            totals.steps = totals.steps.wrapping_add(1);
-        }
-        if row_mask != 0 && row_mask.count_ones() + carried_holds >= 3 {
-            totals.hands = totals.hands.saturating_add(1);
+            if note.note_type != NoteType::Mine
+                && let Some(hold) = note.hold.as_ref()
+            {
+                active.start(note.column, row, hold.end_row_index);
+            }
         }
     }
 
     totals
+}
+
+#[inline(always)]
+const fn without_lowest_bit(mask: u64) -> u64 {
+    mask & mask.wrapping_sub(1)
 }
 
 #[cfg(test)]
@@ -345,6 +382,102 @@ mod tests {
         let totals = recompute_player_totals(&notes, (0, notes.len()));
 
         assert_eq!(totals.hands, 1);
+    }
+
+    #[test]
+    fn totals_match_a_row_by_row_count() {
+        const TYPES: [NoteType; 6] = [
+            NoteType::Tap,
+            NoteType::Hold,
+            NoteType::Roll,
+            NoteType::Mine,
+            NoteType::Lift,
+            NoteType::Fake,
+        ];
+        let mut state = 0x1357_9bdf_u32;
+        let mut next = |limit: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            ((state >> 8) % limit) as usize
+        };
+        for case in 0..500 {
+            let mut notes = Vec::new();
+            let mut free_from = [0; 8];
+            for row in (0..next(120)).map(|row| row * 12) {
+                for column in 0..8 {
+                    if next(4) != 0 || free_from[column] > row {
+                        continue;
+                    }
+                    let note_type = TYPES[next(6)];
+                    let mut note = if matches!(note_type, NoteType::Hold | NoteType::Roll) {
+                        // Ends on a later row, on its own row, or never.
+                        let end = [row + next(80), row, usize::MAX][next(9) / 4];
+                        free_from[column] = if end == usize::MAX { row + 12 } else { end };
+                        test_hold(column, row, end, note_type)
+                    } else {
+                        test_note(column, row, note_type)
+                    };
+                    note.can_be_judged = next(8) != 0;
+                    notes.push(note);
+                }
+            }
+
+            let mut expected = PlayerTotals::default();
+            for (index, note) in notes.iter().enumerate() {
+                if !note.can_be_judged {
+                    continue;
+                }
+                match note.note_type {
+                    NoteType::Hold => expected.holds += 1,
+                    NoteType::Roll => expected.rolls += 1,
+                    NoteType::Mine => expected.mines += 1,
+                    _ => {}
+                }
+                let row = note.row_index;
+                let judged = |other: &&Note| other.can_be_judged && other.row_index == row;
+                let first_of = |accepts: fn(&Note) -> bool| {
+                    accepts(note) && !notes[..index].iter().filter(judged).any(accepts)
+                };
+                let is_arrow = |note: &Note| {
+                    matches!(
+                        note.note_type,
+                        NoteType::Tap | NoteType::Hold | NoteType::Roll
+                    )
+                };
+                expected.steps += u32::from(first_of(|note| note.note_type != NoteType::Mine));
+                if first_of(is_arrow) {
+                    let arrows = notes
+                        .iter()
+                        .filter(judged)
+                        .filter(|note| is_arrow(note))
+                        .count();
+                    // Only the latest hold of a column is tracked.
+                    let carried = (0..8)
+                        .filter(|&column| {
+                            notes[..index]
+                                .iter()
+                                .rfind(|other| {
+                                    other.column == column
+                                        && other.row_index < row
+                                        && other.can_be_judged
+                                        && other.hold.is_some()
+                                })
+                                .and_then(|other| other.hold.as_ref())
+                                .is_some_and(|hold| {
+                                    hold.end_row_index >= row && hold.end_row_index != usize::MAX
+                                })
+                        })
+                        .count();
+                    expected.hands += u32::from(arrows + carried >= 3);
+                }
+            }
+            assert_eq!(
+                recompute_player_totals(&notes, (0, notes.len())),
+                expected,
+                "case {case}"
+            );
+        }
     }
 
     #[test]

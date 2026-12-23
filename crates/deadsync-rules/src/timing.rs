@@ -7,8 +7,16 @@ use deadsync_core::timing::{ROWS_PER_BEAT, beat_to_note_row, note_row_to_beat};
 use deadlib_log::debug;
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::fmt;
+use std::hint::select_unpredictable;
 use std::sync::Arc;
 
+mod tables;
+
+use tables::{
+    BpmPoint, RowSegment, TableFacts, TimingStep, TimingTables, advance_step, find_step,
+    marker_key, row_in_range, times_in_range,
+};
 
 // --- ITGMania Parity Constants and Helpers ---
 type TimingNs = i64;
@@ -16,8 +24,8 @@ const INVALID_TIMING_NS: TimingNs = i64::MIN;
 
 #[inline(always)]
 fn timing_ns_from_seconds(seconds: f32) -> TimingNs {
-    let nanos = f64::from(seconds) * 1_000_000_000.0;
-    nanos.clamp((i64::MIN + 1) as f64, i64::MAX as f64) as TimingNs
+    // The cast saturates at both ends and turns NaN into zero.
+    (f64::from(seconds) * 1_000_000_000.0) as TimingNs
 }
 
 #[inline(always)]
@@ -33,6 +41,36 @@ fn timing_ns_delta_seconds(lhs: TimingNs, rhs: TimingNs) -> f32 {
 #[inline(always)]
 fn timing_ns_add_seconds(time_ns: TimingNs, delta_seconds: f32) -> TimingNs {
     time_ns.saturating_add(timing_ns_from_seconds(delta_seconds))
+}
+
+/// `f32::mul_add` without the library call that x86-64 makes for it when the
+/// build does not assume FMA.
+#[inline(always)]
+fn mul_add_f32(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(any(target_feature = "fma", target_arch = "aarch64")) {
+        return a.mul_add(b, c);
+    }
+    // The product is exact in f64, so the sum is the only rounding before the
+    // conversion. Rounding twice differs from rounding once only when an
+    // inexact sum lands halfway between two f32 values. Results below the
+    // normal range have their halfway points elsewhere.
+    const HALFWAY_MASK: u64 = (1 << 29) - 1;
+    const HALFWAY: u64 = 1 << 28;
+    let product = f64::from(a) * f64::from(b);
+    let c64 = f64::from(c);
+    let sum = product + c64;
+    let halfway = sum.to_bits() & HALFWAY_MASK == HALFWAY;
+    let tiny = sum.abs() < f64::from(f32::MIN_POSITIVE) && sum != 0.0;
+    if (halfway && !(sum - product == c64 && sum - c64 == product)) || tiny {
+        return fused_mul_add(a, b, c);
+    }
+    sum as f32
+}
+
+#[cold]
+#[inline(never)]
+fn fused_mul_add(a: f32, b: f32, c: f32) -> f32 {
+    a.mul_add(b, c)
 }
 
 // ------------------ Unified Timing Windows (Gameplay + Visuals) ------------------
@@ -349,13 +387,15 @@ pub fn combo_multipliers_at_beat(segments: &[ComboSegment], beat: f32) -> (u32, 
     (segment.combo, segment.miss_combo)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct SpeedRuntime {
     start_time_ns: TimingNs,
     end_time_ns: TimingNs,
     start_time: f32,
     end_time: f32,
     prev_ratio: f32,
+    /// Row of the speed segment, which native selection compares.
+    row: i32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -365,72 +405,110 @@ struct ScrollPrefix {
     ratio: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TimingData {
-    /// A pre-calculated mapping from a note row index to its precise beat.
-    row_to_beat: Arc<[f32]>,
-    /// Immutable BPM events shared across offset changes.
-    bpms: Arc<[BpmPoint]>,
     // Song-lifetime, exact-size tables built at chart load. They are immutable
-    // during play, shared by TimingData clones, and freed with the last clone.
-    // Reads never allocate, miss, evict, prune, or require synchronization.
-    stops: Arc<[StopSegment]>,
-    delays: Arc<[DelaySegment]>,
-    warps: Arc<[WarpSegment]>,
-    speeds: Arc<[SpeedSegment]>,
-    scrolls: Arc<[ScrollSegment]>,
-    fakes: Arc<[FakeSegment]>,
-    time_signatures: Arc<[TimeSignatureSegment]>,
+    // during play, shared by TimingData clones and across offset changes, and
+    // freed with the last clone. Reads never allocate, miss, evict, prune, or
+    // require synchronization.
+    tables: TimingTables,
+    facts: TableFacts,
+    /// Offset-dependent times of the speed table, one per segment.
     speed_runtime: Arc<[SpeedRuntime]>,
-    scroll_prefix: Arc<[ScrollPrefix]>,
-    pause_rows_sorted: [bool; 2],
-    scroll_prefix_sorted: bool,
-    bpms_strictly_sorted: bool,
-    monotonic_row_times: bool,
     // Calibration is stored in real seconds for native helpers with explicit rates.
     global_offset_sec: f32,
     global_offset_rate: f32,
     // Integer timing uses the calibration already scaled into music nanoseconds.
     global_offset_ns: TimingNs,
     beat0_offset_ns: TimingNs,
+    /// Time of beat zero before any event, which follows from both offsets.
+    beat_start_ns: TimingNs,
     native_song_offset_sec: f32,
     native_group_offset_sec: f32,
-    max_bpm: f32,
+}
+
+impl fmt::Debug for SpeedRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpeedRuntime")
+            .field("start_time_ns", &self.start_time_ns)
+            .field("end_time_ns", &self.end_time_ns)
+            .field("start_time", &self.start_time)
+            .field("end_time", &self.end_time)
+            .field("prev_ratio", &self.prev_ratio)
+            .finish()
+    }
+}
+
+/// Prints the authored tables and offsets rather than the layout that stores
+/// them, which regression fixtures should not depend on.
+impl fmt::Debug for TimingData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn list<T: fmt::Debug>(items: impl Iterator<Item = T> + Clone) -> impl fmt::Debug {
+            fmt::from_fn(move |f| f.debug_list().entries(items.clone()).finish())
+        }
+        let (tables, facts) = (&self.tables, &self.facts);
+        let stops = tables.stops().iter().map(|stop| StopSegment {
+            beat: stop.beat,
+            duration: stop.length,
+        });
+        let delays = tables.delays().iter().map(|delay| DelaySegment {
+            beat: delay.beat,
+            duration: delay.length,
+        });
+        let warps = tables.warps().iter().map(|warp| WarpSegment {
+            beat: warp.beat,
+            length: warp.length,
+        });
+        let fakes = tables.fakes().iter().map(|fake| FakeSegment {
+            beat: fake.beat,
+            length: fake.length,
+        });
+        let scrolls = tables.scroll_prefix().iter().map(|scroll| ScrollSegment {
+            beat: scroll.beat,
+            ratio: scroll.ratio,
+        });
+        f.debug_struct("TimingData")
+            .field("row_to_beat", &tables.row_to_beat())
+            .field("bpms", &tables.bpms())
+            .field("stops", &list(stops))
+            .field("delays", &list(delays))
+            .field("warps", &list(warps))
+            .field("speeds", &tables.speeds())
+            .field("scrolls", &list(scrolls))
+            .field("fakes", &list(fakes))
+            .field("time_signatures", &tables.time_signatures())
+            .field("speed_runtime", &self.speed_runtime)
+            .field("scroll_prefix", &tables.scroll_prefix())
+            .field("pause_rows_sorted", &facts.pause_rows_sorted)
+            .field("scroll_prefix_sorted", &facts.scroll_prefix_sorted)
+            .field("bpms_strictly_sorted", &facts.bpms_strictly_sorted)
+            .field("monotonic_row_times", &facts.monotonic_row_times)
+            .field("global_offset_sec", &self.global_offset_sec)
+            .field("global_offset_rate", &self.global_offset_rate)
+            .field("global_offset_ns", &self.global_offset_ns)
+            .field("beat0_offset_ns", &self.beat0_offset_ns)
+            .field("native_song_offset_sec", &self.native_song_offset_sec)
+            .field("native_group_offset_sec", &self.native_group_offset_sec)
+            .field("max_bpm", &facts.max_bpm)
+            .finish()
+    }
 }
 
 impl Default for TimingData {
     fn default() -> Self {
         Self {
-            row_to_beat: Arc::default(),
-            bpms: Arc::default(),
-            stops: Arc::default(),
-            delays: Arc::default(),
-            warps: Arc::default(),
-            speeds: Arc::default(),
-            scrolls: Arc::default(),
-            fakes: Arc::default(),
-            time_signatures: Arc::default(),
+            tables: TimingTables::default(),
+            facts: TableFacts::default(),
             speed_runtime: Arc::default(),
-            scroll_prefix: Arc::default(),
-            pause_rows_sorted: [false; 2],
-            scroll_prefix_sorted: false,
-            bpms_strictly_sorted: false,
-            monotonic_row_times: true,
             global_offset_sec: 0.0,
             global_offset_rate: 1.0,
             global_offset_ns: 0,
             beat0_offset_ns: 0,
+            beat_start_ns: 0,
             native_song_offset_sec: 0.0,
             native_group_offset_sec: 0.0,
-            max_bpm: 0.0,
         }
     }
-}
-
-#[derive(Debug, Clone, Default, Copy)]
-struct BpmPoint {
-    beat: f32,
-    bpm: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -460,9 +538,14 @@ impl Default for GetBeatStarts {
     }
 }
 
+/// Game-thread cursor for a nondecreasing series of time-to-beat queries.
+///
+/// On maps with resumable steps it holds the index of the last step passed and
+/// `start` keeps the origin. Other maps advance `start` through the direct walk.
 #[derive(Debug, Clone)]
 pub struct BeatInfoCache {
     start: GetBeatStarts,
+    step: usize,
     last_elapsed_time_ns: TimingNs,
     global_offset_ns: TimingNs,
 }
@@ -474,6 +557,7 @@ pub struct BeatInfoCache {
 #[derive(Debug, Clone)]
 pub struct SongPositionCache {
     start: GetBeatStarts,
+    step: usize,
     time: f32,
     last_seconds: f32,
     beat_start_ns: TimingNs,
@@ -549,9 +633,10 @@ impl NativeSongPositionSpan {
 impl SongPositionCache {
     #[must_use]
     pub fn new(timing: &TimingData) -> Self {
-        let beat_start_ns = timing.beat_start_time_ns();
+        let beat_start_ns = timing.beat_start_ns;
         Self {
             start: GetBeatStarts::default(),
+            step: 0,
             // TimingData::GetBeatAndBPSFromElapsedTimeNoOffset subtracts the
             // original float offsets separately. Reconstructing their sum
             // from integer nanoseconds changes the initial native beat.
@@ -570,20 +655,16 @@ impl SongPositionCache {
 impl BeatInfoCache {
     #[must_use]
     pub fn new(timing: &TimingData) -> Self {
-        let mut cache = Self {
-            start: GetBeatStarts::default(),
+        Self {
+            start: timing.origin(),
+            step: 0,
             last_elapsed_time_ns: INVALID_TIMING_NS,
             global_offset_ns: timing.global_offset_ns,
-        };
-        cache.start.last_time_ns = timing.beat_start_time_ns();
-        cache
+        }
     }
 
     pub fn reset(&mut self, timing: &TimingData) {
-        self.start = GetBeatStarts::default();
-        self.start.last_time_ns = timing.beat_start_time_ns();
-        self.last_elapsed_time_ns = INVALID_TIMING_NS;
-        self.global_offset_ns = timing.global_offset_ns;
+        *self = Self::new(timing);
     }
 }
 
@@ -595,6 +676,7 @@ impl BeatInfoCache {
 #[derive(Debug, Clone)]
 pub struct BeatTimeCache {
     start: GetBeatStarts,
+    step: usize,
     last_row: i32,
     beat_start_time_ns: TimingNs,
     global_offset_ns: TimingNs,
@@ -603,25 +685,18 @@ pub struct BeatTimeCache {
 impl BeatTimeCache {
     #[must_use]
     pub fn new(timing: &TimingData) -> Self {
-        let beat_start_time_ns = timing.beat_start_time_ns();
-        let start = GetBeatStarts {
-            last_time_ns: beat_start_time_ns,
-            ..GetBeatStarts::default()
-        };
+        let start = timing.origin();
         Self {
             start,
+            step: 0,
             last_row: i32::MIN,
-            beat_start_time_ns,
+            beat_start_time_ns: start.last_time_ns,
             global_offset_ns: timing.global_offset_ns,
         }
     }
 
     pub fn reset(&mut self, timing: &TimingData) {
-        self.start = GetBeatStarts::default();
-        self.beat_start_time_ns = timing.beat_start_time_ns();
-        self.start.last_time_ns = self.beat_start_time_ns;
-        self.last_row = i32::MIN;
-        self.global_offset_ns = timing.global_offset_ns;
+        *self = Self::new(timing);
     }
 }
 
@@ -654,31 +729,6 @@ impl DisplayedBeatCache {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct GetBeatArgs {
-    elapsed_time_ns: TimingNs,
-    beat: f32,
-    bpm_out: f32,
-    warp_dest_out: f32,
-    warp_begin_out: i32,
-    freeze_out: bool,
-    delay_out: bool,
-}
-
-impl Default for GetBeatArgs {
-    fn default() -> Self {
-        Self {
-            elapsed_time_ns: INVALID_TIMING_NS,
-            beat: 0.0,
-            bpm_out: 0.0,
-            warp_dest_out: 0.0,
-            warp_begin_out: 0,
-            freeze_out: false,
-            delay_out: false,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BeatInfo {
     pub beat: f32,
@@ -687,12 +737,11 @@ pub struct BeatInfo {
     pub is_in_delay: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TimingEvent {
     Bpm,
     Stop,
     Delay,
-    StopDelay,
     Warp,
     WarpDest,
     Marker,
@@ -705,68 +754,37 @@ pub struct FakeSegment {
     pub length: f32,
 }
 
-fn sorted_timing_table<T: Clone>(values: &[T], beat: impl Fn(&T) -> f32) -> Arc<[T]> {
-    if values.is_empty() {
-        return Arc::default();
+/// The BPM at a beat, or the first one before the table starts.
+fn bpm_at_beat(points: &[BpmPoint], beat: f32) -> f32 {
+    match points {
+        [] => 60.0,
+        [point] => point.bpm,
+        points => {
+            let index = match points
+                .binary_search_by(|point| point.beat.partial_cmp(&beat).unwrap_or(Ordering::Less))
+            {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            points[index].bpm
+        }
     }
-    let mut output: Arc<[T]> = Arc::from(values);
-    if !values
-        .windows(2)
-        .all(|pair| beat(&pair[0]) <= beat(&pair[1]))
-    {
-        Arc::make_mut(&mut output)
-            .sort_by(|a, b| beat(a).partial_cmp(&beat(b)).unwrap_or(Ordering::Less));
-    }
-    output
-}
-
-fn bpm_points(bpms: &[(f32, f32)]) -> (Arc<[BpmPoint]>, f32) {
-    let bpms = if bpms.is_empty() {
-        &[(0.0, 60.0)]
-    } else {
-        bpms
-    };
-    let mut max_bpm = 0.0;
-    let mut points: Arc<[BpmPoint]> = bpms
-        .iter()
-        .map(|&(beat, bpm)| {
-            if bpm.is_finite() && bpm > max_bpm {
-                max_bpm = bpm;
-            }
-            BpmPoint { beat, bpm }
-        })
-        .collect();
-    if !bpms.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
-        Arc::get_mut(&mut points)
-            .expect("new BPM table must be uniquely owned")
-            .sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap_or(Ordering::Less));
-    }
-    (points, max_bpm)
 }
 
 // Stop/delay tables are private and immutable. Validate row order at load,
 // retaining the original scan for malformed tables and tiny inputs.
 #[inline(always)]
-fn pause_at_row<T>(
-    segments: &[T],
-    row: i32,
-    sorted: bool,
-    value: impl Fn(&T) -> (f32, f32),
-) -> bool {
-    let matches = |segment: &T| {
-        let (beat, duration) = value(segment);
-        beat_to_note_row(beat) == row && duration.is_finite() && duration != 0.0
+fn pause_at_row(segments: &[RowSegment], row: i32, sorted: bool) -> bool {
+    let matches = |segment: &RowSegment| {
+        segment.row == row && segment.length.is_finite() && segment.length != 0.0
     };
     if segments.len() <= 8 || !sorted {
         return segments.iter().any(matches);
     }
-    if matches(&segments[0]) {
-        return true;
-    }
-    let start = segments.partition_point(|segment| beat_to_note_row(value(segment).0) < row);
+    let start = segments.partition_point(|segment| segment.row < row);
     segments[start..]
         .iter()
-        .take_while(|segment| beat_to_note_row(value(segment).0) == row)
+        .take_while(|segment| segment.row == row)
         .any(matches)
 }
 
@@ -778,100 +796,31 @@ impl TimingData {
         segments: &TimingSegments,
         row_to_beat: &[f32],
     ) -> Self {
-        let stops = sorted_timing_table(&segments.stops, |segment| segment.beat);
-        let delays = sorted_timing_table(&segments.delays, |segment| segment.beat);
-        let warps = sorted_timing_table(&segments.warps, |segment| segment.beat);
-        let speeds = sorted_timing_table(&segments.speeds, |segment| segment.beat);
-        let scrolls = sorted_timing_table(&segments.scrolls, |segment| segment.beat);
-        let fakes = sorted_timing_table(&segments.fakes, |segment| segment.beat);
-
         let song_offset_sec = song_offset_sec + segments.beat0_offset_adjust;
         let song_offset_ns = timing_ns_from_seconds(song_offset_sec);
         let global_offset_ns = timing_ns_from_seconds(global_offset_sec);
-
-        let (bpms, max_bpm) = bpm_points(&segments.bpms);
         // Seed conversions at beat zero before timing events. A row-zero
         // delay advances the clock before the beat-zero note and any warp.
         let beat0_offset_ns = song_offset_ns.saturating_neg().saturating_sub(global_offset_ns);
 
-        // sorted_timing_table orders non-NaN beats. Row rounding and the
-        // saturating float-to-int cast are monotonic, including infinities.
-        // NaNs can break that order, so those tables retain the scan.
-        let pause_rows_sorted = [
-            stops.len() > 8 && stops.iter().all(|segment| !segment.beat.is_nan()),
-            delays.len() > 8 && delays.iter().all(|segment| !segment.beat.is_nan()),
-        ];
-        let scroll_prefix_sorted = scrolls.windows(2).all(|pair| pair[0].beat <= pair[1].beat);
-        let bpms_strictly_sorted = bpms.windows(2).all(|pair| pair[0].beat < pair[1].beat);
-        // Leave room for the signed row differences in the timing walk.
-        let usable_row = |beat: f32| {
-            beat.is_finite() && beat_to_note_row(beat).unsigned_abs() <= i32::MAX as u32 / 2
-        };
-        let positive_pause = |beat, duration: f32| {
-            usable_row(beat) && duration.is_finite() && duration >= 0.0
-        };
-        let monotonic_row_times = warps.is_empty()
-            && bpms.iter().all(|point| {
-                usable_row(point.beat) && point.bpm.is_finite() && point.bpm / 60.0 > 0.0
-            })
-            && stops.iter().all(|stop| positive_pause(stop.beat, stop.duration))
-            && delays.iter().all(|delay| positive_pause(delay.beat, delay.duration));
-        let mut timing_with_stops = Self {
-            row_to_beat: if row_to_beat.is_empty() {
-                Arc::default()
-            } else {
-                Arc::from(row_to_beat)
-            },
-            bpms,
-            stops,
-            delays,
-            warps,
-            speeds,
-            scrolls,
-            fakes,
-            time_signatures: sorted_timing_table(&segments.time_signatures, |segment| segment.beat),
+        let (tables, facts) = TimingTables::build(segments, row_to_beat);
+        let mut timing = Self {
+            tables,
+            facts,
             speed_runtime: Arc::default(),
-            scroll_prefix: Arc::default(),
-            pause_rows_sorted,
-            scroll_prefix_sorted,
-            bpms_strictly_sorted,
-            monotonic_row_times,
             global_offset_sec,
             global_offset_rate: 1.0,
             global_offset_ns,
             beat0_offset_ns,
+            beat_start_ns: 0,
             native_song_offset_sec: -song_offset_sec,
             native_group_offset_sec: 0.0,
-            max_bpm,
         };
-
-        timing_with_stops.rebuild_speed_runtime();
-
-        if !timing_with_stops.scrolls.is_empty() {
-            let mut cum_displayed = 0.0_f32;
-            let mut last_real_beat = 0.0_f32;
-            let mut last_ratio = 1.0_f32;
-            timing_with_stops.scroll_prefix = timing_with_stops
-                .scrolls
-                .iter()
-                .map(|seg| {
-                    // TimingData::GetDisplayedBeat rounds the product before adding.
-                    cum_displayed += (seg.beat - last_real_beat) * last_ratio;
-                    let prefix = ScrollPrefix {
-                        beat: seg.beat,
-                        cum_displayed,
-                        ratio: seg.ratio,
-                    };
-                    last_real_beat = seg.beat;
-                    last_ratio = seg.ratio;
-                    prefix
-                })
-                .collect();
-        }
+        timing.apply_offsets();
 
         debug!("TimingData processed {} note rows.", row_to_beat.len());
 
-        timing_with_stops
+        timing
     }
 
     /// Native NoteRowToMeasureAndBeat rounds completed signature segments up
@@ -879,11 +828,15 @@ impl TimingData {
     #[must_use]
     pub fn measure_index_at_beat(&self, beat: f32) -> usize {
         let row = beat_to_note_row(beat);
-        if self.time_signatures.is_empty() { return (row.max(0) / 192) as usize; }
+        let signatures = self.tables.time_signatures();
+        if signatures.is_empty() {
+            return (row.max(0) / 192) as usize;
+        }
         let mut measure = 0_i64;
-        for (index, signature) in self.time_signatures.iter().enumerate() {
+        for (index, signature) in signatures.iter().enumerate() {
             let start = i64::from(beat_to_note_row(signature.beat));
-            let end = self.time_signatures.get(index + 1)
+            let end = signatures
+                .get(index + 1)
                 .map_or(i64::MAX, |next| i64::from(beat_to_note_row(next.beat)));
             let rows_per_measure = signature.note_rows_per_measure();
             if i64::from(row) < end {
@@ -896,59 +849,48 @@ impl TimingData {
 
     #[must_use]
     pub fn time_signature_segments(&self) -> &[TimeSignatureSegment] {
-        &self.time_signatures
+        self.tables.time_signatures()
     }
 
     #[inline(always)]
     #[must_use]
     pub fn is_fake_at_beat(&self, beat: f32) -> bool {
-        if self.fakes.is_empty() {
+        let fakes = self.tables.fakes();
+        if fakes.is_empty() {
             return false;
         }
         let row = beat_to_note_row(beat);
         let beat_row = note_row_to_beat(row);
         // Mirror ITGmania row semantics by quantizing the query beat first.
-        let idx = self
-            .fakes
-            .partition_point(|seg| beat_to_note_row(seg.beat) <= row);
+        let idx = fakes.partition_point(|seg| seg.row <= row);
         if idx == 0 {
             return false;
         }
-        let seg = self.fakes[idx - 1];
+        let seg = fakes[idx - 1];
         beat_row >= seg.beat && beat_row < seg.beat + seg.length
     }
 
     #[inline(always)]
     fn has_stop_or_delay_at_row(&self, row: i32) -> bool {
-        if self.stops.len() <= 8 && self.delays.len() <= 8 {
-            return self.stops.iter().any(|seg| {
-                beat_to_note_row(seg.beat) == row && seg.duration.is_finite() && seg.duration != 0.0
-            }) || self.delays.iter().any(|seg| {
-                beat_to_note_row(seg.beat) == row && seg.duration.is_finite() && seg.duration != 0.0
-            });
-        }
-        pause_at_row(&self.stops, row, self.pause_rows_sorted[0], |seg| {
-            (seg.beat, seg.duration)
-        }) || pause_at_row(&self.delays, row, self.pause_rows_sorted[1], |seg| {
-            (seg.beat, seg.duration)
-        })
+        let [stops_sorted, delays_sorted] = self.facts.pause_rows_sorted;
+        pause_at_row(self.tables.stops(), row, stops_sorted)
+            || pause_at_row(self.tables.delays(), row, delays_sorted)
     }
 
     #[inline(always)]
     #[must_use]
     pub fn is_warp_at_beat(&self, beat: f32) -> bool {
-        if self.warps.is_empty() {
+        let warps = self.tables.warps();
+        if warps.is_empty() {
             return false;
         }
         let row = beat_to_note_row(beat);
         let beat_row = note_row_to_beat(row);
-        let idx = self
-            .warps
-            .partition_point(|seg| beat_to_note_row(seg.beat) <= row);
+        let idx = warps.partition_point(|seg| seg.row <= row);
         if idx == 0 {
             return false;
         }
-        let seg = self.warps[idx - 1];
+        let seg = warps[idx - 1];
         // Ignore degenerate or negative-length warps
         if !(seg.length.is_finite() && seg.length > 0.0) {
             return false;
@@ -959,50 +901,54 @@ impl TimingData {
 
         // ITGmania allows rows with an explicit stop/delay on the warp start row
         // to remain judgable, enabling stop+warp patterns like NULCTRL.
-        if self.stops.is_empty() && self.delays.is_empty() {
-            return true;
-        }
-
         !self.has_stop_or_delay_at_row(row)
     }
 
     #[inline(always)]
     #[must_use]
     pub fn is_judgable_at_beat(&self, beat: f32) -> bool {
-        !self.is_warp_at_beat(beat) && !self.is_fake_at_beat(beat)
+        !self.facts.has_warps_or_fakes || !self.is_warp_at_beat(beat) && !self.is_fake_at_beat(beat)
     }
 
     #[inline(always)]
     #[must_use]
     pub fn get_beat_for_row(&self, row_index: usize) -> Option<f32> {
-        self.row_to_beat.get(row_index).copied()
+        self.tables.row_to_beat().get(row_index).copied()
     }
 
     #[must_use]
     pub fn get_row_for_beat(&self, target_beat: f32) -> Option<usize> {
-        let rows = self.row_to_beat.as_ref();
+        let rows = self.tables.row_to_beat();
         if rows.is_empty() {
             return None;
         }
 
-        let idx = match rows
-            .binary_search_by(|beat| beat.partial_cmp(&target_beat).unwrap_or(Ordering::Less))
-        {
-            Ok(i) => i,
-            Err(i) => {
-                if i == 0 {
-                    0
-                } else if i >= rows.len() {
-                    rows.len() - 1
-                } else {
-                    let lower = rows[i - 1];
-                    let upper = rows[i];
-                    if (target_beat - lower).abs() <= (upper - target_beat).abs() {
-                        i - 1
-                    } else {
-                        i
-                    }
-                }
+        // The search `binary_search_by` does, without building an `Ordering`
+        // for every probe. NaN rows count as earlier than the target.
+        let mut base = 0;
+        let mut size = rows.len();
+        while size > 1 {
+            let half = size / 2;
+            let middle = base + half;
+            base = select_unpredictable(rows[middle] > target_beat, base, middle);
+            size -= half;
+        }
+        let found = rows[base];
+        if found == target_beat {
+            return Some(base);
+        }
+        let i = if found > target_beat { base } else { base + 1 };
+        let idx = if i == 0 {
+            0
+        } else if i >= rows.len() {
+            rows.len() - 1
+        } else {
+            let lower = rows[i - 1];
+            let upper = rows[i];
+            if (target_beat - lower).abs() <= (upper - target_beat).abs() {
+                i - 1
+            } else {
+                i
             }
         };
 
@@ -1016,7 +962,8 @@ impl TimingData {
         // an odd cutoff rounds down to the preceding (even) row.
         if !(-8_388_607..=8_388_608).contains(&cutoff_note_row) {
             return self
-                .row_to_beat
+                .tables
+                .row_to_beat()
                 .partition_point(|&beat| beat_to_note_row(beat) < cutoff_note_row);
         }
         let halfway = cutoff_note_row as f32 - 0.5;
@@ -1026,7 +973,7 @@ impl TimingData {
             halfway.next_up()
         };
         // NaN converts to row zero, so it sorts below a positive cutoff.
-        self.row_to_beat.partition_point(|&beat| {
+        self.tables.row_to_beat().partition_point(|&beat| {
             (beat * ROWS_PER_BEAT as f32)
                 .partial_cmp(&limit)
                 .map_or(cutoff_note_row > 0, Ordering::is_lt)
@@ -1040,19 +987,47 @@ impl TimingData {
 
     #[must_use]
     pub fn get_beat_info_from_time_ns(&self, target_time_ns: i64) -> BeatInfo {
-        let mut args = GetBeatArgs::default();
-        args.elapsed_time_ns = target_time_ns.saturating_add(self.global_offset_ns);
+        let elapsed_time_ns = target_time_ns.saturating_add(self.global_offset_ns);
+        let steps = self.tables.steps();
+        if steps.is_empty() || !times_in_range(elapsed_time_ns, self.beat_start_ns) {
+            return self.walk_to_time(&mut self.origin(), elapsed_time_ns);
+        }
+        let time_ns = elapsed_time_ns - self.beat_start_ns;
+        let index = find_step(steps, |step| step.leave_ns <= time_ns);
+        self.beat_info_at_step(steps, index, time_ns)
+    }
 
-        let mut start = GetBeatStarts::default();
-        start.last_time_ns = self.beat_start_time_ns();
-
-        self.get_beat_internal(&mut start, &mut args, u32::MAX as usize);
-
+    /// The position at a time whose last passed step is `index`.
+    #[inline(always)]
+    fn beat_info_at_step(&self, steps: &[TimingStep], index: usize, time_ns: TimingNs) -> BeatInfo {
+        let step = &steps[index];
+        if let Some(next) = steps.get(index + 1)
+            && next.is_pause()
+            && time_ns >= next.arrive_ns()
+        {
+            return self.paused_at_step(next);
+        }
+        let delta_seconds = timing_ns_to_seconds(time_ns - step.leave_ns);
         BeatInfo {
-            beat: args.beat,
-            bpm: args.bpm_out,
-            is_in_freeze: args.freeze_out,
-            is_in_delay: args.delay_out,
+            beat: mul_add_f32(delta_seconds, step.bps, step.beat()),
+            bpm: step.bpm,
+            ..BeatInfo::default()
+        }
+    }
+
+    #[inline]
+    fn paused_at_step(&self, step: &TimingStep) -> BeatInfo {
+        let is_in_delay = step.is_delay();
+        let pauses = if is_in_delay {
+            self.tables.delays()
+        } else {
+            self.tables.stops()
+        };
+        BeatInfo {
+            beat: pauses[step.pause_index()].beat,
+            bpm: step.bpm,
+            is_in_freeze: !is_in_delay,
+            is_in_delay,
         }
     }
 
@@ -1073,14 +1048,19 @@ impl TimingData {
         let mut cache = SongPositionCache::new(self);
         cache.time = 0.0;
         let seconds = seconds + (self.native_song_offset_sec + self.native_group_offset_sec);
-        self.song_position_from_elapsed_time(seconds, &mut cache)
+        self.song_position_from_steps(self.tables.steps(), seconds, &mut cache)
     }
 
     /// Native TimingData applies the current music rate to the global offset,
     /// even though the supplied timestamp is already in music seconds.
     #[must_use]
     pub fn get_song_position_with_rate(&self, seconds: f32, music_rate: f32) -> BeatInfo {
-        self.get_song_position_cached_with_rate(seconds, music_rate, &mut SongPositionCache::new(self))
+        let seconds = seconds + music_rate * self.global_offset_sec;
+        self.song_position_from_steps(
+            self.tables.steps(),
+            seconds,
+            &mut SongPositionCache::new(self),
+        )
     }
 
     #[must_use]
@@ -1101,14 +1081,14 @@ impl TimingData {
     ) -> BeatInfo {
         let seconds = seconds + music_rate * self.global_offset_sec;
         if cache.global_offset_ns != self.global_offset_ns
-            || cache.beat_start_ns != self.beat_start_time_ns()
+            || cache.beat_start_ns != self.beat_start_ns
             || cache.last_seconds.is_nan()
             || seconds < cache.last_seconds
         {
             cache.reset(self);
         }
         cache.last_seconds = seconds;
-        self.song_position_from_elapsed_time(seconds, cache)
+        self.song_position_from_steps(self.resumable_steps(), seconds, cache)
     }
 
     /// A cutoff query can skip through this time if `next_row` remains pending.
@@ -1141,34 +1121,33 @@ impl TimingData {
         let offset = self.global_offset_rate * self.global_offset_sec;
         let now = seconds + offset;
         let start = cache.start;
-        let bps = self.bpm_at_start(&start) / 60.0;
+        let steps = self.resumable_steps();
+        let step = steps.get(cache.step);
+        let bps = step.map_or_else(|| self.bpm_at_start(&start) / 60.0, |step| step.bps);
         if !now.is_finite()
             || now.to_bits() != cache.last_seconds.to_bits()
             || !cache.time.is_finite()
             || !bps.is_finite()
             || bps <= 0.0
-            || start.is_warping
+            || step.map_or(start.is_warping, TimingStep::is_warping)
         {
             return None;
         }
 
-        let mut row = i32::MAX;
-        let mut event = TimingEvent::NotFound;
-        find_event(
-            &mut row,
-            &mut event,
-            start,
-            0.0,
-            false,
-            &self.bpms,
-            &self.warps,
-            &self.stops,
-            &self.delays,
-        );
-        let end = if event == TimingEvent::NotFound {
-            f32::INFINITY
+        let (start_row, end) = if let Some(step) = step {
+            // The end marker is infinitely far away.
+            let span = steps
+                .get(cache.step + 1)
+                .map_or(f32::INFINITY, |next| next.span);
+            (step.row(), cache.time + span)
         } else {
-            cache.time + note_row_to_beat(row.checked_sub(start.last_row)?) / bps
+            let (event, row) = self.next_event(&start, i32::MAX);
+            let end = if event == TimingEvent::NotFound {
+                f32::INFINITY
+            } else {
+                cache.time + note_row_to_beat(row.checked_sub(start.last_row)?) / bps
+            };
+            (start.last_row, end)
         };
         // A cursor inside a pause retains the prior linear span.
         if end.is_nan() || now >= end {
@@ -1180,7 +1159,7 @@ impl TimingData {
             end_elapsed: end,
             offset,
             start_time: cache.time,
-            start_beat: note_row_to_beat(start.last_row),
+            start_beat: note_row_to_beat(start_row),
             bps,
         })
     }
@@ -1198,31 +1177,61 @@ impl TimingData {
         }
     }
 
-    fn song_position_from_elapsed_time(
+    /// `steps` may hold all steps for a new cursor, or only resumable ones.
+    #[inline]
+    fn song_position_from_steps(
         &self,
+        steps: &[TimingStep],
         seconds: f32,
         cache: &mut SongPositionCache,
     ) -> BeatInfo {
+        if cache.step + 1 >= steps.len() {
+            return self.walk_song_position(seconds, cache);
+        }
+        // Every sum is rounded before the next one, as in the native clock, so
+        // this accumulates over the steps rather than searching them.
+        let mut index = cache.step;
+        let mut time = cache.time;
+        let mut paused = None;
+        while let Some(next) = steps.get(index + 1)
+            && !next.is_end()
+        {
+            let arrive = time + next.span;
+            let leave = arrive + next.pause;
+            if seconds < leave {
+                if next.is_pause() && !(seconds < arrive) {
+                    paused = Some(next);
+                }
+                break;
+            }
+            time = leave;
+            index += 1;
+        }
+        // Keep the cursor before any incomplete pause. Resuming inside a
+        // delay followed by a stop must retain the original event ordering.
+        cache.step = index;
+        cache.time = time;
+        if let Some(pause) = paused {
+            return self.paused_at_step(pause);
+        }
+        let step = &steps[index];
+        BeatInfo {
+            beat: step.beat() + (seconds - time) * step.bps,
+            bpm: step.bpm,
+            ..BeatInfo::default()
+        }
+    }
+
+    /// The direct form of [`Self::song_position_from_steps`].
+    #[cold]
+    #[inline(never)]
+    fn walk_song_position(&self, seconds: f32, cache: &mut SongPositionCache) -> BeatInfo {
         let mut start = cache.start;
         let mut time = cache.time;
         let mut bpm = self.bpm_at_start(&start);
         let mut bps = bpm / 60.0;
-        // Timing is an ordered event state machine; preserving native event
-        // ordering and float operations matters more than splitting its cases.
         loop {
-            let mut row = i32::MAX;
-            let mut event = TimingEvent::NotFound;
-            find_event(
-                &mut row,
-                &mut event,
-                start,
-                0.0,
-                false,
-                &self.bpms,
-                &self.warps,
-                &self.stops,
-                &self.delays,
-            );
+            let (event, row) = self.next_event(&start, i32::MAX);
             if event == TimingEvent::NotFound {
                 break;
             }
@@ -1236,54 +1245,22 @@ impl TimingData {
                 break;
             }
             time = next_time;
-            match event {
-                TimingEvent::WarpDest => start.is_warping = false,
-                TimingEvent::Bpm => {
-                    bpm = self.bpms[start.bpm_idx].bpm;
-                    bps = bpm / 60.0;
-                    start.bpm_idx += 1;
+            if let Some((pause, is_in_delay)) = self.pause_of(event, &start) {
+                let end = time + pause.length;
+                if seconds < end {
+                    return BeatInfo {
+                        beat: pause.beat,
+                        bpm,
+                        is_in_freeze: !is_in_delay,
+                        is_in_delay,
+                    };
                 }
-                TimingEvent::Delay | TimingEvent::Stop | TimingEvent::StopDelay => {
-                    if event != TimingEvent::Stop {
-                        let delay = self.delays[start.delay_idx];
-                        let end = time + delay.duration;
-                        if seconds < end {
-                            return BeatInfo {
-                                beat: delay.beat,
-                                bpm,
-                                is_in_delay: true,
-                                ..BeatInfo::default()
-                            };
-                        }
-                        time = end;
-                        start.delay_idx += 1;
-                    }
-                    if event != TimingEvent::Delay {
-                        let stop = self.stops[start.stop_idx];
-                        let end = time + stop.duration;
-                        if seconds < end {
-                            return BeatInfo {
-                                beat: stop.beat,
-                                bpm,
-                                is_in_freeze: true,
-                                ..BeatInfo::default()
-                            };
-                        }
-                        time = end;
-                        start.stop_idx += 1;
-                    }
-                }
-                TimingEvent::Warp => {
-                    start.is_warping = true;
-                    let warp = self.warps[start.warp_idx];
-                    start.warp_destination = start.warp_destination.max(warp.beat + warp.length);
-                    start.warp_idx += 1;
-                }
-                _ => {}
+                time = end;
             }
-            start.last_row = row;
-            // Keep the cursor before any incomplete pause. Resuming inside a
-            // delay followed by a stop must retain the original event ordering.
+            if let Some(next_bpm) = self.pass_event(event, row, &mut start) {
+                bpm = next_bpm;
+                bps = bpm / 60.0;
+            }
             cache.start = start;
             cache.time = time;
         }
@@ -1308,24 +1285,31 @@ impl TimingData {
         cache: &mut BeatInfoCache,
     ) -> BeatInfo {
         let elapsed_time_ns = target_time_ns.saturating_add(self.global_offset_ns);
-        if cache.global_offset_ns != self.global_offset_ns
+        let restart = cache.global_offset_ns != self.global_offset_ns
             || cache.last_elapsed_time_ns == INVALID_TIMING_NS
-            || elapsed_time_ns < cache.last_elapsed_time_ns
-        {
+            || elapsed_time_ns < cache.last_elapsed_time_ns;
+        if restart {
             cache.reset(self);
         }
-
-        let mut args = GetBeatArgs::default();
-        args.elapsed_time_ns = elapsed_time_ns;
-        self.get_beat_internal(&mut cache.start, &mut args, u32::MAX as usize);
         cache.last_elapsed_time_ns = elapsed_time_ns;
 
-        BeatInfo {
-            beat: args.beat,
-            bpm: args.bpm_out,
-            is_in_freeze: args.freeze_out,
-            is_in_delay: args.delay_out,
+        // The cursor keeps the origin of its last reset.
+        let origin_ns = cache.start.last_time_ns;
+        let steps = self.resumable_steps();
+        if steps.is_empty() {
+            return self.walk_to_time(&mut cache.start, elapsed_time_ns);
         }
+        if !times_in_range(elapsed_time_ns, origin_ns) {
+            return self.walk_to_time(&mut cache.start.clone(), elapsed_time_ns);
+        }
+        let time_ns = elapsed_time_ns - origin_ns;
+        let passed = |step: &TimingStep| step.leave_ns <= time_ns;
+        cache.step = if restart {
+            find_step(steps, passed)
+        } else {
+            advance_step(steps, cache.step, passed)
+        };
+        self.beat_info_at_step(steps, cache.step, time_ns)
     }
 
     #[must_use]
@@ -1350,56 +1334,76 @@ impl TimingData {
         if !beat.is_finite() {
             return beat;
         }
-        let mut start = GetBeatStarts::default();
-        start.last_time_ns = self.beat_start_time_ns();
-        let time = self.get_elapsed_time_internal_mut(&mut start, beat, usize::MAX, true);
-        timing_ns_to_seconds(time.saturating_sub(self.global_offset_ns))
+        timing_ns_to_seconds(
+            self.exact_time_for_beat(beat, &mut 0)
+                .saturating_sub(self.global_offset_ns),
+        )
     }
 
-    /// Convert a batch of continuous beats, retaining the event cursor for
-    /// large BPM-only maps with unique, usable, row-aligned BPM changes.
-    /// Other maps keep independent conversions. The iterator borrows the
-    /// immutable timing data and holds only stack state; rewinds reset it.
+    /// Convert a batch of continuous beats. The iterator borrows the immutable
+    /// timing data and holds only the last step it visited, so ascending beats
+    /// advance over the steps instead of searching them again.
     pub fn get_times_for_beats_exact<I>(&self, beats: I) -> impl Iterator<Item = f32>
     where
         I: Iterator<Item = f32>,
     {
-        let cached = self.bpms.len() > 8
-            && self.stops.is_empty()
-            && self.delays.is_empty()
-            && self.warps.is_empty()
-            && self.supports_row_time_cache();
-        let origin = GetBeatStarts {
-            last_time_ns: self.beat_start_time_ns(),
-            ..GetBeatStarts::default()
-        };
-        let mut start = origin;
-        let mut last_beat = f32::NEG_INFINITY;
+        let mut step = 0;
         beats.map(move |beat| {
-            if !cached || !beat.is_finite() {
-                return self.get_time_for_beat_exact(beat);
+            if !beat.is_finite() {
+                return beat;
             }
-            if beat < last_beat {
-                start = origin;
-            }
-            last_beat = beat;
-            let time = self.get_elapsed_time_internal_mut(&mut start, beat, usize::MAX, true);
-            timing_ns_to_seconds(time.saturating_sub(self.global_offset_ns))
+            timing_ns_to_seconds(
+                self.exact_time_for_beat(beat, &mut step)
+                    .saturating_sub(self.global_offset_ns),
+            )
         })
+    }
+
+    /// Time of a finite beat between note rows. `cursor` is any earlier step,
+    /// or zero to search for it.
+    #[inline]
+    fn exact_time_for_beat(&self, beat: f32, cursor: &mut usize) -> TimingNs {
+        // Beats below this row are spaced finely enough that the next row
+        // survives its conversion to a beat and back.
+        const MAX_ROW: f32 = (1 << 21) as f32;
+        let origin_ns = self.beat_start_ns;
+        let steps = self.tables.steps();
+        let scaled = beat * ROWS_PER_BEAT as f32;
+        if steps.is_empty() || !(scaled.abs() < MAX_ROW) || !times_in_range(origin_ns, origin_ns) {
+            return self.walk_to_beat(&mut self.origin(), beat, true);
+        }
+        // Round up to the next row. `ceil` is a library call on x86-64.
+        // SAFETY: the check above bounds the value, and rejects NaN.
+        let whole: i32 = unsafe { scaled.to_int_unchecked() };
+        let row = whole + i32::from((whole as f32) < scaled);
+        // A fractional marker precedes every segment at the next row. Earlier
+        // stops, delays and warps are already part of the step, avoiding the
+        // discontinuity smearing caused by interpolating row times.
+        // A fraction left after scaling already places the beat before its row.
+        let between_rows = scaled < row as f32 || beat < note_row_to_beat(row);
+        let last_key = marker_key(row) - i32::from(between_rows);
+        let passed = |step: &TimingStep| step.key <= last_key;
+        *cursor = match steps.get(*cursor) {
+            Some(step) if *cursor > 0 && passed(step) => advance_step(steps, *cursor, passed),
+            _ => find_step(steps, passed),
+        };
+        let step = &steps[*cursor];
+        let beats = if between_rows {
+            beat - step.beat()
+        } else {
+            note_row_to_beat(row - step.row())
+        };
+        (origin_ns + step.leave_ns).saturating_add(timing_ns_from_seconds(step.seconds_over(beats)))
     }
 
     /// Whether this beat map shares a continuous BPM-only clock. Offsets may
     /// differ: callers anchor that clock at this map's time for beat zero.
     #[must_use]
     pub fn matches_bpm_clock(&self, bpms: &[(f32, f32)]) -> bool {
-        self.stops.is_empty()
-            && self.delays.is_empty()
-            && self.warps.is_empty()
-            && self
-                .bpms
-                .iter()
-                .map(|point| (point.beat, point.bpm))
-                .eq(bpms.iter().copied())
+        self.tables.stops().is_empty()
+            && self.tables.delays().is_empty()
+            && self.tables.warps().is_empty()
+            && self.bpm_segments().eq(bpms.iter().copied())
     }
 
     #[must_use]
@@ -1412,7 +1416,7 @@ impl TimingData {
     /// for normal row-grid queries. Warps and unusual timing use direct probes.
     #[must_use]
     pub const fn row_times_are_monotonic(&self) -> bool {
-        self.monotonic_row_times
+        self.facts.monotonic_row_times
     }
 
     /// Whether row-grid queries can resume the beat-time cursor without
@@ -1422,7 +1426,7 @@ impl TimingData {
     #[must_use]
     pub fn supports_row_time_cache(&self) -> bool {
         let mut previous = None;
-        for point in self.bpms.iter() {
+        for point in self.tables.bpms() {
             if !point.bpm.is_finite()
                 || point.bpm <= 0.0
                 || note_row_to_beat(beat_to_note_row(point.beat)) != point.beat
@@ -1442,15 +1446,12 @@ impl TimingData {
         self.supports_row_time_cache()
             // The origin reads the BPM at beat zero before consuming events.
             // Before the first BPM event, a resumed cursor must recover that same BPM.
-            && self.bpms.get(1).is_none_or(|point| point.beat > 0.0)
-            && self.bpms.iter().all(|point| point.bpm / 60.0 > 0.0)
-            && self.stops.iter().all(|stop| {
-                stop.beat.is_finite() && stop.duration.is_finite() && stop.duration >= 0.0
+            && self.tables.bpms().get(1).is_none_or(|point| point.beat > 0.0)
+            && self.tables.bpms().iter().all(|point| point.bpm / 60.0 > 0.0)
+            && self.tables.stops().iter().chain(self.tables.delays()).all(|pause| {
+                pause.beat.is_finite() && pause.length.is_finite() && pause.length >= 0.0
             })
-            && self.delays.iter().all(|delay| {
-                delay.beat.is_finite() && delay.duration.is_finite() && delay.duration >= 0.0
-            })
-            && self.warps.iter().all(|warp| {
+            && self.tables.warps().iter().all(|warp| {
                 warp.beat.is_finite()
                     && warp.length >= 0.0
                     && (warp.beat + warp.length).is_finite()
@@ -1483,9 +1484,20 @@ impl TimingData {
     }
 
     fn get_time_for_beat_internal_ns(&self, target_beat: f32) -> TimingNs {
-        let mut starts = GetBeatStarts::default();
-        starts.last_time_ns = self.beat_start_time_ns();
-        self.get_elapsed_time_internal(&mut starts, target_beat)
+        let origin_ns = self.beat_start_ns;
+        let steps = self.tables.steps();
+        let row = beat_to_note_row(target_beat);
+        // NaN has no marker, and converts to row zero.
+        if steps.is_empty()
+            || target_beat.is_nan()
+            || !row_in_range(row)
+            || !times_in_range(origin_ns, origin_ns)
+        {
+            return self.walk_to_beat(&mut self.origin(), target_beat, false);
+        }
+        let last_key = marker_key(row);
+        let index = find_step(steps, |step| step.key <= last_key);
+        time_at_row(&steps[index], origin_ns, row)
     }
 
     fn get_time_for_beat_internal_ns_cached(
@@ -1497,41 +1509,35 @@ impl TimingData {
             return self.get_time_for_beat_internal_ns(target_beat);
         }
         let target_row = beat_to_note_row(target_beat);
-        let beat_start_time_ns = self.beat_start_time_ns();
-        if cache.global_offset_ns != self.global_offset_ns
-            || cache.beat_start_time_ns != beat_start_time_ns
-            || target_row < cache.last_row
-        {
+        let restart = cache.global_offset_ns != self.global_offset_ns
+            || cache.beat_start_time_ns != self.beat_start_ns
+            || target_row < cache.last_row;
+        if restart {
             cache.reset(self);
         }
-        let time_ns = self.get_elapsed_time_internal_mut(
-            &mut cache.start,
-            target_beat,
-            u32::MAX as usize,
-            false,
-        );
         cache.last_row = target_row;
-        time_ns
+
+        let origin_ns = cache.beat_start_time_ns;
+        let steps = self.resumable_steps();
+        if steps.is_empty() {
+            return self.walk_to_beat(&mut cache.start, target_beat, false);
+        }
+        if !row_in_range(target_row) || !times_in_range(origin_ns, origin_ns) {
+            return self.walk_to_beat(&mut cache.start.clone(), target_beat, false);
+        }
+        let last_key = marker_key(target_row);
+        let passed = |step: &TimingStep| step.key <= last_key;
+        cache.step = if restart {
+            find_step(steps, passed)
+        } else {
+            advance_step(steps, cache.step, passed)
+        };
+        time_at_row(&steps[cache.step], origin_ns, target_row)
     }
 
     #[must_use]
     pub fn get_bpm_for_beat(&self, target_beat: f32) -> f32 {
-        match self.bpms.as_ref() {
-            [] => 60.0,
-            [point] => point.bpm,
-            points => {
-                let index = match points.binary_search_by(|point| {
-                    point
-                        .beat
-                        .partial_cmp(&target_beat)
-                        .unwrap_or(Ordering::Less)
-                }) {
-                    Ok(i) => i,
-                    Err(i) => i.saturating_sub(1),
-                };
-                points[index].bpm
-            }
-        }
+        bpm_at_beat(self.tables.bpms(), target_beat)
     }
 
     // The event cursor already identifies the active BPM in ordinary playback.
@@ -1539,40 +1545,44 @@ impl TimingData {
     // verify the interval, and retain binary search for duplicates/NaN tables.
     #[inline]
     fn bpm_at_start(&self, start: &GetBeatStarts) -> f32 {
-        if self.bpms.len() <= 1 {
+        let bpms = self.tables.bpms();
+        if bpms.len() <= 1 {
             return self.first_bpm();
         }
         let beat = note_row_to_beat(start.last_row);
-        if self.bpms_strictly_sorted {
+        if self.facts.bpms_strictly_sorted {
             let index = start.bpm_idx.saturating_sub(1);
-            if let Some(point) = self.bpms.get(index)
+            if let Some(point) = bpms.get(index)
                 && point.beat <= beat
-                && self.bpms.get(index + 1).is_none_or(|next| beat < next.beat)
+                && bpms.get(index + 1).is_none_or(|next| beat < next.beat)
             {
                 return point.bpm;
             }
         }
-        self.get_bpm_for_beat(beat)
+        bpm_at_beat(bpms, beat)
     }
 
     #[inline(always)]
     #[must_use]
     pub fn first_bpm(&self) -> f32 {
-        self.bpms.first().map_or(60.0, |p| p.bpm)
+        self.tables.bpms().first().map_or(60.0, |p| p.bpm)
     }
 
     pub fn bpm_segments(&self) -> impl ExactSizeIterator<Item = (f32, f32)> + '_ {
-        self.bpms.iter().map(|point| (point.beat, point.bpm))
+        self.tables
+            .bpms()
+            .iter()
+            .map(|point| (point.beat, point.bpm))
     }
 
     #[inline(always)]
     #[must_use]
     pub fn has_bpm_changes(&self) -> bool {
-        self.bpms.len() > 1
+        self.tables.bpms().len() > 1
     }
 
     pub fn get_capped_max_bpm(&self, cap: Option<f32>) -> f32 {
-        let mut max_bpm = self.max_bpm.max(0.0);
+        let mut max_bpm = self.facts.max_bpm.max(0.0);
 
         if let Some(cap_value) = cap
             && cap_value > 0.0
@@ -1585,52 +1595,87 @@ impl TimingData {
 }
 
 impl TimingData {
-    fn beat_start_time_ns(&self) -> TimingNs {
-        self.beat0_offset_ns
+    /// Updates everything derived from the song, group and global offsets.
+    fn apply_offsets(&mut self) {
+        self.beat_start_ns = self
+            .beat0_offset_ns
             .saturating_neg()
-            .saturating_sub(self.global_offset_ns)
+            .saturating_sub(self.global_offset_ns);
+        self.rebuild_speed_runtime();
+    }
+
+    /// The walk's state at beat zero, before any event.
+    #[inline(always)]
+    fn origin(&self) -> GetBeatStarts {
+        GetBeatStarts {
+            last_time_ns: self.beat_start_ns,
+            ..GetBeatStarts::default()
+        }
+    }
+
+    /// Steps that a cursor may resume, or none when it has to walk directly.
+    #[inline(always)]
+    fn resumable_steps(&self) -> &[TimingStep] {
+        if self.facts.resumable {
+            self.tables.steps()
+        } else {
+            &[]
+        }
     }
 
     fn rebuild_speed_runtime(&mut self) {
-        if self.speeds.is_empty() {
+        if self.tables.speeds().is_empty() {
             // The immutable speed table already has an empty runtime.
             return;
         }
+        // An offset change replaces every value, so a runtime with no other
+        // owner is updated in place. Clones keep the runtime they share.
+        let mut current = std::mem::take(&mut self.speed_runtime);
+        let speeds = self.tables.speeds();
 
         let mut prev_ratio = 1.0_f32;
         let mut start_cache = BeatTimeCache::new(self);
         let mut end_cache = BeatTimeCache::new(self);
-        self.speed_runtime = self
-            .speeds
-            .iter()
-            .map(|seg| {
-                // GetDisplayedSpeedPercent uses float endpoints before a delay.
-                // Bake them separately from the integer gameplay timeline.
-                let start_time = self.speed_start_time(seg.beat);
-                let end_time = if seg.unit == SpeedUnit::Seconds {
-                    start_time + seg.delay
-                } else {
-                    self.speed_start_time(seg.beat + seg.delay)
-                };
-                let start_time_ns = self.get_time_for_beat_ns_cached(seg.beat, &mut start_cache);
-                let end_time_ns = if seg.delay <= 0.0 {
-                    start_time_ns
-                } else if seg.unit == SpeedUnit::Seconds {
-                    timing_ns_add_seconds(start_time_ns, seg.delay)
-                } else {
-                    self.get_time_for_beat_ns_cached(seg.beat + seg.delay, &mut end_cache)
-                };
-                let value = SpeedRuntime {
-                    start_time_ns,
-                    end_time_ns,
-                    start_time,
-                    end_time,
-                    prev_ratio,
-                };
-                prev_ratio = seg.ratio;
-                value
-            })
-            .collect();
+        let mut start_clock = FloatClock::new(timing_ns_to_seconds(self.beat_start_ns));
+        let mut end_clock = start_clock;
+        let runtime = speeds.iter().map(|seg| {
+            // GetDisplayedSpeedPercent uses float endpoints before a delay.
+            // Bake them separately from the integer gameplay timeline.
+            let row = beat_to_note_row(seg.beat);
+            let start_time = self.speed_start_time(row, &mut start_clock);
+            let end_time = if seg.unit == SpeedUnit::Seconds {
+                start_time + seg.delay
+            } else {
+                self.speed_start_time(beat_to_note_row(seg.beat + seg.delay), &mut end_clock)
+            };
+            let start_time_ns = self.get_time_for_beat_ns_cached(seg.beat, &mut start_cache);
+            let end_time_ns = if seg.delay <= 0.0 {
+                start_time_ns
+            } else if seg.unit == SpeedUnit::Seconds {
+                timing_ns_add_seconds(start_time_ns, seg.delay)
+            } else {
+                self.get_time_for_beat_ns_cached(seg.beat + seg.delay, &mut end_cache)
+            };
+            let value = SpeedRuntime {
+                start_time_ns,
+                end_time_ns,
+                start_time,
+                end_time,
+                prev_ratio,
+                row,
+            };
+            prev_ratio = seg.ratio;
+            value
+        });
+        self.speed_runtime = match Arc::get_mut(&mut current) {
+            Some(slots) if slots.len() == speeds.len() => {
+                for (slot, value) in slots.iter_mut().zip(runtime) {
+                    *slot = value;
+                }
+                current
+            }
+            _ => runtime.collect(),
+        };
     }
 
     /// ITGmania's row-rounded float beat-to-song clock. Foreground activation
@@ -1638,87 +1683,68 @@ impl TimingData {
     /// then applies the rate-scaled global offset. Integer judgment timing stays independent.
     #[must_use]
     pub fn get_song_time_for_beat(&self, beat: f32, music_rate: f32) -> f32 {
-        let mut start = GetBeatStarts::default();
-        let mut time = -self.native_song_offset_sec - self.native_group_offset_sec;
-        let mut bps = self.get_bpm_for_beat(0.0) / 60.0;
-        // Load-time native float traversal: rounding each event before adding
-        // the next one differs from converting an accumulated integer time.
-        loop {
-            let mut row = i32::MAX;
-            let mut event = TimingEvent::NotFound;
-            find_event(
-                &mut row,
-                &mut event,
-                start,
-                beat,
-                true,
-                &self.bpms,
-                &self.warps,
-                &self.stops,
-                &self.delays,
-            );
-            if event == TimingEvent::NotFound {
-                break;
-            }
-            time += if start.is_warping {
-                0.0
-            } else {
-                note_row_to_beat(row - start.last_row) / bps
-            };
-            match event {
-                TimingEvent::Marker => break,
-                TimingEvent::WarpDest => start.is_warping = false,
-                TimingEvent::Bpm => {
-                    bps = self.bpms[start.bpm_idx].bpm / 60.0;
-                    start.bpm_idx += 1;
-                }
-                TimingEvent::Stop | TimingEvent::StopDelay => {
-                    time += self.stops[start.stop_idx].duration;
-                    start.stop_idx += 1;
-                }
-                TimingEvent::Delay => {
-                    time += self.delays[start.delay_idx].duration;
-                    start.delay_idx += 1;
-                }
-                TimingEvent::Warp => {
-                    start.is_warping = true;
-                    let warp = self.warps[start.warp_idx];
-                    start.warp_destination = start.warp_destination.max(warp.beat + warp.length);
-                    start.warp_idx += 1;
-                }
-                _ => {}
-            }
-            start.last_row = row;
-        }
+        let origin = -self.native_song_offset_sec - self.native_group_offset_sec;
+        let time = self.float_time_at_row(beat_to_note_row(beat), &mut FloatClock::new(origin));
         time - music_rate * self.global_offset_sec
     }
 
-    fn speed_start_time(&self, beat: f32) -> f32 {
-        let row = beat_to_note_row(beat);
-        let delay = self
-            .delays
+    fn speed_start_time(&self, row: i32, clock: &mut FloatClock) -> f32 {
+        let delays = self.tables.delays();
+        let first = if self.facts.pause_rows_sorted[1] {
+            delays.partition_point(|segment| segment.row < row)
+        } else {
+            0
+        };
+        let delay = delays[first..]
             .iter()
-            .find(|seg| beat_to_note_row(seg.beat) == row)
-            .map_or(0.0, |seg| seg.duration);
+            .find(|segment| segment.row == row)
+            .map_or(0.0, |segment| segment.length);
+        let time = self.float_time_at_row(row, clock);
+        (time - self.global_offset_rate * self.global_offset_sec) - delay
+    }
+
+    /// Seconds at which the native float walk reaches a marker on `row`. Each
+    /// event is rounded before the next one is added, which differs from
+    /// converting an accumulated integer time. The clock advances to the last
+    /// event before the marker and restarts for an earlier one.
+    fn float_time_at_row(&self, row: i32, clock: &mut FloatClock) -> f32 {
+        let steps = self.tables.steps();
+        if steps.is_empty() || !row_in_range(row) {
+            return self.walk_float_time(row, clock.origin);
+        }
+        let last_key = marker_key(row);
+        if steps
+            .get(clock.step)
+            .is_none_or(|step| clock.step > 0 && step.key > last_key)
+        {
+            *clock = FloatClock::new(clock.origin);
+        }
+        let FloatClock {
+            step: mut index,
+            mut time,
+            ..
+        } = *clock;
+        while let Some(next) = steps.get(index + 1)
+            && next.key <= last_key
+        {
+            time = time + next.span + next.pause;
+            index += 1;
+        }
+        clock.step = index;
+        clock.time = time;
+        let step = &steps[index];
+        time + step.seconds_over(note_row_to_beat(row - step.row()))
+    }
+
+    /// The direct form of [`Self::float_time_at_row`], from beat zero.
+    #[cold]
+    #[inline(never)]
+    fn walk_float_time(&self, marker_row: i32, origin: f32) -> f32 {
         let mut start = GetBeatStarts::default();
-        let mut time = timing_ns_to_seconds(self.beat_start_time_ns());
+        let mut time = origin;
         let mut bps = self.get_bpm_for_beat(0.0) / 60.0;
-        // Load-time native float traversal: rounding each event before adding
-        // the next one differs from converting an accumulated integer time.
         loop {
-            let mut row = i32::MAX;
-            let mut event = TimingEvent::NotFound;
-            find_event(
-                &mut row,
-                &mut event,
-                start,
-                beat,
-                true,
-                &self.bpms,
-                &self.warps,
-                &self.stops,
-                &self.delays,
-            );
+            let (event, row) = self.next_event(&start, marker_row);
             if event == TimingEvent::NotFound {
                 break;
             }
@@ -1727,32 +1753,17 @@ impl TimingData {
             } else {
                 note_row_to_beat(row - start.last_row) / bps
             };
-            match event {
-                TimingEvent::Marker => break,
-                TimingEvent::WarpDest => start.is_warping = false,
-                TimingEvent::Bpm => {
-                    bps = self.bpms[start.bpm_idx].bpm / 60.0;
-                    start.bpm_idx += 1;
-                }
-                TimingEvent::Stop | TimingEvent::StopDelay => {
-                    time += self.stops[start.stop_idx].duration;
-                    start.stop_idx += 1;
-                }
-                TimingEvent::Delay => {
-                    time += self.delays[start.delay_idx].duration;
-                    start.delay_idx += 1;
-                }
-                TimingEvent::Warp => {
-                    start.is_warping = true;
-                    let warp = self.warps[start.warp_idx];
-                    start.warp_destination = start.warp_destination.max(warp.beat + warp.length);
-                    start.warp_idx += 1;
-                }
-                _ => {}
+            if event == TimingEvent::Marker {
+                break;
             }
-            start.last_row = row;
+            if let Some((pause, _)) = self.pause_of(event, &start) {
+                time += pause.length;
+            }
+            if let Some(bpm) = self.pass_event(event, row, &mut start) {
+                bps = bpm / 60.0;
+            }
         }
-        (time - self.global_offset_rate * self.global_offset_sec) - delay
+        time
     }
 
     /// Playback rate used to convert real-time calibration into music seconds.
@@ -1780,7 +1791,7 @@ impl TimingData {
         }
         // Preserve the pre-calibration music origin. Only the offset applied
         // when converting between beats and calibrated song time changes.
-        if !self.bpms.is_empty() {
+        if !self.tables.bpms().is_empty() {
             self.beat0_offset_ns = self
                 .beat0_offset_ns
                 .saturating_add(self.global_offset_ns.saturating_sub(new_offset_ns));
@@ -1788,7 +1799,7 @@ impl TimingData {
         self.global_offset_sec = new_offset;
         self.global_offset_rate = music_rate;
         self.global_offset_ns = new_offset_ns;
-        self.rebuild_speed_runtime();
+        self.apply_offsets();
         // scroll_prefix depends only on beats/ratios, not absolute time.
     }
 
@@ -1799,11 +1810,11 @@ impl TimingData {
         if delta_seconds.abs() < f32::EPSILON {
             return;
         }
-        if !self.bpms.is_empty() {
+        if !self.tables.bpms().is_empty() {
             self.native_song_offset_sec += delta_seconds;
             self.beat0_offset_ns = timing_ns_add_seconds(self.beat0_offset_ns, delta_seconds);
         }
-        self.rebuild_speed_runtime();
+        self.apply_offsets();
     }
 
     /// Apply a pack/default-sync group shift without merging native float offsets.
@@ -1812,288 +1823,241 @@ impl TimingData {
         if delta_seconds.abs() < f32::EPSILON {
             return;
         }
-        if !self.bpms.is_empty() {
+        if !self.tables.bpms().is_empty() {
             self.native_group_offset_sec += delta_seconds;
             self.beat0_offset_ns = timing_ns_add_seconds(self.beat0_offset_ns, delta_seconds);
         }
-        self.rebuild_speed_runtime();
+        self.apply_offsets();
     }
 
-    fn get_elapsed_time_internal(&self, starts: &GetBeatStarts, beat: f32) -> TimingNs {
-        let mut start = *starts;
-        self.get_elapsed_time_internal_mut(&mut start, beat, u32::MAX as usize, false)
+    /// The next event of the direct walk and its row. Without a marker, pass
+    /// the last row, which nothing reaches.
+    #[inline(always)]
+    fn next_event(&self, start: &GetBeatStarts, marker_row: i32) -> (TimingEvent, i32) {
+        let mut row = i32::MAX;
+        let mut event = TimingEvent::NotFound;
+        let mut offer = |candidate: i32, kind: TimingEvent| {
+            if candidate < row {
+                row = candidate;
+                event = kind;
+            }
+        };
+        // The first kind wins on equal rows.
+        if start.is_warping {
+            offer(
+                beat_to_note_row(start.warp_destination),
+                TimingEvent::WarpDest,
+            );
+        }
+        if let Some(point) = self.tables.bpms().get(start.bpm_idx) {
+            offer(beat_to_note_row(point.beat), TimingEvent::Bpm);
+        }
+        if let Some(delay) = self.tables.delays().get(start.delay_idx) {
+            offer(delay.row, TimingEvent::Delay);
+        }
+        offer(marker_row, TimingEvent::Marker);
+        if let Some(stop) = self.tables.stops().get(start.stop_idx) {
+            offer(stop.row, TimingEvent::Stop);
+        }
+        if let Some(warp) = self.tables.warps().get(start.warp_idx) {
+            offer(warp.row, TimingEvent::Warp);
+        }
+        (event, row)
     }
 
-    fn get_beat_internal(
-        &self,
-        start: &mut GetBeatStarts,
-        args: &mut GetBeatArgs,
-        max_segment: usize,
-    ) {
-        let bpms = &self.bpms;
-        let warps = &self.warps;
-        let stops = &self.stops;
-        let delays = &self.delays;
+    /// The stop or delay that `event` enters, and whether it is a delay.
+    #[inline(always)]
+    fn pause_of(&self, event: TimingEvent, start: &GetBeatStarts) -> Option<(RowSegment, bool)> {
+        match event {
+            TimingEvent::Delay => Some((self.tables.delays()[start.delay_idx], true)),
+            TimingEvent::Stop => Some((self.tables.stops()[start.stop_idx], false)),
+            _ => None,
+        }
+    }
 
-        let mut curr_segment = start.bpm_idx + start.warp_idx + start.stop_idx + start.delay_idx;
+    /// Moves the direct walk past `event`. Returns the BPM it changes to.
+    #[inline(always)]
+    fn pass_event(&self, event: TimingEvent, row: i32, start: &mut GetBeatStarts) -> Option<f32> {
+        let mut bpm = None;
+        match event {
+            TimingEvent::WarpDest => start.is_warping = false,
+            TimingEvent::Bpm => {
+                bpm = Some(self.tables.bpms()[start.bpm_idx].bpm);
+                start.bpm_idx += 1;
+            }
+            TimingEvent::Delay => start.delay_idx += 1,
+            TimingEvent::Stop => start.stop_idx += 1,
+            TimingEvent::Warp => {
+                start.is_warping = true;
+                let warp = self.tables.warps()[start.warp_idx];
+                start.warp_destination = start.warp_destination.max(warp.beat + warp.length);
+                start.warp_idx += 1;
+            }
+            TimingEvent::Marker | TimingEvent::NotFound => {}
+        }
+        start.last_row = row;
+        bpm
+    }
+
+    /// The direct form of the time-to-beat lookup, for maps without steps.
+    #[cold]
+    #[inline(never)]
+    fn walk_to_time(&self, start: &mut GetBeatStarts, elapsed_time_ns: TimingNs) -> BeatInfo {
         let mut bpm = self.bpm_at_start(start);
         let mut bps = bpm / 60.0;
-        while curr_segment < max_segment {
-            let mut event_row = i32::MAX;
-            let mut event_type = TimingEvent::NotFound;
-            find_event(
-                &mut event_row,
-                &mut event_type,
-                *start,
-                0.0,
-                false,
-                bpms,
-                warps,
-                stops,
-                delays,
-            );
-            if event_type == TimingEvent::NotFound {
+        loop {
+            let (event, row) = self.next_event(start, i32::MAX);
+            if event == TimingEvent::NotFound {
                 break;
             }
             let time_to_next_event_ns = if start.is_warping {
                 0
             } else {
-                timing_ns_from_seconds(note_row_to_beat(event_row - start.last_row) / bps)
+                timing_ns_from_seconds(note_row_to_beat(row - start.last_row) / bps)
             };
             let next_event_time_ns = start.last_time_ns.saturating_add(time_to_next_event_ns);
-            if args.elapsed_time_ns < next_event_time_ns {
+            if elapsed_time_ns < next_event_time_ns {
                 break;
             }
             start.last_time_ns = next_event_time_ns;
-
-            match event_type {
-                TimingEvent::WarpDest => start.is_warping = false,
-                TimingEvent::Bpm => {
-                    bpm = bpms[start.bpm_idx].bpm;
-                    bps = bpm / 60.0;
-                    start.bpm_idx += 1;
-                    curr_segment += 1;
+            if let Some((pause, is_in_delay)) = self.pause_of(event, start) {
+                let end_ns = timing_ns_add_seconds(start.last_time_ns, pause.length);
+                if elapsed_time_ns < end_ns {
+                    start.last_row = row;
+                    return BeatInfo {
+                        beat: pause.beat,
+                        bpm,
+                        is_in_freeze: !is_in_delay,
+                        is_in_delay,
+                    };
                 }
-                TimingEvent::Delay | TimingEvent::StopDelay => {
-                    let delay = delays[start.delay_idx];
-                    let delay_end_ns = start
-                        .last_time_ns
-                        .saturating_add(timing_ns_from_seconds(delay.duration));
-                    if args.elapsed_time_ns < delay_end_ns {
-                        args.delay_out = true;
-                        args.beat = delay.beat;
-                        args.bpm_out = bpm;
-                        start.last_row = event_row;
-                        return;
-                    }
-                    start.last_time_ns = delay_end_ns;
-                    start.delay_idx += 1;
-                    curr_segment += 1;
-                    if event_type == TimingEvent::Delay {
-                        start.last_row = event_row;
-                        continue;
-                    }
-                }
-                TimingEvent::Stop => {
-                    let stop = stops[start.stop_idx];
-                    let stop_end_ns = start
-                        .last_time_ns
-                        .saturating_add(timing_ns_from_seconds(stop.duration));
-                    if args.elapsed_time_ns < stop_end_ns {
-                        args.freeze_out = true;
-                        args.beat = stop.beat;
-                        args.bpm_out = bpm;
-                        start.last_row = event_row;
-                        return;
-                    }
-                    start.last_time_ns = stop_end_ns;
-                    start.stop_idx += 1;
-                    curr_segment += 1;
-                }
-                TimingEvent::Warp => {
-                    start.is_warping = true;
-                    let warp = warps[start.warp_idx];
-                    let warp_sum = warp.length + warp.beat;
-                    if warp_sum > start.warp_destination {
-                        start.warp_destination = warp_sum;
-                    }
-                    args.warp_begin_out = event_row;
-                    args.warp_dest_out = start.warp_destination;
-                    start.warp_idx += 1;
-                    curr_segment += 1;
-                }
-                _ => {}
+                start.last_time_ns = end_ns;
             }
-            start.last_row = event_row;
+            if let Some(next_bpm) = self.pass_event(event, row, start) {
+                bpm = next_bpm;
+                bps = bpm / 60.0;
+            }
         }
-        if args.elapsed_time_ns == INVALID_TIMING_NS {
-            args.elapsed_time_ns = start.last_time_ns;
+        // An unset time reads the position of the last event.
+        let elapsed_time_ns = if elapsed_time_ns == INVALID_TIMING_NS {
+            start.last_time_ns
+        } else {
+            elapsed_time_ns
+        };
+        let delta_seconds = timing_ns_delta_seconds(elapsed_time_ns, start.last_time_ns);
+        BeatInfo {
+            beat: mul_add_f32(delta_seconds, bps, note_row_to_beat(start.last_row)),
+            bpm,
+            ..BeatInfo::default()
         }
-        let delta_seconds = timing_ns_delta_seconds(args.elapsed_time_ns, start.last_time_ns);
-        args.beat = delta_seconds.mul_add(bps, note_row_to_beat(start.last_row));
-        args.bpm_out = bpm;
     }
 
-    fn get_elapsed_time_internal_mut(
-        &self,
-        start: &mut GetBeatStarts,
-        beat: f32,
-        max_segment: usize,
-        continuous: bool,
-    ) -> TimingNs {
-        let bpms = &self.bpms;
-        let warps = &self.warps;
-        let stops = &self.stops;
-        let delays = &self.delays;
-
-        let mut curr_segment = start.bpm_idx + start.warp_idx + start.stop_idx + start.delay_idx;
+    /// The direct form of the beat-to-time lookups, for maps without steps.
+    /// `continuous` stops between note rows instead of rounding the marker.
+    #[cold]
+    #[inline(never)]
+    fn walk_to_beat(&self, start: &mut GetBeatStarts, beat: f32, continuous: bool) -> TimingNs {
         let mut bps = self.bpm_at_start(start) / 60.0;
-        let find_marker = beat < f32::MAX;
         let marker_beat = if continuous && beat.is_finite() {
             (beat * ROWS_PER_BEAT as f32).ceil() / ROWS_PER_BEAT as f32
         } else {
             beat
         };
-
-        while curr_segment < max_segment {
-            let mut event_row = i32::MAX;
-            let mut event_type = TimingEvent::NotFound;
-            find_event(
-                &mut event_row,
-                &mut event_type,
-                *start,
-                marker_beat,
-                find_marker,
-                bpms,
-                warps,
-                stops,
-                delays,
-            );
-            if event_type == TimingEvent::NotFound {
+        let marker_row = if beat < f32::MAX {
+            beat_to_note_row(marker_beat)
+        } else {
+            i32::MAX
+        };
+        loop {
+            let (event, row) = self.next_event(start, marker_row);
+            if event == TimingEvent::NotFound {
                 break;
             }
-            // A fractional marker precedes every segment at the next row.
-            // Earlier stops/delays/warps have already been processed, avoiding
-            // the discontinuity smearing caused by interpolating row times.
-            if continuous && beat < note_row_to_beat(event_row) {
-                let delta = if start.is_warping {
+            let delta_ns = |beats: f32| {
+                if start.is_warping {
                     0
                 } else {
-                    timing_ns_from_seconds((beat - note_row_to_beat(start.last_row)) / bps)
-                };
+                    timing_ns_from_seconds(beats / bps)
+                }
+            };
+            // A fractional marker precedes every segment at the next row.
+            if continuous && beat < note_row_to_beat(row) {
+                let delta = delta_ns(beat - note_row_to_beat(start.last_row));
                 return start.last_time_ns.saturating_add(delta);
             }
-            let time_to_next_event_ns = if start.is_warping {
-                0
-            } else {
-                timing_ns_from_seconds(note_row_to_beat(event_row - start.last_row) / bps)
-            };
-            if event_type == TimingEvent::Marker {
-                return start.last_time_ns.saturating_add(time_to_next_event_ns);
+            let delta = delta_ns(note_row_to_beat(row - start.last_row));
+            let time_ns = start.last_time_ns.saturating_add(delta);
+            if event == TimingEvent::Marker {
+                return time_ns;
             }
-            start.last_time_ns = start.last_time_ns.saturating_add(time_to_next_event_ns);
-
-            match event_type {
-                TimingEvent::WarpDest => start.is_warping = false,
-                TimingEvent::Bpm => {
-                    bps = bpms[start.bpm_idx].bpm / 60.0;
-                    start.bpm_idx += 1;
-                    curr_segment += 1;
-                }
-                TimingEvent::Stop | TimingEvent::StopDelay => {
-                    start.last_time_ns = start
-                        .last_time_ns
-                        .saturating_add(timing_ns_from_seconds(stops[start.stop_idx].duration));
-                    start.stop_idx += 1;
-                    curr_segment += 1;
-                }
-                TimingEvent::Delay => {
-                    start.last_time_ns = start
-                        .last_time_ns
-                        .saturating_add(timing_ns_from_seconds(delays[start.delay_idx].duration));
-                    start.delay_idx += 1;
-                    curr_segment += 1;
-                }
-                TimingEvent::Warp => {
-                    start.is_warping = true;
-                    let warp = warps[start.warp_idx];
-                    let warp_sum = warp.length + warp.beat;
-                    if warp_sum > start.warp_destination {
-                        start.warp_destination = warp_sum;
-                    }
-                    start.warp_idx += 1;
-                    curr_segment += 1;
-                }
-                _ => {}
+            start.last_time_ns = time_ns;
+            if let Some((pause, _)) = self.pause_of(event, start) {
+                start.last_time_ns = timing_ns_add_seconds(time_ns, pause.length);
             }
-            start.last_row = event_row;
+            if let Some(bpm) = self.pass_event(event, row, start) {
+                bps = bpm / 60.0;
+            }
         }
         start.last_time_ns
     }
 
     #[must_use]
     pub fn displayed_beat_is_identity(&self) -> bool {
-        self.scroll_prefix.is_empty()
-            || matches!(self.scroll_prefix.as_ref(), [segment]
+        let prefixes = self.tables.scroll_prefix();
+        prefixes.is_empty()
+            || matches!(prefixes, [segment]
                 if segment.beat == 0.0 && segment.cum_displayed == 0.0 && segment.ratio == 1.0)
     }
 
     #[must_use]
     pub fn get_displayed_beat(&self, beat: f32) -> f32 {
-        if self.scroll_prefix.is_empty() {
+        let prefixes = self.tables.scroll_prefix();
+        if prefixes.is_empty() {
             return beat;
         }
-        if beat < self.scroll_prefix[0].beat {
-            let p = self.scroll_prefix[0];
-            return (beat - p.beat) * p.ratio + p.cum_displayed;
-        }
-        let idx = self.scroll_prefix.partition_point(|p| p.beat <= beat);
-        let i = idx.saturating_sub(1);
-        let p = self.scroll_prefix[i];
+        let index = if beat < prefixes[0].beat {
+            0
+        } else {
+            prefixes
+                .partition_point(|p| p.beat <= beat)
+                .saturating_sub(1)
+        };
+        let p = prefixes[index];
         (beat - p.beat) * p.ratio + p.cum_displayed
     }
 
     #[inline]
     pub fn get_displayed_beat_cached(&self, beat: f32, cache: &mut DisplayedBeatCache) -> f32 {
-        if self.scroll_prefix.is_empty() {
+        let prefixes = self.tables.scroll_prefix();
+        if prefixes.is_empty() {
             return beat;
         }
         if !beat.is_finite() {
             return self.get_displayed_beat(beat);
         }
-        if cache.next_prefix > self.scroll_prefix.len()
-            || !cache.initialized
-            || beat < cache.last_beat
-        {
+        if cache.next_prefix > prefixes.len() || !cache.initialized || beat < cache.last_beat {
             cache.reset();
-            if self.scroll_prefix.len() > 8 && self.scroll_prefix_sorted {
+            if prefixes.len() > 8 && self.facts.scroll_prefix_sorted {
                 // Initial queries and rewinds can start deep into a large table.
                 // Keep this search in the reset branch, off the forward path.
-                cache.next_prefix = self
-                    .scroll_prefix
-                    .partition_point(|prefix| prefix.beat <= beat);
+                cache.next_prefix = prefixes.partition_point(|prefix| prefix.beat <= beat);
             }
         }
-        while cache.next_prefix < self.scroll_prefix.len()
-            && self.scroll_prefix[cache.next_prefix].beat <= beat
-        {
+        while cache.next_prefix < prefixes.len() && prefixes[cache.next_prefix].beat <= beat {
             cache.next_prefix += 1;
         }
         cache.last_beat = beat;
         cache.initialized = true;
 
-        let prefix = if cache.next_prefix == 0 {
-            self.scroll_prefix[0]
-        } else {
-            self.scroll_prefix[cache.next_prefix - 1]
-        };
+        let prefix = prefixes[cache.next_prefix.saturating_sub(1)];
         (beat - prefix.beat) * prefix.ratio + prefix.cum_displayed
     }
 
     #[inline]
     #[must_use]
     pub fn get_speed_multiplier(&self, beat: f32, time: f32) -> f32 {
-        if self.speeds.is_empty() {
+        let speeds = self.tables.speeds();
+        if speeds.is_empty() {
             return 1.0;
         }
         if !beat.is_finite() || !time.is_finite() {
@@ -2101,11 +2065,9 @@ impl TimingData {
         }
         // Native speed selection rounds the query beat to a note row.
         let row = beat_to_note_row(beat);
-        let pos = self
-            .speeds
-            .partition_point(|seg| beat_to_note_row(seg.beat) <= row);
+        let pos = self.speed_runtime.partition_point(|rt| rt.row <= row);
         let index = pos.saturating_sub(1);
-        let seg = self.speeds[index];
+        let seg = speeds[index];
         let rt = self.speed_runtime[index];
         if index == 0 && seg.delay > 0.0 && time < rt.start_time {
             return 1.0;
@@ -2127,18 +2089,19 @@ impl TimingData {
     #[inline]
     #[must_use]
     pub fn get_speed_multiplier_ns(&self, beat: f32, time_ns: i64) -> f32 {
-        if self.speeds.is_empty() {
+        let speeds = self.tables.speeds();
+        if speeds.is_empty() {
             return 1.0;
         }
-        let pos = self.speeds.partition_point(|seg| seg.beat <= beat);
+        let pos = speeds.partition_point(|seg| seg.beat <= beat);
         let Some(i) = pos.checked_sub(1) else {
-            let first = self.speeds[0];
+            let first = speeds[0];
             if beat.is_finite() && first.delay <= 0.0 {
                 return first.ratio;
             }
             return 1.0;
         };
-        let seg = self.speeds[i];
+        let seg = speeds[i];
         // Instantaneous changes need neither a time conversion nor runtime data.
         if seg.delay <= 0.0 {
             return seg.ratio;
@@ -2157,54 +2120,34 @@ impl TimingData {
             return seg.ratio;
         }
         let progress = timing_ns_delta_seconds(time_ns, rt.start_time_ns) / duration_seconds;
-        (seg.ratio - rt.prev_ratio).mul_add(progress, rt.prev_ratio)
+        mul_add_f32(seg.ratio - rt.prev_ratio, progress, rt.prev_ratio)
     }
 }
 
-fn find_event(
-    event_row: &mut i32,
-    event_type: &mut TimingEvent,
-    start: GetBeatStarts,
-    beat: f32,
-    find_marker: bool,
-    bpms: &[BpmPoint],
-    warps: &[WarpSegment],
-    stops: &[StopSegment],
-    delays: &[DelaySegment],
-) {
-    if start.is_warping && beat_to_note_row(start.warp_destination) < *event_row {
-        *event_row = beat_to_note_row(start.warp_destination);
-        *event_type = TimingEvent::WarpDest;
-    }
-    if start.bpm_idx < bpms.len() && beat_to_note_row(bpms[start.bpm_idx].beat) < *event_row {
-        *event_row = beat_to_note_row(bpms[start.bpm_idx].beat);
-        *event_type = TimingEvent::Bpm;
-    }
-    if start.delay_idx < delays.len() && beat_to_note_row(delays[start.delay_idx].beat) < *event_row
-    {
-        *event_row = beat_to_note_row(delays[start.delay_idx].beat);
-        *event_type = TimingEvent::Delay;
-    }
-    if find_marker && beat_to_note_row(beat) < *event_row {
-        *event_row = beat_to_note_row(beat);
-        *event_type = TimingEvent::Marker;
-    }
-    if start.stop_idx < stops.len() && beat_to_note_row(stops[start.stop_idx].beat) < *event_row {
-        let tmp_row = *event_row;
-        *event_row = beat_to_note_row(stops[start.stop_idx].beat);
-        *event_type = if tmp_row == *event_row {
-            TimingEvent::StopDelay
-        } else {
-            TimingEvent::Stop
-        };
-    }
-    if start.warp_idx < warps.len() && beat_to_note_row(warps[start.warp_idx].beat) < *event_row {
-        *event_row = beat_to_note_row(warps[start.warp_idx].beat);
-        *event_type = TimingEvent::Warp;
-    }
+/// Song time of a marker on `row`, whose last visited step is `step`.
+#[inline(always)]
+fn time_at_row(step: &TimingStep, origin_ns: TimingNs, row: i32) -> TimingNs {
+    let seconds = step.seconds_over(note_row_to_beat(row - step.row()));
+    (origin_ns + step.leave_ns).saturating_add(timing_ns_from_seconds(seconds))
 }
 
-// ------------------ Timing Stats + Graph Prep (Histogram & Scatter) ------------------
+/// A position in the native float walk: the last step passed and its time.
+#[derive(Clone, Copy)]
+struct FloatClock {
+    step: usize,
+    time: f32,
+    origin: f32,
+}
+
+impl FloatClock {
+    const fn new(origin: f32) -> Self {
+        Self {
+            step: 0,
+            time: origin,
+            origin,
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TimingStats {
@@ -2232,6 +2175,8 @@ pub struct LiveTimingStats {
     recent_errors_ms: [f32; LIVE_TIMING_RECENT],
     recent_next: usize,
     recent_len: usize,
+    /// Largest magnitude among the recent errors.
+    recent_max_abs_ms: f32,
     recent_sum_abs_ms: f32,
     recent_sum_ms: f32,
     recent_sum_sq_ms: f32,
@@ -2248,6 +2193,7 @@ impl Default for LiveTimingStats {
             recent_errors_ms: [0.0; LIVE_TIMING_RECENT],
             recent_next: 0,
             recent_len: 0,
+            recent_max_abs_ms: 0.0,
             recent_sum_abs_ms: 0.0,
             recent_sum_ms: 0.0,
             recent_sum_sq_ms: 0.0,
@@ -2269,7 +2215,7 @@ fn stats_from_sums(
     let count_f = count as f32;
     let mean_ms = sum_ms / count_f;
     let mean_abs_ms = sum_abs_ms / count_f;
-    let variance = mean_ms.mul_add(-mean_ms, sum_sq_ms / count_f).max(0.0);
+    let variance = mul_add_f32(mean_ms, -mean_ms, sum_sq_ms / count_f).max(0.0);
     TimingStats {
         mean_abs_ms,
         mean_ms,
@@ -2309,7 +2255,7 @@ impl TimingStatsAccum {
         self.count = self.count.saturating_add(1);
         self.sum_ms += offset_ms;
         self.sum_abs_ms += abs;
-        self.sum_sq_ms = offset_ms.mul_add(offset_ms, self.sum_sq_ms);
+        self.sum_sq_ms = mul_add_f32(offset_ms, offset_ms, self.sum_sq_ms);
         self.max_abs_ms = self.max_abs_ms.max(abs);
     }
 
@@ -2324,6 +2270,13 @@ impl TimingStatsAccum {
             self.max_abs_ms,
         )
     }
+}
+
+#[inline(never)]
+fn max_abs(errors_ms: &[f32]) -> f32 {
+    errors_ms
+        .iter()
+        .fold(0.0, |max, error| max.max(error.abs()))
 }
 
 #[inline(always)]
@@ -2345,11 +2298,17 @@ pub fn record_live_timing_stats(stats: &mut LiveTimingStats, judgment: &Judgment
         let old = stats.recent_errors_ms[stats.recent_next];
         stats.recent_sum_ms -= old;
         stats.recent_sum_abs_ms -= old.abs();
-        stats.recent_sum_sq_ms = old.mul_add(-old, stats.recent_sum_sq_ms);
+        stats.recent_sum_sq_ms = mul_add_f32(old, -old, stats.recent_sum_sq_ms);
+        if old.abs() == stats.recent_max_abs_ms && old != 0.0 {
+            // The largest error leaves the ring, about once in 64 judgments.
+            stats.recent_errors_ms[stats.recent_next] = 0.0;
+            stats.recent_max_abs_ms = max_abs(&stats.recent_errors_ms);
+        }
     } else {
         stats.recent_len += 1;
     }
     stats.recent_errors_ms[stats.recent_next] = e;
+    stats.recent_max_abs_ms = stats.recent_max_abs_ms.max(abs);
     stats.recent_sum_ms += e;
     stats.recent_sum_abs_ms += abs;
     stats.recent_sum_sq_ms += sq;
@@ -2359,17 +2318,13 @@ pub fn record_live_timing_stats(stats: &mut LiveTimingStats, judgment: &Judgment
 #[inline(always)]
 #[must_use]
 pub fn live_timing_stats_snapshot(stats: &LiveTimingStats) -> LiveTimingSnapshot {
-    let mut recent_max_abs = 0.0_f32;
-    for e in stats.recent_errors_ms.iter().take(stats.recent_len) {
-        recent_max_abs = recent_max_abs.max(e.abs());
-    }
     LiveTimingSnapshot {
         recent: stats_from_sums(
             stats.recent_len as u32,
             stats.recent_sum_ms,
             stats.recent_sum_abs_ms,
             stats.recent_sum_sq_ms,
-            recent_max_abs,
+            stats.recent_max_abs_ms,
         ),
         all: stats_from_sums(
             stats.all_count,
@@ -2417,10 +2372,29 @@ const fn judgeable_result(note: &Note) -> Option<&Judgment> {
 #[inline(always)]
 #[must_use]
 pub fn compute_note_timing_stats(notes: &[Note]) -> TimingStats {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: the CPU supports FMA.
+        return unsafe { note_timing_stats_fma(notes) };
+    }
+    note_timing_stats_with(notes, mul_add_f32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn note_timing_stats_fma(notes: &[Note]) -> TimingStats {
+    note_timing_stats_with(notes, f32::mul_add)
+}
+
+#[inline(always)]
+fn note_timing_stats_with(
+    notes: &[Note],
+    mul_add: impl Fn(f32, f32, f32) -> f32 + Copy,
+) -> TimingStats {
     let mut stats = StatsAccum::default();
     for_each_row_final_judgment(notes, |j| {
         if j.grade != JudgeGrade::Miss {
-            stats.add(j.time_error_ms);
+            stats.add(j.time_error_ms, mul_add);
         }
     });
     stats.finish_stats()
@@ -2460,7 +2434,7 @@ struct StatsAccum {
 
 impl StatsAccum {
     #[inline(always)]
-    fn add(&mut self, e_ms: f32) {
+    fn add(&mut self, e_ms: f32, mul_add: impl Fn(f32, f32, f32) -> f32) {
         self.count = self.count.saturating_add(1);
         let n = self.count as f32;
         self.sum_ms += e_ms;
@@ -2474,7 +2448,7 @@ impl StatsAccum {
         let delta = e_ms - self.mean_ms;
         self.mean_ms += delta / n;
         let delta2 = e_ms - self.mean_ms;
-        self.sum_sq_diff_ms = delta.mul_add(delta2, self.sum_sq_diff_ms);
+        self.sum_sq_diff_ms = mul_add(delta, delta2, self.sum_sq_diff_ms);
     }
 
     #[inline(always)]
@@ -2508,7 +2482,48 @@ pub fn compute_arrow_timing_stats(
     notes: &[Note],
     col_offset: usize,
     cols_per_player: usize,
-    foot_by_note: Option<&std::collections::HashMap<(usize, usize), ScatterFoot>>,
+    foot_by_note: Option<&FootByNote>,
+) -> ArrowTimingStats {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: the CPU supports FMA.
+        return unsafe { arrow_timing_stats_fma(notes, col_offset, cols_per_player, foot_by_note) };
+    }
+    arrow_timing_stats_with(
+        notes,
+        col_offset,
+        cols_per_player,
+        foot_by_note,
+        mul_add_f32,
+    )
+}
+
+type FootByNote = std::collections::HashMap<(usize, usize), ScatterFoot>;
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn arrow_timing_stats_fma(
+    notes: &[Note],
+    col_offset: usize,
+    cols_per_player: usize,
+    foot_by_note: Option<&FootByNote>,
+) -> ArrowTimingStats {
+    arrow_timing_stats_with(
+        notes,
+        col_offset,
+        cols_per_player,
+        foot_by_note,
+        f32::mul_add,
+    )
+}
+
+#[inline(always)]
+fn arrow_timing_stats_with(
+    notes: &[Note],
+    col_offset: usize,
+    cols_per_player: usize,
+    foot_by_note: Option<&FootByNote>,
+    mul_add: impl Fn(f32, f32, f32) -> f32 + Copy,
 ) -> ArrowTimingStats {
     // Gameplay's lane domain is fixed, so keep the temporary accumulators on
     // the stack and allocate only the returned buckets. The heap fallback
@@ -2581,7 +2596,7 @@ pub fn compute_arrow_timing_stats(
             if let Some(code) = local_direction_code(note, col_offset, cols_per_player) {
                 let col = (code as usize).saturating_sub(1);
                 if col < cols_per_player {
-                    per_column[col].add(e);
+                    per_column[col].add(e, mul_add);
                     let use_left = match foot_by_note
                         .and_then(|map| map.get(&(note.row_index, note.column)))
                     {
@@ -2589,11 +2604,8 @@ pub fn compute_arrow_timing_stats(
                         Some(ScatterFoot::Right) => false,
                         _ => foot_left,
                     };
-                    if use_left {
-                        left.add(e);
-                    } else {
-                        right.add(e);
-                    }
+                    let foot = if use_left { &mut left } else { &mut right };
+                    foot.add(e, mul_add);
                 }
             }
         }
@@ -2772,7 +2784,10 @@ pub fn visit_scatter_points(
 #[inline(always)]
 fn bin_index_ms(v_ms: f32) -> i32 {
     // Mirror Simply Love behavior: floor to 1ms steps, with negative going more negative
-    (v_ms / HIST_BIN_MS).floor() as i32
+    // `floor` is a library call on x86-64, so round down from the truncation.
+    let v = v_ms / HIST_BIN_MS;
+    let truncated = v as i32;
+    truncated.saturating_sub(i32::from(truncated as f32 > v))
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -3012,26 +3027,62 @@ fn smooth_hist_samples(
     if worst_window_bin < 0 {
         return smoothed;
     }
-    let mut samples: [f32; 7] = std::array::from_fn(|index| {
-        let sample =
-            (-worst_window_bin + (index as i32 - 3)).clamp(-worst_window_bin, worst_window_bin);
-        count_at(sample) as f32
-    });
-    for bin in -worst_window_bin..=worst_window_bin {
-        let mut y = 0.0_f32;
-        for (sample, weight) in samples.into_iter().zip(GAUSS7) {
-            y = sample.mul_add(weight, y);
+    // Adjacent points share six counts. Each block keeps the last six samples
+    // of the one before it, so every bin is looked up and converted once.
+    let mut samples = [0.0_f32; HIST_BLOCK + GAUSS7.len() - 1];
+    let mut count_near = |bin: i32| count_at(bin.clamp(-worst_window_bin, worst_window_bin)) as f32;
+    for (index, sample) in samples[..GAUSS7.len() - 1].iter_mut().enumerate() {
+        *sample = count_near(-worst_window_bin + (index as i32 - 3));
+    }
+    let mut first = -worst_window_bin;
+    loop {
+        let len = ((worst_window_bin - first) as usize + 1).min(HIST_BLOCK);
+        for (index, sample) in samples[GAUSS7.len() - 1..][..len].iter_mut().enumerate() {
+            *sample = count_near(first + index as i32 + 3);
         }
-        smoothed.push((bin, y));
-        if bin < worst_window_bin {
-            // Adjacent points share six counts. Retain the original FMA order
-            // and edge clamping, but look up and convert only the entering bin.
-            samples.rotate_left(1);
-            let sample = (bin + 4).clamp(-worst_window_bin, worst_window_bin);
-            samples[6] = count_at(sample) as f32;
+        let values = smooth_hist_block(&samples);
+        smoothed.extend((first..).zip(values).take(len));
+        first += len as i32;
+        if first > worst_window_bin {
+            return smoothed;
+        }
+        samples.copy_within(HIST_BLOCK.., 0);
+    }
+}
+
+const HIST_BLOCK: usize = 64;
+type HistSamples = [f32; HIST_BLOCK + GAUSS7.len() - 1];
+
+/// Weighs seven neighboring samples per bin. Each product is fused into the
+/// running sum in kernel order, so every version rounds the same way.
+#[inline]
+fn smooth_hist_block(samples: &HistSamples) -> [f32; HIST_BLOCK] {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: the CPU supports FMA.
+        return unsafe { smooth_hist_block_fma(samples) };
+    }
+    smooth_hist_block_with(samples, mul_add_f32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn smooth_hist_block_fma(samples: &HistSamples) -> [f32; HIST_BLOCK] {
+    smooth_hist_block_with(samples, f32::mul_add)
+}
+
+#[inline(always)]
+fn smooth_hist_block_with(
+    samples: &HistSamples,
+    mul_add: impl Fn(f32, f32, f32) -> f32,
+) -> [f32; HIST_BLOCK] {
+    let mut values = [0.0_f32; HIST_BLOCK];
+    for (offset, weight) in GAUSS7.into_iter().enumerate() {
+        for (value, &sample) in values.iter_mut().zip(&samples[offset..]) {
+            *value = mul_add(sample, weight, *value);
         }
     }
-    smoothed
+    values
 }
 
 #[inline(always)]
@@ -3172,29 +3223,34 @@ pub fn compute_window_counts_10ms_blue(notes: &[Note]) -> WindowCounts {
 #[inline(always)]
 #[must_use]
 pub fn compute_window_counts_blue_ms(notes: &[Note], blue_window_ms: f32) -> WindowCounts {
-    let mut out = WindowCounts::default();
     let split_ms = if blue_window_ms.is_finite() && blue_window_ms > 0.0 {
         blue_window_ms
     } else {
         FA_PLUS_W010_MS
     };
 
-    for_each_row_final_judgment(notes, |j| match j.grade {
-        JudgeGrade::Fantastic => {
-            if j.time_error_ms.abs() <= split_ms {
-                out.w0 = out.w0.saturating_add(1);
-            } else {
-                out.w1 = out.w1.saturating_add(1);
-            }
-        }
-        JudgeGrade::Excellent => out.w2 = out.w2.saturating_add(1),
-        JudgeGrade::Great => out.w3 = out.w3.saturating_add(1),
-        JudgeGrade::Decent => out.w4 = out.w4.saturating_add(1),
-        JudgeGrade::WayOff => out.w5 = out.w5.saturating_add(1),
-        JudgeGrade::Miss => out.miss = out.miss.saturating_add(1),
+    // Grades follow no pattern that a branch could predict, so count by index:
+    // both Fantastic windows, then the remaining grades in order.
+    let mut counts = [0_u32; 7];
+    for_each_row_final_judgment(notes, |j| {
+        let outside_split = !(j.time_error_ms.abs() <= split_ms);
+        let index = select_unpredictable(
+            j.grade == JudgeGrade::Fantastic,
+            usize::from(outside_split),
+            j.grade as usize + 1,
+        );
+        counts[index] += 1;
     });
-
-    out
+    let [w0, w1, w2, w3, w4, w5, miss] = counts;
+    WindowCounts {
+        w0,
+        w1,
+        w2,
+        w3,
+        w4,
+        w5,
+        miss,
+    }
 }
 
 #[cfg(test)]
@@ -3574,7 +3630,8 @@ mod tests {
             let mut expected = TimingData::from_segments(0.125, -0.25, &canonical, &[]);
             assert_eq!(
                 actual
-                    .bpms
+                    .tables
+                    .bpms()
                     .iter()
                     .map(|p| (p.beat.to_bits(), p.bpm.to_bits()))
                     .collect::<Vec<_>>(),
@@ -3583,7 +3640,10 @@ mod tests {
                     .map(|&(beat, bpm)| (beat.to_bits(), bpm.to_bits()))
                     .collect::<Vec<_>>()
             );
-            assert_eq!(actual.max_bpm.to_bits(), expected.max_bpm.to_bits());
+            assert_eq!(
+                actual.facts.max_bpm.to_bits(),
+                expected.facts.max_bpm.to_bits()
+            );
             for shift in [0.0, 0.375] {
                 actual.shift_song_offset_seconds(shift);
                 expected.shift_song_offset_seconds(shift);
@@ -3624,7 +3684,7 @@ mod tests {
 
     #[test]
     fn timing_tables_preserve_empty_and_stable_ordering() {
-        let empty = sorted_timing_table::<(f32, u8)>(&[], |_| panic!("empty table"));
+        let empty = tables::sorted_by_beat::<(f32, u8)>(&[], |_| panic!("empty table"));
         assert!(empty.is_empty());
         for values in [
             vec![],
@@ -3634,17 +3694,17 @@ mod tests {
         ] {
             let mut expected = values.clone();
             expected.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-            let table = sorted_timing_table(&values, |value| value.0);
+            let table = tables::sorted_by_beat(&values, |value| value.0);
             assert_eq!(&*table, expected);
             assert_eq!(&*table.clone(), expected);
         }
         let timing = TimingData::from_segments(0.0, 0.0, &TimingSegments::default(), &[]);
-        assert!(timing.stops.is_empty());
-        assert!(timing.delays.is_empty());
-        assert!(timing.warps.is_empty());
-        assert!(timing.speeds.is_empty());
-        assert!(timing.scrolls.is_empty());
-        assert!(timing.fakes.is_empty());
+        assert!(timing.tables.stops().is_empty());
+        assert!(timing.tables.delays().is_empty());
+        assert!(timing.tables.warps().is_empty());
+        assert!(timing.tables.speeds().is_empty());
+        assert!(timing.tables.scroll_prefix().is_empty());
+        assert!(timing.tables.fakes().is_empty());
         assert_eq!(timing.get_beat_for_row(0), None);
         assert_eq!(timing.get_beat_for_row(usize::MAX), None);
         assert_eq!(timing.get_row_for_beat(4.0), None);
@@ -3686,15 +3746,15 @@ mod tests {
                 &[],
             );
             for beat in queries {
-                let index = timing
-                    .bpms
+                let points = timing.tables.bpms();
+                let index = points
                     .binary_search_by(|point| {
                         point.beat.partial_cmp(&beat).unwrap_or(Ordering::Less)
                     })
                     .unwrap_or_else(|index| index.saturating_sub(1));
                 assert_eq!(
                     timing.get_bpm_for_beat(beat).to_bits(),
-                    timing.bpms[index].bpm.to_bits()
+                    points[index].bpm.to_bits()
                 );
             }
         }
@@ -3763,7 +3823,7 @@ mod tests {
         let timing = TimingData::from_segments(0.0, 0.0, &TimingSegments::default(), &rows);
         let cloned = timing.clone();
         rows.fill(99.0);
-        assert!(Arc::ptr_eq(&timing.row_to_beat, &cloned.row_to_beat));
+        assert!(timing.tables.shares_storage(&cloned.tables));
         for (index, beat) in [-1.0, 0.0, 0.5, 2.0, 8.0].into_iter().enumerate() {
             assert_eq!(cloned.get_beat_for_row(index), Some(beat));
         }
@@ -3853,7 +3913,7 @@ mod tests {
             for offset in [-0.125, 0.0, 0.25] {
                 shifted.set_global_offset_seconds(offset);
                 shifted.shift_song_offset_seconds(offset);
-                assert_eq!(shifted.speed_runtime.len(), shifted.speeds.len());
+                assert_eq!(shifted.speed_runtime.len(), shifted.tables.speeds().len());
                 for beat in [
                     -1.0,
                     0.0,
@@ -3870,7 +3930,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(timing.speed_runtime.len(), timing.speeds.len());
+            assert_eq!(timing.speed_runtime.len(), timing.tables.speeds().len());
         }
     }
 
@@ -3907,15 +3967,17 @@ mod tests {
 
         assert_eq!(
             timing
-                .stops
+                .tables
+                .stops()
                 .iter()
                 .map(|segment| segment.beat)
                 .collect::<Vec<_>>(),
             [4.0, 8.0]
         );
-        assert!(Arc::ptr_eq(&timing.stops, &cloned.stops));
-        assert!(Arc::ptr_eq(&timing.delays, &cloned.delays));
-        assert!(Arc::ptr_eq(&timing.warps, &cloned.warps));
+        assert_eq!(cloned.tables.stops().len(), 2);
+        assert_eq!(cloned.tables.delays().len(), 1);
+        assert_eq!(cloned.tables.warps().len(), 1);
+        assert!(timing.tables.shares_storage(&cloned.tables));
     }
 
     #[test]
@@ -3940,9 +4002,10 @@ mod tests {
         );
         let cloned = timing.clone();
 
-        assert!(Arc::ptr_eq(&timing.speeds, &cloned.speeds));
-        assert!(Arc::ptr_eq(&timing.scrolls, &cloned.scrolls));
-        assert!(Arc::ptr_eq(&timing.fakes, &cloned.fakes));
+        assert_eq!(cloned.tables.speeds().len(), 1);
+        assert_eq!(cloned.tables.scroll_prefix().len(), 1);
+        assert_eq!(cloned.tables.fakes().len(), 1);
+        assert!(timing.tables.shares_storage(&cloned.tables));
     }
 
     #[test]
@@ -3969,12 +4032,25 @@ mod tests {
         );
         let mut shifted = timing.clone();
 
+        let before: Vec<_> = timing
+            .speed_runtime
+            .iter()
+            .map(|rt| rt.start_time_ns)
+            .collect();
+
         assert!(Arc::ptr_eq(&timing.speed_runtime, &shifted.speed_runtime));
-        assert!(Arc::ptr_eq(&timing.scroll_prefix, &shifted.scroll_prefix));
+        assert!(timing.tables.shares_storage(&shifted.tables));
         shifted.set_global_offset_seconds(0.125);
         assert!(!Arc::ptr_eq(&timing.speed_runtime, &shifted.speed_runtime));
-        assert!(Arc::ptr_eq(&timing.scroll_prefix, &shifted.scroll_prefix));
-        assert!(Arc::ptr_eq(&timing.speeds, &shifted.speeds));
+        assert!(timing.tables.shares_storage(&shifted.tables));
+        // The unique runtime is updated in place, and the clone keeps its own.
+        let runtime = shifted.speed_runtime.as_ptr();
+        shifted.set_global_offset_seconds(0.25);
+        assert_eq!(shifted.speed_runtime.as_ptr(), runtime);
+        for (index, start) in before.into_iter().enumerate() {
+            assert_eq!(timing.speed_runtime[index].start_time_ns, start);
+            assert_ne!(shifted.speed_runtime[index].start_time_ns, start);
+        }
         assert_eq!(
             timing.get_displayed_beat(12.0),
             shifted.get_displayed_beat(12.0)
@@ -4213,6 +4289,166 @@ mod tests {
 
         assert_eq!(stats.left_foot.count, 1);
         assert_eq!(stats.right_foot.count, 1);
+    }
+
+    /// Finite values of every magnitude, with many that share exponents.
+    fn random_floats(seed: u32) -> impl FnMut() -> f32 {
+        let mut state = seed;
+        move || {
+            loop {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let value = match state >> 30 {
+                    0 => f32::from_bits(state.rotate_left(7)),
+                    1 => (state & 0xffff) as f32 / 256.0 - 128.0,
+                    _ => f32::from_bits(
+                        state & 0x807f_ffff | 0x3f80_0000 + (state >> 24 & 31) * (1 << 23),
+                    ),
+                };
+                if value.is_finite() {
+                    return value;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mul_add_matches_the_fused_library_call() {
+        let check = |a: f32, b: f32, c: f32| {
+            let (actual, expected) = (mul_add_f32(a, b, c), a.mul_add(b, c));
+            assert!(
+                actual.to_bits() == expected.to_bits() || actual.is_nan() && expected.is_nan(),
+                "{a:e} * {b:e} + {c:e}: {actual:e} instead of {expected:e}"
+            );
+        };
+        let mut next = random_floats(0x1234_5678);
+        for _ in 0..400_000 {
+            let (a, b, c) = (next(), next(), next());
+            check(a, b, c);
+            // Nearly cancels, so the product's low bits decide the result.
+            check(a, b, -(a * b));
+            check(a, -a, a * a);
+        }
+        // Sums that round to a halfway point in f64 and lie beside it.
+        let ulp = f32::EPSILON;
+        for tiny in [1.0e-20_f32, 1.0e-30, f32::from_bits(1)] {
+            for sign in [1.0, -1.0] {
+                check(1.0 + ulp, ulp / 2.0, 1.0 + sign * tiny);
+                check(tiny, sign, 1.0 + ulp / 2.0);
+                for step in 0..64 {
+                    let base = 1.0 + step as f32 * ulp;
+                    check(base, 1.0, sign * tiny);
+                    check(ulp / 2.0 * (1.0 + ulp), 1.0, base);
+                    check(ulp / 2.0 * (1.0 - ulp / 2.0), 1.0, base);
+                    check(ulp / 2.0, sign, base);
+                }
+            }
+        }
+        // Results at and below the smallest normal value, and past the largest.
+        for bits in (0..0x0100_0000_u32).step_by(4099) {
+            let small = f32::from_bits(bits);
+            check(small, 0.5, small);
+            check(small, 1.0 / 3.0, -small / 4.0);
+            check(1.0e-20, 1.0e-20, small);
+            check(-1.0e-22, 1.5e-22, small);
+        }
+        // Just below the middle of two subnormal values, but on it in f64.
+        let small = 2.0_f32.powi(-75);
+        check(
+            small * (1.0 + ulp),
+            small * (1.0 - ulp),
+            f32::from_bits((1 << 19) + 1),
+        );
+        for a in [f32::MAX, f32::INFINITY, f32::NAN, 0.0, -0.0] {
+            for b in [1.0, -1.0, 1.0 + ulp, 0.0, f32::INFINITY] {
+                for c in [0.0, -0.0, f32::MAX, f32::MIN, f32::INFINITY, f32::NAN] {
+                    check(a, b, c);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn statistics_do_not_depend_on_the_fma_instruction() {
+        let mut next = random_floats(0x0bad_cafe);
+        let grades = [
+            JudgeGrade::Fantastic,
+            JudgeGrade::Excellent,
+            JudgeGrade::Great,
+            JudgeGrade::Miss,
+        ];
+        let notes: Vec<_> = (0..4_000)
+            .map(|index| {
+                let error = next() % 180.0;
+                test_note(index * 2 / 3, index % 4, grades[index % 7 % 4], error)
+            })
+            .collect();
+        // Baseline x86-64 builds pick the instruction at run time, so compare
+        // the version without it to the fused library call.
+        assert_eq!(
+            format!("{:?}", note_timing_stats_with(&notes, mul_add_f32)),
+            format!("{:?}", note_timing_stats_with(&notes, f32::mul_add))
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                arrow_timing_stats_with(&notes, 0, 4, None, mul_add_f32)
+            ),
+            format!(
+                "{:?}",
+                arrow_timing_stats_with(&notes, 0, 4, None, f32::mul_add)
+            )
+        );
+        assert_eq!(
+            format!("{:?}", compute_arrow_timing_stats(&notes, 0, 4, None)),
+            format!(
+                "{:?}",
+                arrow_timing_stats_with(&notes, 0, 4, None, f32::mul_add)
+            )
+        );
+        for _ in 0..200 {
+            let samples: HistSamples = std::array::from_fn(|_| (next() % 500.0).abs().trunc());
+            let expected = smooth_hist_block_with(&samples, f32::mul_add).map(f32::to_bits);
+            assert_eq!(
+                smooth_hist_block_with(&samples, mul_add_f32).map(f32::to_bits),
+                expected
+            );
+            assert_eq!(smooth_hist_block(&samples).map(f32::to_bits), expected);
+        }
+    }
+
+    #[test]
+    fn live_timing_stats_track_the_largest_recent_error() {
+        let mut next = random_floats(0x5eed_1e55);
+        for span in [0.0, 1.0, 4.0, 180.0] {
+            let mut stats = LiveTimingStats::default();
+            let mut errors = Vec::new();
+            for index in 0..1_000 {
+                // Runs of equal and of zero errors leave ties in the ring.
+                let error = if index % 97 < 30 {
+                    0.0
+                } else {
+                    (next() % (span + 1.0)).trunc() * span
+                };
+                errors.push(error);
+                record_live_timing_stats(
+                    &mut stats,
+                    test_note(0, 0, JudgeGrade::Great, error)
+                        .result
+                        .as_ref()
+                        .unwrap(),
+                );
+                let recent = &errors[errors.len().saturating_sub(LIVE_TIMING_RECENT)..];
+                let expected = recent
+                    .iter()
+                    .fold(0.0_f32, |max, error| max.max(error.abs()));
+                assert_eq!(
+                    live_timing_stats_snapshot(&stats).recent.max_abs_ms,
+                    expected
+                );
+            }
+        }
     }
 
     #[test]
@@ -5071,3 +5307,6 @@ mod tests {
 #[cfg(test)]
 #[path = "timing_lookup_perf.rs"]
 mod lookup_perf;
+
+#[cfg(test)]
+mod step_tests;
