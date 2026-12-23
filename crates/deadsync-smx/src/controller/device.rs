@@ -171,6 +171,15 @@ impl SmxDevice {
         })
     }
 
+    /// The master version of `get_config`, without copying the configuration.
+    pub fn master_version(&self) -> Option<u8> {
+        self.is_connected().then_some(if self.send_config {
+            self.wanted_config.master_version
+        } else {
+            self.config.master_version
+        })
+    }
+
     pub fn set_config(&mut self, config: SmxConfig) {
         if !self.is_connected() {
             return;
@@ -303,20 +312,13 @@ impl SmxDevice {
     }
 
     fn handle_packets(&mut self) {
-        // Collect all packets first to avoid borrow conflict.
-        let mut packets = Vec::new();
-        let conn = self.connection.as_mut().unwrap();
-        while let Some(buf) = conn.read_packet() {
-            if !buf.is_empty() {
-                packets.push(buf);
-            }
-        }
-        for buf in packets {
-            match buf[0] {
-                b'y' => self.handle_sensor_test_response(&buf),
-                b'g' | b'G' => self.handle_config_packet(&buf),
+        while let Some(buf) = self.connection.as_mut().unwrap().read_packet() {
+            match buf.first() {
+                Some(b'y') => self.handle_sensor_test_response(&buf),
+                Some(b'g' | b'G') => self.handle_config_packet(&buf),
                 _ => {}
             }
+            self.connection.as_mut().unwrap().recycle_packet(buf);
         }
     }
 
@@ -465,12 +467,8 @@ impl SmxDevice {
             return;
         }
 
-        // Parse interleaved u16 data.
-        let mut data = Vec::with_capacity(size);
-        for i in (3..size * 2 + 3).step_by(2) {
-            let value = u16::from_le_bytes([buf[i], buf[i + 1]]);
-            data.push(value);
-        }
+        // Little-endian u16 words, each holding one bit per panel.
+        let (data, _) = buf[3..size * 2 + 3].as_chunks::<2>();
 
         let fw = self
             .connection
@@ -478,7 +476,7 @@ impl SmxDevice {
             .unwrap()
             .device_info()
             .firmware_version;
-        self.sensor_test_data = parse_sensor_test_data(&data, fw);
+        self.sensor_test_data = parse_sensor_test_data(data, fw);
         self.have_sensor_test_data = true;
         self.call_update(UpdateReason::SensorTestData);
     }
@@ -499,56 +497,82 @@ struct DetailData {
 
 const DETAIL_DATA_SIZE: usize = size_of::<DetailData>();
 
-fn parse_sensor_test_data(data: &[u16], firmware_version: u16) -> SensorTestData {
+/// Packs the even bytes of `x` into the low half.
+#[inline(always)]
+const fn even_bytes(x: u64) -> u64 {
+    let x = x & 0x00FF_00FF_00FF_00FF;
+    let x = (x | x >> 8) & 0x0000_FFFF_0000_FFFF;
+    (x | x >> 16) & 0xFFFF_FFFF
+}
+
+/// Transposes eight little-endian words: bit `j` of output byte `panel` is bit
+/// `panel` of word `j`. Bits above the ninth panel are unused.
+#[inline(always)]
+fn transpose_words(words: &[[u8; 2]; 8]) -> [u8; NUM_PANELS] {
+    let [first, second] = std::array::from_fn(|half| {
+        let bytes = words.as_flattened()[half * 8..].first_chunk();
+        u64::from_le_bytes(*bytes.expect("eight words hold two halves"))
+    });
+    // The low bytes form an 8x8 bit matrix. Swap ever larger blocks across its
+    // diagonal.
+    let mut x = even_bytes(first) | even_bytes(second) << 32;
+    for (shift, mask) in [
+        (7, 0x00AA_00AA_00AA_00AA),
+        (14, 0x0000_CCCC_0000_CCCC),
+        (28, 0x0000_0000_F0F0_F0F0),
+    ] {
+        let swap = (x ^ (x >> shift)) & mask;
+        x ^= swap ^ (swap << shift);
+    }
+    // The ninth panel is bit 0 of each high byte. The product moves those bits
+    // into the top byte in order, and no two of its terms overlap.
+    let high = even_bytes(first >> 8) | even_bytes(second >> 8) << 32;
+    let ninth = (high & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+    let mut out = [0; NUM_PANELS];
+    out[..8].copy_from_slice(&x.to_le_bytes());
+    out[8] = ninth as u8;
+    out
+}
+
+/// The low four bits as flags, lowest first.
+#[inline(always)]
+fn four_flags(bits: u8) -> [bool; 4] {
+    std::array::from_fn(|i| (bits >> i) & 1 != 0)
+}
+
+#[allow(clippy::needless_range_loop)]
+fn parse_sensor_test_data(data: &[[u8; 2]], firmware_version: u16) -> SensorTestData {
     let mut output = SensorTestData::default();
 
+    // A short report leaves the missing bits zero.
+    let mut words = [[[0u8; 2]; 8]; DETAIL_DATA_SIZE];
+    let len = data.len().min(8 * DETAIL_DATA_SIZE);
+    words.as_flattened_mut()[..len].copy_from_slice(&data[..len]);
+    // `raw[i][panel]` is byte `i` of that panel's `DetailData`. Read it in
+    // place: gathering each panel's bytes first costs more than the parsing.
+    let raw = words.each_ref().map(transpose_words);
+
     for panel in 0..NUM_PANELS {
-        // Extract bits for this panel from interleaved data.
-        let mut raw = [0u8; DETAIL_DATA_SIZE];
-        for (i, byte) in raw.iter_mut().enumerate() {
-            let mut result = 0u8;
-            for j in 0..8 {
-                let bit_index = i * 8 + j;
-                if bit_index < data.len() {
-                    result |= (((data[bit_index] >> panel) & 1) as u8) << j;
-                }
-            }
-            *byte = result;
-        }
-
-        // Parse the extracted bytes.
-        let sig1 = raw[0] & 1;
-        let sig2 = (raw[0] >> 1) & 1;
-        let sig3 = (raw[0] >> 2) & 1;
-
-        if sig1 != 0 || sig2 != 1 || sig3 != 0 {
-            output.have_data_from_panel[panel] = false;
+        // Three signature bits: 0, 1, 0.
+        let flags = raw[0][panel];
+        if flags & 0b111 != 0b010 {
             continue;
         }
         output.have_data_from_panel[panel] = true;
 
-        output.bad_sensor_input[panel][0] = (raw[0] >> 3) & 1 != 0;
-        output.bad_sensor_input[panel][1] = (raw[0] >> 4) & 1 != 0;
-        output.bad_sensor_input[panel][2] = (raw[0] >> 5) & 1 != 0;
-        output.bad_sensor_input[panel][3] = (raw[0] >> 6) & 1 != 0;
-
-        // Parse sensor values (i16 little-endian, bytes 1-8).
-        for (s, level) in output.sensor_level[panel].iter_mut().enumerate() {
-            let offset = 1 + s * 2;
-            *level = i16::from_le_bytes([raw[offset], raw[offset + 1]]);
+        // Bad sensor flags stay off for FSRs (firmware v5+, activates spuriously).
+        if firmware_version < 5 {
+            output.bad_sensor_input[panel] = four_flags(flags >> 3);
         }
+
+        // Sensor values (i16 little-endian, bytes 1-8).
+        output.sensor_level[panel] = std::array::from_fn(|s| {
+            i16::from_le_bytes([raw[1 + s * 2][panel], raw[2 + s * 2][panel]])
+        });
 
         // DIP switch and bad jumper flags (byte 9).
-        output.dip_switch_per_panel[panel] = raw[9] & 0x0F;
-        output.bad_jumper[panel][0] = (raw[9] >> 4) & 1 != 0;
-        output.bad_jumper[panel][1] = (raw[9] >> 5) & 1 != 0;
-        output.bad_jumper[panel][2] = (raw[9] >> 6) & 1 != 0;
-        output.bad_jumper[panel][3] = (raw[9] >> 7) & 1 != 0;
-
-        // Disable bad sensor flags for FSRs (firmware v5+, activates spuriously).
-        if firmware_version >= 5 {
-            output.bad_sensor_input[panel] = [false; 4];
-        }
+        output.dip_switch_per_panel[panel] = raw[9][panel] & 0x0F;
+        output.bad_jumper[panel] = four_flags(raw[9][panel] >> 4);
     }
 
     output
@@ -798,7 +822,7 @@ mod tests {
     #[test]
     fn sensor_test_signature_check() {
         // All zeros → sig2 should be 1 for valid data, so all-zero means invalid.
-        let data = vec![0u16; 80];
+        let data = [[0u8; 2]; 80];
         let result = parse_sensor_test_data(&data, 5);
         assert!(!result.have_data_from_panel.contains(&true));
     }
@@ -818,6 +842,7 @@ mod tests {
                 *word |= u16::from((raw[i / 8] >> (i % 8)) & 1) << panel;
             }
         }
+        let words = words.map(u16::to_le_bytes);
         let legacy = parse_sensor_test_data(&words, 4);
         let fsr = parse_sensor_test_data(&words, 5);
         for panel in 0..NUM_PANELS {
@@ -832,6 +857,37 @@ mod tests {
             }
             assert_eq!(legacy.bad_sensor_input[panel], [true, false, false, true]);
             assert_eq!(fsr.bad_sensor_input[panel], [false; 4]);
+        }
+    }
+
+    #[test]
+    fn transpose_matches_bit_extraction_for_every_single_bit() {
+        for word in 0..8 {
+            for bit in 0..16 {
+                let mut words = [0u16; 8];
+                words[word] = 1 << bit;
+                let expected = std::array::from_fn(|panel| {
+                    (0..8).fold(0, |byte, j| byte | ((words[j] >> panel & 1) as u8) << j)
+                });
+                assert_eq!(transpose_words(&words.map(u16::to_le_bytes)), expected);
+                let inverse = words.map(|w| (!w).to_le_bytes());
+                assert_eq!(transpose_words(&inverse), expected.map(|b: u8| !b));
+            }
+        }
+    }
+
+    #[test]
+    fn short_and_long_sensor_reports_only_use_the_expected_words() {
+        let words: [[u8; 2]; 96] =
+            std::array::from_fn(|i| (0x155u16.rotate_left(i as u32) | 0xFE00).to_le_bytes());
+        for len in 0..words.len() {
+            let mut padded = [[0; 2]; 80];
+            let used = len.min(80);
+            padded[..used].copy_from_slice(&words[..used]);
+            assert_eq!(
+                format!("{:?}", parse_sensor_test_data(&words[..len], 4)),
+                format!("{:?}", parse_sensor_test_data(&padded, 4)),
+            );
         }
     }
 

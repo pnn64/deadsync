@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 // USB device identification.
 pub const SMX_USB_VENDOR_ID: u16 = 0x2341;
 pub const SMX_USB_PRODUCT_ID: u16 = 0x8037;
@@ -62,12 +64,24 @@ pub const POLL_READ_TIMEOUT_MS: i32 = 10;
 // Serial number size in bytes (raw binary, before hex encoding).
 pub const SERIAL_SIZE: usize = 16;
 
+/// Outer LED rows use four reports, inner LEDs and configs use five.
+const BLOCK_PACKETS: usize = 5;
+
+/// Reusable storage for the packets of one ordinary multi-report command.
+#[derive(Clone)]
+pub struct PacketBlock {
+    len: usize,
+    packets: [[u8; HID_PACKET_SIZE]; BLOCK_PACKETS],
+}
+
 /// Retain packets for retry while the writer uses the same immutable data.
 /// Small sensor requests and device-info queries fit in one inline report.
 #[derive(Clone)]
 pub enum CommandPackets {
     One([u8; HID_PACKET_SIZE]),
-    Many(std::sync::Arc<[[u8; HID_PACKET_SIZE]]>),
+    Block(Arc<PacketBlock>),
+    /// Arbitrary length, for custom and firmware commands.
+    Many(Arc<[[u8; HID_PACKET_SIZE]]>),
 }
 
 impl std::ops::Deref for CommandPackets {
@@ -75,6 +89,7 @@ impl std::ops::Deref for CommandPackets {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::One(p) => std::slice::from_ref(p),
+            Self::Block(b) => &b.packets[..b.len],
             Self::Many(p) => p,
         }
     }
@@ -90,33 +105,80 @@ fn packet(flags: u8, chunk: &[u8]) -> [u8; HID_PACKET_SIZE] {
     packet
 }
 
-pub fn build_command_packets(cmd: &[u8]) -> CommandPackets {
-    if cmd.len() <= HID_MAX_PAYLOAD_SIZE {
-        return CommandPackets::One(packet(
-            PACKET_FLAG_START_OF_COMMAND | PACKET_FLAG_END_OF_COMMAND,
-            cmd,
-        ));
+/// Splits commands into HID packets, reusing the blocks of finished commands.
+pub struct PacketPool {
+    spare: Vec<Arc<PacketBlock>>,
+}
+
+impl PacketPool {
+    /// Two light frames for one pad, plus a config write and its read-back.
+    const MAX_SPARE: usize = 8;
+
+    pub fn new() -> Self {
+        Self {
+            spare: Vec::with_capacity(Self::MAX_SPARE),
+        }
     }
-    // Separate the tail even when it fills a whole packet. Only the tail
-    // needs zero padding. Fixed-size slices make the full reports cheap to copy.
-    let last = (cmd.len() - 1) / HID_MAX_PAYLOAD_SIZE;
-    let (body, tail) = cmd.split_at(last * HID_MAX_PAYLOAD_SIZE);
-    let (full, _) = body.as_chunks::<HID_MAX_PAYLOAD_SIZE>();
-    let first = packet(PACKET_FLAG_START_OF_COMMAND, &full[0]);
-    let end = packet(PACKET_FLAG_END_OF_COMMAND, tail);
-    // Outer LED rows use four reports, inner LEDs and configs use five.
-    // Keep an arbitrary-length path for custom and firmware commands.
-    use std::sync::Arc;
-    CommandPackets::Many(match &full[1..] {
-        [] => Arc::new([first, end]),
-        [a] => Arc::new([first, packet(0, a), end]),
-        [a, b] => Arc::new([first, packet(0, a), packet(0, b), end]),
-        [a, b, c] => Arc::new([first, packet(0, a), packet(0, b), packet(0, c), end]),
-        middle => std::iter::once(first)
-            .chain(middle.iter().map(|p| packet(0, p)))
-            .chain(std::iter::once(end))
-            .collect(),
-    })
+
+    pub fn build(&mut self, cmd: &[u8]) -> CommandPackets {
+        if cmd.len() <= HID_MAX_PAYLOAD_SIZE {
+            return CommandPackets::One(packet(
+                PACKET_FLAG_START_OF_COMMAND | PACKET_FLAG_END_OF_COMMAND,
+                cmd,
+            ));
+        }
+        // Separate the tail even when it fills a whole packet. Only the tail
+        // needs zero padding. Fixed-size slices make the full reports cheap to copy.
+        let last = (cmd.len() - 1) / HID_MAX_PAYLOAD_SIZE;
+        let (body, tail) = cmd.split_at(last * HID_MAX_PAYLOAD_SIZE);
+        let (full, _) = body.as_chunks::<HID_MAX_PAYLOAD_SIZE>();
+        let start = |i| {
+            if i == 0 {
+                PACKET_FLAG_START_OF_COMMAND
+            } else {
+                0
+            }
+        };
+        if last >= BLOCK_PACKETS {
+            return CommandPackets::Many(
+                full.iter()
+                    .enumerate()
+                    .map(|(i, chunk)| packet(start(i), chunk))
+                    .chain(std::iter::once(packet(PACKET_FLAG_END_OF_COMMAND, tail)))
+                    .collect(),
+            );
+        }
+        let mut block = self.take_block();
+        // The pool owns the only reference, so this never copies.
+        let out = Arc::make_mut(&mut block);
+        out.len = last + 1;
+        for (i, (out, chunk)) in out.packets.iter_mut().zip(full).enumerate() {
+            out[..3].copy_from_slice(&[HID_REPORT_COMMAND, start(i), HID_MAX_PAYLOAD_SIZE as u8]);
+            out[3..].copy_from_slice(chunk);
+        }
+        out.packets[last] = packet(PACKET_FLAG_END_OF_COMMAND, tail);
+        CommandPackets::Block(block)
+    }
+
+    fn take_block(&mut self) -> Arc<PacketBlock> {
+        // The writer can still hold a block whose command was just answered.
+        match self.spare.iter().position(|b| Arc::strong_count(b) == 1) {
+            Some(i) => self.spare.swap_remove(i),
+            None => Arc::new(PacketBlock {
+                len: 0,
+                packets: [[0; HID_PACKET_SIZE]; BLOCK_PACKETS],
+            }),
+        }
+    }
+
+    /// Keep a finished command's block for a later command.
+    pub fn recycle(&mut self, packets: CommandPackets) {
+        if let CommandPackets::Block(block) = packets
+            && self.spare.len() < Self::MAX_SPARE
+        {
+            self.spare.push(block);
+        }
+    }
 }
 
 /// Builds a device info request packet.
@@ -174,7 +236,8 @@ pub fn parse_report6(raw: &[u8]) -> Option<ParsedPacket<'_>> {
 
 /// Reassembles fragmented Report 6 packets into complete command responses.
 ///
-/// Feed it parsed fragments via `push()`. Complete packets are returned by `take_completed()`.
+/// Feed it parsed fragments via `push()`. Complete packets are returned by
+/// `drain_completed()`; hand them back through `recycle()` to reuse their storage.
 #[derive(Debug, Default)]
 pub struct PacketReassembler {
     current: Vec<u8>,
@@ -226,14 +289,26 @@ impl PacketReassembler {
     }
 
     /// Takes all completed packets out of the reassembler.
-    pub fn take_completed(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.completed)
+    pub fn drain_completed(&mut self) -> std::vec::Drain<'_, Vec<u8>> {
+        self.completed.drain(..)
+    }
+
+    /// Reuse a processed packet's storage for the next response.
+    pub fn recycle(&mut self, mut packet: Vec<u8>) {
+        if self.current.capacity() == 0 {
+            packet.clear();
+            self.current = packet;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_command_packets(cmd: &[u8]) -> CommandPackets {
+        PacketPool::new().build(cmd)
+    }
 
     #[test]
     fn single_packet_command() {
@@ -315,7 +390,7 @@ mod tests {
             host_cmd_finished: false,
         };
         reassembler.push(&fragment);
-        let completed = reassembler.take_completed();
+        let completed: Vec<_> = reassembler.drain_completed().collect();
         assert_eq!(completed, vec![vec![1, 2, 3]]);
     }
 
@@ -329,7 +404,7 @@ mod tests {
             end_of_command: false,
             host_cmd_finished: false,
         });
-        assert!(reassembler.take_completed().is_empty());
+        assert!(reassembler.drain_completed().next().is_none());
 
         reassembler.push(&ParsedPacket::Fragment {
             payload: &[3, 4],
@@ -337,7 +412,7 @@ mod tests {
             end_of_command: true,
             host_cmd_finished: false,
         });
-        let completed = reassembler.take_completed();
+        let completed: Vec<_> = reassembler.drain_completed().collect();
         assert_eq!(completed, vec![vec![1, 2, 3, 4]]);
     }
 
@@ -361,7 +436,7 @@ mod tests {
             host_cmd_finished: false,
         });
 
-        let completed = reassembler.take_completed();
+        let completed: Vec<_> = reassembler.drain_completed().collect();
         assert_eq!(completed, vec![vec![0xAA]]);
     }
 
@@ -450,7 +525,7 @@ mod tests {
         let mut reassembler = PacketReassembler::new();
         let result = reassembler.push(&ParsedPacket::DeviceInfo(&[1, 2, 3]));
         assert!(!result);
-        assert!(reassembler.take_completed().is_empty());
+        assert!(reassembler.drain_completed().next().is_none());
     }
 
     #[test]

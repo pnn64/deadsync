@@ -37,6 +37,45 @@ enum HoldFx {
     Overlay,
 }
 
+/// What one column last showed, for detecting new judgements and transitions.
+#[derive(Clone, Copy)]
+struct LaneTracker {
+    flash: f32,
+    hold_judged: f32,
+    mine: f32,
+    /// Physical press state, to release a tap overlay holding in its loop
+    /// region when the panel lifts.
+    pressed: bool,
+    engaged: bool,
+    hold_fx: HoldFx,
+}
+
+impl LaneTracker {
+    const NEW: Self = Self {
+        flash: NO_EVENT,
+        hold_judged: NO_EVENT,
+        mine: NO_EVENT,
+        pressed: false,
+        engaged: false,
+        hold_fx: HoldFx::None,
+    };
+
+    /// Whether `lane` holds nothing new, so that processing it would send no
+    /// event and leave this tracker as it is. That is nearly every frame. The
+    /// comparisons are combined first because each alone is rarely false.
+    #[inline(always)]
+    fn is_current(&self, lane: &LaneLightState) -> bool {
+        let flash = lane.tap_judgment.map_or(NO_EVENT, |j| j.at_screen_s);
+        let hold_judged = lane.hold_judgment.map_or(NO_EVENT, |j| j.at_screen_s);
+        let mine = lane.mine_at_screen_s.unwrap_or(NO_EVENT);
+        (flash == self.flash)
+            & (hold_judged == self.hold_judged)
+            & (mine == self.mine)
+            & (lane.pressed == self.pressed)
+            & (lane.engaged_hold.is_some() == self.engaged)
+    }
+}
+
 /// Owns the panel-lighting worker handle plus the per-column "last seen" trackers used to
 /// detect new judgements and hold transitions by diffing lane samples each frame.
 ///
@@ -62,14 +101,7 @@ pub struct SmxPanelDriver {
     /// Chart pad index -> physical SMX slot, resolved once per activation from the
     /// session play style and side so the per-frame loop stays branch-free.
     slot_for_pad: [usize; PADS],
-    prev_flash: [f32; MAX_COLS],
-    prev_engaged: [bool; MAX_COLS],
-    prev_hold_fx: [HoldFx; MAX_COLS],
-    prev_hold_judged: [f32; MAX_COLS],
-    prev_mine: [f32; MAX_COLS],
-    /// Physical per-column press state, to release a tap overlay holding in
-    /// its loop region when the panel lifts.
-    prev_pressed: [bool; MAX_COLS],
+    trackers: [LaneTracker; MAX_COLS],
 }
 
 impl Default for SmxPanelDriver {
@@ -83,12 +115,7 @@ impl Default for SmxPanelDriver {
             judgement_gifs: std::array::from_fn(|_| JudgementGifs::default()),
             notes_ptr: 0,
             slot_for_pad: std::array::from_fn(|pad| pad),
-            prev_flash: [NO_EVENT; MAX_COLS],
-            prev_engaged: [false; MAX_COLS],
-            prev_hold_fx: [HoldFx::None; MAX_COLS],
-            prev_hold_judged: [NO_EVENT; MAX_COLS],
-            prev_mine: [NO_EVENT; MAX_COLS],
-            prev_pressed: [false; MAX_COLS],
+            trackers: [LaneTracker::NEW; MAX_COLS],
         }
     }
 }
@@ -111,28 +138,31 @@ impl SmxPanelDriver {
         }
 
         let cols = cols_per_player.saturating_mul(num_players).min(MAX_COLS);
-        for col in 0..cols {
+        for (col, prev) in self.trackers[..cols].iter_mut().enumerate() {
+            let lane = lane_state(col);
+            if prev.is_current(&lane) {
+                continue;
+            }
             // Resolve the panel once and translate the chart pad index to the physical SMX
             // slot the player's pad sits on. The trackers below still update even when a
             // column maps to no panel, so events are consumed rather than replayed later.
             let panel = smx_panel_for_col(cols_per_player, num_players, col)
                 .map(|(pad, p)| (self.slot_for_pad[pad], p));
-            let lane = lane_state(col);
             let pressed = lane.pressed;
-            let press_edge = hold_edge(pressed, &mut self.prev_pressed[col]);
+            let press_edge = hold_edge(pressed, &mut prev.pressed);
             let released = press_edge == Some(false);
 
             // Panel lift: let a tap overlay holding in its loop region play its outro.
             // Sustains are handled below instead, by the engage/disengage edges plus
             // the press-edge tracking for the freeze/roll grace windows.
             if released
-                && self.prev_hold_fx[col] == HoldFx::None
+                && prev.hold_fx == HoldFx::None
                 && let Some((pad, p)) = panel
             {
                 self.lights.release_overlay(pad, p);
             }
 
-            if let Some(effect) = tap_event(lane.tap_judgment, &mut self.prev_flash[col])
+            if let Some(effect) = tap_event(lane.tap_judgment, &mut prev.flash)
                 && let Some((pad, p)) = panel
                 && let Some(anim) = self.judgement_gifs[pad].for_tap_effect(effect)
             {
@@ -142,7 +172,7 @@ impl SmxPanelDriver {
 
             let kind = lane.engaged_hold;
             let engaged = kind.is_some();
-            let engage_edge = hold_edge(engaged, &mut self.prev_engaged[col]);
+            let engage_edge = hold_edge(engaged, &mut prev.engaged);
             if let Some(now_engaged) = engage_edge
                 && let Some((pad, p)) = panel
             {
@@ -152,13 +182,13 @@ impl SmxPanelDriver {
                     if let Some(anim) = sustain_anim(&self.judgement_gifs[pad], kind) {
                         self.lights
                             .play_overlay(pad, p, anim.clone(), sustain_drive(kind, false));
-                        self.prev_hold_fx[col] = HoldFx::Overlay;
+                        prev.hold_fx = HoldFx::Overlay;
                     }
                 } else {
-                    if self.prev_hold_fx[col] == HoldFx::Overlay {
+                    if prev.hold_fx == HoldFx::Overlay {
                         self.lights.release_overlay(pad, p);
                     }
-                    self.prev_hold_fx[col] = HoldFx::None;
+                    prev.hold_fx = HoldFx::None;
                 }
             }
 
@@ -172,7 +202,7 @@ impl SmxPanelDriver {
             // loop start; a lift does nothing.
             if engage_edge.is_none()
                 && engaged
-                && self.prev_hold_fx[col] == HoldFx::Overlay
+                && prev.hold_fx == HoldFx::Overlay
                 && let Some((pad, p)) = panel
             {
                 if kind == Some(NoteType::Roll) {
@@ -200,8 +230,7 @@ impl SmxPanelDriver {
                 }
             }
 
-            if let Some(effect) =
-                hold_outcome_event(lane.hold_judgment, &mut self.prev_hold_judged[col])
+            if let Some(effect) = hold_outcome_event(lane.hold_judgment, &mut prev.hold_judged)
                 && let Some((pad, p)) = panel
                 && let Some(anim) = self.judgement_gifs[pad].for_hold_effect(effect)
             {
@@ -209,7 +238,7 @@ impl SmxPanelDriver {
                     .play_overlay(pad, p, anim.clone(), OverlayDrive::OneShot { pressed });
             }
 
-            if mine_event(lane.mine_at_screen_s, &mut self.prev_mine[col])
+            if mine_event(lane.mine_at_screen_s, &mut prev.mine)
                 && let Some((pad, p)) = panel
                 && let Some(anim) = &self.judgement_gifs[pad].mine
             {
@@ -347,12 +376,7 @@ impl SmxPanelDriver {
         self.gameplay_active = true;
         self.notes_ptr = notes_ptr;
         self.slot_for_pad = slot_for_pad;
-        self.prev_flash = [NO_EVENT; MAX_COLS];
-        self.prev_engaged = [false; MAX_COLS];
-        self.prev_hold_fx = [HoldFx::None; MAX_COLS];
-        self.prev_hold_judged = [NO_EVENT; MAX_COLS];
-        self.prev_mine = [NO_EVENT; MAX_COLS];
-        self.prev_pressed = [false; MAX_COLS];
+        self.trackers = [LaneTracker::NEW; MAX_COLS];
         // Always (re)send for a pad we own: entering active clears stale panel effects
         // worker-side even when the worker was already running for a background. A pad
         // that can't draw anything is released instead of held black (see `wants_pad`).

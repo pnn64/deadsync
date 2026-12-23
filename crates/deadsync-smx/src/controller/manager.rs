@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use crate::controller::connection::{self, HidEnumerator, NativeEnumerator, PollHandle};
 use crate::controller::device::{SmxDevice, SmxEvent, SmxInfo};
 use crate::controller::protocol::{
-    BYTES_PER_PAD_16, BYTES_PER_PAD_25, ENUMERATION_INTERVAL_SECONDS, LEGACY_LIGHTS_PAYLOAD_SIZE,
-    LIGHTS_FRAME_INTERVAL, LIGHTS_LEGACY_COMMAND_DELAY, NUM_PANELS, PANEL_TEST_REFRESH_SECONDS,
-    PLATFORM_STRIP_LEDS, SERIAL_SIZE, SMX_USB_PRODUCT_ID, SMX_USB_PRODUCT_STRING,
-    SMX_USB_VENDOR_ID,
+    BYTES_PER_PAD_16, BYTES_PER_PAD_25, ENUMERATION_INTERVAL_SECONDS, LEDS_PER_PANEL_16,
+    LEDS_PER_PANEL_25, LEGACY_LIGHTS_PAYLOAD_SIZE, LIGHTS_FRAME_INTERVAL,
+    LIGHTS_LEGACY_COMMAND_DELAY, NUM_PANELS, PANEL_TEST_REFRESH_SECONDS, PLATFORM_STRIP_LEDS,
+    SERIAL_SIZE, SMX_USB_PRODUCT_ID, SMX_USB_PRODUCT_STRING, SMX_USB_VENDOR_ID,
 };
 
 /// Panel-side diagnostic test modes.
@@ -25,6 +25,58 @@ struct PendingLightsCommand {
     send_at: Instant,
     pad_command: [[u8; 256]; 2], // max command size is 245 bytes
     pad_command_len: [usize; 2],
+}
+
+/// Commands per light frame: the inner LEDs, then the two outer rows.
+const FRAME_COMMANDS: usize = 3;
+
+/// Scheduled lights commands, oldest first, in fixed storage. A frame is only
+/// appended while fewer than one frame's commands are waiting.
+struct LightQueue {
+    slots: [PendingLightsCommand; 2 * FRAME_COMMANDS - 1],
+    len: usize,
+}
+
+impl LightQueue {
+    fn new() -> Self {
+        let send_at = Instant::now();
+        Self {
+            slots: std::array::from_fn(|_| PendingLightsCommand {
+                send_at,
+                pad_command: [[0; 256]; 2],
+                pad_command_len: [0; 2],
+            }),
+            len: 0,
+        }
+    }
+
+    fn pending(&self) -> &[PendingLightsCommand] {
+        &self.slots[..self.len]
+    }
+
+    fn pending_mut(&mut self) -> &mut [PendingLightsCommand] {
+        &mut self.slots[..self.len]
+    }
+
+    /// Append one frame with nothing to send to either pad yet.
+    fn push_frame(&mut self, times: [Instant; FRAME_COMMANDS]) {
+        let slots = &mut self.slots[self.len..self.len + FRAME_COMMANDS];
+        for (slot, send_at) in slots.iter_mut().zip(times) {
+            slot.send_at = send_at;
+            slot.pad_command_len = [0; 2];
+        }
+        self.len += FRAME_COMMANDS;
+    }
+
+    /// The newest frame's commands.
+    fn last_frame(&mut self) -> Option<&mut [PendingLightsCommand; FRAME_COMMANDS]> {
+        self.pending_mut().last_chunk_mut()
+    }
+
+    fn remove_sent(&mut self, count: usize) {
+        self.pending_mut().rotate_left(count);
+        self.len -= count;
+    }
 }
 
 /// Manages the lifecycle of all connected StepManiaX devices.
@@ -89,7 +141,7 @@ struct ManagerState {
     last_panel_test_sent_at: Option<Instant>,
 
     // Lights command queue.
-    pending_lights: Vec<PendingLightsCommand>,
+    pending_lights: LightQueue,
     delay_lights_until: Option<Instant>,
 
     // Input state tracking for change detection.
@@ -160,7 +212,7 @@ impl SmxManager {
             panel_test_mode: PanelTestMode::Off,
             last_sent_panel_test_mode: PanelTestMode::Off,
             last_panel_test_sent_at: None,
-            pending_lights: Vec::new(),
+            pending_lights: LightQueue::new(),
             delay_lights_until: None,
             last_input_state: [0; 2],
             always_fire_input: false,
@@ -260,7 +312,7 @@ impl SmxManager {
             return;
         }
         let mut state = self.shared.state.lock().unwrap();
-        for cmd in &mut state.pending_lights {
+        for cmd in state.pending_lights.pending_mut() {
             cmd.pad_command_len[pad] = 0;
         }
         if let Some(conn) = state.devices[pad].connection_mut() {
@@ -343,10 +395,7 @@ impl SmxManager {
             if !device.is_connected() {
                 continue;
             }
-            let Some(config) = device.get_config() else {
-                continue;
-            };
-            if config.master_version < 4 {
+            if device.master_version().is_none_or(|version| version < 4) {
                 continue;
             }
             let offset = pad * PLATFORM_STRIP_LEDS * 3;
@@ -661,7 +710,7 @@ fn main_thread_loop(shared: Arc<ManagerShared>) {
                     .connection()
                     .is_some_and(|c| c.has_unsent_lights())
             });
-            if !lights_gated && let Some(next) = state.pending_lights.first() {
+            if !lights_gated && let Some(next) = state.pending_lights.pending().first() {
                 let until = next.send_at.saturating_duration_since(Instant::now());
                 let ms = until.as_millis() as u64 + 1;
                 wait = wait.min(ms);
@@ -980,158 +1029,120 @@ fn update_panel_test_mode(state: &mut ManagerState) {
 
 // ─── Lights ──────────────────────────────────────────────────────────────────
 
-// Each enabled pad receives three commands. The first carries the
-// inner 9 LEDs (black for a 16-LED source), then two outer 8-LED rows.
-type LightCommands = ([[[u8; 256]; 2]; 3], [[usize; 2]; 3]);
-
-fn pack_lights(light_data: &[u8], pads: [bool; 2]) -> LightCommands {
-    let mut cmds = [[[0; 256]; 2]; 3];
-    let mut lens = [[0; 2]; 3];
-    let stride = light_data.len() / 2;
-    let per_panel = stride / NUM_PANELS;
-    let [inner, top, bottom] = &mut cmds;
-    for (pad, enabled) in pads.into_iter().enumerate() {
-        if !enabled {
-            continue;
-        }
-        let data = &light_data[pad * stride..(pad + 1) * stride];
-        for (p, pixels) in data.chunks_exact(per_panel).enumerate() {
-            let row = 1 + p * 24;
-            scale_into(&mut top[pad][row..row + 24], &pixels[..24]);
-            scale_into(&mut bottom[pad][row..row + 24], &pixels[24..48]);
-            if per_panel == 75 {
-                let base = 1 + p * 27;
-                scale_into(&mut inner[pad][base..base + 27], &pixels[48..]);
-            }
-        }
-        for (i, (cmd, id, n)) in [
-            (&mut inner[pad], b'4', 27),
-            (&mut top[pad], b'2', 24),
-            (&mut bottom[pad], b'3', 24),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            cmd[0] = id;
-            cmd[1 + NUM_PANELS * n] = b'\n';
-            lens[i][pad] = 2 + NUM_PANELS * n;
-        }
-    }
-    (cmds, lens)
-}
-
+/// `(c as f32 * LED_COLOR_SCALE) as u8`, in 16-bit steps that vectorize.
 #[inline]
-fn scale_into(out: &mut [u8], input: &[u8]) {
-    const TABLE: [u8; 256] = {
-        let mut values = [0; 256];
-        let mut i = 0;
-        while i < 256 {
-            values[i] = super::lights::scale_color(i as u8);
-            i += 1;
+const fn scale_led(c: u8) -> u8 {
+    const FACTOR: u32 = (super::protocol::LED_COLOR_SCALE * 65536.0) as u32;
+    ((c as u32 * FACTOR) >> 16) as u8
+}
+
+const _: () = {
+    let mut c = 0;
+    while c < 256 {
+        assert!(scale_led(c as u8) == super::lights::scale_color(c as u8));
+        c += 1;
+    }
+};
+
+/// Start one lights command: its ID, `N` bytes for each panel, and a newline.
+/// Returns the panel bytes, which the caller must fill.
+#[inline(always)]
+fn start_command<const N: usize>(
+    slot: &mut PendingLightsCommand,
+    pad: usize,
+    id: u8,
+) -> &mut [[u8; N]] {
+    let len = 2 + NUM_PANELS * N;
+    slot.pad_command_len[pad] = len;
+    let cmd = &mut slot.pad_command[pad][..len];
+    cmd[0] = id;
+    cmd[len - 1] = b'\n';
+    cmd[1..len - 1].as_chunks_mut().0
+}
+
+/// Fill one pad's three commands from its `LED_BYTES` bytes per panel.
+#[inline]
+fn pack_pad<const LED_BYTES: usize>(
+    data: &[u8],
+    frame: &mut [PendingLightsCommand; FRAME_COMMANDS],
+    pad: usize,
+    inner: bool,
+) {
+    let mut scaled = [[0; LED_BYTES]; NUM_PANELS];
+    for (dst, &src) in scaled.as_flattened_mut().iter_mut().zip(data) {
+        *dst = scale_led(src);
+    }
+    let [inner_cmd, top, bottom] = frame;
+    if inner {
+        // The inner 9 LEDs, black for a 16-LED source.
+        let out = start_command::<27>(inner_cmd, pad, b'4');
+        if LED_BYTES == LEDS_PER_PANEL_25 * 3 {
+            for (out, panel) in out.iter_mut().zip(&scaled) {
+                out.copy_from_slice(&panel[48..]);
+            }
+        } else {
+            out.fill([0; 27]);
         }
-        values
-    };
-    for (dst, &src) in out.iter_mut().zip(input) {
-        *dst = TABLE[usize::from(src)]
+    } else {
+        inner_cmd.pad_command_len[pad] = 0;
+    }
+    // Two outer 8-LED rows.
+    let top = start_command::<24>(top, pad, b'2');
+    let bottom = start_command::<24>(bottom, pad, b'3');
+    for ((top, bottom), panel) in top.iter_mut().zip(bottom).zip(&scaled) {
+        top.copy_from_slice(&panel[..24]);
+        bottom.copy_from_slice(&panel[24..48]);
     }
 }
 
-#[allow(clippy::needless_range_loop)]
 /// Builds and queues the lights commands for the pads selected by `pads`.
 ///
-/// A deselected pad keeps `cmd_lens` at zero, which becomes `pad_command_len == 0`
-/// on the queued frame; `send_pending_lights` skips any pad whose length is zero,
-/// so nothing reaches it and its firmware auto-lighting resumes. The selected pad's
-/// commands still share the frame, keeping the two pads in phase.
+/// A deselected pad's `pad_command_len` stays at zero on the queued frame;
+/// `send_pending_lights` skips any pad whose length is zero, so nothing reaches
+/// it and its firmware auto-lighting resumes. The selected pad's commands still
+/// share the frame, keeping the two pads in phase.
 fn set_lights_inner(state: &mut ManagerState, light_data: &[u8], pads: [bool; 2]) {
     if state.panel_test_mode != PanelTestMode::Off {
         return;
     }
 
+    let stride = light_data.len() / 2;
     if light_data.len() != 2 * BYTES_PER_PAD_16 && light_data.len() != 2 * BYTES_PER_PAD_25 {
         return;
     }
-    let (cmds, cmd_lens) = pack_lights(light_data, pads);
+    let versions = state.devices.each_ref().map(SmxDevice::master_version);
 
     // Rate limiting: replace last 3 pending if full, otherwise append.
-    let now = Instant::now();
-
-    if state.pending_lights.len() < 3 {
-        let send_at = state.delay_lights_until.unwrap_or(now).max(now);
-
-        let mut is_v4 = false;
-        let mut any_connected = false;
-        let mut has_config = [false; 2];
-        let mut configs = [None, None];
-        for pad in 0..2 {
-            if let Some(cfg) = state.devices[pad].get_config() {
-                has_config[pad] = true;
-                any_connected = true;
-                if cfg.master_version >= 4 {
-                    is_v4 = true;
-                }
-                configs[pad] = Some(cfg);
-            }
-        }
-
-        if !any_connected {
+    if state.pending_lights.len < FRAME_COMMANDS {
+        if versions == [None; 2] {
             return;
         }
-
-        let mut times = [send_at; 3];
+        let now = Instant::now();
+        let send_at = state.delay_lights_until.unwrap_or(now).max(now);
+        let mut times = [send_at; FRAME_COMMANDS];
+        let is_v4 = versions.iter().flatten().any(|&version| version >= 4);
         if !is_v4 {
-            times[1] = send_at;
             times[2] = send_at + Duration::from_secs_f64(LIGHTS_LEGACY_COMMAND_DELAY);
         }
-
         state.delay_lights_until = Some(send_at + Duration::from_secs_f64(LIGHTS_FRAME_INTERVAL));
+        state.pending_lights.push_frame(times);
+    }
 
-        for time in times {
-            state.pending_lights.push(PendingLightsCommand {
-                send_at: time,
-                pad_command: [[0; 256]; 2],
-                pad_command_len: [0; 2],
-            });
-        }
-
-        let base = state.pending_lights.len() - 3;
-        for pad in 0..2 {
-            if !has_config[pad] {
-                continue;
+    let Some(frame) = state.pending_lights.last_frame() else {
+        return;
+    };
+    for (pad, data) in light_data.chunks_exact(stride).enumerate() {
+        let Some(version) = versions[pad] else {
+            continue;
+        };
+        if !pads[pad] {
+            for cmd in &mut *frame {
+                cmd.pad_command_len[pad] = 0;
             }
-            let master_v = configs[pad].map_or(0, |c| c.master_version);
-            if master_v >= 4 {
-                state.pending_lights[base].pad_command[pad][..cmd_lens[0][pad]]
-                    .copy_from_slice(&cmds[0][pad][..cmd_lens[0][pad]]);
-                state.pending_lights[base].pad_command_len[pad] = cmd_lens[0][pad];
-            }
-            state.pending_lights[base + 1].pad_command[pad][..cmd_lens[1][pad]]
-                .copy_from_slice(&cmds[1][pad][..cmd_lens[1][pad]]);
-            state.pending_lights[base + 1].pad_command_len[pad] = cmd_lens[1][pad];
-            state.pending_lights[base + 2].pad_command[pad][..cmd_lens[2][pad]]
-                .copy_from_slice(&cmds[2][pad][..cmd_lens[2][pad]]);
-            state.pending_lights[base + 2].pad_command_len[pad] = cmd_lens[2][pad];
-        }
-    } else {
-        // Replace last 3.
-        let base = state.pending_lights.len() - 3;
-        for pad in 0..2 {
-            let Some(cfg) = state.devices[pad].get_config() else {
-                continue;
-            };
-            if cfg.master_version >= 4 {
-                state.pending_lights[base].pad_command[pad][..cmd_lens[0][pad]]
-                    .copy_from_slice(&cmds[0][pad][..cmd_lens[0][pad]]);
-                state.pending_lights[base].pad_command_len[pad] = cmd_lens[0][pad];
-            } else {
-                state.pending_lights[base].pad_command_len[pad] = 0;
-            }
-            state.pending_lights[base + 1].pad_command[pad][..cmd_lens[1][pad]]
-                .copy_from_slice(&cmds[1][pad][..cmd_lens[1][pad]]);
-            state.pending_lights[base + 1].pad_command_len[pad] = cmd_lens[1][pad];
-            state.pending_lights[base + 2].pad_command[pad][..cmd_lens[2][pad]]
-                .copy_from_slice(&cmds[2][pad][..cmd_lens[2][pad]]);
-            state.pending_lights[base + 2].pad_command_len[pad] = cmd_lens[2][pad];
+        } else if stride == BYTES_PER_PAD_25 {
+            pack_pad::<{ LEDS_PER_PANEL_25 * 3 }>(data, frame, pad, version >= 4);
+        } else {
+            pack_pad::<{ LEDS_PER_PANEL_16 * 3 }>(data, frame, pad, version >= 4);
         }
     }
 }
@@ -1155,11 +1166,10 @@ fn send_pending_lights(state: &mut ManagerState) {
     let now = Instant::now();
     let mut consumed = 0;
 
-    while consumed < state.pending_lights.len() {
-        if state.pending_lights[consumed].send_at > now {
+    for cmd in state.pending_lights.pending() {
+        if cmd.send_at > now {
             break;
         }
-        let cmd = &state.pending_lights[consumed];
         for pad in 0..2 {
             if cmd.pad_command_len[pad] > 0
                 && let Some(conn) = state.devices[pad].connection_mut()
@@ -1171,7 +1181,7 @@ fn send_pending_lights(state: &mut ManagerState) {
     }
 
     if consumed > 0 {
-        state.pending_lights.drain(..consumed);
+        state.pending_lights.remove_sent(consumed);
     }
 }
 

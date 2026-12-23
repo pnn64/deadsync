@@ -98,10 +98,10 @@ impl PadSize {
     }
 }
 
-/// A decoded full-pad background animation: one frame sequence per panel,
-/// shared frame timing, and the loop point.
+/// A decoded full-pad background animation: every panel of each frame, frame
+/// timing, and the loop point.
 pub struct FullPadAnim {
-    pub panels: [Vec<PanelFrame>; PANELS],
+    pub frames: Vec<[PanelFrame; PANELS]>,
     /// Per-frame display time in seconds (realtime playback).
     pub durations: Vec<f32>,
     /// Frame index playback returns to after the last frame.
@@ -199,17 +199,22 @@ fn push_unique_by_bpm(merged: &mut Vec<BackgroundVariant>, source: &[BackgroundV
 /// grayscale source art.
 #[must_use]
 pub fn tint_full_pad(anim: &FullPadAnim, target_rgb: [u8; 3]) -> FullPadAnim {
-    let tint_frame = |frame: &PanelFrame| -> PanelFrame {
+    // Repeating the target per byte turns the tint into one plain byte loop.
+    let mut target = [[0; PANEL_RGB_BYTES]; PANELS];
+    target
+        .as_flattened_mut()
+        .as_chunks_mut::<3>()
+        .0
+        .fill(target_rgb);
+    let tint_frame = |frame: &[PanelFrame; PANELS]| {
         let mut out = *frame;
-        for px in out.as_chunks_mut::<3>().0 {
-            px[0] = tint_channel(px[0], target_rgb[0]);
-            px[1] = tint_channel(px[1], target_rgb[1]);
-            px[2] = tint_channel(px[2], target_rgb[2]);
+        for (px, &target) in out.as_flattened_mut().iter_mut().zip(target.as_flattened()) {
+            *px = tint_channel(*px, target);
         }
         out
     };
     FullPadAnim {
-        panels: std::array::from_fn(|i| anim.panels[i].iter().map(tint_frame).collect()),
+        frames: anim.frames.iter().map(tint_frame).collect(),
         durations: anim.durations.clone(),
         loop_frame: anim.loop_frame,
         beats_per_loop: anim.beats_per_loop,
@@ -217,10 +222,12 @@ pub fn tint_full_pad(anim: &FullPadAnim, target_rgb: [u8; 3]) -> FullPadAnim {
 }
 
 /// Exact integer equivalent of `round(source * target / 255)`. Since 255 is
-/// odd, the rational result can never land exactly on a half-integer.
+/// odd, the rational result can never land exactly on a half-integer. The shifts
+/// are an exact division by 255 for every 16-bit product.
 #[inline]
 const fn tint_channel(source: u8, target: u8) -> u8 {
-    ((source as u16 * target as u16 + 127) / 255) as u8
+    let product = source as u16 * target as u16 + 127;
+    ((product + 1 + (product >> 8)) >> 8) as u8
 }
 
 /// Exponent for `saturate_for_leds`. 2.2 undoes standard sRGB encoding;
@@ -300,6 +307,15 @@ impl<'a> PixelView<'a> {
     fn get_pixel(self, x: u32, y: u32) -> [u8; 4] {
         self.pixels[y as usize * self.width + x as usize]
     }
+
+    /// `N` pixels of row `y`, starting at `x`.
+    #[inline]
+    fn row<const N: usize>(self, x: u32, y: u32) -> &'a [[u8; 4]; N] {
+        let start = y as usize * self.width + x as usize;
+        self.pixels[start..]
+            .first_chunk()
+            .expect("sampled block lies inside the image")
+    }
 }
 
 pub(crate) fn is_marked(img: PixelView<'_>, x: u32, marker_y: u32) -> bool {
@@ -313,19 +329,24 @@ pub(crate) fn is_marked(img: PixelView<'_>, x: u32, marker_y: u32) -> bool {
 /// even/even pixels (outer 4x4) then the 9 odd/odd pixels (inner 3x3).
 fn sample_block_25(img: PixelView<'_>, bx: u32, by: u32) -> PanelFrame {
     let mut out = [0u8; PANEL_RGB_BYTES];
-    for dy in 0..4u32 {
-        for dx in 0..4u32 {
-            let led = (dy * 4 + dx) as usize;
-            let px = img.get_pixel(bx + dx * 2, by + dy * 2);
-            out[led * 3..led * 3 + 3].copy_from_slice(&px[..3]);
-        }
+    let (outer, inner) = out.as_chunks_mut::<3>().0.split_at_mut(16);
+    for (leds, y) in outer
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip((by..).step_by(2))
+    {
+        let row = img.row::<7>(bx, y);
+        *leds = [row[0], row[2], row[4], row[6]].map(|[r, g, b, _]| [r, g, b]);
     }
-    for dy in 0..3u32 {
-        for dx in 0..3u32 {
-            let led = 16 + (dy * 3 + dx) as usize;
-            let px = img.get_pixel(bx + dx * 2 + 1, by + dy * 2 + 1);
-            out[led * 3..led * 3 + 3].copy_from_slice(&px[..3]);
-        }
+    for (leds, y) in inner
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip((by + 1..).step_by(2))
+    {
+        let row = img.row::<7>(bx, y);
+        *leds = [row[1], row[3], row[5]].map(|[r, g, b, _]| [r, g, b]);
     }
     out
 }
@@ -334,12 +355,9 @@ fn sample_block_25(img: PixelView<'_>, bx: u32, by: u32) -> PanelFrame {
 /// (LEDs 16..25) stay black; the pad's inner LEDs simply stay off.
 fn sample_block_16(img: PixelView<'_>, bx: u32, by: u32) -> PanelFrame {
     let mut out = [0u8; PANEL_RGB_BYTES];
-    for dy in 0..4u32 {
-        for dx in 0..4u32 {
-            let led = (dy * 4 + dx) as usize;
-            let px = img.get_pixel(bx + dx, by + dy);
-            out[led * 3..led * 3 + 3].copy_from_slice(&px[..3]);
-        }
+    let outer = &mut out.as_chunks_mut::<3>().0[..16];
+    for (leds, y) in outer.as_chunks_mut::<4>().0.iter_mut().zip(by..) {
+        *leds = img.row::<4>(bx, y).map(|[r, g, b, _]| [r, g, b]);
     }
     out
 }
@@ -383,28 +401,26 @@ pub fn decode_full_pad(data: &[u8]) -> Result<(FullPadAnim, PadSize), &'static s
     let (w, h) = frames.dimensions();
     let size = full_pad_size(w, h).ok_or("a full-pad GIF must be 23x24 or 14x15")?;
     let mut loop_frame = None;
-    let mut panels: [Vec<PanelFrame>; PANELS] = std::array::from_fn(|_| Vec::new());
+    let mut pad_frames = Vec::new();
     let mut durations = Vec::new();
     while let Some(frame) = frames.next_frame().ok().flatten() {
         let img = PixelView::new(frame.rgba, w);
         if loop_frame.is_none() && is_marked(img, 0, h - 1) {
             loop_frame = Some(durations.len());
         }
-        for (panel, samples) in panels.iter_mut().enumerate() {
-            samples.push(sample_full_pad_panel(img, panel, size));
-        }
+        pad_frames.push(std::array::from_fn(|panel| {
+            sample_full_pad_panel(img, panel, size)
+        }));
         durations.push(frame_duration(frame.control.map_or(0, |control| control.delay)));
     }
     if durations.is_empty() {
         return Err("the GIF has no frames");
     }
-    for samples in &mut panels {
-        samples.shrink_to_fit();
-    }
+    pad_frames.shrink_to_fit();
     durations.shrink_to_fit();
     Ok((
         FullPadAnim {
-            panels,
+            frames: pad_frames,
             durations,
             loop_frame: loop_frame.unwrap_or(0),
             beats_per_loop: None,
@@ -1024,7 +1040,7 @@ pub fn load_scoped_background(dir: &Path, role: &str, size: PadSize) -> Vec<Back
     let mut other: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if !entry_is_file(&entry, &path) {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -1068,6 +1084,23 @@ pub fn load_scoped_background(dir: &Path, role: &str, size: PadSize) -> Vec<Back
         }
     }
     variants
+}
+
+/// `path.is_file()` for a directory entry. The listing already holds the type,
+/// so only a link costs another file-system query.
+fn entry_is_file(entry: &fs::DirEntry, path: &Path) -> bool {
+    match entry.file_type() {
+        Ok(kind) if !kind.is_symlink() => kind.is_file(),
+        _ => path.is_file(),
+    }
+}
+
+/// `path.is_dir()` for a directory entry; see `entry_is_file`.
+fn entry_is_dir(entry: &fs::DirEntry, path: &Path) -> bool {
+    match entry.file_type() {
+        Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+        _ => path.is_dir(),
+    }
 }
 
 /// Read a GIF file and parse its stem; logs and yields `None` on unreadable
@@ -1165,7 +1198,7 @@ fn load_pack_meta(dir: &Path) -> HashMap<String, PackMeta> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir()
+            if entry_is_dir(&entry, &path)
                 && let Some(pack) = path.file_name().and_then(|n| n.to_str())
             {
                 let ini_path = path.join("gifpack.ini");
@@ -1190,7 +1223,7 @@ pub fn discover_packs(tree: &Path) -> Vec<String> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir()
+            if entry_is_dir(&entry, &path)
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && name != DEFAULT_PACK
             {
@@ -1213,7 +1246,7 @@ fn for_each_gif(dir: &Path, group: &str, mut visit: impl FnMut(&str, &Path)) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir()
+        if entry_is_dir(&entry, &path)
             && let Some(pack) = path.file_name().and_then(|n| n.to_str())
         {
             let pack = pack.to_owned();
@@ -1232,7 +1265,7 @@ fn visit_pack(dir: &Path, pack: &str, visit: &mut impl FnMut(&str, &Path)) {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-        if path.is_file() && is_gif {
+        if is_gif && entry_is_file(&entry, &path) {
             visit(pack, &path);
         }
     }
@@ -1436,7 +1469,7 @@ mod tests {
         let gif = encode_gif((23, 24), &[([0, 0, 0], 100), ([255, 0, 0], 100)]);
         let (anim, _) = decode_full_pad(&gif).unwrap();
         assert_eq!(anim.loop_frame, 1);
-        assert_eq!(anim.panels[0].len(), 2);
+        assert_eq!(anim.frames.len(), 2);
     }
 
     #[test]
@@ -1532,7 +1565,7 @@ mod tests {
 
     fn dummy_full_pad() -> Arc<FullPadAnim> {
         Arc::new(FullPadAnim {
-            panels: std::array::from_fn(|_| vec![[0u8; PANEL_RGB_BYTES]]),
+            frames: vec![[[0u8; PANEL_RGB_BYTES]; PANELS]],
             durations: vec![1.0 / 30.0],
             loop_frame: 0,
             beats_per_loop: None,
@@ -2016,24 +2049,34 @@ mod tests {
     }
 
     #[test]
+    fn tint_channel_rounds_to_nearest_for_every_input() {
+        for source in 0..=u8::MAX {
+            for target in 0..=u8::MAX {
+                let expected = (f64::from(source) * f64::from(target) / 255.0).round();
+                assert_eq!(f64::from(tint_channel(source, target)), expected);
+            }
+        }
+    }
+
+    #[test]
     fn tint_full_pad_multiplies_channels_by_target_color() {
         // Panel 0, frame 0: white, mid-gray, black (rest of the panel unused/zeroed).
         let mut frame = [0u8; PANEL_RGB_BYTES];
         frame[0..9].copy_from_slice(&[255, 255, 255, 128, 128, 128, 0, 0, 0]);
         let anim = FullPadAnim {
-            panels: std::array::from_fn(|i| {
+            frames: vec![std::array::from_fn(|i| {
                 if i == 0 {
-                    vec![frame]
+                    frame
                 } else {
-                    vec![[0u8; PANEL_RGB_BYTES]]
+                    [0u8; PANEL_RGB_BYTES]
                 }
-            }),
+            })],
             durations: vec![1.0 / 30.0],
             loop_frame: 0,
             beats_per_loop: None,
         };
         let tinted = tint_full_pad(&anim, [200, 100, 50]);
-        let px = tinted.panels[0][0];
+        let px = tinted.frames[0][0];
         // White -> exact target color.
         assert_eq!(&px[0..3], &[200, 100, 50]);
         // Mid-gray -> roughly half the target color.

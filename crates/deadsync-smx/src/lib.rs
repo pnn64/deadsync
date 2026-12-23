@@ -118,48 +118,114 @@ pub(crate) fn apply_brightness(frame: &mut [u8], pct: [u8; 2]) {
     }
 }
 
-/// Worker-owned brightness lookup for the fixed 0..=255 channel domain.
+/// Worker-owned brightness scaling for the fixed 0..=255 channel domain.
 ///
 /// Thread-safety: single-threaded inside the SMX light worker. Lifetime: one
-/// worker session. Capacity: two fixed 256-byte tables. Warmup: rebuilt on the
-/// first dimmed frame and only when a slot's configured percentage changes.
-/// Miss behavior: 256 bounded byte conversions on the worker, never the game
-/// thread. Eviction: direct replacement of one slot table. Destruction: worker
-/// shutdown. Worst-case work is 512 conversions for a two-slot setting change;
-/// stable frames perform indexed byte loads only.
+/// worker session. A slot is rebuilt only when its configured percentage
+/// changes. Stable frames use the multiplier, which vectorizes; the table is the
+/// reference it was checked against and the fallback if none fits.
 struct BrightnessScale {
-    pct: [u8; 2],
-    table: [[u8; 256]; 2],
+    slots: [SlotScale; 2],
 }
 
-impl BrightnessScale {
+struct SlotScale {
+    pct: u8,
+    multiplier: Option<Multiplier>,
+    table: [u8; 256],
+}
+
+/// Fixed-point form of one brightness factor.
+#[derive(Clone, Copy)]
+struct Multiplier {
+    factor: u16,
+    /// About one half in units of 1/256, so truncation rounds to nearest.
+    bias: u16,
+}
+
+impl Multiplier {
+    #[inline(always)]
+    const fn scale(self, value: u8) -> u8 {
+        // `value * factor / 256`, one factor byte at a time. No step exceeds 16
+        // bits, which is what lets the loop use 16-bit vector lanes.
+        let value = value as u16;
+        let scaled = value * (self.factor >> 8) + ((value * (self.factor & 0xFF)) >> 8);
+        ((scaled + self.bias) >> 8) as u8
+    }
+
+    /// Search the few constants next to the exact factor for one that
+    /// reproduces the whole table.
+    fn find(factor: f32, table: &[u8; 256]) -> Option<Self> {
+        let nearest = (factor * 65536.0).round() as i32;
+        for bias in [0, -1, 1, -2, 2, -3, 3] {
+            for delta in [0, -1, 1, -2, 2, -3, 3] {
+                let Ok(factor) = u16::try_from(nearest + delta) else {
+                    continue;
+                };
+                let candidate = Self {
+                    factor,
+                    bias: (128 + bias) as u16,
+                };
+                let mut matches = true;
+                for (value, &scaled) in table.iter().enumerate() {
+                    matches &= candidate.scale(value as u8) == scaled;
+                }
+                if matches {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl SlotScale {
     const UNSET: u8 = u8::MAX;
 
     const fn new() -> Self {
         Self {
-            pct: [Self::UNSET; 2],
-            table: [[0; 256]; 2],
+            pct: Self::UNSET,
+            multiplier: None,
+            table: [0; 256],
         }
     }
 
-    fn apply(&mut self, frame: &mut [u8], pct: [u8; 2]) {
-        let half = frame.len() / 2;
-        for slot in 0..2 {
-            let pct = pct[slot].min(100);
-            if self.pct[slot] != pct {
-                let factor = brightness_factor(pct);
-                for (value, scaled) in self.table[slot].iter_mut().enumerate() {
-                    *scaled = (value as f32).mul_add(factor, 0.5) as u8;
-                }
-                self.pct[slot] = pct;
-            }
-            let range = slot * half..(slot + 1) * half;
-            match pct {
-                0 => frame[range].fill(0),
-                100 => {}
-                _ => {
-                    for value in &mut frame[range] {
-                        *value = self.table[slot][usize::from(*value)];
+    fn set(&mut self, pct: u8) {
+        if self.pct == pct {
+            return;
+        }
+        let factor = brightness_factor(pct);
+        for (value, scaled) in self.table.iter_mut().enumerate() {
+            // An f64 holds the product and sum exactly, so this rounds once,
+            // like `f32::mul_add`, without a library call.
+            *scaled = (value as f64 * f64::from(factor) + 0.5) as f32 as u8;
+        }
+        self.multiplier = Multiplier::find(factor, &self.table);
+        self.pct = pct;
+    }
+}
+
+impl BrightnessScale {
+    const fn new() -> Self {
+        Self {
+            slots: [SlotScale::new(), SlotScale::new()],
+        }
+    }
+
+    /// Write `src` scaled to `pct` percent into `dst`.
+    fn scale<const N: usize>(&mut self, slot: usize, pct: u8, src: &[u8; N], dst: &mut [u8; N]) {
+        match pct.min(100) {
+            0 => dst.fill(0),
+            100 => *dst = *src,
+            pct => {
+                let scale = &mut self.slots[slot];
+                scale.set(pct);
+                if let Some(multiplier) = scale.multiplier {
+                    for (dst, &src) in dst.iter_mut().zip(src) {
+                        *dst = multiplier.scale(src);
+                    }
+                } else {
+                    for (dst, &src) in dst.iter_mut().zip(src) {
+                        *dst = scale.table[usize::from(src)];
                     }
                 }
             }
@@ -1364,6 +1430,24 @@ mod tests {
             super::platform_light_colors_from_srgb([pink; 2]),
             [Some([255, 24, 53]); 2]
         );
+    }
+
+    #[test]
+    fn brightness_multiplier_and_table_match_float_scaling() {
+        let src: [u8; 256] = std::array::from_fn(|value| value as u8);
+        let mut scale = super::BrightnessScale::new();
+        for pct in 0..=u8::MAX {
+            let mut expected = src;
+            apply_brightness(&mut expected, [pct, pct]);
+            for slot in 0..2 {
+                let mut actual = [0xAA; 256];
+                scale.scale(slot, pct, &src, &mut actual);
+                assert_eq!(actual, expected, "{pct}% through the multiplier");
+                scale.slots[slot].multiplier = None;
+                scale.scale(slot, pct, &src, &mut actual);
+                assert_eq!(actual, expected, "{pct}% through the table");
+            }
+        }
     }
 
     #[test]

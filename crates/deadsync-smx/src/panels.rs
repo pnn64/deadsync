@@ -19,6 +19,7 @@
 //! black LEDs reveal the background, not the press feedback).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -162,6 +163,9 @@ struct PanelState {
 /// the full both-pads RGB frame each tick.
 pub struct PanelFx {
     panels: [[PanelState; PANELS]; PADS],
+    /// Bit `panel` is set while that panel may have an overlay. `tick` skips the
+    /// others, which only show the background.
+    busy: [u16; PADS],
     backgrounds: [Option<Background>; PADS],
     /// Latest song beat position, used by a `BeatLocked` background.
     beat: f32,
@@ -190,6 +194,7 @@ impl PanelFx {
     pub fn new() -> Self {
         Self {
             panels: std::array::from_fn(|_| std::array::from_fn(|_| PanelState::default())),
+            busy: [0; PADS],
             backgrounds: std::array::from_fn(|_| None),
             beat: 0.0,
             prev_beat: 0.0,
@@ -243,6 +248,7 @@ impl PanelFx {
     ) {
         if let Some(p) = self.panel_mut(pad, panel) {
             start_overlay(&mut p.overlay, anim, drive);
+            self.busy[pad] |= 1 << panel;
         }
     }
 
@@ -257,6 +263,7 @@ impl PanelFx {
     ) {
         if let Some(p) = self.panel_mut(pad, panel) {
             start_overlay(&mut p.press_overlay, anim, drive);
+            self.busy[pad] |= 1 << panel;
         }
     }
 
@@ -282,6 +289,7 @@ impl PanelFx {
     /// (re)entering active lighting on a screen.
     pub fn clear_panels(&mut self) {
         self.panels = std::array::from_fn(|_| std::array::from_fn(|_| PanelState::default()));
+        self.busy = [0; PADS];
     }
 
     /// Full reset: every per-panel effect plus all backgrounds. Used when
@@ -295,6 +303,7 @@ impl PanelFx {
     pub fn clear_panels_for_pad(&mut self, pad: usize) {
         if pad < PADS {
             self.panels[pad] = std::array::from_fn(|_| PanelState::default());
+            self.busy[pad] = 0;
         }
     }
 
@@ -314,24 +323,30 @@ impl PanelFx {
     pub fn tick(&mut self, dt_s: f32) -> &[u8; FRAME_BYTES] {
         let dt = dt_s.max(0.0);
         self.update_beat_rate(dt);
-        let mut bg_frames = [None::<usize>; PADS];
-        for (frame, background) in bg_frames.iter_mut().zip(&mut self.backgrounds) {
-            *frame = advance_background(background, self.beat, self.beat_rate, dt);
-        }
-        for (pad, bg_frame) in bg_frames.into_iter().enumerate() {
+        let (pads, _) = self.frame.as_chunks_mut::<BYTES_PER_PAD>();
+        for (pad, out) in pads.iter_mut().enumerate() {
+            let bg_frame =
+                advance_background(&mut self.backgrounds[pad], self.beat, self.beat_rate, dt);
             // Background ownership and blackout are shared by all nine panels.
             let background = if self.blackout[pad] {
                 None
             } else {
-                bg_frame
-                    .and_then(|frame| self.backgrounds[pad].as_ref().map(|bg| (&bg.anim, frame)))
+                bg_frame.and_then(|frame| {
+                    self.backgrounds[pad]
+                        .as_ref()
+                        .map(|bg| &bg.anim.frames[frame])
+                })
             };
-            let out = &mut self.frame[pad * BYTES_PER_PAD..(pad + 1) * BYTES_PER_PAD];
-            for (panel, (p, out)) in self.panels[pad]
-                .iter_mut()
-                .zip(out.as_chunks_mut::<{ LEDS_PER_PANEL * 3 }>().0)
-                .enumerate()
-            {
+            match background {
+                Some(panels) => out.copy_from_slice(panels.as_flattened()),
+                None => out.fill(0),
+            }
+            let (out, _) = out.as_chunks_mut::<{ LEDS_PER_PANEL * 3 }>();
+            let mut busy = self.busy[pad];
+            while busy != 0 {
+                let panel = busy.trailing_zeros() as usize;
+                busy &= busy - 1;
+                let p = &mut self.panels[pad][panel];
                 advance_overlay(&mut p.overlay, dt);
                 advance_overlay(&mut p.press_overlay, dt);
                 let top = p
@@ -343,8 +358,15 @@ impl PanelFx {
                             .as_ref()
                             .map(|overlay| &overlay.anim.frames[overlay.frame])
                     });
-                let background = background.map(|(anim, frame)| &anim.panels[panel][frame]);
-                compose_panel(out, top, background);
+                if top.is_some() {
+                    compose_panel(
+                        &mut out[panel],
+                        top,
+                        background.map(|panels| &panels[panel]),
+                    );
+                } else {
+                    self.busy[pad] &= !(1 << panel);
+                }
             }
         }
         &self.frame
@@ -602,6 +624,9 @@ fn should_send(last: Option<&[u8]>, buf: &[u8], since_last_send: Duration) -> bo
 /// firmware auto-lighting resumes.
 struct LightsTx {
     last: [u8; FRAME_BYTES],
+    /// The current frame after the brightness scale. Holds stale bytes for a pad
+    /// that is not owned or whose frame needed no scaling.
+    scaled: [u8; FRAME_BYTES],
     have_last: [bool; PADS],
     sent_at: [Instant; PADS],
     brightness: crate::BrightnessScale,
@@ -611,6 +636,7 @@ impl LightsTx {
     fn new() -> Self {
         Self {
             last: [0u8; FRAME_BYTES],
+            scaled: [0u8; FRAME_BYTES],
             have_last: [false; PADS],
             sent_at: [Instant::now(); PADS],
             brightness: crate::BrightnessScale::new(),
@@ -630,37 +656,124 @@ impl LightsTx {
     /// Send the pads named by `owned`; the rest are left to their firmware.
     fn send(&mut self, frame: &[u8; FRAME_BYTES], owned: [bool; PADS]) {
         let Some(m) = crate::manager() else { return };
-        let mut buf = *frame;
-        // Apply the user brightness as a final per-slot scale. 100/100 is an
-        // exact identity, so skip the pass on the common full-brightness path.
         let brightness = crate::light_brightness();
-        if brightness != [100, 100] {
-            self.brightness.apply(&mut buf, brightness);
+        if let Some((wire, mask)) = self.stage(frame, owned, brightness, Instant::now()) {
+            m.set_lights_for_pads(wire, mask);
         }
-        let now = Instant::now();
+    }
+
+    /// Work out the wire bytes and which pads need them now, recording those as
+    /// sent. `None` when no pad needs a send.
+    fn stage<'a>(
+        &'a mut self,
+        frame: &'a [u8; FRAME_BYTES],
+        owned: [bool; PADS],
+        brightness: [u8; PADS],
+        now: Instant,
+    ) -> Option<(&'a [u8; FRAME_BYTES], [bool; PADS])> {
+        // Apply the user brightness as a final per-slot scale. 100/100 is an
+        // exact identity, so use the frame itself on the common full-brightness path.
+        let wire = if brightness == [100; PADS] {
+            frame
+        } else {
+            let (src, _) = frame.as_chunks::<BYTES_PER_PAD>();
+            let (dst, _) = self.scaled.as_chunks_mut::<BYTES_PER_PAD>();
+            for (pad, (src, dst)) in src.iter().zip(dst).enumerate() {
+                if owned[pad] {
+                    self.brightness.scale(pad, brightness[pad], src, dst);
+                }
+            }
+            &self.scaled
+        };
         // Decide per pad, then send once: both pads' commands ride the same
         // queued frame, so an owned pad never drifts out of phase with its
         // neighbour. A pad we don't own is masked out entirely rather than sent
         // black, which is what lets its firmware reclaim the LEDs.
         let mut mask = [false; PADS];
-        for pad in 0..PADS {
+        let (wire_pads, _) = wire.as_chunks::<BYTES_PER_PAD>();
+        let (last_pads, _) = self.last.as_chunks_mut::<BYTES_PER_PAD>();
+        for (pad, (wire, last)) in wire_pads.iter().zip(last_pads).enumerate() {
             if !owned[pad] {
                 continue;
             }
-            let range = pad * BYTES_PER_PAD..(pad + 1) * BYTES_PER_PAD;
-            let last = self.have_last[pad].then_some(&self.last[range.clone()]);
-            mask[pad] = should_send(last, &buf[range], now.duration_since(self.sent_at[pad]));
+            let previous = self.have_last[pad].then_some(&last[..]);
+            if should_send(previous, wire, now.duration_since(self.sent_at[pad])) {
+                mask[pad] = true;
+                *last = *wire;
+                self.have_last[pad] = true;
+                self.sent_at[pad] = now;
+            }
         }
-        if !mask.iter().any(|&m| m) {
-            return;
+        mask.contains(&true).then_some((wire, mask))
+    }
+}
+
+/// How long before a lights frame is due that beats start waking the worker.
+/// It only has to cover the worker's wake-up latency: the worker itself decides
+/// whether a frame is due once it runs.
+const WAKE_MARGIN: Duration = Duration::from_millis(4);
+
+/// Latest song beat, shared with the worker. A beat that arrives well before
+/// the next lights frame is due cannot cause a frame, so it is only stored
+/// here instead of being queued as an event that wakes the worker thread.
+struct BeatSlot {
+    epoch: Instant,
+    beat: AtomicU32,
+    /// When the newest beat arrived, in nanoseconds after `epoch`.
+    beat_at: AtomicU64,
+    /// Beats from this time on wake the worker, in nanoseconds after `epoch`.
+    wake_from: AtomicU64,
+}
+
+impl BeatSlot {
+    /// Every pad is idle, so no beat needs the worker.
+    const IDLE: u64 = u64::MAX;
+
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            beat: AtomicU32::new(0.0f32.to_bits()),
+            beat_at: AtomicU64::new(0),
+            wake_from: AtomicU64::new(Self::IDLE),
         }
-        for pad in (0..PADS).filter(|&pad| mask[pad]) {
-            let range = pad * BYTES_PER_PAD..(pad + 1) * BYTES_PER_PAD;
-            self.last[range.clone()].copy_from_slice(&buf[range]);
-            self.have_last[pad] = true;
-            self.sent_at[pad] = now;
+    }
+
+    fn nanos(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.epoch).as_nanos() as u64
+    }
+
+    /// Publish a beat. Returns whether the caller must wake the worker.
+    fn publish(&self, beat: f32) -> bool {
+        self.beat.store(beat.to_bits(), Ordering::Release);
+        let wake_from = self.wake_from.load(Ordering::Relaxed);
+        if wake_from == Self::IDLE {
+            return false;
         }
-        m.set_lights_for_pads(&buf, mask);
+        let now = self.nanos(Instant::now());
+        self.beat_at.store(now, Ordering::Relaxed);
+        now >= wake_from
+    }
+
+    /// Pairs with `publish`: events the app sent before this beat are visible
+    /// to the worker once it has read the beat.
+    fn beat(&self) -> f32 {
+        f32::from_bits(self.beat.load(Ordering::Acquire))
+    }
+
+    /// The next lights frame is due one interval after `last_tick`.
+    fn schedule_after(&self, last_tick: Instant) {
+        let wake_from = self.nanos(last_tick + FRAME_INTERVAL - WAKE_MARGIN);
+        self.wake_from.store(wake_from, Ordering::Relaxed);
+    }
+
+    fn set_idle(&self) {
+        self.wake_from.store(Self::IDLE, Ordering::Relaxed);
+    }
+
+    /// Time left until a whole frame interval has passed without a beat.
+    fn quiet_in(&self, now: Instant) -> Duration {
+        let beat_at = Duration::from_nanos(self.beat_at.load(Ordering::Relaxed));
+        (self.epoch + beat_at + FRAME_INTERVAL).saturating_duration_since(now)
     }
 }
 
@@ -673,8 +786,8 @@ enum Ev {
         pad: u8,
         background: Option<(Arc<FullPadAnim>, Clock)>,
     },
-    /// Latest song beat position for a `BeatLocked` background.
-    Beat(f32),
+    /// `BeatSlot` holds a new beat and a lights frame is due or nearly due.
+    Wake,
     /// Play a GIF on one panel, over the background.
     Overlay {
         pad: u8,
@@ -725,6 +838,7 @@ enum Ev {
 /// spawn, so callers never have to special-case "no pad".
 pub struct SmxPanelLights {
     tx: Option<Sender<Ev>>,
+    beat: Arc<BeatSlot>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -738,12 +852,14 @@ impl SmxPanelLights {
     #[must_use]
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        let beat = Arc::new(BeatSlot::new());
+        let worker_beat = Arc::clone(&beat);
         let join = thread::Builder::new()
             .name("deadsync-smx-lights".to_owned())
-            .spawn(move || run_worker(rx))
+            .spawn(move || run_worker(rx, &worker_beat))
             .ok();
         let tx = join.as_ref().map(|_| tx);
-        Self { tx, join }
+        Self { tx, beat, join }
     }
 
     /// Set or clear the background animation for a specific pad slot.
@@ -760,7 +876,9 @@ impl SmxPanelLights {
 
     /// Update the song beat position driving a `BeatLocked` background.
     pub fn set_beat(&self, beat: f32) {
-        self.send(Ev::Beat(beat));
+        if self.beat.publish(beat) {
+            self.send(Ev::Wake);
+        }
     }
 
     /// Play a GIF on one panel over the background; see `OverlayDrive` for
@@ -861,7 +979,7 @@ impl Drop for SmxPanelLights {
     }
 }
 
-fn run_worker(rx: Receiver<Ev>) {
+fn run_worker(rx: Receiver<Ev>, beat_slot: &BeatSlot) {
     let mut fx = PanelFx::new();
     let mut lights = LightsTx::new();
     let mut active = [false; PADS];
@@ -873,10 +991,20 @@ fn run_worker(rx: Receiver<Ev>) {
         // spinning at 30Hz.
         let any_active = active.iter().any(|&a| a);
         let next = if any_active {
-            match rx.recv_timeout(FRAME_INTERVAL) {
-                Ok(ev) => Some(ev),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break 'outer,
+            // Beats that did not wake us still restart the wait: while they keep
+            // coming, frames go out on a beat rather than on this timeout.
+            let mut wait = FRAME_INTERVAL;
+            loop {
+                match rx.recv_timeout(wait) {
+                    Ok(ev) => break Some(ev),
+                    Err(RecvTimeoutError::Timeout) => {
+                        wait = beat_slot.quiet_in(Instant::now());
+                        if wait.is_zero() {
+                            break None;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break 'outer,
+                }
             }
         } else {
             match rx.recv() {
@@ -885,22 +1013,24 @@ fn run_worker(rx: Receiver<Ev>) {
             }
         };
 
-        if let Some(ev) = next {
-            let was_active = active;
-            // Apply this event, then drain any burst queued behind it.
+        // Read the beat before draining, so a background sent ahead of it is
+        // never drawn after it.
+        let beat = beat_slot.beat();
+        let was_active = active;
+        // Apply this event, then drain any burst queued behind it.
+        for ev in next.into_iter().chain(rx.try_iter()) {
             if handle(&mut fx, &mut lights, &mut active, ev) {
                 break 'outer;
             }
-            while let Ok(ev) = rx.try_recv() {
-                if handle(&mut fx, &mut lights, &mut active, ev) {
-                    break 'outer;
-                }
-            }
-            if active.iter().any(|&a| a) && !was_active.iter().any(|&a| a) {
-                // Just woke from the idle block; start the frame clock fresh so the first
-                // tick uses a normal dt instead of the whole idle gap.
-                last_tick = Instant::now();
-            }
+        }
+        fx.set_beat(beat);
+        if !active.iter().any(|&a| a) {
+            beat_slot.set_idle();
+        } else if !was_active.iter().any(|&a| a) {
+            // Just woke from the idle block; start the frame clock fresh so the first
+            // tick uses a normal dt instead of the whole idle gap.
+            last_tick = Instant::now();
+            beat_slot.schedule_after(last_tick);
         }
 
         if active.iter().any(|&a| a) {
@@ -908,6 +1038,7 @@ fn run_worker(rx: Receiver<Ev>) {
             let dt = now.saturating_duration_since(last_tick);
             if dt >= FRAME_INTERVAL {
                 last_tick = now;
+                beat_slot.schedule_after(now);
                 lights.send(fx.tick(dt.as_secs_f32()), active);
             }
         }
@@ -928,7 +1059,7 @@ fn run_worker(rx: Receiver<Ev>) {
 fn handle(fx: &mut PanelFx, lights: &mut LightsTx, active: &mut [bool; PADS], ev: Ev) -> bool {
     match ev {
         Ev::Background { pad, background } => fx.set_background_for_pad(pad.into(), background),
-        Ev::Beat(beat) => fx.set_beat(beat),
+        Ev::Wake => {}
         Ev::Overlay {
             pad,
             panel,
@@ -1101,6 +1232,7 @@ mod tests {
         lights.set_active_for_pad(0, true);
         lights.set_background_for_pad(0, Some((bg_anim(&[1, 2], 0), Clock::Realtime)));
         lights.set_beat(1.5);
+        assert_eq!(lights.beat.beat(), 1.5);
         lights.play_overlay(
             0,
             3,
@@ -1112,6 +1244,61 @@ mod tests {
         drop(lights); // joins the worker thread
     }
 
+    #[test]
+    fn beats_only_wake_the_worker_near_a_due_frame() {
+        let slot = BeatSlot::new();
+        assert!(!slot.publish(1.0), "no pad is active");
+        assert_eq!(slot.beat(), 1.0);
+
+        let now = Instant::now();
+        slot.schedule_after(now + Duration::from_secs(3600));
+        assert!(!slot.publish(2.0), "the next frame is far away");
+        assert_eq!(slot.beat(), 2.0, "an early beat is still published");
+        assert!(
+            slot.quiet_in(now) > Duration::ZERO,
+            "an early beat still restarts the worker's wait"
+        );
+        assert_eq!(
+            slot.quiet_in(Instant::now() + FRAME_INTERVAL),
+            Duration::ZERO
+        );
+
+        // `epoch` clamps the wake-up time, so this frame is due at once.
+        slot.schedule_after(slot.epoch.checked_sub(FRAME_INTERVAL).unwrap_or(now));
+        assert!(slot.publish(3.0), "a due frame needs a wake-up");
+        assert!(slot.publish(4.0), "until the worker schedules the next one");
+        assert_eq!(slot.beat(), 4.0);
+
+        slot.set_idle();
+        assert!(!slot.publish(5.0), "every pad is idle again");
+    }
+
+    #[test]
+    fn staged_frames_scale_deduplicate_and_skip_unowned_pads() {
+        let frame: [u8; FRAME_BYTES] = std::array::from_fn(|i| (i * 7) as u8);
+        let mut tx = LightsTx::new();
+        let now = Instant::now();
+        let mut dimmed = frame;
+        crate::apply_brightness(&mut dimmed, [60, 35]);
+
+        let (wire, mask) = tx.stage(&frame, [true; 2], [60, 35], now).unwrap();
+        assert_eq!((wire, mask), (&dimmed, [true; 2]));
+        assert!(tx.stage(&frame, [true; 2], [60, 35], now).is_none());
+
+        // Only the second pad's brightness changes, and only it is sent.
+        dimmed = frame;
+        crate::apply_brightness(&mut dimmed, [60, 80]);
+        let (wire, mask) = tx.stage(&frame, [true; 2], [60, 80], now).unwrap();
+        assert_eq!((wire, mask), (&dimmed, [false, true]));
+
+        // Full brightness sends the frame itself. An unowned pad is masked out.
+        let (wire, mask) = tx.stage(&frame, [false, true], [100; 2], now).unwrap();
+        assert_eq!((wire, mask), (&frame, [false, true]));
+        let later = now + RESEND_INTERVAL;
+        let (_, mask) = tx.stage(&frame, [true; 2], [100; 2], later).unwrap();
+        assert_eq!(mask, [true; 2]);
+    }
+
     // Compositor: background + overlay layers
 
     use crate::gifs::PANEL_RGB_BYTES;
@@ -1120,7 +1307,10 @@ mod tests {
     /// with `values[f]`, 0.1s per frame.
     fn bg_anim(values: &[u8], loop_frame: usize) -> Arc<FullPadAnim> {
         Arc::new(FullPadAnim {
-            panels: std::array::from_fn(|_| values.iter().map(|&v| [v; PANEL_RGB_BYTES]).collect()),
+            frames: values
+                .iter()
+                .map(|&v| [[v; PANEL_RGB_BYTES]; PANELS])
+                .collect(),
             durations: vec![0.1; values.len()],
             loop_frame,
             beats_per_loop: None,

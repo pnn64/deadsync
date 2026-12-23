@@ -1,6 +1,7 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 #[cfg(test)]
@@ -192,6 +193,9 @@ impl SharedState {
 /// One command's pre-built HID packets, handed to the writer thread.
 type WriteJob = protocol::CommandPackets;
 
+/// Writer channel slots. Normally one command is in flight at a time.
+const WRITER_QUEUE: usize = 4;
+
 /// USB writer thread body: performs the blocking HID writes for one command at
 /// a time, so no caller (in particular the manager main thread, which runs
 /// under the manager state lock) ever blocks on the wire. `hid_write` to an
@@ -201,7 +205,8 @@ type WriteJob = protocol::CommandPackets;
 /// visible frame drops in menus that poll pad state each frame).
 ///
 /// The main thread hands over at most one command's packets at a time
-/// (`write_in_flight`), preserving the one-command-in-flight pacing. A failed
+/// (`write_in_flight`), preserving the one-command-in-flight pacing. The channel
+/// has a few fixed slots, so a handover neither allocates nor blocks. A failed
 /// write sets `had_write_error` and exits; the main thread turns that into a
 /// disconnect on its next `update()`, exactly like a poll-thread read error.
 fn writer_loop(
@@ -242,6 +247,8 @@ pub struct PollHandle {
     device: Box<dyn HidDevice>,
     shared: Arc<SharedState>,
     input_callback: Option<Box<dyn Fn(u16) + Send>>,
+    /// Report 6 data of the current wake. Published only if every read succeeds.
+    reports: RefCell<Vec<u8>>,
 }
 
 impl PollHandle {
@@ -301,7 +308,8 @@ impl PollHandle {
 
     #[inline(never)]
     fn drain_data(&self, buf: &mut [u8; HID_PACKET_SIZE], mut n: usize) -> bool {
-        let mut reports = Vec::new();
+        let mut reports = self.reports.borrow_mut();
+        reports.clear();
         loop {
             match buf[0] {
                 HID_REPORT_DATA if n >= 3 => {
@@ -370,7 +378,7 @@ struct PendingCommand {
 /// `writer_loop`); this handle only queues packets to it, so `update()` never
 /// blocks on the wire.
 pub struct CommandHandle {
-    writer_tx: Option<Sender<WriteJob>>,
+    writer_tx: Option<SyncSender<WriteJob>>,
     writer_join: Option<JoinHandle<()>>,
     shared: Arc<SharedState>,
     path: String,
@@ -381,10 +389,13 @@ pub struct CommandHandle {
     device_info: SmxDeviceInfo,
 
     // Packet reassembly.
+    /// Empty between updates; swapped with the poll thread's report buffer.
+    report6_scratch: Vec<u8>,
     reassembler: protocol::PacketReassembler,
     read_buffers: VecDeque<Vec<u8>>,
 
     // Command queue.
+    packet_pool: protocol::PacketPool,
     pending_commands: VecDeque<PendingCommand>,
     current_command: Option<PendingCommand>,
 }
@@ -435,7 +446,7 @@ impl CommandHandle {
 
     /// Queues a command for transmission.
     pub fn send_command(&mut self, cmd: &[u8], callback: Option<CommandCallback>) {
-        let packets = protocol::build_command_packets(cmd);
+        let packets = self.packet_pool.build(cmd);
         self.pending_commands.push_back(PendingCommand {
             packets,
             callback,
@@ -454,7 +465,7 @@ impl CommandHandle {
     /// `send_command_lights` / `has_unsent_lights`) and the sensor request is
     /// paced, so this no longer starves the light stream.
     pub fn send_command_priority(&mut self, cmd: &[u8], callback: Option<CommandCallback>) {
-        let packets = protocol::build_command_packets(cmd);
+        let packets = self.packet_pool.build(cmd);
         self.pending_commands.push_front(PendingCommand {
             packets,
             callback,
@@ -470,7 +481,7 @@ impl CommandHandle {
     /// last-writer-wins state and stale frames must never back up behind a
     /// prioritized sensor request.
     pub fn send_command_lights(&mut self, cmd: &[u8]) {
-        let packets = protocol::build_command_packets(cmd);
+        let packets = self.packet_pool.build(cmd);
         self.pending_commands.push_back(PendingCommand {
             packets,
             callback: None,
@@ -500,6 +511,11 @@ impl CommandHandle {
     /// Reads a completed response packet from the buffer.
     pub fn read_packet(&mut self) -> Option<Vec<u8>> {
         self.read_buffers.pop_front()
+    }
+
+    /// Hand back a processed response so the next one can reuse its storage.
+    pub fn recycle_packet(&mut self, packet: Vec<u8>) {
+        self.reassembler.recycle(packet);
     }
 
     /// Processes I/O: consumes buffered Report 6 data and sends pending commands.
@@ -565,9 +581,12 @@ impl CommandHandle {
         }
 
         // Swap out the report6 buffer.
-        let data = {
+        let mut data = {
             let mut locked = self.shared.report6_buffer.lock().unwrap();
-            std::mem::take(&mut *locked)
+            if locked.is_empty() {
+                return;
+            }
+            std::mem::replace(&mut *locked, std::mem::take(&mut self.report6_scratch))
         };
 
         // Process packets from the buffer.
@@ -589,6 +608,8 @@ impl CommandHandle {
             let remainder = &data[offset..];
             locked.splice(0..0, remainder.iter().copied());
         }
+        data.clear();
+        self.report6_scratch = data;
     }
 
     fn handle_packet(&mut self, raw: &[u8]) {
@@ -630,17 +651,15 @@ impl CommandHandle {
                 let host_cmd_finished = self.reassembler.push(&parsed);
 
                 // Queue any fully reassembled packets for read_packet().
-                for packet in self.reassembler.take_completed() {
-                    self.read_buffers.push_back(packet);
-                }
+                self.read_buffers.extend(self.reassembler.drain_completed());
 
                 // If host_cmd_finished, clear the current command and invoke callback.
-                if host_cmd_finished
-                    && let Some(cmd) = self.current_command.take()
-                    && let Some(cb) = cmd.callback
-                {
-                    let response = self.read_buffers.back().cloned().unwrap_or_default();
-                    cb(response);
+                if host_cmd_finished && let Some(cmd) = self.current_command.take() {
+                    self.packet_pool.recycle(cmd.packets);
+                    if let Some(cb) = cmd.callback {
+                        let response = self.read_buffers.back().cloned().unwrap_or_default();
+                        cb(response);
+                    }
                 }
             }
         }
@@ -659,29 +678,32 @@ impl CommandHandle {
             }
             return Ok(());
         }
-        if self.pending_commands.is_empty() {
+        let Some(cmd) = self.pending_commands.pop_front() else {
             return Ok(());
-        }
-
-        let cmd = self.pending_commands.pop_front().unwrap();
+        };
 
         // Hand the packets to the writer thread and keep the command as the
         // in-flight one. The packets stay in the command too, so a timeout
         // retry can re-hand them later. A closed channel means the writer
         // exited (write error); surface the disconnect.
         self.shared.write_in_flight.store(true, Ordering::Release);
-        let handed_off = self
+        match self
             .writer_tx
             .as_ref()
-            .is_some_and(|tx| tx.send(cmd.packets.clone()).is_ok());
-        if !handed_off {
-            self.shared.write_in_flight.store(false, Ordering::Release);
-            if let Some(cb) = cmd.callback {
-                cb(Vec::new());
+            .map(|tx| tx.try_send(cmd.packets.clone()))
+        {
+            Some(Ok(())) => self.current_command = Some(cmd),
+            // Stray completions outran the writer. It wakes us after each
+            // command, so keep the order and hand this one over then.
+            Some(Err(TrySendError::Full(_))) => self.pending_commands.push_front(cmd),
+            Some(Err(TrySendError::Disconnected(_))) | None => {
+                self.shared.write_in_flight.store(false, Ordering::Release);
+                if let Some(cb) = cmd.callback {
+                    cb(Vec::new());
+                }
+                return Err(SmxError::NotConnected);
             }
-            return Err(SmxError::NotConnected);
         }
-        self.current_command = Some(cmd);
         Ok(())
     }
 
@@ -742,9 +764,10 @@ pub fn open_connection(
         device: read_device,
         shared: Arc::clone(&shared),
         input_callback,
+        reports: RefCell::new(Vec::new()),
     };
 
-    let (writer_tx, writer_rx) = mpsc::channel::<WriteJob>();
+    let (writer_tx, writer_rx) = mpsc::sync_channel::<WriteJob>(WRITER_QUEUE);
     let writer_shared = Arc::clone(&shared);
     let writer_join = std::thread::Builder::new()
         .name("smx-writer".to_owned())
@@ -759,8 +782,10 @@ pub fn open_connection(
         active: false,
         got_info: false,
         device_info: SmxDeviceInfo::default(),
+        report6_scratch: Vec::new(),
         reassembler: protocol::PacketReassembler::new(),
         read_buffers: VecDeque::new(),
+        packet_pool: protocol::PacketPool::new(),
         pending_commands: VecDeque::new(),
         current_command: None,
     };
