@@ -19,7 +19,7 @@
 //! black LEDs reveal the background, not the press feedback).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -169,8 +169,6 @@ pub struct PanelFx {
     backgrounds: [Option<Background>; PADS],
     /// Latest song beat position, used by a `BeatLocked` background.
     beat: f32,
-    /// Beat position at the previous tick, for the tempo estimate.
-    prev_beat: f32,
     /// Smoothed live tempo estimate in beats per second, used to cap a
     /// beat-locked background's frame rate (see `beat_frame`).
     beat_rate: f32,
@@ -197,7 +195,6 @@ impl PanelFx {
             busy: [0; PADS],
             backgrounds: std::array::from_fn(|_| None),
             beat: 0.0,
-            prev_beat: 0.0,
             beat_rate: 0.0,
             blackout: [false; PADS],
             frame: [0u8; FRAME_BYTES],
@@ -229,8 +226,11 @@ impl PanelFx {
         }
     }
 
-    /// Update the song beat position driving a `BeatLocked` background.
-    pub const fn set_beat(&mut self, beat: f32) {
+    /// Update the song beat position driving a `BeatLocked` background, once per
+    /// tick. `elapsed_s` is how long after the previous position this one was
+    /// taken, or zero if there is no newer one.
+    pub fn set_beat(&mut self, beat: f32, elapsed_s: f32) {
+        self.update_beat_rate(beat, elapsed_s);
         self.beat = beat;
     }
 
@@ -322,7 +322,6 @@ impl PanelFx {
     /// no clear.
     pub fn tick(&mut self, dt_s: f32) -> &[u8; FRAME_BYTES] {
         let dt = dt_s.max(0.0);
-        self.update_beat_rate(dt);
         let (pads, _) = self.frame.as_chunks_mut::<BYTES_PER_PAD>();
         for (pad, out) in pads.iter_mut().enumerate() {
             let bg_frame =
@@ -377,19 +376,23 @@ impl PanelFx {
     }
 
     /// Track a smoothed beats-per-second estimate from the beat positions fed
-    /// via `set_beat`. Backward jumps (a preview loop restart, a new song) and
-    /// absurd rates are ignored rather than folded into the estimate.
-    fn update_beat_rate(&mut self, dt: f32) {
-        if dt > 0.0 {
-            let inst = (self.beat - self.prev_beat) / dt;
+    /// via `set_beat`. Backward jumps (a preview loop restart, a new song),
+    /// absurd rates and pauses between beats are ignored rather than folded
+    /// into the estimate.
+    fn update_beat_rate(&mut self, beat: f32, elapsed_s: f32) {
+        if elapsed_s > 0.0 && elapsed_s <= MAX_BEAT_GAP_S {
+            let inst = (beat - self.beat) / elapsed_s;
             // 40 beats/s = 2400bpm, beyond any real chart.
             if (0.0..=40.0).contains(&inst) {
                 self.beat_rate = (inst - self.beat_rate).mul_add(0.2, self.beat_rate);
             }
         }
-        self.prev_beat = self.beat;
     }
 }
+
+/// Beats further apart than this say nothing about the tempo: no beat-locked
+/// background was showing in between.
+const MAX_BEAT_GAP_S: f32 = 0.25;
 
 /// Advance one frame counter through `durations`, wrapping to `loop_frame`
 /// after the last frame. Shared by the background and looping overlays.
@@ -592,7 +595,32 @@ fn compose_panel(out: &mut [u8], top: Option<&PanelFrame>, background: Option<&P
 
 /// One frame interval at ~30Hz. The controller also throttles its sends to this rate and
 /// coalesces to the newest frame, so this only governs how often we rebuild a frame.
+/// Do not shorten it: lights and inputs share a USB endpoint, and the pads drop inputs
+/// when lights arrive more than 30 times a second.
 const FRAME_INTERVAL: Duration = Duration::from_micros(33_333);
+
+/// Paces the light frames. One is due `FRAME_INTERVAL` after the previous one was
+/// built and never sooner, whatever beats and events arrive in between.
+struct FrameClock {
+    last: Instant,
+}
+
+impl FrameClock {
+    fn until_due(&self, now: Instant) -> Duration {
+        FRAME_INTERVAL.saturating_sub(now.saturating_duration_since(self.last))
+    }
+
+    /// If a frame is due, start the next interval and return the time since the
+    /// previous frame.
+    fn tick(&mut self, now: Instant) -> Option<Duration> {
+        let dt = now.saturating_duration_since(self.last);
+        if dt < FRAME_INTERVAL {
+            return None;
+        }
+        self.last = now;
+        Some(dt)
+    }
+}
 
 /// How often an unchanged frame is re-sent anyway. The pad firmware falls back
 /// to its built-in auto lights after `autoLightsTimeout` without receiving a
@@ -708,72 +736,50 @@ impl LightsTx {
     }
 }
 
-/// How long before a lights frame is due that beats start waking the worker.
-/// It only has to cover the worker's wake-up latency: the worker itself decides
-/// whether a frame is due once it runs.
-const WAKE_MARGIN: Duration = Duration::from_millis(4);
-
-/// Latest song beat, shared with the worker. A beat that arrives well before
-/// the next lights frame is due cannot cause a frame, so it is only stored
-/// here instead of being queued as an event that wakes the worker thread.
+/// Latest song beat, shared with the worker. The app sends one per rendered frame,
+/// so it is only stored here for the next light frame and never wakes the worker.
 struct BeatSlot {
     epoch: Instant,
-    beat: AtomicU32,
-    /// When the newest beat arrived, in nanoseconds after `epoch`.
-    beat_at: AtomicU64,
-    /// Beats from this time on wake the worker, in nanoseconds after `epoch`.
-    wake_from: AtomicU64,
+    /// `Beat::position` bits in the high half and `Beat::at_us` in the low half.
+    latest: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Beat {
+    position: f32,
+    /// When the app sent it, in microseconds after `BeatSlot::epoch`. Wraps
+    /// after 71 minutes.
+    at_us: u32,
+}
+
+impl Beat {
+    fn seconds_since(self, earlier: Self) -> f32 {
+        self.at_us.wrapping_sub(earlier.at_us) as f32 * 1e-6
+    }
 }
 
 impl BeatSlot {
-    /// Every pad is idle, so no beat needs the worker.
-    const IDLE: u64 = u64::MAX;
-
     fn new() -> Self {
         Self {
             epoch: Instant::now(),
-            beat: AtomicU32::new(0.0f32.to_bits()),
-            beat_at: AtomicU64::new(0),
-            wake_from: AtomicU64::new(Self::IDLE),
+            latest: AtomicU64::new(0),
         }
     }
 
-    fn nanos(&self, at: Instant) -> u64 {
-        at.saturating_duration_since(self.epoch).as_nanos() as u64
-    }
-
-    /// Publish a beat. Returns whether the caller must wake the worker.
-    fn publish(&self, beat: f32) -> bool {
-        self.beat.store(beat.to_bits(), Ordering::Release);
-        let wake_from = self.wake_from.load(Ordering::Relaxed);
-        if wake_from == Self::IDLE {
-            return false;
-        }
-        let now = self.nanos(Instant::now());
-        self.beat_at.store(now, Ordering::Relaxed);
-        now >= wake_from
+    fn publish(&self, position: f32) {
+        let at_us = self.epoch.elapsed().as_micros() as u32;
+        let packed = (u64::from(position.to_bits()) << 32) | u64::from(at_us);
+        self.latest.store(packed, Ordering::Release);
     }
 
     /// Pairs with `publish`: events the app sent before this beat are visible
     /// to the worker once it has read the beat.
-    fn beat(&self) -> f32 {
-        f32::from_bits(self.beat.load(Ordering::Acquire))
-    }
-
-    /// The next lights frame is due one interval after `last_tick`.
-    fn schedule_after(&self, last_tick: Instant) {
-        let wake_from = self.nanos(last_tick + FRAME_INTERVAL - WAKE_MARGIN);
-        self.wake_from.store(wake_from, Ordering::Relaxed);
-    }
-
-    fn set_idle(&self) {
-        self.wake_from.store(Self::IDLE, Ordering::Relaxed);
-    }
-
-    /// Time left until a whole frame interval has passed without a beat.
-    fn quiet_in(&self, now: Instant) -> Duration {
-        let beat_at = Duration::from_nanos(self.beat_at.load(Ordering::Relaxed));
-        (self.epoch + beat_at + FRAME_INTERVAL).saturating_duration_since(now)
+    fn latest(&self) -> Beat {
+        let packed = self.latest.load(Ordering::Acquire);
+        Beat {
+            position: f32::from_bits((packed >> 32) as u32),
+            at_us: packed as u32,
+        }
     }
 }
 
@@ -786,8 +792,6 @@ enum Ev {
         pad: u8,
         background: Option<(Arc<FullPadAnim>, Clock)>,
     },
-    /// `BeatSlot` holds a new beat and a lights frame is due or nearly due.
-    Wake,
     /// Play a GIF on one panel, over the background.
     Overlay {
         pad: u8,
@@ -876,9 +880,7 @@ impl SmxPanelLights {
 
     /// Update the song beat position driving a `BeatLocked` background.
     pub fn set_beat(&self, beat: f32) {
-        if self.beat.publish(beat) {
-            self.send(Ev::Wake);
-        }
+        self.beat.publish(beat);
     }
 
     /// Play a GIF on one panel over the background; see `OverlayDrive` for
@@ -983,28 +985,20 @@ fn run_worker(rx: Receiver<Ev>, beat_slot: &BeatSlot) {
     let mut fx = PanelFx::new();
     let mut lights = LightsTx::new();
     let mut active = [false; PADS];
-    let mut last_tick = Instant::now();
+    let mut clock = FrameClock {
+        last: Instant::now(),
+    };
+    let mut drawn_beat = beat_slot.latest();
 
     'outer: loop {
-        // Any pad active: wake at most one frame out to decay flashes and keep that pad
-        // ours. All idle: nothing to tick, so block until the next event instead of
+        // Any pad active: wake when the next frame is due to decay flashes and keep that
+        // pad ours. All idle: nothing to tick, so block until the next event instead of
         // spinning at 30Hz.
-        let any_active = active.iter().any(|&a| a);
-        let next = if any_active {
-            // Beats that did not wake us still restart the wait: while they keep
-            // coming, frames go out on a beat rather than on this timeout.
-            let mut wait = FRAME_INTERVAL;
-            loop {
-                match rx.recv_timeout(wait) {
-                    Ok(ev) => break Some(ev),
-                    Err(RecvTimeoutError::Timeout) => {
-                        wait = beat_slot.quiet_in(Instant::now());
-                        if wait.is_zero() {
-                            break None;
-                        }
-                    }
-                    Err(RecvTimeoutError::Disconnected) => break 'outer,
-                }
+        let next = if active.contains(&true) {
+            match rx.recv_timeout(clock.until_due(Instant::now())) {
+                Ok(ev) => Some(ev),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break 'outer,
             }
         } else {
             match rx.recv() {
@@ -1015,32 +1009,28 @@ fn run_worker(rx: Receiver<Ev>, beat_slot: &BeatSlot) {
 
         // Read the beat before draining, so a background sent ahead of it is
         // never drawn after it.
-        let beat = beat_slot.beat();
-        let was_active = active;
+        let beat = beat_slot.latest();
+        let was_active = active.contains(&true);
         // Apply this event, then drain any burst queued behind it.
         for ev in next.into_iter().chain(rx.try_iter()) {
             if handle(&mut fx, &mut lights, &mut active, ev) {
                 break 'outer;
             }
         }
-        fx.set_beat(beat);
-        if !active.iter().any(|&a| a) {
-            beat_slot.set_idle();
-        } else if !was_active.iter().any(|&a| a) {
-            // Just woke from the idle block; start the frame clock fresh so the first
-            // tick uses a normal dt instead of the whole idle gap.
-            last_tick = Instant::now();
-            beat_slot.schedule_after(last_tick);
+        if !active.contains(&true) {
+            continue;
         }
 
-        if active.iter().any(|&a| a) {
-            let now = Instant::now();
-            let dt = now.saturating_duration_since(last_tick);
-            if dt >= FRAME_INTERVAL {
-                last_tick = now;
-                beat_slot.schedule_after(now);
-                lights.send(fx.tick(dt.as_secs_f32()), active);
-            }
+        let now = Instant::now();
+        if !was_active {
+            // Just woke from the idle block; start the frame clock fresh so the first
+            // tick uses a normal dt instead of the whole idle gap.
+            clock.last = now;
+        }
+        if let Some(dt) = clock.tick(now) {
+            fx.set_beat(beat.position, beat.seconds_since(drawn_beat));
+            drawn_beat = beat;
+            lights.send(fx.tick(dt.as_secs_f32()), active);
         }
     }
 
@@ -1059,7 +1049,6 @@ fn run_worker(rx: Receiver<Ev>, beat_slot: &BeatSlot) {
 fn handle(fx: &mut PanelFx, lights: &mut LightsTx, active: &mut [bool; PADS], ev: Ev) -> bool {
     match ev {
         Ev::Background { pad, background } => fx.set_background_for_pad(pad.into(), background),
-        Ev::Wake => {}
         Ev::Overlay {
             pad,
             panel,
@@ -1232,7 +1221,7 @@ mod tests {
         lights.set_active_for_pad(0, true);
         lights.set_background_for_pad(0, Some((bg_anim(&[1, 2], 0), Clock::Realtime)));
         lights.set_beat(1.5);
-        assert_eq!(lights.beat.beat(), 1.5);
+        assert_eq!(lights.beat.latest().position, 1.5);
         lights.play_overlay(
             0,
             3,
@@ -1245,32 +1234,95 @@ mod tests {
     }
 
     #[test]
-    fn beats_only_wake_the_worker_near_a_due_frame() {
+    fn frames_keep_their_pace_whatever_arrives_in_between() {
+        // Run the worker's clock against simulated events: at each step it wakes for
+        // the next event or, `late_us` after it is due, for the next frame.
+        let gaps = |event_us: u64, jitter_us: u64, late_us: u64| {
+            let start = Instant::now();
+            let mut clock = FrameClock { last: start };
+            let (mut now, mut gaps) = (start, Vec::new());
+            let mut event = 0u64;
+            while gaps.len() < 300 {
+                let due = now + clock.until_due(now) + Duration::from_micros(late_us);
+                let early = jitter_us * (event % 2);
+                let arrival = start + Duration::from_micros((event + 1) * event_us - early);
+                if arrival <= due {
+                    event += 1;
+                    now = now.max(arrival);
+                } else {
+                    now = due;
+                }
+                gaps.extend(clock.tick(now));
+            }
+            gaps
+        };
+        for fps in [24, 30, 60, 75, 144, 240, 1000] {
+            for jitter_us in [0, 300] {
+                for late_us in [0, 700] {
+                    for gap in gaps(1_000_000 / fps, jitter_us, late_us) {
+                        // Never over 30 per second, and never a whole beat late.
+                        assert!(gap >= FRAME_INTERVAL, "{fps} fps: {gap:?}");
+                        assert!(
+                            gap <= FRAME_INTERVAL + Duration::from_micros(late_us),
+                            "{fps} fps: {gap:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn beats_carry_their_arrival_time() {
         let slot = BeatSlot::new();
-        assert!(!slot.publish(1.0), "no pad is active");
-        assert_eq!(slot.beat(), 1.0);
+        slot.publish(-1.5);
+        let first = slot.latest();
+        assert_eq!(first.position, -1.5);
+        assert_eq!(slot.latest(), first);
+        assert_eq!(slot.latest().seconds_since(first), 0.0);
 
-        let now = Instant::now();
-        slot.schedule_after(now + Duration::from_secs(3600));
-        assert!(!slot.publish(2.0), "the next frame is far away");
-        assert_eq!(slot.beat(), 2.0, "an early beat is still published");
-        assert!(
-            slot.quiet_in(now) > Duration::ZERO,
-            "an early beat still restarts the worker's wait"
-        );
-        assert_eq!(
-            slot.quiet_in(Instant::now() + FRAME_INTERVAL),
-            Duration::ZERO
-        );
+        thread::sleep(Duration::from_millis(2));
+        slot.publish(2.25);
+        assert_eq!(slot.latest().position, 2.25);
+        assert!(slot.latest().seconds_since(first) >= 0.001);
 
-        // `epoch` clamps the wake-up time, so this frame is due at once.
-        slot.schedule_after(slot.epoch.checked_sub(FRAME_INTERVAL).unwrap_or(now));
-        assert!(slot.publish(3.0), "a due frame needs a wake-up");
-        assert!(slot.publish(4.0), "until the worker schedules the next one");
-        assert_eq!(slot.beat(), 4.0);
+        // The arrival time wraps.
+        let before = Beat {
+            position: 0.0,
+            at_us: u32::MAX - 999,
+        };
+        let after = Beat {
+            position: 0.0,
+            at_us: 1000,
+        };
+        assert_eq!(after.seconds_since(before), 0.002);
+    }
 
-        slot.set_idle();
-        assert!(!slot.publish(5.0), "every pad is idle again");
+    #[test]
+    fn tempo_estimate_ignores_when_frames_are_drawn() {
+        // 60 beat positions a second at 120bpm. Each light frame draws the newest
+        // one, so it moves on by two positions and now and then by three.
+        const STEP_S: f32 = 1.0 / 60.0;
+        let mut fx = PanelFx::new();
+        let mut drawn = 0u32;
+        for frame in 1..=600u32 {
+            let newest = (f64::from(frame) * 0.0345 * 60.0) as u32;
+            let moved = newest - drawn;
+            assert!((2..=3).contains(&moved));
+            fx.set_beat(newest as f32 * STEP_S * 2.0, moved as f32 * STEP_S);
+            drawn = newest;
+            // Far inside the 3% that `MAX_BEAT_FPS` leaves for a 30fps gif.
+            if frame > 60 {
+                assert!((fx.beat_rate - 2.0).abs() < 0.01, "{}", fx.beat_rate);
+            }
+        }
+
+        // No newer position, a pause and a jump back all leave it alone.
+        let rate = fx.beat_rate;
+        fx.set_beat(fx.beat, 0.0);
+        fx.set_beat(fx.beat + 60.0, 30.0);
+        fx.set_beat(0.0, STEP_S);
+        assert_eq!((fx.beat, fx.beat_rate), (0.0, rate));
     }
 
     #[test]
@@ -1439,7 +1491,7 @@ mod tests {
             (9.0, 3),  // phase 0.5 many loops in
             (-0.5, 4), // before beat 0: wraps backwards, stays in phase
         ] {
-            fx.set_beat(beat);
+            fx.set_beat(beat, 0.0);
             assert_eq!(led0(fx.tick(1.0), 0, 0), expected, "beat {beat}");
         }
     }
@@ -1458,7 +1510,7 @@ mod tests {
             )),
         );
         for (beat, expected) in [(0.0, 2), (1.0, 3), (2.0, 4), (3.0, 2)] {
-            fx.set_beat(beat);
+            fx.set_beat(beat, 0.0);
             assert_eq!(led0(fx.tick(1.0), 0, 0), expected, "beat {beat}");
         }
     }

@@ -634,7 +634,7 @@ fn main_thread_loop(shared: Arc<ManagerShared>) {
         // Attempt connections (releases state lock during enumeration).
         attempt_connections(&shared);
 
-        let wait_ms = {
+        let (state, wait_ms) = {
             let mut state = shared.state.lock().unwrap();
             let _hold =
                 crate::controller::profile::hold(crate::controller::profile::Site::MainUpdate);
@@ -643,6 +643,12 @@ fn main_thread_loop(shared: Arc<ManagerShared>) {
                 state.devices[0].is_connected(),
                 state.devices[1].is_connected(),
             ];
+
+            // Queue lights before updating the devices, which starts sending them.
+            // Queued afterwards, a frame would wait on an idle connection with
+            // nothing to wake this loop, then go out back to back with the next one.
+            update_panel_test_mode(&mut state);
+            send_pending_lights(&mut state);
 
             // Update devices.
             for (i, device) in state.devices.iter_mut().enumerate() {
@@ -695,9 +701,6 @@ fn main_thread_loop(shared: Arc<ManagerShared>) {
                 }
             }
 
-            update_panel_test_mode(&mut state);
-            send_pending_lights(&mut state);
-
             // Determine wait time.
             let mut wait = shared.main_thread_sleep_ms.load(Ordering::Relaxed).max(1) as u64;
             // Only wake early for the next light frame if we could actually send it.
@@ -725,11 +728,11 @@ fn main_thread_loop(shared: Arc<ManagerShared>) {
                     wait = wait.min(ms.max(1));
                 }
             }
-            wait
+            (state, wait)
         };
 
-        // Wait with condvar (releases lock implicitly since we dropped state above).
-        let state = shared.state.lock().unwrap();
+        // Hold the lock until the wait releases it. Lights queued in between would
+        // notify nobody and stay queued for a whole wait.
         let _ = shared
             .wake
             .wait_timeout(state, Duration::from_millis(wait_ms));
@@ -1124,7 +1127,6 @@ fn set_lights_inner(state: &mut ManagerState, light_data: &[u8], pads: [bool; 2]
         if !is_v4 {
             times[2] = send_at + Duration::from_secs_f64(LIGHTS_LEGACY_COMMAND_DELAY);
         }
-        state.delay_lights_until = Some(send_at + Duration::from_secs_f64(LIGHTS_FRAME_INTERVAL));
         state.pending_lights.push_frame(times);
     }
 
@@ -1164,11 +1166,18 @@ fn send_pending_lights(state: &mut ManagerState) {
     }
 
     let now = Instant::now();
+    let queued = state.pending_lights.len;
     let mut consumed = 0;
 
     for cmd in state.pending_lights.pending() {
         if cmd.send_at > now {
             break;
+        }
+        if (queued - consumed).is_multiple_of(FRAME_COMMANDS) {
+            // A new frame starts. Count the interval from here rather than from
+            // when it was due, so a late frame is not followed too closely: the
+            // pads drop inputs when lights arrive faster than this.
+            state.delay_lights_until = Some(now + Duration::from_secs_f64(LIGHTS_FRAME_INTERVAL));
         }
         for pad in 0..2 {
             if cmd.pad_command_len[pad] > 0
@@ -1208,8 +1217,61 @@ fn generate_serial() -> [u8; SERIAL_SIZE] {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_dir_from_value, override_should_swap};
+    use std::time::{Duration, Instant};
+
+    use super::{SmxManager, capture_dir_from_value, override_should_swap};
     use crate::controller::device::SmxInfo;
+    use crate::controller::protocol::BYTES_PER_PAD_25;
+    use crate::controller::test_helpers::{FakeDevice, FakeEnumerator};
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn connected_pad() -> (FakeDevice, SmxManager) {
+        let pad = FakeDevice::new_auto(false, 5);
+        let manager = SmxManager::new(
+            Box::new(FakeEnumerator::new(vec![("pad".to_owned(), pad.clone())])),
+            |_| {},
+        );
+        wait_for("the pad connects", || manager.get_info(0).connected);
+        (pad, manager)
+    }
+
+    /// Light frames written so far, counted by their first command.
+    fn light_frames(pad: &FakeDevice) -> usize {
+        let starts_frame = |packet: &Vec<u8>| packet[1] & 4 != 0 && packet[3] == b'4';
+        pad.get_writes().iter().filter(|w| starts_frame(w)).count()
+    }
+
+    #[test]
+    fn a_light_frame_is_sent_without_waiting_for_the_next_one() {
+        let (pad, manager) = connected_pad();
+        // Let the loop finish connecting and settle into a sleep that only a
+        // wake-up ends.
+        std::thread::sleep(Duration::from_millis(150));
+        manager.set_main_thread_sleep_ms(30_000);
+        std::thread::sleep(Duration::from_millis(150));
+        manager.set_lights(&[200; 2 * BYTES_PER_PAD_25]);
+        wait_for("the frame is sent", || light_frames(&pad) == 1);
+    }
+
+    #[test]
+    fn lights_never_exceed_thirty_frames_a_second() {
+        let (pad, manager) = connected_pad();
+        let start = Instant::now();
+        for color in 0..300u32 {
+            manager.set_lights(&[color as u8; 2 * BYTES_PER_PAD_25]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let sent = light_frames(&pad);
+        let most = start.elapsed().as_secs_f64() * 30.0 + 1.0;
+        assert!(sent >= 2 && sent as f64 <= most, "{sent} of {most}");
+    }
 
     #[test]
     fn capture_dir_trims_and_rejects_empty() {
