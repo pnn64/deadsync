@@ -110,6 +110,52 @@ struct TexturedMeshPayload {
     sampler: Option<renderer::MeshSampler>,
 }
 
+/// Compiles one composition leaf twice: for processors with hardware fused
+/// multiply-add, and for the rest.
+///
+/// The baseline x86 targets turn every `f32::mul_add` into a library call. Both
+/// versions round correctly, so they emit the same bits. `$name` picks one at
+/// runtime; the bodies stay out of line, which keeps the recursive actor walk's
+/// stack frame small. The fused version also copies with the wider AVX moves.
+macro_rules! fma_leaf {
+    (
+        $(#[$meta:meta])*
+        fn $name:ident = $core:ident $(<$t:ident>)? ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?
+    ) => {
+        $(#[$meta])*
+        #[inline(always)]
+        #[allow(
+            unsafe_code,
+            clippy::too_many_arguments,
+            reason = "runtime FMA detection guards the specialized call"
+        )]
+        fn $name $(<$t: TextureContext + ?Sized>)? ($($arg: $ty),*) $(-> $ret)? {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                #[target_feature(enable = "fma")]
+                #[allow(
+                    unsafe_code,
+                    clippy::too_many_arguments,
+                    reason = "entered only after runtime FMA detection"
+                )]
+                unsafe fn fused $(<$t: TextureContext + ?Sized>)? ($($arg: $ty),*) $(-> $ret)? {
+                    $core($($arg),*)
+                }
+                if std::arch::is_x86_feature_detected!("fma") {
+                    // SAFETY: runtime detection checks CPU and OS support for FMA.
+                    return unsafe { fused($($arg),*) };
+                }
+            }
+            #[inline(never)]
+            #[allow(clippy::too_many_arguments)]
+            fn portable $(<$t: TextureContext + ?Sized>)? ($($arg: $ty),*) $(-> $ret)? {
+                $core($($arg),*)
+            }
+            portable($($arg),*)
+        }
+    };
+}
+
 #[derive(Default)]
 struct FrameBuilder {
     items: Vec<DrawItem>,
@@ -1279,10 +1325,25 @@ where
     let camera: u8 = 0;
 
     let mut sequence = ActorSequenceState::new(camera);
+    let mut pass = ComposePass {
+        m,
+        fonts,
+        scratch: &mut *scratch,
+        cameras: &mut cameras,
+        masks: &mut masks,
+        order_counter: &mut order_counter,
+        out: &mut builder,
+        sprite_instances: &mut sprite_instances,
+        text_cache,
+        texture_cache: &mut texture_cache,
+        texture_ctx,
+        actor_textures: actor_textures.as_deref(),
+        total_elapsed,
+    };
     for segment in actor_segments {
         let base_camera = sequence.base_camera;
         if let Some(prefix) = segment.projection_prefix {
-            sequence.base_camera = sequence.camera_id(*prefix * cameras[0], &mut cameras);
+            sequence.base_camera = sequence.camera_id(*prefix * pass.cameras[0], pass.cameras);
         }
         if sequence.camera_stack.is_empty() {
             sequence.active_camera = sequence.base_camera;
@@ -1307,47 +1368,31 @@ where
             _ => None,
         };
         build_actor_sequence_with_state(
-            actors.iter().map(|actor| {
-                let base_z = segment.z_shift;
-                let style = ComposeStyle {
+            &mut pass,
+            actors,
+            segment_camera.as_ref(),
+            &mut sequence,
+            ActorPlace {
+                parent: SmRect {
+                    x: root_rect.x + offset[0],
+                    y: root_rect.y + offset[1],
+                    ..root_rect
+                },
+                base_z: segment.z_shift,
+                camera: 0,
+                style: ComposeStyle {
                     tint,
                     blend: segment.blend,
-                };
-                let x_fold = match segment.placement {
+                },
+                x_fold: match segment.placement {
                     ActorSegmentPlacement::XFold(x_fold)
                     | ActorSegmentPlacement::XFoldOffset(x_fold, _) => Some(x_fold),
                     ActorSegmentPlacement::None
                     | ActorSegmentPlacement::Offset(_)
                     | ActorSegmentPlacement::FlatOffset(_) => None,
-                };
-                ActorBuild {
-                    actor,
-                    base_z,
-                    style,
-                    x_fold,
-                }
-            }),
-            segment_camera.as_ref(),
-            SmRect {
-                x: root_rect.x + offset[0],
-                y: root_rect.y + offset[1],
-                ..root_rect
+                },
+                camera_prefix: segment.projection_prefix,
             },
-            m,
-            fonts,
-            scratch,
-            &mut sequence,
-            &mut cameras,
-            &mut masks,
-            &mut order_counter,
-            &mut builder,
-            &mut sprite_instances,
-            text_cache,
-            &mut texture_cache,
-            texture_ctx,
-            actor_textures.as_deref(),
-            total_elapsed,
-            segment.projection_prefix.copied(),
         );
         let has_flat_draws = match segment.source {
             ActorSegmentSource::Actors { draws, .. } => !draws.is_empty(),
@@ -1360,23 +1405,7 @@ where
             !has_flat_draws || sequence.camera_stack.is_empty(),
             "flat draws cannot begin inside an actor camera scope"
         );
-        build_flat_draws(
-            &segment,
-            root_rect,
-            m,
-            fonts,
-            scratch,
-            &mut sequence,
-            &mut cameras,
-            &mut order_counter,
-            &mut builder,
-            &mut sprite_instances,
-            text_cache,
-            &mut texture_cache,
-            texture_ctx,
-            actor_textures.as_deref(),
-            total_elapsed,
-        );
+        build_flat_draws(&mut pass, &segment, root_rect, &mut sequence);
         sequence.base_camera = base_camera;
     }
 
@@ -1426,7 +1455,8 @@ where
     // Reordering can fragment sprite runs. Count the gather plan while
     // finalizing so the hot path never rescans the completed operation list.
     let gather_plan = if needs_draw_order {
-        finish_frame::<true>(
+        finish_frame(
+            true,
             &mut builder,
             &mut mesh_vertices,
             &mut tmesh_instances,
@@ -1435,7 +1465,8 @@ where
             &mut tmesh_geom_map,
         )
     } else {
-        finish_frame::<false>(
+        finish_frame(
+            false,
             &mut builder,
             &mut mesh_vertices,
             &mut tmesh_instances,
@@ -1854,8 +1885,22 @@ fn sprite_runs_are_compatible(previous: renderer::SpriteRun, current: renderer::
         && previous.camera == current.camera
 }
 
+fma_leaf! {
+    fn finish_frame = finish_frame_core(
+        track_sprite_runs: bool,
+        builder: &mut FrameBuilder,
+        mesh_vertices: &mut Vec<renderer::MeshVertex>,
+        tmesh_instances: &mut Vec<renderer::TexturedMeshInstanceRaw>,
+        tmesh_geometries: &mut Vec<renderer::TexturedMeshGeometry>,
+        ops: &mut Vec<renderer::DrawOp>,
+        geom_map: &mut HashMap<TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>,
+    ) -> SpriteGatherStats
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
+fn finish_frame_core(
+    track_sprite_runs: bool,
     builder: &mut FrameBuilder,
     mesh_vertices: &mut Vec<renderer::MeshVertex>,
     tmesh_instances: &mut Vec<renderer::TexturedMeshInstanceRaw>,
@@ -1906,7 +1951,7 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
                     texture_handle,
                     camera,
                 };
-                if TRACK_SPRITE_RUNS {
+                if track_sprite_runs {
                     sprite_stats.sprites = sprite_stats.sprites.saturating_add(instance_count);
                     sprite_stats.runs_before = sprite_stats.runs_before.saturating_add(1);
                     sprite_stats.runs_after =
@@ -1971,12 +2016,14 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
                     blend,
                     camera,
                 }));
-                if TRACK_SPRITE_RUNS {
+                if track_sprite_runs {
                     previous_sprite = None;
                 }
                 cursor += object_count;
             }
             DrawKind::TexturedMesh => {
+                // Move only the vertices out; the instance is copied straight
+                // from its payload into the frame.
                 let TexturedMeshPayload {
                     instance,
                     vertices,
@@ -1988,8 +2035,16 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
                     clear_depth_after,
                     sampler,
                 } = builder.textured_meshes[item.payload_index as usize]
-                    .take()
+                    .as_mut()
                     .expect("draw item references live textured-mesh payload");
+                let (geom_cache_key, depth_test, depth_write, depth_test_on_fail) = (
+                    *geom_cache_key,
+                    *depth_test,
+                    *depth_write,
+                    *depth_test_on_fail,
+                );
+                let (clear_depth, clear_depth_after, sampler) =
+                    (*clear_depth, *clear_depth_after, *sampler);
                 pending_clear |= clear_depth;
                 if vertices.is_empty() || texture_handle == renderer::INVALID_TEXTURE_HANDLE {
                     pending_clear |= clear_depth_after;
@@ -2004,16 +2059,20 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
                     false
                 };
                 let mut clear_depth_after = clear_depth_after;
-                let identity = tmesh_identity(&vertices, geom_cache_key);
+                let identity = tmesh_identity(vertices, geom_cache_key);
+                let additive_texture = instance.additive_texture;
+                let instance_start = saturating_u32(tmesh_instances.len());
+                tmesh_instances.push(*instance);
                 let geometry = push_tmesh_geometry(
-                    vertices,
+                    std::mem::replace(
+                        vertices,
+                        renderer::TexturedMeshVertices::Transient(Vec::new()),
+                    ),
                     geom_cache_key,
                     identity,
                     tmesh_geometries,
                     geom_map,
                 );
-                let instance_start = saturating_u32(tmesh_instances.len());
-                tmesh_instances.push(instance);
                 let mut object_count = 1usize;
                 while !clear_depth_after
                     && identity.is_some()
@@ -2031,7 +2090,7 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
                         .as_ref()
                         .filter(|payload| {
                             !payload.clear_depth
-                                && payload.instance.additive_texture == instance.additive_texture
+                                && payload.instance.additive_texture == additive_texture
                                 && payload.depth_test == depth_test
                                 && payload.depth_write == depth_write
                                 && payload.depth_test_on_fail == depth_test_on_fail
@@ -2047,7 +2106,7 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
                     object_count += 1;
                 }
                 ops.push(renderer::DrawOp::TexturedMesh(renderer::TexturedMeshRun {
-                    additive_texture: instance.additive_texture,
+                    additive_texture,
                     geometry,
                     instance_start,
                     instance_count: saturating_u32(tmesh_instances.len())
@@ -2062,7 +2121,7 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
                     sampler,
                 }));
                 pending_clear |= clear_depth_after;
-                if TRACK_SPRITE_RUNS {
+                if track_sprite_runs {
                     previous_sprite = None;
                 }
                 cursor += object_count;
@@ -2953,6 +3012,36 @@ impl TextureCacheEntry {
             handle: None,
         }
     }
+
+    #[inline(always)]
+    fn dims<T: TextureContext + ?Sized>(
+        &mut self,
+        texture_ctx: &T,
+        key: &str,
+    ) -> Option<TextureMeta> {
+        if self.dims.is_none() {
+            self.dims = texture_ctx.texture_dims(key);
+        }
+        self.dims
+    }
+
+    #[inline(always)]
+    fn sheet<T: TextureContext + ?Sized>(&mut self, texture_ctx: &T, key: &str) -> (u32, u32) {
+        *self
+            .sheet
+            .get_or_insert_with(|| texture_ctx.sprite_sheet_dims(key))
+    }
+
+    #[inline(always)]
+    fn handle<T: TextureContext + ?Sized>(
+        &mut self,
+        texture_ctx: &T,
+        key: &str,
+    ) -> renderer::TextureHandle {
+        *self
+            .handle
+            .get_or_insert_with(|| texture_ctx.texture_handle(key))
+    }
 }
 
 type TextureLookupMap = HashMap<usize, TextureCacheEntry, TextLayoutHasher>;
@@ -3032,54 +3121,57 @@ impl TextureLookupCache {
     }
 
     #[inline(always)]
-    fn texture_dims<T: TextureContext + ?Sized>(
-        &mut self,
-        texture_ctx: &T,
-        key_ptr: *const str,
-        key: &str,
-    ) -> Option<TextureMeta> {
-        let key_ptr = Self::ptr_cache_key(key_ptr);
-        let entry = self.validated_entry(key_ptr, key);
-        if let Some(meta) = entry.dims {
-            return Some(meta);
+    fn entry(&mut self, key: &str) -> &mut TextureCacheEntry {
+        self.validated_entry(Self::ptr_cache_key(str_ptr(key)), key)
+    }
+}
+
+/// One draw's texture cache entry, looked up on first use and then reused for
+/// the draw's dimensions, sprite sheet, and render handle.
+struct TextureLookup<'c, T: TextureContext + ?Sized> {
+    cache: Option<&'c mut TextureLookupCache>,
+    entry: Option<&'c mut TextureCacheEntry>,
+    texture_ctx: &'c T,
+    key: &'c str,
+}
+
+impl<'c, T: TextureContext + ?Sized> TextureLookup<'c, T> {
+    #[inline(always)]
+    const fn new(cache: &'c mut TextureLookupCache, texture_ctx: &'c T, key: &'c str) -> Self {
+        Self {
+            cache: Some(cache),
+            entry: None,
+            texture_ctx,
+            key,
         }
-        let meta = texture_ctx.texture_dims(key)?;
-        entry.dims = Some(meta);
-        Some(meta)
     }
 
     #[inline(always)]
-    fn sprite_sheet_dims<T: TextureContext + ?Sized>(
-        &mut self,
-        texture_ctx: &T,
-        key_ptr: *const str,
-        key: &str,
-    ) -> (u32, u32) {
-        let key_ptr = Self::ptr_cache_key(key_ptr);
-        let entry = self.validated_entry(key_ptr, key);
-        if let Some(sheet) = entry.sheet {
-            return sheet;
+    fn entry(&mut self) -> &mut TextureCacheEntry {
+        if let Some(cache) = self.cache.take() {
+            self.entry = Some(cache.entry(self.key));
         }
-        let dims = texture_ctx.sprite_sheet_dims(key);
-        entry.sheet = Some(dims);
-        dims
+        self.entry
+            .as_mut()
+            .expect("the first use resolves the entry")
     }
 
     #[inline(always)]
-    fn texture_handle<T: TextureContext + ?Sized>(
-        &mut self,
-        texture_ctx: &T,
-        key_ptr: *const str,
-        key: &str,
-    ) -> renderer::TextureHandle {
-        let key_ptr = Self::ptr_cache_key(key_ptr);
-        let entry = self.validated_entry(key_ptr, key);
-        if let Some(handle) = entry.handle {
-            return handle;
-        }
-        let handle = texture_ctx.texture_handle(key);
-        entry.handle = Some(handle);
-        handle
+    fn dims(&mut self) -> Option<TextureMeta> {
+        let (texture_ctx, key) = (self.texture_ctx, self.key);
+        self.entry().dims(texture_ctx, key)
+    }
+
+    #[inline(always)]
+    fn sheet(&mut self) -> (u32, u32) {
+        let (texture_ctx, key) = (self.texture_ctx, self.key);
+        self.entry().sheet(texture_ctx, key)
+    }
+
+    #[inline(always)]
+    fn handle(&mut self) -> renderer::TextureHandle {
+        let (texture_ctx, key) = (self.texture_ctx, self.key);
+        self.entry().handle(texture_ctx, key)
     }
 }
 
@@ -4408,6 +4500,7 @@ const fn text_block_height_i(font_height: i32, line_spacing: i32, num_lines: usi
     }
 }
 
+#[inline(always)]
 fn resolve_text_layout_placement(
     layout: &CachedTextLayout,
     scale: [f32; 2],
@@ -4439,74 +4532,88 @@ fn resolve_text_layout_placement(
         cap_height
     };
 
-    let s_w_fit = fit_width.map_or(f32::INFINITY, |w| {
-        if block_w_logical_even > 0.0 {
-            w / block_w_logical_even
-        } else {
+    let [sx, sy] = if fit_width.is_some()
+        || fit_height.is_some()
+        || max_width.is_some()
+        || max_height.is_some()
+    {
+        limited_text_scale(
+            [block_w_logical_even, block_h_logical],
+            scale,
+            [fit_width, fit_height],
+            [max_width, max_height],
+            [max_w_pre_zoom, max_h_pre_zoom],
+        )
+    } else {
+        scale
+    };
+    if sx.abs() < 1e-6 || sy.abs() < 1e-6 {
+        return None;
+    }
+
+    // Whole vectors with zeroed spare lanes: left to itself the compiler pairs
+    // these up with stale register contents in the unused lanes, and a denormal
+    // there costs a microcode assist per text.
+    let size = Vector4::new(block_w_logical_even, block_h_logical, 0.0, 0.0)
+        * Vector4::new(sx, sy, 0.0, 0.0);
+    let origin =
+        Vector4::new(parent.x, parent.y, 0.0, 0.0) + Vector4::new(offset[0], offset[1], 0.0, 0.0);
+    let top_left = Vector4::new(align[0], align[1], 0.0, 0.0).mul_add(-size, origin);
+    let center = Vector4::splat(0.5).mul_add(size, top_left);
+
+    Some(TextLayoutPlacement {
+        sx,
+        sy,
+        block_center_x: center.x,
+        block_center_y: center.y,
+    })
+}
+
+/// Applies a text actor's fit and maximum sizes to its scale. An unset limit is
+/// infinite, which leaves the scale unchanged without a case of its own.
+fn limited_text_scale(
+    size: [f32; 2],
+    scale: [f32; 2],
+    fit: [Option<f32>; 2],
+    max: [Option<f32>; 2],
+    max_pre_zoom: [bool; 2],
+) -> [f32; 2] {
+    let fit_axis = |limit: Option<f32>, size: f32| {
+        if size > 0.0 {
+            limit.unwrap_or(f32::INFINITY) / size
+        } else if limit.is_some() {
             1.0
-        }
-    });
-    let s_h_fit = fit_height.map_or(f32::INFINITY, |h| {
-        if block_h_logical > 0.0 {
-            h / block_h_logical
         } else {
-            1.0
+            f32::INFINITY
         }
-    });
+    };
+    let s_w_fit = fit_axis(fit[0], size[0]);
+    let s_h_fit = fit_axis(fit[1], size[1]);
     let fit_s = if s_w_fit.is_infinite() && s_h_fit.is_infinite() {
         1.0
     } else {
         s_w_fit.min(s_h_fit).max(0.0)
     };
 
-    let width_before_zoom = block_w_logical_even * fit_s;
-    let height_before_zoom = block_h_logical * fit_s;
-    let width_after_zoom = width_before_zoom * scale[0];
-    let height_after_zoom = height_before_zoom * scale[1];
-
-    let denom_w_for_max = if max_w_pre_zoom {
-        width_before_zoom
-    } else {
-        width_after_zoom
-    };
-    let denom_h_for_max = if max_h_pre_zoom {
-        height_before_zoom
-    } else {
-        height_after_zoom
-    };
-
-    let max_s_w = max_width.map_or(1.0, |mw| {
-        if denom_w_for_max > mw {
-            (mw / denom_w_for_max).max(0.0)
+    let max_axis = |limit: Option<f32>, size: f32, scale: f32, pre_zoom: bool| {
+        let limit = limit.unwrap_or(f32::INFINITY);
+        let before_zoom = size * fit_s;
+        let size = if pre_zoom {
+            before_zoom
+        } else {
+            before_zoom * scale
+        };
+        let max_s = if size > limit {
+            (limit / size).max(0.0)
         } else {
             1.0
-        }
-    });
-    let max_s_h = max_height.map_or(1.0, |mh| {
-        if denom_h_for_max > mh {
-            (mh / denom_h_for_max).max(0.0)
-        } else {
-            1.0
-        }
-    });
-
-    let sx = scale[0] * fit_s * max_s_w;
-    let sy = scale[1] * fit_s * max_s_h;
-    if sx.abs() < 1e-6 || sy.abs() < 1e-6 {
-        return None;
-    }
-
-    let block_w_px = block_w_logical_even * sx;
-    let block_h_px = block_h_logical * sy;
-    let block_left_sm = align[0].mul_add(-block_w_px, parent.x + offset[0]);
-    let block_top_sm = align[1].mul_add(-block_h_px, parent.y + offset[1]);
-
-    Some(TextLayoutPlacement {
-        sx,
-        sy,
-        block_center_x: 0.5f32.mul_add(block_w_px, block_left_sm),
-        block_center_y: 0.5f32.mul_add(block_h_px, block_top_sm),
-    })
+        };
+        scale * fit_s * max_s
+    };
+    [
+        max_axis(max[0], size[0], scale[0], max_pre_zoom[0]),
+        max_axis(max[1], size[1], scale[1], max_pre_zoom[1]),
+    ]
 }
 
 #[inline(always)]
@@ -4666,6 +4773,8 @@ fn flush_wrapped_word(
     *word_space_before = None;
 }
 
+const VERTICES_PER_QUAD: usize = 6;
+
 struct TextMeshBatchBuilder {
     texture_page: TextPageId,
     vertices: Vec<renderer::TexturedMeshVertex>,
@@ -4683,6 +4792,8 @@ fn text_mesh_batch_builder<'a>(
     builders: &'a mut Vec<TextMeshBatchBuilder>,
     recycled_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
     texture_page: TextPageId,
+    glyphs: &[CachedGlyph],
+    stroke: bool,
 ) -> &'a mut TextMeshBatchBuilder {
     if let Some(index) = builders
         .iter()
@@ -4690,9 +4801,19 @@ fn text_mesh_batch_builder<'a>(
     {
         return &mut builders[index];
     }
+    let mut vertices = take_recycled_text_mesh_vertices(recycled_vertices);
+    if vertices.capacity() < glyphs.len() * VERTICES_PER_QUAD {
+        // Go straight to the capacity that doubling would end at. Buffers rotate
+        // between texts, so exact sizes would keep growing them bit by bit.
+        let quads = glyphs
+            .iter()
+            .filter(|glyph| glyph_mesh_page(glyph, stroke) == Some(texture_page))
+            .count();
+        vertices.reserve(quads.next_power_of_two() * VERTICES_PER_QUAD);
+    }
     builders.push(TextMeshBatchBuilder {
         texture_page,
-        vertices: take_recycled_text_mesh_vertices(recycled_vertices),
+        vertices,
     });
     builders
         .last_mut()
@@ -4700,31 +4821,13 @@ fn text_mesh_batch_builder<'a>(
 }
 
 #[inline(always)]
-fn push_text_mesh_quad_with_color(
-    builders: &mut Vec<TextMeshBatchBuilder>,
-    recycled_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
-    texture_page: TextPageId,
+fn text_mesh_quad(
     quad_x: f32,
     quad_y: f32,
     size: [f32; 2],
     uv_scale: [f32; 2],
     uv_offset: [f32; 2],
-    color: [f32; 4],
-) {
-    let out = &mut text_mesh_batch_builder(builders, recycled_vertices, texture_page).vertices;
-    push_text_mesh_quad_vertices(out, quad_x, quad_y, size, uv_scale, uv_offset, color);
-}
-
-#[inline(always)]
-fn push_text_mesh_quad_vertices(
-    out: &mut Vec<renderer::TexturedMeshVertex>,
-    quad_x: f32,
-    quad_y: f32,
-    size: [f32; 2],
-    uv_scale: [f32; 2],
-    uv_offset: [f32; 2],
-    color: [f32; 4],
-) {
+) -> [renderer::TexturedMeshVertex; VERTICES_PER_QUAD] {
     let x0 = quad_x;
     let y0 = quad_y;
     let x1 = quad_x + size[0];
@@ -4734,6 +4837,7 @@ fn push_text_mesh_quad_vertices(
     let u1 = uv_offset[0] + uv_scale[0];
     let v1 = uv_offset[1] + uv_scale[1];
     let tex_matrix_scale = [1.0, 1.0];
+    let color = [1.0; 4];
 
     let top_left = renderer::TexturedMeshVertex {
         normal: [0.0; 4],
@@ -4763,58 +4867,14 @@ fn push_text_mesh_quad_vertices(
         tex_matrix_scale,
         color,
     };
-    out.extend_from_slice(&[
+    [
         top_left,
         bottom_left,
         bottom_right,
         top_left,
         bottom_right,
         top_right,
-    ]);
-}
-
-#[inline(always)]
-fn push_text_mesh_quad(
-    builders: &mut Vec<TextMeshBatchBuilder>,
-    recycled_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
-    texture_page: TextPageId,
-    quad_x: f32,
-    quad_y: f32,
-    size: [f32; 2],
-    uv_scale: [f32; 2],
-    uv_offset: [f32; 2],
-) {
-    push_text_mesh_quad_with_color(
-        builders,
-        recycled_vertices,
-        texture_page,
-        quad_x,
-        quad_y,
-        size,
-        uv_scale,
-        uv_offset,
-        [1.0; 4],
-    );
-}
-
-fn finish_text_mesh_batches(
-    builders: Vec<TextMeshBatchBuilder>,
-    layout_seed: u64,
-    stroke: bool,
-    align: actors::TextAlign,
-) -> Vec<CachedTextMeshBatch> {
-    let mut out = Vec::with_capacity(builders.len());
-    for builder in builders {
-        if builder.vertices.is_empty() {
-            continue;
-        }
-        out.push(CachedTextMeshBatch {
-            texture_page: builder.texture_page,
-            geom_cache_key: text_batch_cache_key(layout_seed, builder.texture_page, stroke, align),
-            vertices: Arc::from(builder.vertices),
-        });
-    }
-    out
+    ]
 }
 
 fn build_text_mesh_batches_for_align(
@@ -4827,31 +4887,56 @@ fn build_text_mesh_batches_for_align(
     align: actors::TextAlign,
     stroke: bool,
 ) -> Vec<CachedTextMeshBatch> {
-    let mut builders = Vec::new();
-    let mut recycled_vertices = Vec::new();
-    visit_text_mesh_quads(
-        font_height,
-        line_spacing,
-        max_logical_width_i,
-        lines,
-        glyphs,
-        align,
-        stroke,
-        |texture_page, quad_x_logical, quad_y_logical, size, uv_scale, uv_offset| {
-            push_text_mesh_quad(
-                &mut builders,
-                &mut recycled_vertices,
-                texture_page,
-                quad_x_logical,
-                quad_y_logical,
-                size,
-                uv_scale,
-                uv_offset,
-            );
-        },
-    );
+    // Pages in the order in which they first appear. Counting their quads first
+    // lets each batch allocate its shared vertices once, at their final size.
+    let mut pages = SmallVec::<[(TextPageId, usize); 4]>::new();
+    for line in lines {
+        for glyph in &glyphs[line.glyph_start..line.glyph_start.saturating_add(line.glyph_len)] {
+            let Some(texture_page) = glyph_mesh_page(glyph, stroke) else {
+                continue;
+            };
+            match pages.iter_mut().find(|(page, _)| *page == texture_page) {
+                Some((_, quads)) => *quads += 1,
+                None => pages.push((texture_page, 1)),
+            }
+        }
+    }
 
-    finish_text_mesh_batches(builders, layout_seed, stroke, align)
+    let mut batches = Vec::with_capacity(pages.len());
+    for &(texture_page, quads) in pages.iter() {
+        let mut vertices: Arc<[_]> = std::iter::repeat_n(
+            renderer::TexturedMeshVertex::default(),
+            quads * VERTICES_PER_QUAD,
+        )
+        .collect();
+        let mut unwritten = Arc::get_mut(&mut vertices)
+            .expect("new batch vertices are uniquely owned")
+            .as_chunks_mut()
+            .0
+            .iter_mut();
+        visit_text_mesh_quads(
+            font_height,
+            line_spacing,
+            max_logical_width_i,
+            lines,
+            glyphs,
+            align,
+            stroke,
+            |page, quad_x, quad_y, size, uv_scale, uv_offset| {
+                if page == texture_page
+                    && let Some(quad) = unwritten.next()
+                {
+                    *quad = text_mesh_quad(quad_x, quad_y, size, uv_scale, uv_offset);
+                }
+            },
+        );
+        batches.push(CachedTextMeshBatch {
+            texture_page,
+            geom_cache_key: text_batch_cache_key(layout_seed, texture_page, stroke, align),
+            vertices,
+        });
+    }
+    batches
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4950,13 +5035,12 @@ fn rebuild_prepared_text_mesh_batches(
             if first_quad {
                 vertices.clear();
             }
-            push_text_mesh_quad_vertices(
-                vertices, quad_x, quad_y, size, uv_scale, uv_offset, [1.0; 4],
-            );
+            vertices.extend_from_slice(&text_mesh_quad(quad_x, quad_y, size, uv_scale, uv_offset));
         },
     );
 }
 
+#[inline(always)]
 fn push_transient_text_mesh_quad(
     builders: &mut Vec<TextMeshBatchBuilder>,
     recycled_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
@@ -4970,9 +5054,13 @@ fn push_transient_text_mesh_quad(
     jitter_offset: Option<[f32; 2]>,
     distortion: f32,
     char_index: usize,
+    glyphs: &[CachedGlyph],
+    stroke: bool,
 ) {
     const CORNERS: [usize; 6] = [0, 2, 3, 0, 3, 1];
-    let out = &mut text_mesh_batch_builder(builders, recycled_vertices, texture_page).vertices;
+    let out =
+        &mut text_mesh_batch_builder(builders, recycled_vertices, texture_page, glyphs, stroke)
+            .vertices;
     let x0 = quad_x;
     let y0 = quad_y;
     let x1 = quad_x + size[0];
@@ -5004,7 +5092,7 @@ fn push_transient_text_mesh_quad(
         tex_matrix_scale: [1.0, 1.0],
         color: corner_colors[corner],
     });
-    out.extend(CORNERS.map(|corner| corners[corner]));
+    out.extend(CORNERS.iter().map(|&corner| corners[corner]));
 }
 
 /// BitmapText applies horizontal crop to whole glyphs rather than to a
@@ -5025,7 +5113,24 @@ fn text_glyph_crop_range(crop: [f32; 2], glyphs: usize) -> Option<std::ops::Rang
     Some(start..end.max(start))
 }
 
-fn build_transient_text_mesh_builders(
+fma_leaf! {
+    fn build_transient_text_mesh_builders = transient_text_mesh_core(
+        layout: &CachedTextLayout,
+        visible_glyphs: usize,
+        text_align: actors::TextAlign,
+        attributes: &[actors::TextAttribute],
+        jitter_seed: Option<u32>,
+        distortion: f32,
+        stroke: bool,
+        glyph_range: Option<&std::ops::Range<usize>>,
+        builders: &mut Vec<TextMeshBatchBuilder>,
+        recycled_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
+        attr_scratch: &mut TextAttrScratch,
+    )
+}
+
+#[inline(always)]
+fn transient_text_mesh_core(
     layout: &CachedTextLayout,
     visible_glyphs: usize,
     text_align: actors::TextAlign,
@@ -5051,6 +5156,10 @@ fn build_transient_text_mesh_builders(
     };
     let mut pen_y_logical = lrint_ties_even(-(block_h_logical_i as f32) * 0.5) as i32;
     let line_padding = layout.line_spacing - layout.font_height;
+    let drawn_end = glyph_range.map_or(visible_glyphs, |range| range.end.min(visible_glyphs));
+    let drawn_glyphs = &layout.glyphs[..drawn_end.min(layout.glyphs.len())];
+    let drawn_glyphs =
+        &drawn_glyphs[glyph_range.map_or(0, |range| range.start.min(drawn_glyphs.len()))..];
     let mut attr_cursor = (!stroke)
         .then(|| TextAttrCursor::new(attributes, attr_scratch))
         .flatten();
@@ -5093,6 +5202,8 @@ fn build_transient_text_mesh_builders(
                 jitter_seed.map(|seed| text_jitter_offset(seed, glyph.char_index)),
                 distortion,
                 glyph.char_index,
+                drawn_glyphs,
+                stroke,
             );
             pen_x_logical += glyph.advance_i32;
         }
@@ -5502,25 +5613,27 @@ fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     (b - a).mul_add(t, a)
 }
 
+/// Bounds a sprite's or text's color and scale once its effect, if any, applied.
 #[inline(always)]
+fn clamp_effect_output(tint: &mut [f32; 4], scale: &mut [f32; 2]) {
+    *tint = tint.map(|channel| channel.clamp(0.0, 1.0));
+    *scale = scale.map(|axis| axis.max(0.0));
+}
+
+#[inline(never)]
 #[allow(
     unsafe_code,
     reason = "runtime FMA detection guards the specialized call"
 )]
 fn apply_effect_to_sprite(
-    effect: anim::EffectState,
+    effect: &anim::EffectState,
     elapsed: f32,
     tint: &mut [f32; 4],
     scale: &mut [f32; 2],
     rot_deg: &mut [f32; 3],
 ) {
-    // Amortize dispatch over color/scale interpolation; other modes stay local.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if matches!(
-        effect.mode,
-        anim::EffectMode::DiffuseRamp | anim::EffectMode::DiffuseShift | anim::EffectMode::Pulse
-    ) && std::arch::is_x86_feature_detected!("fma")
-    {
+    if std::arch::is_x86_feature_detected!("fma") {
         // SAFETY: runtime detection checks CPU and OS support for FMA.
         return unsafe { apply_effect_to_sprite_fma(effect, elapsed, tint, scale, rot_deg) };
     }
@@ -5531,7 +5644,7 @@ fn apply_effect_to_sprite(
 #[target_feature(enable = "fma")]
 #[allow(unsafe_code, reason = "entered only after runtime FMA detection")]
 unsafe fn apply_effect_to_sprite_fma(
-    effect: anim::EffectState,
+    effect: &anim::EffectState,
     elapsed: f32,
     tint: &mut [f32; 4],
     scale: &mut [f32; 2],
@@ -5542,7 +5655,7 @@ unsafe fn apply_effect_to_sprite_fma(
 
 #[inline(always)]
 fn apply_effect_to_sprite_portable(
-    effect: anim::EffectState,
+    effect: &anim::EffectState,
     elapsed: f32,
     tint: &mut [f32; 4],
     scale: &mut [f32; 2],
@@ -5552,7 +5665,7 @@ fn apply_effect_to_sprite_portable(
     let beat = elapsed;
     if matches!(effect.mode, anim::EffectMode::Spin) {
         // ITGmania spin uses effect delta from clock and does not use effectoffset.
-        let units = anim::effect_clock_units(effect, elapsed, beat);
+        let units = anim::effect_clock_units(*effect, elapsed, beat);
         rot_deg[0] = effect.magnitude[0]
             .mul_add(units, rot_deg[0])
             .rem_euclid(360.0);
@@ -5570,7 +5683,7 @@ fn apply_effect_to_sprite_portable(
             | anim::EffectMode::DiffuseRamp
             | anim::EffectMode::DiffuseShift
             | anim::EffectMode::Pulse
-    ) && let Some(percent) = anim::effect_mix(effect, elapsed, beat)
+    ) && let Some(percent) = anim::effect_mix(*effect, elapsed, beat)
     {
         match effect.mode {
             anim::EffectMode::DiffuseBlink => {
@@ -5616,32 +5729,21 @@ fn apply_effect_to_sprite_portable(
             | anim::EffectMode::None => {}
         }
     }
-
-    tint[0] = tint[0].clamp(0.0, 1.0);
-    tint[1] = tint[1].clamp(0.0, 1.0);
-    tint[2] = tint[2].clamp(0.0, 1.0);
-    tint[3] = tint[3].clamp(0.0, 1.0);
-    scale[0] = scale[0].max(0.0);
-    scale[1] = scale[1].max(0.0);
 }
 
-#[inline(always)]
+#[inline(never)]
 #[allow(
     unsafe_code,
     reason = "runtime FMA detection guards the specialized call"
 )]
 fn apply_effect_to_text(
-    effect: anim::EffectState,
+    effect: &anim::EffectState,
     elapsed: f32,
     color: &mut [f32; 4],
     scale: &mut [f32; 2],
 ) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if matches!(
-        effect.mode,
-        anim::EffectMode::DiffuseRamp | anim::EffectMode::DiffuseShift | anim::EffectMode::Pulse
-    ) && std::arch::is_x86_feature_detected!("fma")
-    {
+    if std::arch::is_x86_feature_detected!("fma") {
         // SAFETY: runtime detection checks CPU and OS support for FMA.
         return unsafe { apply_effect_to_text_fma(effect, elapsed, color, scale) };
     }
@@ -5652,7 +5754,7 @@ fn apply_effect_to_text(
 #[target_feature(enable = "fma")]
 #[allow(unsafe_code, reason = "entered only after runtime FMA detection")]
 unsafe fn apply_effect_to_text_fma(
-    effect: anim::EffectState,
+    effect: &anim::EffectState,
     elapsed: f32,
     color: &mut [f32; 4],
     scale: &mut [f32; 2],
@@ -5662,7 +5764,7 @@ unsafe fn apply_effect_to_text_fma(
 
 #[inline(always)]
 fn apply_effect_to_text_portable(
-    effect: anim::EffectState,
+    effect: &anim::EffectState,
     elapsed: f32,
     color: &mut [f32; 4],
     scale: &mut [f32; 2],
@@ -5675,7 +5777,7 @@ fn apply_effect_to_text_portable(
             | anim::EffectMode::DiffuseRamp
             | anim::EffectMode::DiffuseShift
             | anim::EffectMode::Pulse
-    ) && let Some(percent) = anim::effect_mix(effect, elapsed, beat)
+    ) && let Some(percent) = anim::effect_mix(*effect, elapsed, beat)
     {
         match effect.mode {
             anim::EffectMode::DiffuseBlink => {
@@ -5721,13 +5823,6 @@ fn apply_effect_to_text_portable(
             | anim::EffectMode::None => {}
         }
     }
-
-    color[0] = color[0].clamp(0.0, 1.0);
-    color[1] = color[1].clamp(0.0, 1.0);
-    color[2] = color[2].clamp(0.0, 1.0);
-    color[3] = color[3].clamp(0.0, 1.0);
-    scale[0] = scale[0].max(0.0);
-    scale[1] = scale[1].max(0.0);
 }
 
 #[inline(always)]
@@ -5892,12 +5987,69 @@ struct ComposeStyle {
     blend: Option<BlendMode>,
 }
 
+/// Inputs, caches, and outputs shared by every actor of one composition pass.
+///
+/// Composition recurses through this one pointer. Passing each field on its own
+/// would copy some twenty arguments to the stack for every actor.
+struct ComposePass<'p, T: TextureContext + ?Sized> {
+    m: &'p Metrics,
+    fonts: &'p font::FontMap,
+    scratch: &'p mut ComposeScratch,
+    cameras: &'p mut Vec<Matrix4>,
+    masks: &'p mut Vec<WorldRect>,
+    order_counter: &'p mut u32,
+    out: &'p mut FrameBuilder,
+    sprite_instances: &'p mut Vec<renderer::SpriteInstanceRaw>,
+    text_cache: &'p mut TextLayoutCache,
+    texture_cache: &'p mut TextureLookupCache,
+    texture_ctx: &'p T,
+    actor_textures: Option<&'p [Arc<str>]>,
+    total_elapsed: f32,
+}
+
+/// Placement and style an actor inherits from its enclosing frame or segment.
 #[derive(Clone, Copy)]
-struct ActorBuild<'a> {
-    actor: &'a actors::Actor,
+struct ActorPlace<'a> {
+    parent: SmRect,
     base_z: i16,
+    camera: u8,
     style: ComposeStyle,
     x_fold: Option<ActorXFold>,
+    camera_prefix: Option<&'a Matrix4>,
+}
+
+impl ActorPlace<'_> {
+    #[inline(always)]
+    fn offset(&self, offset: [f32; 2]) -> [f32; 2] {
+        self.x_fold.map_or(offset, |fold| fold.offset(offset))
+    }
+
+    /// Remaps a camera recorded inside a shared source into its destination.
+    #[inline(always)]
+    fn project(&self, view_proj: &Matrix4) -> Matrix4 {
+        self.camera_prefix
+            .map_or(*view_proj, |prefix| *prefix * *view_proj)
+    }
+}
+
+fma_leaf! {
+    /// Resolves a container's rectangle outside the leaf kernels.
+    fn place_actor_rect = place_actor_rect_core(
+        place: &ActorPlace<'_>,
+        align: [f32; 2],
+        offset: [f32; 2],
+        size: [SizeSpec; 2],
+    ) -> SmRect
+}
+
+#[inline(always)]
+fn place_actor_rect_core(
+    place: &ActorPlace<'_>,
+    align: [f32; 2],
+    offset: [f32; 2],
+    size: [SizeSpec; 2],
+) -> SmRect {
+    place_rect(place.parent, align, place.offset(offset), size)
 }
 
 struct ActorSequenceState {
@@ -6037,95 +6189,31 @@ fn pack_draw_vertex_colors(
     }
 }
 
-#[inline(always)]
-fn build_actor_list<'a, T: TextureContext + ?Sized>(
-    actors: &'a [actors::Actor],
-    parent: SmRect,
-    m: &Metrics,
-    fonts: &'a font::FontMap,
-    scratch: &mut ComposeScratch,
-    base_z: i16,
-    camera: u8,
-    style: ComposeStyle,
-    x_fold: Option<ActorXFold>,
-    cameras: &mut Vec<Matrix4>,
-    masks: &mut Vec<WorldRect>,
-    order_counter: &mut u32,
-    out: &mut FrameBuilder,
-    sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
-    text_cache: &mut TextLayoutCache,
-    texture_cache: &mut TextureLookupCache,
-    texture_ctx: &T,
-    actor_textures: Option<&[Arc<str>]>,
-    total_elapsed: f32,
-    camera_prefix: Option<Matrix4>,
+fn build_actor_list<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    actors: &[actors::Actor],
+    place: &ActorPlace<'_>,
 ) {
-    let mut sequence = ActorSequenceState::new(camera);
-    build_actor_sequence_with_state(
-        actors.iter().map(|actor| ActorBuild {
-            actor,
-            base_z,
-            style,
-            x_fold,
-        }),
-        None,
-        parent,
-        m,
-        fonts,
-        scratch,
-        &mut sequence,
-        cameras,
-        masks,
-        order_counter,
-        out,
-        sprite_instances,
-        text_cache,
-        texture_cache,
-        texture_ctx,
-        actor_textures,
-        total_elapsed,
-        camera_prefix,
-    );
+    let mut sequence = ActorSequenceState::new(place.camera);
+    build_actor_sequence_with_state(pass, actors, None, &mut sequence, *place);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_actor_sequence_with_state<'a, T, I>(
-    actor_builds: I,
+/// Composes one actor slice. `place.camera` follows the active camera scope.
+fn build_actor_sequence_with_state<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    actors: &[actors::Actor],
     segment_camera: Option<&ActorSegmentCamera<'_>>,
-    parent: SmRect,
-    m: &Metrics,
-    fonts: &'a font::FontMap,
-    scratch: &mut ComposeScratch,
     sequence: &mut ActorSequenceState,
-    cameras: &mut Vec<Matrix4>,
-    masks: &mut Vec<WorldRect>,
-    order_counter: &mut u32,
-    out: &mut FrameBuilder,
-    sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
-    text_cache: &mut TextLayoutCache,
-    texture_cache: &mut TextureLookupCache,
-    texture_ctx: &T,
-    actor_textures: Option<&[Arc<str>]>,
-    total_elapsed: f32,
-    camera_prefix: Option<Matrix4>,
-) where
-    T: TextureContext + ?Sized,
-    I: IntoIterator<Item = ActorBuild<'a>>,
-{
+    mut place: ActorPlace<'_>,
+) {
     let mut root_camera_id = None;
-    for ActorBuild {
-        actor,
-        base_z,
-        style,
-        x_fold,
-    } in actor_builds
-    {
+    for actor in actors {
         match actor {
             actors::Actor::CameraPush { view_proj } => {
-                let view_proj = camera_prefix.map_or(*view_proj, |prefix| prefix * *view_proj);
+                let view_proj = place.project(view_proj);
                 let matrix = segment_camera.map_or(view_proj, |camera| view_proj * *camera.suffix);
                 sequence.camera_stack.push(sequence.active_camera);
-                sequence.active_camera = sequence.camera_id(matrix, cameras);
+                sequence.active_camera = sequence.camera_id(matrix, pass.cameras);
                 root_camera_id = None;
             }
             actors::Actor::CameraPop => {
@@ -6136,87 +6224,46 @@ fn build_actor_sequence_with_state<'a, T, I>(
                 view_proj,
                 children,
             } => {
-                let view_proj = camera_prefix.map_or(*view_proj, |prefix| prefix * *view_proj);
-                cameras.push(segment_camera.map_or(view_proj, |camera| view_proj * *camera.suffix));
-                let id = cameras.len().saturating_sub(1).try_into().unwrap_or(0u8);
-                build_actor_list(
-                    children,
-                    parent,
-                    m,
-                    fonts,
-                    scratch,
-                    base_z,
-                    id,
-                    style,
-                    x_fold,
-                    cameras,
-                    masks,
-                    order_counter,
-                    out,
-                    sprite_instances,
-                    text_cache,
-                    texture_cache,
-                    texture_ctx,
-                    actor_textures,
-                    total_elapsed,
-                    camera_prefix,
+                let view_proj = place.project(view_proj);
+                place.camera = push_camera(
+                    pass.cameras,
+                    segment_camera.map_or(view_proj, |camera| view_proj * *camera.suffix),
                 );
+                build_actor_list(pass, children, &place);
             }
             _ => {
                 if sequence.camera_stack.is_empty() {
                     sequence.active_camera =
                         if let Some(root_camera) = segment_camera.map(|camera| camera.root) {
-                            *root_camera_id
-                                .get_or_insert_with(|| {
-                            sequence.camera_id(
-                                    camera_prefix.map_or(*root_camera, |prefix| prefix * *root_camera), cameras,
-                            )
-                        })
+                            *root_camera_id.get_or_insert_with(|| {
+                                sequence.camera_id(place.project(root_camera), pass.cameras)
+                            })
                         } else {
                             sequence.base_camera
                         };
                 }
-                build_actor_recursive(
-                    actor,
-                    parent,
-                    m,
-                    fonts,
-                    scratch,
-                    base_z,
-                    sequence.active_camera,
-                    style,
-                    x_fold,
-                    cameras,
-                    masks,
-                    order_counter,
-                    out,
-                    sprite_instances,
-                    text_cache,
-                    texture_cache,
-                    texture_ctx,
-                    actor_textures,
-                    total_elapsed,
-                    camera_prefix,
-                );
+                place.camera = sequence.active_camera;
+                build_actor(pass, actor, &place);
             }
         }
     }
 }
 
+/// Registers one camera matrix and returns its frame-local index.
+fn push_camera(cameras: &mut Vec<Matrix4>, view_proj: Matrix4) -> u8 {
+    cameras.push(view_proj);
+    cameras.len().saturating_sub(1).try_into().unwrap_or(0u8)
+}
+
+#[inline(always)]
 fn resolved_sprite_source<'a>(
     source: &'a actors::SpriteSource,
     actor_textures: Option<&'a [Arc<str>]>,
-) -> Option<(bool, &'a str, *const str)> {
+) -> Option<(bool, &'a str)> {
     Some(match source {
-        actors::SpriteSource::TextureStatic(name) => (false, *name, str_ptr(name)),
-        actors::SpriteSource::Texture(name) => {
-            let name = name.as_ref();
-            (false, name, str_ptr(name))
-        }
-        actors::SpriteSource::TextureHandle { key, .. } => {
-            let name = key.as_ref();
-            (false, name, str_ptr(name))
-        }
+        actors::SpriteSource::TextureStatic(name) => (false, *name),
+        actors::SpriteSource::Texture(name) => (false, name.as_ref()),
+        actors::SpriteSource::TextureHandle { key, .. } => (false, key.as_ref()),
         actors::SpriteSource::ArenaTextureHandle { id, .. } => {
             let Some(textures) = actor_textures else {
                 debug_assert!(false, "arena texture draw composed without its arena");
@@ -6226,48 +6273,41 @@ fn resolved_sprite_source<'a>(
                 debug_assert!(false, "arena texture draw has an invalid texture ID");
                 return None;
             };
-            let name = key.as_ref();
-            (false, name, str_ptr(name))
+            (false, key.as_ref())
         }
-        actors::SpriteSource::RenderTarget { .. } => {
-            (false, "__render_target", str_ptr("__render_target"))
-        }
-        actors::SpriteSource::Solid => (true, "__white", str_ptr("__white")),
+        actors::SpriteSource::RenderTarget { .. } => (false, "__render_target"),
+        actors::SpriteSource::Solid => (true, "__white"),
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_flat_sprite<T: TextureContext + ?Sized>(
+fma_leaf! {
+    #[allow(clippy::too_many_arguments)]
+    fn build_flat_sprite = flat_sprite_core<T>(
+        pass: &mut ComposePass<'_, T>,
+        sprite: &actors::FlatSprite,
+        tints: &FlatTintStack,
+        place: &ActorPlace<'_>,
+    )
+}
+
+#[inline(always)]
+fn flat_sprite_core<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
     sprite: &actors::FlatSprite,
-    tints: FlatTintStack,
-    parent: SmRect,
-    m: &Metrics,
-    base_z: i16,
-    camera: u8,
-    style: ComposeStyle,
-    x_fold: Option<ActorXFold>,
-    order_counter: &mut u32,
-    out: &mut FrameBuilder,
-    sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
-    texture_cache: &mut TextureLookupCache,
-    texture_ctx: &T,
-    actor_textures: Option<&[Arc<str>]>,
-    total_elapsed: f32,
+    tints: &FlatTintStack,
+    place: &ActorPlace<'_>,
 ) {
-    let Some((is_solid, texture_name, texture_key_ptr)) =
-        resolved_sprite_source(&sprite.source, actor_textures)
+    let Some((is_solid, texture_name)) =
+        resolved_sprite_source(&sprite.source, pass.actor_textures)
     else {
         return;
     };
-    let center = x_fold.map_or(sprite.center, |fold| fold.offset(sprite.center));
-    let rect = place_rect(
-        parent,
+    let rect = place_actor_rect_core(
+        place,
         [0.5, 0.5],
-        center,
+        sprite.center,
         [SizeSpec::Px(sprite.size[0]), SizeSpec::Px(sprite.size[1])],
     );
-    let blend = style.blend.unwrap_or(sprite.blend);
-    let layer = base_z.saturating_add(sprite.z);
     let mut passes = [tints.apply(sprite.tint), [0.0; 4]];
     let pass_count = if sprite.glow[3] > 0.0001 {
         passes[1] = tints.apply(sprite.glow);
@@ -6275,15 +6315,16 @@ fn build_flat_sprite<T: TextureContext + ?Sized>(
     } else {
         1
     };
+    let texture_handle = sprite_source_handle(&sprite.source, pass.texture_cache.generation);
     push_sprite_passes(
-        out,
-        sprite_instances,
-        camera,
+        pass.out,
+        pass.sprite_instances,
+        pass.order_counter,
+        place.base_z.saturating_add(sprite.z),
+        place.camera,
         rect,
-        m,
+        pass.m,
         is_solid,
-        texture_name,
-        texture_key_ptr,
         &passes[..pass_count],
         Some(sprite.uv_rect),
         None,
@@ -6298,7 +6339,7 @@ fn build_flat_sprite<T: TextureContext + ?Sized>(
         sprite.fade[1],
         sprite.fade[2],
         sprite.fade[3],
-        blend,
+        place.style.blend.unwrap_or(sprite.blend),
         sprite.rot_x_deg,
         sprite.rot_y_deg,
         sprite.rot_z_deg,
@@ -6307,38 +6348,20 @@ fn build_flat_sprite<T: TextureContext + ?Sized>(
         [0.0, 0.0],
         [0.0, 1.0],
         None,
-        sprite_source_handle(&sprite.source, texture_cache.generation),
-        texture_cache,
-        texture_ctx,
-        total_elapsed,
-        |out, _, before, _, _| {
-            for item in &mut out.items[before..] {
-                item.z = layer;
-                item.order = *order_counter;
-                *order_counter = order_counter.saturating_add(1);
-            }
+        texture_handle,
+        &mut TextureLookup::new(pass.texture_cache, pass.texture_ctx, texture_name),
+        pass.total_elapsed,
+        |out, _, _, before, _, _, _| {
             out.encode_vertex_colors(before, sprite.vertex_color_encoding);
         },
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_flat_draws<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
     segment: &ActorSegment<'_>,
     parent: SmRect,
-    m: &Metrics,
-    fonts: &font::FontMap,
-    scratch: &mut ComposeScratch,
     sequence: &mut ActorSequenceState,
-    cameras: &mut Vec<Matrix4>,
-    order_counter: &mut u32,
-    out: &mut FrameBuilder,
-    sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
-    text_cache: &mut TextLayoutCache,
-    texture_cache: &mut TextureLookupCache,
-    texture_ctx: &T,
-    actor_textures: Option<&[Arc<str>]>,
-    total_elapsed: f32,
 ) {
     let (enclosing_matrix, fragments, proxy_style, tint) = match segment.source {
         ActorSegmentSource::Actors { draws, tint, .. } => (
@@ -6368,8 +6391,7 @@ fn build_flat_draws<T: TextureContext + ?Sized>(
     };
     let enclosing_camera = enclosing_matrix.map(|matrix| {
         let matrix = projected(*matrix);
-        cameras.push(matrix);
-        let id = cameras.len().saturating_sub(1).try_into().unwrap_or(0u8);
+        let id = push_camera(pass.cameras, matrix);
         sequence.last_root_camera = Some((matrix, id));
         id
     });
@@ -6409,128 +6431,77 @@ fn build_flat_draws<T: TextureContext + ?Sized>(
                 // therefore keeps a distinct table entry even for equal
                 // matrices. The enclosing scope itself was registered once.
                 let matrix = projected(*matrix);
-                cameras.push(matrix);
-                let id = cameras.len().saturating_sub(1).try_into().unwrap_or(0u8);
+                let id = push_camera(pass.cameras, matrix);
                 sequence.last_root_camera = Some((matrix, id));
                 id
             }
-            Some(matrix) => sequence.camera_id(projected(*matrix), cameras),
+            Some(matrix) => sequence.camera_id(projected(*matrix), pass.cameras),
             None => enclosing_camera.unwrap_or(sequence.active_camera),
         };
-        let proxy_start = out.len();
+        let proxy_start = pass.out.len();
+        let place = ActorPlace {
+            parent,
+            base_z: if fixed_z { 0 } else { segment.z_shift },
+            camera,
+            style,
+            x_fold,
+            camera_prefix: None,
+        };
         for draw in draws {
-            let base_z = if fixed_z { 0 } else { segment.z_shift };
             match draw {
-                actors::FlatDraw::Sprite(sprite) => build_flat_sprite(
-                    sprite,
-                    tints,
-                    parent,
-                    m,
-                    base_z,
-                    camera,
-                    style,
-                    x_fold,
-                    order_counter,
-                    out,
-                    sprite_instances,
-                    texture_cache,
-                    texture_ctx,
-                    actor_textures,
-                    total_elapsed,
-                ),
-                actors::FlatDraw::TexturedMesh(mesh) => {
-                    let vertices = match &mesh.vertices {
-                        actors::FlatMeshVertices::Shared(vertices) => {
-                            TexturedMeshActorVertices::Shared(vertices)
-                        }
-                        actors::FlatMeshVertices::Reusable(vertices) => {
-                            TexturedMeshActorVertices::Reusable(vertices)
-                        }
-                    };
-                    build_textured_mesh_actor(
-                        TexturedMeshActorView {
-                            placement: TexturedMeshPlacement::Flat {
-                                direct_affine: mesh.direct_affine_placement,
-                            },
-                            offset: mesh.offset,
-                            world_z: mesh.world_z,
-                            environment: mesh.environment.as_ref(),
-                            local_transform: mesh.local_transform,
-                            texture: &mesh.texture,
-                            tint: tints.apply(mesh.tint),
-                            glow: tints.apply(mesh.glow),
-                            vertex_color_encoding: mesh.vertex_color_encoding,
-                            vertices,
-                            geom_cache_key: mesh.geom_cache_key,
-                            uv_scale: mesh.uv_scale,
-                            uv_offset: mesh.uv_offset,
-                            uv_tex_shift: mesh.uv_tex_shift,
-                            depth_test: mesh.depth_test,
-                            depth_write: mesh.depth_write,
-                            depth_test_on_fail: mesh.depth_test_on_fail,
-                            clear_depth: mesh.clear_depth,
-                            clear_depth_after: mesh.clear_depth_after,
-                            cull_mode: mesh.cull_mode,
-                            visible: true,
-                            blend: mesh.blend,
-                            z: mesh.z,
-                        },
-                        parent,
-                        m,
-                        base_z,
-                        camera,
-                        cameras.get(camera as usize),
-                        style,
-                        x_fold,
-                        order_counter,
-                        out,
-                        texture_cache,
-                        texture_ctx,
-                    );
+                actors::FlatDraw::Sprite(sprite) => {
+                    build_flat_sprite(pass, sprite, &tints, &place);
                 }
-                actors::FlatDraw::PreparedU32(text) => build_flat_prepared_u32(
-                    text,
-                    tints,
-                    parent,
-                    m,
-                    fonts,
-                    scratch,
-                    base_z,
-                    camera,
-                    style,
-                    x_fold,
-                    order_counter,
-                    out,
-                    sprite_instances,
-                    text_cache,
-                    texture_cache,
-                    texture_ctx,
+                actors::FlatDraw::TexturedMesh(mesh) => {
+                    build_flat_textured_mesh(pass, mesh, &tints, &place);
+                }
+                actors::FlatDraw::PreparedU32(text) => build_flat_prepared_text(
+                    pass,
+                    &FlatPreparedTextView {
+                        align: text.align,
+                        offset: text.offset,
+                        color: tints.apply(text.color),
+                        font: text.font,
+                        content: actors::TextContent::PreparedU32 {
+                            text: text.text,
+                            slot: text.slot,
+                        },
+                        align_text: text.align_text,
+                        z: text.z,
+                        scale: text.scale,
+                        blend: text.blend,
+                        shadow_len: text.shadow_len,
+                        shadow_color: tints.apply(text.shadow_color),
+                    },
+                    &place,
                 ),
-                actors::FlatDraw::PreparedInline(text) => build_flat_prepared_inline(
-                    text,
-                    tints,
-                    parent,
-                    m,
-                    fonts,
-                    scratch,
-                    base_z,
-                    camera,
-                    style,
-                    x_fold,
-                    order_counter,
-                    out,
-                    sprite_instances,
-                    text_cache,
-                    texture_cache,
-                    texture_ctx,
+                actors::FlatDraw::PreparedInline(text) => build_flat_prepared_text(
+                    pass,
+                    &FlatPreparedTextView {
+                        align: text.align,
+                        offset: text.offset,
+                        color: tints.apply(text.color),
+                        font: text.font,
+                        content: actors::TextContent::FrameInline {
+                            text: text.text,
+                            slot: text.slot,
+                        },
+                        align_text: text.align_text,
+                        z: text.z,
+                        scale: text.scale,
+                        blend: text.blend,
+                        shadow_len: text.shadow_len,
+                        shadow_color: tints.apply(text.shadow_color),
+                    },
+                    &place,
                 ),
             }
         }
         if fixed_z {
-            let items = &mut out.items[proxy_start..];
+            let items = &mut pass.out.items[proxy_start..];
             // Flat draws allocate increasing orders; shadows reuse their source
             // order. The first emitted draw therefore has the minimum order.
-            let first_order = items.first().map_or(*order_counter, |item| item.order);
+            let first_order = items.first().map_or(*pass.order_counter, |item| item.order);
             debug_assert!(items.iter().all(|item| item.order >= first_order));
             // ActorProxy normalizes each camera-delimited source run by local
             // Z before its own fixed layer replaces those values.
@@ -6557,134 +6528,39 @@ struct FlatPreparedTextView {
     shadow_color: [f32; 4],
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_flat_prepared_u32<T: TextureContext + ?Sized>(
-    text: &actors::FlatPreparedU32,
-    tints: FlatTintStack,
-    parent: SmRect,
-    m: &Metrics,
-    fonts: &font::FontMap,
-    scratch: &mut ComposeScratch,
-    base_z: i16,
-    camera: u8,
-    style: ComposeStyle,
-    x_fold: Option<ActorXFold>,
-    order_counter: &mut u32,
-    out: &mut FrameBuilder,
-    sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
-    text_cache: &mut TextLayoutCache,
-    texture_cache: &TextureLookupCache,
-    texture_ctx: &T,
+fma_leaf! {
+    fn build_flat_prepared_text = flat_prepared_text_core<T>(
+        pass: &mut ComposePass<'_, T>,
+        text: &FlatPreparedTextView,
+        place: &ActorPlace<'_>,
+    )
+}
+
+#[inline(always)]
+fn flat_prepared_text_core<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    text: &FlatPreparedTextView,
+    place: &ActorPlace<'_>,
 ) {
-    build_flat_prepared_text(
-        FlatPreparedTextView {
-            align: text.align,
-            offset: text.offset,
-            color: tints.apply(text.color),
-            font: text.font,
-            content: actors::TextContent::PreparedU32 {
-                text: text.text,
-                slot: text.slot,
-            },
-            align_text: text.align_text,
-            z: text.z,
-            scale: text.scale,
-            blend: text.blend,
-            shadow_len: text.shadow_len,
-            shadow_color: tints.apply(text.shadow_color),
-        },
+    let ActorPlace {
         parent,
-        m,
-        fonts,
-        scratch,
         base_z,
         camera,
         style,
         x_fold,
-        order_counter,
-        out,
-        sprite_instances,
-        text_cache,
-        texture_cache,
-        texture_ctx,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_flat_prepared_inline<T: TextureContext + ?Sized>(
-    text: &actors::FlatPreparedInline,
-    tints: FlatTintStack,
-    parent: SmRect,
-    m: &Metrics,
-    fonts: &font::FontMap,
-    scratch: &mut ComposeScratch,
-    base_z: i16,
-    camera: u8,
-    style: ComposeStyle,
-    x_fold: Option<ActorXFold>,
-    order_counter: &mut u32,
-    out: &mut FrameBuilder,
-    sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
-    text_cache: &mut TextLayoutCache,
-    texture_cache: &TextureLookupCache,
-    texture_ctx: &T,
-) {
-    build_flat_prepared_text(
-        FlatPreparedTextView {
-            align: text.align,
-            offset: text.offset,
-            color: tints.apply(text.color),
-            font: text.font,
-            content: actors::TextContent::FrameInline {
-                text: text.text,
-                slot: text.slot,
-            },
-            align_text: text.align_text,
-            z: text.z,
-            scale: text.scale,
-            blend: text.blend,
-            shadow_len: text.shadow_len,
-            shadow_color: tints.apply(text.shadow_color),
-        },
-        parent,
-        m,
-        fonts,
-        scratch,
-        base_z,
-        camera,
-        style,
-        x_fold,
-        order_counter,
-        out,
-        sprite_instances,
-        text_cache,
-        texture_cache,
-        texture_ctx,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_flat_prepared_text<T: TextureContext + ?Sized>(
-    text: FlatPreparedTextView,
-    parent: SmRect,
-    m: &Metrics,
-    fonts: &font::FontMap,
-    scratch: &mut ComposeScratch,
-    base_z: i16,
-    camera: u8,
-    style: ComposeStyle,
-    x_fold: Option<ActorXFold>,
-    order_counter: &mut u32,
-    out: &mut FrameBuilder,
-    sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
-    text_cache: &mut TextLayoutCache,
-    texture_cache: &TextureLookupCache,
-    texture_ctx: &T,
-) {
+        camera_prefix: _,
+    } = *place;
+    let (m, fonts, texture_ctx) = (pass.m, pass.fonts, pass.texture_ctx);
+    let texture_generation = pass.texture_cache.generation;
+    let scratch = &mut *pass.scratch;
+    let order_counter = &mut *pass.order_counter;
+    let out = &mut *pass.out;
     let Some(font) = fonts.get(text.font) else {
         return;
     };
-    let resolved = text_cache.get_or_build(font, fonts, &text.content, None, None, text.align_text);
+    let resolved =
+        pass.text_cache
+            .get_or_build(font, fonts, &text.content, None, None, text.align_text);
     let layout = resolved.layout;
     if layout.lines.is_empty() {
         return;
@@ -6700,11 +6576,12 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
         false,
         parent,
         text.align,
-        x_fold.map_or(text.offset, |fold| fold.offset(text.offset)),
+        place.offset(text.offset),
     ) else {
         return;
     };
 
+    let transform = text_world_transform(&placement, &Matrix4::IDENTITY, m);
     let prepared_meshes = resolved.prepared_meshes;
     let effect_color = mul_rgba(text.color, style.tint);
     let mut stroke_color = font.default_stroke_color;
@@ -6738,11 +6615,9 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
             out,
             layout,
             builders,
-            &placement,
+            &transform,
             [1.0; 4],
-            Matrix4::IDENTITY,
-            m,
-            texture_cache.generation,
+            texture_generation,
             texture_ctx,
         );
         if needs_stroke {
@@ -6764,11 +6639,9 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
                 out,
                 layout,
                 builders,
-                &placement,
+                &transform,
                 stroke_color,
-                Matrix4::IDENTITY,
-                m,
-                texture_cache.generation,
+                texture_generation,
                 texture_ctx,
             );
         }
@@ -6780,11 +6653,9 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
             text.align_text,
             false,
             None,
-            &placement,
+            &transform,
             [1.0; 4],
-            Matrix4::IDENTITY,
-            m,
-            texture_cache.generation,
+            texture_generation,
             texture_ctx,
         );
         if needs_stroke {
@@ -6796,11 +6667,9 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
                 text.align_text,
                 true,
                 None,
-                &placement,
+                &transform,
                 stroke_color,
-                Matrix4::IDENTITY,
-                m,
-                texture_cache.generation,
+                texture_generation,
                 texture_ctx,
             );
         }
@@ -6828,7 +6697,7 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
     if has_shadow(text.shadow_len) {
         push_shadow_objects_for_range(
             out,
-            sprite_instances,
+            pass.sprite_instances,
             &mut scratch.recycled_text_mesh_vertices,
             before,
             end,
@@ -6853,7 +6722,7 @@ struct TexturedMeshActorView<'a> {
     placement: TexturedMeshPlacement,
     offset: [f32; 2],
     world_z: f32,
-    local_transform: Matrix4,
+    local_transform: &'a Matrix4,
     texture: &'a actors::MeshTexture,
     tint: [f32; 4],
     glow: [f32; 4],
@@ -6869,7 +6738,6 @@ struct TexturedMeshActorView<'a> {
     clear_depth: bool,
     clear_depth_after: bool,
     cull_mode: deadlib_render_core::CullMode,
-    visible: bool,
     blend: BlendMode,
     z: i16,
 }
@@ -6900,6 +6768,7 @@ impl TexturedMeshActorVertices<'_> {
     }
 }
 
+#[inline(always)]
 fn textured_mesh_actor_view(actor: &actors::Actor) -> Option<TexturedMeshActorView<'_>> {
     let (
         align,
@@ -6920,7 +6789,6 @@ fn textured_mesh_actor_view(actor: &actors::Actor) -> Option<TexturedMeshActorVi
         clear_depth,
         clear_depth_after,
         cull_mode,
-        visible,
         blend,
         z,
     ) = match actor {
@@ -6943,7 +6811,6 @@ fn textured_mesh_actor_view(actor: &actors::Actor) -> Option<TexturedMeshActorVi
             clear_depth,
             clear_depth_after,
             cull_mode,
-            visible,
             blend,
             z,
             ..
@@ -6967,7 +6834,6 @@ fn textured_mesh_actor_view(actor: &actors::Actor) -> Option<TexturedMeshActorVi
             clear_depth,
             clear_depth_after,
             cull_mode,
-            visible,
             blend,
             z,
             ..
@@ -6976,7 +6842,7 @@ fn textured_mesh_actor_view(actor: &actors::Actor) -> Option<TexturedMeshActorVi
             *offset,
             *world_z,
             *size,
-            *local_transform,
+            local_transform,
             texture,
             *tint,
             *glow,
@@ -6990,7 +6856,6 @@ fn textured_mesh_actor_view(actor: &actors::Actor) -> Option<TexturedMeshActorVi
             *clear_depth,
             *clear_depth_after,
             *cull_mode,
-            *visible,
             *blend,
             *z,
         ),
@@ -7040,7 +6905,6 @@ fn textured_mesh_actor_view(actor: &actors::Actor) -> Option<TexturedMeshActorVi
         clear_depth,
         clear_depth_after,
         cull_mode,
-        visible,
         blend,
         z,
     })
@@ -7090,7 +6954,7 @@ pub fn flat_mesh_supports_affine_placement(local: &Matrix4) -> bool {
 
 #[inline(always)]
 fn place_flat_mesh_affine(
-    local: Matrix4,
+    local: &Matrix4,
     parent: SmRect,
     m: &Metrics,
     offset: [f32; 2],
@@ -7115,6 +6979,48 @@ fn place_flat_mesh_affine(
     ))
 }
 
+/// `from_translation(translation) * from_scale([scale_x, scale_y, 1])`.
+#[inline(always)]
+fn scaled_translation(translation: Vector3, scale_x: f32, scale_y: f32) -> Matrix4 {
+    let offset = Vector4::new(translation.x, translation.y, translation.z, 0.0);
+    if !offset.is_finite() || !scale_x.is_finite() || !scale_y.is_finite() {
+        std::hint::cold_path();
+        return Matrix4::from_translation(translation)
+            * Matrix4::from_scale(Vector3::new(scale_x, scale_y, 1.0));
+    }
+    // Every other product term is a zero, so the sums only turn -0 into +0.
+    Matrix4::from_cols(
+        Vector4::new(scale_x, 0.0, 0.0, 0.0) + Vector4::ZERO,
+        Vector4::new(0.0, scale_y, 0.0, 0.0) + Vector4::ZERO,
+        Vector4::Z,
+        offset + Vector4::W,
+    )
+}
+
+/// The world transform shared by a text actor's fill and stroke batches.
+#[inline(always)]
+fn text_world_transform(
+    placement: &TextLayoutPlacement,
+    local_transform: &Matrix4,
+    m: &Metrics,
+) -> Matrix4 {
+    let transform = scaled_translation(
+        Vector3::new(
+            m.left + placement.block_center_x,
+            m.top - placement.block_center_y,
+            0.0,
+        ),
+        placement.sx,
+        -placement.sy,
+    );
+    // Multiplying the finite matrix above by the identity returns it unchanged.
+    if *local_transform == Matrix4::IDENTITY && transform.w_axis.is_finite() {
+        transform
+    } else {
+        transform * *local_transform
+    }
+}
+
 #[inline(always)]
 fn textured_mesh_world_placement(
     placement: &TexturedMeshPlacement,
@@ -7128,28 +7034,34 @@ fn textured_mesh_world_placement(
         TexturedMeshPlacement::Actor { align, size } => (*align, *size),
     };
     let rect = place_rect(parent, align, offset, size);
-    Matrix4::from_translation(Vector3::new(m.left + rect.x, m.top - rect.y, world_z))
-        * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0))
+    scaled_translation(
+        Vector3::new(m.left + rect.x, m.top - rect.y, world_z),
+        1.0,
+        -1.0,
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
-    mesh: TexturedMeshActorView<'_>,
-    parent: SmRect,
-    m: &Metrics,
-    base_z: i16,
-    camera: u8,
-    camera_matrix: Option<&Matrix4>,
-    style: ComposeStyle,
-    x_fold: Option<ActorXFold>,
-    order_counter: &mut u32,
-    out: &mut FrameBuilder,
-    texture_cache: &mut TextureLookupCache,
-    texture_ctx: &T,
+#[inline(always)]
+fn push_textured_mesh_passes<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    mesh: &TexturedMeshActorView<'_>,
+    place: &ActorPlace<'_>,
 ) {
-    if !mesh.visible || mesh.vertices.is_empty() {
+    if mesh.vertices.is_empty() {
         return;
     }
+    let ActorPlace {
+        parent,
+        base_z,
+        camera,
+        style,
+        ..
+    } = *place;
+    let (m, texture_ctx) = (pass.m, pass.texture_ctx);
+    let camera_matrix = pass.cameras.get(camera as usize);
+    let texture_cache = &mut *pass.texture_cache;
+    let order_counter = &mut *pass.order_counter;
+    let out = &mut *pass.out;
 
     if !(mesh.tint[3] > 0.0 || mesh.glow[3] > 0.0001) {
         // Invisible passes still consume the actor's position in painter order.
@@ -7157,7 +7069,7 @@ fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
         return;
     }
 
-    let offset = x_fold.map_or(mesh.offset, |fold| fold.offset(mesh.offset));
+    let offset = place.offset(mesh.offset);
     let placement =
         || textured_mesh_world_placement(&mesh.placement, parent, m, offset, mesh.world_z);
     let transform = if matches!(
@@ -7171,14 +7083,14 @@ fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
     {
         transform
     } else {
-        placement() * mesh.local_transform
+        placement() * *mesh.local_transform
     };
     let texture_handle = mesh.texture.texture_handle().unwrap_or_else(|| {
         let key = mesh
             .texture
             .texture_key()
             .expect("asset-backed mesh has a key");
-        texture_cache.texture_handle(texture_ctx, str_ptr(key), key)
+        texture_cache.entry(key).handle(texture_ctx, key)
     });
     let mut sphere_rows = [[0.0; 4]; 3];
     let mut additive_texture = 0;
@@ -7195,7 +7107,7 @@ fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
             eye.row(2).to_array(),
         ];
         if let Some(key) = &environment.additive_texture {
-            additive_texture = texture_cache.texture_handle(texture_ctx, str_ptr(key), key);
+            additive_texture = texture_cache.entry(key).handle(texture_ctx, key);
         }
         let uv = environment.additive_uv;
         additive_uv = [uv[2] - uv[0], uv[3] - uv[1], uv[0], uv[1]];
@@ -7274,833 +7186,105 @@ fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
     out.encode_vertex_colors(start, mesh.vertex_color_encoding);
 }
 
+fma_leaf! {
+    fn build_textured_mesh_actor = textured_mesh_actor_core<T>(
+        pass: &mut ComposePass<'_, T>,
+        actor: &actors::Actor,
+        place: &ActorPlace<'_>,
+    )
+}
+
 #[inline(always)]
-fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
-    actor: &'a actors::Actor,
-    parent: SmRect,
-    m: &Metrics,
-    fonts: &'a font::FontMap,
-    scratch: &mut ComposeScratch,
-    base_z: i16,
-    camera: u8,
-    style: ComposeStyle,
-    x_fold: Option<ActorXFold>,
-    cameras: &mut Vec<Matrix4>,
-    masks: &mut Vec<WorldRect>,
-    order_counter: &mut u32,
-    out: &mut FrameBuilder,
-    sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
-    text_cache: &mut TextLayoutCache,
-    texture_cache: &mut TextureLookupCache,
-    texture_ctx: &T,
-    actor_textures: Option<&[Arc<str>]>,
-    total_elapsed: f32,
-    camera_prefix: Option<Matrix4>,
+fn textured_mesh_actor_core<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    actor: &actors::Actor,
+    place: &ActorPlace<'_>,
 ) {
     if let Some(mesh) = textured_mesh_actor_view(actor) {
-        build_textured_mesh_actor(
-            mesh,
-            parent,
-            m,
-            base_z,
-            camera,
-            cameras.get(camera as usize),
-            style,
-            x_fold,
-            order_counter,
-            out,
-            texture_cache,
-            texture_ctx,
-        );
-        return;
+        push_textured_mesh_passes(pass, &mesh, place);
     }
+}
+
+fma_leaf! {
+    fn build_flat_textured_mesh = flat_textured_mesh_core<T>(
+        pass: &mut ComposePass<'_, T>,
+        mesh: &actors::FlatTexturedMesh,
+        tints: &FlatTintStack,
+        place: &ActorPlace<'_>,
+    )
+}
+
+#[inline(always)]
+fn flat_textured_mesh_core<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    mesh: &actors::FlatTexturedMesh,
+    tints: &FlatTintStack,
+    place: &ActorPlace<'_>,
+) {
+    push_textured_mesh_passes(
+        pass,
+        &TexturedMeshActorView {
+            placement: TexturedMeshPlacement::Flat {
+                direct_affine: mesh.direct_affine_placement,
+            },
+            offset: mesh.offset,
+            world_z: mesh.world_z,
+            environment: mesh.environment.as_ref(),
+            local_transform: &mesh.local_transform,
+            texture: &mesh.texture,
+            tint: tints.apply(mesh.tint),
+            glow: tints.apply(mesh.glow),
+            vertex_color_encoding: mesh.vertex_color_encoding,
+            vertices: match &mesh.vertices {
+                actors::FlatMeshVertices::Shared(vertices) => {
+                    TexturedMeshActorVertices::Shared(vertices)
+                }
+                actors::FlatMeshVertices::Reusable(vertices) => {
+                    TexturedMeshActorVertices::Reusable(vertices)
+                }
+            },
+            geom_cache_key: mesh.geom_cache_key,
+            uv_scale: mesh.uv_scale,
+            uv_offset: mesh.uv_offset,
+            uv_tex_shift: mesh.uv_tex_shift,
+            depth_test: mesh.depth_test,
+            depth_write: mesh.depth_write,
+            depth_test_on_fail: mesh.depth_test_on_fail,
+            clear_depth: mesh.clear_depth,
+            clear_depth_after: mesh.clear_depth_after,
+            cull_mode: mesh.cull_mode,
+            blend: mesh.blend,
+            z: mesh.z,
+        },
+        place,
+    );
+}
+
+/// Dispatches one actor. Every arm is out of line, so walking frames and
+/// skipping hidden actors never sets up the larger leaf stack frames.
+fn build_actor<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    actor: &actors::Actor,
+    place: &ActorPlace<'_>,
+) {
     match actor {
-        actors::Actor::Sprite {
-            align,
-            offset,
-            world_z,
-            size,
-            source,
-            tint,
-            z,
-            cell,
-            grid,
-            uv_rect,
-            visible,
-            flip_x,
-            flip_y,
-            cropleft,
-            cropright,
-            croptop,
-            cropbottom,
-            blend,
-            mask_source,
-            mask_dest,
-            glow,
-            fadeleft,
-            faderight,
-            fadetop,
-            fadebottom,
-            rot_z_deg,
-            rot_x_deg,
-            rot_y_deg,
-            skew,
-            local_offset,
-            local_offset_rot_sin_cos,
-            texcoordvelocity,
-            animate,
-            state_delay,
-            scale,
-            shadow_len,
-            shadow_color,
-            effect,
-            vertex_color_encoding,
-        } => {
-            if !*visible {
-                return;
-            }
-
-            let Some((is_solid, texture_name, texture_key_ptr)) =
-                resolved_sprite_source(source, actor_textures)
-            else {
-                return;
-            };
-
-            let mut chosen_cell = *cell;
-            let mut chosen_grid = *grid;
-
-            let render_target_size = match source {
-                actors::SpriteSource::RenderTarget { size, .. } => Some(*size),
-                _ => None,
-            };
-            if !is_solid && render_target_size.is_none() && uv_rect.is_none() {
-                let (cols, rows) = grid.unwrap_or_else(|| {
-                    texture_cache.sprite_sheet_dims(texture_ctx, texture_key_ptr, texture_name)
-                });
-                chosen_grid = Some((cols, rows));
-                let total = cols.saturating_mul(rows).max(1);
-
-                let start_linear: u32 = match *cell {
-                    Some((cx, cy)) if cy != u32::MAX => {
-                        let cx = cx.min(cols.saturating_sub(1));
-                        let cy = cy.min(rows.saturating_sub(1));
-                        cy.saturating_mul(cols).saturating_add(cx)
-                    }
-                    Some((i, _)) => i,
-                    None => 0,
-                };
-
-                if *animate && *state_delay > 0.0 && total > 1 {
-                    let steps = (total_elapsed / *state_delay) as u32;
-                    let idx = (start_linear + (steps % total)) % total;
-                    chosen_cell = Some((idx, u32::MAX));
-                } else if chosen_cell.is_none() && total > 1 {
-                    chosen_cell = Some((0, u32::MAX));
-                }
-            }
-
-            let mut effect_tint = *tint;
-            let mut effect_scale = *scale;
-            let mut effect_rot = [*rot_x_deg, *rot_y_deg, *rot_z_deg];
-            apply_effect_to_sprite(
-                *effect,
-                total_elapsed,
-                &mut effect_tint,
-                &mut effect_scale,
-                &mut effect_rot,
-            );
-            effect_tint = mul_rgba(effect_tint, style.tint);
-            let actor_blend = style.blend.unwrap_or(*blend);
-
-            let resolved_size = resolve_sprite_size_like_sm(
-                *size,
-                is_solid,
-                texture_name,
-                texture_key_ptr,
-                *uv_rect,
-                chosen_cell,
-                chosen_grid,
-                effect_scale,
-                texture_cache,
-                texture_ctx,
-                render_target_size,
-            );
-
-            let offset = x_fold.map_or(*offset, |fold| fold.offset(*offset));
-            let rect = place_rect(parent, *align, offset, resolved_size);
-            let mask_rect = sm_rect_to_world_edges(rect, m);
-            if *mask_source {
-                masks.push(mask_rect);
-            }
-            if *mask_source && !*mask_dest {
-                return;
-            }
-            if *mask_dest && masks.is_empty() {
-                return;
-            }
-
-            let mut passes = [effect_tint, [0.0; 4]];
-            let pass_count = if glow[3] > 0.0001 {
-                passes[1] = mul_rgba(*glow, style.tint);
-                2
-            } else {
-                1
-            };
-            push_sprite_passes(
-                out,
-                sprite_instances,
-                camera,
-                rect,
-                m,
-                is_solid,
-                texture_name,
-                texture_key_ptr,
-                &passes[..pass_count],
-                *uv_rect,
-                chosen_cell,
-                chosen_grid,
-                *flip_x,
-                *flip_y,
-                *cropleft,
-                *cropright,
-                *croptop,
-                *cropbottom,
-                *fadeleft,
-                *faderight,
-                *fadetop,
-                *fadebottom,
-                actor_blend,
-                effect_rot[0],
-                effect_rot[1],
-                effect_rot[2],
-                *skew,
-                *world_z,
-                *local_offset,
-                *local_offset_rot_sin_cos,
-                *texcoordvelocity,
-                sprite_source_handle(source, texture_cache.generation),
-                texture_cache,
-                texture_ctx,
-                total_elapsed,
-                |out, sprite_instances, before, before_sprite, glow_pass| {
-                    if *mask_dest {
-                        clip_objects_range_to_world_masks(
-                            out,
-                            sprite_instances,
-                            before,
-                            before_sprite,
-                            masks,
-                            &mut scratch.recycled_text_mesh_vertices,
-                        );
-                    }
-
-                    let end = out.len();
-                    let layer = base_z.saturating_add(*z);
-                    for obj in out.items.iter_mut().take(end).skip(before) {
-                        obj.z = layer;
-                        obj.order = {
-                            let o = *order_counter;
-                            *order_counter += 1;
-                            o
-                        };
-                    }
-                    out.encode_vertex_colors(before, *vertex_color_encoding);
-                    if !glow_pass && has_shadow(*shadow_len) {
-                        push_shadow_objects_for_range(
-                            out,
-                            sprite_instances,
-                            &mut scratch.recycled_text_mesh_vertices,
-                            before,
-                            end,
-                            *shadow_len,
-                            if *vertex_color_encoding == actors::VertexColorEncoding::RageVColor {
-                                *shadow_color
-                            } else {
-                                mul_rgba(*shadow_color, style.tint)
-                            },
-                        );
-                    }
-                },
-            );
-        }
-
-        actors::Actor::Mesh {
-            align,
-            offset,
-            size,
-            tint,
-            vertex_color_encoding,
-            vertices,
-            visible,
-            blend,
-            z,
-        } => {
-            let tint = mul_rgba(style.tint, *tint);
-            if !*visible || vertices.is_empty()
-                || (*vertex_color_encoding != actors::VertexColorEncoding::Float && tint[3] <= 0.0)
-            {
-                return;
-            }
-
-            let offset = x_fold.map_or(*offset, |fold| fold.offset(*offset));
-            let rect = place_rect(parent, *align, offset, *size);
-            let base_x = m.left + rect.x;
-            let base_y = m.top - rect.y;
-            let transform = Matrix4::from_translation(Vector3::new(base_x, base_y, 0.0))
-                * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0));
-
-            let order = *order_counter;
-            *order_counter = order.saturating_add(1);
-            out.push_mesh(
-                renderer::INVALID_TEXTURE_HANDLE,
-                order,
-                base_z.saturating_add(*z),
-                style.blend.unwrap_or(*blend),
-                camera,
-                MeshPayload {
-                    transform,
-                    tint,
-                    vertices: MeshVertices::Shared(Arc::clone(vertices)),
-                },
-            );
-            out.encode_vertex_colors(out.len() - 1, *vertex_color_encoding);
-        }
-
-        actors::Actor::ReusableMesh {
-            align,
-            offset,
-            size,
-            tint,
-            vertex_color_encoding,
-            vertices,
-            vertex_range,
-            visible,
-            blend,
-            z,
-        } => {
-            let tint = mul_rgba(style.tint, *tint);
-            if !*visible
-                || vertices.is_empty()
-                || vertex_range
-                    .as_ref()
-                    .is_some_and(|range| range.is_empty() || range.end > vertices.len())
-                || (*vertex_color_encoding != actors::VertexColorEncoding::Float && tint[3] <= 0.0)
-            {
-                return;
-            }
-
-            let offset = x_fold.map_or(*offset, |fold| fold.offset(*offset));
-            let rect = place_rect(parent, *align, offset, *size);
-            let base_x = m.left + rect.x;
-            let base_y = m.top - rect.y;
-            let transform = Matrix4::from_translation(Vector3::new(base_x, base_y, 0.0))
-                * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0));
-
-            let order = *order_counter;
-            *order_counter = order.saturating_add(1);
-            out.push_mesh(
-                renderer::INVALID_TEXTURE_HANDLE,
-                order,
-                base_z.saturating_add(*z),
-                style.blend.unwrap_or(*blend),
-                camera,
-                MeshPayload {
-                    transform,
-                    tint,
-                    vertices: match vertex_range {
-                        Some(range) => {
-                            MeshVertices::ReusableRange(Arc::clone(vertices), range.clone())
-                        }
-                        None => MeshVertices::Reusable(Arc::clone(vertices)),
-                    },
-                },
-            );
-            out.encode_vertex_colors(out.len() - 1, *vertex_color_encoding);
-        }
-
-        actors::Actor::TexturedMesh { .. } | actors::Actor::ReusableTexturedMesh { .. } => {
-            unreachable!("textured meshes are composed before the general actor match")
-        }
-
-        actors::Actor::Shadow { len, color, child } => {
-            let start = out.len();
-            build_actor_recursive(
-                child,
-                parent,
-                m,
-                fonts,
-                scratch,
-                base_z,
-                camera,
-                style,
-                x_fold,
-                cameras,
-                masks,
-                order_counter,
-                out,
-                sprite_instances,
-                text_cache,
-                texture_cache,
-                texture_ctx,
-                actor_textures,
-                total_elapsed,
-                camera_prefix,
-            );
-            let end = out.len();
-            if has_shadow(*len) {
-                let native_sprite = out.items[start..end].iter().all(|item| {
-                    item.vertex_color_encoding == actors::VertexColorEncoding::RageVColor
-                });
-                push_shadow_objects_for_range(
-                    out,
-                    sprite_instances,
-                    &mut scratch.recycled_text_mesh_vertices,
-                    start,
-                    end,
-                    *len,
-                    if native_sprite {
-                        *color
-                    } else {
-                        mul_rgba(*color, style.tint)
-                    },
-                );
+        actors::Actor::Sprite { visible, .. } => {
+            if *visible {
+                build_sprite_actor(pass, actor, place);
             }
         }
-
-        actors::Actor::Camera {
-            view_proj,
-            children,
-        } => {
-            let view_proj = camera_prefix.map_or(*view_proj, |prefix| prefix * *view_proj);
-            cameras.push(view_proj);
-            let id = cameras.len().saturating_sub(1).try_into().unwrap_or(0u8);
-            build_actor_list(
-                children,
-                parent,
-                m,
-                fonts,
-                scratch,
-                base_z,
-                id,
-                style,
-                x_fold,
-                cameras,
-                masks,
-                order_counter,
-                out,
-                sprite_instances,
-                text_cache,
-                texture_cache,
-                texture_ctx,
-                actor_textures,
-                total_elapsed,
-                camera_prefix,
-            );
-        }
-
-        actors::Actor::SharedTransform {
-            transform,
-            source_view_proj,
-            children,
-            isolate_order,
-            z,
-            tint,
-            blend,
-        } => {
-            let active = cameras
-                .get(camera as usize)
-                .copied()
-                .unwrap_or(Matrix4::IDENTITY);
-            let root = active * *transform;
-            let prefix = root * source_view_proj.inverse();
-            cameras.push(root);
-            let id = cameras.len().saturating_sub(1).try_into().unwrap_or(0u8);
-            let start = out.len();
-            let first_order = *order_counter;
-            build_actor_list(
-                children,
-                parent,
-                m,
-                fonts,
-                scratch,
-                base_z.saturating_add(*z),
-                id,
-                style.child(*tint, *blend),
-                x_fold,
-                cameras,
-                masks,
-                order_counter,
-                out,
-                sprite_instances,
-                text_cache,
-                texture_cache,
-                texture_ctx,
-                actor_textures,
-                total_elapsed,
-                Some(prefix),
-            );
-            if *isolate_order {
-                // Reuse the frame's prewarmed sort scratch. Only this already
-                // emitted subtree is visited; no new payloads or storage exist.
-                let items = &mut out.items[start..];
-                sort_draw_items(items, scratch);
-                for (index, item) in items.iter_mut().enumerate() {
-                    item.z = base_z.saturating_add(*z);
-                    item.order = first_order.saturating_add(saturating_u32(index));
-                }
+        actors::Actor::Text { .. } => build_text_actor(pass, actor, place),
+        actors::Actor::Mesh { visible, .. } | actors::Actor::ReusableMesh { visible, .. } => {
+            if *visible {
+                build_mesh_actor(pass, actor, place);
             }
         }
-
-        actors::Actor::SharedCamera {
-            view_proj,
-            children,
-        } => {
-            cameras.push(*view_proj);
-            let id = cameras.len().saturating_sub(1).try_into().unwrap_or(0u8);
-            build_actor_list(
-                children,
-                SmRect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: m.right - m.left,
-                    h: m.top - m.bottom,
-                },
-                m,
-                fonts,
-                scratch,
-                base_z,
-                id,
-                style,
-                None,
-                cameras,
-                masks,
-                order_counter,
-                out,
-                sprite_instances,
-                text_cache,
-                texture_cache,
-                texture_ctx,
-                actor_textures,
-                total_elapsed,
-                None,
-            );
-        }
-
-        actors::Actor::CameraPush { .. } | actors::Actor::CameraPop => {}
-
-        actors::Actor::Text {
-            align,
-            offset,
-            local_transform,
-            color,
-            stroke_color,
-            font,
-            content,
-            attributes,
-            align_text,
-            z,
-            scale,
-            fit_width,
-            fit_height,
-            line_spacing,
-            wrap_width_pixels,
-            max_width,
-            max_height,
-            max_w_pre_zoom,
-            max_h_pre_zoom,
-            jitter,
-            distortion,
-            clip,
-            glyph_crop,
-            mask_dest,
-            blend,
-            shadow_len,
-            shadow_color,
-            glow: _,
-            effect,
-        } => {
-            if *mask_dest && masks.is_empty() {
-                return;
-            }
-            if let Some(fm) = fonts.get(font) {
-                let frame_inline = matches!(content, actors::TextContent::FrameInline { .. });
-                let resolved = text_cache.get_or_build(
-                    fm,
-                    fonts,
-                    content,
-                    *wrap_width_pixels,
-                    *line_spacing,
-                    *align_text,
-                );
-                let layout = resolved.layout;
-                let prepared_meshes = resolved.prepared_meshes;
-                if layout.lines.is_empty() {
-                    return;
-                }
-                let visible_glyphs = attributes.visible_glyphs(layout.glyphs.len());
-                if visible_glyphs == 0 {
-                    return;
-                }
-                let partial_text = visible_glyphs < layout.glyphs.len();
-                let glyph_range = text_glyph_crop_range(*glyph_crop, layout.glyphs.len());
-                if glyph_range.as_ref().is_some_and(|range| range.is_empty()) {
-                    return;
-                }
-                let mut effect_color = *color;
-                let mut effect_scale = x_fold.map_or(*scale, |fold| fold.text_scale(*scale));
-                apply_effect_to_text(*effect, total_elapsed, &mut effect_color, &mut effect_scale);
-                effect_color = mul_rgba(effect_color, style.tint);
-                let mut stroke_rgba = stroke_color
-                    .map(|color| mul_rgba(color, style.tint))
-                    .unwrap_or(fm.default_stroke_color);
-                stroke_rgba[3] *= effect_color[3];
-                let actor_blend = style.blend.unwrap_or(*blend);
-                let needs_stroke = stroke_rgba[3] > 0.0 && !fm.stroke_texture_map.is_empty();
-                let clip_world = (*clip).map(|[x, y, w, h]| {
-                    sm_rect_to_world_edges(
-                        SmRect {
-                            x: parent.x + x,
-                            y: parent.y + y,
-                            w,
-                            h,
-                        },
-                        m,
-                    )
-                });
-                let before = out.len();
-                let before_sprite = sprite_instances.len();
-                let layer = base_z.saturating_add(*z);
-                let end = if let Some(placement) = resolve_text_layout_placement(
-                    layout,
-                    effect_scale,
-                    *fit_width,
-                    *fit_height,
-                    *max_width,
-                    *max_height,
-                    *max_w_pre_zoom,
-                    *max_h_pre_zoom,
-                    parent,
-                    *align,
-                    x_fold.map_or(*offset, |fold| fold.offset(*offset)),
-                ) {
-                    let text_distortion = distortion.max(0.0);
-                    let transient_frame_inline = frame_inline
-                        && prepared_meshes
-                            .and_then(|meshes| meshes.batches(*align_text, false))
-                            .is_none();
-                    if !transient_frame_inline
-                        && attributes.as_slice().is_empty()
-                        && !*jitter
-                        && text_distortion <= 1e-6
-                        && glyph_range.is_none()
-                    {
-                        push_resolved_text_mesh_batches(
-                            out,
-                            layout,
-                            prepared_meshes,
-                            *align_text,
-                            false,
-                            partial_text.then(|| TextMeshReveal {
-                                glyphs: &layout.glyphs[..visible_glyphs],
-                                recycled_vertices: &mut scratch.recycled_text_mesh_vertices,
-                            }),
-                            &placement,
-                            [1.0; 4],
-                            *local_transform,
-                            m,
-                            texture_cache.generation,
-                            texture_ctx,
-                        );
-                        if let Some(clip_world) = clip_world {
-                            clip_objects_range_to_world_rect(
-                                out,
-                                sprite_instances,
-                                before,
-                                before_sprite,
-                                clip_world,
-                                &mut scratch.recycled_text_mesh_vertices,
-                            );
-                        }
-                        if needs_stroke {
-                            let stroke_start = out.len();
-                            let stroke_start_sprite = sprite_instances.len();
-                            push_resolved_text_mesh_batches(
-                                out,
-                                layout,
-                                prepared_meshes,
-                                *align_text,
-                                true,
-                                partial_text.then(|| TextMeshReveal {
-                                    glyphs: &layout.glyphs[..visible_glyphs],
-                                    recycled_vertices: &mut scratch.recycled_text_mesh_vertices,
-                                }),
-                                &placement,
-                                stroke_rgba,
-                                *local_transform,
-                                m,
-                                texture_cache.generation,
-                                texture_ctx,
-                            );
-                            if let Some(clip_world) = clip_world {
-                                clip_objects_range_to_world_rect(
-                                    out,
-                                    sprite_instances,
-                                    stroke_start,
-                                    stroke_start_sprite,
-                                    clip_world,
-                                    &mut scratch.recycled_text_mesh_vertices,
-                                );
-                            }
-                            // Reserve these slots before masking and final metadata assignment.
-                            *order_counter += (out.len() - stroke_start) as u32;
-                        }
-                    } else {
-                        let (builders, recycled_vertices, attr_scratch) =
-                            scratch.transient_text_mesh_scratch();
-                        build_transient_text_mesh_builders(
-                            layout,
-                            visible_glyphs,
-                            *align_text,
-                            attributes.as_slice(),
-                            jitter.then(|| (total_elapsed * 8.0) as u32),
-                            text_distortion,
-                            false,
-                            glyph_range.as_ref(),
-                            builders,
-                            recycled_vertices,
-                            attr_scratch,
-                        );
-                        push_transient_text_mesh_builders(
-                            out,
-                            layout,
-                            builders,
-                            &placement,
-                            [1.0; 4],
-                            *local_transform,
-                            m,
-                            texture_cache.generation,
-                            texture_ctx,
-                        );
-                        if let Some(clip_world) = clip_world {
-                            clip_objects_range_to_world_rect(
-                                out,
-                                sprite_instances,
-                                before,
-                                before_sprite,
-                                clip_world,
-                                recycled_vertices,
-                            );
-                        }
-                        if needs_stroke {
-                            let stroke_start = out.len();
-                            let stroke_start_sprite = sprite_instances.len();
-                            if transient_frame_inline
-                                || partial_text
-                                || text_distortion > 1e-6
-                                || glyph_range.is_some()
-                            {
-                                build_transient_text_mesh_builders(
-                                    layout,
-                                    visible_glyphs,
-                                    *align_text,
-                                    &[],
-                                    None,
-                                    text_distortion,
-                                    true,
-                                    glyph_range.as_ref(),
-                                    builders,
-                                    recycled_vertices,
-                                    attr_scratch,
-                                );
-                                push_transient_text_mesh_builders(
-                                    out,
-                                    layout,
-                                    builders,
-                                    &placement,
-                                    stroke_rgba,
-                                    *local_transform,
-                                    m,
-                                    texture_cache.generation,
-                                    texture_ctx,
-                                );
-                            } else {
-                                push_resolved_text_mesh_batches(
-                                    out,
-                                    layout,
-                                    prepared_meshes,
-                                    *align_text,
-                                    true,
-                                    None,
-                                    &placement,
-                                    stroke_rgba,
-                                    *local_transform,
-                                    m,
-                                    texture_cache.generation,
-                                    texture_ctx,
-                                );
-                            }
-                            if let Some(clip_world) = clip_world {
-                                clip_objects_range_to_world_rect(
-                                    out,
-                                    sprite_instances,
-                                    stroke_start,
-                                    stroke_start_sprite,
-                                    clip_world,
-                                    recycled_vertices,
-                                );
-                            }
-                            // Reserve these slots before masking and final metadata assignment.
-                            *order_counter += (out.len() - stroke_start) as u32;
-                        }
-                    }
-                    out.len()
-                } else {
-                    before
-                };
-                if *mask_dest {
-                    clip_objects_range_to_world_masks(
-                        out,
-                        sprite_instances,
-                        before,
-                        before_sprite,
-                        masks,
-                        &mut scratch.recycled_text_mesh_vertices,
-                    );
-                }
-                for obj in out.items.iter_mut().take(end).skip(before) {
-                    obj.z = layer;
-                    obj.order = {
-                        let o = *order_counter;
-                        *order_counter += 1;
-                        o
-                    };
-                    obj.blend = actor_blend;
-                    obj.camera = camera;
-                    if obj.kind == DrawKind::TexturedMesh {
-                        let payload = out.textured_meshes[obj.payload_index as usize]
-                            .as_mut()
-                            .expect("draw item references live textured-mesh payload");
-                        let instance = &mut payload.instance;
-                        instance.tint[0] *= effect_color[0];
-                        instance.tint[1] *= effect_color[1];
-                        instance.tint[2] *= effect_color[2];
-                        instance.tint[3] *= effect_color[3];
-                    }
-                }
-                if has_shadow(*shadow_len) {
-                    push_shadow_objects_for_range(
-                        out,
-                        sprite_instances,
-                        &mut scratch.recycled_text_mesh_vertices,
-                        before,
-                        end,
-                        *shadow_len,
-                        mul_rgba(*shadow_color, style.tint),
-                    );
-                }
+        actors::Actor::TexturedMesh { visible, .. }
+        | actors::Actor::ReusableTexturedMesh { visible, .. } => {
+            if *visible {
+                build_textured_mesh_actor(pass, actor, place);
             }
         }
-
         actors::Actor::Frame {
             align,
             offset,
@@ -8109,137 +7293,17 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
             background,
             z,
         } => {
-            let offset = x_fold.map_or(*offset, |fold| fold.offset(*offset));
-            let rect = place_rect(parent, *align, offset, *size);
-            let layer = base_z.saturating_add(*z);
-
-            if let Some(bg) = background {
-                match bg {
-                    actors::Background::Color(c) => {
-                        let before = out.len();
-                        push_sprite_passes(
-                            out,
-                            sprite_instances,
-                            camera,
-                            rect,
-                            m,
-                            true,
-                            "__white",
-                            str_ptr("__white"),
-                            &[*c],
-                            None,
-                            None,
-                            None,
-                            false,
-                            false,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            BlendMode::Alpha,
-                            0.0,
-                            0.0,
-                            0.0,
-                            [0.0, 0.0],
-                            0.0,
-                            [0.0, 0.0],
-                            [0.0, 1.0],
-                            None,
-                            None,
-                            texture_cache,
-                            texture_ctx,
-                            total_elapsed,
-                            |_, _, _, _, _| {},
-                        );
-                        for obj in out.items.iter_mut().skip(before) {
-                            obj.z = layer;
-                            obj.order = {
-                                let o = *order_counter;
-                                *order_counter += 1;
-                                o
-                            };
-                        }
-                    }
-                    actors::Background::Texture(tex) => {
-                        let before = out.len();
-                        push_sprite_passes(
-                            out,
-                            sprite_instances,
-                            camera,
-                            rect,
-                            m,
-                            false,
-                            tex,
-                            str_ptr(tex),
-                            &[[1.0; 4]],
-                            None,
-                            None,
-                            None,
-                            false,
-                            false,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            BlendMode::Alpha,
-                            0.0,
-                            0.0,
-                            0.0,
-                            [0.0, 0.0],
-                            0.0,
-                            [0.0, 0.0],
-                            [0.0, 1.0],
-                            None,
-                            None,
-                            texture_cache,
-                            texture_ctx,
-                            total_elapsed,
-                            |_, _, _, _, _| {},
-                        );
-                        for obj in out.items.iter_mut().skip(before) {
-                            obj.z = layer;
-                            obj.order = {
-                                let o = *order_counter;
-                                *order_counter += 1;
-                                o
-                            };
-                        }
-                    }
-                }
+            let rect = place_actor_rect(place, *align, *offset, *size);
+            let place = ActorPlace {
+                parent: rect,
+                base_z: place.base_z.saturating_add(*z),
+                ..*place
+            };
+            if let Some(background) = background {
+                push_frame_background(pass, background, &place);
             }
-
-            build_actor_list(
-                children,
-                rect,
-                m,
-                fonts,
-                scratch,
-                layer,
-                camera,
-                style,
-                x_fold,
-                cameras,
-                masks,
-                order_counter,
-                out,
-                sprite_instances,
-                text_cache,
-                texture_cache,
-                texture_ctx,
-                actor_textures,
-                total_elapsed,
-                camera_prefix,
-            );
+            build_actor_list(pass, children, &place);
         }
-
         actors::Actor::SharedFrame {
             align,
             offset,
@@ -8250,209 +7314,929 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
             tint,
             blend,
         } => {
-            let offset = x_fold.map_or(*offset, |fold| fold.offset(*offset));
-            let rect = place_rect(parent, *align, offset, *size);
-            let layer = base_z.saturating_add(*z);
-
-            if let Some(bg) = background {
-                match bg {
-                    actors::Background::Color(c) => {
-                        let before = out.len();
-                        push_sprite_passes(
-                            out,
-                            sprite_instances,
-                            camera,
-                            rect,
-                            m,
-                            true,
-                            "__white",
-                            str_ptr("__white"),
-                            &[*c],
-                            None,
-                            None,
-                            None,
-                            false,
-                            false,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            BlendMode::Alpha,
-                            0.0,
-                            0.0,
-                            0.0,
-                            [0.0, 0.0],
-                            0.0,
-                            [0.0, 0.0],
-                            [0.0, 1.0],
-                            None,
-                            None,
-                            texture_cache,
-                            texture_ctx,
-                            total_elapsed,
-                            |_, _, _, _, _| {},
-                        );
-                        for obj in out.items.iter_mut().skip(before) {
-                            obj.z = layer;
-                            obj.order = {
-                                let o = *order_counter;
-                                *order_counter += 1;
-                                o
-                            };
-                        }
-                    }
-                    actors::Background::Texture(tex) => {
-                        let before = out.len();
-                        push_sprite_passes(
-                            out,
-                            sprite_instances,
-                            camera,
-                            rect,
-                            m,
-                            false,
-                            tex,
-                            str_ptr(tex),
-                            &[[1.0; 4]],
-                            None,
-                            None,
-                            None,
-                            false,
-                            false,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            BlendMode::Alpha,
-                            0.0,
-                            0.0,
-                            0.0,
-                            [0.0, 0.0],
-                            0.0,
-                            [0.0, 0.0],
-                            [0.0, 1.0],
-                            None,
-                            None,
-                            texture_cache,
-                            texture_ctx,
-                            total_elapsed,
-                            |_, _, _, _, _| {},
-                        );
-                        for obj in out.items.iter_mut().skip(before) {
-                            obj.z = layer;
-                            obj.order = {
-                                let o = *order_counter;
-                                *order_counter += 1;
-                                o
-                            };
-                        }
-                    }
-                }
+            let rect = place_actor_rect(place, *align, *offset, *size);
+            let place = ActorPlace {
+                parent: rect,
+                base_z: place.base_z.saturating_add(*z),
+                style: place.style.child(*tint, *blend),
+                x_fold: None,
+                ..*place
+            };
+            if let Some(background) = background {
+                push_frame_background(pass, background, &place);
             }
-
-            let child_style = style.child(*tint, *blend);
-            build_actor_list(
-                children,
-                rect,
-                m,
-                fonts,
-                scratch,
-                layer,
-                camera,
-                child_style,
-                None,
-                cameras,
-                masks,
-                order_counter,
-                out,
-                sprite_instances,
-                text_cache,
-                texture_cache,
-                texture_ctx,
-                actor_textures,
-                total_elapsed,
-                camera_prefix,
-            );
+            build_actor_list(pass, children, &place);
         }
+        actors::Actor::RetainedFrame { visible, .. } => {
+            if *visible {
+                build_retained_frame_actor(pass, actor, place);
+            }
+        }
+        actors::Actor::Camera {
+            view_proj,
+            children,
+        } => {
+            let camera = push_camera(pass.cameras, place.project(view_proj));
+            build_actor_list(pass, children, &ActorPlace { camera, ..*place });
+        }
+        actors::Actor::SharedTransform { .. } => build_shared_transform_actor(pass, actor, place),
+        actors::Actor::SharedCamera {
+            view_proj,
+            children,
+        } => {
+            let camera = push_camera(pass.cameras, *view_proj);
+            let place = ActorPlace {
+                parent: SmRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: pass.m.right - pass.m.left,
+                    h: pass.m.top - pass.m.bottom,
+                },
+                camera,
+                x_fold: None,
+                camera_prefix: None,
+                ..*place
+            };
+            build_actor_list(pass, children, &place);
+        }
+        actors::Actor::CameraPush { .. } | actors::Actor::CameraPop => {}
+        actors::Actor::Shadow { len, color, child } => {
+            let start = pass.out.len();
+            build_actor(pass, child, place);
+            if has_shadow(*len) {
+                push_shadow_actor(pass, start, *len, *color, place.style);
+            }
+        }
+    }
+}
 
-        actors::Actor::RetainedFrame {
+#[inline(never)]
+fn push_shadow_actor<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    start: usize,
+    len: [f32; 2],
+    color: [f32; 4],
+    style: ComposeStyle,
+) {
+    let end = pass.out.len();
+    let native_sprite = pass.out.items[start..end]
+        .iter()
+        .all(|item| item.vertex_color_encoding == actors::VertexColorEncoding::RageVColor);
+    push_shadow_objects_for_range(
+        pass.out,
+        pass.sprite_instances,
+        &mut pass.scratch.recycled_text_mesh_vertices,
+        start,
+        end,
+        len,
+        if native_sprite {
+            color
+        } else {
+            mul_rgba(color, style.tint)
+        },
+    );
+}
+
+#[inline(never)]
+fn build_shared_transform_actor<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    actor: &actors::Actor,
+    place: &ActorPlace<'_>,
+) {
+    let actors::Actor::SharedTransform {
+        transform,
+        source_view_proj,
+        children,
+        isolate_order,
+        z,
+        tint,
+        blend,
+    } = actor
+    else {
+        return;
+    };
+    let active = pass
+        .cameras
+        .get(place.camera as usize)
+        .copied()
+        .unwrap_or(Matrix4::IDENTITY);
+    let root = active * *transform;
+    let prefix = root * source_view_proj.inverse();
+    let camera = push_camera(pass.cameras, root);
+    let start = pass.out.len();
+    let first_order = *pass.order_counter;
+    let layer = place.base_z.saturating_add(*z);
+    build_actor_list(
+        pass,
+        children,
+        &ActorPlace {
+            base_z: layer,
+            camera,
+            style: place.style.child(*tint, *blend),
+            camera_prefix: Some(&prefix),
+            ..*place
+        },
+    );
+    if *isolate_order {
+        // Reuse the frame's prewarmed sort scratch. Only this already
+        // emitted subtree is visited; no new payloads or storage exist.
+        let items = &mut pass.out.items[start..];
+        sort_draw_items(items, pass.scratch);
+        for (index, item) in items.iter_mut().enumerate() {
+            item.z = layer;
+            item.order = first_order.saturating_add(saturating_u32(index));
+        }
+    }
+}
+
+#[inline(never)]
+fn build_retained_frame_actor<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    actor: &actors::Actor,
+    place: &ActorPlace<'_>,
+) {
+    let actors::Actor::RetainedFrame {
+        align,
+        offset,
+        size,
+        frame,
+        z,
+        tint,
+        blend,
+        visible: _,
+    } = actor
+    else {
+        return;
+    };
+    let rect = place_actor_rect(place, *align, *offset, *size);
+    let layer = place.base_z.saturating_add(*z);
+    let child_style = place.style.child(*tint, *blend);
+    let cacheable = place.camera == 0 && pass.masks.is_empty();
+    let key = retained_frame_key(frame.id(), rect, pass.m, layer, child_style);
+
+    if cacheable {
+        let RetainedFrameCache { entries, stats } = &mut pass.scratch.retained_frames;
+        if let Some(cached) = entries.get(&key) {
+            stats.hits = stats.hits.saturating_add(1);
+            append_retained_frame(cached, pass.order_counter, pass.out, pass.sprite_instances);
+            return;
+        }
+        stats.misses = stats.misses.saturating_add(1);
+    }
+
+    let object_start = pass.out.len();
+    let sprite_start = pass.sprite_instances.len();
+    let camera_start = pass.cameras.len();
+    let mask_start = pass.masks.len();
+    build_actor_list(
+        pass,
+        frame.children(),
+        &ActorPlace {
+            parent: rect,
+            base_z: layer,
+            style: child_style,
+            x_fold: None,
+            ..*place
+        },
+    );
+
+    if !cacheable || pass.cameras.len() != camera_start || pass.masks.len() != mask_start {
+        return;
+    }
+    let Some(cached) =
+        capture_retained_frame(pass.out, pass.sprite_instances, object_start, sprite_start)
+    else {
+        return;
+    };
+    let cache = &mut pass.scratch.retained_frames;
+    if cache.entries.len() < MAX_RETAINED_FRAME_ENTRIES {
+        cache.entries.insert(key, cached);
+    } else {
+        cache.stats.saturated = cache.stats.saturated.saturating_add(1);
+    }
+}
+
+fma_leaf! {
+    fn push_frame_background = frame_background_core<T>(
+        pass: &mut ComposePass<'_, T>,
+        background: &actors::Background,
+        place: &ActorPlace<'_>,
+    )
+}
+
+#[inline(always)]
+fn frame_background_core<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    background: &actors::Background,
+    place: &ActorPlace<'_>,
+) {
+    let (is_solid, texture_name, tint) = match background {
+        actors::Background::Color(color) => (true, "__white", *color),
+        actors::Background::Texture(texture) => (false, &**texture, [1.0; 4]),
+    };
+    push_sprite_passes(
+        pass.out,
+        pass.sprite_instances,
+        pass.order_counter,
+        place.base_z,
+        place.camera,
+        place.parent,
+        pass.m,
+        is_solid,
+        &[tint],
+        None,
+        None,
+        None,
+        false,
+        false,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        BlendMode::Alpha,
+        0.0,
+        0.0,
+        0.0,
+        [0.0, 0.0],
+        0.0,
+        [0.0, 0.0],
+        [0.0, 1.0],
+        None,
+        None,
+        &mut TextureLookup::new(pass.texture_cache, pass.texture_ctx, texture_name),
+        pass.total_elapsed,
+        |_, _, _, _, _, _, _| {},
+    );
+}
+
+fma_leaf! {
+    fn build_mesh_actor = mesh_actor_core<T>(
+        pass: &mut ComposePass<'_, T>,
+        actor: &actors::Actor,
+        place: &ActorPlace<'_>,
+    )
+}
+
+#[inline(always)]
+fn mesh_actor_core<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    actor: &actors::Actor,
+    place: &ActorPlace<'_>,
+) {
+    let (align, offset, size, tint, encoding, blend, z) = match actor {
+        actors::Actor::Mesh {
             align,
             offset,
             size,
-            frame,
-            z,
             tint,
+            vertex_color_encoding,
+            vertices,
+            visible: _,
             blend,
-            visible,
+            z,
         } => {
-            if !*visible {
+            if vertices.is_empty() {
                 return;
             }
-            let offset = x_fold.map_or(*offset, |fold| fold.offset(*offset));
-            let rect = place_rect(parent, *align, offset, *size);
-            let layer = base_z.saturating_add(*z);
-            let child_style = style.child(*tint, *blend);
-            let cacheable = camera == 0 && masks.is_empty();
-            let key = retained_frame_key(frame.id(), rect, m, layer, child_style);
-
-            if cacheable {
-                let RetainedFrameCache { entries, stats } = &mut scratch.retained_frames;
-                if let Some(cached) = entries.get(&key) {
-                    stats.hits = stats.hits.saturating_add(1);
-                    append_retained_frame(cached, order_counter, out, sprite_instances);
-                    return;
-                }
-                stats.misses = stats.misses.saturating_add(1);
+            (
+                align,
+                offset,
+                size,
+                tint,
+                *vertex_color_encoding,
+                *blend,
+                *z,
+            )
+        }
+        actors::Actor::ReusableMesh {
+            align,
+            offset,
+            size,
+            tint,
+            vertex_color_encoding,
+            vertices,
+            vertex_range,
+            visible: _,
+            blend,
+            z,
+        } => {
+            if vertices.is_empty()
+                || vertex_range
+                    .as_ref()
+                    .is_some_and(|range| range.is_empty() || range.end > vertices.len())
+            {
+                return;
             }
+            (
+                align,
+                offset,
+                size,
+                tint,
+                *vertex_color_encoding,
+                *blend,
+                *z,
+            )
+        }
+        _ => return,
+    };
+    let tint = mul_rgba(place.style.tint, *tint);
+    if encoding != actors::VertexColorEncoding::Float && tint[3] <= 0.0 {
+        return;
+    }
 
-            let object_start = out.len();
-            let sprite_start = sprite_instances.len();
-            let camera_start = cameras.len();
-            let mask_start = masks.len();
-            build_actor_list(
-                frame.children(),
-                rect,
+    let rect = place_actor_rect_core(place, *align, *offset, *size);
+    let transform = scaled_translation(
+        Vector3::new(pass.m.left + rect.x, pass.m.top - rect.y, 0.0),
+        1.0,
+        -1.0,
+    );
+
+    let order = *pass.order_counter;
+    *pass.order_counter = order.saturating_add(1);
+    pass.out.push_mesh(
+        renderer::INVALID_TEXTURE_HANDLE,
+        order,
+        place.base_z.saturating_add(z),
+        place.style.blend.unwrap_or(blend),
+        place.camera,
+        MeshPayload {
+            transform,
+            tint,
+            vertices: match actor {
+                actors::Actor::Mesh { vertices, .. } => MeshVertices::Shared(Arc::clone(vertices)),
+                actors::Actor::ReusableMesh {
+                    vertices,
+                    vertex_range: Some(range),
+                    ..
+                } => MeshVertices::ReusableRange(Arc::clone(vertices), range.clone()),
+                actors::Actor::ReusableMesh { vertices, .. } => {
+                    MeshVertices::Reusable(Arc::clone(vertices))
+                }
+                _ => return,
+            },
+        },
+    );
+    pass.out.encode_vertex_colors(pass.out.len() - 1, encoding);
+}
+
+fma_leaf! {
+    fn build_sprite_actor = sprite_actor_core<T>(
+        pass: &mut ComposePass<'_, T>,
+        actor: &actors::Actor,
+        place: &ActorPlace<'_>,
+    )
+}
+
+/// Composes one visible sprite; the caller has already skipped hidden ones.
+#[inline(always)]
+fn sprite_actor_core<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    actor: &actors::Actor,
+    place: &ActorPlace<'_>,
+) {
+    let actors::Actor::Sprite {
+        align,
+        offset,
+        world_z,
+        size,
+        source,
+        tint,
+        z,
+        cell,
+        grid,
+        uv_rect,
+        visible: _,
+        flip_x,
+        flip_y,
+        cropleft,
+        cropright,
+        croptop,
+        cropbottom,
+        blend,
+        mask_source,
+        mask_dest,
+        glow,
+        fadeleft,
+        faderight,
+        fadetop,
+        fadebottom,
+        rot_z_deg,
+        rot_x_deg,
+        rot_y_deg,
+        skew,
+        local_offset,
+        local_offset_rot_sin_cos,
+        texcoordvelocity,
+        animate,
+        state_delay,
+        scale,
+        shadow_len,
+        shadow_color,
+        effect,
+        vertex_color_encoding,
+    } = actor
+    else {
+        return;
+    };
+    let Some((is_solid, texture_name)) = resolved_sprite_source(source, pass.actor_textures) else {
+        return;
+    };
+    let style = place.style;
+    let texture_handle = sprite_source_handle(source, pass.texture_cache.generation);
+    let mut texture = TextureLookup::new(pass.texture_cache, pass.texture_ctx, texture_name);
+
+    let mut chosen_cell = *cell;
+    let mut chosen_grid = *grid;
+
+    let render_target_size = match source {
+        actors::SpriteSource::RenderTarget { size, .. } => Some(*size),
+        _ => None,
+    };
+    if !is_solid && render_target_size.is_none() && uv_rect.is_none() {
+        let (cols, rows) = grid.unwrap_or_else(|| texture.sheet());
+        chosen_grid = Some((cols, rows));
+        let total = cols.saturating_mul(rows).max(1);
+
+        let start_linear: u32 = match *cell {
+            Some((cx, cy)) if cy != u32::MAX => {
+                let cx = cx.min(cols.saturating_sub(1));
+                let cy = cy.min(rows.saturating_sub(1));
+                cy.saturating_mul(cols).saturating_add(cx)
+            }
+            Some((i, _)) => i,
+            None => 0,
+        };
+
+        if *animate && *state_delay > 0.0 && total > 1 {
+            let steps = (pass.total_elapsed / *state_delay) as u32;
+            let idx = (start_linear + (steps % total)) % total;
+            chosen_cell = Some((idx, u32::MAX));
+        } else if chosen_cell.is_none() && total > 1 {
+            chosen_cell = Some((0, u32::MAX));
+        }
+    }
+
+    let mut effect_tint = *tint;
+    let mut effect_scale = *scale;
+    let mut effect_rot = [*rot_x_deg, *rot_y_deg, *rot_z_deg];
+    if effect.mode != anim::EffectMode::None {
+        apply_effect_to_sprite(
+            effect,
+            pass.total_elapsed,
+            &mut effect_tint,
+            &mut effect_scale,
+            &mut effect_rot,
+        );
+    }
+    clamp_effect_output(&mut effect_tint, &mut effect_scale);
+    effect_tint = mul_rgba(effect_tint, style.tint);
+
+    let resolved_size = resolve_sprite_size_like_sm(
+        *size,
+        is_solid,
+        *uv_rect,
+        chosen_cell,
+        chosen_grid,
+        effect_scale,
+        &mut texture,
+        render_target_size,
+    );
+
+    let rect = place_actor_rect_core(place, *align, *offset, resolved_size);
+    if *mask_source {
+        pass.masks.push(sm_rect_to_world_edges(rect, pass.m));
+        if !*mask_dest {
+            return;
+        }
+    }
+    if *mask_dest && pass.masks.is_empty() {
+        return;
+    }
+
+    let mut passes = [effect_tint, [0.0; 4]];
+    let pass_count = if glow[3] > 0.0001 {
+        passes[1] = mul_rgba(*glow, style.tint);
+        2
+    } else {
+        1
+    };
+    let layer = place.base_z.saturating_add(*z);
+    let masks = &*pass.masks;
+    let recycled_vertices = &mut pass.scratch.recycled_text_mesh_vertices;
+    push_sprite_passes(
+        pass.out,
+        pass.sprite_instances,
+        pass.order_counter,
+        layer,
+        place.camera,
+        rect,
+        pass.m,
+        is_solid,
+        &passes[..pass_count],
+        *uv_rect,
+        chosen_cell,
+        chosen_grid,
+        *flip_x,
+        *flip_y,
+        *cropleft,
+        *cropright,
+        *croptop,
+        *cropbottom,
+        *fadeleft,
+        *faderight,
+        *fadetop,
+        *fadebottom,
+        style.blend.unwrap_or(*blend),
+        effect_rot[0],
+        effect_rot[1],
+        effect_rot[2],
+        *skew,
+        *world_z,
+        *local_offset,
+        *local_offset_rot_sin_cos,
+        *texcoordvelocity,
+        texture_handle,
+        &mut texture,
+        pass.total_elapsed,
+        |out, sprite_instances, order_counter, before, before_sprite, first_order, glow_pass| {
+            if *mask_dest {
+                clip_objects_range_to_world_masks(
+                    out,
+                    sprite_instances,
+                    before,
+                    before_sprite,
+                    masks,
+                    recycled_vertices,
+                );
+                // Clipping can drop, keep, or split the draw.
+                *order_counter = first_order;
+                for item in &mut out.items[before..] {
+                    item.z = layer;
+                    item.order = *order_counter;
+                    *order_counter = order_counter.saturating_add(1);
+                }
+            }
+            out.encode_vertex_colors(before, *vertex_color_encoding);
+            if !glow_pass && has_shadow(*shadow_len) {
+                let end = out.len();
+                push_shadow_objects_for_range(
+                    out,
+                    sprite_instances,
+                    recycled_vertices,
+                    before,
+                    end,
+                    *shadow_len,
+                    if *vertex_color_encoding == actors::VertexColorEncoding::RageVColor {
+                        *shadow_color
+                    } else {
+                        mul_rgba(*shadow_color, style.tint)
+                    },
+                );
+            }
+        },
+    );
+}
+
+fma_leaf! {
+    fn build_text_actor = text_actor_core<T>(
+        pass: &mut ComposePass<'_, T>,
+        actor: &actors::Actor,
+        place: &ActorPlace<'_>,
+    )
+}
+
+#[inline(always)]
+fn text_actor_core<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    actor: &actors::Actor,
+    place: &ActorPlace<'_>,
+) {
+    let actors::Actor::Text {
+        align,
+        offset,
+        local_transform,
+        color,
+        stroke_color,
+        font,
+        content,
+        attributes,
+        align_text,
+        z,
+        scale,
+        fit_width,
+        fit_height,
+        line_spacing,
+        wrap_width_pixels,
+        max_width,
+        max_height,
+        max_w_pre_zoom,
+        max_h_pre_zoom,
+        jitter,
+        distortion,
+        clip,
+        glyph_crop,
+        mask_dest,
+        blend,
+        shadow_len,
+        shadow_color,
+        glow: _,
+        effect,
+    } = actor
+    else {
+        return;
+    };
+    let ActorPlace {
+        parent,
+        base_z,
+        camera,
+        style,
+        x_fold,
+        camera_prefix: _,
+    } = *place;
+    let (m, fonts, texture_ctx) = (pass.m, pass.fonts, pass.texture_ctx);
+    let total_elapsed = pass.total_elapsed;
+    let texture_generation = pass.texture_cache.generation;
+    let masks = &*pass.masks;
+    let scratch = &mut *pass.scratch;
+    let order_counter = &mut *pass.order_counter;
+    let out = &mut *pass.out;
+    let sprite_instances = &mut *pass.sprite_instances;
+    if *mask_dest && masks.is_empty() {
+        return;
+    }
+    if let Some(fm) = fonts.get(font) {
+        let frame_inline = matches!(content, actors::TextContent::FrameInline { .. });
+        let resolved = pass.text_cache.get_or_build(
+            fm,
+            fonts,
+            content,
+            *wrap_width_pixels,
+            *line_spacing,
+            *align_text,
+        );
+        let layout = resolved.layout;
+        let prepared_meshes = resolved.prepared_meshes;
+        if layout.lines.is_empty() {
+            return;
+        }
+        let visible_glyphs = attributes.visible_glyphs(layout.glyphs.len());
+        if visible_glyphs == 0 {
+            return;
+        }
+        let partial_text = visible_glyphs < layout.glyphs.len();
+        let glyph_range = text_glyph_crop_range(*glyph_crop, layout.glyphs.len());
+        if glyph_range.as_ref().is_some_and(|range| range.is_empty()) {
+            return;
+        }
+        let mut effect_color = *color;
+        let mut effect_scale = x_fold.map_or(*scale, |fold| fold.text_scale(*scale));
+        if effect.mode != anim::EffectMode::None {
+            apply_effect_to_text(effect, total_elapsed, &mut effect_color, &mut effect_scale);
+        }
+        clamp_effect_output(&mut effect_color, &mut effect_scale);
+        effect_color = mul_rgba(effect_color, style.tint);
+        let mut stroke_rgba = stroke_color
+            .map(|color| mul_rgba(color, style.tint))
+            .unwrap_or(fm.default_stroke_color);
+        stroke_rgba[3] *= effect_color[3];
+        let actor_blend = style.blend.unwrap_or(*blend);
+        let needs_stroke = stroke_rgba[3] > 0.0 && !fm.stroke_texture_map.is_empty();
+        let clip_world = (*clip).map(|[x, y, w, h]| {
+            sm_rect_to_world_edges(
+                SmRect {
+                    x: parent.x + x,
+                    y: parent.y + y,
+                    w,
+                    h,
+                },
                 m,
-                fonts,
-                scratch,
-                layer,
-                camera,
-                child_style,
-                None,
-                cameras,
-                masks,
-                order_counter,
+            )
+        });
+        let before = out.len();
+        let before_sprite = sprite_instances.len();
+        let layer = base_z.saturating_add(*z);
+        let end = if let Some(placement) = resolve_text_layout_placement(
+            layout,
+            effect_scale,
+            *fit_width,
+            *fit_height,
+            *max_width,
+            *max_height,
+            *max_w_pre_zoom,
+            *max_h_pre_zoom,
+            parent,
+            *align,
+            place.offset(*offset),
+        ) {
+            let transform = text_world_transform(&placement, local_transform, m);
+            let text_distortion = distortion.max(0.0);
+            let transient_frame_inline = frame_inline
+                && prepared_meshes
+                    .and_then(|meshes| meshes.batches(*align_text, false))
+                    .is_none();
+            if !transient_frame_inline
+                && attributes.as_slice().is_empty()
+                && !*jitter
+                && text_distortion <= 1e-6
+                && glyph_range.is_none()
+            {
+                push_resolved_text_mesh_batches(
+                    out,
+                    layout,
+                    prepared_meshes,
+                    *align_text,
+                    false,
+                    partial_text.then(|| TextMeshReveal {
+                        glyphs: &layout.glyphs[..visible_glyphs],
+                        recycled_vertices: &mut scratch.recycled_text_mesh_vertices,
+                    }),
+                    &transform,
+                    [1.0; 4],
+                    texture_generation,
+                    texture_ctx,
+                );
+                if let Some(clip_world) = clip_world {
+                    clip_objects_range_to_world_rect(
+                        out,
+                        sprite_instances,
+                        before,
+                        before_sprite,
+                        clip_world,
+                        &mut scratch.recycled_text_mesh_vertices,
+                    );
+                }
+                if needs_stroke {
+                    let stroke_start = out.len();
+                    let stroke_start_sprite = sprite_instances.len();
+                    push_resolved_text_mesh_batches(
+                        out,
+                        layout,
+                        prepared_meshes,
+                        *align_text,
+                        true,
+                        partial_text.then(|| TextMeshReveal {
+                            glyphs: &layout.glyphs[..visible_glyphs],
+                            recycled_vertices: &mut scratch.recycled_text_mesh_vertices,
+                        }),
+                        &transform,
+                        stroke_rgba,
+                        texture_generation,
+                        texture_ctx,
+                    );
+                    if let Some(clip_world) = clip_world {
+                        clip_objects_range_to_world_rect(
+                            out,
+                            sprite_instances,
+                            stroke_start,
+                            stroke_start_sprite,
+                            clip_world,
+                            &mut scratch.recycled_text_mesh_vertices,
+                        );
+                    }
+                    // Reserve these slots before masking and final metadata assignment.
+                    *order_counter += (out.len() - stroke_start) as u32;
+                }
+            } else {
+                let (builders, recycled_vertices, attr_scratch) =
+                    scratch.transient_text_mesh_scratch();
+                build_transient_text_mesh_builders(
+                    layout,
+                    visible_glyphs,
+                    *align_text,
+                    attributes.as_slice(),
+                    jitter.then(|| (total_elapsed * 8.0) as u32),
+                    text_distortion,
+                    false,
+                    glyph_range.as_ref(),
+                    builders,
+                    recycled_vertices,
+                    attr_scratch,
+                );
+                push_transient_text_mesh_builders(
+                    out,
+                    layout,
+                    builders,
+                    &transform,
+                    [1.0; 4],
+                    texture_generation,
+                    texture_ctx,
+                );
+                if let Some(clip_world) = clip_world {
+                    clip_objects_range_to_world_rect(
+                        out,
+                        sprite_instances,
+                        before,
+                        before_sprite,
+                        clip_world,
+                        recycled_vertices,
+                    );
+                }
+                if needs_stroke {
+                    let stroke_start = out.len();
+                    let stroke_start_sprite = sprite_instances.len();
+                    if transient_frame_inline
+                        || partial_text
+                        || text_distortion > 1e-6
+                        || glyph_range.is_some()
+                    {
+                        build_transient_text_mesh_builders(
+                            layout,
+                            visible_glyphs,
+                            *align_text,
+                            &[],
+                            None,
+                            text_distortion,
+                            true,
+                            glyph_range.as_ref(),
+                            builders,
+                            recycled_vertices,
+                            attr_scratch,
+                        );
+                        push_transient_text_mesh_builders(
+                            out,
+                            layout,
+                            builders,
+                            &transform,
+                            stroke_rgba,
+                            texture_generation,
+                            texture_ctx,
+                        );
+                    } else {
+                        push_resolved_text_mesh_batches(
+                            out,
+                            layout,
+                            prepared_meshes,
+                            *align_text,
+                            true,
+                            None,
+                            &transform,
+                            stroke_rgba,
+                            texture_generation,
+                            texture_ctx,
+                        );
+                    }
+                    if let Some(clip_world) = clip_world {
+                        clip_objects_range_to_world_rect(
+                            out,
+                            sprite_instances,
+                            stroke_start,
+                            stroke_start_sprite,
+                            clip_world,
+                            recycled_vertices,
+                        );
+                    }
+                    // Reserve these slots before masking and final metadata assignment.
+                    *order_counter += (out.len() - stroke_start) as u32;
+                }
+            }
+            out.len()
+        } else {
+            before
+        };
+        if *mask_dest {
+            clip_objects_range_to_world_masks(
                 out,
                 sprite_instances,
-                text_cache,
-                texture_cache,
-                texture_ctx,
-                actor_textures,
-                total_elapsed,
-                camera_prefix,
+                before,
+                before_sprite,
+                masks,
+                &mut scratch.recycled_text_mesh_vertices,
             );
-
-            if !cacheable || cameras.len() != camera_start || masks.len() != mask_start {
-                return;
-            }
-            let Some(cached) =
-                capture_retained_frame(out, sprite_instances, object_start, sprite_start)
-            else {
-                return;
+        }
+        for obj in out.items.iter_mut().take(end).skip(before) {
+            obj.z = layer;
+            obj.order = {
+                let o = *order_counter;
+                *order_counter += 1;
+                o
             };
-            let cache = &mut scratch.retained_frames;
-            if cache.entries.len() < MAX_RETAINED_FRAME_ENTRIES {
-                cache.entries.insert(key, cached);
-            } else {
-                cache.stats.saturated = cache.stats.saturated.saturating_add(1);
+            obj.blend = actor_blend;
+            obj.camera = camera;
+            if obj.kind == DrawKind::TexturedMesh {
+                let payload = out.textured_meshes[obj.payload_index as usize]
+                    .as_mut()
+                    .expect("draw item references live textured-mesh payload");
+                let instance = &mut payload.instance;
+                instance.tint[0] *= effect_color[0];
+                instance.tint[1] *= effect_color[1];
+                instance.tint[2] *= effect_color[2];
+                instance.tint[3] *= effect_color[3];
             }
+        }
+        if has_shadow(*shadow_len) {
+            push_shadow_objects_for_range(
+                out,
+                sprite_instances,
+                &mut scratch.recycled_text_mesh_vertices,
+                before,
+                end,
+                *shadow_len,
+                mul_rgba(*shadow_color, style.tint),
+            );
         }
     }
 }
@@ -8463,14 +8247,11 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
 fn resolve_sprite_size_like_sm<T: TextureContext + ?Sized>(
     size: [SizeSpec; 2],
     is_solid: bool,
-    texture_name: &str,
-    texture_key_ptr: *const str,
     _uv_rect: Option<[f32; 4]>,
     cell: Option<(u32, u32)>,
     grid: Option<(u32, u32)>,
     scale: [f32; 2],
-    texture_cache: &mut TextureLookupCache,
-    texture_ctx: &T,
+    texture: &mut TextureLookup<'_, T>,
     native_size: Option<[f32; 2]>,
 ) -> [SizeSpec; 2] {
     use SizeSpec::Px;
@@ -8478,25 +8259,19 @@ fn resolve_sprite_size_like_sm<T: TextureContext + ?Sized>(
     #[inline(always)]
     fn native_dims<T: TextureContext + ?Sized>(
         is_solid: bool,
-        texture_name: &str,
-        texture_key_ptr: *const str,
         cell: Option<(u32, u32)>,
         grid: Option<(u32, u32)>,
-        texture_cache: &mut TextureLookupCache,
-        texture_ctx: &T,
+        texture: &mut TextureLookup<'_, T>,
     ) -> (f32, f32) {
         if is_solid {
             return (1.0, 1.0);
         }
-        let Some(meta) = texture_cache.texture_dims(texture_ctx, texture_key_ptr, texture_name)
-        else {
+        let Some(meta) = texture.dims() else {
             return (0.0, 0.0);
         };
         let (mut tw, mut th) = (meta.w as f32, meta.h as f32);
         if cell.is_some() {
-            let (gc, gr) = grid.unwrap_or_else(|| {
-                texture_cache.sprite_sheet_dims(texture_ctx, texture_key_ptr, texture_name)
-            });
+            let (gc, gr) = grid.unwrap_or_else(|| texture.sheet());
             let cols = gc.max(1);
             let rows = gr.max(1);
             tw /= cols as f32;
@@ -8513,17 +8288,7 @@ fn resolve_sprite_size_like_sm<T: TextureContext + ?Sized>(
     };
 
     let (nw, nh) = native_size.map_or_else(
-        || {
-            native_dims(
-                is_solid,
-                texture_name,
-                texture_key_ptr,
-                cell,
-                grid,
-                texture_cache,
-                texture_ctx,
-            )
-        },
+        || native_dims(is_solid, cell, grid, texture),
         |size| (size[0], size[1]),
     );
     let aspect = if nw > 0.0 && nh > 0.0 { nh / nw } else { 1.0 };
@@ -8562,8 +8327,6 @@ fn place_rect(parent: SmRect, align: [f32; 2], offset: [f32; 2], size: [SizeSpec
 
 #[inline(always)]
 fn calculate_uvs<T: TextureContext + ?Sized>(
-    texture: &str,
-    texture_key_ptr: *const str,
     uv_rect: Option<[f32; 4]>,
     cell: Option<(u32, u32)>,
     grid: Option<(u32, u32)>,
@@ -8574,8 +8337,7 @@ fn calculate_uvs<T: TextureContext + ?Sized>(
     ct: f32,
     cb: f32,
     texcoordvelocity: Option<[f32; 2]>,
-    texture_cache: &mut TextureLookupCache,
-    texture_ctx: &T,
+    texture: &mut TextureLookup<'_, T>,
     total_elapsed: f32,
 ) -> ([f32; 2], [f32; 2]) {
     let (mut uv_scale, mut uv_offset) = if let Some([u0, v0, u1, v1]) = uv_rect {
@@ -8583,9 +8345,7 @@ fn calculate_uvs<T: TextureContext + ?Sized>(
         let dv = (v1 - v0).abs().max(1e-6);
         ([du, dv], [u0.min(u1), v0.min(v1)])
     } else if let Some((cx, cy)) = cell {
-        let (gc, gr) = grid.unwrap_or_else(|| {
-            texture_cache.sprite_sheet_dims(texture_ctx, texture_key_ptr, texture)
-        });
+        let (gc, gr) = grid.unwrap_or_else(|| texture.sheet());
         let cols = gc.max(1);
         let rows = gr.max(1);
         let (col, row) = if cy == u32::MAX {
@@ -8619,6 +8379,10 @@ fn calculate_uvs<T: TextureContext + ?Sized>(
     }
 
     if let Some(vel) = texcoordvelocity {
+        // Few sprites scroll. A real branch keeps the compiler from always
+        // multiplying the unused payload, whose stray bits can be denormal and
+        // cost a microcode assist per sprite.
+        std::hint::cold_path();
         uv_offset[0] = vel[0].mul_add(total_elapsed, uv_offset[0]);
         uv_offset[1] = vel[1].mul_add(total_elapsed, uv_offset[1]);
     }
@@ -8641,6 +8405,35 @@ fn sprite_rotation_matrix(rot_x_deg: f32, rot_y_deg: f32, rot_z_deg: f32) -> Mat
         -sy, cy * sx, cy * cx, 0.0,
         0.0, 0.0, 0.0, 1.0,
     ])
+}
+
+/// Places a sprite whose rotation or skew needs mesh geometry. Out of line
+/// because ordinary sprites never build these matrices.
+#[inline(never)]
+fn sprite_mesh_transform(
+    center: Vector3,
+    rot_deg: [f32; 3],
+    skew: [f32; 2],
+    crop_offset: Vector2,
+    size: [f32; 2],
+) -> Matrix4 {
+    let skew_x = Matrix4::from_cols_array(&[
+        1.0, 0.0, 0.0, 0.0, skew[0], 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]);
+    let skew_y = Matrix4::from_cols_array(&[
+        1.0, skew[1], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]);
+    let rotation = if rot_deg[0] != 0.0 || rot_deg[1] != 0.0 {
+        sprite_rotation_matrix(rot_deg[0], rot_deg[1], rot_deg[2])
+    } else {
+        Matrix4::from_rotation_z(rot_deg[2].to_radians())
+    };
+    Matrix4::from_translation(center)
+        * rotation
+        * skew_x
+        * skew_y
+        * Matrix4::from_translation(Vector3::new(crop_offset.x, crop_offset.y, 0.0))
+        * Matrix4::from_scale(Vector3::new(size[0], size[1], 1.0))
 }
 
 fn sprite_edge_fade(
@@ -8682,12 +8475,12 @@ fn sprite_edge_fade(
 fn push_sprite_passes<T: TextureContext + ?Sized>(
     out: &mut FrameBuilder,
     sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
+    order_counter: &mut u32,
+    layer: i16,
     camera: u8,
     rect: SmRect,
     m: &Metrics,
     is_solid: bool,
-    texture_id: &str,
-    texture_key_ptr: *const str,
     tints: &[[f32; 4]],
     uv_rect: Option<[f32; 4]>,
     cell: Option<(u32, u32)>,
@@ -8712,14 +8505,15 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
     local_offset_rot_sin_cos: [f32; 2],
     texcoordvelocity: Option<[f32; 2]>,
     texture_handle: Option<renderer::TextureHandle>,
-    texture_cache: &mut TextureLookupCache,
-    texture_ctx: &T,
+    texture: &mut TextureLookup<'_, T>,
     total_elapsed: f32,
     mut finish_pass: impl FnMut(
         &mut FrameBuilder,
         &mut Vec<renderer::SpriteInstanceRaw>,
+        &mut u32,
         usize,
         usize,
+        u32,
         bool,
     ),
 ) {
@@ -8750,8 +8544,6 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
         ([1.0, 1.0], [0.0, 0.0])
     } else {
         calculate_uvs(
-            texture_id,
-            texture_key_ptr,
             uv_rect,
             cell,
             grid,
@@ -8762,18 +8554,14 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
             ct,
             cb,
             texcoordvelocity,
-            texture_cache,
-            texture_ctx,
+            texture,
             total_elapsed,
         )
     };
 
     let texture_handle = match texture_handle {
         Some(handle) => handle,
-        None => {
-            let texture_key = if is_solid { "__white" } else { texture_id };
-            texture_cache.texture_handle(texture_ctx, texture_key_ptr, texture_key)
-        }
+        None => texture.handle(),
     };
 
     let edge_fade = sprite_edge_fade(
@@ -8790,27 +8578,17 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
             offset_cos.mul_add(local_offset[0], -offset_sin * local_offset[1]),
             offset_sin.mul_add(local_offset[0], offset_cos * local_offset[1]),
         );
-        let crop_offset = Vector2::new(center_x - base_center.x, center_y - base_center.y);
-        let skew_x = Matrix4::from_cols_array(&[
-            1.0, 0.0, 0.0, 0.0, skew[0], 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ]);
-        let skew_y = Matrix4::from_cols_array(&[
-            1.0, skew[1], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ]);
-        let rotation = if has_xy_rotation {
-            sprite_rotation_matrix(rot_x_deg, rot_y_deg, rot_z_deg)
-        } else {
-            Matrix4::from_rotation_z(rot_z_deg.to_radians())
-        };
-        let transform = Matrix4::from_translation(Vector3::new(
-            base_center.x + offset_world.x,
-            base_center.y + offset_world.y,
-            world_z,
-        )) * rotation
-            * skew_x
-            * skew_y
-            * Matrix4::from_translation(Vector3::new(crop_offset.x, crop_offset.y, 0.0))
-            * Matrix4::from_scale(Vector3::new(size_x, size_y, 1.0));
+        let transform = sprite_mesh_transform(
+            Vector3::new(
+                base_center.x + offset_world.x,
+                base_center.y + offset_world.y,
+                world_z,
+            ),
+            [rot_x_deg, rot_y_deg, rot_z_deg],
+            skew,
+            Vector2::new(center_x - base_center.x, center_y - base_center.y),
+            [size_x, size_y],
+        );
         let mut instance = renderer::TexturedMeshInstanceRaw::new(
             transform,
             tints[0],
@@ -8828,10 +8606,12 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
             let before_sprite = sprite_instances.len();
             instance.tint = tint;
             instance.texture_mask = f32::from(pass != 0);
+            let order = *order_counter;
+            *order_counter = order.saturating_add(1);
             out.push_textured_mesh(
                 texture_handle,
-                0,
-                0,
+                order,
+                layer,
                 blend,
                 camera,
                 TexturedMeshPayload {
@@ -8848,8 +8628,19 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
                     sampler: Some(renderer::MeshSampler::Texture),
                 },
             );
-            out.items.last_mut().expect("sprite emitted a mesh").sprite_shadow = true;
-            finish_pass(out, sprite_instances, before, before_sprite, pass != 0);
+            out.items
+                .last_mut()
+                .expect("sprite emitted a mesh")
+                .sprite_shadow = true;
+            finish_pass(
+                out,
+                sprite_instances,
+                order_counter,
+                before,
+                before_sprite,
+                order,
+                pass != 0,
+            );
         }
         return;
     }
@@ -8893,8 +8684,25 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
         instance.tint = tint;
         instance.texture_mask = f32::from(pass != 0);
         sprite_instances.push(instance);
-        out.push_sprite(texture_handle, 0, 0, blend, camera, before_sprite as u32);
-        finish_pass(out, sprite_instances, before, before_sprite, pass != 0);
+        let order = *order_counter;
+        *order_counter = order.saturating_add(1);
+        out.push_sprite(
+            texture_handle,
+            order,
+            layer,
+            blend,
+            camera,
+            before_sprite as u32,
+        );
+        finish_pass(
+            out,
+            sprite_instances,
+            order_counter,
+            before,
+            before_sprite,
+            order,
+            pass != 0,
+        );
     }
 }
 
@@ -9063,10 +8871,8 @@ fn push_resolved_text_mesh_batches<T: TextureContext + ?Sized>(
     align: actors::TextAlign,
     stroke: bool,
     mut reveal: Option<TextMeshReveal<'_>>,
-    placement: &TextLayoutPlacement,
+    transform: &Matrix4,
     tint: [f32; 4],
-    local_transform: Matrix4,
-    m: &Metrics,
     texture_generation: u64,
     texture_ctx: &T,
 ) {
@@ -9077,10 +8883,8 @@ fn push_resolved_text_mesh_batches<T: TextureContext + ?Sized>(
             out,
             layout,
             batches,
-            placement,
+            transform,
             tint,
-            local_transform,
-            m,
             texture_generation,
             texture_ctx,
         );
@@ -9094,21 +8898,15 @@ fn push_resolved_text_mesh_batches<T: TextureContext + ?Sized>(
     if batches.is_empty() || tint[3] <= 0.0 {
         return;
     }
-    let transform = Matrix4::from_translation(Vector3::new(
-        m.left + placement.block_center_x,
-        m.top - placement.block_center_y,
-        0.0,
-    )) * Matrix4::from_scale(Vector3::new(placement.sx, -placement.sy, 1.0))
-        * local_transform;
-
     out.reserve(batches.len());
     for batch in batches {
         let revealed = reveal.as_mut().map(|reveal| {
-            let vertex_count = 6 * reveal
-                .glyphs
-                .iter()
-                .filter(|glyph| glyph_mesh_page(glyph, stroke) == Some(batch.texture_page))
-                .count();
+            let vertex_count = VERTICES_PER_QUAD
+                * reveal
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| glyph_mesh_page(glyph, stroke) == Some(batch.texture_page))
+                    .count();
             (vertex_count, &mut *reveal.recycled_vertices)
         });
         let (vertices, geom_cache_key) = match revealed {
@@ -9137,7 +8935,7 @@ fn push_resolved_text_mesh_batches<T: TextureContext + ?Sized>(
             0,
             TexturedMeshPayload {
                 instance: renderer::TexturedMeshInstanceRaw::new(
-                    transform,
+                    *transform,
                     tint,
                     [1.0, 1.0],
                     [0.0, 0.0],
@@ -9162,23 +8960,14 @@ fn push_prepared_text_mesh_batches<T: TextureContext + ?Sized>(
     out: &mut FrameBuilder,
     layout: &CachedTextLayout,
     batches: &[PreparedTextMeshBatch],
-    placement: &TextLayoutPlacement,
+    transform: &Matrix4,
     tint: [f32; 4],
-    local_transform: Matrix4,
-    m: &Metrics,
     texture_generation: u64,
     texture_ctx: &T,
 ) {
     if batches.is_empty() || tint[3] <= 0.0 {
         return;
     }
-
-    let transform = Matrix4::from_translation(Vector3::new(
-        m.left + placement.block_center_x,
-        m.top - placement.block_center_y,
-        0.0,
-    )) * Matrix4::from_scale(Vector3::new(placement.sx, -placement.sy, 1.0))
-        * local_transform;
 
     out.reserve(batches.len());
     for batch in batches {
@@ -9192,7 +8981,7 @@ fn push_prepared_text_mesh_batches<T: TextureContext + ?Sized>(
             0,
             TexturedMeshPayload {
                 instance: renderer::TexturedMeshInstanceRaw::new(
-                    transform,
+                    *transform,
                     tint,
                     [1.0, 1.0],
                     [0.0, 0.0],
@@ -9216,23 +9005,14 @@ fn push_transient_text_mesh_builders<T: TextureContext + ?Sized>(
     out: &mut FrameBuilder,
     layout: &CachedTextLayout,
     builders: &mut Vec<TextMeshBatchBuilder>,
-    placement: &TextLayoutPlacement,
+    transform: &Matrix4,
     tint: [f32; 4],
-    local_transform: Matrix4,
-    m: &Metrics,
     texture_generation: u64,
     texture_ctx: &T,
 ) {
     if builders.is_empty() || tint[3] <= 0.0 {
         return;
     }
-
-    let transform = Matrix4::from_translation(Vector3::new(
-        m.left + placement.block_center_x,
-        m.top - placement.block_center_y,
-        0.0,
-    )) * Matrix4::from_scale(Vector3::new(placement.sx, -placement.sy, 1.0))
-        * local_transform;
 
     out.reserve(builders.len());
     for builder in builders.drain(..) {
@@ -9249,7 +9029,7 @@ fn push_transient_text_mesh_builders<T: TextureContext + ?Sized>(
             0,
             TexturedMeshPayload {
                 instance: renderer::TexturedMeshInstanceRaw::new(
-                    transform,
+                    *transform,
                     tint,
                     [1.0, 1.0],
                     [0.0, 0.0],
@@ -9563,7 +9343,7 @@ fn clip_objects_range_to_world_rect(
                 // only when rotation promotes the sprite to a textured mesh.
                 if let Some(clipped) = clipped_sprite_instance_to_world_rect(
                     item.payload_index,
-                    sprite_instances[item.payload_index as usize],
+                    &sprite_instances[item.payload_index as usize],
                     clip,
                     Some(&mut *recycled_vertices),
                 ) {
@@ -9715,9 +9495,19 @@ fn clip_sprite_object_to_world_rect_with_recycled(
 
 // Callers keep unchanged mesh payloads themselves; only partial textured
 // meshes and sprites reach this geometry-producing path.
-fn clipped_sprite_instance_to_world_rect(
+fma_leaf! {
+    fn clipped_sprite_instance_to_world_rect = clipped_sprite_instance_core(
+        index: u32,
+        sprite: &renderer::SpriteInstanceRaw,
+        clip: WorldRect,
+        recycled_vertices: Option<&mut Vec<Vec<renderer::TexturedMeshVertex>>>,
+    ) -> Option<ClippedSpriteObject>
+}
+
+#[inline(always)]
+fn clipped_sprite_instance_core(
     index: u32,
-    sprite: renderer::SpriteInstanceRaw,
+    sprite: &renderer::SpriteInstanceRaw,
     clip: WorldRect,
     recycled_vertices: Option<&mut Vec<Vec<renderer::TexturedMeshVertex>>>,
 ) -> Option<ClippedSpriteObject> {
@@ -9835,7 +9625,7 @@ fn clipped_sprite_object_to_world_rect(
     match &obj.object_type {
         EditablePayload::Sprite(index) => clipped_sprite_instance_to_world_rect(
             *index,
-            sprite_instances[*index as usize],
+            &sprite_instances[*index as usize],
             clip,
             recycled_vertices,
         ),
@@ -10573,13 +10363,17 @@ mod tests {
         include!("compose_native_vertex_colors.rs");
     }
 
+    mod text_mesh {
+        include!("compose_text_mesh.rs");
+    }
+
     use super::{
         ActorSegment, ActorXFold, ByteIndex, CachedGlyph, CachedTextLayout, CachedTextMeshBatch,
         CachedTextMeshVariants, CachedTextPage, ComposeScratch, DrawItem, EditableDraw,
         EditablePayload, FrameBuilder, MeshPayload, MeshVertices, TextAttrCursor, TextAttrScratch,
         TextLayoutCache, TextLayoutKey, TextMeshBatchBuilder, TextPageId, TextureCacheEntry,
-        TextureContext, TextureLookupCache, TextureMeta, WorldRect, build_cached_text_layout,
-        build_screen_cached_with_scratch_and_texture_context,
+        TextureContext, TextureLookup, TextureLookupCache, TextureMeta, WorldRect,
+        build_cached_text_layout, build_screen_cached_with_scratch_and_texture_context,
         build_screen_cached_with_scratch_and_texture_context_and_actor_resources,
         build_screen_segments_cached_with_scratch_and_texture_context_and_actor_resources,
         build_transient_text_mesh_builders, clip_object_to_world_masks,
@@ -10587,7 +10381,7 @@ mod tests {
         font_chain_key, gather_finalized_sprites, mul_rgba,
         prewarm_cached_prepared_inline_text_slot, prewarm_frame_inline_text_slot,
         prewarm_prepared_inline_text_slot, prewarm_u32_text_slot, push_shadow_objects_for_range,
-        resolve_sprite_size_like_sm, sort_composed_draw_items, sort_draw_items, str_ptr,
+        resolve_sprite_size_like_sm, sort_composed_draw_items, sort_draw_items,
         wrap_text_lines_by_words,
     };
     use crate::actors::{
@@ -10704,7 +10498,8 @@ mod tests {
         let mut tmesh_geometries = Vec::new();
         let mut ops = Vec::new();
         let mut geom_map = HashMap::default();
-        let stats = finish_frame::<TRACK_SPRITE_RUNS>(
+        let stats = finish_frame(
+            TRACK_SPRITE_RUNS,
             &mut builder,
             &mut mesh_vertices,
             &mut tmesh_instances,
@@ -11280,7 +11075,8 @@ mod tests {
         let mut geometry_map =
             HashMap::<super::TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>::default();
 
-        super::finish_frame::<false>(
+        super::finish_frame(
+            false,
             &mut builder,
             &mut mesh_vertices,
             &mut instances,
@@ -11710,7 +11506,7 @@ mod tests {
                         assert_eq!(flat_mesh_supports_affine_placement(&local), direct_affine);
                         let fast = direct_affine
                             .then(|| {
-                                place_flat_mesh_affine(local, parent, &metrics, offset, world_z)
+                                place_flat_mesh_affine(&local, parent, &metrics, offset, world_z)
                             })
                             .flatten();
                         assert_eq!(fast.is_some(), direct_affine && translation.is_finite());
@@ -12992,9 +12788,39 @@ mod tests {
             let mut text_cache = TextLayoutCache::default();
             let mut texture_cache = TextureLookupCache::default();
             let mut next = start;
+            let mut masks = vec![WorldRect {
+                left: 150.0,
+                right: 160.0,
+                bottom: 150.0,
+                top: 160.0,
+            }];
+            let mut pass = super::ComposePass {
+                m: &metrics,
+                fonts: &fonts,
+                scratch: &mut scratch,
+                cameras: &mut Vec::new(),
+                masks: &mut masks,
+                order_counter: &mut next,
+                out: &mut out,
+                sprite_instances: &mut sprites,
+                text_cache: &mut text_cache,
+                texture_cache: &mut texture_cache,
+                texture_ctx: &TestDrawTextureContext,
+                actor_textures: None,
+                total_elapsed: 0.25,
+            };
+            let place = super::ActorPlace {
+                parent,
+                base_z: 7,
+                camera: 2,
+                style,
+                x_fold: None,
+                camera_prefix: None,
+            };
             if flat {
                 super::build_flat_prepared_text(
-                    super::FlatPreparedTextView {
+                    &mut pass,
+                    &super::FlatPreparedTextView {
                         align: [0.0; 2],
                         offset: [10.0, 20.0],
                         color: [1.0; 4],
@@ -13007,20 +12833,7 @@ mod tests {
                         shadow_len: [0.0; 2],
                         shadow_color: [0.0; 4],
                     },
-                    parent,
-                    &metrics,
-                    &fonts,
-                    &mut scratch,
-                    7,
-                    2,
-                    style,
-                    None,
-                    &mut next,
-                    &mut out,
-                    &mut sprites,
-                    &mut text_cache,
-                    &texture_cache,
-                    &TestDrawTextureContext,
+                    &place,
                 );
             } else {
                 let mut actor = test_stroked_text_actor();
@@ -13036,34 +12849,7 @@ mod tests {
                 *jitter = transient;
                 *clip = (clipping == 1).then_some([150.0, 150.0, 10.0, 10.0]);
                 *mask_dest = clipping == 2;
-                let mut masks = vec![WorldRect {
-                    left: 150.0,
-                    right: 160.0,
-                    bottom: 150.0,
-                    top: 160.0,
-                }];
-                super::build_actor_recursive(
-                    &actor,
-                    parent,
-                    &metrics,
-                    &fonts,
-                    &mut scratch,
-                    7,
-                    2,
-                    style,
-                    None,
-                    &mut Vec::new(),
-                    &mut masks,
-                    &mut next,
-                    &mut out,
-                    &mut sprites,
-                    &mut text_cache,
-                    &mut texture_cache,
-                    &TestDrawTextureContext,
-                    None,
-                    0.25,
-                    None,
-                );
+                super::build_actor(&mut pass, &actor, &place);
             }
             assert_eq!(
                 out.len(),
@@ -13620,28 +13406,24 @@ mod tests {
             },
         );
 
-        let Some(meta) = cache.texture_dims(&texture_ctx, key_ptr, key.as_ref()) else {
+        let entry = cache.entry(key.as_ref());
+        let Some(meta) = entry.dims(&texture_ctx, key.as_ref()) else {
             panic!("expected cached texture dims");
         };
         assert_eq!(meta.w, 64);
         assert_eq!(meta.h, 32);
-        assert_eq!(
-            cache.sprite_sheet_dims(&texture_ctx, key_ptr, key.as_ref()),
-            (4, 2)
-        );
-        assert_eq!(
-            cache.texture_handle(&texture_ctx, key_ptr, key.as_ref()),
-            11
-        );
+        assert_eq!(entry.sheet(&texture_ctx, key.as_ref()), (4, 2));
+        assert_eq!(entry.handle(&texture_ctx, key.as_ref()), 11);
 
         cache.begin_frame(&texture_ctx);
         assert!(
             cache
-                .texture_dims(&texture_ctx, key_ptr, "other_frame_tex")
+                .validated_entry(key_addr, "other_frame_tex")
+                .dims(&texture_ctx, "other_frame_tex")
                 .is_none()
         );
         assert_eq!(
-            cache.texture_dims(&texture_ctx, key_ptr, key.as_ref()),
+            cache.entry(key.as_ref()).dims(&texture_ctx, key.as_ref()),
             Some(TextureMeta { w: 64, h: 32 })
         );
         assert_eq!(cache.entries[&key_addr].validated_frame, cache.frame);
@@ -13786,40 +13568,31 @@ mod tests {
         let plain = resolve_sprite_size_like_sm(
             [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
             false,
-            KEY,
-            str_ptr(KEY),
             None,
             None,
             None,
             [1.0, 1.0],
-            &mut cache,
-            &texture_ctx,
+            &mut TextureLookup::new(&mut cache, &texture_ctx, KEY),
             None,
         );
         let repeated = resolve_sprite_size_like_sm(
             [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
             false,
-            KEY,
-            str_ptr(KEY),
             Some([0.0, 0.0, 60.0, 60.0]),
             None,
             None,
             [1.0, 1.0],
-            &mut cache,
-            &texture_ctx,
+            &mut TextureLookup::new(&mut cache, &texture_ctx, KEY),
             None,
         );
         let zoomed = resolve_sprite_size_like_sm(
             [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
             false,
-            KEY,
-            str_ptr(KEY),
             Some([0.0, 0.0, 60.0, 60.0]),
             None,
             None,
             [20.0, 20.0],
-            &mut cache,
-            &texture_ctx,
+            &mut TextureLookup::new(&mut cache, &texture_ctx, KEY),
             None,
         );
 
@@ -16204,6 +15977,21 @@ mod tests {
             let mut builder = FrameBuilder::default();
             let mut sprites = Vec::new();
             super::build_flat_draws(
+                &mut super::ComposePass {
+                    m: &metrics,
+                    fonts: &fonts,
+                    scratch: &mut ComposeScratch::default(),
+                    cameras: &mut Vec::new(),
+                    masks: &mut Vec::new(),
+                    order_counter: &mut order,
+                    out: &mut builder,
+                    sprite_instances: &mut sprites,
+                    text_cache: &mut TextLayoutCache::default(),
+                    texture_cache: &mut TextureLookupCache::default(),
+                    texture_ctx: &TestDrawTextureContext,
+                    actor_textures: None,
+                    total_elapsed: 0.0,
+                },
                 &segment,
                 super::SmRect {
                     x: 0.0,
@@ -16211,19 +15999,7 @@ mod tests {
                     w: 100.0,
                     h: 100.0,
                 },
-                &metrics,
-                &fonts,
-                &mut ComposeScratch::default(),
                 &mut super::ActorSequenceState::new(0),
-                &mut Vec::new(),
-                &mut order,
-                &mut builder,
-                &mut sprites,
-                &mut TextLayoutCache::default(),
-                &mut TextureLookupCache::default(),
-                &TestDrawTextureContext,
-                None,
-                0.0,
             );
             (builder.items, order)
         };
